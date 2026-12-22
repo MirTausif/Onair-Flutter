@@ -1,0 +1,66 @@
+package com.onair.tv
+
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.Bundle
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterActivity() {
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        val prefs = getSharedPreferences("onair", Context.MODE_PRIVATE)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "onair")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "get" -> result.success(prefs.getString(call.argument<String>("key"), null))
+                    "set" -> {
+                        prefs.edit().putString(call.argument<String>("key"), call.argument<String>("value")).apply()
+                        result.success(null)
+                    }
+                    "netType" -> result.success(netType())
+                    "play" -> {
+                        startActivity(Intent(this, PlayerActivity::class.java)
+                            .putStringArrayListExtra("urls", ArrayList(call.argument<List<String>>("urls")!!))
+                            .putStringArrayListExtra("names", ArrayList(call.argument<List<String>>("names")!!))
+                            .putExtra("index", call.argument<Int>("index") ?: 0))
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun netType(): String {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return "Offline"
+        return if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) "Wi-Fi" else "Mobile"
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        useFastestRefresh()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        useFastestRefresh()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun useFastestRefresh() {
+        if (Build.VERSION.SDK_INT < 23) return
+        val display = windowManager.defaultDisplay
+        val now = display.mode
+        val best = display.supportedModes
+            .filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }
+            .maxByOrNull { it.refreshRate } ?: return
+        val params = window.attributes
+        params.preferredDisplayModeId = best.modeId
+        window.attributes = params
+    }
+}
