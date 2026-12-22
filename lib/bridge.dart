@@ -32,3 +32,8 @@ Future<void> browse(String url) => _ch.invokeMethod('browse', {'url': url});
 /// Opens the native player; next/previous move through this list.
 Future<void> play(List<String> urls, List<String> names, int index) =>
     _ch.invokeMethod('play', {'urls': urls, 'names': names, 'index': index});
+
+Future<String?> getPref(String key) =>
+    _ch.invokeMethod<String>('get', {'key': key});
+Future<void> setPref(String key, String value) =>
+    _ch.invokeMethod('set', {'key': key, 'value': value});

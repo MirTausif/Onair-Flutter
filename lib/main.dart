@@ -22,6 +22,22 @@ class _OnairAppState extends State<OnairApp> {
   String accent = 'mono';
 
   @override
+  void initState() {
+    super.initState();
+    _restore();
+  }
+
+  Future<void> _restore() async {
+    final m = await getPref('theme');
+    final a = await getPref('accent');
+    if (!mounted) return;
+    setState(() {
+      mode = ThemeMode.values.asNameMap()[m] ?? ThemeMode.system;
+      accent = accents.containsKey(a) ? a! : 'mono';
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Onair',
@@ -32,8 +48,14 @@ class _OnairAppState extends State<OnairApp> {
       home: Shell(
         mode: mode,
         accent: accent,
-        onMode: (m) => setState(() => mode = m),
-        onAccent: (a) => setState(() => accent = a),
+        onMode: (m) {
+          setState(() => mode = m);
+          setPref('theme', m.name);
+        },
+        onAccent: (a) {
+          setState(() => accent = a);
+          setPref('accent', a);
+        },
       ),
     );
   }

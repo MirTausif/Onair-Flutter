@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'bridge.dart';
+import 'community.dart';
 import 'browser_home.dart';
 import 'data.dart';
 import 'icons.dart';
@@ -50,7 +51,8 @@ class HomeScreen extends StatelessWidget {
           const SizedBox(width: 10),
           _RoundButton(chatIcon(),
               label: 'Community chat',
-              onTap: () => _later(context, 'Chat আসবে Part 17-এ')),
+              onTap: () => Navigator.of(context).push(MaterialPageRoute(
+                  builder: (_) => const CommunityScreen()))),
         ]),
         const SizedBox(height: 20),
         Glass(
@@ -84,7 +86,7 @@ class HomeScreen extends StatelessWidget {
               const SizedBox(height: 18),
               _Pill('Import playlist',
                   primary: true,
-                  onTap: () => _later(context, 'Import আসবে Part 18-এ')),
+                  onTap: () => onOpenTab(5)),
               const SizedBox(height: 10),
               _Pill('Play a stream link',
                   onTap: () => _later(context, 'Player আসবে Part 9-এ')),

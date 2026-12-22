@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'home.dart';
 import 'icons.dart';
 import 'live.dart';
+import 'settings.dart';
 import 'show.dart';
 import 'sports.dart';
 import 'theme.dart';
@@ -39,7 +40,11 @@ class _ShellState extends State<Shell> {
       const ShowScreen(),
       const SportsScreen(),
       const _Soon('Gaming Arena', 'পরের একটি Part-এ তৈরি হবে'),
-      _settings(c),
+      SettingsScreen(
+          mode: widget.mode,
+          accent: widget.accent,
+          onMode: widget.onMode,
+          onAccent: widget.onAccent),
     ];
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
@@ -64,52 +69,6 @@ class _ShellState extends State<Shell> {
         ),
       ),
     );
-  }
-
-  /// Temporary theme test, until the real Settings screen is built.
-  Widget _settings(ColorScheme c) {
-    return Builder(builder: (context) {
-      return ListView(
-        padding: _pagePadding(context),
-        children: [
-          const _Title('Settings'),
-          const SizedBox(height: 20),
-          Glass(
-            child: Wrap(spacing: 14, runSpacing: 14, children: [
-              for (final e in accents.entries)
-                GestureDetector(
-                  onTap: () => widget.onAccent(e.key),
-                  child: CircleAvatar(
-                    radius: 21,
-                    backgroundColor: widget.accent == e.key
-                        ? c.onSurface
-                        : Colors.transparent,
-                    child: CircleAvatar(
-                      radius: 17,
-                      backgroundColor:
-                          e.value[c.brightness == Brightness.dark ? 0 : 1],
-                    ),
-                  ),
-                ),
-            ]),
-          ),
-          const SizedBox(height: 16),
-          Text(
-              'Screen refresh: ${View.of(context).display.refreshRate.round()} Hz',
-              style: TextStyle(color: c.onSurfaceVariant)),
-          const SizedBox(height: 16),
-          SegmentedButton<ThemeMode>(
-            segments: const [
-              ButtonSegment(value: ThemeMode.system, label: Text('System')),
-              ButtonSegment(value: ThemeMode.dark, label: Text('Dark')),
-              ButtonSegment(value: ThemeMode.light, label: Text('Light')),
-            ],
-            selected: {widget.mode},
-            onSelectionChanged: (s) => widget.onMode(s.first),
-          ),
-        ],
-      );
-    });
   }
 }
 

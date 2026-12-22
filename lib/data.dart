@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'bridge.dart';
 
 class Channel {
   const Channel(this.name, this.url, this.group, this.category, this.logo);
@@ -24,7 +25,17 @@ final libraryError = ValueNotifier<bool>(false);
 
 Future<void> loadLibrary() async {
   libraryError.value = false;
+  library.value = null;
   try {
+    final url = await getPref('playlist') ?? '';
+    if (url.isNotEmpty) {
+      try {
+        library.value = Library(await fetchPlaylist(url));
+        return;
+      } catch (e) {
+        debugPrint('Imported playlist failed, using built-in: $e');
+      }
+    }
     final data = await rootBundle.load('playlist.gz');
     final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
     library.value = Library(await compute(_decode, bytes));
@@ -34,12 +45,27 @@ Future<void> loadLibrary() async {
   }
 }
 
+Future<List<Channel>> fetchPlaylist(String url) async {
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+  try {
+    final res = await (await client.getUrl(Uri.parse(url))).close();
+    if (res.statusCode != 200) throw HttpException('HTTP ${res.statusCode}');
+    final text =
+        await res.transform(const Utf8Decoder(allowMalformed: true)).join();
+    final list = await compute(parseM3u, text);
+    if (list.isEmpty) throw const FormatException('No channels');
+    return list;
+  } finally {
+    client.close();
+  }
+}
+
 List<Channel> _decode(Uint8List bytes) =>
     parseM3u(utf8.decode(gzip.decode(bytes), allowMalformed: true));
 
 // Adult entries are never loaded, including from imported playlists.
 final _blocked = RegExp(
-    r'xxx|porn|\badult|18\s*\+|\+\s*18|hentai|erotic|\bsex|\bjav|playboy|brazzers|redlight',
+    r'xxx|mycam|\bmilf|porn|\badult|18\s*\+|\+\s*18|hentai|erotic|\bsex|\bjav|playboy|brazzers|redlight',
     caseSensitive: false);
 
 final _attr = RegExp(r'([\w-]+)="([^"]*)"');
@@ -90,6 +116,7 @@ List<Channel> parseM3u(String text) {
       final name = comma < 0 ? '' : info.substring(comma + 1).trim();
       final group = a['group-title'] ?? extGroup;
       if (name.isNotEmpty &&
+          group.toUpperCase() != 'XX' &&
           !_blocked.hasMatch('$name $group $line') &&
           seen.add(line)) {
         out.add(Channel(name, line, group, categoryOf(group), a['tvg-logo'] ?? ''));
