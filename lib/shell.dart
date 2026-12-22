@@ -1,0 +1,337 @@
+import 'dart:ui';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'icons.dart';
+import 'theme.dart';
+
+class Shell extends StatefulWidget {
+  const Shell({
+    super.key,
+    required this.mode,
+    required this.accent,
+    required this.onMode,
+    required this.onAccent,
+  });
+  final ThemeMode mode;
+  final String accent;
+  final ValueChanged<ThemeMode> onMode;
+  final ValueChanged<String> onAccent;
+
+  @override
+  State<Shell> createState() => _ShellState();
+}
+
+class _ShellState extends State<Shell> {
+  int tab = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    final dark = c.brightness == Brightness.dark;
+    final pages = [
+      const _Soon('Home', 'Part 5-এ তৈরি হবে'),
+      const _Soon('Live TV', 'Part 7-এ তৈরি হবে'),
+      const _Soon('Show', 'Part 12-এ তৈরি হবে'),
+      const _Soon('Sports', 'Coming soon'),
+      const _Soon('Gaming Arena', 'পরের একটি Part-এ তৈরি হবে'),
+      _settings(c),
+    ];
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
+      // Back button goes to Home first, then leaves the app.
+      child: PopScope(
+        canPop: tab == 0,
+        onPopInvokedWithResult: (didPop, result) {
+          if (!didPop) setState(() => tab = 0);
+        },
+        child: Scaffold(
+          extendBody: true,
+          body: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: RadialGradient(
+                center: const Alignment(-.8, -.9),
+                radius: 1.3,
+                colors: [c.primary.withValues(alpha: .12), c.surface],
+              ),
+            ),
+            child: IndexedStack(index: tab, children: pages),
+          ),
+          bottomNavigationBar:
+              _NavBar(index: tab, onTap: (i) => setState(() => tab = i)),
+        ),
+      ),
+    );
+  }
+
+  /// Temporary theme test, until the real Settings screen is built.
+  Widget _settings(ColorScheme c) {
+    return Builder(builder: (context) {
+      return ListView(
+        padding: _pagePadding(context),
+        children: [
+          const _Title('Settings'),
+          const SizedBox(height: 20),
+          Glass(
+            child: Wrap(spacing: 14, runSpacing: 14, children: [
+              for (final e in accents.entries)
+                GestureDetector(
+                  onTap: () => widget.onAccent(e.key),
+                  child: CircleAvatar(
+                    radius: 21,
+                    backgroundColor: widget.accent == e.key
+                        ? c.onSurface
+                        : Colors.transparent,
+                    child: CircleAvatar(
+                      radius: 17,
+                      backgroundColor:
+                          e.value[c.brightness == Brightness.dark ? 0 : 1],
+                    ),
+                  ),
+                ),
+            ]),
+          ),
+          const SizedBox(height: 16),
+          SegmentedButton<ThemeMode>(
+            segments: const [
+              ButtonSegment(value: ThemeMode.system, label: Text('System')),
+              ButtonSegment(value: ThemeMode.dark, label: Text('Dark')),
+              ButtonSegment(value: ThemeMode.light, label: Text('Light')),
+            ],
+            selected: {widget.mode},
+            onSelectionChanged: (s) => widget.onMode(s.first),
+          ),
+        ],
+      );
+    });
+  }
+}
+
+/// Room for the status bar on top and the floating bar at the bottom.
+EdgeInsets _pagePadding(BuildContext context) {
+  final p = MediaQuery.paddingOf(context);
+  return EdgeInsets.fromLTRB(14, p.top + 16, 14, p.bottom + 16);
+}
+
+class _Title extends StatelessWidget {
+  const _Title(this.text);
+  final String text;
+  @override
+  Widget build(BuildContext context) => Text(text,
+      style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w800));
+}
+
+class _Soon extends StatelessWidget {
+  const _Soon(this.title, this.note);
+  final String title;
+  final String note;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    return ListView(
+      padding: _pagePadding(context),
+      children: [
+        _Title(title),
+        const SizedBox(height: 20),
+        Glass(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 28),
+            child: Text(note,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 17, color: c.onSurfaceVariant)),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+const _labels = ['Home', 'Live TV', 'Show', 'Sports', 'Gaming Arena', 'Settings'];
+final _paths = [
+  homeIcon(),
+  liveIcon(),
+  showIcon(),
+  sportIcon(),
+  gameIcon(),
+  settingsIcon(),
+];
+
+/// Floating liquid glass bar with a capsule that slides to the active tab.
+class _NavBar extends StatelessWidget {
+  const _NavBar({required this.index, required this.onTap});
+  final int index;
+  final ValueChanged<int> onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    final dark = c.brightness == Brightness.dark;
+    final r = BorderRadius.circular(31);
+    return SafeArea(
+      top: false,
+      minimum: const EdgeInsets.only(bottom: 12),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: DecoratedBox(
+          decoration: BoxDecoration(borderRadius: r, boxShadow: [
+            BoxShadow(
+                color: Colors.black.withValues(alpha: dark ? .5 : .14),
+                blurRadius: 18,
+                offset: const Offset(0, 8),
+                blurStyle: BlurStyle.outer),
+          ]),
+          child: ClipRRect(
+            borderRadius: r,
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+              child: CustomPaint(
+                foregroundPainter: const GlassEdge(31),
+                child: Container(
+                  height: 62,
+                  color: dark
+                      ? Colors.white.withValues(alpha: .08)
+                      : Colors.white.withValues(alpha: .55),
+                  padding: const EdgeInsets.all(5),
+                  child: LayoutBuilder(builder: (context, box) {
+                    final w = box.maxWidth / _labels.length;
+                    return Stack(children: [
+                      AnimatedPositioned(
+                        duration: const Duration(milliseconds: 320),
+                        curve: Curves.easeOutCubic,
+                        left: w * index,
+                        top: 0,
+                        bottom: 0,
+                        width: w,
+                        child: _Capsule(dark: dark),
+                      ),
+                      Row(children: [
+                        for (var i = 0; i < _labels.length; i++)
+                          Expanded(
+                            child: _NavButton(
+                              label: _labels[i],
+                              path: _paths[i],
+                              filled: i == 4,
+                              active: i == index,
+                              onTap: () => onTap(i),
+                            ),
+                          ),
+                      ]),
+                    ]);
+                  }),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Capsule extends StatelessWidget {
+  const _Capsule({required this.dark});
+  final bool dark;
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      foregroundPainter: const GlassEdge(26),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(26),
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: dark
+                ? [
+                    Colors.white.withValues(alpha: .24),
+                    Colors.white.withValues(alpha: .07),
+                  ]
+                : [
+                    Colors.black.withValues(alpha: .05),
+                    Colors.black.withValues(alpha: .09),
+                  ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _NavButton extends StatefulWidget {
+  const _NavButton({
+    required this.label,
+    required this.path,
+    required this.filled,
+    required this.active,
+    required this.onTap,
+  });
+  final String label;
+  final Path path;
+  final bool filled;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  State<_NavButton> createState() => _NavButtonState();
+}
+
+class _NavButtonState extends State<_NavButton> {
+  bool _down = false;
+  Alignment _at = Alignment.center;
+
+  void _press(TapDownDetails d) {
+    final s = context.size!;
+    setState(() {
+      _down = true;
+      _at = Alignment(d.localPosition.dx / s.width * 2 - 1,
+          d.localPosition.dy / s.height * 2 - 1);
+    });
+  }
+
+  void _release() => setState(() => _down = false);
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    final color = widget.active ? c.onSurface : c.onSurfaceVariant;
+    return Semantics(
+      button: true,
+      selected: widget.active,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: _press,
+        onTapUp: (_) => _release(),
+        onTapCancel: _release,
+        onTap: widget.onTap,
+        child: AnimatedScale(
+          scale: _down ? .92 : 1,
+          duration: const Duration(milliseconds: 120),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(26),
+              // Light starts at the touched point.
+              gradient: RadialGradient(center: _at, radius: .9, colors: [
+                c.primary.withValues(alpha: _down ? .30 : 0),
+                c.primary.withValues(alpha: 0),
+              ]),
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                NavIcon(widget.path, color: color, filled: widget.filled),
+                const SizedBox(height: 2),
+                Text(widget.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textScaler: TextScaler.noScaling,
+                    style: TextStyle(fontSize: 11, color: color)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

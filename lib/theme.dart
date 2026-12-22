@@ -84,10 +84,11 @@ class _GlassState extends State<Glass> {
             borderRadius: r,
             child: BackdropFilter(
               filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+              child: CustomPaint(
+              foregroundPainter: GlassEdge(widget.radius),
               child: Container(
                 decoration: BoxDecoration(
                   borderRadius: r,
-                  border: Border.all(color: c.outline),
                   gradient: LinearGradient(
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
@@ -109,10 +110,60 @@ class _GlassState extends State<Glass> {
                   child: widget.child,
                 ),
               ),
+              ),
             ),
           ),
         ),
       ),
     );
   }
+}
+
+/// Bright rainbow-tinted rim and a soft diagonal shine, like the old app.
+class GlassEdge extends CustomPainter {
+  const GlassEdge(this.radius);
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    final r = Radius.circular(radius);
+    canvas.drawRRect(
+        RRect.fromRectAndRadius(rect, r),
+        Paint()
+          ..shader = const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color(0x00FFFFFF),
+              Color(0x00FFFFFF),
+              Color(0x12FFFFFF),
+              Color(0x00FFFFFF),
+            ],
+            stops: [0, .45, .58, .72],
+          ).createShader(rect));
+    canvas.drawRRect(
+        RRect.fromRectAndRadius(rect.deflate(.7), r),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.3
+          ..shader = const LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0x99E8ECFF), Color(0x2E8A8F99), Color(0x665E86B8)],
+          ).createShader(rect));
+    canvas.drawRRect(
+        RRect.fromRectAndRadius(rect.deflate(1.6), r),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1
+          ..shader = const LinearGradient(
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+            colors: [Color(0x3362DCD3), Color(0x00000000), Color(0x44B79BFF)],
+          ).createShader(rect));
+  }
+
+  @override
+  bool shouldRepaint(GlassEdge old) => old.radius != radius;
 }
