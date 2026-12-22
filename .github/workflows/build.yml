@@ -38,7 +38,10 @@ jobs:
           cp BrowserActivity.kt android/app/src/main/kotlin/com/onair/tv/
           printf '\ndependencies {\n' >> android/app/build.gradle.kts
           for m in exoplayer exoplayer-hls exoplayer-dash exoplayer-rtsp ui; do echo "    implementation(\"androidx.media3:media3-$m:1.5.0\")" >> android/app/build.gradle.kts; done
+          for d in com.google.firebase:firebase-auth:23.1.0 com.google.firebase:firebase-firestore:25.1.1 com.google.android.gms:play-services-auth:21.2.0; do echo "    implementation(\"$d\")" >> android/app/build.gradle.kts; done
           echo '}' >> android/app/build.gradle.kts
+          sed -i -E 's/minSdk *= *flutter\.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts
+          cp Chat.kt android/app/src/main/kotlin/com/onair/tv/
           cp PlayerActivity.kt android/app/src/main/kotlin/com/onair/tv/
           # Kotlin bridge.
           cp MainActivity.kt android/app/src/main/kotlin/com/onair/tv/MainActivity.kt
