@@ -14,11 +14,15 @@ class Shell extends StatefulWidget {
     super.key,
     required this.mode,
     required this.accent,
+    required this.style,
+    required this.onStyle,
     required this.onMode,
     required this.onAccent,
   });
   final ThemeMode mode;
   final String accent;
+  final String style;
+  final ValueChanged<String> onStyle;
   final ValueChanged<ThemeMode> onMode;
   final ValueChanged<String> onAccent;
 
@@ -43,6 +47,8 @@ class _ShellState extends State<Shell> {
       SettingsScreen(
           mode: widget.mode,
           accent: widget.accent,
+          style: widget.style,
+          onStyle: widget.onStyle,
           onMode: widget.onMode,
           onAccent: widget.onAccent),
     ];
@@ -170,31 +176,7 @@ class _NavBar extends StatelessWidget {
     final c = Theme.of(context).colorScheme;
     final dark = c.brightness == Brightness.dark;
     final r = BorderRadius.circular(31);
-    return SafeArea(
-      top: false,
-      minimum: const EdgeInsets.only(bottom: 12),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        child: DecoratedBox(
-          decoration: BoxDecoration(borderRadius: r, boxShadow: [
-            BoxShadow(
-                color: Colors.black.withValues(alpha: dark ? .5 : .14),
-                blurRadius: 18,
-                blurStyle: BlurStyle.outer),
-          ]),
-          child: ClipRRect(
-            borderRadius: r,
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-              child: CustomPaint(
-                foregroundPainter: const GlassEdge(31),
-                child: Container(
-                  height: 62,
-                  color: dark
-                      ? Colors.white.withValues(alpha: .08)
-                      : Colors.white.withValues(alpha: .55),
-                  padding: const EdgeInsets.all(5),
-                  child: LayoutBuilder(builder: (context, box) {
+    final Widget items = LayoutBuilder(builder: (context, box) {
                     final w = box.maxWidth / _labels.length;
                     return Stack(children: [
                       AnimatedPositioned(
@@ -219,7 +201,47 @@ class _NavBar extends StatelessWidget {
                           ),
                       ]),
                     ]);
-                  }),
+                  });
+    if (styleOf(context) != 'liquid') {
+      return SafeArea(
+        top: false,
+        minimum: const EdgeInsets.only(bottom: 12),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Container(
+            height: 62,
+            padding: const EdgeInsets.all(5),
+            decoration: styleBox(context, 31),
+            child: items,
+          ),
+        ),
+      );
+    }
+    return SafeArea(
+      top: false,
+      minimum: const EdgeInsets.only(bottom: 12),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: DecoratedBox(
+          decoration: BoxDecoration(borderRadius: r, boxShadow: [
+            BoxShadow(
+                color: Colors.black.withValues(alpha: dark ? .5 : .14),
+                blurRadius: 18,
+                blurStyle: BlurStyle.outer),
+          ]),
+          child: ClipRRect(
+            borderRadius: r,
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+              child: CustomPaint(
+                foregroundPainter: const GlassEdge(31),
+                child: Container(
+                  height: 62,
+                  color: dark
+                      ? Colors.white.withValues(alpha: .08)
+                      : Colors.white.withValues(alpha: .55),
+                  padding: const EdgeInsets.all(5),
+                  child: items,
                 ),
               ),
             ),

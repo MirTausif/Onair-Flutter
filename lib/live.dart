@@ -1,6 +1,27 @@
 import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'data.dart';
+import 'scanner.dart';
+
+const _icons = {
+  'Sports': Icons.sports_basketball,
+  'News': Icons.article_outlined,
+  'Music': Icons.music_note,
+  'Movies': Icons.movie_outlined,
+  'Anime': Icons.auto_awesome,
+  'Kids': Icons.sentiment_satisfied_alt,
+  'Religion': Icons.account_balance,
+  'Documentary': Icons.videocam_outlined,
+  'Education': Icons.school_outlined,
+  'Entertainment': Icons.star_border,
+  'Lifestyle': Icons.favorite_border,
+  'Culture': Icons.palette_outlined,
+  'Travel': Icons.near_me_outlined,
+  'Food': Icons.restaurant,
+  'Information': Icons.info_outline,
+  'International': Icons.public,
+  'General': Icons.tv,
+};
 
 class LiveScreen extends StatefulWidget {
   const LiveScreen({super.key});
@@ -11,7 +32,7 @@ class LiveScreen extends StatefulWidget {
 class _LiveScreenState extends State<LiveScreen> {
   final search = TextEditingController();
   bool grid = true, showCategories = false, favOnly = false;
-  String? category;
+  String? category, country;
 
   @override
   void dispose() {
@@ -20,23 +41,16 @@ class _LiveScreenState extends State<LiveScreen> {
   }
 
   Future<void> _open(List<Channel> list, int i) async {
-    if (await netType() == 'Offline') {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('ইন্টারনেট সংযোগ নেই')));
-      }
-      return;
+    if (!await playChannel(list, i) && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('ইন্টারনেট সংযোগ নেই')));
     }
-    // Only nearby channels are sent: Android limits the message size.
-    final from = i < 50 ? 0 : i - 50;
-    final near = list.sublist(from, (i + 51).clamp(0, list.length));
-    await play([for (final c in near) c.url], [for (final c in near) c.name],
-        i - from);
   }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-        listenable: Listenable.merge([library, libraryError, favorites]),
+        listenable: Listenable.merge(
+            [library, libraryError, favorites, scanStatus, hideDead]),
         builder: (context, _) {
           final lib = library.value;
           if (lib == null) {
@@ -48,8 +62,14 @@ class _LiveScreenState extends State<LiveScreen> {
           }
           final q = search.text.trim().toLowerCase();
           var list = category == null ? lib.channels : lib.categories[category]!;
+          if (hideDead.value) {
+            list = list.where((c) => scanStatus.value[c.url] != false).toList();
+          }
           if (favOnly) {
             list = list.where((c) => favorites.value.contains(c.url)).toList();
+          }
+          if (country != null) {
+            list = list.where((c) => c.country == country).toList();
           }
           if (q.isNotEmpty) {
             list = list.where((c) => c.name.toLowerCase().contains(q)).toList();
@@ -76,6 +96,18 @@ class _LiveScreenState extends State<LiveScreen> {
                   tooltip: grid ? 'List' : 'Grid',
                   icon: Icon(grid ? Icons.view_list : Icons.grid_view),
                   onPressed: () => setState(() => grid = !grid),
+                ),
+                IconButton(
+                  tooltip: 'Filter by country',
+                  icon: Icon(country == null
+                      ? Icons.filter_list
+                      : Icons.filter_list_off),
+                  onPressed: () => _filter(lib),
+                ),
+                const IconButton(
+                  tooltip: 'Refresh',
+                  icon: Icon(Icons.refresh),
+                  onPressed: loadLibrary,
                 ),
               ]),
               const SizedBox(height: 8),
@@ -110,7 +142,7 @@ class _LiveScreenState extends State<LiveScreen> {
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 child: Text(showCategories
                     ? '${lib.categories.length} categories'
-                    : '${list.length} channels'),
+                    : '${country == null ? '' : '${countryName(country!)} · '}${list.length} channels'),
               ),
               Expanded(
                 child: showCategories ? _categories(lib, pad) : _list(list, pad),
@@ -120,10 +152,43 @@ class _LiveScreenState extends State<LiveScreen> {
         },
       );
 
+  /// Country picker; tapping the button again clears the filter.
+  Future<void> _filter(Library lib) async {
+    if (country != null) {
+      setState(() => country = null);
+      return;
+    }
+    final counts = <String, int>{};
+    for (final c in lib.channels) {
+      if (c.country.isNotEmpty) {
+        counts[c.country] = (counts[c.country] ?? 0) + 1;
+      }
+    }
+    final codes = counts.keys.toList()
+      ..sort((a, b) => countryName(a).compareTo(countryName(b)));
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      builder: (sheet) => ListView.builder(
+        itemCount: codes.length,
+        itemBuilder: (_, i) => ListTile(
+          title: Text(countryName(codes[i])),
+          trailing: Text('${counts[codes[i]]}'),
+          onTap: () => Navigator.pop(sheet, codes[i]),
+        ),
+      ),
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        country = picked;
+        showCategories = false;
+      });
+    }
+  }
+
   Widget _categories(Library lib, EdgeInsets pad) => GridView.count(
         padding: EdgeInsets.only(bottom: pad.bottom + 12),
         crossAxisCount: 2,
-        childAspectRatio: 1.7,
+        childAspectRatio: 1.35,
         mainAxisSpacing: 10,
         crossAxisSpacing: 10,
         children: [
@@ -137,6 +202,8 @@ class _LiveScreenState extends State<LiveScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
+                  Icon(_icons[e.key] ?? Icons.more_horiz),
+                  const SizedBox(height: 6),
                   Text(e.key,
                       maxLines: 1,
                       style: const TextStyle(
@@ -172,6 +239,7 @@ class _LiveScreenState extends State<LiveScreen> {
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontWeight: FontWeight.w700));
         return _Card(
+          ok: scanStatus.value[ch.url],
           onTap: () => _open(list, i),
           child: grid
               ? Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -194,7 +262,8 @@ class _LiveScreenState extends State<LiveScreen> {
 
 /// Glass-look card without blur, so long lists stay smooth.
 class _Card extends StatelessWidget {
-  const _Card({required this.child, required this.onTap});
+  const _Card({required this.child, required this.onTap, this.ok});
+  final bool? ok;
   final Widget child;
   final VoidCallback onTap;
 
@@ -210,7 +279,17 @@ class _Card extends StatelessWidget {
       child: InkWell(
         customBorder: shape,
         onTap: onTap,
-        child: Padding(padding: const EdgeInsets.all(12), child: child),
+        child: Stack(fit: StackFit.expand, children: [
+          Padding(padding: const EdgeInsets.all(12), child: child),
+          if (ok != null)
+            Positioned(
+              right: 10,
+              bottom: 8,
+              child: Icon(Icons.circle,
+                  size: 9,
+                  color: ok! ? Colors.greenAccent : Colors.redAccent),
+            ),
+        ]),
       ),
     );
   }

@@ -2,6 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'bridge.dart';
 import 'data.dart';
+import 'player_settings.dart';
+import 'scanner.dart';
+import 'subtitle_settings.dart';
 import 'theme.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -9,11 +12,15 @@ class SettingsScreen extends StatefulWidget {
     super.key,
     required this.mode,
     required this.accent,
+    required this.style,
+    required this.onStyle,
     required this.onMode,
     required this.onAccent,
   });
   final ThemeMode mode;
   final String accent;
+  final String style;
+  final ValueChanged<String> onStyle;
   final ValueChanged<ThemeMode> onMode;
   final ValueChanged<String> onAccent;
 
@@ -111,7 +118,12 @@ class _SettingsState extends State<SettingsScreen> {
     if (yes != true) return;
     await setPref('fav', '[]');
     await setPref('tmdb', '');
+    for (final k in ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped']) {
+      await setPref(k, '');
+    }
     favorites.value = {};
+    scanStatus.value = {};
+    hideDead.value = false;
     widget.onMode(ThemeMode.system);
     widget.onAccent('mono');
     await _builtIn();
@@ -156,6 +168,12 @@ class _SettingsState extends State<SettingsScreen> {
             ]),
           ]),
         ),
+        _head('Player'),
+        const PlayerSettings(),
+        _head('Channel scanner'),
+        const ScannerSettings(),
+        _head('Subtitles'),
+        const SubtitleSettings(),
         _head('Appearance'),
         Glass(
           child:
@@ -169,6 +187,15 @@ class _SettingsState extends State<SettingsScreen> {
               selected: {widget.mode},
               onSelectionChanged: (s) => widget.onMode(s.first),
             ),
+            const SizedBox(height: 16),
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              for (final e in styles.entries)
+                ChoiceChip(
+                  label: Text(e.value),
+                  selected: widget.style == e.key,
+                  onSelected: (_) => widget.onStyle(e.key),
+                ),
+            ]),
             const SizedBox(height: 16),
             Wrap(spacing: 12, runSpacing: 12, children: [
               for (final e in accents.entries)

@@ -5,10 +5,11 @@ import 'browser_home.dart';
 import 'data.dart';
 import 'icons.dart';
 import 'search.dart';
+import 'shows.dart';
+import 'wrapped.dart';
 import 'theme.dart';
 
-/// Home screen. Playlist, history and favorites are empty until data loading
-/// (Part 6) is built, so only real empty states are shown.
+/// Home screen.
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key, required this.onOpenTab});
   final ValueChanged<int> onOpenTab;
@@ -22,6 +23,77 @@ class HomeScreen extends StatelessWidget {
         duration: const Duration(seconds: 2),
       ));
   }
+
+  Future<void> _watch(
+      BuildContext context, List<Channel> list, int i) async {
+    if (!await playChannel(list, i) && context.mounted) {
+      _later(context, 'ইন্টারনেট সংযোগ নেই');
+    }
+  }
+
+  Future<void> _streamLink(BuildContext context) async {
+    var text = '';
+    final url = await showDialog<String>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('Play a stream link'),
+        content: TextField(
+          autofocus: true,
+          keyboardType: TextInputType.url,
+          decoration: const InputDecoration(hintText: 'https://…'),
+          onChanged: (v) => text = v.trim(),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(d), child: const Text('Cancel')),
+          TextButton(
+              onPressed: () => Navigator.pop(d, text),
+              child: const Text('Play')),
+        ],
+      ),
+    );
+    if (url == null || !context.mounted) return;
+    final uri = Uri.tryParse(url);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      _later(context, 'সঠিক link দিন');
+      return;
+    }
+    await _watch(
+        context, [Channel('Direct stream', url, '', 'Direct', '')], 0);
+  }
+
+  Widget _cards(BuildContext context, List<Channel> list) => SizedBox(
+        height: 120,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          itemCount: list.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 10),
+          itemBuilder: (context, i) => SizedBox(
+            width: 170,
+            child: Glass(
+              onTap: () => _watch(context, list, i),
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  Text(list[i].name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w700)),
+                  Text(list[i].category,
+                      maxLines: 1,
+                      style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context)
+                              .colorScheme
+                              .onSurfaceVariant)),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -80,16 +152,31 @@ class HomeScreen extends StatelessWidget {
                 },
               ),
               const SizedBox(height: 8),
-              const Text('Start watching',
-                  style: TextStyle(
-                      fontSize: 26, height: 1.2, fontWeight: FontWeight.w800)),
-              const SizedBox(height: 18),
-              _Pill('Import playlist',
-                  primary: true,
-                  onTap: () => onOpenTab(5)),
+              ValueListenableBuilder(
+                valueListenable: recent,
+                builder: (context, r, _) => Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(r.isEmpty ? 'Start watching' : r.first.name,
+                        maxLines: 4,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 26,
+                            height: 1.2,
+                            fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 18),
+                    if (r.isNotEmpty) ...[
+                      _Pill('▶  Continue watching',
+                          primary: true, onTap: () => _watch(context, r, 0)),
+                      const SizedBox(height: 10),
+                    ],
+                  ],
+                ),
+              ),
+              _Pill('Import playlist', onTap: () => onOpenTab(5)),
               const SizedBox(height: 10),
               _Pill('Play a stream link',
-                  onTap: () => _later(context, 'Player আসবে Part 9-এ')),
+                  onTap: () => _streamLink(context)),
             ],
           ),
         ),
@@ -115,8 +202,23 @@ class HomeScreen extends StatelessWidget {
             Text('›', style: TextStyle(fontSize: 26, color: c.onSurface)),
           ]),
         ),
+        Glass(
+          onTap: () => Navigator.push(context,
+              MaterialPageRoute<void>(builder: (_) => const ShowsScreen())),
+          child: const Text('My Shows  ›'),
+        ),
+        Glass(
+          onTap: () => Navigator.push(context,
+              MaterialPageRoute<void>(builder: (_) => const WrappedScreen())),
+          child: const Text('My TV Wrapped  ›'),
+        ),
         const _Section('Recently watched'),
-        Glass(child: Text('Nothing watched yet.', style: muted)),
+        ValueListenableBuilder(
+          valueListenable: recent,
+          builder: (context, r, _) => r.isEmpty
+              ? Glass(child: Text('Nothing watched yet.', style: muted))
+              : _cards(context, r),
+        ),
         const _Section('My TV Wrapped'),
         Glass(
           onTap: () => _later(context, 'Wrapped আসবে Part 18-এ'),
@@ -130,9 +232,20 @@ class HomeScreen extends StatelessWidget {
         ValueListenableBuilder(
             valueListenable: favorites,
             builder: (_, f, __) => _Section('Favorites  ${f.length}')),
-        Glass(
-          child: Text('Live TV-তে ★ চেপে favorite যোগ করুন।',
-              style: muted.copyWith(fontSize: 16)),
+        ListenableBuilder(
+          listenable: Listenable.merge([favorites, library]),
+          builder: (context, _) {
+            final list = [
+              for (final ch in library.value?.channels ?? <Channel>[])
+                if (favorites.value.contains(ch.url)) ch
+            ];
+            return list.isEmpty
+                ? Glass(
+                    child: Text(
+                        'No favorites yet. Tap the star on any channel to add it here.',
+                        style: muted.copyWith(fontSize: 16)))
+                : _cards(context, list);
+          },
         ),
         const SizedBox(height: 10),
         Wrap(spacing: 10, runSpacing: 10, children: [

@@ -11,7 +11,123 @@ const accents = <String, List<Color>>{
   'teal': [Color(0xFF62DCD3), Color(0xFF0B807A)],
 };
 
-ThemeData onairTheme(Brightness b, String accent) {
+const styles = <String, String>{
+  'liquid': 'Liquid Glass',
+  'glass': 'Glassmorphism',
+  'mini': 'Minimalism',
+  'brut': 'Brutalism',
+  'clay': 'Clay',
+  'neo': 'Neomorphism',
+  'maxi': 'Maximalism',
+  'skeu': 'Skeuomorphism',
+  'spat': 'Spatial UI',
+};
+
+class StyleX extends ThemeExtension<StyleX> {
+  const StyleX(this.id);
+  final String id;
+  @override
+  StyleX copyWith({String? id}) => StyleX(id ?? this.id);
+  @override
+  StyleX lerp(StyleX? other, double t) => t < .5 ? this : (other ?? this);
+}
+
+String styleOf(BuildContext context) =>
+    Theme.of(context).extension<StyleX>()?.id ?? 'liquid';
+
+/// Card look for every style except Liquid Glass.
+BoxDecoration styleBox(BuildContext context, double radius) {
+  final c = Theme.of(context).colorScheme;
+  final dark = c.brightness == Brightness.dark;
+  final mono =
+      c.primary == accents['mono']![dark ? 0 : 1];
+  Color w(double a) => Colors.white.withValues(alpha: a);
+  Color k(double a) => Colors.black.withValues(alpha: a);
+  Color pick(int d, int l) => Color(dark ? d : l);
+  Color line(double a) => mono
+      ? (dark ? w(a) : k(a))
+      : c.primary.withValues(alpha: a + .12);
+  BoxShadow sh(Color color, double x, double y, double blur,
+          [double spread = 0]) =>
+      BoxShadow(
+          color: color,
+          offset: Offset(x, y),
+          blurRadius: blur,
+          spreadRadius: spread);
+  LinearGradient grad(List<Color> colors) => LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      colors: colors);
+  final r = BorderRadius.circular(radius);
+
+  switch (styleOf(context)) {
+    case 'glass':
+      return BoxDecoration(
+          borderRadius: r,
+          color: w(dark ? .07 : .55),
+          border: Border.all(color: w(dark ? .16 : .75)),
+          boxShadow: [sh(k(dark ? .5 : .2), 0, 8, 28, -10)]);
+    case 'mini':
+      return BoxDecoration(
+          borderRadius: r,
+          color: pick(0xFF111111, 0xFFFAF9F6),
+          border: Border.all(color: line(.13)));
+    case 'brut':
+      return BoxDecoration(
+          color: pick(0xFF101010, 0xFFFBFAF6),
+          border: Border.all(color: c.onSurface, width: 2),
+          boxShadow: [sh(c.onSurface, 3, 3, 0)]);
+    case 'clay':
+      return BoxDecoration(
+          borderRadius: BorderRadius.circular(22),
+          gradient: grad(dark
+              ? const [Color(0xFF303030), Color(0xFF1C1C1C)]
+              : const [Color(0xFFF7F5F0), Color(0xFFDFDCD5)]),
+          boxShadow: [sh(k(dark ? .65 : .28), 5, 7, 14, -4)]);
+    case 'neo':
+      return BoxDecoration(
+          borderRadius: r,
+          color: pick(0xFF1C1C1C, 0xFFE6E3DC),
+          border: Border.all(color: line(.08)),
+          boxShadow: [
+            sh(w(dark ? .05 : .9), -5, -5, 10),
+            sh(k(dark ? .7 : .18), 5, 5, 12),
+          ]);
+    case 'maxi':
+      return BoxDecoration(
+          borderRadius: BorderRadius.circular(14),
+          color: pick(0xFF141414, 0xFFF7F5F0),
+          border: Border.all(color: c.onSurface, width: 2),
+          boxShadow: [
+            sh(
+                mono
+                    ? (dark ? w(.28) : k(.32))
+                    : c.primary.withValues(alpha: .45),
+                5,
+                5,
+                0,
+                3),
+            sh(c.onSurface, 0, 0, 0, 3),
+            sh(c.surface, 0, 0, 0, 2),
+          ]);
+    case 'skeu':
+      return BoxDecoration(
+          borderRadius: BorderRadius.circular(14),
+          gradient: grad(dark
+              ? const [Color(0xFF3B3B3B), Color(0xFF252525), Color(0xFF1B1B1B)]
+              : const [Color(0xFFFCFBF8), Color(0xFFE6E3DC), Color(0xFFD6D3CB)]),
+          border: Border.all(color: dark ? Colors.black : k(.35)),
+          boxShadow: [sh(k(dark ? .6 : .25), 0, 4, 8)]);
+    default: // spat
+      return BoxDecoration(
+          borderRadius: r,
+          gradient: grad(dark ? [w(.15), w(.06)] : [w(.84), w(.5)]),
+          border: Border.all(color: w(dark ? .16 : .95)),
+          boxShadow: [sh(k(dark ? .6 : .22), 0, 18, 30, -12)]);
+  }
+}
+
+ThemeData onairTheme(Brightness b, String accent, String style) {
   final dark = b == Brightness.dark;
   final tx = dark ? const Color(0xFFF3F1EA) : const Color(0xFF131313);
   final bg = dark ? const Color(0xFF080808) : const Color(0xFFF2F0EB);
@@ -20,6 +136,7 @@ ThemeData onairTheme(Brightness b, String accent) {
     useMaterial3: true,
     brightness: b,
     scaffoldBackgroundColor: bg,
+    extensions: [StyleX(style)],
     colorScheme: ColorScheme.fromSeed(seedColor: ac, brightness: b).copyWith(
       primary: ac,
       surface: bg,
@@ -70,6 +187,23 @@ class _GlassState extends State<Glass> {
     final dark = c.brightness == Brightness.dark;
     final r = BorderRadius.circular(widget.radius);
     final tappable = widget.onTap != null;
+    if (styleOf(context) != 'liquid') {
+      return GestureDetector(
+        onTapDown: tappable ? _press : null,
+        onTapUp: tappable ? (_) => _release() : null,
+        onTapCancel: tappable ? _release : null,
+        onTap: widget.onTap,
+        child: AnimatedScale(
+          scale: _down ? 0.97 : 1,
+          duration: const Duration(milliseconds: 140),
+          child: Container(
+            decoration: styleBox(context, widget.radius),
+            padding: widget.padding,
+            child: widget.child,
+          ),
+        ),
+      );
+    }
     return GestureDetector(
       onTapDown: tappable ? _press : null,
       onTapUp: tappable ? (_) => _release() : null,

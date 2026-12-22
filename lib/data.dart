@@ -2,11 +2,13 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'bridge.dart';
 
 class Channel {
-  const Channel(this.name, this.url, this.group, this.category, this.logo);
-  final String name, url, group, category, logo;
+  const Channel(this.name, this.url, this.group, this.category, this.logo,
+      [this.country = '']);
+  final String name, url, group, category, logo, country;
 }
 
 class Library {
@@ -23,7 +25,52 @@ class Library {
 final library = ValueNotifier<Library?>(null);
 final libraryError = ValueNotifier<bool>(false);
 
+/// Recently watched channels, newest first.
+final recent = ValueNotifier<List<Channel>>([]);
+
+AppLifecycleListener? _resume;
+
+Future<void> loadRecent() async {
+  // Reload after the player closes: it also writes the history.
+  _resume ??= AppLifecycleListener(onResume: loadRecent);
+  try {
+    final s = await getPref('recent');
+    if (s == null) return;
+    final known = {
+      for (final c in library.value?.channels ?? <Channel>[]) c.url: c
+    };
+    recent.value = [
+      for (final m in jsonDecode(s) as List)
+        known[m['u']] ?? Channel(m['n'], m['u'], m['g'], m['c'], m['l'])
+    ];
+  } catch (e) {
+    debugPrint('History load failed: $e');
+  }
+}
+
+/// Opens the player and remembers the channel. Returns false when offline.
+Future<bool> playChannel(List<Channel> list, int i) async {
+  if (await netType() == 'Offline') return false;
+  // Only nearby channels are sent: Android limits the message size.
+  final from = i < 50 ? 0 : i - 50;
+  final near = list.sublist(from, (i + 51).clamp(0, list.length));
+  await play([for (final c in near) c.url], [for (final c in near) c.name],
+      i - from);
+  final ch = list[i];
+  recent.value = [ch, ...recent.value.where((c) => c.url != ch.url)]
+      .take(20)
+      .toList();
+  await setPref(
+      'recent',
+      jsonEncode([
+        for (final c in recent.value)
+          {'n': c.name, 'u': c.url, 'g': c.group, 'c': c.category, 'l': c.logo}
+      ]));
+  return true;
+}
+
 Future<void> loadLibrary() async {
+  loadRecent();
   libraryError.value = false;
   library.value = null;
   try {
@@ -67,6 +114,16 @@ List<Channel> _decode(Uint8List bytes) =>
 final _blocked = RegExp(
     r'xxx|mycam|\bmilf|porn|\badult|18\s*\+|\+\s*18|hentai|erotic|\bsex|\bjav|playboy|brazzers|redlight',
     caseSensitive: false);
+
+// tvg-id looks like "Name.bd@SD": the two letters are the country.
+final _country = RegExp(r'\.([a-zA-Z]{2})(?:@|$)');
+
+const _countryList =
+    'ae:UAE,af:Afghanistan,al:Albania,am:Armenia,ao:Angola,ar:Argentina,at:Austria,au:Australia,az:Azerbaijan,ba:Bosnia,bd:Bangladesh,be:Belgium,bg:Bulgaria,bh:Bahrain,bo:Bolivia,br:Brazil,by:Belarus,ca:Canada,cd:DR Congo,ch:Switzerland,ci:Ivory Coast,cl:Chile,cm:Cameroon,cn:China,co:Colombia,cr:Costa Rica,cu:Cuba,cy:Cyprus,cz:Czechia,de:Germany,dk:Denmark,do:Dominican Republic,dz:Algeria,ec:Ecuador,ee:Estonia,eg:Egypt,es:Spain,et:Ethiopia,fi:Finland,fr:France,ge:Georgia,gh:Ghana,gr:Greece,gt:Guatemala,hk:Hong Kong,hn:Honduras,hr:Croatia,ht:Haiti,hu:Hungary,id:Indonesia,ie:Ireland,il:Israel,in:India,iq:Iraq,ir:Iran,is:Iceland,it:Italy,jm:Jamaica,jo:Jordan,jp:Japan,ke:Kenya,kg:Kyrgyzstan,kh:Cambodia,kr:South Korea,kw:Kuwait,kz:Kazakhstan,la:Laos,lb:Lebanon,lk:Sri Lanka,lt:Lithuania,lu:Luxembourg,lv:Latvia,ly:Libya,ma:Morocco,md:Moldova,me:Montenegro,mk:North Macedonia,mm:Myanmar,mn:Mongolia,mt:Malta,mv:Maldives,mx:Mexico,my:Malaysia,mz:Mozambique,ng:Nigeria,ni:Nicaragua,nl:Netherlands,no:Norway,np:Nepal,nz:New Zealand,om:Oman,pa:Panama,pe:Peru,ph:Philippines,pk:Pakistan,pl:Poland,pr:Puerto Rico,ps:Palestine,pt:Portugal,py:Paraguay,qa:Qatar,ro:Romania,rs:Serbia,ru:Russia,rw:Rwanda,sa:Saudi Arabia,sd:Sudan,se:Sweden,sg:Singapore,si:Slovenia,sk:Slovakia,sn:Senegal,so:Somalia,sv:El Salvador,sy:Syria,th:Thailand,tj:Tajikistan,tm:Turkmenistan,tn:Tunisia,tr:Turkey,tt:Trinidad and Tobago,tw:Taiwan,tz:Tanzania,ua:Ukraine,ug:Uganda,uk:United Kingdom,us:United States,uy:Uruguay,uz:Uzbekistan,ve:Venezuela,vn:Vietnam,xk:Kosovo,ye:Yemen,za:South Africa,zm:Zambia,zw:Zimbabwe';
+final _countries = {
+  for (final e in _countryList.split(',')) e.split(':')[0]: e.split(':')[1]
+};
+String countryName(String code) => _countries[code] ?? code.toUpperCase();
 
 final _attr = RegExp(r'([\w-]+)="([^"]*)"');
 
@@ -119,7 +176,9 @@ List<Channel> parseM3u(String text) {
           group.toUpperCase() != 'XX' &&
           !_blocked.hasMatch('$name $group $line') &&
           seen.add(line)) {
-        out.add(Channel(name, line, group, categoryOf(group), a['tvg-logo'] ?? ''));
+        final code = _country.firstMatch(a['tvg-id'] ?? '')?[1] ?? '';
+        out.add(Channel(name, line, group, categoryOf(group), a['tvg-logo'] ?? '',
+            code.toLowerCase()));
       }
       info = null;
     }

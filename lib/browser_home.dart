@@ -123,7 +123,7 @@ class _BrowserHomeState extends State<BrowserHome> {
 
   @override
   Widget build(BuildContext context) => Theme(
-        data: onairTheme(Brightness.dark, 'mono'),
+        data: onairTheme(Brightness.dark, 'mono', 'liquid'),
         child: Builder(builder: (context) {
           final all = [..._fixed, ...mine];
           return Scaffold(
