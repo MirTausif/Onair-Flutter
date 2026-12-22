@@ -12,11 +12,31 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private var chat: Chat? = null
+    private var fileText: String? = null
+    private var fileResult: MethodChannel.Result? = null
+    private val saveRequest = 7301
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == Chat.REQUEST) chat?.onResult(data)
+        if (requestCode == saveRequest) {
+            val uri = data?.data
+            var saved = false
+            if (resultCode == RESULT_OK && uri != null) {
+                try {
+                    contentResolver.openOutputStream(uri)?.use {
+                        it.write((fileText ?: "").toByteArray())
+                        saved = true
+                    }
+                } catch (e: Exception) {
+                    saved = false
+                }
+            }
+            fileResult?.success(saved)
+            fileResult = null
+            fileText = null
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -46,6 +66,18 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "netType" -> result.success(netType())
+                    "storage" -> result.success(dataDir.walkTopDown().filter { it.isFile }.map { it.length() }.sum())
+                    "saveFile" -> {
+                        if (fileResult != null) result.success(false)
+                        else {
+                            fileText = call.argument<String>("value")
+                            fileResult = result
+                            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT)
+                                .addCategory(Intent.CATEGORY_OPENABLE)
+                                .setType("audio/x-mpegurl")
+                                .putExtra(Intent.EXTRA_TITLE, "Onair-merged.m3u"), saveRequest)
+                        }
+                    }
                     "browse" -> {
                         startActivity(Intent(this, BrowserActivity::class.java)
                             .putExtra("url", call.argument<String>("url")))

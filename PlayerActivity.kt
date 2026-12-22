@@ -50,6 +50,9 @@ class PlayerActivity : Activity() {
     private var last = -1
     private var ratio = 0f // 0 = the video's own shape
     private var heading: TextView? = null
+    private var booster: android.media.audiofx.LoudnessEnhancer? = null
+    private var stalls = 0 // times this channel stopped to buffer
+    private var wasReady = false
     private val sleeper = Handler(Looper.getMainLooper())
     private val sleep = Runnable { finish() }
 
@@ -72,10 +75,26 @@ class PlayerActivity : Activity() {
             .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http)))
             .build()
         player = p
+        if (settings.getString("boost", null) == "1") {
+            try {
+                val audio = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+                val session = audio.generateAudioSessionId()
+                p.audioSessionId = session
+                booster = android.media.audiofx.LoudnessEnhancer(session).apply {
+                    setTargetGain(800) // +8 dB
+                    enabled = true
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this, "এই ফোনে volume boost চালু হলো না", Toast.LENGTH_SHORT).show()
+            }
+        }
         settings.getString("referer", null)?.takeIf { it.startsWith("http") }?.let {
             http.setDefaultRequestProperties(mapOf("Referer" to it))
         }
-        settings.getString("quality", null)?.toIntOrNull()?.let {
+        val chosen = settings.getString("quality", null)?.toIntOrNull()
+        // Data saver never goes above 480p.
+        val limit = if (settings.getString("dataSaver", null) == "1") minOf(chosen ?: 480, 480) else chosen
+        limit?.let {
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                 .setMaxVideoSize(Int.MAX_VALUE, it).build()
         }
@@ -86,7 +105,14 @@ class PlayerActivity : Activity() {
         view.player = p
         playerView = view
         view.subtitleView?.apply {
-            val color = Color.parseColor(settings.getString("subColor", null) ?: "#FFFFFF")
+            fun faded(hex: String, alpha: Int): Int {
+                val base = Color.parseColor(hex)
+                return Color.argb(alpha, Color.red(base), Color.green(base), Color.blue(base))
+            }
+            val color = faded(settings.getString("subColor", null) ?: "#FFFFFF",
+                settings.getString("subAlpha", null)?.toIntOrNull() ?: 255)
+            val window = faded(settings.getString("subWin", null) ?: "#000000",
+                settings.getString("subWinA", null)?.toIntOrNull() ?: 0)
             val back = Color.argb(settings.getString("subBg", null)?.toIntOrNull() ?: 0, 0, 0, 0)
             val edge = when (settings.getString("subEdge", null)) {
                 "0" -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_NONE
@@ -94,7 +120,13 @@ class PlayerActivity : Activity() {
                 else -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
             }
             setApplyEmbeddedStyles(false)
-            setStyle(androidx.media3.ui.CaptionStyleCompat(color, back, Color.TRANSPARENT, edge, Color.BLACK, null))
+            setStyle(androidx.media3.ui.CaptionStyleCompat(color, back, window, edge, Color.BLACK,
+                when (settings.getString("subFont", null)) {
+                    "1" -> android.graphics.Typeface.SANS_SERIF
+                    "2" -> android.graphics.Typeface.SERIF
+                    "3" -> android.graphics.Typeface.MONOSPACE
+                    else -> null
+                }))
             setFractionalTextSize(androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION *
                 (settings.getString("subSize", null)?.toFloatOrNull() ?: 1f))
         }
@@ -239,12 +271,19 @@ class PlayerActivity : Activity() {
                 if (ratio > 0f) applyRatio(videoSize)
             }
 
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_BUFFERING && wasReady) stalls++
+                if (playbackState == Player.STATE_READY) wasReady = true
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 Toast.makeText(this@PlayerActivity, "চ্যানেলটি চলছে না: ${error.errorCodeName}", Toast.LENGTH_LONG).show()
             }
 
             override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) return
+                stalls = 0
+                wasReady = false
                 val now = p.currentMediaItemIndex
                 if (now != current) {
                     last = current
@@ -351,7 +390,19 @@ class PlayerActivity : Activity() {
         val p = player ?: return
         val v = p.videoFormat
         val a = p.audioFormat
+        val buffer = p.totalBufferedDuration / 1000
+        val speed = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.getSingletonInstance(this).bitrateEstimate
+        val dropped = p.videoDecoderCounters?.droppedBufferCount ?: 0
+        // Health is a simple estimate from what the player can measure.
+        var score = 100 - minOf(30, stalls * 10) - minOf(20, dropped / 10)
+        score -= if (buffer < 2) 30 else if (buffer < 5) 10 else 0
+        if (v != null && v.bitrate > 0 && speed < v.bitrate * 1.2) score -= 20
+        score = score.coerceIn(0, 100)
+        val word = if (score >= 85) "Excellent" else if (score >= 65) "Good" else "Weak"
         val lines = listOf(
+            "Stream health (estimate): $word $score/100",
+            "Stopped to buffer: $stalls",
+            "Network speed (estimate): ${speed / 1000} kbps",
             "Video size: " + if (v != null && v.width > 0) "${v.width}×${v.height}" else "Not reported",
             "Frame rate: " + if (v != null && v.frameRate > 0) "${v.frameRate} fps" else "Not reported",
             "Video codec: " + (v?.codecs ?: "Not reported"),
@@ -437,6 +488,8 @@ class PlayerActivity : Activity() {
 
     override fun onDestroy() {
         sleeper.removeCallbacks(sleep)
+        booster?.release()
+        booster = null
         player?.release()
         player = null
         super.onDestroy()
