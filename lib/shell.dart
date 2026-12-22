@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'home.dart';
 import 'icons.dart';
 import 'live.dart';
+import 'show.dart';
+import 'sports.dart';
 import 'theme.dart';
 
 class Shell extends StatefulWidget {
@@ -25,6 +27,7 @@ class Shell extends StatefulWidget {
 
 class _ShellState extends State<Shell> {
   int tab = 0;
+  final visited = <int>{0};
 
   @override
   Widget build(BuildContext context) {
@@ -33,8 +36,8 @@ class _ShellState extends State<Shell> {
     final pages = [
       HomeScreen(onOpenTab: (i) => setState(() => tab = i)),
       const LiveScreen(),
-      const _Soon('Show', 'Part 12-এ তৈরি হবে'),
-      const _Soon('Sports', 'Coming soon'),
+      const ShowScreen(),
+      const SportsScreen(),
       const _Soon('Gaming Arena', 'পরের একটি Part-এ তৈরি হবে'),
       _settings(c),
     ];
@@ -50,7 +53,11 @@ class _ShellState extends State<Shell> {
         child: Scaffold(
           extendBody: true,
           body: _Background(
-            child: IndexedStack(index: tab, children: pages),
+            child: IndexedStack(index: tab, children: [
+              // A tab is built (and loads data) only after it is first opened.
+              for (var i = 0; i < pages.length; i++)
+                (visited..add(tab)).contains(i) ? pages[i] : const SizedBox(),
+            ]),
           ),
           bottomNavigationBar:
               _NavBar(index: tab, onTap: (i) => setState(() => tab = i)),

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'bridge.dart';
+import 'browser_home.dart';
 import 'data.dart';
 import 'icons.dart';
 import 'search.dart';
@@ -44,7 +45,8 @@ class HomeScreen extends StatelessWidget {
           const SizedBox(width: 6),
           _RoundButton(globeIcon(),
               label: 'Web',
-              onTap: () => _later(context, 'Browser আসবে Part 15-এ')),
+              onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const BrowserHome()))),
           const SizedBox(width: 10),
           _RoundButton(chatIcon(),
               label: 'Community chat',
@@ -91,7 +93,7 @@ class HomeScreen extends StatelessWidget {
         ),
         const SizedBox(height: 8),
         Glass(
-          onTap: () => _later(context, 'YouTube আসবে Part 14-এ'),
+          onTap: () => browse('https://m.youtube.com'),
           padding: const EdgeInsets.all(16),
           child: Row(children: [
             const _YouTubeLogo(),
@@ -100,10 +102,10 @@ class HomeScreen extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('YouTube Enhanced',
+                  const Text('YouTube',
                       style: TextStyle(
                           fontSize: 17, fontWeight: FontWeight.w700)),
-                  Text('Watch, search & subscribe — ad-free',
+                  Text('Watch, search & subscribe',
                       style: muted.copyWith(fontSize: 12.5)),
                 ],
               ),

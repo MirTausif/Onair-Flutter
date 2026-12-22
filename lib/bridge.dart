@@ -26,6 +26,9 @@ Future<void> toggleFavorite(String url) async {
 Future<String> netType() async =>
     await _ch.invokeMethod<String>('netType') ?? 'Offline';
 
+/// Opens the in-app browser.
+Future<void> browse(String url) => _ch.invokeMethod('browse', {'url': url});
+
 /// Opens the native player; next/previous move through this list.
 Future<void> play(List<String> urls, List<String> names, int index) =>
     _ch.invokeMethod('play', {'urls': urls, 'names': names, 'index': index});
