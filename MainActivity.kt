@@ -23,6 +23,15 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "netType" -> result.success(netType())
+                    "browse" -> {
+                        startActivity(Intent(this, BrowserActivity::class.java)
+                            .putExtra("url", call.argument<String>("url")))
+                        result.success(null)
+                    }
+                    "downloads" -> {
+                        startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS))
+                        result.success(null)
+                    }
                     "play" -> {
                         startActivity(Intent(this, PlayerActivity::class.java)
                             .putStringArrayListExtra("urls", ArrayList(call.argument<List<String>>("urls")!!))
