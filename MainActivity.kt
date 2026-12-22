@@ -39,6 +39,7 @@ class MainActivity : FlutterActivity() {
                     "chatRename" -> { c.rename(call.argument<String>("value")!!); result.success(null) }
                     "chatDelete" -> { c.delete(call.argument<String>("value")!!); result.success(null) }
                     "update" -> c.latest(result)
+                    "shows" -> c.shows(result)
                     "openLink" -> {
                         val link = android.net.Uri.parse(call.argument<String>("value"))
                         if (link.scheme == "https") startActivity(Intent(Intent.ACTION_VIEW, link))

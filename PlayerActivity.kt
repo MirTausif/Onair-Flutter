@@ -3,6 +3,20 @@ package com.onair.tv
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.PictureInPictureParams
+import android.content.Context
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import android.graphics.drawable.GradientDrawable
+import android.view.TextureView
+import android.widget.TextView
+import androidx.media3.common.VideoSize
+import android.os.Handler
+import android.os.Looper
+import android.widget.HorizontalScrollView
+import org.json.JSONArray
+import org.json.JSONObject
 import android.content.res.Configuration
 import android.os.Build
 import android.view.Gravity
@@ -30,7 +44,14 @@ import androidx.media3.ui.PlayerView
 class PlayerActivity : Activity() {
     private var player: ExoPlayer? = null
     private var playerView: PlayerView? = null
-    private var bar: LinearLayout? = null
+    private var bar: View? = null
+    private var locked = false
+    private var current = 0
+    private var last = -1
+    private var ratio = 0f // 0 = the video's own shape
+    private var heading: TextView? = null
+    private val sleeper = Handler(Looper.getMainLooper())
+    private val sleep = Runnable { finish() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -41,35 +62,83 @@ class PlayerActivity : Activity() {
             finish()
             return
         }
+        val settings = getSharedPreferences("onair", Context.MODE_PRIVATE)
+        val agent = settings.getString("userAgent", null)?.takeIf { it.isNotBlank() }
+            ?: "Mozilla/5.0 (Linux; Android 13) Chrome/120 Mobile Safari/537.36"
         val http = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Linux; Android 13) Chrome/120 Mobile Safari/537.36")
+            .setUserAgent(agent)
             .setAllowCrossProtocolRedirects(true)
         val p = ExoPlayer.Builder(this)
             .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http)))
             .build()
         player = p
-        val view = PlayerView(this)
+        settings.getString("referer", null)?.takeIf { it.startsWith("http") }?.let {
+            http.setDefaultRequestProperties(mapOf("Referer" to it))
+        }
+        settings.getString("quality", null)?.toIntOrNull()?.let {
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setMaxVideoSize(Int.MAX_VALUE, it).build()
+        }
+        val view = layoutInflater.inflate(R.layout.player_view, null) as PlayerView
         view.setShowNextButton(true)
         view.setShowPreviousButton(true)
         view.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
         view.player = p
         playerView = view
+        view.subtitleView?.apply {
+            val color = Color.parseColor(settings.getString("subColor", null) ?: "#FFFFFF")
+            val back = Color.argb(settings.getString("subBg", null)?.toIntOrNull() ?: 0, 0, 0, 0)
+            val edge = when (settings.getString("subEdge", null)) {
+                "0" -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_NONE
+                "1" -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE
+                else -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+            }
+            setApplyEmbeddedStyles(false)
+            setStyle(androidx.media3.ui.CaptionStyleCompat(color, back, Color.TRANSPARENT, edge, Color.BLACK, null))
+            setFractionalTextSize(androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION *
+                (settings.getString("subSize", null)?.toFloatOrNull() ?: 1f))
+        }
+        val start = settings.getString("aspect", null)?.toIntOrNull() ?: 0
+        view.resizeMode = when (start) {
+            1 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+            2 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+        }
+        ratio = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9).getOrElse(start) { 0f }
         val row = LinearLayout(this)
         bar = row
         fun button(text: String, action: () -> Unit) {
-            row.addView(Button(this).apply {
-                this.text = text
-                setOnClickListener { action() }
+            row.addView(glass(text, action), LinearLayout.LayoutParams(-2, -2).apply {
+                setMargins(dp(4), dp(4), dp(4), dp(4))
             })
         }
         button("Quality") { pick(C.TRACK_TYPE_VIDEO, "Quality", "Auto") }
         button("Audio") { pick(C.TRACK_TYPE_AUDIO, "Audio", "Auto") }
         button("Subtitle") { pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") }
         button("Aspect") {
-            view.resizeMode = when (view.resizeMode) {
-                AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+            val labels = listOf("Original / Fit", "Stretch", "Crop to fill", "1:1", "4:3", "16:9", "21:9")
+            val ratios = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9)
+            choose("Aspect ratio", labels) {
+                view.resizeMode = when (it) {
+                    1 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                    2 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                }
+                ratio = ratios[it]
+                applyRatio(p.videoSize)
+            }
+        }
+        button("Mute") {
+            p.volume = if (p.volume > 0f) 0f else 1f
+            toast(if (p.volume > 0f) "Sound on" else "Muted")
+        }
+        button("Mirror") {
+            val surface = view.videoSurfaceView ?: return@button
+            surface.scaleX = -surface.scaleX
+        }
+        button("Enhance") {
+            choose("Quality enhancer (colour and contrast)", listOf("Off", "Low", "Medium", "High")) {
+                enhance(it)
             }
         }
         if (Build.VERSION.SDK_INT >= 26) button("PiP") {
@@ -79,17 +148,112 @@ class PlayerActivity : Activity() {
                 Toast.makeText(this, "এই ফোনে PiP চালু করা যায়নি", Toast.LENGTH_SHORT).show()
             }
         }
+        val night = View(this).apply {
+            setBackgroundColor(Color.argb(140, 0, 0, 0))
+            visibility = View.GONE
+        }
+        val scroll = HorizontalScrollView(this).apply { addView(row) }
+        // Glass top bar: back, channel name, then the buttons.
+        val name = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            maxLines = 1
+            setPadding(dp(12), 0, dp(12), 0)
+            text = names.getOrNull(intent.getIntExtra("index", 0)) ?: ""
+        }
+        heading = name
+        val head = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(glass("‹") { finish() })
+            addView(name)
+        }
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), 0)
+            addView(head)
+            addView(scroll)
+        }
+        bar = top
+        // While locked this layer takes every touch; only Unlock works.
+        val shield = FrameLayout(this).apply {
+            isClickable = true
+            visibility = View.GONE
+        }
+        shield.addView(Button(this).apply {
+            text = "Unlock"
+            setOnClickListener {
+                locked = false
+                shield.visibility = View.GONE
+                view.useController = true
+                view.showController()
+            }
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+
+        button("Last channel") {
+            if (last >= 0 && last < p.mediaItemCount) p.seekToDefaultPosition(last)
+            else toast("আগের কোনো channel নেই")
+        }
+        button("Speed") {
+            if (p.isCurrentMediaItemLive) toast("Live stream-এ speed বদলানো যায় না")
+            else {
+                val speeds = floatArrayOf(0.5f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
+                choose("Playback speed", speeds.map { "${it}x" }) { p.setPlaybackSpeed(speeds[it]) }
+            }
+        }
+        button("Sleep") {
+            val minutes = intArrayOf(0, 15, 30, 60, 90)
+            choose("Sleep timer", minutes.map { if (it == 0) "Off" else "$it minutes" }) {
+                sleeper.removeCallbacks(sleep)
+                if (minutes[it] > 0) sleeper.postDelayed(sleep, minutes[it] * 60_000L)
+            }
+        }
+        button("Night") {
+            night.visibility = if (night.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+        button("Repeat") {
+            val on = p.repeatMode != Player.REPEAT_MODE_ONE
+            p.repeatMode = if (on) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+            toast(if (on) "Repeat on" else "Repeat off")
+        }
+        button("Lock") {
+            locked = true
+            view.useController = false
+            top.visibility = View.GONE
+            shield.visibility = View.VISIBLE
+        }
+        button("Info") { info() }
+
         val root = FrameLayout(this)
         root.addView(view)
-        root.addView(row, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        root.addView(night)
+        root.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        root.addView(shield)
         setContentView(root)
-        view.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { row.visibility = it })
+        view.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener {
+            top.visibility = if (locked) View.GONE else it
+        })
+        current = intent.getIntExtra("index", 0)
         p.addListener(object : Player.Listener {
+            // PlayerView resets the shape for every new video size.
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (ratio > 0f) applyRatio(videoSize)
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 Toast.makeText(this@PlayerActivity, "চ্যানেলটি চলছে না: ${error.errorCodeName}", Toast.LENGTH_LONG).show()
             }
 
             override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) return
+                val now = p.currentMediaItemIndex
+                if (now != current) {
+                    last = current
+                    current = now
+                }
+                if (now in urls.indices) {
+                    remember(urls[now], names[now])
+                    heading?.text = names[now]
+                }
                 Toast.makeText(this@PlayerActivity, item?.mediaMetadata?.title ?: "", Toast.LENGTH_SHORT).show()
                 // A track chosen for one channel does not apply to the next.
                 p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().clearOverrides().build()
@@ -103,6 +267,124 @@ class PlayerActivity : Activity() {
         }, intent.getIntExtra("index", 0), 0L)
         p.prepare()
         p.playWhenReady = true
+
+        // My TV Wrapped: every 10 s of real playback is saved per day and channel.
+        val uid = android.os.Process.myUid()
+        var seen = android.net.TrafficStats.getUidRxBytes(uid)
+        sleeper.postDelayed(object : Runnable {
+            override fun run() {
+                if (player == null) return
+                val total = android.net.TrafficStats.getUidRxBytes(uid)
+                val used = (total - seen).coerceAtLeast(0L)
+                seen = total
+                if (p.isPlaying) {
+                    val name = p.currentMediaItem?.mediaMetadata?.title?.toString() ?: "Unknown"
+                    val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+                    val all = try {
+                        org.json.JSONObject(settings.getString("wrapped", null) ?: "{}")
+                    } catch (e: org.json.JSONException) { org.json.JSONObject() }
+                    val today = all.optJSONObject(day) ?: org.json.JSONObject()
+                    val old = today.optJSONArray(name)
+                    today.put(name, org.json.JSONArray()
+                        .put((old?.optLong(0) ?: 0L) + 10L)
+                        .put((old?.optLong(1) ?: 0L) + used))
+                    all.put(day, today)
+                    settings.edit().putString("wrapped", all.toString()).apply()
+                }
+                sleeper.postDelayed(this, 10000L)
+            }
+        }, 10000L)
+    }
+
+    private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
+
+    /** Translucent pill with a bright rim, matching the app's glass look. */
+    private fun glass(label: String, action: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(Color.WHITE)
+        minWidth = dp(48)
+        minimumWidth = dp(48)
+        setPadding(dp(14), 0, dp(14), 0)
+        background = GradientDrawable().apply {
+            cornerRadius = dp(24).toFloat()
+            setColor(Color.argb(110, 20, 20, 24))
+            setStroke(dp(1), Color.argb(120, 232, 236, 255))
+        }
+        setOnClickListener { action() }
+    }
+
+    private fun applyRatio(size: VideoSize) {
+        val frame = playerView?.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame) ?: return
+        val own = if (size.height > 0) size.width * size.pixelWidthHeightRatio / size.height else 0f
+        frame.setAspectRatio(if (ratio > 0f) ratio else own)
+    }
+
+    private fun enhance(level: Int) {
+        val surface = playerView?.videoSurfaceView as? TextureView ?: return
+        if (level == 0) {
+            surface.setLayerPaint(null)
+        } else {
+            val contrast = 1f + 0.06f * level
+            val shift = 128f * (1f - contrast)
+            val matrix = ColorMatrix().apply { setSaturation(1f + 0.12f * level) }
+            matrix.postConcat(ColorMatrix(floatArrayOf(
+                contrast, 0f, 0f, 0f, shift,
+                0f, contrast, 0f, 0f, shift,
+                0f, 0f, contrast, 0f, shift,
+                0f, 0f, 0f, 1f, 0f)))
+            surface.setLayerPaint(Paint().apply { colorFilter = ColorMatrixColorFilter(matrix) })
+        }
+        surface.invalidate()
+    }
+
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+
+    private fun choose(title: String, labels: List<String>, picked: (Int) -> Unit) {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(title)
+            .setItems(labels.toTypedArray()) { _, n -> picked(n) }
+            .show()
+    }
+
+    private fun info() {
+        val p = player ?: return
+        val v = p.videoFormat
+        val a = p.audioFormat
+        val lines = listOf(
+            "Video size: " + if (v != null && v.width > 0) "${v.width}×${v.height}" else "Not reported",
+            "Frame rate: " + if (v != null && v.frameRate > 0) "${v.frameRate} fps" else "Not reported",
+            "Video codec: " + (v?.codecs ?: "Not reported"),
+            "Audio codec: " + (a?.codecs ?: "Not reported"),
+            "Bitrate: " + if (v != null && v.bitrate > 0) "${v.bitrate / 1000} kbps" else "Not reported",
+            "Buffer ahead: ${p.totalBufferedDuration / 1000} s",
+            "Dropped frames: ${p.videoDecoderCounters?.droppedBufferCount ?: 0}")
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Stream info")
+            .setMessage(lines.joinToString("\n"))
+            .show()
+    }
+
+    /** Keeps "Recently watched" right when the channel is changed inside the player. */
+    private fun remember(url: String, name: String) {
+        val prefs = getSharedPreferences("onair", Context.MODE_PRIVATE)
+        val old = try {
+            JSONArray(prefs.getString("recent", null) ?: "[]")
+        } catch (e: org.json.JSONException) {
+            JSONArray()
+        }
+        var item = JSONObject().put("n", name).put("u", url).put("g", "").put("c", "").put("l", "")
+        val rest = mutableListOf<JSONObject>()
+        for (i in 0 until old.length()) {
+            val o = old.getJSONObject(i)
+            if (o.optString("u") == url) item = o else rest.add(o)
+        }
+        prefs.edit().putString("recent", JSONArray(listOf(item) + rest.take(19)).toString()).apply()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (locked) toast("আগে Unlock করুন") else finish()
     }
 
     /** Lists only the tracks this stream really has. */
@@ -148,10 +430,13 @@ class PlayerActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
-        player?.pause()
+        val screenOff = !(getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive
+        val keep = getSharedPreferences("onair", Context.MODE_PRIVATE).getString("background", null) == "1"
+        if (!(keep && screenOff)) player?.pause()
     }
 
     override fun onDestroy() {
+        sleeper.removeCallbacks(sleep)
         player?.release()
         player = null
         super.onDestroy()

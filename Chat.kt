@@ -123,6 +123,17 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
     }
 
     /** Reads the same update record the old app publishes. */
+    fun shows(result: MethodChannel.Result) {
+        init()
+        db.collection("ownerShows").get()
+            .addOnSuccessListener { snap ->
+                result.success(snap.documents.map { d ->
+                    d.data.orEmpty().filterValues { it is String || it is Boolean || it is Number }
+                })
+            }
+            .addOnFailureListener { result.error("shows", it.message, null) }
+    }
+
     fun latest(result: MethodChannel.Result) {
         init()
         val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
