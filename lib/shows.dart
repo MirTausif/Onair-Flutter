@@ -66,7 +66,9 @@ class _ShowsState extends State<ShowsScreen> {
             '${m['t']}'.toLowerCase().contains(query))
         .toList();
     return Scaffold(
-      appBar: AppBar(title: const Text('My Shows')),
+      appBar: AppBar(title: const Text('My Shows'), actions: [
+        IconButton(icon: const Icon(Icons.add), onPressed: () => _edit()),
+      ]),
       body: error != null
           ? Center(
               child: TextButton(onPressed: _load, child: Text('$error\nRetry')))
@@ -115,12 +117,66 @@ class _ShowsState extends State<ShowsScreen> {
                                 padding:
                                     const EdgeInsets.fromLTRB(14, 0, 14, 24),
                                 itemCount: shown.length,
-                                itemBuilder: (_, i) => _tile(
-                                    shown[i], list.indexOf(shown[i]) + 1),
+                                itemBuilder: (_, i) => GestureDetector(
+                                    onLongPress: () => _edit(shown[i]),
+                                    child: _tile(shown[i],
+                                        list.indexOf(shown[i]) + 1)),
                               ),
                   ),
                 ]),
     );
+  }
+
+  Future<void> _write(String method, Map m) async {
+    try {
+      await const MethodChannel('onair').invokeMethod(method, m);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('Save হলো না')));
+      }
+    }
+    if (mounted) await _load();
+  }
+
+  Future<void> _edit([Map? m]) async {
+    final name = TextEditingController(text: '${m?['t'] ?? ''}');
+    final rating = TextEditingController(text: '${m?['r'] ?? ''}');
+    final action = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text(m == null ? 'Add show' : 'Edit show'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(
+              controller: name,
+              decoration: const InputDecoration(hintText: 'Name')),
+          TextField(
+              controller: rating,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(hintText: 'Rating 0-10')),
+        ]),
+        actions: [
+          if (m != null)
+            TextButton(
+                onPressed: () => Navigator.pop(c, 'delete'),
+                child: const Text('Delete')),
+          FilledButton(
+              onPressed: () => Navigator.pop(c, 'save'),
+              child: const Text('Save')),
+        ],
+      ),
+    );
+    if (action == 'delete') await _write('showDelete', {'id': m!['id']});
+    if (action != 'save' || name.text.trim().isEmpty) return;
+    final r = double.tryParse(rating.text.trim());
+    await _write('showSave', {
+      'id': m?['id'] ?? 's${DateTime.now().millisecondsSinceEpoch}',
+      't': name.text.trim(),
+      if (r != null) 'r': r.clamp(0, 10),
+      // A new rating moves the show to its own tier again.
+      if (r != m?['r']) 'tv': -1,
+      'u': DateTime.now().millisecondsSinceEpoch,
+    });
   }
 
   Widget _chip(String label, bool selected, VoidCallback pick) => Padding(
@@ -167,6 +223,15 @@ class _ShowsState extends State<ShowsScreen> {
       if (m['r'] is num) groups[_tierOf(m)].add(m);
     }
     final waiting = shown.where((m) => m['r'] is! num).toList();
+    Widget target(int i, Widget child) => DragTarget<Map>(
+          onAcceptWithDetails: (d) => _write('showSave', {
+            'id': d.data['id'],
+            'tv': i,
+            if (d.data['r'] is! num) 'r': _tiers[i].$2,
+            'u': DateTime.now().millisecondsSinceEpoch,
+          }),
+          builder: (_, __, ___) => child,
+        );
     Widget row(String name, Color color, List<Map> items) => Padding(
           padding: const EdgeInsets.only(bottom: 10),
           child: Glass(
@@ -188,9 +253,7 @@ class _ShowsState extends State<ShowsScreen> {
               Expanded(
                 child: Wrap(spacing: 6, runSpacing: 6, children: [
                   for (final m in items)
-                    Tooltip(
-                        message: '${m['t'] ?? ''}',
-                        child: _poster(m, 48, 70)),
+                    LongPressDraggable<Map>(data: m, feedback: _poster(m, 48, 70), childWhenDragging: Opacity(opacity: .3, child: _poster(m, 48, 70)), child: _poster(m, 48, 70)),
                 ]),
               ),
             ]),
@@ -201,7 +264,7 @@ class _ShowsState extends State<ShowsScreen> {
       children: [
         if (filter != 'wait')
           for (var i = 0; i < _tiers.length; i++)
-            row(_tiers[i].$1, _tiers[i].$3, groups[i]),
+            target(i, row(_tiers[i].$1, _tiers[i].$3, groups[i])),
         if (waiting.isNotEmpty) row('Wait', Colors.grey, waiting),
       ],
     );

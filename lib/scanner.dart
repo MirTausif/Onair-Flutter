@@ -107,17 +107,60 @@ class _ScannerState extends State<ScannerSettings> {
     });
   }
 
-  void _dead() {
-    final names = [
+  Future<void> _dead() async {
+    final gone = await removedChannels();
+    var dead = [
       for (final c in library.value?.channels ?? <Channel>[])
-        if (scanStatus.value[c.url] == false) c.name
+        if (scanStatus.value[c.url] == false) c
     ];
-    showModalBottomSheet<void>(
+    if (!mounted) return;
+    Future<void> apply() async {
+      await setPref('removed', jsonEncode(gone.toList()));
+      await loadLibrary();
+    }
+
+    await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
-      builder: (_) => ListView.builder(
-        itemCount: names.length,
-        itemBuilder: (_, i) => ListTile(title: Text(names[i])),
+      builder: (_) => StatefulBuilder(
+        builder: (_, set) => Column(children: [
+          Wrap(spacing: 8, children: [
+            TextButton(
+                onPressed: dead.isEmpty
+                    ? null
+                    : () {
+                        set(() {
+                          gone.addAll(dead.map((c) => c.url));
+                          dead = [];
+                        });
+                        apply();
+                      },
+                child: const Text('Remove all dead')),
+            TextButton(
+                onPressed: gone.isEmpty
+                    ? null
+                    : () {
+                        set(gone.clear);
+                        apply();
+                      },
+                child: Text('Restore removed (${gone.length})')),
+          ]),
+          Expanded(
+            child: ListView.builder(
+              itemCount: dead.length,
+              itemBuilder: (_, i) => ListTile(
+                title: Text(dead[i].name),
+                trailing: IconButton(
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: () {
+                    set(() => gone.add(dead.removeAt(i).url));
+                    apply();
+                  },
+                ),
+              ),
+            ),
+          ),
+        ]),
       ),
     );
   }
@@ -161,7 +204,7 @@ class _ScannerState extends State<ScannerSettings> {
                     onPressed: running ? () => _stop = true : null,
                     child: const Text('Stop')),
                 TextButton(
-                    onPressed: dead == 0 ? null : _dead,
+                    onPressed: _dead,
                     child: Text('Dead channels ($dead)')),
                 TextButton(
                     onPressed: dead == 0 || running

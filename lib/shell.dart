@@ -1,3 +1,4 @@
+import 'i18n.dart';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -119,12 +120,19 @@ class _Background extends StatelessWidget {
       child: glow(
         const Alignment(-1, -1),
         mono
-            ? const Color(0xFF5A73C8).withValues(alpha: dark ? .16 : .10)
-            : c.primary.withValues(alpha: .12),
+            ? const Color(0xFF5A73C8).withValues(alpha: dark ? .24 : .16)
+            : c.primary.withValues(alpha: dark ? .22 : .16),
         glow(
           const Alignment(1, .9),
           const Color(0xFF8A5AC8).withValues(alpha: dark ? .09 : .06),
-          SizedBox.expand(child: child),
+          styleOf(context) == 'liquid'
+              ? glow(
+                  const Alignment(.56, -.28),
+                  (mono ? const Color(0xFF62DCD3) : c.primary)
+                      .withValues(alpha: dark ? .13 : .10),
+                  SizedBox.expand(child: child),
+                )
+              : SizedBox.expand(child: child),
         ),
       ),
     );
@@ -183,7 +191,7 @@ class _NavBar extends StatelessWidget {
                         for (var i = 0; i < _labels.length; i++)
                           Expanded(
                             child: _NavButton(
-                              label: _labels[i],
+                              label: tr(_labels[i]),
                               path: _paths[i],
                               filled: i == 4,
                               active: i == index,
@@ -280,6 +288,45 @@ class _Capsule extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final style = styleOf(context);
+    final c = Theme.of(context).colorScheme;
+    if (style != 'liquid') {
+      final white = Colors.white;
+      final black = Colors.black;
+      final tint = c.primary.withValues(alpha: dark ? .16 : .14);
+      return DecoratedBox(
+        decoration: switch (style) {
+          'brut' => BoxDecoration(color: c.primary),
+          'maxi' => BoxDecoration(
+              color: c.primary, borderRadius: BorderRadius.circular(12)),
+          'spat' => BoxDecoration(
+              color: dark
+                  ? white.withValues(alpha: .2)
+                  : black.withValues(alpha: .07),
+              borderRadius: BorderRadius.circular(28),
+              border: Border.all(color: white.withValues(alpha: .45)),
+              boxShadow: [
+                BoxShadow(
+                    color: black.withValues(alpha: dark ? .6 : .3),
+                    blurRadius: 18,
+                    offset: const Offset(0, 8),
+                    spreadRadius: -8)
+              ]),
+          _ => BoxDecoration(
+              color: tint,
+              borderRadius: BorderRadius.circular(switch (style) {
+                'mini' => 10,
+                'skeu' => 12,
+                'clay' => 22,
+                'neo' => 18,
+                _ => 26,
+              }),
+              border: style == 'skeu'
+                  ? Border.all(color: black.withValues(alpha: .35))
+                  : null),
+        },
+      );
+    }
     return CustomPaint(
       foregroundPainter: const GlassEdge(26),
       child: DecoratedBox(
@@ -340,7 +387,11 @@ class _NavButtonState extends State<_NavButton> {
   @override
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
-    final color = widget.active ? c.onSurface : c.onSurfaceVariant;
+    // Brutalism and Maximalism use a solid tab, so its icon is inverted.
+    final solidTab = const ['brut', 'maxi'].contains(styleOf(context));
+    final color = widget.active
+        ? (solidTab ? c.onPrimary : c.onSurface)
+        : c.onSurfaceVariant;
     return Semantics(
       button: true,
       selected: widget.active,

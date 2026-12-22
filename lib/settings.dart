@@ -1,3 +1,5 @@
+import 'i18n.dart';
+import 'epg.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'bridge.dart';
@@ -123,15 +125,29 @@ class _SettingsState extends State<SettingsScreen> {
     return ListView(
       padding: EdgeInsets.fromLTRB(14, p.top + 16, 14, p.bottom + 16),
       children: [
-        const Text('Settings',
+        Text(tr('Settings'),
             style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
-        _head('Playlist'),
+        DropdownButton<String>(
+          isExpanded: true,
+          value: language.value,
+          items: [
+            for (final e in languageNames.entries)
+              DropdownMenuItem(value: e.key, child: Text(e.value))
+          ],
+          onChanged: (v) {
+            language.value = v!;
+            setPref('lang', v);
+          },
+        ),
+        _head(tr('Playlist')),
         const PlaylistSettings(),
-        _head('Player'),
+        _head(tr('Player')),
         const PlayerSettings(),
-        _head('Channel scanner'),
+        _head(tr('Channel scanner')),
         const ScannerSettings(),
-        _head('Subtitles'),
+        _head(tr('Program guide (EPG)')),
+        const EpgSettings(),
+        _head(tr('Subtitles')),
         const SizedBox(height: 4),
         Glass(
           onTap: () => showModalBottomSheet<void>(

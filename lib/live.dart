@@ -1,17 +1,44 @@
 import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'data.dart';
+import 'dart:convert';
+import 'epg.dart';
 import 'playlists.dart';
 import 'theme.dart';
 import 'scanner.dart';
 
 final gridLayout = ValueNotifier(true);
 final dataSaver = ValueNotifier(false);
+final catNames = ValueNotifier<Map<String, String>>({});
+String catName(String key) => catNames.value[key] ?? key;
+
+// The playlist has no language field, so it is estimated from the country.
+const _languageCountries = {
+  'Bangla': ['bd'],
+  'Hindi': ['in'],
+  'English': ['us', 'uk', 'au', 'nz', 'ie', 'ca'],
+  'Arabic': ['ae', 'sa', 'eg', 'iq', 'jo', 'kw', 'lb', 'ly', 'ma', 'om', 'qa', 'sy', 'ye', 'dz', 'tn', 'sd', 'bh', 'ps'],
+  'Spanish': ['es', 'mx', 'ar', 'co', 'cl', 'pe', 've', 'ec', 'do', 'bo', 'uy', 'py', 'cr', 'gt', 'hn', 'ni', 'pa', 'sv', 'cu'],
+  'French': ['fr', 'sn', 'ci', 'cm'],
+  'German': ['de', 'at'],
+  'Russian': ['ru', 'by', 'kz'],
+  'Turkish': ['tr'],
+  'Urdu': ['pk'],
+  'Chinese': ['cn', 'tw', 'hk'],
+  'Japanese': ['jp'],
+  'Korean': ['kr'],
+  'Portuguese': ['pt', 'br'],
+};
 
 /// Reads the saved "Channel layout" and "Data saver" settings.
 Future<void> loadViewPrefs() async {
   gridLayout.value = await getPref('layout') != 'list';
   dataSaver.value = await getPref('dataSaver') == '1';
+  try {
+    catNames.value = Map<String, String>.from(
+        jsonDecode(await getPref('catNames') ?? '{}'));
+  } catch (_) {}
+  await loadGuide();
 }
 
 const _icons = {
@@ -44,7 +71,31 @@ class _LiveScreenState extends State<LiveScreen> {
   final search = TextEditingController();
   bool showCategories = false, favOnly = false;
   bool get grid => gridLayout.value;
-  String? category, country;
+  String? category, country, language;
+
+  Future<void> _renameCategory(String key) async {
+    final text = TextEditingController(text: catName(key));
+    final name = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Rename category'),
+        content: TextField(controller: text),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(c, key),
+              child: const Text('Reset')),
+          FilledButton(
+              onPressed: () => Navigator.pop(c, text.text.trim()),
+              child: const Text('Save')),
+        ],
+      ),
+    );
+    if (name == null || name.isEmpty) return;
+    final next = {...catNames.value, key: name};
+    if (name == key) next.remove(key);
+    catNames.value = next;
+    await setPref('catNames', jsonEncode(next));
+  }
 
   @override
   void initState() {
@@ -74,7 +125,9 @@ class _LiveScreenState extends State<LiveScreen> {
           scanStatus,
           hideDead,
           gridLayout,
-          dataSaver
+          dataSaver,
+          catNames,
+          guide
         ]),
         builder: (context, _) {
           final lib = library.value;
@@ -95,6 +148,10 @@ class _LiveScreenState extends State<LiveScreen> {
           }
           if (country != null) {
             list = list.where((c) => c.country == country).toList();
+          }
+          if (language != null) {
+            final codes = _languageCountries[language]!;
+            list = list.where((c) => codes.contains(c.country)).toList();
           }
           if (q.isNotEmpty) {
             list = list.where((c) => c.name.toLowerCase().contains(q)).toList();
@@ -126,7 +183,7 @@ class _LiveScreenState extends State<LiveScreen> {
                 const SizedBox(width: 6),
                 OutlinedButton(
                   onPressed: () => _filter(lib),
-                  child: Text(country == null ? 'Filter' : 'Filter •'),
+                  child: Text(country == null && language == null ? 'Filter' : 'Filter •'),
                 ),
                 const IconButton(
                   tooltip: 'Refresh',
@@ -156,7 +213,7 @@ class _LiveScreenState extends State<LiveScreen> {
                   }),
                 ),
                 ChoiceChip(
-                  label: Text(category ?? 'Categories'),
+                  label: Text(category == null ? 'Categories' : catName(category!)),
                   selected: showCategories || category != null,
                   onSelected: (_) => setState(() {
                     showCategories = true;
@@ -227,10 +284,25 @@ class _LiveScreenState extends State<LiveScreen> {
                       style: TextStyle(
                           fontSize: 18, fontWeight: FontWeight.w700))),
               OutlinedButton(
-                  onPressed: () => Navigator.pop(sheet, ''),
+                  onPressed: () {
+                    language = null;
+                    Navigator.pop(sheet, '');
+                  },
                   child: const Text('Clear')),
             ]),
-            const SizedBox(height: 8),
+            DropdownButton<String>(
+              isExpanded: true,
+              hint: const Text('Language'),
+              value: language,
+              items: [
+                for (final l in _languageCountries.keys)
+                  DropdownMenuItem(value: l, child: Text(l))
+              ],
+              onChanged: (v) {
+                language = v;
+                Navigator.pop(sheet, '');
+              },
+            ),
             TextField(
               decoration: const InputDecoration(
                   hintText: 'Search country', isDense: true),
@@ -268,6 +340,7 @@ class _LiveScreenState extends State<LiveScreen> {
         children: [
           for (final e in lib.categories.entries)
             _Card(
+              onLongPress: () => _renameCategory(e.key),
               onTap: () => setState(() {
                 category = e.key;
                 showCategories = false;
@@ -278,7 +351,7 @@ class _LiveScreenState extends State<LiveScreen> {
                 children: [
                   Icon(_icons[e.key] ?? Icons.more_horiz),
                   const SizedBox(height: 6),
-                  Text(e.key,
+                  Text(catName(e.key),
                       maxLines: 1,
                       style: const TextStyle(
                           fontSize: 17, fontWeight: FontWeight.w700)),
@@ -320,7 +393,8 @@ class _LiveScreenState extends State<LiveScreen> {
                   Row(children: [_Logo(ch), const Spacer(), star]),
                   const Spacer(),
                   name,
-                  Text(ch.category, maxLines: 1),
+                  Text(nowTitle(ch.name) ?? catName(ch.category),
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
                 ])
               : Row(children: [
                   _Logo(ch),
@@ -328,7 +402,7 @@ class _LiveScreenState extends State<LiveScreen> {
                   Expanded(child: name),
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 80),
-                    child: Text(ch.category,
+                    child: Text(nowTitle(ch.name) ?? catName(ch.category),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 12)),
@@ -343,13 +417,16 @@ class _LiveScreenState extends State<LiveScreen> {
 
 /// Same glass as the other cards; no blur, so long lists stay smooth.
 class _Card extends StatelessWidget {
-  const _Card({required this.child, required this.onTap, this.ok});
+  const _Card({required this.child, required this.onTap, this.ok, this.onLongPress});
+  final VoidCallback? onLongPress;
   final bool? ok;
   final Widget child;
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) => Glass(
+  Widget build(BuildContext context) => GestureDetector(
+      onLongPress: onLongPress,
+      child: Glass(
         radius: 22,
         padding: const EdgeInsets.all(12),
         onTap: onTap,
@@ -364,7 +441,7 @@ class _Card extends StatelessWidget {
                   color: ok! ? Colors.greenAccent : Colors.redAccent),
             ),
         ]),
-      );
+      ));
 }
 
 class _Logo extends StatelessWidget {

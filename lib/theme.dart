@@ -1,3 +1,4 @@
+import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 
 /// Old app accent colors: [dark mode, light mode]
@@ -83,7 +84,7 @@ BoxDecoration styleBox(BuildContext context, double radius) {
       return BoxDecoration(
           color: pick(0xFF101010, 0xFFFBFAF6),
           border: Border.all(color: c.onSurface, width: 2),
-          boxShadow: [sh(c.onSurface, 3, 3, 0)]);
+          boxShadow: [sh(c.onSurface, 6, 6, 0)]);
     case 'clay':
       return BoxDecoration(
           borderRadius: BorderRadius.circular(22),
@@ -127,7 +128,7 @@ BoxDecoration styleBox(BuildContext context, double radius) {
           boxShadow: [sh(k(dark ? .6 : .25), 0, 4, 8)]);
     default: // spat
       return BoxDecoration(
-          borderRadius: r,
+          borderRadius: BorderRadius.circular(radius > 30 ? 36 : 24),
           gradient: grad(dark ? [w(.15), w(.06)] : [w(.84), w(.5)]),
           border: Border.all(color: w(dark ? .16 : .95)),
           boxShadow: [sh(k(dark ? .6 : .22), 0, 18, 30, -12)]);
@@ -170,13 +171,33 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
       s.contains(WidgetState.selected) ? yes : no;
   final fill = WidgetStateProperty.resolveWith((s) => sel(s, ac, ink));
   final label = WidgetStateColor.resolveWith((s) => sel(s, on, tx));
-  const pill = StadiumBorder();
+  final radius = switch (style) {
+    'brut' => 0.0,
+    'mini' => 10.0,
+    'skeu' => 12.0,
+    'maxi' => 14.0,
+    'neo' => 18.0,
+    'clay' => 22.0,
+    _ => 30.0,
+  };
+  final thick = style == 'brut' || style == 'maxi';
+  final edge = thick ? tx : rim;
+  final width = thick ? 2.0 : 1.0;
+  final raised = switch (style) {
+    'clay' || 'neo' || 'skeu' => 4.0,
+    'brut' || 'maxi' => 2.0,
+    _ => 0.0,
+  };
+  final OutlinedBorder pill = radius == 30
+      ? const StadiumBorder()
+      : RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius));
   OutlineInputBorder field(Color color) => OutlineInputBorder(
-      borderRadius: BorderRadius.circular(30),
-      borderSide: BorderSide(color: color));
+      borderRadius: BorderRadius.circular(radius),
+      borderSide: BorderSide(color: color, width: width));
   final button = ButtonStyle(
     shape: const WidgetStatePropertyAll(pill),
-    side: WidgetStatePropertyAll(BorderSide(color: rim)),
+    side: WidgetStatePropertyAll(BorderSide(color: edge, width: width)),
+    elevation: WidgetStatePropertyAll(raised),
   );
   return ThemeData(
     useMaterial3: true,
@@ -184,6 +205,11 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
     scaffoldBackgroundColor: bg,
     extensions: [StyleX(style, graphics.value)],
     colorScheme: scheme,
+    dialogTheme: DialogThemeData(
+        backgroundColor: solid,
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(radius),
+            side: BorderSide(color: edge, width: width))),
     appBarTheme: AppBarTheme(
         backgroundColor: bg,
         surfaceTintColor: Colors.transparent,
@@ -191,15 +217,17 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
     chipTheme: ChipThemeData(
       color: fill,
       shape: pill,
-      side: BorderSide(color: rim),
+      side: BorderSide(color: edge, width: width),
       showCheckmark: false,
       labelStyle: TextStyle(color: label, fontWeight: FontWeight.w600),
     ),
     segmentedButtonTheme: SegmentedButtonThemeData(
         style: button.copyWith(
             backgroundColor: fill, foregroundColor: label)),
-    filledButtonTheme: const FilledButtonThemeData(
-        style: ButtonStyle(shape: WidgetStatePropertyAll(pill))),
+    filledButtonTheme: FilledButtonThemeData(
+        style: ButtonStyle(
+            shape: WidgetStatePropertyAll(pill),
+            elevation: WidgetStatePropertyAll(raised))),
     outlinedButtonTheme: OutlinedButtonThemeData(style: button),
     textButtonTheme: TextButtonThemeData(style: button),
     switchTheme: SwitchThemeData(
@@ -213,8 +241,8 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
       fillColor: ink,
       contentPadding:
           const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-      border: field(rim),
-      enabledBorder: field(rim),
+      border: field(edge),
+      enabledBorder: field(edge),
       focusedBorder: field(ac),
     ),
     snackBarTheme: SnackBarThemeData(
@@ -222,15 +250,15 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
       backgroundColor: solid,
       contentTextStyle: TextStyle(color: tx),
       shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(22),
-          side: BorderSide(color: rim)),
+          borderRadius: BorderRadius.circular(radius.clamp(0, 22).toDouble()),
+          side: BorderSide(color: edge, width: width)),
     ),
     bottomSheetTheme: BottomSheetThemeData(
       backgroundColor: solid,
       shape: RoundedRectangleBorder(
           borderRadius:
-              const BorderRadius.vertical(top: Radius.circular(30)),
-          side: BorderSide(color: rim)),
+              BorderRadius.vertical(top: Radius.circular(radius)),
+          side: BorderSide(color: edge, width: width)),
     ),
   );
 }
@@ -344,11 +372,16 @@ class _GlassState extends State<Glass> {
         child: AnimatedScale(
           scale: _down ? 0.97 : 1,
           duration: const Duration(milliseconds: 140),
-          child: Container(
-            decoration: styleBox(context, widget.radius),
-            padding: widget.padding,
-            child: widget.child,
-          ),
+          child: _frost(
+              Container(
+                decoration: styleBox(context, widget.radius),
+                padding: widget.padding,
+                child: widget.child,
+              ),
+              BorderRadius.circular(
+                  styleOf(context) == 'spat' ? 24 : widget.radius),
+              dark,
+              on: const ['glass', 'spat'].contains(styleOf(context))),
         ),
       );
     }
@@ -361,7 +394,7 @@ class _GlassState extends State<Glass> {
         scale: _down ? 0.97 : 1,
         duration: const Duration(milliseconds: 140),
         curve: Curves.easeOut,
-        child: CustomPaint(
+        child: _frost(CustomPaint(
           // Lite draws no rim or shine.
           foregroundPainter:
               gfxOf(context) == 'lite' ? null : GlassEdge(widget.radius),
@@ -390,7 +423,26 @@ class _GlassState extends State<Glass> {
               child: widget.child,
             ),
           ),
-        ),
+        ), r, dark),
+      ),
+    );
+  }
+
+  /// Real blur behind the card (High only, it costs the most).
+  Widget _frost(Widget body, BorderRadius r, bool dark, {bool on = true}) {
+    if (!on || gfxOf(context) != 'high') return body;
+    return DecoratedBox(
+      decoration: BoxDecoration(borderRadius: r, boxShadow: [
+        BoxShadow(
+            color: Colors.black.withValues(alpha: dark ? .45 : .18),
+            blurRadius: 22,
+            offset: const Offset(0, 10),
+            blurStyle: BlurStyle.outer),
+      ]),
+      child: ClipRRect(
+        borderRadius: r,
+        child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16), child: body),
       ),
     );
   }

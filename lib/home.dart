@@ -1,3 +1,5 @@
+import 'ai.dart';
+import 'youtube.dart';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'bridge.dart';
@@ -182,8 +184,15 @@ class HomeScreen extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: () => Navigator.push(
+              context, MaterialPageRoute(builder: (_) => const AiScreen())),
+          icon: const Icon(Icons.auto_awesome),
+          label: const Text('Onair AI'),
+        ),
         Glass(
-          onTap: () => browse('https://m.youtube.com'),
+          onTap: () => Navigator.push(context,
+              MaterialPageRoute(builder: (_) => const YouTubeScreen())),
           padding: const EdgeInsets.all(16),
           child: Row(children: [
             const _YouTubeLogo(),

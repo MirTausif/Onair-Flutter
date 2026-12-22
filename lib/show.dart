@@ -397,7 +397,8 @@ class _Details extends StatefulWidget {
 class _DetailsState extends State<_Details> {
   late final Future<dynamic> data = getJson(
       Uri.https('api.themoviedb.org',
-          '/3/${widget.item['kind']}/${widget.item['id']}'),
+          '/3/${widget.item['kind']}/${widget.item['id']}',
+          {'append_to_response': 'credits,watch/providers'}),
       token: widget.token);
 
   @override
@@ -420,7 +421,22 @@ class _DetailsState extends State<_Details> {
           future: data,
           builder: (_, s) {
             if (!s.hasData) return const SizedBox();
+            final cast = (s.data['credits']?['cast'] ?? const []) as List;
+            // Legal streaming platforms in Bangladesh, from TMDB/JustWatch.
+            final here = s.data['watch/providers']?['results']?['BD'];
+            final apps = (here?['flatrate'] ?? const []) as List;
             return Column(children: [
+              if (apps.isNotEmpty) const Text('Where to watch (JustWatch)'),
+              Wrap(spacing: 8, children: [
+                for (final a in apps)
+                  Image.network('https://image.tmdb.org/t/p/w92${a['logo_path']}',
+                      width: 44,
+                      errorBuilder: (_, __, ___) => Text('${a['provider_name']}')),
+              ]),
+              for (final p in cast.take(10))
+                ListTile(
+                    title: Text('${p['name']}'),
+                    subtitle: Text('${p['character'] ?? ''}')),
               for (final season in (s.data['seasons'] ?? const []) as List)
                 ListTile(
                     title: Text('${season['name']}'),

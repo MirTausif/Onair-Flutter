@@ -1,3 +1,4 @@
+import 'i18n.dart';
 import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'data.dart';
@@ -35,6 +36,7 @@ class _OnairAppState extends State<OnairApp> {
     final a = await getPref('accent');
     final s = await getPref('style');
     final g = await getPref('gfx');
+    await loadLanguage();
     graphics.value = g == 'balanced' || g == 'lite' ? g! : 'high';
     if (!mounted) return;
     setState(() {
@@ -47,6 +49,8 @@ class _OnairAppState extends State<OnairApp> {
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder(
+      valueListenable: language,
+      builder: (_, __, ___) => ValueListenableBuilder(
       valueListenable: graphics,
       builder: (_, __, ___) => MaterialApp(
       title: 'Onair',
@@ -70,6 +74,7 @@ class _OnairAppState extends State<OnairApp> {
           setState(() => accent = a);
           setPref('accent', a);
         },
+      ),
       ),
       ),
     );

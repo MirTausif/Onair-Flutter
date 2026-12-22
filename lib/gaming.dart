@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
-import 'bridge.dart';
+import 'channel.dart';
 import 'theme.dart';
 
 const _base = 'https://onair-sport-live.tausif01729.workers.dev/kick';
@@ -41,6 +41,7 @@ class _GamingState extends State<GamingScreen> {
   @override
   void initState() {
     super.initState();
+    loadFollows();
     _load();
     _get('/popular').then((j) {
       if (mounted) {
@@ -82,12 +83,17 @@ class _GamingState extends State<GamingScreen> {
           errorBuilder: (_, __, ___) => Icon(fallback))
       : Icon(fallback);
 
+  void _channel(String slug) => Navigator.push(
+      context,
+      MaterialPageRoute(
+          builder: (_) => ChannelPage(slug: slug, fetch: _get)));
+
   Widget _stream(Map s) => Padding(
         padding: const EdgeInsets.only(bottom: 12),
         child: Glass(
           radius: 22,
           padding: const EdgeInsets.all(10),
-          onTap: () => browse('${s['player']}'),
+          onTap: () => _channel('${s['slug']}'),
           child:
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             ClipRRect(
@@ -126,6 +132,11 @@ class _GamingState extends State<GamingScreen> {
         children: [
           TextField(
             onChanged: (v) => setState(() => find = v.trim().toLowerCase()),
+            // Keyboard "search" opens the channel with exactly this name.
+            textInputAction: TextInputAction.search,
+            onSubmitted: (v) {
+              if (v.trim().isNotEmpty) _channel(v.trim());
+            },
             decoration: const InputDecoration(
                 hintText: 'Search Gaming Arena',
                 prefixIcon: Icon(Icons.search),
@@ -146,6 +157,14 @@ class _GamingState extends State<GamingScreen> {
                 },
               ),
           ]),
+          ValueListenableBuilder<List<String>>(
+            valueListenable: follows,
+            builder: (_, f, __) => Wrap(spacing: 8, children: [
+              for (final slug in f)
+                ActionChip(
+                    label: Text('★ $slug'), onPressed: () => _channel(slug)),
+            ]),
+          ),
           if (categories.isNotEmpty) ...[
             const SizedBox(height: 8),
             const Text('Popular Categories',

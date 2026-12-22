@@ -104,6 +104,8 @@ Future<void> loadLibrary() async {
     }
     // Nothing ticked, or nothing could be loaded: use the built-in list.
     if (merged.isEmpty) add(await _builtInChannels());
+    final gone = await removedChannels();
+    merged.removeWhere((c) => gone.contains(c.url));
     library.value = Library(merged);
   } catch (e) {
     debugPrint('Playlist load failed: $e');
@@ -111,7 +113,22 @@ Future<void> loadLibrary() async {
   }
 }
 
+Future<Set<String>> removedChannels() async {
+  try {
+    return Set<String>.from(jsonDecode(await getPref('removed') ?? '[]'));
+  } catch (_) {
+    return {};
+  }
+}
+
 Future<List<Channel>> fetchPlaylist(String url) async {
+  if (url.startsWith('file:')) {
+    final text = utf8.decode(await File(url.substring(5)).readAsBytes(),
+        allowMalformed: true);
+    final list = await compute(parseM3u, text);
+    if (list.isEmpty) throw const FormatException('No channels');
+    return list;
+  }
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
   try {
     final res = await (await client.getUrl(Uri.parse(url))).close();

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'bridge.dart';
+import 'subtitle_preview.dart';
 import 'theme.dart';
 
 /// PlayerActivity.kt reads the same keys.
@@ -49,16 +50,17 @@ class _SubtitleState extends State<SubtitleSettings> {
     final edge = _value('subEdge');
     return Container(
       width: double.infinity,
-      height: 120,
+      height: 180,
       alignment: Alignment.bottomCenter,
       padding: const EdgeInsets.all(10),
       margin: const EdgeInsets.only(bottom: 10),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(16),
-        gradient: const LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [Color(0xFF3A4A6B), Color(0xFF1D2A22)]),
+        image: DecorationImage(
+            fit: BoxFit.cover,
+            image: MemoryImage(Theme.of(context).brightness == Brightness.dark
+                ? darkPreview
+                : lightPreview)),
       ),
       child: FittedBox(
         fit: BoxFit.scaleDown,
