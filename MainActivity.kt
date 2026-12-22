@@ -11,15 +11,37 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    private var chat: Chat? = null
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == Chat.REQUEST) chat?.onResult(data)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val prefs = getSharedPreferences("onair", Context.MODE_PRIVATE)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "onair")
-            .setMethodCallHandler { call, result ->
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "onair")
+        val c = Chat(this, channel).also { chat = it }
+        channel.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "get" -> result.success(prefs.getString(call.argument<String>("key"), null))
                     "set" -> {
                         prefs.edit().putString(call.argument<String>("key"), call.argument<String>("value")).apply()
+                        result.success(null)
+                    }
+                    "chatStart" -> { c.init(); c.start(); result.success(null) }
+                    "chatStop" -> { c.stop(); result.success(null) }
+                    "chatSignIn" -> { c.signIn(); result.success(null) }
+                    "chatSignOut" -> { c.signOut(); result.success(null) }
+                    "chatSend" -> { c.send(call.argument<String>("value")!!); result.success(null) }
+                    "chatRename" -> { c.rename(call.argument<String>("value")!!); result.success(null) }
+                    "chatDelete" -> { c.delete(call.argument<String>("value")!!); result.success(null) }
+                    "update" -> c.latest(result)
+                    "openLink" -> {
+                        val link = android.net.Uri.parse(call.argument<String>("value"))
+                        if (link.scheme == "https") startActivity(Intent(Intent.ACTION_VIEW, link))
                         result.success(null)
                     }
                     "netType" -> result.success(netType())
