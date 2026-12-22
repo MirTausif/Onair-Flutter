@@ -42,6 +42,9 @@ jobs:
           echo '}' >> android/app/build.gradle.kts
           sed -i -E 's/minSdk *= *flutter\.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts
           cp Chat.kt android/app/src/main/kotlin/com/onair/tv/
+          # Player layout: TextureView is needed for mirror and enhancer.
+          mkdir -p android/app/src/main/res/layout
+          printf '%s\n' '<androidx.media3.ui.PlayerView xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto" android:layout_width="match_parent" android:layout_height="match_parent" app:surface_type="texture_view"/>' > android/app/src/main/res/layout/player_view.xml
           cp PlayerActivity.kt android/app/src/main/kotlin/com/onair/tv/
           # Kotlin bridge.
           cp MainActivity.kt android/app/src/main/kotlin/com/onair/tv/MainActivity.kt
