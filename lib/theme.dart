@@ -139,19 +139,160 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
   final tx = dark ? const Color(0xFFF3F1EA) : const Color(0xFF131313);
   final bg = dark ? const Color(0xFF080808) : const Color(0xFFF2F0EB);
   final ac = accents[accent]![dark ? 0 : 1];
+  final ink = tx.withValues(alpha: dark ? .07 : .05);
+  final rim = tx.withValues(alpha: .18);
+  final on = dark ? const Color(0xFF111111) : Colors.white;
+  final solid = dark ? const Color(0xFF17171A) : const Color(0xFFFAF9F6);
+  // Every container colour is set here, so no olive seed tint is left.
+  final scheme = ColorScheme.fromSeed(seedColor: ac, brightness: b).copyWith(
+    primary: ac,
+    onPrimary: on,
+    primaryContainer: ac,
+    onPrimaryContainer: on,
+    secondary: ac,
+    onSecondary: on,
+    secondaryContainer: ac,
+    onSecondaryContainer: on,
+    tertiary: ac,
+    surface: bg,
+    surfaceTint: Colors.transparent,
+    surfaceContainerLowest: bg,
+    surfaceContainerLow: solid,
+    surfaceContainer: solid,
+    surfaceContainerHigh: solid,
+    surfaceContainerHighest: solid,
+    onSurface: tx,
+    onSurfaceVariant: dark ? const Color(0xFFA29F97) : const Color(0xFF6B6860),
+    outline: rim,
+    outlineVariant: rim,
+  );
+  Color sel(Set<WidgetState> s, Color yes, Color no) =>
+      s.contains(WidgetState.selected) ? yes : no;
+  final fill = WidgetStateProperty.resolveWith((s) => sel(s, ac, ink));
+  final label = WidgetStateColor.resolveWith((s) => sel(s, on, tx));
+  const pill = StadiumBorder();
+  OutlineInputBorder field(Color color) => OutlineInputBorder(
+      borderRadius: BorderRadius.circular(30),
+      borderSide: BorderSide(color: color));
+  final button = ButtonStyle(
+    shape: const WidgetStatePropertyAll(pill),
+    side: WidgetStatePropertyAll(BorderSide(color: rim)),
+  );
   return ThemeData(
     useMaterial3: true,
     brightness: b,
     scaffoldBackgroundColor: bg,
     extensions: [StyleX(style, graphics.value)],
-    colorScheme: ColorScheme.fromSeed(seedColor: ac, brightness: b).copyWith(
-      primary: ac,
-      surface: bg,
-      onSurface: tx,
-      onSurfaceVariant: dark ? const Color(0xFFA29F97) : const Color(0xFF6B6860),
-      outline: dark ? const Color(0x21FFFFFF) : const Color(0x1F000000),
+    colorScheme: scheme,
+    appBarTheme: AppBarTheme(
+        backgroundColor: bg,
+        surfaceTintColor: Colors.transparent,
+        scrolledUnderElevation: 0),
+    chipTheme: ChipThemeData(
+      color: fill,
+      shape: pill,
+      side: BorderSide(color: rim),
+      showCheckmark: false,
+      labelStyle: TextStyle(color: label, fontWeight: FontWeight.w600),
+    ),
+    segmentedButtonTheme: SegmentedButtonThemeData(
+        style: button.copyWith(
+            backgroundColor: fill, foregroundColor: label)),
+    filledButtonTheme: const FilledButtonThemeData(
+        style: ButtonStyle(shape: WidgetStatePropertyAll(pill))),
+    outlinedButtonTheme: OutlinedButtonThemeData(style: button),
+    textButtonTheme: TextButtonThemeData(style: button),
+    switchTheme: SwitchThemeData(
+      trackColor: fill,
+      thumbColor:
+          WidgetStateProperty.resolveWith((s) => sel(s, on, tx)),
+      trackOutlineColor: WidgetStatePropertyAll(rim),
+    ),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: ink,
+      contentPadding:
+          const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+      border: field(rim),
+      enabledBorder: field(rim),
+      focusedBorder: field(ac),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: solid,
+      contentTextStyle: TextStyle(color: tx),
+      shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(22),
+          side: BorderSide(color: rim)),
+    ),
+    bottomSheetTheme: BottomSheetThemeData(
+      backgroundColor: solid,
+      shape: RoundedRectangleBorder(
+          borderRadius:
+              const BorderRadius.vertical(top: Radius.circular(30)),
+          side: BorderSide(color: rim)),
     ),
   );
+}
+
+/// Pill button that opens a menu from the bottom, like the old app.
+class Pick<T> extends StatelessWidget {
+  const Pick(
+      {super.key,
+      required this.value,
+      required this.items,
+      required this.onChanged,
+      this.title = ''});
+  final T value;
+  final Map<T, String> items;
+  final ValueChanged<T> onChanged;
+  final String title;
+
+  Future<void> _open(BuildContext context) async {
+    final picked = await showModalBottomSheet<T>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheet) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.all(14),
+          children: [
+            if (title.isNotEmpty)
+              Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                  child: Text(title)),
+            for (final e in items.entries)
+              ListTile(
+                shape: const StadiumBorder(),
+                selected: e.key == value,
+                selectedTileColor: Theme.of(sheet)
+                    .colorScheme
+                    .onSurface
+                    .withValues(alpha: .09),
+                title: Text(e.value),
+                trailing: e.key == value ? const Icon(Icons.check) : null,
+                onTap: () => Navigator.pop(sheet, e.key),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (picked != null && picked != value) onChanged(picked);
+  }
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: OutlinedButton(
+          onPressed: () => _open(context),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Text(items[value] ?? '$value'),
+            const SizedBox(width: 6),
+            const Icon(Icons.expand_more, size: 18),
+          ]),
+        ),
+      );
 }
 
 /// Liquid glass card. The light starts exactly where you touch.

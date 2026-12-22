@@ -58,17 +58,7 @@ class _PlayerSettingsState extends State<PlayerSettings> {
           ValueChanged<String> changed) =>
       Row(children: [
         Expanded(child: Text(label)),
-        DropdownButton<String>(
-          value: value,
-          underline: const SizedBox(),
-          items: [
-            for (final e in items.entries)
-              DropdownMenuItem(value: e.key, child: Text(e.value)),
-          ],
-          onChanged: (v) {
-            if (v != null) changed(v);
-          },
-        ),
+        Pick<String>(title: label, value: value, items: items, onChanged: changed),
       ]);
 
   Widget _field(String key, String label, TextEditingController c) => TextField(
@@ -79,7 +69,7 @@ class _PlayerSettingsState extends State<PlayerSettings> {
       );
 
   @override
-  Widget build(BuildContext context) => Glass(
+  Widget build(BuildContext context) => Padding(padding: EdgeInsets.zero, 
         child: Column(children: [
           _pick('Default aspect', aspects, aspect, (v) {
             setState(() => aspect = v);

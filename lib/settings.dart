@@ -112,6 +112,9 @@ class _SettingsState extends State<SettingsScreen> {
                 color: Theme.of(context).colorScheme.onSurfaceVariant)),
       );
 
+  Widget _row(String label, Widget control) =>
+      Row(children: [Expanded(child: Text(label)), control]);
+
   @override
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
@@ -129,87 +132,90 @@ class _SettingsState extends State<SettingsScreen> {
         _head('Channel scanner'),
         const ScannerSettings(),
         _head('Subtitles'),
-        const SubtitleSettings(),
-        _head('Appearance'),
+        const SizedBox(height: 4),
         Glass(
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            SegmentedButton<ThemeMode>(
-              showSelectedIcon: false,
-              segments: const [
-                ButtonSegment(value: ThemeMode.system, label: Text('System')),
-                ButtonSegment(value: ThemeMode.dark, label: Text('Dark')),
-                ButtonSegment(value: ThemeMode.light, label: Text('Light')),
-              ],
-              selected: {widget.mode},
-              onSelectionChanged: (s) => widget.onMode(s.first),
-            ),
-            const SizedBox(height: 8),
-            Row(children: [
-              const Expanded(child: Text('Graphics')),
-              DropdownButton<String>(
-                value: graphics.value,
-                items: const [
-                  DropdownMenuItem(value: 'high', child: Text('High')),
-                  DropdownMenuItem(value: 'balanced', child: Text('Balanced')),
-                  DropdownMenuItem(value: 'lite', child: Text('Lite')),
-                ],
-                onChanged: (v) {
-                  graphics.value = v!;
-                  setPref('gfx', v);
-                },
+          onTap: () => showModalBottomSheet<void>(
+            context: context,
+            isScrollControlled: true,
+            useSafeArea: true,
+            builder: (sheet) => SafeArea(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(16),
+                child: Column(children: [
+                  Row(children: [
+                    const Expanded(
+                        child: Text('Subtitles',
+                            style: TextStyle(
+                                fontSize: 20, fontWeight: FontWeight.w800))),
+                    IconButton(
+                        onPressed: () => Navigator.pop(sheet),
+                        icon: const Icon(Icons.close)),
+                  ]),
+                  const SubtitleSettings(),
+                ]),
               ),
-            ]),
-            const SizedBox(height: 16),
-            Wrap(spacing: 8, runSpacing: 8, children: [
-              for (final e in styles.entries)
-                ChoiceChip(
-                  label: Text(e.value),
-                  selected: widget.style == e.key,
-                  onSelected: (_) => widget.onStyle(e.key),
-                ),
-            ]),
-            const SizedBox(height: 16),
-            Wrap(spacing: 12, runSpacing: 12, children: [
-              for (final e in accents.entries)
-                Semantics(
-                  button: true,
-                  label: e.key,
-                  selected: widget.accent == e.key,
-                  child: GestureDetector(
-                    onTap: () => widget.onAccent(e.key),
-                    child: CircleAvatar(
-                      radius: 20,
-                      backgroundColor: widget.accent == e.key
-                          ? c.onSurface
-                          : Colors.transparent,
-                      child: CircleAvatar(
-                          radius: 16,
-                          backgroundColor: e.value[dark ? 0 : 1]),
-                    ),
-                  ),
-                ),
-            ]),
+            ),
+          ),
+          child: const Row(children: [
+            Expanded(child: Text('Subtitle style')),
+            Icon(Icons.chevron_right),
           ]),
         ),
+        _head('Appearance'),
+        _row(
+            'Theme',
+            Pick<ThemeMode>(
+                title: 'Theme',
+                value: widget.mode,
+                items: const {
+                  ThemeMode.system: 'System',
+                  ThemeMode.dark: 'Dark',
+                  ThemeMode.light: 'Light',
+                },
+                onChanged: widget.onMode)),
+        _row(
+            'Style',
+            Pick<String>(
+                title: 'Style',
+                value: widget.style,
+                items: styles,
+                onChanged: widget.onStyle)),
+        _row(
+            'Color theme',
+            Pick<String>(
+                title: 'Color theme',
+                value: widget.accent,
+                items: {
+                  for (final k in accents.keys)
+                    k: k[0].toUpperCase() + k.substring(1)
+                },
+                onChanged: widget.onAccent)),
+        _row(
+            'Graphics',
+            Pick<String>(
+                title: 'Graphics',
+                value: graphics.value,
+                items: const {
+                  'high': 'High',
+                  'balanced': 'Balanced',
+                  'lite': 'Lite'
+                },
+                onChanged: (v) {
+                  graphics.value = v;
+                  setPref('gfx', v);
+                })),
         _head('Channels'),
-        Glass(
+        Padding(
+          padding: EdgeInsets.zero,
           child: ListenableBuilder(
             listenable: Listenable.merge([gridLayout, dataSaver]),
             builder: (_, __) => Column(children: [
               Row(children: [
                 const Expanded(child: Text('Channel layout')),
-                DropdownButton<bool>(
-                  value: gridLayout.value,
-                  items: const [
-                    DropdownMenuItem(value: true, child: Text('Grid')),
-                    DropdownMenuItem(value: false, child: Text('List')),
-                  ],
-                  onChanged: (v) {
-                    gridLayout.value = v!;
+                Pick<bool>(title: 'Channel layout', value: gridLayout.value, items: const {true: 'Grid', false: 'List'}, onChanged: (v) {
+                    gridLayout.value = v;
                     setPref('layout', v ? 'grid' : 'list');
-                  },
-                ),
+                  }),
               ]),
               Row(children: [
                 const Expanded(

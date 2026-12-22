@@ -1,6 +1,7 @@
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'gaming.dart';
 import 'home.dart';
 import 'icons.dart';
 import 'live.dart';
@@ -43,7 +44,7 @@ class _ShellState extends State<Shell> {
       const LiveScreen(),
       const ShowScreen(),
       const SportsScreen(),
-      const _Soon('Gaming Arena', 'পরের একটি Part-এ তৈরি হবে'),
+      const GamingScreen(),
       SettingsScreen(
           mode: widget.mode,
           accent: widget.accent,
@@ -65,20 +66,14 @@ class _ShellState extends State<Shell> {
           extendBody: true,
           body: _Background(
             child: Stack(children: [
-              IndexedStack(index: tab, children: [
+              // Content is cut at the status bar, the background is not.
+              ClipRect(
+                clipper: _BelowStatus(MediaQuery.paddingOf(context).top),
+                child: IndexedStack(index: tab, children: [
                 // A tab is built (and loads data) only after it is first opened.
                 for (var i = 0; i < pages.length; i++)
                   (visited..add(tab)).contains(i) ? pages[i] : const SizedBox(),
-              ]),
-              // Keeps scrolled content from mixing with the status bar text.
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                height: MediaQuery.paddingOf(context).top,
-                child: IgnorePointer(
-                    child:
-                        ColoredBox(color: c.surface.withValues(alpha: .94))),
+                ]),
               ),
             ]),
           ),
@@ -88,6 +83,15 @@ class _ShellState extends State<Shell> {
       ),
     );
   }
+}
+
+class _BelowStatus extends CustomClipper<Rect> {
+  const _BelowStatus(this.top);
+  final double top;
+  @override
+  Rect getClip(Size size) => Rect.fromLTRB(0, top, size.width, size.height);
+  @override
+  bool shouldReclip(_BelowStatus old) => old.top != top;
 }
 
 /// Near-black base with faint blue and violet light, like the old app.
@@ -139,32 +143,6 @@ class _Title extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Text(text,
       style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w800));
-}
-
-class _Soon extends StatelessWidget {
-  const _Soon(this.title, this.note);
-  final String title;
-  final String note;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = Theme.of(context).colorScheme;
-    return ListView(
-      padding: _pagePadding(context),
-      children: [
-        _Title(title),
-        const SizedBox(height: 20),
-        Glass(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 28),
-            child: Text(note,
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 17, color: c.onSurfaceVariant)),
-          ),
-        ),
-      ],
-    );
-  }
 }
 
 const _labels = ['Home', 'Live TV', 'Show', 'Sports', 'Gaming Arena', 'Settings'];

@@ -95,6 +95,21 @@ class _BrowserHomeState extends State<BrowserHome> {
         ),
       );
 
+  /// Real site icon; the first letter is shown if it cannot be loaded.
+  Widget _favicon(String name, String url) {
+    final letter = Text(name.isEmpty ? '?' : name[0].toUpperCase(),
+        style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800));
+    final host = Uri.tryParse(url)?.host ?? '';
+    if (host.isEmpty) return letter;
+    return ClipOval(
+      child: Image.network(
+          'https://www.google.com/s2/favicons?sz=64&domain=$host',
+          width: 28,
+          height: 28,
+          errorBuilder: (_, __, ___) => letter),
+    );
+  }
+
   Widget _round(Widget child, VoidCallback onTap, String label) => Semantics(
         button: true,
         label: label,
@@ -172,8 +187,7 @@ class _BrowserHomeState extends State<BrowserHome> {
                         for (final l in all)
                           _link(
                               l[0],
-                              Text(l[0].isEmpty ? '?' : l[0][0].toUpperCase(),
-                                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                              _favicon(l[0], l[1]),
                               () => browse(l[1]),
                               mine.contains(l) ? () => _save([...mine]..remove(l)) : null),
                         _link('Add', const Icon(Icons.add), () => _add(context)),

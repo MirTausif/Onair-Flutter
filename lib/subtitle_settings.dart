@@ -92,26 +92,37 @@ class _SubtitleState extends State<SubtitleSettings> {
   }
 
   @override
-  Widget build(BuildContext context) => Glass(
+  Widget build(BuildContext context) => Padding(padding: EdgeInsets.zero, 
         child: Column(children: [
           _preview(),
-          for (final e in options.entries)
-            Row(children: [
-              Expanded(child: Text(e.value.$1)),
-              DropdownButton<String>(
-                value: values[e.key] ?? e.value.$3,
-                underline: const SizedBox(),
-                items: [
+          for (final e in options.entries) ...[
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                  padding: const EdgeInsets.only(top: 10, bottom: 4),
+                  child: Text(e.value.$1)),
+            ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(children: [
                   for (final o in e.value.$2.entries)
-                    DropdownMenuItem(value: o.key, child: Text(o.value))
-                ],
-                onChanged: (v) {
-                  if (v == null) return;
-                  setState(() => values[e.key] = v);
-                  setPref(e.key, v);
-                },
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        label: Text(o.value),
+                        selected: (values[e.key] ?? e.value.$3) == o.key,
+                        onSelected: (_) {
+                          setState(() => values[e.key] = o.key);
+                          setPref(e.key, o.key);
+                        },
+                      ),
+                    ),
+                ]),
               ),
-            ]),
+            ),
+          ],
           TextButton(
               onPressed: () {
                 for (final e in options.entries) {

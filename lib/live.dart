@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'data.dart';
+import 'playlists.dart';
+import 'theme.dart';
 import 'scanner.dart';
 
 final gridLayout = ValueNotifier(true);
@@ -110,25 +112,21 @@ class _LiveScreenState extends State<LiveScreen> {
                       hintText: 'Search',
                       prefixIcon: const Icon(Icons.search),
                       isDense: true,
-                      border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(28)),
                     ),
                   ),
                 ),
-                IconButton(
-                  tooltip: grid ? 'List' : 'Grid',
-                  icon: Icon(grid ? Icons.view_list : Icons.grid_view),
+                const SizedBox(width: 8),
+                OutlinedButton(
                   onPressed: () {
                     gridLayout.value = !grid;
                     setPref('layout', grid ? 'grid' : 'list');
                   },
+                  child: Text(grid ? 'List' : 'Grid'),
                 ),
-                IconButton(
-                  tooltip: 'Filter by country',
-                  icon: Icon(country == null
-                      ? Icons.filter_list
-                      : Icons.filter_list_off),
+                const SizedBox(width: 6),
+                OutlinedButton(
                   onPressed: () => _filter(lib),
+                  child: Text(country == null ? 'Filter' : 'Filter •'),
                 ),
                 const IconButton(
                   tooltip: 'Refresh',
@@ -136,6 +134,17 @@ class _LiveScreenState extends State<LiveScreen> {
                   onPressed: loadLibrary,
                 ),
               ]),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton(
+                  onPressed: _playlists,
+                  child: const Row(children: [
+                    Expanded(child: Text('Playlists')),
+                    Icon(Icons.expand_more, size: 18),
+                  ]),
+                ),
+              ),
               const SizedBox(height: 8),
               Wrap(spacing: 8, children: [
                 ChoiceChip(
@@ -178,12 +187,19 @@ class _LiveScreenState extends State<LiveScreen> {
         },
       );
 
-  /// Country picker; tapping the button again clears the filter.
+  void _playlists() => showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (sheet) => SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(
+              14, 16, 14, 16 + MediaQuery.viewInsetsOf(sheet).bottom),
+          child: const PlaylistSettings(),
+        ),
+      );
+
+  /// Country picker with search. An empty result clears the filter.
   Future<void> _filter(Library lib) async {
-    if (country != null) {
-      setState(() => country = null);
-      return;
-    }
     final counts = <String, int>{};
     for (final c in lib.channels) {
       if (c.country.isNotEmpty) {
@@ -192,20 +208,52 @@ class _LiveScreenState extends State<LiveScreen> {
     }
     final codes = counts.keys.toList()
       ..sort((a, b) => countryName(a).compareTo(countryName(b)));
+    var find = '';
     final picked = await showModalBottomSheet<String>(
       context: context,
-      builder: (sheet) => ListView.builder(
-        itemCount: codes.length,
-        itemBuilder: (_, i) => ListTile(
-          title: Text(countryName(codes[i])),
-          trailing: Text('${counts[codes[i]]}'),
-          onTap: () => Navigator.pop(sheet, codes[i]),
-        ),
-      ),
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheet) => StatefulBuilder(builder: (sheet, set) {
+        final shown = codes
+            .where((c) => countryName(c).toLowerCase().contains(find))
+            .toList();
+        return Padding(
+          padding: EdgeInsets.fromLTRB(
+              14, 14, 14, MediaQuery.viewInsetsOf(sheet).bottom),
+          child: Column(children: [
+            Row(children: [
+              const Expanded(
+                  child: Text('Country',
+                      style: TextStyle(
+                          fontSize: 18, fontWeight: FontWeight.w700))),
+              OutlinedButton(
+                  onPressed: () => Navigator.pop(sheet, ''),
+                  child: const Text('Clear')),
+            ]),
+            const SizedBox(height: 8),
+            TextField(
+              decoration: const InputDecoration(
+                  hintText: 'Search country', isDense: true),
+              onChanged: (v) => set(() => find = v.trim().toLowerCase()),
+            ),
+            Expanded(
+              child: ListView.builder(
+                itemCount: shown.length,
+                itemBuilder: (_, i) => ListTile(
+                  title: Text(countryName(shown[i])),
+                  subtitle: Text('${counts[shown[i]]} channels'),
+                  selected: shown[i] == country,
+                  onTap: () => Navigator.pop(sheet, shown[i]),
+                ),
+              ),
+            ),
+          ]),
+        );
+      }),
     );
     if (picked != null && mounted) {
       setState(() {
-        country = picked;
+        country = picked.isEmpty ? null : picked;
         showCategories = false;
       });
     }
@@ -278,6 +326,13 @@ class _LiveScreenState extends State<LiveScreen> {
                   _Logo(ch),
                   const SizedBox(width: 12),
                   Expanded(child: name),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 80),
+                    child: Text(ch.category,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12)),
+                  ),
                   star,
                 ]),
         );
@@ -286,7 +341,7 @@ class _LiveScreenState extends State<LiveScreen> {
   }
 }
 
-/// Glass-look card without blur, so long lists stay smooth.
+/// Same glass as the other cards; no blur, so long lists stay smooth.
 class _Card extends StatelessWidget {
   const _Card({required this.child, required this.onTap, this.ok});
   final bool? ok;
@@ -294,31 +349,22 @@ class _Card extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) {
-    final ink = Theme.of(context).colorScheme.onSurface;
-    final shape = RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(22),
-        side: BorderSide(color: ink.withValues(alpha: .16)));
-    return Material(
-      color: ink.withValues(alpha: .06),
-      shape: shape,
-      child: InkWell(
-        customBorder: shape,
+  Widget build(BuildContext context) => Glass(
+        radius: 22,
+        padding: const EdgeInsets.all(12),
         onTap: onTap,
         child: Stack(fit: StackFit.expand, children: [
-          Padding(padding: const EdgeInsets.all(12), child: child),
+          child,
           if (ok != null)
             Positioned(
-              right: 10,
-              bottom: 8,
+              right: 0,
+              bottom: 0,
               child: Icon(Icons.circle,
                   size: 9,
                   color: ok! ? Colors.greenAccent : Colors.redAccent),
             ),
         ]),
-      ),
-    );
-  }
+      );
 }
 
 class _Logo extends StatelessWidget {

@@ -123,7 +123,7 @@ class _ScannerState extends State<ScannerSettings> {
   }
 
   @override
-  Widget build(BuildContext context) => Glass(
+  Widget build(BuildContext context) => Padding(padding: EdgeInsets.zero, 
         child: ListenableBuilder(
           listenable: Listenable.merge([scanStatus, scanProgress, hideDead]),
           builder: (context, _) {
@@ -132,33 +132,17 @@ class _ScannerState extends State<ScannerSettings> {
             return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Row(children: [
                 const Expanded(child: Text('Channels per round')),
-                DropdownButton<int>(
-                  value: count,
-                  items: [
-                    for (final n in [100, 200, 500])
-                      DropdownMenuItem(value: n, child: Text('$n'))
-                  ],
-                  onChanged: (v) {
-                    setState(() => count = v ?? 100);
+                Pick<int>(title: 'Channels per round', value: count, items: const {100: '100', 200: '200', 500: '500'}, onChanged: (v) {
+                    setState(() => count = v);
                     setPref('scanCount', '$count');
-                  },
-                ),
+                  }),
               ]),
               Row(children: [
                 const Expanded(child: Text('Re-check every')),
-                DropdownButton<int>(
-                  value: recheck,
-                  items: const [
-                    DropdownMenuItem(value: 0, child: Text('Off')),
-                    DropdownMenuItem(value: 1, child: Text('1 day')),
-                    DropdownMenuItem(value: 3, child: Text('3 days')),
-                    DropdownMenuItem(value: 7, child: Text('7 days')),
-                  ],
-                  onChanged: (v) {
-                    setState(() => recheck = v ?? 0);
+                Pick<int>(title: 'Re-check every', value: recheck, items: const {0: 'Off', 1: '1 day', 3: '3 days', 7: '7 days'}, onChanged: (v) {
+                    setState(() => recheck = v);
                     setPref('recheck', '$recheck');
-                  },
-                ),
+                  }),
               ]),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,

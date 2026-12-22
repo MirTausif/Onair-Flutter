@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'bridge.dart';
 import 'theme.dart';
 
 const _ch = MethodChannel('onair');
@@ -133,9 +134,61 @@ class _CommunityState extends State<CommunityScreen> {
     if (yes == true) _ch.invokeMethod('chatDelete', {'value': m['id']});
   }
 
+  /// Picture, GIF, sticker or video link, from the same hosts the old app used.
+  (String, String)? _media(String text) {
+    final m = RegExp(r'^\[(img|gif|sticker|vid)\](https://\S+)$').firstMatch(text);
+    final host = Uri.tryParse(m?.group(2) ?? '')?.host ?? '';
+    if (m == null ||
+        !(host == 'res.cloudinary.com' || host.endsWith('.giphy.com'))) {
+      return null;
+    }
+    return (m.group(1)!, m.group(2)!);
+  }
+
+  void _view(String url) => showDialog<void>(
+        context: context,
+        builder: (d) => GestureDetector(
+          onTap: () => Navigator.pop(d),
+          child: InteractiveViewer(child: Image.network(url)),
+        ),
+      );
+
+  Widget _content(Map m, Color color) {
+    final text = m['del'] == true ? 'Message deleted' : '${m['text'] ?? ''}';
+    final media = _media(text);
+    if (media == null) {
+      return Text(text, style: TextStyle(fontSize: 16, color: color));
+    }
+    final (kind, url) = media;
+    if (kind == 'vid') {
+      return TextButton.icon(
+          onPressed: () => browse(url),
+          icon: Icon(Icons.play_circle, color: color),
+          label: Text('Video', style: TextStyle(color: color)));
+    }
+    return GestureDetector(
+      onTap: () => _view(url),
+      onLongPress: () => _delete(m),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: Image.network(url,
+            width: kind == 'sticker' ? 130 : 230,
+            cacheWidth: 600,
+            errorBuilder: (_, __, ___) =>
+                Text('ছবি আনা গেল না', style: TextStyle(color: color))),
+      ),
+    );
+  }
+
+  DateTime? _time(Map m) {
+    final ts = (m['ts'] as num? ?? 0).toInt();
+    return ts == 0 ? null : DateTime.fromMillisecondsSinceEpoch(ts);
+  }
+
   Widget _bubble(Map m, ColorScheme c) {
     final mine = m['uid'] == user?['uid'];
     final color = mine ? c.surface : c.onSurface;
+    final t = _time(m);
     return Align(
       alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
       child: GestureDetector(
@@ -144,28 +197,63 @@ class _CommunityState extends State<CommunityScreen> {
           constraints:
               BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * .8),
           margin: const EdgeInsets.symmetric(vertical: 4),
-          padding: const EdgeInsets.fromLTRB(14, 9, 14, 9),
+          padding: const EdgeInsets.fromLTRB(14, 9, 14, 7),
           decoration: BoxDecoration(
-              color: mine ? c.onSurface : c.onSurface.withAlpha(24),
-              borderRadius: BorderRadius.circular(18)),
+              color: mine ? c.onSurface : c.onSurface.withAlpha(20),
+              border: Border.all(color: c.onSurface.withAlpha(40)),
+              borderRadius: BorderRadius.circular(20)),
           child:
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
             if (!mine)
               Text('${m['name'] ?? 'User'}',
                   style: TextStyle(fontWeight: FontWeight.w700, color: color)),
-            Text(m['del'] == true ? 'Message deleted' : '${m['text'] ?? ''}',
-                style: TextStyle(fontSize: 16, color: color)),
+            _content(m, color),
+            if (t != null)
+              Text(TimeOfDay.fromDateTime(t).format(context),
+                  style: TextStyle(
+                      fontSize: 10, color: color.withValues(alpha: .55))),
           ]),
         ),
       ),
     );
   }
 
+  /// A date label is shown above the first message of each day.
+  Widget _item(List list, int i, ColorScheme c) {
+    final m = list[i] as Map;
+    final t = _time(m);
+    final older = i + 1 < list.length ? _time(list[i + 1] as Map) : null;
+    final newDay = t != null &&
+        (older == null || !DateUtils.isSameDay(t, older));
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      if (newDay)
+        Center(
+          child: Padding(
+            padding: const EdgeInsets.all(8),
+            child: Text(MaterialLocalizations.of(context).formatMediumDate(t!),
+                style: TextStyle(fontSize: 12, color: c.onSurfaceVariant)),
+          ),
+        ),
+      _bubble(m, c),
+    ]);
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('Community'), actions: [
+      appBar: AppBar(
+          leading: IconButton.outlined(
+              onPressed: () => Navigator.maybePop(context),
+              icon: const Icon(Icons.arrow_back)),
+          title: const Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Community',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+                Text('Onair community', style: TextStyle(fontSize: 12)),
+              ]),
+          actions: [
         if (user != null) ...[
           IconButton(
               tooltip: 'Search',
@@ -203,7 +291,7 @@ class _CommunityState extends State<CommunityScreen> {
                     reverse: true,
                     padding: const EdgeInsets.all(12),
                     itemCount: _shown.length,
-                    itemBuilder: (_, i) => _bubble(_shown[i] as Map, c),
+                    itemBuilder: (_, i) => _item(_shown, i, c),
                   ),
                 ),
                 Padding(
@@ -215,7 +303,8 @@ class _CommunityState extends State<CommunityScreen> {
                             onSubmitted: (_) => _send(),
                             decoration: const InputDecoration(
                                 hintText: 'Write a message'))),
-                    IconButton(
+                    const SizedBox(width: 6),
+                    IconButton.filled(
                         tooltip: 'Send',
                         onPressed: _send,
                         icon: const Icon(Icons.send)),
