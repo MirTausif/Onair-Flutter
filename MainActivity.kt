@@ -15,11 +15,26 @@ class MainActivity : FlutterActivity() {
     private var fileText: String? = null
     private var fileResult: MethodChannel.Result? = null
     private val saveRequest = 7301
+    private var openResult: MethodChannel.Result? = null
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == Chat.REQUEST) chat?.onResult(data)
+        if (requestCode == 7302) {
+            val done = openResult
+            openResult = null
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri == null) done?.success(null)
+            else Thread {
+                val path = try {
+                    val f = java.io.File(filesDir, "pl_${System.currentTimeMillis()}.m3u")
+                    contentResolver.openInputStream(uri)!!.use { i -> f.outputStream().use { i.copyTo(it) } }
+                    f.absolutePath
+                } catch (e: Exception) { null }
+                runOnUiThread { done?.success(path) }
+            }.start()
+        }
         if (requestCode == saveRequest) {
             val uri = data?.data
             var saved = false
@@ -60,6 +75,8 @@ class MainActivity : FlutterActivity() {
                     "chatDelete" -> { c.delete(call.argument<String>("value")!!); result.success(null) }
                     "update" -> c.latest(result)
                     "shows" -> c.shows(result)
+                    "showSave" -> c.showSave(call.arguments<Map<String, Any>>()!!, result)
+                    "showDelete" -> c.showDelete(call.argument<String>("id")!!, result)
                     "openLink" -> {
                         val link = android.net.Uri.parse(call.argument<String>("value"))
                         if (link.scheme == "https") startActivity(Intent(Intent.ACTION_VIEW, link))
@@ -67,6 +84,14 @@ class MainActivity : FlutterActivity() {
                     }
                     "netType" -> result.success(netType())
                     "storage" -> result.success(dataDir.walkTopDown().filter { it.isFile }.map { it.length() }.sum())
+                    "openFile" -> {
+                        if (openResult != null) result.success(null)
+                        else {
+                            openResult = result
+                            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
+                                .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 7302)
+                        }
+                    }
                     "saveFile" -> {
                         if (fileResult != null) result.success(false)
                         else {

@@ -1,5 +1,6 @@
 package com.onair.tv
 
+import android.content.Intent
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.PictureInPictureParams
@@ -54,11 +55,18 @@ class PlayerActivity : Activity() {
     private var stalls = 0 // times this channel stopped to buffer
     private var wasReady = false
     private val sleeper = Handler(Looper.getMainLooper())
-    private val sleep = Runnable { finish() }
+    private val sleep = Runnable { panel?.dismiss(); finish() }
+    private var panel: android.app.Dialog? = null
+    private val subs = ExternalSubs(this, { player }, { playerView })
+    private var errorBox: android.widget.LinearLayout? = null
+    private var errorText: TextView? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= 28) window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
         val urls = intent.getStringArrayListExtra("urls")
         val names = intent.getStringArrayListExtra("names")
         if (urls.isNullOrEmpty() || names == null) {
@@ -132,8 +140,8 @@ class PlayerActivity : Activity() {
         }
         val start = settings.getString("aspect", null)?.toIntOrNull() ?: 0
         view.resizeMode = when (start) {
-            1 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-            2 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            1, 7 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+            2, 8 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
             else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
         }
         ratio = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9).getOrElse(start) { 0f }
@@ -146,18 +154,41 @@ class PlayerActivity : Activity() {
         }
         button("Quality") { pick(C.TRACK_TYPE_VIDEO, "Quality", "Auto") }
         button("Audio") { pick(C.TRACK_TYPE_AUDIO, "Audio", "Auto") }
-        button("Subtitle") { pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") }
+        button("Subtitle") {
+            choose("Subtitles", listOf("Tracks in this stream", "Load .srt / .vtt file", "Search online",
+                "Translate to Bangla", "Show 0.5s earlier", "Show 0.5s later", "Off")) {
+                when (it) {
+                    0 -> { subs.clear(); pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") }
+                    1 -> startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 41)
+                    2 -> searchSubs()
+                    3 -> subs.translate()
+                    4 -> subs.shift(-500)
+                    5 -> subs.shift(500)
+                    else -> {
+                        subs.clear()
+                        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                    }
+                }
+            }
+        }
+        var aspect = start
         button("Aspect") {
-            val labels = listOf("Original / Fit", "Stretch", "Crop to fill", "1:1", "4:3", "16:9", "21:9")
-            val ratios = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9)
-            choose("Aspect ratio", labels) {
+            val labels = listOf("Original / Fit", "Stretch", "Fill (crop to fill)", "1:1", "4:3", "16:9", "21:9",
+                "Smart stretch (cut black borders)", "Crop (zoomed)")
+            val ratios = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9, 0f, 0f)
+            choose("Aspect ratio", labels, aspect) {
+                aspect = it
                 view.resizeMode = when (it) {
-                    1 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                    2 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    1, 7 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                    2, 8 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                     else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
                 }
                 ratio = ratios[it]
                 applyRatio(p.videoSize)
+                zoom(if (it == 8) 1.2f else 1f, if (it == 8) 1.2f else 1f)
+                if (it == 7) view.postDelayed({ cutBorders() }, 300)
             }
         }
         button("Mute") {
@@ -199,12 +230,16 @@ class PlayerActivity : Activity() {
             addView(glass("‹") { finish() })
             addView(name)
         }
-        val top = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(8), dp(12), 0)
-            addView(head)
-            addView(scroll)
+        val top = FrameLayout(this).apply {
+            addView(head, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
+                setMargins(dp(16), dp(10), dp(16), 0)
+            })
+            scroll.isHorizontalScrollBarEnabled = false
+            addView(scroll, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                setMargins(dp(24), 0, dp(24), dp(82))
+            })
         }
+        view.findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.visibility = View.GONE
         bar = top
         // While locked this layer takes every touch; only Unlock works.
         val shield = FrameLayout(this).apply {
@@ -228,12 +263,26 @@ class PlayerActivity : Activity() {
         button("Speed") {
             if (p.isCurrentMediaItemLive) toast("Live stream-এ speed বদলানো যায় না")
             else {
-                val speeds = floatArrayOf(0.5f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
-                choose("Playback speed", speeds.map { "${it}x" }) { p.setPlaybackSpeed(speeds[it]) }
+                val speeds = floatArrayOf(0.25f, 0.5f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
+                val slider = android.widget.SeekBar(this).apply {
+                    max = 15
+                    progress = (p.playbackParameters.speed * 4).toInt() - 1
+                    setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(bar: android.widget.SeekBar, v: Int, user: Boolean) {
+                            if (user) p.setPlaybackSpeed((v + 1) / 4f)
+                        }
+                        override fun onStartTrackingTouch(bar: android.widget.SeekBar) {}
+                        override fun onStopTrackingTouch(bar: android.widget.SeekBar) {
+                            toast("${(bar.progress + 1) / 4f}x")
+                        }
+                    })
+                }
+                choose("Playback speed", speeds.map { "${it}x" },
+                    speeds.indexOfFirst { it == p.playbackParameters.speed }, slider) { p.setPlaybackSpeed(speeds[it]) }
             }
         }
         button("Sleep") {
-            val minutes = intArrayOf(0, 15, 30, 60, 90)
+            val minutes = intArrayOf(0, 15, 30, 45, 60, 90)
             choose("Sleep timer", minutes.map { if (it == 0) "Off" else "$it minutes" }) {
                 sleeper.removeCallbacks(sleep)
                 if (minutes[it] > 0) sleeper.postDelayed(sleep, minutes[it] * 60_000L)
@@ -258,7 +307,28 @@ class PlayerActivity : Activity() {
         val root = FrameLayout(this)
         root.addView(view)
         root.addView(night)
-        root.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        root.addView(top, FrameLayout.LayoutParams(-1, -1))
+        val message = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(12))
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+            background = sheet()
+            setPadding(dp(20), dp(16), dp(20), dp(16))
+            addView(message)
+            addView(LinearLayout(this@PlayerActivity).apply {
+                addView(glass("Try again") { errorBox?.visibility = View.GONE; p.prepare(); p.play() })
+                addView(glass("Next channel") { errorBox?.visibility = View.GONE; p.seekToNextMediaItem(); p.prepare(); p.play() })
+            })
+        }
+        errorBox = box
+        errorText = message
+        root.addView(box, FrameLayout.LayoutParams(dp(360), -2, Gravity.CENTER))
         root.addView(shield)
         setContentView(root)
         view.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener {
@@ -273,15 +343,29 @@ class PlayerActivity : Activity() {
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_BUFFERING && wasReady) stalls++
-                if (playbackState == Player.STATE_READY) wasReady = true
+                if (playbackState == Player.STATE_READY) {
+                    wasReady = true
+                    errorBox?.visibility = View.GONE
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                Toast.makeText(this@PlayerActivity, "চ্যানেলটি চলছে না: ${error.errorCodeName}", Toast.LENGTH_LONG).show()
+                val http = (error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode
+                val why = when {
+                    http != null -> "Server সাড়া দিয়েছে HTTP $http। লিংকটি বন্ধ বা অনুমতি নেই।"
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> "Stream server-এ পৌঁছানো যাচ্ছে না। Internet দেখুন।"
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "Stream সময়মতো সাড়া দেয়নি।"
+                    error.errorCode / 1000 == 4 -> "এই ফোন stream-টি decode করতে পারছে না।"
+                    else -> "Stream চালানো গেল না।"
+                }
+                errorText?.text = "$why\n${error.errorCodeName}"
+                errorBox?.visibility = View.VISIBLE
             }
 
             override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) return
+                subs.clear()
+                errorBox?.visibility = View.GONE
                 stalls = 0
                 wasReady = false
                 val now = p.currentMediaItemIndex
@@ -395,8 +479,10 @@ class PlayerActivity : Activity() {
         text = label
         isAllCaps = false
         setTextColor(Color.WHITE)
-        minWidth = dp(48)
-        minimumWidth = dp(48)
+        minWidth = dp(42)
+        minimumWidth = dp(42)
+        minHeight = dp(40)
+        minimumHeight = dp(40)
         setPadding(dp(14), 0, dp(14), 0)
         background = GradientDrawable().apply {
             cornerRadius = dp(24).toFloat()
@@ -432,41 +518,162 @@ class PlayerActivity : Activity() {
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
 
-    private fun choose(title: String, labels: List<String>, picked: (Int) -> Unit) {
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(title)
-            .setItems(labels.toTypedArray()) { _, n -> picked(n) }
-            .show()
+    private fun sheet() = GradientDrawable().apply {
+        cornerRadius = dp(22).toFloat()
+        setColor(Color.argb(215, 18, 18, 22))
+        setStroke(dp(1), Color.argb(90, 232, 236, 255))
+    }
+
+    private fun label(value: String, size: Float) = TextView(this).apply {
+        text = value
+        textSize = size
+        setTextColor(Color.WHITE)
+        setPadding(dp(4), dp(3), dp(4), dp(6))
+    }
+
+    /** Glass panel on the right side, like the old player. */
+    private fun side(title: String, fill: (android.widget.LinearLayout, android.app.Dialog) -> Unit): android.app.Dialog {
+        panel?.dismiss()
+        val dialog = android.app.Dialog(this)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            addView(label(title, 15f))
+        }
+        fill(list, dialog)
+        dialog.setContentView(android.widget.ScrollView(this).apply { addView(list) })
+        dialog.window?.apply {
+            setBackgroundDrawable(sheet())
+            clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            attributes = attributes.apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; x = dp(12) }
+        }
+        dialog.setCanceledOnTouchOutside(true)
+        dialog.show()
+        dialog.window?.setLayout(dp(290), -2)
+        dialog.window?.decorView?.systemUiVisibility = window.decorView.systemUiVisibility
+        dialog.window?.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        panel = dialog
+        return dialog
+    }
+
+    private fun choose(title: String, labels: List<String>, selected: Int = -1, header: View? = null, picked: (Int) -> Unit) {
+        side(title) { list, dialog ->
+            header?.let { list.addView(it) }
+            labels.forEachIndexed { i, value ->
+                list.addView(glass(if (i == selected) "✓  $value" else value) { dialog.dismiss(); picked(i) },
+                    LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(3), 0, dp(3)) })
+            }
+        }
     }
 
     private fun info() {
         val p = player ?: return
-        val v = p.videoFormat
-        val a = p.audioFormat
-        val buffer = p.totalBufferedDuration / 1000
-        val speed = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.getSingletonInstance(this).bitrateEstimate
-        val dropped = p.videoDecoderCounters?.droppedBufferCount ?: 0
-        // Health is a simple estimate from what the player can measure.
-        var score = 100 - minOf(30, stalls * 10) - minOf(20, dropped / 10)
-        score -= if (buffer < 2) 30 else if (buffer < 5) 10 else 0
-        if (v != null && v.bitrate > 0 && speed < v.bitrate * 1.2) score -= 20
-        score = score.coerceIn(0, 100)
-        val word = if (score >= 85) "Excellent" else if (score >= 65) "Good" else "Weak"
-        val lines = listOf(
-            "Stream health (estimate): $word $score/100",
-            "Stopped to buffer: $stalls",
-            "Network speed (estimate): ${speed / 1000} kbps",
-            "Video size: " + if (v != null && v.width > 0) "${v.width}×${v.height}" else "Not reported",
-            "Frame rate: " + if (v != null && v.frameRate > 0) "${v.frameRate} fps" else "Not reported",
-            "Video codec: " + (v?.codecs ?: "Not reported"),
-            "Audio codec: " + (a?.codecs ?: "Not reported"),
-            "Bitrate: " + if (v != null && v.bitrate > 0) "${v.bitrate / 1000} kbps" else "Not reported",
-            "Buffer ahead: ${p.totalBufferedDuration / 1000} s",
-            "Dropped frames: ${p.videoDecoderCounters?.droppedBufferCount ?: 0}")
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Stream info")
-            .setMessage(lines.joinToString("\n"))
-            .show()
+        val body = label("", 13f)
+        val meter = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        val dialog = side("Stream health") { list, _ -> list.addView(meter); list.addView(body) }
+        val tick = object : Runnable {
+            override fun run() {
+                if (!dialog.isShowing || isDestroyed) return
+                val v = p.videoFormat
+                val a = p.audioFormat
+                val buffer = p.totalBufferedDuration / 1000
+                val speed = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.getSingletonInstance(this@PlayerActivity).bitrateEstimate
+                val dropped = p.videoDecoderCounters?.droppedBufferCount ?: 0
+                var score = 100 - minOf(30, stalls * 10) - minOf(20, dropped / 10)
+                score -= if (buffer < 2) 30 else if (buffer < 5) 10 else 0
+                if (v != null && v.bitrate > 0 && speed < v.bitrate * 1.2) score -= 20
+                score = score.coerceIn(0, 100)
+                meter.progress = score
+                val none = "Not reported"
+                body.text = listOf(
+                    (if (score >= 85) "Excellent" else if (score >= 65) "Good" else "Weak") + "  $score/100 (estimate)",
+                    "Buffer ahead: $buffer s",
+                    "Stopped to buffer: $stalls",
+                    "Dropped frames: $dropped",
+                    "Network estimate: ${speed / 1000} kbps",
+                    "Video size: " + if (v != null && v.width > 0) "${v.width}×${v.height}" else none,
+                    "Frame rate: " + if (v != null && v.frameRate > 0) "${v.frameRate} fps" else none,
+                    "Bitrate: " + if (v != null && v.bitrate > 0) "${v.bitrate / 1000} kbps" else none,
+                    "Video codec: " + (v?.codecs ?: none),
+                    "Audio codec: " + (a?.codecs ?: none)).joinToString("\n")
+                body.postDelayed(this, 1000)
+            }
+        }
+        body.post(tick)
+    }
+
+    private fun zoom(x: Float, y: Float) {
+        val surface = playerView?.videoSurfaceView ?: return
+        surface.scaleX = if (surface.scaleX < 0) -x else x
+        surface.scaleY = y
+    }
+
+    /** Looks at one frame and scales away black bars that are part of the picture. */
+    private fun cutBorders() {
+        val frame = (playerView?.videoSurfaceView as? TextureView)?.getBitmap(160, 90) ?: return
+        fun dark(c: Int) = Color.red(c) + Color.green(c) + Color.blue(c) < 48
+        var x = 0
+        while (x < 40 && (0 until 90).all { dark(frame.getPixel(x, it)) && dark(frame.getPixel(159 - x, it)) }) x++
+        var y = 0
+        while (y < 22 && (0 until 160).all { dark(frame.getPixel(it, y)) && dark(frame.getPixel(it, 89 - y)) }) y++
+        frame.recycle()
+        // A fully dark frame says nothing about borders.
+        if (x >= 40 || y >= 22) return
+        zoom(160f / (160 - 2 * x), 90f / (90 - 2 * y))
+    }
+
+    override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        super.onActivityResult(request, result, data)
+        player?.play()
+        val uri = data?.data ?: return
+        if (request != 41 || result != RESULT_OK) return
+        try {
+            val bytes = contentResolver.openInputStream(uri)!!.use { readLimited(it) }
+            subs.load(String(bytes, Charsets.UTF_8))
+        } catch (e: Exception) {
+            toast("Subtitle file পড়া গেল না")
+        }
+    }
+
+    private fun searchSubs() {
+        val input = android.widget.EditText(this).apply {
+            setSingleLine()
+            setTextColor(Color.WHITE)
+            setText((heading?.text ?: "").toString().replace(Regex("\\(.*?\\)|\\[.*?]"), "").trim())
+        }
+        val dialog = android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Movie / series name").setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Search") { _, _ -> pickLanguage(input.text.toString().trim()) }
+        dialog.show()
+    }
+
+    private fun pickLanguage(query: String) {
+        if (query.isEmpty()) return
+        val codes = listOf("en", "bn", "ja", "hi", "ar")
+        choose("Language", listOf("English", "Bangla", "Japanese", "Hindi", "Arabic")) { n ->
+            toast("Searching…")
+            background({ SubSearch.find(query, codes[n]) }) { found ->
+                if (found.isEmpty()) toast("কোনো subtitle পাওয়া যায়নি")
+                else choose("${found.size} results", found.map { it.title }) { i ->
+                    toast("Downloading…")
+                    background({ SubSearch.download(found[i]) }) { subs.load(it) }
+                }
+            }
+        }
+    }
+
+    private fun <T> background(work: () -> T, done: (T) -> Unit) {
+        kotlin.concurrent.thread {
+            try {
+                val value = work()
+                runOnUiThread { if (!isDestroyed) done(value) }
+            } catch (e: Exception) {
+                runOnUiThread { if (!isDestroyed) toast("হলো না: ${e.message}") }
+            }
+        }
     }
 
     /** Keeps "Recently watched" right when the channel is changed inside the player. */
@@ -507,16 +714,17 @@ class PlayerActivity : Activity() {
                 choices.add(TrackSelectionOverride(group.mediaTrackGroup, i))
             }
         }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(title)
-            .setItems(labels.toTypedArray()) { _, n ->
-                val b = p.trackSelectionParameters.buildUpon()
-                    .clearOverridesOfType(type)
-                    .setTrackTypeDisabled(type, type == C.TRACK_TYPE_TEXT && n == 0)
-                if (n > 0) b.setOverrideForType(choices[n - 1])
-                p.trackSelectionParameters = b.build()
-            }
-            .show()
+        val on = p.currentTracks.groups.filter { it.type == type }
+        val current = p.trackSelectionParameters.overrides.values
+        var selected = choices.indexOfFirst { it in current } + 1
+        if (type == C.TRACK_TYPE_TEXT && on.none { it.isSelected }) selected = 0
+        choose(title, labels, selected) { n ->
+            val b = p.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(type)
+                .setTrackTypeDisabled(type, type == C.TRACK_TYPE_TEXT && n == 0)
+            if (n > 0) b.setOverrideForType(choices[n - 1])
+            p.trackSelectionParameters = b.build()
+        }
     }
 
     override fun onPictureInPictureModeChanged(inPip: Boolean, config: Configuration) {
@@ -528,8 +736,13 @@ class PlayerActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        if (!hasFocus) return
+        // Lay out under the status bar and camera hole so Stretch fills the whole screen.
+        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE
     }
 
     override fun onStop() {
@@ -546,5 +759,173 @@ class PlayerActivity : Activity() {
         player?.release()
         player = null
         super.onDestroy()
+    }
+}
+
+private fun readLimited(input: java.io.InputStream): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(8192)
+    while (true) {
+        val n = input.read(buffer)
+        if (n < 0) return out.toByteArray()
+        out.write(buffer, 0, n)
+        require(out.size() <= 4_000_000) { "File is too large" }
+    }
+}
+
+private fun http(url: String, headers: Map<String, String> = emptyMap(), body: String? = null): ByteArray {
+    val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+    c.connectTimeout = 15000
+    c.readTimeout = 60000
+    headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
+    if (body != null) {
+        c.doOutput = true
+        c.setRequestProperty("Content-Type", "application/json")
+        c.outputStream.use { it.write(body.toByteArray()) }
+    }
+    try {
+        require(c.responseCode == 200) { "HTTP ${c.responseCode}" }
+        return c.inputStream.use { readLimited(it) }
+    } finally {
+        c.disconnect()
+    }
+}
+
+/** Online search on the same two services the old app used. */
+private object SubSearch {
+    class Result(val title: String, val fileId: Int = 0, val zip: String = "")
+    private const val OS = "https://api.opensubtitles.com/api/v1"
+    private val headers = mapOf("Api-Key" to "vFZ9RG8wTp9TmYRUehZqQ0ThrlaSU5lJ", "User-Agent" to "Onair v1.0", "Accept" to "application/json")
+
+    fun find(query: String, language: String): List<Result> {
+        val q = java.net.URLEncoder.encode(query.lowercase(), "UTF-8")
+        val found = mutableListOf<Result>()
+        var failure: Exception? = null
+        try {
+            val data = JSONObject(String(http("$OS/subtitles?languages=$language&query=$q", headers))).getJSONArray("data")
+            for (i in 0 until minOf(data.length(), 25)) {
+                val a = data.getJSONObject(i).getJSONObject("attributes")
+                val file = a.optJSONArray("files")?.optJSONObject(0) ?: continue
+                found.add(Result("OS · " + a.optString("release"), fileId = file.getInt("file_id")))
+            }
+        } catch (e: Exception) { failure = e }
+        try {
+            val url = "https://api.subdl.com/api/v1/subtitles?api_key=subdl_Eb1olQYtZVJF05KiO_px5NXz60jQa3Z8la3Qx8KAV_g&film_name=$q&languages=${language.uppercase()}"
+            val data = JSONObject(String(http(url))).optJSONArray("subtitles") ?: JSONArray()
+            for (i in 0 until minOf(data.length(), 25)) {
+                val a = data.getJSONObject(i)
+                found.add(Result("Subdl · " + a.optString("release_name"), zip = "https://dl.subdl.com" + a.getString("url")))
+            }
+        } catch (e: Exception) { failure = e }
+        if (found.isEmpty()) failure?.let { throw it }
+        return found
+    }
+
+    fun download(r: Result): String {
+        if (r.zip.isEmpty()) {
+            val link = JSONObject(String(http("$OS/download", headers, JSONObject().put("file_id", r.fileId).toString()))).getString("link")
+            return String(http(link, mapOf("User-Agent" to "Onair v1.0")))
+        }
+        java.util.zip.ZipInputStream(http(r.zip).inputStream()).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                val name = entry.name.lowercase()
+                if (name.endsWith(".srt") || name.endsWith(".vtt")) return String(readLimited(zip))
+            }
+        }
+        error("No .srt file inside")
+    }
+}
+
+/** Draws a loaded subtitle file over the video, so the stream never restarts. */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, val view: () -> PlayerView?) {
+    private class Line(val from: Long, val to: Long, var text: String)
+    private var lines = listOf<Line>()
+    private var offset = 0L
+    private var shown: String? = null
+    @Volatile private var generation = 0
+    private val handler = Handler(Looper.getMainLooper())
+    private val tick = object : Runnable {
+        override fun run() {
+            val at = (player()?.currentPosition ?: 0) - offset
+            val text = lines.firstOrNull { at >= it.from && at <= it.to }?.text ?: ""
+            if (text != shown) {
+                shown = text
+                view()?.subtitleView?.setCues(
+                    if (text.isEmpty()) emptyList() else listOf(androidx.media3.common.text.Cue.Builder().setText(text).build()))
+            }
+            handler.postDelayed(this, 200)
+        }
+    }
+
+    fun load(source: String) {
+        val time = Regex("(?:(\\d+):)?(\\d\\d):(\\d\\d)[,.](\\d{3})")
+        fun ms(m: MatchResult) = m.groupValues.drop(1).map { it.toLongOrNull() ?: 0L }
+            .let { (h, min, s, part) -> ((h * 60 + min) * 60 + s) * 1000 + part }
+        val parsed = source.removePrefix("\uFEFF").replace("\r", "").split(Regex("\n\\s*\n")).mapNotNull { block ->
+            val rows = block.trim().lines()
+            val at = rows.indexOfFirst { "-->" in it }
+            if (at < 0) return@mapNotNull null
+            val times = time.findAll(rows[at]).toList()
+            if (times.size < 2) return@mapNotNull null
+            val text = rows.drop(at + 1).joinToString("\n").replace(Regex("<[^>]*>|\\{[^}]*\\}"), "")
+            Line(ms(times[0]), ms(times[1]), text)
+        }
+        if (parsed.isEmpty()) {
+            Toast.makeText(screen, "Subtitle পড়া গেল না", Toast.LENGTH_SHORT).show()
+            return
+        }
+        clear()
+        lines = parsed
+        player()?.let {
+            it.trackSelectionParameters = it.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+        }
+        tick.run()
+        Toast.makeText(screen, "Subtitle: ${parsed.size} lines", Toast.LENGTH_SHORT).show()
+    }
+
+    fun shift(ms: Long) { offset += ms }
+
+    fun clear() {
+        generation++
+        handler.removeCallbacks(tick)
+        if (lines.isNotEmpty()) view()?.subtitleView?.setCues(emptyList())
+        lines = emptyList()
+        offset = 0
+        shown = null
+    }
+
+    /** Sends 40 lines at a time, starting from what is playing now. */
+    fun translate() {
+        if (lines.isEmpty()) {
+            Toast.makeText(screen, "আগে subtitle file নিন বা search করুন", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val all = lines
+        val run = ++generation
+        val now = (player()?.currentPosition ?: 0) - offset
+        val start = all.indexOfFirst { it.to >= now }.coerceAtLeast(0)
+        val source = all.map { it.text }
+        Toast.makeText(screen, "Translating…", Toast.LENGTH_SHORT).show()
+        kotlin.concurrent.thread {
+            for (batch in (all.indices.drop(start) + all.indices.take(start)).chunked(40)) {
+                if (run != generation) return@thread
+                try {
+                    val body = JSONObject().put("lines", JSONArray(batch.map { source[it] }))
+                    val answer = JSONObject(String(http("https://onair-ai.tausif01729.workers.dev/subtr", body = body.toString())))
+                        .getJSONArray("lines")
+                    screen.runOnUiThread {
+                        if (run == generation) batch.forEachIndexed { i, n ->
+                            all[n].text = answer.optString(i, all[n].text)
+                        }
+                    }
+                } catch (e: Exception) {
+                    screen.runOnUiThread { Toast.makeText(screen, "Translation থেমে গেল: ${e.message}", Toast.LENGTH_LONG).show() }
+                    return@thread
+                }
+            }
+        }
     }
 }

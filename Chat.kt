@@ -128,9 +128,24 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
         db.collection("ownerShows").get()
             .addOnSuccessListener { snap ->
                 result.success(snap.documents.map { d ->
-                    d.data.orEmpty().filterValues { it is String || it is Boolean || it is Number }
+                    d.data.orEmpty().filterValues { it is String || it is Boolean || it is Number } + ("id" to d.id)
                 })
             }
+            .addOnFailureListener { result.error("shows", it.message, null) }
+    }
+
+    fun showSave(data: Map<String, Any>, result: MethodChannel.Result) {
+        init()
+        db.collection("ownerShows").document(data["id"].toString())
+            .set(data - "id", com.google.firebase.firestore.SetOptions.merge())
+            .addOnSuccessListener { result.success(null) }
+            .addOnFailureListener { result.error("shows", it.message, null) }
+    }
+
+    fun showDelete(id: String, result: MethodChannel.Result) {
+        init()
+        db.collection("ownerShows").document(id).delete()
+            .addOnSuccessListener { result.success(null) }
             .addOnFailureListener { result.error("shows", it.message, null) }
     }
 
