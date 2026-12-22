@@ -33,6 +33,9 @@ jobs:
           # Native player.
           sed -i 's|</application>|<activity android:name=".PlayerActivity" android:exported="false" android:supportsPictureInPicture="true" android:screenOrientation="sensorLandscape" android:configChanges="orientation\|screenSize\|screenLayout\|smallestScreenSize" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"/></application>|' "$M"
           grep -q 'PlayerActivity' "$M"
+          sed -i 's|</application>|<activity android:name=".BrowserActivity" android:exported="false" android:configChanges="orientation\|screenSize\|screenLayout\|smallestScreenSize\|keyboardHidden" android:windowSoftInputMode="adjustResize" android:theme="@android:style/Theme.Black.NoTitleBar"/></application>|' "$M"
+          grep -q 'BrowserActivity' "$M"
+          cp BrowserActivity.kt android/app/src/main/kotlin/com/onair/tv/
           printf '\ndependencies {\n' >> android/app/build.gradle.kts
           for m in exoplayer exoplayer-hls exoplayer-dash exoplayer-rtsp ui; do echo "    implementation(\"androidx.media3:media3-$m:1.5.0\")" >> android/app/build.gradle.kts; done
           echo '}' >> android/app/build.gradle.kts
