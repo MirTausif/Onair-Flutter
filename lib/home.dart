@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
+import 'bridge.dart';
+import 'data.dart';
 import 'icons.dart';
+import 'search.dart';
 import 'theme.dart';
 
 /// Home screen. Playlist, history and favorites are empty until data loading
@@ -33,6 +36,12 @@ class HomeScreen extends StatelessWidget {
                 size: const Size(114, 32), painter: _Brand(c.onSurface)),
           ),
           const Spacer(),
+          IconButton(
+              tooltip: 'Search',
+              icon: const Icon(Icons.search),
+              onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const SearchScreen()))),
+          const SizedBox(width: 6),
           _RoundButton(globeIcon(),
               label: 'Web',
               onTap: () => _later(context, 'Browser আসবে Part 15-এ')),
@@ -48,7 +57,24 @@ class HomeScreen extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('No playlist loaded', style: muted),
+              ListenableBuilder(
+                listenable: Listenable.merge([library, libraryError]),
+                builder: (_, __) {
+                  if (libraryError.value) {
+                    return GestureDetector(
+                      onTap: loadLibrary,
+                      child: Text('Playlist load failed. Tap to retry.',
+                          style: muted),
+                    );
+                  }
+                  final n = library.value?.channels.length;
+                  return Text(
+                      n == null
+                          ? 'Loading playlist…'
+                          : 'Onair Playlist: $n channels',
+                      style: muted);
+                },
+              ),
               const SizedBox(height: 8),
               const Text('Start watching',
                   style: TextStyle(
@@ -56,7 +82,7 @@ class HomeScreen extends StatelessWidget {
               const SizedBox(height: 18),
               _Pill('Import playlist',
                   primary: true,
-                  onTap: () => _later(context, 'Playlist আসবে Part 6-এ')),
+                  onTap: () => _later(context, 'Import আসবে Part 18-এ')),
               const SizedBox(height: 10),
               _Pill('Play a stream link',
                   onTap: () => _later(context, 'Player আসবে Part 9-এ')),
@@ -97,15 +123,19 @@ class HomeScreen extends StatelessWidget {
             _Stat('—', 'top channel'),
           ]),
         ),
-        const _Section('Favorites  0'),
+        ValueListenableBuilder(
+            valueListenable: favorites,
+            builder: (_, f, __) => _Section('Favorites  ${f.length}')),
         Glass(
-          child: Text(
-              'No favorites yet. Tap the star on any channel to add it here.',
+          child: Text('Live TV-তে ★ চেপে favorite যোগ করুন।',
               style: muted.copyWith(fontSize: 16)),
         ),
         const SizedBox(height: 10),
         Wrap(spacing: 10, runSpacing: 10, children: [
-          _Pill('Channels (0)', onTap: () => onOpenTab(1)),
+          ValueListenableBuilder(
+              valueListenable: favorites,
+              builder: (_, f, __) => _Pill('Channels (${f.length})',
+                  onTap: () => onOpenTab(1))),
           _Pill('My Shows (0)',
               onTap: () => _later(context, 'My Shows আসবে Part 17-এ')),
         ]),

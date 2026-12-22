@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'home.dart';
 import 'icons.dart';
+import 'live.dart';
 import 'theme.dart';
 
 class Shell extends StatefulWidget {
@@ -31,7 +32,7 @@ class _ShellState extends State<Shell> {
     final dark = c.brightness == Brightness.dark;
     final pages = [
       HomeScreen(onOpenTab: (i) => setState(() => tab = i)),
-      const _Soon('Live TV', 'Part 7-এ তৈরি হবে'),
+      const LiveScreen(),
       const _Soon('Show', 'Part 12-এ তৈরি হবে'),
       const _Soon('Sports', 'Coming soon'),
       const _Soon('Gaming Arena', 'পরের একটি Part-এ তৈরি হবে'),

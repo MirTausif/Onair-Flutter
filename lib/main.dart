@@ -1,8 +1,15 @@
 import 'package:flutter/material.dart';
+import 'bridge.dart';
+import 'data.dart';
 import 'shell.dart';
 import 'theme.dart';
 
-void main() => runApp(const OnairApp());
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  loadLibrary();
+  loadFavorites();
+  runApp(const OnairApp());
+}
 
 class OnairApp extends StatefulWidget {
   const OnairApp({super.key});
