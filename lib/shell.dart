@@ -1,6 +1,7 @@
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'home.dart';
 import 'icons.dart';
 import 'theme.dart';
 
@@ -29,7 +30,7 @@ class _ShellState extends State<Shell> {
     final c = Theme.of(context).colorScheme;
     final dark = c.brightness == Brightness.dark;
     final pages = [
-      const _Soon('Home', 'Part 5-এ তৈরি হবে'),
+      HomeScreen(onOpenTab: (i) => setState(() => tab = i)),
       const _Soon('Live TV', 'Part 7-এ তৈরি হবে'),
       const _Soon('Show', 'Part 12-এ তৈরি হবে'),
       const _Soon('Sports', 'Coming soon'),
@@ -37,7 +38,8 @@ class _ShellState extends State<Shell> {
       _settings(c),
     ];
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
+      value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
+          .copyWith(statusBarColor: Colors.transparent),
       // Back button goes to Home first, then leaves the app.
       child: PopScope(
         canPop: tab == 0,
@@ -46,14 +48,7 @@ class _ShellState extends State<Shell> {
         },
         child: Scaffold(
           extendBody: true,
-          body: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: RadialGradient(
-                center: const Alignment(-.8, -.9),
-                radius: 1.3,
-                colors: [c.primary.withValues(alpha: .12), c.surface],
-              ),
-            ),
+          body: _Background(
             child: IndexedStack(index: tab, children: pages),
           ),
           bottomNavigationBar:
@@ -91,6 +86,10 @@ class _ShellState extends State<Shell> {
             ]),
           ),
           const SizedBox(height: 16),
+          Text(
+              'Screen refresh: ${View.of(context).display.refreshRate.round()} Hz',
+              style: TextStyle(color: c.onSurfaceVariant)),
+          const SizedBox(height: 16),
           SegmentedButton<ThemeMode>(
             segments: const [
               ButtonSegment(value: ThemeMode.system, label: Text('System')),
@@ -103,6 +102,43 @@ class _ShellState extends State<Shell> {
         ],
       );
     });
+  }
+}
+
+/// Near-black base with faint blue and violet light, like the old app.
+class _Background extends StatelessWidget {
+  const _Background({required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    final dark = c.brightness == Brightness.dark;
+    // Mono keeps the old navy tint; other colors tint with their accent.
+    final mono = c.primary == c.onSurface;
+    Widget glow(Alignment at, Color color, Widget child) => DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: RadialGradient(
+                center: at,
+                radius: 1.1,
+                colors: [color, color.withValues(alpha: 0)]),
+          ),
+          child: child,
+        );
+    return ColoredBox(
+      color: c.surface,
+      child: glow(
+        const Alignment(-1, -1),
+        mono
+            ? const Color(0xFF5A73C8).withValues(alpha: dark ? .16 : .10)
+            : c.primary.withValues(alpha: .12),
+        glow(
+          const Alignment(1, .9),
+          const Color(0xFF8A5AC8).withValues(alpha: dark ? .09 : .06),
+          SizedBox.expand(child: child),
+        ),
+      ),
+    );
   }
 }
 
@@ -177,7 +213,6 @@ class _NavBar extends StatelessWidget {
             BoxShadow(
                 color: Colors.black.withValues(alpha: dark ? .5 : .14),
                 blurRadius: 18,
-                offset: const Offset(0, 8),
                 blurStyle: BlurStyle.outer),
           ]),
           child: ClipRRect(

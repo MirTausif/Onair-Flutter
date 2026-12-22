@@ -1,4 +1,3 @@
-import 'dart:ui';
 import 'package:flutter/material.dart';
 
 /// Old app accent colors: [dark mode, light mode]
@@ -32,11 +31,19 @@ ThemeData onairTheme(Brightness b, String accent) {
 }
 
 /// Liquid glass card. The light starts exactly where you touch.
+/// No backdrop blur here: on a smooth background it is invisible but slow.
 class Glass extends StatefulWidget {
-  const Glass({super.key, required this.child, this.onTap, this.radius = 24});
+  const Glass({
+    super.key,
+    required this.child,
+    this.onTap,
+    this.radius = 24,
+    this.padding = const EdgeInsets.all(18),
+  });
   final Widget child;
   final VoidCallback? onTap;
   final double radius;
+  final EdgeInsetsGeometry padding;
 
   @override
   State<Glass> createState() => _GlassState();
@@ -72,45 +79,31 @@ class _GlassState extends State<Glass> {
         scale: _down ? 0.97 : 1,
         duration: const Duration(milliseconds: 140),
         curve: Curves.easeOut,
-        child: DecoratedBox(
-          decoration: BoxDecoration(borderRadius: r, boxShadow: [
-            BoxShadow(
-                color: Colors.black.withValues(alpha: dark ? .45 : .10),
-                blurRadius: 20,
-                offset: const Offset(0, 10),
-                blurStyle: BlurStyle.outer),
-          ]),
-          child: ClipRRect(
-            borderRadius: r,
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-              child: CustomPaint(
-              foregroundPainter: GlassEdge(widget.radius),
-              child: Container(
-                decoration: BoxDecoration(
-                  borderRadius: r,
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [
-                      Colors.white.withValues(alpha: dark ? .12 : .75),
-                      Colors.white.withValues(alpha: dark ? .04 : .45),
-                    ],
-                  ),
-                ),
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 220),
-                  padding: const EdgeInsets.all(18),
-                  decoration: BoxDecoration(
-                    gradient: RadialGradient(center: _at, radius: 1.2, colors: [
-                      c.primary.withValues(alpha: _down ? .28 : 0),
-                      c.primary.withValues(alpha: 0),
-                    ]),
-                  ),
-                  child: widget.child,
-                ),
+        child: CustomPaint(
+          foregroundPainter: GlassEdge(widget.radius),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: r,
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  Colors.white.withValues(alpha: dark ? .07 : .75),
+                  Colors.white.withValues(alpha: dark ? .025 : .45),
+                ],
               ),
+            ),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 220),
+              padding: widget.padding,
+              decoration: BoxDecoration(
+                borderRadius: r,
+                gradient: RadialGradient(center: _at, radius: 1.2, colors: [
+                  c.primary.withValues(alpha: _down ? .28 : 0),
+                  c.primary.withValues(alpha: 0),
+                ]),
               ),
+              child: widget.child,
             ),
           ),
         ),
