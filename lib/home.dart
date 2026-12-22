@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'community.dart';
@@ -202,16 +203,6 @@ class HomeScreen extends StatelessWidget {
             Text('›', style: TextStyle(fontSize: 26, color: c.onSurface)),
           ]),
         ),
-        Glass(
-          onTap: () => Navigator.push(context,
-              MaterialPageRoute<void>(builder: (_) => const ShowsScreen())),
-          child: const Text('My Shows  ›'),
-        ),
-        Glass(
-          onTap: () => Navigator.push(context,
-              MaterialPageRoute<void>(builder: (_) => const WrappedScreen())),
-          child: const Text('My TV Wrapped  ›'),
-        ),
         const _Section('Recently watched'),
         ValueListenableBuilder(
           valueListenable: recent,
@@ -220,15 +211,7 @@ class HomeScreen extends StatelessWidget {
               : _cards(context, r),
         ),
         const _Section('My TV Wrapped'),
-        Glass(
-          onTap: () => _later(context, 'Wrapped আসবে Part 18-এ'),
-          padding: const EdgeInsets.all(16),
-          child: const Row(children: [
-            _Stat('0 min', 'watched this week'),
-            _Stat('0 KB', 'data this week'),
-            _Stat('—', 'top channel'),
-          ]),
-        ),
+        const _WrappedCard(),
         ValueListenableBuilder(
             valueListenable: favorites,
             builder: (_, f, __) => _Section('Favorites  ${f.length}')),
@@ -253,12 +236,105 @@ class HomeScreen extends StatelessWidget {
               valueListenable: favorites,
               builder: (_, f, __) => _Pill('Channels (${f.length})',
                   onTap: () => onOpenTab(1))),
-          _Pill('My Shows (0)',
-              onTap: () => _later(context, 'My Shows আসবে Part 17-এ')),
+          _Pill('My Shows',
+              onTap: () => Navigator.push(context,
+                  MaterialPageRoute<void>(builder: (_) => const ShowsScreen()))),
         ]),
       ],
     );
   }
+}
+
+/// This week's numbers, from the same data as the Wrapped screen.
+class _WrappedCard extends StatefulWidget {
+  const _WrappedCard();
+
+  @override
+  State<_WrappedCard> createState() => _WrappedCardState();
+}
+
+class _WrappedCardState extends State<_WrappedCard>
+    with WidgetsBindingObserver {
+  String time = '0 min', data = '0 KB', top = '—';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _load();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  // Reload when the user comes back from the player.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final raw = await getPref('wrapped');
+      final days = raw == null || raw.isEmpty
+          ? <String, dynamic>{}
+          : jsonDecode(raw) as Map<String, dynamic>;
+      final now = DateTime.now();
+      final from = DateTime(now.year, now.month, now.day - 6)
+          .toIso8601String()
+          .substring(0, 10);
+      final channels = <String, num>{};
+      num secs = 0, bytes = 0;
+      for (final d in days.entries) {
+        if (d.key.compareTo(from) < 0) continue;
+        for (final c in (d.value as Map).entries) {
+          final v = c.value as List;
+          secs += v[0] as num;
+          bytes += v[1] as num;
+          final name = c.key as String;
+          channels[name] = (channels[name] ?? 0) + (v[0] as num);
+        }
+      }
+      var best = '—';
+      num most = -1;
+      channels.forEach((name, s) {
+        if (s > most) {
+          best = name;
+          most = s;
+        }
+      });
+      if (!mounted) return;
+      setState(() {
+        time = secs < 3600
+            ? '${secs ~/ 60} min'
+            : '${secs ~/ 3600} h ${(secs % 3600) ~/ 60} min';
+        data = bytes >= 1 << 30
+            ? '${(bytes / (1 << 30)).toStringAsFixed(2)} GB'
+            : bytes >= 1 << 20
+                ? '${(bytes / (1 << 20)).toStringAsFixed(1)} MB'
+                : '${bytes ~/ 1024} KB';
+        top = best;
+      });
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) => Glass(
+        onTap: () async {
+          await Navigator.push(context,
+              MaterialPageRoute<void>(builder: (_) => const WrappedScreen()));
+          _load();
+        },
+        padding: const EdgeInsets.all(16),
+        child: Row(children: [
+          _Stat(time, 'watched this week'),
+          _Stat(data, 'data this week'),
+          _Stat(top, 'top channel'),
+        ]),
+      );
 }
 
 class _Section extends StatelessWidget {
@@ -288,6 +364,8 @@ class _Stat extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style:
                     const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
             Text(label,

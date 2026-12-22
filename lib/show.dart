@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'theme.dart';
 
 const _ch = MethodChannel('onair');
 
@@ -18,12 +19,61 @@ Future<dynamic> getJson(Uri url, {String? token}) async {
   }
 }
 
-const _rows = {
-  'Trending Now': ('trending/all/week', <String, String>{}),
-  'Now Playing': ('movie/now_playing', <String, String>{}),
-  'Airing Now': ('tv/on_the_air', <String, String>{}),
-  'Anime': ('discover/tv', {'with_genres': '16', 'with_original_language': 'ja'}),
+/// TMDB token. It will come from the server later: change only this function.
+Future<String?> fetchShowToken() => _ch.invokeMethod<String>('get', {'key': 'tmdb'});
+
+typedef _Row = (String, String, Map<String, String>);
+
+_Row _lang(String title, String kind, String lang) =>
+    (title, 'discover/$kind', {'with_original_language': lang});
+
+/// Chip name -> rows under it. '' is the default page.
+final _pages = <String, List<_Row>>{
+  '': [
+    ('Trending Now', 'trending/all/week', {}),
+    ('Now Playing', 'movie/now_playing', {}),
+    ('Airing Now', 'tv/on_the_air', {}),
+    ('Upcoming Movies', 'movie/upcoming', {}),
+    ('Popular Movies', 'movie/popular', {}),
+  ],
+  'Series': [
+    ('Popular Series', 'tv/popular', {}),
+    ('Top Rated Series', 'tv/top_rated', {}),
+  ],
+  'Anime': [
+    ('Anime', 'discover/tv',
+        {'with_genres': '16', 'with_original_language': 'ja'}),
+  ],
+  'Asian': [
+    _lang('Korean Series', 'tv', 'ko'),
+    _lang('Japanese Series', 'tv', 'ja'),
+    _lang('Chinese Series', 'tv', 'zh'),
+  ],
+  'Drama': [
+    ('Drama Series', 'discover/tv', {'with_genres': '18'}),
+    ('Drama Movies', 'discover/movie', {'with_genres': '18'}),
+  ],
+  'Deshi': [
+    _lang('Bangla Movies', 'movie', 'bn'),
+    _lang('Bangla Series', 'tv', 'bn'),
+  ],
 };
+
+const _genres = {
+  'Action': '28',
+  'Comedy': '35',
+  'Crime': '80',
+  'Horror': '27',
+  'Romance': '10749',
+  'Sci-Fi': '878',
+  'Thriller': '53',
+};
+
+const _platforms = [
+  'Netflix', 'Prime Video', 'Disney+', 'Apple TV+', 'Hulu', 'JioHotstar',
+  'Youku', 'Mango TV', 'Bilibili', 'Hoichoi', 'Chorki', 'Bioscope',
+  'Deepto Play', 'Klikk', 'iScreen', 'Amazon MX Player',
+];
 
 class ShowScreen extends StatefulWidget {
   const ShowScreen({super.key});
@@ -33,22 +83,27 @@ class ShowScreen extends StatefulWidget {
 
 class _ShowScreenState extends State<ShowScreen> {
   String? token;
-  bool ready = false;
-  final input = TextEditingController();
-  Map<String, Future<List<Map>>> rows = {};
+  String page = '';
+  String query = '';
+  bool searching = false;
+  final cache = <String, Future<List<Map>>>{};
 
   @override
   void initState() {
     super.initState();
-    _ch.invokeMethod<String>('get', {'key': 'tmdb'}).then((t) {
-      if (mounted) _use(t);
-    });
+    _loadToken();
   }
 
-  @override
-  void dispose() {
-    input.dispose();
-    super.dispose();
+  Future<void> _loadToken() async {
+    String? t;
+    try {
+      t = await fetchShowToken();
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      cache.clear();
+      token = (t == null || t.isEmpty) ? null : t;
+    });
   }
 
   Future<List<Map>> _list(String path, Map<String, String> query) async {
@@ -61,106 +116,273 @@ class _ShowScreenState extends State<ShowScreen> {
         if (m['adult'] != true && m['poster_path'] != null)
           {
             ...m as Map,
-            'kind': m['media_type'] ??
-                (path.contains('tv') ? 'tv' : 'movie'),
+            'kind': m['media_type'] ?? (path.contains('tv') ? 'tv' : 'movie'),
           }
     ];
   }
 
-  void _use(String? t) {
-    setState(() {
-      ready = true;
-      token = (t == null || t.isEmpty) ? null : t;
-      rows = token == null
-          ? {}
-          : {for (final e in _rows.entries) e.key: _list(e.value.$1, e.value.$2)};
-    });
+  Future<List<Map>> _get(_Row r) =>
+      cache.putIfAbsent('${r.$2}${r.$3}', () => _list(r.$2, r.$3));
+
+  void _note(String text) => ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(
+        content: Text(text), behavior: SnackBarBehavior.floating));
+
+  void _open(Map m) {
+    Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => _Details(m, token!)));
   }
 
-  Future<void> _save() async {
-    final t = input.text.trim();
-    await _ch.invokeMethod('set', {'key': 'tmdb', 'value': t});
-    _use(t);
+  Future<void> _pickGenre() async {
+    final name = await showModalBottomSheet<String>(
+      context: context,
+      builder: (sheet) => ListView(shrinkWrap: true, children: [
+        for (final g in _genres.keys)
+          ListTile(title: Text(g), onTap: () => Navigator.pop(sheet, g)),
+      ]),
+    );
+    if (name != null && mounted) setState(() => page = name);
   }
 
-  void _search(String q) {
-    if (q.trim().isEmpty) return;
-    setState(() => rows = {
-          'Results: $q': _list('search/multi', {'query': q.trim()}),
-          ...{for (final e in rows.entries) if (!e.key.startsWith('Results')) e.key: e.value},
-        });
+  List<_Row> get _rows {
+    final genre = _genres[page];
+    return [
+      if (searching && query.isNotEmpty)
+        ('Results: $query', 'search/multi', {'query': query}),
+      ...?_pages[page],
+      if (genre != null) ...[
+        ('$page Movies', 'discover/movie', {'with_genres': genre}),
+      ],
+    ];
   }
+
+  Widget _box(double? width, double height, {Widget? child}) => Container(
+        width: width,
+        height: height,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(16),
+          color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .07),
+        ),
+        child: child,
+      );
+
+  Widget _heading(String text) => Padding(
+        padding: const EdgeInsets.fromLTRB(0, 22, 0, 10),
+        child: Text(text,
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+      );
+
+  Widget _hero() {
+    final empty = _box(null, 220,
+        child: Icon(Icons.movie_outlined,
+            size: 44,
+            color: Theme.of(context).colorScheme.onSurfaceVariant));
+    if (token == null) return empty;
+    return FutureBuilder<List<Map>>(
+      future: _get(_pages['']!.first),
+      builder: (_, s) {
+        final found = (s.data ?? const <Map>[])
+            .where((m) => m['backdrop_path'] != null);
+        if (found.isEmpty) return empty;
+        final m = found.first;
+        return GestureDetector(
+          onTap: () => _open(m),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(22),
+            child: SizedBox(
+              height: 220,
+              child: Stack(fit: StackFit.expand, children: [
+                Image.network(
+                    'https://image.tmdb.org/t/p/w780${m['backdrop_path']}',
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => empty),
+                const DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                        begin: Alignment.center,
+                        end: Alignment.bottomCenter,
+                        colors: [Colors.transparent, Colors.black87]),
+                  ),
+                ),
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: 14,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('${m['title'] ?? m['name'] ?? ''}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 22,
+                              fontWeight: FontWeight.w800)),
+                      const SizedBox(height: 8),
+                      FilledButton(
+                          onPressed: () => _open(m),
+                          child: const Text('Details')),
+                    ],
+                  ),
+                ),
+              ]),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _posters(_Row r) {
+    Widget blank() => ListView.separated(
+          scrollDirection: Axis.horizontal,
+          itemCount: 4,
+          separatorBuilder: (_, __) => const SizedBox(width: 10),
+          itemBuilder: (_, __) => _box(120, 180),
+        );
+    if (token == null) return blank();
+    return FutureBuilder<List<Map>>(
+      future: _get(r),
+      builder: (_, s) {
+        if (s.hasError) {
+          return _box(null, 180,
+              child: TextButton(
+                  onPressed: _loadToken, child: const Text('লোড হয়নি। আবার চাপুন')));
+        }
+        final list = s.data;
+        if (list == null) return blank();
+        if (list.isEmpty) return const Text('কিছু পাওয়া যায়নি');
+        return ListView.separated(
+          scrollDirection: Axis.horizontal,
+          itemCount: list.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 10),
+          itemBuilder: (_, i) => GestureDetector(
+            onTap: () => _open(list[i]),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(16),
+              child: Image.network(
+                  'https://image.tmdb.org/t/p/w342${list[i]['poster_path']}',
+                  width: 120,
+                  cacheWidth: 342,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) =>
+                      _box(120, 180, child: const Icon(Icons.movie))),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _platform(String name) => SizedBox(
+        width: 78,
+        child: Glass(
+          radius: 18,
+          padding: const EdgeInsets.all(6),
+          onTap: () => _note('$name পরের অংশে চালু হবে'),
+          child: Center(
+            child: Text(name,
+                maxLines: 2,
+                textAlign: TextAlign.center,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12)),
+          ),
+        ),
+      );
 
   @override
   Widget build(BuildContext context) {
     final pad = MediaQuery.paddingOf(context);
-    final padding = EdgeInsets.fromLTRB(14, pad.top + 14, 14, pad.bottom + 16);
-    if (!ready) return const SizedBox();
-    if (token == null) {
-      return ListView(padding: padding, children: [
-        const Text('Show', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
-        const SizedBox(height: 16),
-        const Text('পুরোনো অ্যাপের মতো আপনার TMDB API Read Access Token দিন।'),
-        TextField(controller: input, obscureText: true),
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    return ListView(
+      padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, pad.bottom + 16),
+      children: [
+        Row(children: [
+          Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('ONAIR',
+                  style: TextStyle(
+                      fontSize: 12, letterSpacing: 2, color: muted)),
+              const Text('Show',
+                  style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
+            ]),
+          ),
+          IconButton(
+            tooltip: 'Search',
+            icon: Icon(searching ? Icons.close : Icons.search),
+            onPressed: () => setState(() {
+              searching = !searching;
+              query = '';
+            }),
+          ),
+        ]),
+        if (searching)
+          TextField(
+            autofocus: true,
+            textInputAction: TextInputAction.search,
+            onSubmitted: (v) => setState(() => query = v.trim()),
+            decoration:
+                const InputDecoration(hintText: 'Search movies and series'),
+          ),
         const SizedBox(height: 12),
-        FilledButton(onPressed: _save, child: const Text('Save')),
-      ]);
-    }
-    return ListView(padding: padding, children: [
-      TextField(
-        textInputAction: TextInputAction.search,
-        onSubmitted: _search,
-        decoration: InputDecoration(
-          hintText: 'Search movies and series',
-          prefixIcon: const Icon(Icons.search),
-          suffixIcon: IconButton(
-              tooltip: 'API token',
-              icon: const Icon(Icons.key),
-              onPressed: () => _use(null)),
-        ),
-      ),
-      for (final e in rows.entries) ...[
-        Padding(
-          padding: const EdgeInsets.fromLTRB(0, 20, 0, 10),
-          child: Text(e.key,
-              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-        ),
+        _hero(),
+        _heading('Platforms'),
         SizedBox(
-          height: 180,
-          child: FutureBuilder<List<Map>>(
-            future: e.value,
-            builder: (context, s) {
-              if (s.hasError) {
-                return TextButton(
-                    onPressed: () => _use(token),
-                    child: const Text('লোড হয়নি। Token ও ইন্টারনেট দেখে আবার চাপুন।'));
-              }
-              if (!s.hasData) {
-                return const Center(child: CircularProgressIndicator());
-              }
-              if (s.data!.isEmpty) return const Text('কিছু পাওয়া যায়নি');
-              return ListView.separated(
-                scrollDirection: Axis.horizontal,
-                itemCount: s.data!.length,
-                separatorBuilder: (_, __) => const SizedBox(width: 10),
-                itemBuilder: (_, i) => GestureDetector(
-                  onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                      builder: (_) => _Details(s.data![i], token!))),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(16),
-                    child: Image.network(
-                        'https://image.tmdb.org/t/p/w342${s.data![i]['poster_path']}',
-                        width: 120, cacheWidth: 342, fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) =>
-                            const SizedBox(width: 120, child: Icon(Icons.movie))),
-                  ),
-                ),
-              );
-            },
+          height: 146,
+          child: GridView.count(
+            scrollDirection: Axis.horizontal,
+            crossAxisCount: 2,
+            mainAxisSpacing: 8,
+            crossAxisSpacing: 8,
+            childAspectRatio: 69 / 78,
+            padding: EdgeInsets.zero,
+            children: [for (final p in _platforms) _platform(p)],
           ),
         ),
+        const SizedBox(height: 14),
+        Glass(
+          onTap: () => _note('AI suggestion পরের অংশে চালু হবে'),
+          child: const Row(children: [
+            Icon(Icons.auto_awesome),
+            SizedBox(width: 12),
+            Expanded(
+                child:
+                    Text('Not sure which movie, series or anime to watch?')),
+            Icon(Icons.chevron_right),
+          ]),
+        ),
+        const SizedBox(height: 14),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(children: [
+            for (final name in _pages.keys)
+              if (name.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: Text(name),
+                    selected: page == name,
+                    // Tapping the selected chip again returns to the main page.
+                    onSelected: (on) => setState(() => page = on ? name : ''),
+                  ),
+                ),
+            ChoiceChip(
+              label: Text(_genres.containsKey(page) ? page : 'Genres'),
+              selected: _genres.containsKey(page),
+              onSelected: (_) => _pickGenre(),
+            ),
+          ]),
+        ),
+        for (final r in _rows) ...[
+          _heading(r.$1),
+          SizedBox(
+              key: ValueKey('${r.$2}${r.$3}'), height: 180, child: _posters(r)),
+        ],
       ],
-    ]);
+    );
   }
 }
 

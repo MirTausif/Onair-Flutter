@@ -23,17 +23,24 @@ const styles = <String, String>{
   'spat': 'Spatial UI',
 };
 
+/// 'high', 'balanced' or 'lite'.
+final graphics = ValueNotifier<String>('high');
+
 class StyleX extends ThemeExtension<StyleX> {
-  const StyleX(this.id);
-  final String id;
+  const StyleX(this.id, [this.gfx = 'high']);
+  final String id, gfx;
   @override
-  StyleX copyWith({String? id}) => StyleX(id ?? this.id);
+  StyleX copyWith({String? id, String? gfx}) =>
+      StyleX(id ?? this.id, gfx ?? this.gfx);
   @override
   StyleX lerp(StyleX? other, double t) => t < .5 ? this : (other ?? this);
 }
 
 String styleOf(BuildContext context) =>
     Theme.of(context).extension<StyleX>()?.id ?? 'liquid';
+
+String gfxOf(BuildContext context) =>
+    Theme.of(context).extension<StyleX>()?.gfx ?? 'high';
 
 /// Card look for every style except Liquid Glass.
 BoxDecoration styleBox(BuildContext context, double radius) {
@@ -136,7 +143,7 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
     useMaterial3: true,
     brightness: b,
     scaffoldBackgroundColor: bg,
-    extensions: [StyleX(style)],
+    extensions: [StyleX(style, graphics.value)],
     colorScheme: ColorScheme.fromSeed(seedColor: ac, brightness: b).copyWith(
       primary: ac,
       surface: bg,
@@ -214,7 +221,9 @@ class _GlassState extends State<Glass> {
         duration: const Duration(milliseconds: 140),
         curve: Curves.easeOut,
         child: CustomPaint(
-          foregroundPainter: GlassEdge(widget.radius),
+          // Lite draws no rim or shine.
+          foregroundPainter:
+              gfxOf(context) == 'lite' ? null : GlassEdge(widget.radius),
           child: DecoratedBox(
             decoration: BoxDecoration(
               borderRadius: r,

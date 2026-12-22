@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'bridge.dart';
 import 'data.dart';
+import 'live.dart';
 import 'player_settings.dart';
+import 'playlists.dart';
 import 'scanner.dart';
 import 'subtitle_settings.dart';
 import 'theme.dart';
@@ -29,47 +31,14 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsState extends State<SettingsScreen> {
-  final url = TextEditingController();
-  bool busy = false;
-
   @override
   void initState() {
     super.initState();
-    getPref('playlist').then((v) {
-      if (mounted) url.text = v ?? '';
-    });
-  }
-
-  @override
-  void dispose() {
-    url.dispose();
-    super.dispose();
+    loadViewPrefs();
   }
 
   void _say(String text) => ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(text), behavior: SnackBarBehavior.floating));
-
-  Future<void> _import() async {
-    final link = url.text.trim();
-    if (!link.startsWith('http')) return _say('সঠিক playlist link দিন');
-    setState(() => busy = true);
-    try {
-      final list = await fetchPlaylist(link);
-      await setPref('playlist', link);
-      library.value = Library(list);
-      libraryError.value = false;
-      if (mounted) _say('${list.length} channels যোগ হয়েছে');
-    } catch (e) {
-      if (mounted) _say('Playlist আনা গেল না। Link ও internet দেখুন।');
-    }
-    if (mounted) setState(() => busy = false);
-  }
-
-  Future<void> _builtIn() async {
-    await setPref('playlist', '');
-    url.clear();
-    await loadLibrary();
-  }
 
   Future<void> _update() async {
     const ch = MethodChannel('onair');
@@ -118,15 +87,20 @@ class _SettingsState extends State<SettingsScreen> {
     if (yes != true) return;
     await setPref('fav', '[]');
     await setPref('tmdb', '');
-    for (final k in ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped']) {
+    for (final k in ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'subAlpha', 'subWin', 'subWinA']) {
       await setPref(k, '');
     }
     favorites.value = {};
     scanStatus.value = {};
     hideDead.value = false;
+    gridLayout.value = true;
+    dataSaver.value = false;
     widget.onMode(ThemeMode.system);
     widget.onAccent('mono');
-    await _builtIn();
+    graphics.value = 'high';
+    await setPref('playlist', '');
+    await setPref('playlists', '');
+    await loadLibrary();
     if (mounted) _say('মুছে ফেলা হয়েছে। App বন্ধ করে আবার খুলুন।');
   }
 
@@ -149,25 +123,7 @@ class _SettingsState extends State<SettingsScreen> {
         const Text('Settings',
             style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
         _head('Playlist'),
-        Glass(
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            TextField(
-              controller: url,
-              keyboardType: TextInputType.url,
-              decoration: const InputDecoration(hintText: 'M3U link'),
-            ),
-            const SizedBox(height: 12),
-            Wrap(spacing: 10, children: [
-              FilledButton(
-                  onPressed: busy ? null : _import,
-                  child: Text(busy ? 'আনা হচ্ছে…' : 'Import')),
-              OutlinedButton(
-                  onPressed: busy ? null : _builtIn,
-                  child: const Text('Onair Playlist')),
-            ]),
-          ]),
-        ),
+        const PlaylistSettings(),
         _head('Player'),
         const PlayerSettings(),
         _head('Channel scanner'),
@@ -179,6 +135,7 @@ class _SettingsState extends State<SettingsScreen> {
           child:
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             SegmentedButton<ThemeMode>(
+              showSelectedIcon: false,
               segments: const [
                 ButtonSegment(value: ThemeMode.system, label: Text('System')),
                 ButtonSegment(value: ThemeMode.dark, label: Text('Dark')),
@@ -187,6 +144,22 @@ class _SettingsState extends State<SettingsScreen> {
               selected: {widget.mode},
               onSelectionChanged: (s) => widget.onMode(s.first),
             ),
+            const SizedBox(height: 8),
+            Row(children: [
+              const Expanded(child: Text('Graphics')),
+              DropdownButton<String>(
+                value: graphics.value,
+                items: const [
+                  DropdownMenuItem(value: 'high', child: Text('High')),
+                  DropdownMenuItem(value: 'balanced', child: Text('Balanced')),
+                  DropdownMenuItem(value: 'lite', child: Text('Lite')),
+                ],
+                onChanged: (v) {
+                  graphics.value = v!;
+                  setPref('gfx', v);
+                },
+              ),
+            ]),
             const SizedBox(height: 16),
             Wrap(spacing: 8, runSpacing: 8, children: [
               for (final e in styles.entries)
@@ -219,7 +192,50 @@ class _SettingsState extends State<SettingsScreen> {
             ]),
           ]),
         ),
+        _head('Channels'),
+        Glass(
+          child: ListenableBuilder(
+            listenable: Listenable.merge([gridLayout, dataSaver]),
+            builder: (_, __) => Column(children: [
+              Row(children: [
+                const Expanded(child: Text('Channel layout')),
+                DropdownButton<bool>(
+                  value: gridLayout.value,
+                  items: const [
+                    DropdownMenuItem(value: true, child: Text('Grid')),
+                    DropdownMenuItem(value: false, child: Text('List')),
+                  ],
+                  onChanged: (v) {
+                    gridLayout.value = v!;
+                    setPref('layout', v ? 'grid' : 'list');
+                  },
+                ),
+              ]),
+              Row(children: [
+                const Expanded(
+                    child: Text('Data saver (no logos, max 480p)')),
+                Switch(
+                  value: dataSaver.value,
+                  onChanged: (v) {
+                    dataSaver.value = v;
+                    setPref('dataSaver', v ? '1' : '');
+                  },
+                ),
+              ]),
+            ]),
+          ),
+        ),
         _head('Storage'),
+        FutureBuilder<int?>(
+          future:
+              const MethodChannel('onair').invokeMethod<int>('storage'),
+          builder: (_, s) => Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(s.data == null
+                ? 'হিসাব করা হচ্ছে…'
+                : 'App data: ${(s.data! / (1 << 20)).toStringAsFixed(1)} MB'),
+          ),
+        ),
         Glass(onTap: _clear, child: const Text('Clear all local data')),
         _head('App update'),
         Glass(onTap: _update, child: const Text('Check for update')),

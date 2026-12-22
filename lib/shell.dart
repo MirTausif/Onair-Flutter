@@ -64,10 +64,22 @@ class _ShellState extends State<Shell> {
         child: Scaffold(
           extendBody: true,
           body: _Background(
-            child: IndexedStack(index: tab, children: [
-              // A tab is built (and loads data) only after it is first opened.
-              for (var i = 0; i < pages.length; i++)
-                (visited..add(tab)).contains(i) ? pages[i] : const SizedBox(),
+            child: Stack(children: [
+              IndexedStack(index: tab, children: [
+                // A tab is built (and loads data) only after it is first opened.
+                for (var i = 0; i < pages.length; i++)
+                  (visited..add(tab)).contains(i) ? pages[i] : const SizedBox(),
+              ]),
+              // Keeps scrolled content from mixing with the status bar text.
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                height: MediaQuery.paddingOf(context).top,
+                child: IgnorePointer(
+                    child:
+                        ColoredBox(color: c.surface.withValues(alpha: .94))),
+              ),
             ]),
           ),
           bottomNavigationBar:
@@ -180,7 +192,8 @@ class _NavBar extends StatelessWidget {
                     final w = box.maxWidth / _labels.length;
                     return Stack(children: [
                       AnimatedPositioned(
-                        duration: const Duration(milliseconds: 320),
+                        duration: Duration(
+                            milliseconds: gfxOf(context) == 'lite' ? 0 : 320),
                         curve: Curves.easeOutCubic,
                         left: w * index,
                         top: 0,
@@ -202,7 +215,8 @@ class _NavBar extends StatelessWidget {
                       ]),
                     ]);
                   });
-    if (styleOf(context) != 'liquid') {
+    final gfx = gfxOf(context);
+    if (styleOf(context) == 'liquid' && gfx == 'lite') {
       return SafeArea(
         top: false,
         minimum: const EdgeInsets.only(bottom: 12),
@@ -211,8 +225,36 @@ class _NavBar extends StatelessWidget {
           child: Container(
             height: 62,
             padding: const EdgeInsets.all(5),
-            decoration: styleBox(context, 31),
+            decoration: BoxDecoration(
+              borderRadius: r,
+              color: c.surface,
+              border: Border.all(color: c.outline),
+            ),
             child: items,
+          ),
+        ),
+      );
+    }
+    if (styleOf(context) != 'liquid') {
+      return SafeArea(
+        top: false,
+        minimum: const EdgeInsets.only(bottom: 12),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          // See-through styles need a solid base, or page text shows through.
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: r,
+              color: const ['glass', 'spat'].contains(styleOf(context))
+                  ? c.surface.withValues(alpha: .92)
+                  : null,
+            ),
+            child: Container(
+              height: 62,
+              padding: const EdgeInsets.all(5),
+              decoration: styleBox(context, 31),
+              child: items,
+            ),
           ),
         ),
       );
@@ -232,7 +274,9 @@ class _NavBar extends StatelessWidget {
           child: ClipRRect(
             borderRadius: r,
             child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+              filter: ImageFilter.blur(
+                  sigmaX: gfx == 'balanced' ? 8 : 16,
+                  sigmaY: gfx == 'balanced' ? 8 : 16),
               child: CustomPaint(
                 foregroundPainter: const GlassEdge(31),
                 child: Container(

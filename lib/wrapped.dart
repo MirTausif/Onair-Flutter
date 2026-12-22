@@ -37,6 +37,62 @@ class _WrappedState extends State<WrappedScreen> {
       ? '${(b / (1 << 30)).toStringAsFixed(2)} GB'
       : '${(b / (1 << 20)).toStringAsFixed(1)} MB';
 
+  Future<void> _reset() async {
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('Wrapped-এর হিসাব মুছবেন?'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(d, false), child: const Text('না')),
+          FilledButton(
+              onPressed: () => Navigator.pop(d, true), child: const Text('মুছুন')),
+        ],
+      ),
+    );
+    if (yes != true) return;
+    await setPref('wrapped', '');
+    if (mounted) setState(() => days = {});
+  }
+
+  /// One bar of watch time for each day, oldest on the left.
+  Widget _graph() {
+    final count = range == 7 ? 7 : 30;
+    final now = DateTime.now();
+    final secs = <num>[
+      for (var i = count - 1; i >= 0; i--)
+        ((days[DateTime(now.year, now.month, now.day - i)
+                    .toIso8601String()
+                    .substring(0, 10)] as Map?)
+                ?.values
+                .fold<num>(0, (a, v) => a + ((v as List)[0] as num))) ??
+            0
+    ];
+    final most = secs.fold<num>(1, (a, v) => v > a ? v : a);
+    final color = Theme.of(context).colorScheme.primary;
+    return Glass(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('Last $count days · highest ${_time(most == 1 ? 0 : most)}'),
+        const SizedBox(height: 10),
+        SizedBox(
+          height: 80,
+          child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+            for (final s in secs)
+              Expanded(
+                child: Container(
+                  height: 3 + 77 * s / most,
+                  margin: const EdgeInsets.symmetric(horizontal: 1),
+                  decoration: BoxDecoration(
+                      color: color.withValues(alpha: s == 0 ? .2 : .9),
+                      borderRadius: BorderRadius.circular(3)),
+                ),
+              ),
+          ]),
+        ),
+      ]),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final now = DateTime.now();
@@ -72,6 +128,7 @@ class _WrappedState extends State<WrappedScreen> {
         const SizedBox(height: 14),
         Glass(child: Text('Watch time: ${_time(secs)}\nData used: ${_size(bytes)}')),
         const SizedBox(height: 14),
+        if (range != 1) ...[_graph(), const SizedBox(height: 14)],
         Wrap(spacing: 8, children: [
           ChoiceChip(
               label: const Text('By time'),
@@ -89,6 +146,8 @@ class _WrappedState extends State<WrappedScreen> {
             trailing: Text('${_time(top[i].value[0])} · ${_size(top[i].value[1])}'),
           ),
         if (top.isEmpty) const ListTile(title: Text('এখনো কোনো হিসাব নেই')),
+        const SizedBox(height: 14),
+        OutlinedButton(onPressed: _reset, child: const Text('Reset Wrapped data')),
       ]),
     );
   }

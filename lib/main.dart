@@ -34,6 +34,8 @@ class _OnairAppState extends State<OnairApp> {
     final m = await getPref('theme');
     final a = await getPref('accent');
     final s = await getPref('style');
+    final g = await getPref('gfx');
+    graphics.value = g == 'balanced' || g == 'lite' ? g! : 'high';
     if (!mounted) return;
     setState(() {
       mode = ThemeMode.values.asNameMap()[m] ?? ThemeMode.system;
@@ -44,7 +46,9 @@ class _OnairAppState extends State<OnairApp> {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
+    return ValueListenableBuilder(
+      valueListenable: graphics,
+      builder: (_, __, ___) => MaterialApp(
       title: 'Onair',
       debugShowCheckedModeBanner: false,
       theme: onairTheme(Brightness.light, accent, style),
@@ -66,6 +70,7 @@ class _OnairAppState extends State<OnairApp> {
           setState(() => accent = a);
           setPref('accent', a);
         },
+      ),
       ),
     );
   }

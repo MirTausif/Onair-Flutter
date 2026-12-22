@@ -69,23 +69,42 @@ Future<bool> playChannel(List<Channel> list, int i) async {
   return true;
 }
 
+const builtInPlaylist = 'builtin';
+
+Future<List<Channel>> _builtInChannels() async {
+  final data = await rootBundle.load('playlist.gz');
+  final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+  return compute(_decode, bytes);
+}
+
 Future<void> loadLibrary() async {
   loadRecent();
   libraryError.value = false;
   library.value = null;
   try {
-    final url = await getPref('playlist') ?? '';
-    if (url.isNotEmpty) {
+    // One entry per line; several playlists are merged.
+    final active = (await getPref('playlist') ?? '')
+        .split('\n')
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final merged = <Channel>[];
+    final seen = <String>{};
+    void add(List<Channel> list) =>
+        merged.addAll(list.where((c) => seen.add(c.url)));
+    for (final link in active) {
+      if (link == builtInPlaylist) {
+        add(await _builtInChannels());
+        continue;
+      }
       try {
-        library.value = Library(await fetchPlaylist(url));
-        return;
+        add(await fetchPlaylist(link));
       } catch (e) {
-        debugPrint('Imported playlist failed, using built-in: $e');
+        debugPrint('Imported playlist failed: $e');
       }
     }
-    final data = await rootBundle.load('playlist.gz');
-    final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-    library.value = Library(await compute(_decode, bytes));
+    // Nothing ticked, or nothing could be loaded: use the built-in list.
+    if (merged.isEmpty) add(await _builtInChannels());
+    library.value = Library(merged);
   } catch (e) {
     debugPrint('Playlist load failed: $e');
     libraryError.value = true;
@@ -119,7 +138,7 @@ final _blocked = RegExp(
 final _country = RegExp(r'\.([a-zA-Z]{2})(?:@|$)');
 
 const _countryList =
-    'ae:UAE,af:Afghanistan,al:Albania,am:Armenia,ao:Angola,ar:Argentina,at:Austria,au:Australia,az:Azerbaijan,ba:Bosnia,bd:Bangladesh,be:Belgium,bg:Bulgaria,bh:Bahrain,bo:Bolivia,br:Brazil,by:Belarus,ca:Canada,cd:DR Congo,ch:Switzerland,ci:Ivory Coast,cl:Chile,cm:Cameroon,cn:China,co:Colombia,cr:Costa Rica,cu:Cuba,cy:Cyprus,cz:Czechia,de:Germany,dk:Denmark,do:Dominican Republic,dz:Algeria,ec:Ecuador,ee:Estonia,eg:Egypt,es:Spain,et:Ethiopia,fi:Finland,fr:France,ge:Georgia,gh:Ghana,gr:Greece,gt:Guatemala,hk:Hong Kong,hn:Honduras,hr:Croatia,ht:Haiti,hu:Hungary,id:Indonesia,ie:Ireland,il:Israel,in:India,iq:Iraq,ir:Iran,is:Iceland,it:Italy,jm:Jamaica,jo:Jordan,jp:Japan,ke:Kenya,kg:Kyrgyzstan,kh:Cambodia,kr:South Korea,kw:Kuwait,kz:Kazakhstan,la:Laos,lb:Lebanon,lk:Sri Lanka,lt:Lithuania,lu:Luxembourg,lv:Latvia,ly:Libya,ma:Morocco,md:Moldova,me:Montenegro,mk:North Macedonia,mm:Myanmar,mn:Mongolia,mt:Malta,mv:Maldives,mx:Mexico,my:Malaysia,mz:Mozambique,ng:Nigeria,ni:Nicaragua,nl:Netherlands,no:Norway,np:Nepal,nz:New Zealand,om:Oman,pa:Panama,pe:Peru,ph:Philippines,pk:Pakistan,pl:Poland,pr:Puerto Rico,ps:Palestine,pt:Portugal,py:Paraguay,qa:Qatar,ro:Romania,rs:Serbia,ru:Russia,rw:Rwanda,sa:Saudi Arabia,sd:Sudan,se:Sweden,sg:Singapore,si:Slovenia,sk:Slovakia,sn:Senegal,so:Somalia,sv:El Salvador,sy:Syria,th:Thailand,tj:Tajikistan,tm:Turkmenistan,tn:Tunisia,tr:Turkey,tt:Trinidad and Tobago,tw:Taiwan,tz:Tanzania,ua:Ukraine,ug:Uganda,uk:United Kingdom,us:United States,uy:Uruguay,uz:Uzbekistan,ve:Venezuela,vn:Vietnam,xk:Kosovo,ye:Yemen,za:South Africa,zm:Zambia,zw:Zimbabwe';
+    'ae:UAE,af:Afghanistan,al:Albania,am:Armenia,ao:Angola,ar:Argentina,at:Austria,au:Australia,az:Azerbaijan,ba:Bosnia,bd:Bangladesh,be:Belgium,bg:Bulgaria,bh:Bahrain,bo:Bolivia,br:Brazil,by:Belarus,ca:Canada,cd:DR Congo,ch:Switzerland,ci:Ivory Coast,cl:Chile,cm:Cameroon,cn:China,co:Colombia,cr:Costa Rica,cu:Cuba,cy:Cyprus,cz:Czechia,de:Germany,dk:Denmark,do:Dominican Republic,dz:Algeria,ec:Ecuador,ee:Estonia,eg:Egypt,es:Spain,et:Ethiopia,fi:Finland,fr:France,ge:Georgia,gh:Ghana,gr:Greece,gt:Guatemala,hk:Hong Kong,hn:Honduras,hr:Croatia,ht:Haiti,hu:Hungary,id:Indonesia,ie:Ireland,il:Israel,in:India,iq:Iraq,ir:Iran,is:Iceland,it:Italy,jm:Jamaica,jo:Jordan,jp:Japan,ke:Kenya,kg:Kyrgyzstan,kh:Cambodia,kr:South Korea,kw:Kuwait,kz:Kazakhstan,la:Laos,lb:Lebanon,lk:Sri Lanka,lt:Lithuania,lu:Luxembourg,lv:Latvia,ly:Libya,ma:Morocco,md:Moldova,me:Montenegro,mk:North Macedonia,mm:Myanmar,mn:Mongolia,mt:Malta,mv:Maldives,mx:Mexico,my:Malaysia,mz:Mozambique,ng:Nigeria,ni:Nicaragua,nl:Netherlands,no:Norway,np:Nepal,nz:New Zealand,om:Oman,pa:Panama,pe:Peru,ph:Philippines,pk:Pakistan,pl:Poland,pr:Puerto Rico,ps:Palestine,pt:Portugal,py:Paraguay,qa:Qatar,ro:Romania,rs:Serbia,ru:Russia,rw:Rwanda,sa:Saudi Arabia,sd:Sudan,se:Sweden,sg:Singapore,si:Slovenia,sk:Slovakia,sn:Senegal,so:Somalia,sv:El Salvador,sy:Syria,th:Thailand,tj:Tajikistan,tm:Turkmenistan,tn:Tunisia,tr:Turkey,tt:Trinidad and Tobago,tw:Taiwan,tz:Tanzania,ua:Ukraine,ug:Uganda,uk:United Kingdom,us:United States,uy:Uruguay,uz:Uzbekistan,ve:Venezuela,vn:Vietnam,xk:Kosovo,ye:Yemen,za:South Africa,zm:Zambia,zw:Zimbabwe,ad:Andorra,ag:Antigua & Barbuda,ai:Anguilla,as:American Samoa,aw:Aruba,bb:Barbados,bf:Burkina Faso,bi:Burundi,bj:Benin,bm:Bermuda,bn:Brunei,bs:Bahamas,bt:Bhutan,bw:Botswana,bz:Belize,cg:Congo,cv:Cape Verde,cw:Curacao,dj:Djibouti,dm:Dominica,er:Eritrea,fj:Fiji,fo:Faroe Islands,ga:Gabon,gd:Grenada,gf:French Guiana,gi:Gibraltar,gl:Greenland,gm:Gambia,gn:Guinea,gp:Guadeloupe,gq:Equatorial Guinea,gu:Guam,gw:Guinea-Bissau,gy:Guyana,kn:Saint Kitts & Nevis,ky:Cayman Islands,lc:Saint Lucia,li:Liechtenstein,lr:Liberia,ls:Lesotho,mc:Monaco,mg:Madagascar,ml:Mali,mo:Macau,mq:Martinique,mr:Mauritania,mu:Mauritius,mw:Malawi,na:Namibia,nc:New Caledonia,ne:Niger,pf:French Polynesia,pg:Papua New Guinea,re:Reunion,sb:Solomon Islands,sc:Seychelles,sl:Sierra Leone,sm:San Marino,sr:Suriname,ss:South Sudan,sz:Eswatini,td:Chad,tg:Togo,tl:Timor-Leste,to:Tonga,va:Vatican City,vc:Saint Vincent,vg:British Virgin Islands,vi:US Virgin Islands,vu:Vanuatu,ws:Samoa';
 final _countries = {
   for (final e in _countryList.split(',')) e.split(':')[0]: e.split(':')[1]
 };

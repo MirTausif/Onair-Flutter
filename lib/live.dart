@@ -3,6 +3,15 @@ import 'bridge.dart';
 import 'data.dart';
 import 'scanner.dart';
 
+final gridLayout = ValueNotifier(true);
+final dataSaver = ValueNotifier(false);
+
+/// Reads the saved "Channel layout" and "Data saver" settings.
+Future<void> loadViewPrefs() async {
+  gridLayout.value = await getPref('layout') != 'list';
+  dataSaver.value = await getPref('dataSaver') == '1';
+}
+
 const _icons = {
   'Sports': Icons.sports_basketball,
   'News': Icons.article_outlined,
@@ -31,8 +40,15 @@ class LiveScreen extends StatefulWidget {
 
 class _LiveScreenState extends State<LiveScreen> {
   final search = TextEditingController();
-  bool grid = true, showCategories = false, favOnly = false;
+  bool showCategories = false, favOnly = false;
+  bool get grid => gridLayout.value;
   String? category, country;
+
+  @override
+  void initState() {
+    super.initState();
+    loadViewPrefs();
+  }
 
   @override
   void dispose() {
@@ -49,8 +65,15 @@ class _LiveScreenState extends State<LiveScreen> {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-        listenable: Listenable.merge(
-            [library, libraryError, favorites, scanStatus, hideDead]),
+        listenable: Listenable.merge([
+          library,
+          libraryError,
+          favorites,
+          scanStatus,
+          hideDead,
+          gridLayout,
+          dataSaver
+        ]),
         builder: (context, _) {
           final lib = library.value;
           if (lib == null) {
@@ -95,7 +118,10 @@ class _LiveScreenState extends State<LiveScreen> {
                 IconButton(
                   tooltip: grid ? 'List' : 'Grid',
                   icon: Icon(grid ? Icons.view_list : Icons.grid_view),
-                  onPressed: () => setState(() => grid = !grid),
+                  onPressed: () {
+                    gridLayout.value = !grid;
+                    setPref('layout', grid ? 'grid' : 'list');
+                  },
                 ),
                 IconButton(
                   tooltip: 'Filter by country',
@@ -305,7 +331,7 @@ class _Logo extends StatelessWidget {
     return SizedBox(
       width: 46,
       height: 46,
-      child: ch.logo.startsWith('http')
+      child: !dataSaver.value && ch.logo.startsWith('http')
           ? Image.network(ch.logo,
               cacheWidth: 140, errorBuilder: (_, __, ___) => letter)
           : letter,

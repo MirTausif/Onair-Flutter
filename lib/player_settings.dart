@@ -21,7 +21,7 @@ class _PlayerSettingsState extends State<PlayerSettings> {
   final agent = TextEditingController();
   final referer = TextEditingController();
   String aspect = '0', quality = '';
-  bool background = false;
+  bool background = false, boost = false;
 
   @override
   void initState() {
@@ -35,11 +35,13 @@ class _PlayerSettingsState extends State<PlayerSettings> {
     final b = await getPref('background');
     final u = await getPref('userAgent');
     final r = await getPref('referer');
+    final v = await getPref('boost');
     if (!mounted) return;
     setState(() {
       aspect = aspects.containsKey(a) ? a! : '0';
       quality = qualities.containsKey(q) ? q! : '';
       background = b == '1';
+      boost = v == '1';
       agent.text = u ?? '';
       referer.text = r ?? '';
     });
@@ -96,6 +98,16 @@ class _PlayerSettingsState extends State<PlayerSettings> {
             onChanged: (v) {
               setState(() => background = v);
               setPref('background', v ? '1' : '');
+            },
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Volume boost above 100%'),
+            subtitle: const Text('বেশি জোরে শব্দ ফাটতে পারে ও কানের ক্ষতি হতে পারে।'),
+            value: boost,
+            onChanged: (v) {
+              setState(() => boost = v);
+              setPref('boost', v ? '1' : '');
             },
           ),
         ]),

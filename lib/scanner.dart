@@ -19,6 +19,18 @@ Future<void> loadScan() async {
     }
     hideDead.value = await getPref('hideDead') == '1';
   } catch (_) {}
+  library.addListener(_autoScan);
+  _autoScan();
+}
+
+/// Runs one round by itself when the chosen number of days has passed.
+Future<void> _autoScan() async {
+  if (library.value == null) return;
+  final days = int.tryParse(await getPref('recheck') ?? '') ?? 0;
+  if (days == 0) return;
+  final last = int.tryParse(await getPref('lastScan') ?? '') ?? 0;
+  if (DateTime.now().millisecondsSinceEpoch - last < days * 86400000) return;
+  await scan(int.tryParse(await getPref('scanCount') ?? '') ?? 100);
 }
 
 Future<bool> _alive(String url) async {
@@ -38,7 +50,7 @@ Future<bool> _alive(String url) async {
 }
 
 /// Checks unchecked channels first; starts over when all are done.
-Future<void> scan(int count) async {
+Future<void> scan(int count, {bool onlyDead = false}) async {
   if (scanProgress.value != null) return;
   _stop = false;
   scanProgress.value = '0';
@@ -47,8 +59,12 @@ Future<void> scan(int count) async {
       for (final c in library.value?.channels ?? <Channel>[])
         if (c.url.startsWith('http')) c.url
     ];
-    var todo = web.where((u) => !scanStatus.value.containsKey(u)).toList();
-    if (todo.isEmpty) todo = web;
+    var todo = web
+        .where((u) => onlyDead
+            ? scanStatus.value[u] == false
+            : !scanStatus.value.containsKey(u))
+        .toList();
+    if (todo.isEmpty && !onlyDead) todo = web;
     todo = todo.take(count).toList();
     for (var i = 0; i < todo.length && !_stop; i += 5) {
       final part = todo.skip(i).take(5).toList();
@@ -60,6 +76,7 @@ Future<void> scan(int count) async {
       scanProgress.value = '${i + part.length}/${todo.length}';
     }
     await setPref('scan', jsonEncode(scanStatus.value));
+    await setPref('lastScan', '${DateTime.now().millisecondsSinceEpoch}');
   } finally {
     scanProgress.value = null;
   }
@@ -72,7 +89,23 @@ class ScannerSettings extends StatefulWidget {
 }
 
 class _ScannerState extends State<ScannerSettings> {
-  int count = 100;
+  int count = 100, recheck = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final n = int.tryParse(await getPref('scanCount') ?? '');
+    final d = int.tryParse(await getPref('recheck') ?? '');
+    if (!mounted) return;
+    setState(() {
+      count = const [100, 200, 500].contains(n) ? n! : 100;
+      recheck = const [0, 1, 3, 7].contains(d) ? d! : 0;
+    });
+  }
 
   void _dead() {
     final names = [
@@ -105,7 +138,26 @@ class _ScannerState extends State<ScannerSettings> {
                     for (final n in [100, 200, 500])
                       DropdownMenuItem(value: n, child: Text('$n'))
                   ],
-                  onChanged: (v) => setState(() => count = v ?? 100),
+                  onChanged: (v) {
+                    setState(() => count = v ?? 100);
+                    setPref('scanCount', '$count');
+                  },
+                ),
+              ]),
+              Row(children: [
+                const Expanded(child: Text('Re-check every')),
+                DropdownButton<int>(
+                  value: recheck,
+                  items: const [
+                    DropdownMenuItem(value: 0, child: Text('Off')),
+                    DropdownMenuItem(value: 1, child: Text('1 day')),
+                    DropdownMenuItem(value: 3, child: Text('3 days')),
+                    DropdownMenuItem(value: 7, child: Text('7 days')),
+                  ],
+                  onChanged: (v) {
+                    setState(() => recheck = v ?? 0);
+                    setPref('recheck', '$recheck');
+                  },
                 ),
               ]),
               SwitchListTile(
@@ -127,6 +179,11 @@ class _ScannerState extends State<ScannerSettings> {
                 TextButton(
                     onPressed: dead == 0 ? null : _dead,
                     child: Text('Dead channels ($dead)')),
+                TextButton(
+                    onPressed: dead == 0 || running
+                        ? null
+                        : () => scan(count, onlyDead: true),
+                    child: const Text('Re-check dead')),
               ]),
             ]);
           },
