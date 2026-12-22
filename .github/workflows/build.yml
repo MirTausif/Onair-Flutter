@@ -27,41 +27,18 @@ jobs:
           grep -q 'com.onair.tv.beta' android/app/build.gradle.kts
           sed -i 's/android:label="tv"/android:label="Onair Beta"/' android/app/src/main/AndroidManifest.xml
           for d in android/app/src/main/res/mipmap-*; do cp ic_launcher.png "$d/ic_launcher.png"; done
-          # Ask Android for the highest refresh rate (120 Hz).
-          KT=android/app/src/main/kotlin/com/onair/tv/MainActivity.kt
-          test -f "$KT"
-          cat > "$KT" <<'EOT'
-          package com.onair.tv
-
-          import android.os.Build
-          import android.os.Bundle
-          import io.flutter.embedding.android.FlutterActivity
-
-          class MainActivity : FlutterActivity() {
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  useFastestRefresh()
-              }
-
-              override fun onResume() {
-                  super.onResume()
-                  useFastestRefresh()
-              }
-
-              @Suppress("DEPRECATION")
-              private fun useFastestRefresh() {
-                  if (Build.VERSION.SDK_INT < 23) return
-                  val display = windowManager.defaultDisplay
-                  val now = display.mode
-                  val best = display.supportedModes
-                      .filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }
-                      .maxByOrNull { it.refreshRate } ?: return
-                  val params = window.attributes
-                  params.preferredDisplayModeId = best.modeId
-                  window.attributes = params
-              }
-          }
-          EOT
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    <application android:usesCleartextTraffic="true"|' "$M"
+          grep -q 'android.permission.INTERNET' "$M"
+          # Native player.
+          sed -i 's|</application>|<activity android:name=".PlayerActivity" android:exported="false" android:supportsPictureInPicture="true" android:screenOrientation="sensorLandscape" android:configChanges="orientation\|screenSize\|screenLayout\|smallestScreenSize" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"/></application>|' "$M"
+          grep -q 'PlayerActivity' "$M"
+          printf '\ndependencies {\n' >> android/app/build.gradle.kts
+          for m in exoplayer exoplayer-hls exoplayer-dash exoplayer-rtsp ui; do echo "    implementation(\"androidx.media3:media3-$m:1.5.0\")" >> android/app/build.gradle.kts; done
+          echo '}' >> android/app/build.gradle.kts
+          cp PlayerActivity.kt android/app/src/main/kotlin/com/onair/tv/
+          # Kotlin bridge.
+          cp MainActivity.kt android/app/src/main/kotlin/com/onair/tv/MainActivity.kt
       - name: Build
         run: flutter build apk --release --target-platform android-arm64 --build-number=$((100000 + GITHUB_RUN_NUMBER))
       - name: Sign with Onair key
