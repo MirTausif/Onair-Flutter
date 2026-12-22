@@ -140,7 +140,7 @@ class PlayerActivity : Activity() {
         val row = LinearLayout(this)
         bar = row
         fun button(text: String, action: () -> Unit) {
-            row.addView(glass(text, action), LinearLayout.LayoutParams(-2, -2).apply {
+            row.addView(glass(text, action).also { icon(it, text) }, LinearLayout.LayoutParams(-2, -2).apply {
                 setMargins(dp(4), dp(4), dp(4), dp(4))
             })
         }
@@ -336,6 +336,59 @@ class PlayerActivity : Activity() {
     }
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
+
+    // Line icons on a 24x24 grid. "M" starts a line, the other points continue it.
+    private val icons = mapOf(
+        "Quality" to "M3 7 21 7 M3 17 21 17 M9 4 9 10 M15 14 15 20",
+        "Audio" to "M9 18 9 5 19 3 19 16 M9 18 6 20 4 18 6 16 9 18 M19 16 16 18 14 16 16 14 19 16",
+        "Subtitle" to "M3 5 21 5 21 19 3 19 3 5 M6 15 12 15 M15 15 18 15",
+        "Aspect" to "M4 9 4 4 9 4 M15 4 20 4 20 9 M20 15 20 20 15 20 M9 20 4 20 4 15",
+        "Mute" to "M4 9 8 9 13 5 13 19 8 15 4 15 4 9 M16 9 21 15 M21 9 16 15",
+        "Mirror" to "M12 3 12 21 M9 7 3 17 9 17 9 7 M15 7 21 17 15 17 15 7",
+        "Enhance" to "M12 3 14 10 21 12 14 14 12 21 10 14 3 12 10 10 12 3",
+        "PiP" to "M3 5 21 5 21 19 3 19 3 5 M12 12 18 12 18 16 12 16 12 12",
+        "Last channel" to "M9 5 4 10 9 15 M4 10 15 10 20 14 20 19",
+        "Speed" to "M4 18 3 13 6 8 12 6 18 8 21 13 20 18 M12 15 16 10",
+        "Sleep" to "M14 3 8 5 4 11 6 18 12 21 18 19 21 14 15 15 11 11 11 7 14 3",
+        "Night" to "M12 3 18 5 21 12 18 19 12 21 6 19 3 12 6 5 12 3 12 21",
+        "Repeat" to "M4 11 4 7 19 7 M16 4 19 7 16 10 M20 13 20 17 5 17 M8 14 5 17 8 20",
+        "Lock" to "M6 11 18 11 18 20 6 20 6 11 M8 11 8 6 10 4 14 4 16 6 16 11",
+        "Info" to "M12 3 18 5 21 12 18 19 12 21 6 19 3 12 6 5 12 3 M12 11 12 17 M12 7 12 8",
+    )
+
+    /** Shows an icon instead of the word; the word stays for screen readers. */
+    private fun icon(button: Button, label: String) {
+        val data = icons[label] ?: return
+        val path = android.graphics.Path()
+        val parts = data.split(" ")
+        var i = 0
+        while (i < parts.size) {
+            val move = parts[i].startsWith("M")
+            val x = parts[i].removePrefix("M").toFloat()
+            val y = parts[i + 1].toFloat()
+            if (move) path.moveTo(x, y) else path.lineTo(x, y)
+            i += 2
+        }
+        val size = dp(22)
+        path.transform(android.graphics.Matrix().apply { setScale(size / 24f, size / 24f) })
+        val shape = android.graphics.drawable.shapes.PathShape(path, size.toFloat(), size.toFloat())
+        val drawable = android.graphics.drawable.ShapeDrawable(shape).apply {
+            paint.color = Color.WHITE
+            paint.style = android.graphics.Paint.Style.STROKE
+            paint.strokeWidth = dp(2).toFloat()
+            paint.strokeCap = android.graphics.Paint.Cap.ROUND
+            paint.strokeJoin = android.graphics.Paint.Join.ROUND
+            paint.isAntiAlias = true
+            intrinsicWidth = size
+            intrinsicHeight = size
+            setBounds(0, 0, size, size)
+        }
+        button.text = ""
+        button.contentDescription = label
+        button.setCompoundDrawables(drawable, null, null, null)
+        button.setPadding(dp(13), 0, dp(13), 0)
+        if (Build.VERSION.SDK_INT >= 26) button.tooltipText = label
+    }
 
     /** Translucent pill with a bright rim, matching the app's glass look. */
     private fun glass(label: String, action: () -> Unit) = Button(this).apply {
