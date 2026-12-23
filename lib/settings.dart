@@ -467,6 +467,7 @@ class _SettingsState extends State<SettingsScreen> {
     final collect = await _countPrefList('adultCollect');
     final reports = await _countPrefList('problemReports');
     final storage = await _readStorage();
+    final stats = await appStatsLoad();
     if (!mounted) return;
     final lines = [
       '${tr('Channels (merged library)')}: ${library.value?.channels.length ?? tr('loading')}',
@@ -476,6 +477,10 @@ class _SettingsState extends State<SettingsScreen> {
       '${tr('Collect entries')}: $collect',
       '${tr('Problem reports (local)')}: $reports',
       '${tr('App data')}: ${storage == null ? tr('unknown') : _fmtBytes(storage)}',
+      'sharedSites: ${sharedSites.value.length}',
+      'hides: ${hides.value.length}',
+      'appStats installs: ${stats.length}'
+          '${stats.isEmpty ? ' (Firebase not configured or no records)' : ''}',
       '${tr('Account')}: ${authMode.value == 'guest' ? tr('Guest') : tr('Not signed in')} '
           '',
     ];

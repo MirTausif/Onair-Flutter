@@ -248,6 +248,10 @@ class _ShowsState extends State<ShowsScreen> {
     return Scaffold(
       appBar: AppBar(title: Text(tr('My Shows')), actions: [
         IconButton(
+            tooltip: tr('Export shows (JSON)'),
+            icon: const Icon(Icons.file_download_outlined),
+            onPressed: _export),
+        IconButton(
             tooltip: tr('Import shows (JSON)'),
             icon: const Icon(Icons.file_upload_outlined),
             onPressed: _import),
@@ -608,6 +612,59 @@ class _ShowsState extends State<ShowsScreen> {
       'u': DateTime.now().millisecondsSinceEpoch,
     });
     if (all != null) await _saveOrder(all!);
+  }
+
+  /// Export the exact JSON shape _import reads back (id/t/r/p/
+  /// ty/tv/va/pp), in the order shown. Copy puts it on the
+  /// clipboard; nothing is uploaded anywhere.
+  Future<void> _export() async {
+    final list = all ?? const <Map>[];
+    if (list.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(tr('No shows to export yet'))));
+      return;
+    }
+    final text = const JsonEncoder.withIndent('  ').convert([
+      for (final m in list)
+        {
+          'id': m['id'],
+          't': m['t'],
+          if (m['r'] is num) 'r': m['r'],
+          if (m['p'] == true) 'p': true,
+          if (m['ty'] != null) 'ty': m['ty'],
+          if (m['tv'] is num) 'tv': m['tv'],
+          if (m['va'] is num) 'va': m['va'],
+          if (m['pp'] is String && (m['pp'] as String).isNotEmpty)
+            'pp': m['pp'],
+        }
+    ]);
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: Text(tr('Export shows (JSON)')),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: SingleChildScrollView(child: SelectableText(text)),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(d),
+              child: Text(tr('Close'))),
+          FilledButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: text));
+                if (d.mounted) Navigator.pop(d);
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                      content: Text(tr('{n} shows copied as JSON')
+                          .replaceAll('{n}', '${list.length}'))));
+                }
+              },
+              child: Text(tr('Copy'))),
+        ],
+      ),
+    );
   }
 
   bool _importing = false;

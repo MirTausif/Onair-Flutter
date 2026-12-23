@@ -1774,7 +1774,9 @@ class ShowCatalogue {
           ),
         ];
       }
-      return sortSources(hits, preferredSite: 'deeptoplay');
+      return sortSources(
+          [for (final s in hits) if (!isHiddenUrl(s.pageUrl)) s],
+          preferredSite: 'deeptoplay');
     }
     final y = int.tryParse(year) ?? 0;
     // Junk year (0 / far future from a static/TMDB row) must not
@@ -1803,7 +1805,9 @@ class ShowCatalogue {
             preferredSite != 'katdrama'
         ? ''
         : preferredSite;
-    return sortSources(hits, anime: anime, preferredSite: preferred);
+    return sortSources(
+        [for (final s in hits) if (!isHiddenUrl(s.pageUrl)) s],
+        anime: anime, preferredSite: preferred);
   }
 
   ShowItem _item(List<ShowSource> group,

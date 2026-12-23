@@ -23,6 +23,98 @@ import 'theme.dart' show PosterSemantics, fontGrow, gridCols, pushOnce;
 /// layer too, so a caller passing adult:true can never leak it.
 bool mangaAdultAllowed() => AdultGate.open;
 
+// ---- library / continue reading -------------------------------------
+// One pref list (newest first, cap 50): the manga, the chapter
+// being read and the page. Reader writes it; MangaScreen surfaces
+// it as a Continue reading rail and detail shows a Continue
+// button. Adult entries are stored flagged and only ever shown
+// on the gated adult screen while the gate is open.
+class MangaLibraryEntry {
+  MangaLibraryEntry(this.item, this.chapter, this.page, this.adult, this.at);
+  final MangaItem item;
+  final MangaChapter chapter;
+  final int page;
+  final bool adult;
+  final int at;
+}
+
+Future<List<MangaLibraryEntry>> mangaLibrary() async {
+  try {
+    final dynamic raw = jsonDecode(await getPref('mangaLibrary') ?? '[]');
+    if (raw is! List) return <MangaLibraryEntry>[];
+    return <MangaLibraryEntry>[
+      for (final dynamic e in raw)
+        if (e is Map && '${e['id'] ?? ''}'.isNotEmpty)
+          MangaLibraryEntry(
+            MangaItem(
+              id: '${e['id']}',
+              title: '${e['title'] ?? ''}',
+              cover: '${e['cover'] ?? ''}',
+              description: '',
+              source: '${e['source'] ?? 'MangaDex'}',
+              url: '${e['url'] ?? ''}',
+              siteId: '${e['siteId'] ?? 'mangadex'}',
+            ),
+            MangaChapter('${e['chapterId'] ?? ''}',
+                '${e['chapterLabel'] ?? ''}',
+                url: '${e['chapterUrl'] ?? ''}'),
+            e['page'] is num ? (e['page'] as num).toInt() : 0,
+            e['adult'] == true,
+            e['at'] is num ? (e['at'] as num).toInt() : 0,
+          )
+    ];
+  } catch (_) {
+    return <MangaLibraryEntry>[];
+  }
+}
+
+Future<void> _mangaLibraryChain = Future<void>.value();
+
+Future<void> mangaLibrarySave(MangaItem item, MangaChapter chapter,
+    int page, bool adult) {
+  // Serialized: rapid page swipes raced read-modify-write and
+  // could resurrect an older page/entry order.
+  _mangaLibraryChain = _mangaLibraryChain.then((_) async {
+  try {
+    final List<MangaLibraryEntry> old = await mangaLibrary();
+    final List<Map<String, dynamic>> next = <Map<String, dynamic>>[
+      <String, dynamic>{
+        'id': item.id,
+        'title': item.title,
+        'cover': item.cover,
+        'source': item.source,
+        'url': item.url,
+        'siteId': item.siteId,
+        'chapterId': chapter.id,
+        'chapterLabel': chapter.label,
+        'chapterUrl': chapter.url,
+        'page': page,
+        'adult': adult,
+        'at': DateTime.now().millisecondsSinceEpoch,
+      },
+      for (final MangaLibraryEntry e in old)
+        if (!(e.item.siteId == item.siteId && e.item.id == item.id))
+          <String, dynamic>{
+            'id': e.item.id,
+            'title': e.item.title,
+            'cover': e.item.cover,
+            'source': e.item.source,
+            'url': e.item.url,
+            'siteId': e.item.siteId,
+            'chapterId': e.chapter.id,
+            'chapterLabel': e.chapter.label,
+            'chapterUrl': e.chapter.url,
+            'page': e.page,
+            'adult': e.adult,
+            'at': e.at,
+          },
+    ].take(50).toList();
+    await setPref('mangaLibrary', jsonEncode(next));
+  } catch (_) {}
+  });
+  return _mangaLibraryChain;
+}
+
 // ---- mangaPage:/mangaOcr: pref pruning -------------------------------
 // Those dynamic keys grew one per chapter/page forever and the pref
 // bridge cannot enumerate or delete keys. So every write/touch also
@@ -182,11 +274,12 @@ const Map<String, String> _mangaDexHeaders = <String, String>{
 };
 
 Future<List<MangaItem>> mangaDexSearch(String query,
-    {bool adult = false}) async {
+    {bool adult = false, int offset = 0}) async {
   final String ratings = adult && mangaAdultAllowed()
       ? 'contentRating[]=erotica&contentRating[]=pornographic'
       : 'contentRating[]=safe&contentRating[]=suggestive';
   final String url = 'https://api.mangadex.org/manga?limit=24'
+      '&offset=${offset < 0 ? 0 : offset}'
       '&includes[]=cover_art&$ratings'
       '${query.trim().isEmpty ? '&order[followedCount]=desc' : '&title=${Uri.encodeComponent(query.trim())}'}';
   final AdultFetchResult r = await adultGet(url, timeoutSec: 15, headers: _mangaDexHeaders);
@@ -796,11 +889,22 @@ String _metaContent(String html, String property) {
 
 /// Native search/browse for one non-MangaDex source. Flame search
 /// is client-side: its /browse list is parsed and filtered here.
-Future<List<MangaItem>> mangaSiteSearch(AdultSite site, String query) async {
+/// Page 2+ URL for an HTML source listing: WordPress/Madara
+/// browse paths take /page/N/, query-string searches take
+/// &page=N (both shapes the manga sources use).
+String mangaPageUrl(String url, int page) {
+  if (page <= 1) return url;
+  if (url.contains('?')) return '$url&page=$page';
+  return '${url.endsWith('/') ? url : '$url/'}page/$page/';
+}
+
+Future<List<MangaItem>> mangaSiteSearch(AdultSite site, String query,
+    {int page = 1}) async {
   mangaLastNote = '';
   final String q = query.trim();
-  final String url =
+  final String base =
       (q.isEmpty || site.id == 'flamecomics') ? site.browseUrl() : site.searchUrl(q);
+  final String url = mangaPageUrl(base, page);
   final AdultFetchResult r = await adultGet(url, timeoutSec: 20);
   if (!r.ok || _isChallenge(r.body)) {
     mangaLastNote = _blockedNote;
@@ -1007,6 +1111,10 @@ class _MangaState extends State<MangaScreen> {
   final TextEditingController _box = TextEditingController();
   List<MangaItem> _items = <MangaItem>[];
   bool _busy = true;
+  bool _moreBusy = false, _noMore = false;
+  int _page = 1;
+  String _query = '';
+  List<MangaLibraryEntry> _library = <MangaLibraryEntry>[];
   int _req = 0;
   AdultSite _site = mangaSites.first; // chip-selected native source
   String _note = '';
@@ -1017,6 +1125,18 @@ class _MangaState extends State<MangaScreen> {
     AdultGate.enabled.addListener(_gateChanged);
     AdultGate.unlockTick.addListener(_gateChanged);
     _load('');
+    _loadLibrary();
+  }
+
+  Future<void> _loadLibrary() async {
+    final List<MangaLibraryEntry> lib = await mangaLibrary();
+    if (!mounted) return;
+    setState(() => _library = <MangaLibraryEntry>[
+          for (final MangaLibraryEntry e in lib)
+            if (e.adult == widget.adult &&
+                (!e.adult || mangaAdultAllowed()))
+              e
+        ]);
   }
 
   void _gateChanged() {
@@ -1027,6 +1147,7 @@ class _MangaState extends State<MangaScreen> {
       _req++;
       setState(() {
         _items = <MangaItem>[];
+        _library = <MangaLibraryEntry>[];
         _busy = false;
       });
     } else if (_items.isEmpty && !_busy) {
@@ -1042,6 +1163,9 @@ class _MangaState extends State<MangaScreen> {
     if (widget.adult && !mangaAdultAllowed()) return;
     final int mine = ++_req;
     final AdultSite site = _site;
+    _query = q;
+    _page = 1;
+    _noMore = false;
     setState(() {
       _busy = true;
       _note = '';
@@ -1055,6 +1179,39 @@ class _MangaState extends State<MangaScreen> {
     setState(() {
       _items = r;
       _busy = false;
+      _noMore = r.length < 12;
+      _note = mangaLastNote;
+    });
+    _loadLibrary();
+  }
+
+  /// Next page: MangaDex offset, HTML /page/2/ (or &page=2).
+  /// Deduped by site+id/url; a page with nothing new ends it
+  /// honestly instead of looping the same listing forever.
+  Future<void> _loadMore() async {
+    if (_moreBusy || _busy || _noMore) return;
+    if (widget.adult && !mangaAdultAllowed()) return;
+    final int mine = _req;
+    final AdultSite site = _site;
+    final int nextPage = _page + 1;
+    setState(() => _moreBusy = true);
+    final List<MangaItem> r = site.id == 'mangadex'
+        ? await mangaDexSearch(_query,
+            adult: widget.adult, offset: _page * 24)
+        : await mangaSiteSearch(site, _query, page: nextPage);
+    if (!mounted || mine != _req) return;
+    final Set<String> seen = <String>{
+      for (final MangaItem i in _items) '${i.siteId}|${i.id}|${i.url}'
+    };
+    final List<MangaItem> fresh = <MangaItem>[
+      for (final MangaItem i in r)
+        if (seen.add('${i.siteId}|${i.id}|${i.url}')) i
+    ];
+    setState(() {
+      _items = <MangaItem>[..._items, ...fresh];
+      _page = nextPage;
+      _moreBusy = false;
+      if (fresh.isEmpty) _noMore = true;
       _note = mangaLastNote;
     });
   }
@@ -1113,6 +1270,87 @@ class _MangaState extends State<MangaScreen> {
               }).toList(),
             ),
           ),
+          if (_library.isNotEmpty) ...<Widget>[
+            const Padding(
+              padding: EdgeInsets.fromLTRB(14, 6, 14, 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text('Continue reading',
+                    style: TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.w800)),
+              ),
+            ),
+            SizedBox(
+              height: 92,
+              child: ListView.builder(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                itemCount: _library.length,
+                itemBuilder: (BuildContext context, int i) {
+                  final MangaLibraryEntry e = _library[i];
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 10),
+                    child: InkWell(
+                      onTap: () {
+                        if (widget.adult && !mangaAdultAllowed()) return;
+                        pushOnce(
+                            context,
+                            MaterialPageRoute<void>(
+                                builder: (_) => MangaReaderScreen(
+                                    manga: e.item,
+                                    chapter: e.chapter,
+                                    adult: widget.adult)));
+                      },
+                      child: SizedBox(
+                        width: 210,
+                        child: Row(children: <Widget>[
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(8),
+                            child: SizedBox(
+                              width: 52,
+                              height: 76,
+                              child: e.item.cover.isEmpty
+                                  ? const Center(
+                                      child: Icon(Icons.menu_book))
+                                  : Image.network(e.item.cover,
+                                      headers: mangaImageHeaders(e.item),
+                                      fit: BoxFit.cover,
+                                      cacheWidth: 180,
+                                      errorBuilder: (BuildContext c,
+                                              Object err, StackTrace? s) =>
+                                          const Center(
+                                              child: Icon(Icons.menu_book))),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: <Widget>[
+                                Text(e.item.title,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.w700)),
+                                Text(
+                                    '${e.chapter.label} · page ${e.page + 1}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 12)),
+                                Text(e.item.source,
+                                    style: const TextStyle(fontSize: 12)),
+                              ],
+                            ),
+                          ),
+                        ]),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
           if (_note.isNotEmpty && !_busy)
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
@@ -1194,6 +1432,14 @@ class _MangaState extends State<MangaScreen> {
                     },
                   ),
           ),
+          if (_items.isNotEmpty && !_noMore)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: OutlinedButton(
+                onPressed: _moreBusy ? null : _loadMore,
+                child: Text(_moreBusy ? 'Loading…' : 'Show more'),
+              ),
+            ),
         ],
       ),
     );
@@ -1215,6 +1461,7 @@ class _MangaDetailState extends State<MangaDetailScreen> {
   String _note = '';
   String _desc = '';
   String _cover = '';
+  MangaLibraryEntry? _continue;
 
   @override
   void initState() {
@@ -1227,6 +1474,17 @@ class _MangaDetailState extends State<MangaDetailScreen> {
       return;
     }
     _loadChapters();
+    mangaLibrary().then((List<MangaLibraryEntry> lib) {
+      if (!mounted) return;
+      for (final MangaLibraryEntry e in lib) {
+        if (e.item.siteId == widget.item.siteId &&
+            e.item.id == widget.item.id &&
+            e.adult == widget.adult) {
+          setState(() => _continue = e);
+          break;
+        }
+      }
+    });
   }
 
   bool _chaptersStarted = false;
@@ -1358,6 +1616,25 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                   maxLines: 6, overflow: TextOverflow.ellipsis),
             ),
           const SizedBox(height: 10),
+          if (_continue != null) ...<Widget>[
+            FilledButton.icon(
+              onPressed: () {
+                if (widget.adult && !mangaAdultAllowed()) return;
+                pushOnce(
+                    context,
+                    MaterialPageRoute<void>(
+                        builder: (_) => MangaReaderScreen(
+                            manga: widget.item,
+                            chapter: _continue!.chapter,
+                            chapters: _chapters,
+                            adult: widget.adult)));
+              },
+              icon: const Icon(Icons.play_arrow),
+              label: Text(
+                  'Continue · ${_continue!.chapter.label} · page ${_continue!.page + 1}'),
+            ),
+            const SizedBox(height: 10),
+          ],
           OutlinedButton.icon(
             onPressed: _translating ? null : _translate,
             icon: _translating
@@ -1591,6 +1868,9 @@ class _MangaReaderState extends State<MangaReaderScreen> {
       _controller?.dispose(); // retry leaked the previous controller
       _controller = PageController(initialPage: _page);
     });
+    if (_pages.isNotEmpty) {
+      mangaLibrarySave(widget.manga, widget.chapter, _page, widget.adult);
+    }
   }
 
   @override
@@ -1817,6 +2097,8 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                           });
                           _mangaPrefWrite(
                               'mangaPage:${widget.chapter.id}', '$i');
+                          mangaLibrarySave(widget.manga, widget.chapter,
+                              i, widget.adult);
                         },
                         itemBuilder: (BuildContext context, int i) {
                           // Decode near screen width, not always 1080:

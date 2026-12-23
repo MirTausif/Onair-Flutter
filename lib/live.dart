@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show Random;
 import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter/material.dart';
@@ -12,6 +13,8 @@ import 'theme.dart';
 import 'scanner.dart';
 import 'adult.dart' show AdultGate;
 import 'i18n.dart' show tr;
+import 'onair_tv_pools.dart';
+import 'youtube.dart' show fetchYouTubePlaylist, playYouTubePool;
 import 'adult_fetch.dart'
     show
         JavCatalogue,
@@ -595,6 +598,82 @@ class _LiveScreenState extends State<LiveScreen> {
   // the playlist), JAVair entries only when 18+ is ON.
   Library? _onairLib;
   List<Channel> _onairFound = const [];
+  String _virtualBusy = '';
+
+  /// OnairTV virtual channel tap: old-app YouTube pool ->
+  /// shuffled batch -> native player queue (youtube.dart
+  /// playYouTubePool). Playlist pools fetch one playlist (two
+  /// for GaanBangla's 13) and merge; embedded pools shuffle ids.
+  /// Nothing playable = honest snackbar, never a fake player.
+  Future<void> _playVirtual(String name) async {
+    if (_virtualBusy.isNotEmpty) return;
+    setState(() => _virtualBusy = name);
+    try {
+      final rnd = Random();
+      List<({String id, String title})> pool = const [];
+      Future<List<({String id, String title})>> fromPlaylists(
+          List<String> playlists, int take) async {
+        final shuffled = [...playlists]..shuffle(rnd);
+        final out = <({String id, String title})>[];
+        for (final pl in shuffled.take(take)) {
+          for (final v in await fetchYouTubePlaylist(pl)) {
+            out.add((id: '${v['videoId']}', title: '${v['title'] ?? ''}'));
+          }
+          if (out.length >= 24) break;
+        }
+        return out..shuffle(rnd);
+      }
+
+      List<({String id, String title})> fromIds(List<String> ids) =>
+          ([...ids]..shuffle(rnd))
+              .take(24)
+              .map((id) => (id: id, title: ''))
+              .toList();
+
+      switch (name) {
+        case 'GaanBangla':
+          // Old gbMode: main 05-12/16-23 Dhaka, logo otherwise.
+          final hour = (DateTime.now().toUtc().hour + 6) % 24;
+          final main = (hour >= 5 && hour < 12) ||
+              (hour >= 16 && hour < 23);
+          pool = await fromPlaylists(
+              main ? gaanBanglaPlaylists : gaanBanglaLogoPlaylists,
+              main ? 2 : 1);
+          if (pool.isEmpty && !main) {
+            pool = await fromPlaylists(gaanBanglaPlaylists, 2);
+          }
+        case 'MTunes':
+          pool = await fromPlaylists(mTunesPlaylists, 1);
+        case 'ChillPill Japan':
+          pool = await fromPlaylists(chillPillPlaylists, 1);
+        case 'editv':
+          pool = fromIds(editvVideoIds);
+        case 'Phonk Hub':
+          pool = fromIds(phonkVideoIds);
+        case 'Pabna':
+          pool = fromIds(pabnaVideoIds);
+        case 'Mastiii':
+          pool = fromIds(mastiiiVideoIds);
+      }
+      final played =
+          pool.isEmpty ? 0 : await playYouTubePool(pool, name);
+      if (played == 0 && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(tr(
+                '{name} could not load right now — check your internet and try again')
+                .replaceAll('{name}', name))));
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(tr(
+                '{name} could not load right now — check your internet and try again')
+                .replaceAll('{name}', name))));
+      }
+    } finally {
+      if (mounted) setState(() => _virtualBusy = '');
+    }
+  }
 
   Widget _onairTv(Library lib, EdgeInsets pad) {
     // Cached by library: 7 needles x ~16k channels re-scanned on
@@ -617,13 +696,11 @@ class _LiveScreenState extends State<LiveScreen> {
     }
     final found = _onairFound;
     // Old app pushed these as virtual channels (onair://editv etc.)
-    // with their own YouTube pools; that player is not in the
-    // Flutter app yet, and they are not in playlist.gz (only
-    // Mastiii is). Show all 7 honestly instead of a 1-channel list
-    // that looks broken; the 6 are marked, never fake-playable.
-    // All 7 names, Mastiii included: if it ever leaves the
-    // playlist it shows as coming-soon instead of vanishing, so
-    // the category card's '7 channels' stays true.
+    // with their own YouTube pools (onair_tv_pools.dart, exact old
+    // playlist/video ids). A name also in the playlist keeps its
+    // playlist row; the rest play from their pool queue.
+    // All 7 names, Mastiii included, so the category card's
+    // '7 channels' stays true.
     const virtual = _onairVirtualNames;
     final missing = [
       for (final n in virtual)
@@ -656,9 +733,8 @@ class _LiveScreenState extends State<LiveScreen> {
             final name = missing[i - found.length];
             return Padding(
               padding: const EdgeInsets.only(bottom: 10),
-              child: Glass(
-                radius: 22,
-                padding: const EdgeInsets.all(12),
+              child: _Card(
+                onTap: () => _playVirtual(name),
                 child: Row(children: [
                   _Logo(Channel(name, '', 'OnairTV', 'General', '')),
                   const SizedBox(width: 12),
@@ -666,10 +742,12 @@ class _LiveScreenState extends State<LiveScreen> {
                       child: Text(name,
                           style: const TextStyle(
                               fontWeight: FontWeight.w700))),
-                  Chip(
-                      label: Text(tr('Coming soon'),
-                          style: const TextStyle(fontSize: 11)),
-                      visualDensity: VisualDensity.compact),
+                  _virtualBusy == name
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.play_arrow),
                 ]),
               ),
             );
@@ -913,8 +991,8 @@ class _LiveScreenState extends State<LiveScreen> {
         final fav = favorites.value.contains(ch.url);
         // Once per card: nowTitle/nextTitle scan the programme list
         // and were called up to 4x per card build.
-        final now = nowTitle(ch.name);
-        final next = nextTitle(ch.name);
+        final now = nowTitleFor(ch);
+        final next = nextTitleFor(ch);
         final star = IconButton(
           tooltip: 'Favorite',
           icon: Icon(fav ? Icons.star : Icons.star_border),

@@ -519,6 +519,57 @@ Future<List<YtStream>> _extractYouTubeStreams(String id) async {
   return const [];
 }
 
+/// Playlist videos (Invidious /playlists/{id} shape, Worker
+/// first via _yt): [{videoId,title,...}]. Empty on any failure —
+/// callers say so honestly, never invent a pool.
+Future<List<Map>> fetchYouTubePlaylist(String playlistId) async {
+  if (!RegExp(r'^[A-Za-z0-9_-]{10,}$').hasMatch(playlistId)) return const [];
+  try {
+    final j = await _yt('/playlists/${Uri.encodeComponent(playlistId)}');
+    if (j is Map && j['videos'] is List) {
+      return [
+        for (final v in j['videos'] as List)
+          if (v is Map &&
+              RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(_s(v['videoId'])))
+            v
+      ];
+    }
+  } catch (_) {}
+  return const [];
+}
+
+/// Virtual-channel playback: extract a bounded batch of videos
+/// (best muxed stream each) and hand the native player a real
+/// queue, so next/previous walk the pool like a channel.
+/// Returns how many videos made the queue (0 = nothing playable).
+Future<int> playYouTubePool(
+    List<({String id, String title})> videos, String channelName) async {
+  final picked = videos.take(10).toList();
+  final results = await Future.wait([
+    for (final v in picked)
+      extractYouTubeStreams(v.id).catchError((Object _) => <YtStream>[])
+  ]);
+  final urls = <String>[];
+  final names = <String>[];
+  final referers = <String>[];
+  for (var i = 0; i < picked.length; i++) {
+    if (results[i].isEmpty) continue;
+    final s = results[i].first;
+    urls.add(s.url);
+    names.add(picked[i].title.isEmpty
+        ? channelName
+        : '$channelName · ${picked[i].title}');
+    referers.add(s.headers?.entries
+            .where((e) => e.key.toLowerCase() == 'referer')
+            .map((e) => e.value)
+            .firstOrNull ??
+        '');
+  }
+  if (urls.isEmpty) return 0;
+  await play(urls, names, 0, referers: referers);
+  return urls.length;
+}
+
 class YouTubeScreen extends StatefulWidget {
   const YouTubeScreen({super.key, this.channelId, this.title = 'YouTube'});
   final String? channelId;

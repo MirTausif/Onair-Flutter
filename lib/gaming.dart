@@ -72,6 +72,15 @@ class GamingScreen extends StatefulWidget {
 
 class _GamingState extends State<GamingScreen> {
   List<Map> streams = [], categories = [], clips = [], foundCats = [];
+  // api/search channel results + all-categories pagination
+  // (api/v1/subcategories) + per-category clips cache.
+  List<Map> foundChannels = [], allCats = [];
+  int _allCatsPage = 0, _allCatsLast = 0;
+  bool _allCatsBusy = false, _allCatsFailed = false;
+  String _allCatsParent = '';
+  final Map<String, List<Map>> _catClips = {};
+  final Map<String, String> _catClipCursor = {};
+  final Set<String> _catClipsBusy = {}, _catClipsFailed = {};
   List<Map> recentWatched = [];
   List<String> recentSearches = [];
   String tab = 'Home'; // Home|Browse|Following|Clips|Leaderboards|Events|Category
@@ -171,6 +180,122 @@ class _GamingState extends State<GamingScreen> {
       if (mounted) setState(() => catsFailed = true);
     }
   }
+
+  /// Kick category shape (top/subcategories/search) -> the map
+  /// the cards already read. Never invents viewers/thumb.
+  static Map _normCat(Map c) {
+    final banner = c['banner'] is Map ? c['banner'] as Map : const {};
+    final resp = banner['responsive'] is Map
+        ? banner['responsive'] as Map
+        : const {};
+    return {
+      'id': c['id'],
+      'name': _str(c['name']),
+      'slug': _str(c['slug']),
+      'thumb': _str(c['thumb'] ?? c['thumbnail'] ?? resp['src'] ??
+          banner['src'] ?? c['image']),
+      'viewers': _num(c['viewers'] ?? c['viewers_count'] ??
+          c['viewer_count']),
+      if (c['parent'] != null) 'parent': c['parent'],
+      if (_truthy(c['is_mature']) || _truthy(c['mature']))
+        'mature': true,
+    };
+  }
+
+  /// All categories, paginated (old arenaBrowseCatsLoad:
+  /// api/v1/subcategories?limit=32&page=N[&category=parent]).
+  /// Popular/top stays the Home rail; Browse uses this list.
+  Future<void> _loadAllCats({bool more = false, bool force = false}) async {
+    if (_allCatsBusy) return;
+    final parent = catParent == 'All categories'
+        ? ''
+        : catParent.toLowerCase();
+    if (!more && !force && allCats.isNotEmpty && _allCatsParent == parent) return;
+    if (more && _allCatsLast > 0 && _allCatsPage >= _allCatsLast) return;
+    if (mounted) setState(() => _allCatsBusy = true);
+    final page = more ? _allCatsPage + 1 : 1;
+    try {
+      final j = await kickJson('https://kick.com/api/v1/subcategories'
+          '?limit=32&page=$page'
+          '${parent.isEmpty ? '' : '&category=${Uri.encodeQueryComponent(parent)}'}');
+      final data = j is Map ? j['data'] : null;
+      if (data is! List) throw const FormatException('bad');
+      final fresh = [for (final c in data) if (c is Map) _normCat(c)];
+      if (!mounted) return;
+      setState(() {
+        final base = more && _allCatsParent == parent ? allCats : <Map>[];
+        final seen = {for (final c in base) '${c['id']}'};
+        allCats = [
+          ...base,
+          for (final c in fresh)
+            if (seen.add('${c['id']}')) c
+        ];
+        _allCatsPage =
+            j is Map ? _num(j['current_page']).toInt() : page;
+        if (_allCatsPage <= 0) _allCatsPage = page;
+        _allCatsLast = j is Map ? _num(j['last_page']).toInt() : page;
+        if (_allCatsLast <= 0) _allCatsLast = page;
+        _allCatsParent = parent;
+        _allCatsFailed = false;
+        if (categories.isEmpty) categories = allCats.take(20).toList();
+      });
+    } catch (_) {
+      if (mounted) setState(() => _allCatsFailed = true);
+    } finally {
+      if (mounted) {
+        setState(() => _allCatsBusy = false);
+      } else {
+        _allCatsBusy = false;
+      }
+    }
+  }
+
+  /// Per-category clips (old arenaCatClipsLoad:
+  /// api/v2/categories/{slug}/clips?cursor=..&sort=view[&time=..]).
+  Future<void> _loadCatClips(Map cat, {bool more = false}) async {
+    final slug = _str(cat['slug']).isNotEmpty
+        ? _str(cat['slug'])
+        : _str(cat['name']).toLowerCase().replaceAll(' ', '-');
+    if (slug.isEmpty || _catClipsBusy.contains(slug)) return;
+    if (!more && _catClips.containsKey(slug)) return;
+    final cursor = more ? (_catClipCursor[slug] ?? '') : '0';
+    if (more && cursor.isEmpty) return;
+    _catClipsBusy.add(slug);
+    try {
+      final time = switch (clipTime) {
+        '24h' => '&time=day',
+        '7d' => '&time=week',
+        '30d' => '&time=month',
+        _ => '',
+      };
+      final j = await kickJson('https://kick.com/api/v2/categories/'
+          '${Uri.encodeComponent(slug)}/clips'
+          '?cursor=${Uri.encodeQueryComponent(cursor)}&sort=view$time');
+      final list = j is Map ? j['clips'] : null;
+      if (list is! List) throw const FormatException('bad');
+      if (!mounted) return;
+      setState(() {
+        final base = more ? (_catClips[slug] ?? <Map>[]) : <Map>[];
+        final seen = {for (final c in base) '${c['id']}'};
+        _catClips[slug] = [
+          ...base,
+          for (final c in list)
+            if (c is Map && seen.add('${c['id']}')) c
+        ];
+        _catClipCursor[slug] =
+            j is Map ? _str(j['nextCursor'] ?? j['next_cursor']) : '';
+        _catClipsFailed.remove(slug);
+      });
+    } catch (_) {
+      if (mounted) setState(() => _catClipsFailed.add(slug));
+    } finally {
+      _catClipsBusy.remove(slug);
+    }
+  }
+
+  String _catSlug(Map c) => _str(c['slug']).isNotEmpty
+      ? _str(c['slug'])
+      : _str(c['name']).toLowerCase().replaceAll(' ', '-');
 
   Future<void> _loadStats() async {
     try {
@@ -286,23 +411,74 @@ class _GamingState extends State<GamingScreen> {
 
   Future<void> _refresh() async {
     loadFollows();
-    await Future.wait([_load(), _loadCategories(), _loadStats()]);
+    await Future.wait(
+        [_load(), _loadCategories(), _loadStats(), _loadAllCats(force: true)]);
     if (_clipsStarted) await _loadClips();
   }
 
+  /// Channel + category search (old arenaSearch:
+  /// kick.com/api/search?searched_word=.. -> {channels,
+  /// categories, livestreams}); Worker /categories is the
+  /// fallback for categories only, never a fake channel list.
   Future<void> _searchCategories(String q) async {
     final mine = ++catRequest;
     if (q.trim().length < 2) {
-      if (mounted) setState(() => foundCats = []);
+      if (mounted) {
+        setState(() {
+          foundCats = [];
+          foundChannels = [];
+        });
+      }
       return;
     }
     try {
-      final j =
-          await _get('/categories?q=${Uri.encodeQueryComponent(q.trim())}');
-      if (mounted && mine == catRequest) {
-        setState(() => foundCats = _maps(j['categories']));
+      final j = await kickJson('https://kick.com/api/search'
+          '?searched_word=${Uri.encodeQueryComponent(q.trim())}');
+      if (!mounted || mine != catRequest) return;
+      if (j is Map &&
+          (j['channels'] is List || j['categories'] is List)) {
+        final chans = <Map>[];
+        final seen = <String>{};
+        for (final e in [
+          ..._maps(j['channels']),
+          ..._maps(j['livestreams']),
+        ]) {
+          final user = e['user'] is Map ? e['user'] as Map : const {};
+          final slug = _str(e['slug'] ?? user['username']);
+          if (slug.isEmpty || !seen.add(slug.toLowerCase())) continue;
+          final live = e['livestream'] is Map
+              ? e['livestream'] as Map
+              : (e['is_live'] == true ? e : null);
+          if ((_truthy(e['is_mature']) ||
+                  _truthy(live?['is_mature'])) &&
+              !ok18) {
+            continue;
+          }
+          chans.add({
+            'slug': slug,
+            'name': _str(user['username'] ?? e['username'] ?? slug),
+            'thumb': _str(user['profile_pic'] ?? e['profile_pic']),
+            'live': live != null,
+            'viewers': _num(live?['viewer_count'] ?? e['viewers']),
+            'category': _catName(e),
+          });
+        }
+        setState(() {
+          foundChannels = chans;
+          foundCats = [for (final c in _maps(j['categories'])) _normCat(c)];
+        });
+        return;
       }
-    } catch (_) {}
+      throw const FormatException('bad');
+    } catch (_) {
+      try {
+        final j = await _get(
+            '/categories?q=${Uri.encodeQueryComponent(q.trim())}');
+        if (mounted && mine == catRequest) {
+          setState(() => foundCats = _maps(j['categories']));
+        }
+      } catch (_) {}
+    }
   }
 
   Future<void> _recordRecent(Map s) async {
@@ -362,6 +538,7 @@ class _GamingState extends State<GamingScreen> {
       catTab = 'Live channels';
     });
     _load();
+    _loadCatClips(c);
   }
 
   Widget _picture(String url, IconData fallback, {int cacheWidth = 500}) =>
@@ -662,11 +839,19 @@ class _GamingState extends State<GamingScreen> {
           ChoiceChip(
             label: Text(label),
             selected: clipTime == v,
-            onSelected: (_) => setState(() => clipTime = v),
+            onSelected: (_) {
+              setState(() => clipTime = v);
+              final c = category;
+              if (c != null) {
+                _catClips.remove(_catSlug(c));
+                _loadCatClips(c);
+              }
+            },
           ),
       ]);
 
-  List<Map> _shownClips(String find, {String? categoryName}) {
+  List<Map> _shownClips(String find,
+      {String? categoryName, List<Map>? source}) {
     final now = DateTime.now();
     final span = switch (clipTime) {
       '24h' => const Duration(hours: 24),
@@ -675,7 +860,7 @@ class _GamingState extends State<GamingScreen> {
       _ => null,
     };
     final list = [
-      for (final c in clips)
+      for (final c in source ?? clips)
         if ((ok18 || !_mature(c)) &&
             (find.isEmpty ||
                 '${_str(c['title'])} ${_clipSlug(c)}'
@@ -754,7 +939,10 @@ class _GamingState extends State<GamingScreen> {
                                 // cleared category results.
                                 _catDebounce?.cancel();
                                 catRequest++;
-                                setState(() => foundCats = []);
+                                setState(() {
+                                  foundCats = [];
+                                  foundChannels = [];
+                                });
                               }),
                     ),
                     isDense: true),
@@ -791,8 +979,9 @@ class _GamingState extends State<GamingScreen> {
                     onSelected: (_) {
                       setState(() => tab = t);
                       if (t == 'Clips' && !_clipsStarted) _loadClips();
-                      if (t == 'Browse' && categories.isEmpty) {
-                        _loadCategories();
+                      if (t == 'Browse') {
+                        if (categories.isEmpty) _loadCategories();
+                        _loadAllCats();
                       }
                     },
                   ),
@@ -1031,10 +1220,13 @@ class _GamingState extends State<GamingScreen> {
   }
 
   Widget _browseCategories(String find) {
+    // All-categories list once it loads; popular is the fallback
+    // while page 1 is in flight / if subcategories fails.
+    final source = allCats.isNotEmpty ? allCats : categories;
     var list = find.length >= 2 && foundCats.isNotEmpty
         ? [...foundCats]
         : [
-            for (final c in categories)
+            for (final c in source)
               if (find.isEmpty ||
                   _str(c['name']).toLowerCase().contains(find))
                 c
@@ -1086,11 +1278,16 @@ class _GamingState extends State<GamingScreen> {
       Expanded(
         child: list.isEmpty
             ? _scrollRetry(
-                catsFailed
+                catsFailed || _allCatsFailed
                     ? tr('Could not load categories. Try again')
                     : tr('No category matches this filter. Try again'),
-                _loadCategories)
-            : GridView.builder(
+                () {
+                  _loadCategories();
+                  _loadAllCats();
+                })
+            : Column(children: [
+                Expanded(
+                    child: GridView.builder(
                 physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -1102,7 +1299,20 @@ class _GamingState extends State<GamingScreen> {
                 itemCount: list.length,
                 itemBuilder: (_, i) =>
                     _categoryCard(list[i], width: double.infinity),
-              ),
+                    )),
+                if (find.isEmpty &&
+                    _allCatsLast > _allCatsPage)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: OutlinedButton(
+                      onPressed:
+                          _allCatsBusy ? null : () => _loadAllCats(more: true),
+                      child: Text(_allCatsBusy
+                          ? tr('Loading…')
+                          : tr('Show more categories')),
+                    ),
+                  ),
+              ]),
       ),
     ]);
   }
@@ -1204,16 +1414,36 @@ class _GamingState extends State<GamingScreen> {
           _clipBar(),
           const SizedBox(height: 8),
           ...() {
-            final list = _shownClips(find, categoryName: name);
+            final slug = _catSlug(c);
+            final own = _catClips[slug];
+            final list = own != null
+                ? _shownClips(find, source: own)
+                : _shownClips(find, categoryName: name);
             if (list.isEmpty) {
               return [
-                Text(tr('No clips in this category')),
+                Text(_catClipsBusy.contains(slug)
+                    ? tr('Loading clips…')
+                    : tr('No clips in this category')),
+                TextButton(
+                    onPressed: () => _loadCatClips(c),
+                    child: Text(tr('Try again'))),
                 TextButton(
                     onPressed: () => setState(() => tab = 'Clips'),
                     child: Text(tr('See all Popular Clips'))),
               ];
             }
-            return [for (final clip in list) _clipCard(clip)];
+            return [
+              for (final clip in list) _clipCard(clip),
+              if ((_catClipCursor[slug] ?? '').isNotEmpty)
+                Center(
+                  child: OutlinedButton(
+                    onPressed: _catClipsBusy.contains(slug)
+                        ? null
+                        : () => _loadCatClips(c, more: true),
+                    child: Text(tr('Show more clips')),
+                  ),
+                ),
+            ];
           }(),
         ] else ...[
           _filterBar(),
@@ -1508,8 +1738,12 @@ class _GamingState extends State<GamingScreen> {
     ];
     final channelSlugs = <String>{
       for (final s in live) _str(s['slug']),
+      for (final s in foundChannels) _str(s['slug']),
       if (RegExp(r'^[a-z0-9_-]+$').hasMatch(find)) find,
     }.where((e) => e.isNotEmpty).toList();
+    final foundBySlug = {
+      for (final s in foundChannels) _str(s['slug']).toLowerCase(): s
+    };
     final catSeen = <String>{};
     final cats = <Map>[];
     for (final c in [
@@ -1553,9 +1787,14 @@ class _GamingState extends State<GamingScreen> {
                   child: Text(slug[0].toUpperCase())),
               title: Text(slug),
               subtitle: Text(
-                  live.any((s) => _str(s['slug']) == slug)
+                  live.any((s) => _str(s['slug']) == slug) ||
+                          foundBySlug[slug.toLowerCase()]?['live'] == true
                       ? '🔴 Live now'
-                      : 'Channel'),
+                      : _str(foundBySlug[slug.toLowerCase()]?['category'])
+                              .isNotEmpty
+                          ? _str(
+                              foundBySlug[slug.toLowerCase()]?['category'])
+                          : 'Channel'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () {
                 _saveSearch(find);

@@ -149,6 +149,36 @@ class MainActivity : FlutterActivity() {
                     "chatRename" -> { call.argument<String>("value")?.let { c.rename(it) }; result.success(null) }
                     "chatDelete" -> { call.argument<String>("value")?.let { c.delete(it) }; result.success(null) }
                     "chatToken" -> c.token(result)
+                    "chatPoll" -> c.poll(
+                        call.argument<String>("question") ?: "",
+                        call.argument<String>("options") ?: "[]", result)
+                    "chatPollVote" -> c.pollVote(
+                        call.argument<String>("id") ?: "",
+                        call.argument<Int>("index") ?: -1, result)
+                    "chatPin" -> c.pin(
+                        call.argument<String>("id") ?: "",
+                        call.argument<String>("name") ?: "",
+                        call.argument<String>("text") ?: "",
+                        call.argument<Boolean>("on") == true, result)
+                    "chatBan" -> c.ban(
+                        call.argument<String>("uid") ?: "",
+                        call.argument<String>("name") ?: "",
+                        call.argument<Int>("minutes") ?: 0, result)
+                    "sharedSitesStart" -> { c.sharedSitesStart(); result.success(null) }
+                    "sharedSitesAdd" -> c.sharedSitesAdd(
+                        call.argument<String>("value") ?: "[]", result)
+                    "sharedSitesDel" -> c.sharedSitesDel(
+                        call.argument<String>("value") ?: "", result)
+                    "hidesStart" -> { c.hidesStart(); result.success(null) }
+                    "hidesSet" -> c.hidesSet(
+                        call.argument<String>("value") ?: "[]", result)
+                    "hidesDel" -> c.hidesDel(
+                        call.argument<String>("value") ?: "[]", result)
+                    "appStatsPing" -> {
+                        c.appStatsPing(call.argument<String>("value") ?: "{}")
+                        result.success(null)
+                    }
+                    "appStatsLoad" -> c.appStatsLoad(result)
                     "chatAdmin" -> result.success(c.adminVerified())
                     "update" -> c.latest(result)
                     "shows" -> c.shows(result)
@@ -250,6 +280,7 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(opened)
                     }
+                    "filesDir" -> result.success(filesDir.absolutePath)
                     "netType" -> result.success(netType())
                     "storage" -> Thread {
                         val total = try {

@@ -12,8 +12,11 @@ Future<ShowCatalogue> showCatalogue() => ShowCatalogue.load();
 
 class Channel {
   const Channel(this.name, this.url, this.group, this.category, this.logo,
-      [this.country = '']);
+      [this.country = '', this.tvgId = '']);
   final String name, url, group, category, logo, country;
+  // Playlist tvg-id (EPG matching): XMLTV channel ids use this,
+  // not the display name, so dropping it lost most guide matches.
+  final String tvgId;
 }
 
 class Library {
@@ -79,7 +82,8 @@ Future<void> loadRecent() async {
       for (final m in saved)
         known[m['u']] ??
             Channel(m['n'] as String, m['u'] as String,
-                '${m['g'] ?? ''}', '${m['c'] ?? ''}', '${m['l'] ?? ''}')
+                '${m['g'] ?? ''}', '${m['c'] ?? ''}', '${m['l'] ?? ''}',
+                '${m['co'] ?? ''}', '${m['tid'] ?? ''}')
     ];
     // Identical history must not notify: every resume rebuilt
     // Home's hero/recent/favourites listeners for no change.
@@ -92,7 +96,8 @@ Future<void> loadRecent() async {
           a.group == b.group &&
           a.category == b.category &&
           a.logo == b.logo &&
-          a.country == b.country;
+          a.country == b.country &&
+          a.tvgId == b.tvgId;
     }
     if (!same) recent.value = next;
   } catch (e) {
@@ -123,7 +128,10 @@ Future<bool> playChannel(List<Channel> list, int i) async {
       'recent',
       jsonEncode([
         for (final c in recent.value)
-          {'n': c.name, 'u': c.url, 'g': c.group, 'c': c.category, 'l': c.logo}
+          {
+            'n': c.name, 'u': c.url, 'g': c.group, 'c': c.category,
+            'l': c.logo, 'co': c.country, 'tid': c.tvgId
+          }
       ]));
   return true;
 }
@@ -302,8 +310,9 @@ List<Channel> parseM3u(String text) {
           !_blocked.hasMatch('$name $group $line') &&
           seen.add(line)) {
         final code = _country.firstMatch(a['tvg-id'] ?? '')?[1] ?? '';
-        out.add(Channel(name, line, group, categoryOf(group), (a['tvg-logo'] ?? '').trim(),
-            code.toLowerCase()));
+        out.add(Channel(name, line, group, categoryOf(group),
+            (a['tvg-logo'] ?? '').trim(), code.toLowerCase(),
+            (a['tvg-id'] ?? '').trim()));
       }
       info = null;
     }
@@ -326,6 +335,6 @@ List<Channel> parseM3u(String text) {
         c
       else
         Channel(c.name, c.url, c.group, c.category, byName[key(c.name)]!,
-            c.country)
+            c.country, c.tvgId)
   ];
 }

@@ -26,6 +26,154 @@ Future<void> refreshAdminVerified() async {
   }
 }
 
+/// Firestore sharedSites (guest read, admin write; old app
+/// collection of the same name): [{id,name,url,ad,tag}].
+/// Cached in a pref so guests/offline still see the last list.
+final sharedSites = ValueNotifier<List<Map>>([]);
+
+/// Firestore hides (guest read, admin write): [{k,m,e,sn}] where
+/// k is a video/episode URL, m='hide' removes it, m='num' is an
+/// episode renumber record. Applied in Show sourcesFor.
+final hides = ValueNotifier<List<Map>>([]);
+
+bool isHiddenUrl(String url) {
+  if (url.isEmpty || hides.value.isEmpty) return false;
+  for (final h in hides.value) {
+    if (h['m'] != 'num' && '${h['k']}' == url) return true;
+  }
+  return false;
+}
+
+void applySharedSites(dynamic a) {
+  try {
+    final list = a is String ? jsonDecode(a) : a;
+    if (list is! List) return;
+    sharedSites.value = [
+      for (final e in list.take(2000))
+        if (e is Map && '${e['url'] ?? ''}'.startsWith('http')) e
+    ];
+    setPref('sharedSitesCache', jsonEncode(sharedSites.value));
+  } catch (_) {}
+}
+
+void applyHides(dynamic a) {
+  try {
+    final list = a is String ? jsonDecode(a) : a;
+    if (list is! List) return;
+    hides.value = [
+      for (final e in list.take(5000))
+        if (e is Map && '${e['k'] ?? ''}'.startsWith('http')) e
+    ];
+    setPref('hidesCache', jsonEncode(hides.value));
+  } catch (_) {}
+}
+
+/// Native pushes sharedSites/hides on this channel. Community
+/// installs its own handler while open and forwards these two;
+/// this installer is the handler the rest of the time.
+void installBridgeHandler() {
+  _ch.setMethodCallHandler((call) async {
+    if (call.method == 'sharedSitesPush') applySharedSites(call.arguments);
+    if (call.method == 'hidesPush') applyHides(call.arguments);
+    return null;
+  });
+}
+
+bool _sharedStarted = false;
+
+/// Guest read: starts the sharedSites/hides listeners (Firestore
+/// rules decide; no sign-in needed for read in the old rules)
+/// and restores the cached lists first. Admin writes go through
+/// sharedSitesAdd/Del + hidesSet/Del, gated native-side too.
+Future<void> startShared() async {
+  if (_sharedStarted) return;
+  _sharedStarted = true;
+  installBridgeHandler();
+  try {
+    final s = await getPref('sharedSitesCache');
+    if (s != null && sharedSites.value.isEmpty) applySharedSites(s);
+    final h = await getPref('hidesCache');
+    if (h != null && hides.value.isEmpty) applyHides(h);
+  } catch (_) {}
+  try {
+    await _ch.invokeMethod('sharedSitesStart');
+    await _ch.invokeMethod('hidesStart');
+  } catch (_) {}
+}
+
+/// Admin-only writes (native re-checks the verified admin).
+Future<bool> sharedSitesAdd(List<Map> sites) async {
+  if (!adminVerified.value) return false;
+  try {
+    return await _ch.invokeMethod<bool>(
+            'sharedSitesAdd', {'value': jsonEncode(sites)}) ??
+        false;
+  } catch (_) {
+    return false;
+  }
+}
+
+Future<bool> sharedSitesDel(String id) async {
+  if (!adminVerified.value) return false;
+  try {
+    return await _ch.invokeMethod<bool>('sharedSitesDel', {'value': id}) ??
+        false;
+  } catch (_) {
+    return false;
+  }
+}
+
+Future<bool> hidesSet(List<Map> rows) async {
+  if (!adminVerified.value) return false;
+  try {
+    return await _ch.invokeMethod<bool>(
+            'hidesSet', {'value': jsonEncode(rows)}) ??
+        false;
+  } catch (_) {
+    return false;
+  }
+}
+
+Future<bool> hidesDel(List<String> urls) async {
+  if (!adminVerified.value) return false;
+  try {
+    return await _ch.invokeMethod<bool>(
+            'hidesDel', {'value': jsonEncode(urls)}) ??
+        false;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// appStats: one anonymous record per install (old app shape).
+/// Ping is guest-writable for its own install id; reading the
+/// collection is admin-only (native + Firestore rules).
+Future<void> appStatsPing() async {
+  try {
+    var id = await getPref('installId') ?? '';
+    if (!RegExp(r'^[A-Za-z0-9]{12,40}$').hasMatch(id)) {
+      id = 'i${DateTime.now().millisecondsSinceEpoch}'
+          '${Object().hashCode.abs()}';
+      await setPref('installId', id);
+    }
+    final first = await getPref('appStatsFirst') == null;
+    if (first) await setPref('appStatsFirst', '1');
+    await _ch.invokeMethod('appStatsPing', {
+      'value': jsonEncode({'id': id, 'sess': 1, 'first': first})
+    });
+  } catch (_) {}
+}
+
+Future<List<Map>> appStatsLoad() async {
+  if (!adminVerified.value) return const [];
+  try {
+    final r = await _ch.invokeMethod<List>('appStatsLoad');
+    return [for (final e in r ?? const []) if (e is Map) e];
+  } catch (_) {
+    return const [];
+  }
+}
+
 Future<void>? _favoritesLoading;
 
 Future<void> loadFavorites() {
@@ -654,6 +802,20 @@ Future<void> clearAllPrefs() async {
   } catch (e) {
     debugPrint('clearPrefs failed: $e');
   }
+}
+
+String? _filesDir;
+
+/// App-private persistent directory (filesDir), NOT systemTemp:
+/// Android may wipe the temp/cache dir at any time, which kept
+/// deleting the EPG guide cache between launches.
+Future<String?> appFilesDir() async {
+  if (_filesDir != null) return _filesDir;
+  try {
+    final dir = await _ch.invokeMethod<String>('filesDir');
+    if (dir != null && dir.startsWith('/')) return _filesDir = dir;
+  } catch (_) {}
+  return null;
 }
 
 Future<String?> getPref(String key) async {

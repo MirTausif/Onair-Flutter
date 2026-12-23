@@ -25,6 +25,10 @@ Future<void> main() async {
   loadLibrary();
   loadScan();
   loadFavorites();
+  // Guest-read sharedSites/hides + anonymous appStats ping.
+  // Both no-op honestly until Firebase config exists.
+  startShared();
+  appStatsPing();
   // Awaited: until the PIN is loaded hasPin reads false, so a fast tap
   // on Adult could bypass the PIN (and the gate flashed OFF for users
   // who left it ON). load() catches its own errors.

@@ -92,7 +92,52 @@ final _adultChannel = RegExp(
     r'xxx|mycam|\bmilf|porn|\badult|18\s*\+|\+\s*18|hentai|erotic|\bsex|\bjav|playboy|brazzers|redlight',
     caseSensitive: false);
 
-File get _cache => File('${Directory.systemTemp.path}/epg.json');
+/// Persistent guide cache in the app files dir. systemTemp is the
+/// cache dir Android wipes freely, so the guide vanished between
+/// launches. Null when the native dir is unavailable: the guide
+/// then lives in memory only, never in temp.
+Future<File?> _cacheFile() async {
+  final dir = await appFilesDir();
+  return dir == null ? null : File('$dir/epg.json');
+}
+
+/// Every key a channel can be matched by: display name, plus its
+/// tvg-id in the shapes XMLTV uses (full id, id without the
+/// @quality suffix, name part before the .cc country, and the
+/// noise-stripped key of each). Guide rows are stored under all
+/// of them, so name-only and id-only guides both hit.
+Set<String> epgKeysFor(String name, String tvgId) {
+  // tvg-id variants first: a same-name channel from another
+  // country must not win over this channel's own id match.
+  final keys = <String>{};
+  final id = tvgId.trim().toLowerCase();
+  if (id.isNotEmpty) {
+    keys.add(id);
+    keys.add(_key(id));
+    final noQuality = id.split('@').first;
+    keys.add(noQuality);
+    keys.add(_key(noQuality));
+    final dot = noQuality.lastIndexOf('.');
+    if (dot > 0) {
+      keys.add(noQuality.substring(0, dot));
+      keys.add(_key(noQuality.substring(0, dot)));
+    }
+  }
+  keys.add(_key(name));
+  keys.remove('');
+  return keys;
+}
+
+bool _hasGuide(Channel c) =>
+    epgKeysFor(c.name, c.tvgId).any(guide.value.containsKey);
+
+List _programmes(Channel c) {
+  for (final k in epgKeysFor(c.name, c.tvgId)) {
+    final list = guide.value[k];
+    if (list != null && list.isNotEmpty) return list;
+  }
+  return const [];
+}
 
 int _guideGen = 0;
 
@@ -101,8 +146,22 @@ Future<void> loadGuide() async {
   // not resurrect the stale/cleared guide over the fresh one.
   final gen = ++_guideGen;
   try {
-    if (await _cache.exists()) {
-      final dynamic decoded = jsonDecode(await _cache.readAsString());
+    var cache = await _cacheFile();
+    // One-time migration: a guide cached by an older build in the
+    // temp dir is read once, then rewritten to the persistent dir.
+    if (cache != null && !await cache.exists()) {
+      final legacy = File('${Directory.systemTemp.path}/epg.json');
+      if (await legacy.exists()) {
+        try {
+          await legacy.copy(cache.path);
+          await legacy.delete();
+        } catch (_) {
+          cache = legacy;
+        }
+      }
+    }
+    if (cache != null && await cache.exists()) {
+      final dynamic decoded = jsonDecode(await cache.readAsString());
       if (decoded is Map && gen == _guideGen) {
         guide.value = <String, List>{
           for (final e in decoded.entries)
@@ -121,14 +180,18 @@ Future<void> clearGuide() async {
   _guideGen++;
   guide.value = {};
   try {
-    if (await _cache.exists()) await _cache.delete();
+    final cache = await _cacheFile();
+    if (cache != null && await cache.exists()) await cache.delete();
+    final legacy = File('${Directory.systemTemp.path}/epg.json');
+    if (await legacy.exists()) await legacy.delete();
   } catch (_) {}
 }
 
-/// Title of the programme on air now, or null.
-String? nowTitle(String channel) {
+/// Title of the programme on air now, or null. Matches by
+/// tvg-id first (via [epgKeysFor]), display name as fallback.
+String? nowTitleFor(Channel channel) {
   final now = DateTime.now().millisecondsSinceEpoch;
-  for (final p in guide.value[_key(channel)] ?? const []) {
+  for (final p in _programmes(channel)) {
     if (p is List && p.length >= 3 && p[0] is num && p[1] is num &&
         p[0] <= now && now < p[1]) return '${p[2]}';
   }
@@ -136,10 +199,10 @@ String? nowTitle(String channel) {
 }
 
 /// Next programme as "HH:MM Title", or null.
-String? nextTitle(String channel) {
+String? nextTitleFor(Channel channel) {
   final now = DateTime.now().millisecondsSinceEpoch;
   List? best;
-  for (final p in guide.value[_key(channel)] ?? const []) {
+  for (final p in _programmes(channel)) {
     if (p is List && p.length >= 3 && p[0] is num &&
         p[0] > now && (best == null || p[0] < best[0])) best = p;
   }
@@ -154,9 +217,9 @@ String? nextTitle(String channel) {
 }
 
 /// All programmes for one channel today, sorted by start.
-List programmesOf(String channel) {
+List programmesOf(Channel channel) {
   final list = [
-    for (final p in guide.value[_key(channel)] ?? const [])
+    for (final p in _programmes(channel))
       if (p is List && p.length >= 3 && p[0] is num) p
   ];
   list.sort((a, b) => (a[0] as num).compareTo(b[0] as num));
@@ -228,7 +291,7 @@ class _EpgGuideState extends State<EpgGuideScreen> {
               _baseKey = baseKey;
               _base = [
                 for (final c in lib.channels)
-                  if (guide.value.containsKey(_key(c.name)) &&
+                  if (_hasGuide(c) &&
                       (AdultGate.open ||
                           !_adultChannel
                               .hasMatch('${c.name} ${c.group} ${c.category}')))
@@ -275,8 +338,8 @@ class _EpgGuideState extends State<EpgGuideScreen> {
                   itemCount: withGuide.length,
                   itemBuilder: (_, i) {
                     final c = withGuide[i];
-                    final now = nowTitle(c.name);
-                    final next = nextTitle(c.name);
+                    final now = nowTitleFor(c);
+                    final next = nextTitleFor(c);
                     return Padding(
                       padding: const EdgeInsets.only(bottom: 10),
                       child: Glass(
@@ -395,17 +458,34 @@ Future<Map<String, List>> _download((String, Set<String>) job) async {
       for (final m in block.allMatches(buffer)) {
         end = m.end;
         if (m[1] == 'channel') {
+          final cid = attr(m[2]!, 'id');
+          // tvg-id match: the XMLTV channel id IS the playlist
+          // tvg-id (often with no usable display-name at all).
+          // Wanted holds every epgKeysFor variant, so check the
+          // id's variants too and keep programmes under all keys
+          // the wanted set knows for this channel.
+          final matched = <String>{
+            for (final k in epgKeysFor(cid, cid))
+              if (wanted.contains(k)) k,
+          };
           for (final n in RegExp(r'<display-name[^>]*>([^<]*)<').allMatches(m[3]!)) {
             final k = _key(_text(n[1]!));
-            if (wanted.contains(k)) ids[attr(m[2]!, 'id')] = k;
+            if (wanted.contains(k)) matched.add(k);
+          }
+          if (matched.isNotEmpty) {
+            // Programme rows fan out to every matched key below
+            // via a joined key, split again when storing.
+            ids[cid] = matched.join('\u0001');
           }
         } else {
-          final k = ids[attr(m[2]!, 'channel')];
-          if (k == null) continue;
+          final joined = ids[attr(m[2]!, 'channel')];
+          if (joined == null) continue;
           final a = _time(attr(m[2]!, 'start')), b = _time(attr(m[2]!, 'stop'));
           final t = RegExp(r'<title[^>]*>([^<]*)<').firstMatch(m[3]!)?[1];
           if (a == null || b == null || t == null || b < from || a > to) continue;
-          (out[k] ??= []).add([a, b, _text(t)]);
+          for (final k in joined.split('\u0001')) {
+            (out[k] ??= []).add([a, b, _text(t)]);
+          }
         }
       }
       buffer = buffer.substring(end);
@@ -496,7 +576,8 @@ class _EpgState extends State<EpgSettings> {
     _persist();
     await setPref('epgLink', extra);
     final wanted = {
-      for (final c in library.value?.channels ?? <Channel>[]) _key(c.name)
+      for (final c in library.value?.channels ?? <Channel>[])
+        ...epgKeysFor(c.name, c.tvgId)
     };
     final all = <String, List>{};
     var failed = 0;
@@ -527,7 +608,8 @@ class _EpgState extends State<EpgSettings> {
       _guideGen++; // fresh guide wins over any cache read in flight
       guide.value = all;
       try {
-        await _cache.writeAsString(jsonEncode(all));
+        final cache = await _cacheFile();
+        if (cache != null) await cache.writeAsString(jsonEncode(all));
       } catch (e) {
         debugPrint('Guide cache write failed: $e');
       }
@@ -541,7 +623,9 @@ class _EpgState extends State<EpgSettings> {
                       .replaceAll('{n}', '$failed')
                   : '')
           : tr('Guide found for {n} channels')
-                  .replaceAll('{n}', '${all.length}') +
+                  .replaceAll(
+                      '{n}',
+                      '${(library.value?.channels ?? <Channel>[]).where((c) => epgKeysFor(c.name, c.tvgId).any(all.containsKey)).length}') +
               (failed > 0
                   ? tr(' · {n} sources could not be loaded')
                       .replaceAll('{n}', '$failed')

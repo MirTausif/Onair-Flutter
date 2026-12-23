@@ -57,6 +57,11 @@ class _CommunityState extends State<CommunityScreen> {
   bool fromCache = false; // feed below is the last saved snapshot
   String? query; // null = search is closed
   Map polls = {}; // pollId -> {q, opts, votes} from native chatPolls
+  List pins = []; // [{id,name,text}] from native chatPins
+  int banUntil = 0; // own bans/{uid} record, ms epoch
+  bool banBlock = false;
+  bool get _banned =>
+      banBlock || banUntil > DateTime.now().millisecondsSinceEpoch;
 
   List? _shownCache;
   String _shownKey = '';
@@ -226,6 +231,23 @@ class _CommunityState extends State<CommunityScreen> {
         if (decoded != null) {
           state.setState(() => state.polls = decoded!);
         }
+      } else if (call.method == 'chatPins') {
+        final a = call.arguments;
+        if (a is List) state.setState(() => state.pins = a);
+      } else if (call.method == 'chatBan') {
+        final a = call.arguments;
+        if (a is Map) {
+          state.setState(() {
+            state.banUntil = a['until'] is num
+                ? (a['until'] as num).toInt()
+                : int.tryParse('${a['until'] ?? 0}') ?? 0;
+            state.banBlock = a['block'] == true;
+          });
+        }
+      } else if (call.method == 'sharedSitesPush') {
+        applySharedSites(call.arguments);
+      } else if (call.method == 'hidesPush') {
+        applyHides(call.arguments);
       } else if (call.method == 'chatError') {
         // Keep it on screen as a card: a one-time toast over a
         // black page read as "Community is broken/empty".
@@ -295,7 +317,9 @@ class _CommunityState extends State<CommunityScreen> {
     input.removeListener(_saveDraft);
     _live.remove(this);
     if (_live.isEmpty) {
-      _ch.setMethodCallHandler(null);
+      // Restore the bridge handler so sharedSites/hides pushes
+      // keep landing after Community closes.
+      installBridgeHandler();
       _fire('chatStop');
     }
     input.dispose();
@@ -625,6 +649,12 @@ class _CommunityState extends State<CommunityScreen> {
   /// Signed out / no Firebase config: UI stays exact and previewable,
   /// but nothing is ever shown as sent. Returns true when blocked.
   bool _blocked() {
+    if (user != null && _banned) {
+      _showSnack(SnackBar(
+          content: Text(tr(
+              'You cannot send messages right now. You may be blocked or timed out.'))));
+      return true;
+    }
     if (user != null) return false;
     _showSnack(SnackBar(
         content: Text(_noticeShown ??
@@ -707,6 +737,68 @@ class _CommunityState extends State<CommunityScreen> {
     );
     if (yes == true && m['id'] != null) {
       _fire('chatDelete', {'value': m['id']});
+    }
+  }
+
+  /// Long-press: admins get pin/timeout/block (old chat menu),
+  /// everyone else keeps the delete-own flow.
+  Future<void> _messageMenu(Map m) async {
+    if (user?['admin'] != true || m['del'] == true) return _delete(m);
+    final pinned = pins.any((e) => e is Map && '${e['id']}' == '${m['id']}');
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheet) => Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(
+            leading: const Icon(Icons.push_pin_outlined),
+            title: Text(tr(pinned ? 'Unpin message' : 'Pin message')),
+            onTap: () => Navigator.pop(sheet, 'pin')),
+        for (final (label, mins) in const [
+          ('Timeout 10 minutes', 10),
+          ('Timeout 1 hour', 60),
+          ('Timeout 1 day', 1440),
+          ('Timeout 7 days', 10080),
+        ])
+          ListTile(
+              leading: const Icon(Icons.timer_outlined),
+              title: Text(tr(label)),
+              onTap: () => Navigator.pop(sheet, 'ban:$mins')),
+        ListTile(
+            leading: const Icon(Icons.block),
+            title: Text(tr('Block user')),
+            onTap: () => Navigator.pop(sheet, 'ban:-1')),
+        ListTile(
+            leading: const Icon(Icons.lock_open),
+            title: Text(tr('Unblock / remove timeout')),
+            onTap: () => Navigator.pop(sheet, 'ban:0')),
+        ListTile(
+            leading: const Icon(Icons.delete_outline),
+            title: Text(tr('Delete message')),
+            onTap: () => Navigator.pop(sheet, 'del')),
+      ]),
+    );
+    if (action == null || !mounted) return;
+    if (action == 'del') return _delete(m);
+    try {
+      if (action == 'pin') {
+        await _ch.invokeMethod('chatPin', {
+          'id': '${m['id']}',
+          'name': '${m['name'] ?? ''}',
+          'text': '${m['text'] ?? ''}',
+          'on': !pinned,
+        });
+      } else if (action.startsWith('ban:')) {
+        await _ch.invokeMethod('chatBan', {
+          'uid': '${m['uid'] ?? ''}',
+          'name': '${m['name'] ?? ''}',
+          'minutes': int.parse(action.substring(4)),
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        _showSnack(SnackBar(
+            content: Text(tr('Could not send the message'))));
+      }
     }
   }
 
@@ -851,8 +943,8 @@ class _CommunityState extends State<CommunityScreen> {
   Future<void> _vote(String id, int index) async {
     if (_blocked()) return;
     try {
-      // No native chatPollVote yet (Chat.kt): this throws and the
-      // vote is honestly not counted, never faked locally.
+      // Native chatPollVote writes votes.{uid}; a failure is
+      // honestly not counted, never faked locally.
       await _ch.invokeMethod('chatPollVote', {'id': id, 'index': index});
     } catch (_) {
       if (mounted) {
@@ -963,7 +1055,7 @@ class _CommunityState extends State<CommunityScreen> {
                         if (sheet.mounted) Navigator.pop(sheet);
                         return;
                       } catch (_) {
-                        // No native chatPoll yet: fall to preview.
+                        // Native refused (no Firebase/admin): preview.
                       }
                     }
                     setSheet(() {
@@ -1225,7 +1317,7 @@ class _CommunityState extends State<CommunityScreen> {
         : math.min(230.0, MediaQuery.sizeOf(context).width * .62);
     return GestureDetector(
       onTap: () => _view(url),
-      onLongPress: () => _delete(m),
+      onLongPress: () => _messageMenu(m),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(14),
         child: Image.network(url,
@@ -1266,7 +1358,7 @@ class _CommunityState extends State<CommunityScreen> {
     final gold = m['gold'] == true;
     final sticker = _media('${m['text'] ?? ''}')?.$1 == 'sticker';
     final bubble = GestureDetector(
-      onLongPress: () => _delete(m),
+      onLongPress: () => _messageMenu(m),
       child: Container(
         constraints:
             BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * .78),
@@ -1510,6 +1602,40 @@ class _CommunityState extends State<CommunityScreen> {
                   onChanged: (v) => setState(() => query = v),
                   decoration:
                       InputDecoration(hintText: tr('Search in chat'))),
+            ),
+          if (pins.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+              child: Glass(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                child: Row(children: [
+                  const Icon(Icons.push_pin, size: 16),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      pins
+                          .whereType<Map>()
+                          .map((e) => '${e['name']}: ${e['text']}')
+                          .join('  ·  '),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  if (pins.length > 1)
+                    Text('${pins.length}',
+                        style: const TextStyle(fontSize: 12)),
+                ]),
+              ),
+            ),
+          if (_banned)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+              child: Text(
+                  tr('You cannot send messages right now. You may be blocked or timed out.'),
+                  style: TextStyle(
+                      fontSize: 12, color: Theme.of(context).colorScheme.error)),
             ),
           Expanded(
             child: shown.isEmpty

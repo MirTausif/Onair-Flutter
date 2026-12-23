@@ -20,6 +20,11 @@ import io.flutter.plugin.common.MethodChannel
 class Chat(private val activity: Activity, private val channel: MethodChannel) {
     private val admins = setOf("its.ruposhh@gmail.com", "tausif01729@gmail.com")
     private var reg: ListenerRegistration? = null
+    private var pollReg: ListenerRegistration? = null
+    private var pinReg: ListenerRegistration? = null
+    private var banReg: ListenerRegistration? = null
+    private var sharedReg: ListenerRegistration? = null
+    private var hidesReg: ListenerRegistration? = null
     private var warned = false // config-missing error shown once, not per call
     private val db get() = FirebaseFirestore.getInstance()
     private val auth get() = FirebaseAuth.getInstance()
@@ -140,10 +145,362 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
                             ?.toDate()?.time ?: 0L))
                 } ?: emptyList<Any>())
             }
+        // Polls + pins: everybody reads (old app collections).
+        try {
+            pollReg = db.collection("polls")
+                .orderBy("ts", Query.Direction.DESCENDING).limit(40)
+                .addSnapshotListener { snap, e ->
+                    if (e != null || snap == null) return@addSnapshotListener
+                    val out = HashMap<String, Any>()
+                    for (d in snap.documents) {
+                        val opts = (d.get("opts") as? List<*>)
+                            ?.filterIsInstance<String>() ?: emptyList()
+                        val votes = HashMap<String, Any>()
+                        (d.get("votes") as? Map<*, *>)?.forEach { (k, v) ->
+                            if (k is String && v is Number) votes[k] = v.toInt()
+                        }
+                        out[d.id] = mapOf("q" to ((d.get("q") as? String) ?: ""),
+                            "opts" to opts, "votes" to votes)
+                    }
+                    invoke("chatPolls", out)
+                }
+            pinReg = db.collection("pins")
+                .orderBy("at", Query.Direction.DESCENDING).limit(10)
+                .addSnapshotListener { snap, e ->
+                    if (e != null || snap == null) return@addSnapshotListener
+                    invoke("chatPins", snap.documents.map { d ->
+                        mapOf("id" to d.id,
+                            "name" to ((d.get("name") as? String) ?: ""),
+                            "text" to ((d.get("text") as? String) ?: ""))
+                    })
+                }
+            // Own ban record only.
+            auth.currentUser?.let { u ->
+                banReg = db.collection("bans").document(u.uid)
+                    .addSnapshotListener { snap, e ->
+                        if (e != null) return@addSnapshotListener
+                        val until = (snap?.get("until")
+                            as? com.google.firebase.Timestamp)
+                            ?.toDate()?.time ?: 0L
+                        invoke("chatBan", mapOf("until" to until,
+                            "block" to (snap?.get("block") as? Boolean == true)))
+                    }
+            }
+        } catch (_: Exception) { }
         } catch (e: Exception) { error("Chat আনা গেল না") }
     }
 
-    fun stop() { try { reg?.remove() } catch (_: Exception) { }; reg = null }
+    fun stop() {
+        for (r in listOf(reg, pollReg, pinReg, banReg)) {
+            try { r?.remove() } catch (_: Exception) { }
+        }
+        reg = null; pollReg = null; pinReg = null; banReg = null
+    }
+
+    /** Admin only: poll doc + "[poll]<id>" chat message, one batch. */
+    fun poll(question: String, optionsJson: String, result: MethodChannel.Result) {
+        if (!ready()) return replyError(result, "poll", "Firebase config নেই")
+        val u = auth.currentUser
+        if (u == null || !isAdmin(u))
+            return replyError(result, "poll", "admin only")
+        try {
+            val arr = org.json.JSONArray(optionsJson)
+            val opts = ArrayList<String>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optString(i).trim().take(80)
+                if (o.isNotEmpty()) opts.add(o)
+            }
+            val q = question.trim().take(200)
+            if (q.isEmpty() || opts.size < 2 || opts.size > 6)
+                return replyError(result, "poll", "bad poll")
+            val pr = db.collection("polls").document()
+            val cr = db.collection("chat").document()
+            val b = db.batch()
+            b.set(pr, hashMapOf<String, Any>("q" to q, "opts" to opts,
+                "votes" to HashMap<String, Any>(), "by" to u.uid,
+                "ts" to FieldValue.serverTimestamp()))
+            b.set(cr, hashMapOf<String, Any>("uid" to u.uid,
+                "name" to name(u), "text" to "[poll]" + pr.id,
+                "adm" to true,
+                "gold" to (u.isEmailVerified &&
+                    u.email?.lowercase() == "tausif01729@gmail.com"),
+                "ts" to FieldValue.serverTimestamp()))
+            b.commit()
+                .addOnSuccessListener { reply(result, pr.id) }
+                .addOnFailureListener { replyError(result, "poll", it.message) }
+        } catch (e: Exception) { replyError(result, "poll", e.message) }
+    }
+
+    fun pollVote(rawId: String, index: Int, result: MethodChannel.Result) {
+        if (!ready()) return replyError(result, "poll", "Firebase config নেই")
+        val u = auth.currentUser
+            ?: return replyError(result, "poll", "sign in first")
+        val id = docId(rawId) ?: return replyError(result, "poll", "bad id")
+        if (index < 0 || index > 5)
+            return replyError(result, "poll", "bad index")
+        try {
+            db.collection("polls").document(id)
+                .update(com.google.firebase.firestore.FieldPath.of("votes", u.uid), index)
+                .addOnSuccessListener { reply(result, null) }
+                .addOnFailureListener { replyError(result, "poll", it.message) }
+        } catch (e: Exception) { replyError(result, "poll", e.message) }
+    }
+
+    /** Admin only pin/unpin (pins/{messageId}). */
+    fun pin(rawId: String, name: String, text: String, on: Boolean,
+            result: MethodChannel.Result) {
+        if (!ready()) return replyError(result, "pin", "Firebase config নেই")
+        val u = auth.currentUser
+        if (u == null || !isAdmin(u))
+            return replyError(result, "pin", "admin only")
+        val id = docId(rawId) ?: return replyError(result, "pin", "bad id")
+        try {
+            val ref = db.collection("pins").document(id)
+            val task = if (on) ref.set(hashMapOf<String, Any>(
+                "mid" to id, "name" to name.take(40), "text" to text.take(80),
+                "by" to u.uid, "at" to FieldValue.serverTimestamp()))
+            else ref.delete()
+            task.addOnSuccessListener { reply(result, null) }
+                .addOnFailureListener { replyError(result, "pin", it.message) }
+        } catch (e: Exception) { replyError(result, "pin", e.message) }
+    }
+
+    /** Admin only. minutes > 0 timeout, -1 block, 0 unblock. */
+    fun ban(rawUid: String, name: String, minutes: Int,
+            result: MethodChannel.Result) {
+        if (!ready()) return replyError(result, "ban", "Firebase config নেই")
+        val u = auth.currentUser
+        if (u == null || !isAdmin(u))
+            return replyError(result, "ban", "admin only")
+        val uid = docId(rawUid) ?: return replyError(result, "ban", "bad uid")
+        if (uid == u.uid) return replyError(result, "ban", "cannot ban self")
+        try {
+            val ref = db.collection("bans").document(uid)
+            if (minutes == 0) {
+                ref.delete()
+                    .addOnSuccessListener { reply(result, null) }
+                    .addOnFailureListener { replyError(result, "ban", it.message) }
+            } else {
+                val until = if (minutes < 0) java.util.Date(4102444800000L)
+                    else java.util.Date(
+                        System.currentTimeMillis() + minutes * 60_000L)
+                ref.set(hashMapOf<String, Any>(
+                    "name" to name.take(40),
+                    "until" to com.google.firebase.Timestamp(until),
+                    "block" to (minutes < 0), "by" to u.uid,
+                    "ts" to FieldValue.serverTimestamp()))
+                    .addOnSuccessListener { reply(result, null) }
+                    .addOnFailureListener { replyError(result, "ban", it.message) }
+            }
+        } catch (e: Exception) { replyError(result, "ban", e.message) }
+    }
+
+    // ---- sharedSites / hides: guest read, admin write (old app) ----
+    fun sharedSitesStart() {
+        if (sharedReg != null || !ready()) return
+        try {
+            sharedReg = db.collection("sharedSites")
+                .addSnapshotListener { snap, e ->
+                    if (e != null) {
+                        try { sharedReg?.remove() } catch (_: Exception) { }
+                        sharedReg = null
+                        return@addSnapshotListener
+                    }
+                    if (snap == null) return@addSnapshotListener
+                    // Empty cache answer must not wipe the saved list.
+                    if (snap.metadata.isFromCache && snap.isEmpty)
+                        return@addSnapshotListener
+                    invoke("sharedSitesPush", snap.documents.mapNotNull { d ->
+                        val url = d.get("url") as? String ?: return@mapNotNull null
+                        // Tag travels inside name after U+2063 (old app).
+                        val rawName = (d.get("name") as? String) ?: ""
+                        val parts = rawName.split("\u2063")
+                        mapOf("id" to d.id, "name" to parts[0], "url" to url,
+                            "ad" to (d.get("ad") as? Boolean == true),
+                            "tag" to if (parts.size > 1) parts[1]
+                                else (d.get("tag") as? String) ?: "")
+                    })
+                }
+        } catch (_: Exception) { }
+    }
+
+    fun sharedSitesAdd(json: String, result: MethodChannel.Result) {
+        if (!ready()) return replyError(result, "shared", "Firebase config নেই")
+        val u = auth.currentUser
+        if (u == null || !isAdmin(u))
+            return replyError(result, "shared", "admin only")
+        try {
+            val arr = org.json.JSONArray(json)
+            val batch = db.batch()
+            var n = 0
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val raw = o.optString("url").trim()
+                if (!(raw.startsWith("http://") ||
+                        raw.startsWith("https://")) || raw.length > 200) continue
+                val uri = android.net.Uri.parse(raw)
+                val host = uri.authority ?: continue
+                val origin = (uri.scheme ?: "https") + "://" + host
+                var nm = o.optString("name").trim().take(35)
+                if (nm.isEmpty()) nm = host.removePrefix("www.").take(35)
+                val tg = o.optString("tag")
+                    .filter { it in "maxjdw" }.take(6)
+                if (tg.isNotEmpty()) nm += "\u2063" + tg
+                val id = java.security.MessageDigest.getInstance("SHA-1")
+                    .digest(origin.lowercase().toByteArray())
+                    .joinToString("") { "%02x".format(it) }.take(20)
+                batch.set(db.collection("sharedSites").document(id),
+                    hashMapOf<String, Any>("name" to nm, "url" to origin,
+                        "by" to u.uid, "ad" to o.optBoolean("ad", false),
+                        "at" to FieldValue.serverTimestamp()))
+                if (++n >= 400) break
+            }
+            if (n == 0) return replyError(result, "shared", "nothing to add")
+            batch.commit()
+                .addOnSuccessListener { reply(result, true) }
+                .addOnFailureListener { replyError(result, "shared", it.message) }
+        } catch (e: Exception) { replyError(result, "shared", e.message) }
+    }
+
+    fun sharedSitesDel(rawId: String, result: MethodChannel.Result) {
+        if (!ready()) return replyError(result, "shared", "Firebase config নেই")
+        val u = auth.currentUser
+        if (u == null || !isAdmin(u))
+            return replyError(result, "shared", "admin only")
+        val id = docId(rawId) ?: return replyError(result, "shared", "bad id")
+        try {
+            db.collection("sharedSites").document(id).delete()
+                .addOnSuccessListener { reply(result, true) }
+                .addOnFailureListener { replyError(result, "shared", it.message) }
+        } catch (e: Exception) { replyError(result, "shared", e.message) }
+    }
+
+    fun hidesStart() {
+        if (hidesReg != null || !ready()) return
+        try {
+            hidesReg = db.collection("hides")
+                .addSnapshotListener { snap, e ->
+                    if (e != null) {
+                        try { hidesReg?.remove() } catch (_: Exception) { }
+                        hidesReg = null
+                        return@addSnapshotListener
+                    }
+                    if (snap == null) return@addSnapshotListener
+                    if (snap.metadata.isFromCache && snap.isEmpty)
+                        return@addSnapshotListener
+                    invoke("hidesPush", snap.documents.mapNotNull { d ->
+                        val k = d.get("k") as? String ?: return@mapNotNull null
+                        mapOf("k" to k,
+                            "m" to ((d.get("m") as? String) ?: "hide"),
+                            "e" to ((d.get("e") as? Number)?.toLong() ?: 0L),
+                            "sn" to ((d.get("sn") as? Number)?.toLong() ?: 1L))
+                    })
+                }
+        } catch (_: Exception) { }
+    }
+
+    private fun hidesId(k: String): String =
+        java.security.MessageDigest.getInstance("SHA-1")
+            .digest(k.toByteArray())
+            .joinToString("") { "%02x".format(it) }.take(24)
+
+    fun hidesSet(json: String, result: MethodChannel.Result) {
+        if (!ready()) return replyError(result, "hides", "Firebase config নেই")
+        val u = auth.currentUser
+        if (u == null || !isAdmin(u))
+            return replyError(result, "hides", "admin only")
+        try {
+            val arr = org.json.JSONArray(json)
+            val batch = db.batch()
+            var n = 0
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val k = o.optString("k").trim()
+                if (!(k.startsWith("http://") ||
+                        k.startsWith("https://")) || k.length > 400) continue
+                val m = if (o.optString("m") == "num") "num" else "hide"
+                val data = hashMapOf<String, Any>("k" to k, "m" to m,
+                    "by" to u.uid, "at" to FieldValue.serverTimestamp())
+                if (m == "num") {
+                    data["e"] = o.optLong("e", 0L).coerceIn(0L, 9999L)
+                    data["sn"] = o.optLong("sn", 1L).coerceIn(1L, 99L)
+                }
+                batch.set(db.collection("hides").document(hidesId(k)), data)
+                if (++n >= 400) break
+            }
+            if (n == 0) return replyError(result, "hides", "nothing to set")
+            batch.commit()
+                .addOnSuccessListener { reply(result, true) }
+                .addOnFailureListener { replyError(result, "hides", it.message) }
+        } catch (e: Exception) { replyError(result, "hides", e.message) }
+    }
+
+    fun hidesDel(json: String, result: MethodChannel.Result) {
+        if (!ready()) return replyError(result, "hides", "Firebase config নেই")
+        val u = auth.currentUser
+        if (u == null || !isAdmin(u))
+            return replyError(result, "hides", "admin only")
+        try {
+            val arr = org.json.JSONArray(json)
+            val batch = db.batch()
+            var n = 0
+            for (i in 0 until arr.length()) {
+                val k = arr.optString(i).trim()
+                if (!(k.startsWith("http://") ||
+                        k.startsWith("https://")) || k.length > 400) continue
+                batch.delete(db.collection("hides").document(hidesId(k)))
+                if (++n >= 400) break
+            }
+            if (n == 0) return replyError(result, "hides", "nothing to delete")
+            batch.commit()
+                .addOnSuccessListener { reply(result, true) }
+                .addOnFailureListener { replyError(result, "hides", it.message) }
+        } catch (e: Exception) { replyError(result, "hides", e.message) }
+    }
+
+    // ---- appStats: guest writes own install record, admin reads ----
+    fun appStatsPing(json: String) {
+        if (!ready()) return
+        try {
+            val o = org.json.JSONObject(json)
+            val id = o.optString("id")
+            if (!Regex("^[A-Za-z0-9]{12,40}$").matches(id)) return
+            val m = hashMapOf<String, Any>(
+                "last" to FieldValue.serverTimestamp())
+            val sess = o.optLong("sess", 0L).coerceIn(0L, 5L)
+            if (sess > 0) m["sess"] = FieldValue.increment(sess)
+            val secs = o.optLong("secs", 0L).coerceIn(0L, 7200L)
+            if (secs > 0) m["secs"] = FieldValue.increment(secs)
+            if (o.optBoolean("first", false))
+                m["first"] = FieldValue.serverTimestamp()
+            db.collection("appStats").document(id)
+                .set(m, com.google.firebase.firestore.SetOptions.merge())
+        } catch (_: Exception) { }
+    }
+
+    fun appStatsLoad(result: MethodChannel.Result) {
+        if (!ready()) return replyError(result, "stats", "Firebase config নেই")
+        val u = auth.currentUser
+        if (u == null || !isAdmin(u))
+            return replyError(result, "stats", "admin only")
+        try {
+            db.collection("appStats").limit(3000).get()
+                .addOnSuccessListener { snap ->
+                    reply(result, snap.documents.map { d ->
+                        mapOf(
+                            "secs" to ((d.get("secs") as? Number)?.toLong() ?: 0L),
+                            "sess" to ((d.get("sess") as? Number)?.toLong() ?: 0L),
+                            "first" to ((d.get("first")
+                                as? com.google.firebase.Timestamp)
+                                ?.toDate()?.time ?: 0L),
+                            "last" to ((d.get("last")
+                                as? com.google.firebase.Timestamp)
+                                ?.toDate()?.time ?: 0L))
+                    })
+                }
+                .addOnFailureListener { replyError(result, "stats", it.message) }
+        } catch (e: Exception) { replyError(result, "stats", e.message) }
+    }
 
     fun signIn() {
         if (!ready()) return
