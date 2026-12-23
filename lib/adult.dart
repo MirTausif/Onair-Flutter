@@ -23,7 +23,7 @@ import 'adult_fetch.dart';
 import 'i18n.dart' show tr;
 import 'bridge.dart';
 import 'theme.dart'
-    show Glass, PosterSemantics, fontGrow, gridCols, pushOnce;
+    show Glass, MarqueeRow, PosterSemantics, fontGrow, gridCols, pushOnce;
 
 // ------------------------------------------------------------------ gate
 
@@ -1518,13 +1518,15 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
           padding: EdgeInsets.symmetric(horizontal: 14),
           child: Text('…'));
     }
-    return SizedBox(
+    // Old JAV hub marquee: single row, right-to-left, 24px/s
+    // (data-d=1, data-v=24), looping with duplicated tiles.
+    return MarqueeRow(
       height: 92,
-      child: ListView.builder(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 10),
-        itemCount: tiles.length,
-        itemBuilder: (BuildContext c, int i) => Padding(
+      direction: 1,
+      speed: 24,
+      itemWidth: 94,
+      itemCount: tiles.length,
+      itemBuilder: (BuildContext c, int i) => Padding(
           padding: const EdgeInsets.only(right: 10),
           child: InkWell(
             onTap: () => _push(JavStudioVideosScreen(name: tiles[i])),
@@ -1541,7 +1543,6 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             ),
           ),
         ),
-      ),
     );
   }
 
@@ -1886,16 +1887,19 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                     child: Text('Studio logos loading…'),
                   )
                 else
+                  // Old Adult hub marquee: 2 rows opposite ways —
+                  // row 1 left-to-right 22px/s, row 2 right-to-left
+                  // 26px/s (data-d -1/1, data-v 22/26), looping.
                   for (int row = 0; row < 2; row++)
-                    SizedBox(
+                    MarqueeRow(
                       height: 92,
-                      child: ListView.builder(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        itemCount: row == 0
-                            ? (strip.length > 12 ? 12 : strip.length)
-                            : (strip.length > 12 ? strip.length - 12 : 0),
-                        itemBuilder: (BuildContext context, int j) {
+                      direction: row == 0 ? -1 : 1,
+                      speed: row == 0 ? 22 : 26,
+                      itemWidth: 94,
+                      itemCount: row == 0
+                          ? (strip.length > 12 ? 12 : strip.length)
+                          : (strip.length > 12 ? strip.length - 12 : 0),
+                      itemBuilder: (BuildContext context, int j) {
                           final int idx = row * 12 + j;
                           if (idx >= strip.length) {
                             return const SizedBox.shrink();
@@ -1925,7 +1929,6 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                             ),
                           );
                         },
-                      ),
                     ),
               ],
             );

@@ -1078,22 +1078,27 @@ class _ShowScreenState extends State<ShowScreen> {
                   for (final n in platformNames)
                     if (AdultGate.open || !adultPlatforms.contains(n)) n,
                 ];
-                return SizedBox(
-                  height: 176,
-                  child: GridView.builder(
-                    scrollDirection: Axis.horizontal,
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 2,
-                      mainAxisSpacing: 8,
-                      crossAxisSpacing: 8,
-                      childAspectRatio: 84 / 84,
+                // Old otSection marquee: split in half, row 1
+                // left-to-right 22px/s, row 2 right-to-left
+                // 24px/s (data-d -1/1, data-v 22/24), looping.
+                final int half = (names.length + 1) ~/ 2;
+                return Column(children: [
+                  for (int row = 0; row < 2; row++)
+                    MarqueeRow(
+                      height: 88,
+                      direction: row == 0 ? -1 : 1,
+                      speed: row == 0 ? 22 : 24,
+                      itemWidth: 92,
+                      padding: EdgeInsets.zero,
+                      itemCount:
+                          row == 0 ? half : names.length - half,
+                      itemBuilder: (_, i) => Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: _platformChip(
+                            names[row == 0 ? i : half + i]),
+                      ),
                     ),
-                    padding: EdgeInsets.zero,
-                    itemCount: names.length,
-                    itemBuilder: (_, i) => _platformChip(names[i]),
-                  ),
-                );
+                ]);
               },
             ),
           ),

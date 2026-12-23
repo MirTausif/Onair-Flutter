@@ -1003,3 +1003,114 @@ class GlassEdge extends CustomPainter {
   bool shouldRepaint(GlassEdge old) =>
       old.radius != radius || old.simple != simple || old.dark != dark;
 }
+
+/// Old-app logo marquee (.st-mq / adStrip): an endlessly looping
+/// horizontal row. [direction] 1 = content moves right-to-left
+/// (scroll offset grows), -1 = left-to-right, exactly like the old
+/// data-d values. [speed] is px/second (old data-v: 22/24/26).
+/// Items are duplicated once and the offset wraps by one set width,
+/// so the loop never jumps. Touching the row pauses it briefly
+/// (old hold), then it resumes; manual scroll still works.
+class MarqueeRow extends StatefulWidget {
+  const MarqueeRow({
+    super.key,
+    required this.itemCount,
+    required this.itemWidth,
+    required this.height,
+    required this.itemBuilder,
+    this.direction = 1,
+    this.speed = 24,
+    this.padding = const EdgeInsets.symmetric(horizontal: 10),
+  });
+
+  final int itemCount;
+
+  /// Full slot width per item, including its trailing gap.
+  final double itemWidth;
+  final double height;
+  final Widget Function(BuildContext context, int index) itemBuilder;
+  final int direction;
+  final double speed;
+  final EdgeInsets padding;
+
+  @override
+  State<MarqueeRow> createState() => _MarqueeRowState();
+}
+
+class _MarqueeRowState extends State<MarqueeRow>
+    with SingleTickerProviderStateMixin {
+  final ScrollController _ctl = ScrollController();
+  late final AnimationController _anim;
+  Duration _last = Duration.zero;
+  DateTime _holdUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _seeded = false;
+
+  double get _setWidth => widget.itemCount * widget.itemWidth;
+
+  @override
+  void initState() {
+    super.initState();
+    _anim = AnimationController(
+        vsync: this, duration: const Duration(days: 1))
+      ..addListener(_tick)
+      ..forward();
+  }
+
+  void _tick() {
+    if (!_ctl.hasClients || widget.itemCount == 0) return;
+    final Duration now = _anim.lastElapsedDuration ?? Duration.zero;
+    final double dt =
+        (now - _last).inMicroseconds / Duration.microsecondsPerSecond;
+    _last = now;
+    if (dt <= 0 || dt > 0.25) return;
+    if (DateTime.now().isBefore(_holdUntil)) return;
+    final double set = _setWidth;
+    if (set <= 0) return;
+    double pos = _ctl.offset;
+    if (!_seeded) {
+      // Start mid-set like old adStrip so both directions have
+      // duplicated content on either side from the first frame.
+      pos = set / 2;
+      _seeded = true;
+    }
+    pos += widget.direction * widget.speed * dt;
+    if (pos >= set) pos -= set;
+    if (pos < 0) pos += set;
+    _ctl.jumpTo(pos);
+  }
+
+  @override
+  void dispose() {
+    _anim.dispose();
+    _ctl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.itemCount == 0) return SizedBox(height: widget.height);
+    return SizedBox(
+      height: widget.height,
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (ScrollNotification n) {
+          // User drag pauses the marquee, old-app hold behaviour.
+          if (n is ScrollStartNotification && n.dragDetails != null) {
+            _holdUntil =
+                DateTime.now().add(const Duration(milliseconds: 2500));
+          }
+          return false;
+        },
+        child: ListView.builder(
+          controller: _ctl,
+          scrollDirection: Axis.horizontal,
+          padding: widget.padding,
+          itemCount: widget.itemCount * 2,
+          itemBuilder: (BuildContext c, int i) => SizedBox(
+            width: widget.itemWidth,
+            child: widget.itemBuilder(c, i % widget.itemCount),
+          ),
+        ),
+      ),
+    );
+  }
+}
