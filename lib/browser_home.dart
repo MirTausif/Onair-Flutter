@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -37,7 +39,9 @@ class BrowserHome extends StatefulWidget {
 
 class _BrowserHomeState extends State<BrowserHome> {
   List<List<String>> mine = [];
-  final top = TextEditingController(), smart = TextEditingController();
+  final bottom = TextEditingController(), smart = TextEditingController();
+  bool ads = false, dark = false, desktop = false;
+  String findQuery = '';
 
   @override
   void initState() {
@@ -54,11 +58,193 @@ class _BrowserHomeState extends State<BrowserHome> {
         debugPrint('Shortcuts load failed: $e');
       }
     }).catchError((Object e) => debugPrint('Shortcuts failed: $e'));
+    for (final k in ['browserAds', 'browserDark', 'browserDesktop']) {
+      _ch.invokeMethod<String>('get', {'key': k}).then((v) {
+        if (v == null || !mounted) return;
+        setState(() {
+          if (k == 'browserAds') ads = v == '1';
+          if (k == 'browserDark') dark = v == '1';
+          if (k == 'browserDesktop') desktop = v == '1';
+        });
+      }).catchError((Object e) => debugPrint('Browser pref: $e'));
+    }
+  }
+
+  void _setPref(String key, bool v) {
+    _ch.invokeMethod('set', {'key': key, 'value': v ? '1' : '0'})
+        .catchError((Object e) => debugPrint('Browser pref save: $e'));
+  }
+
+  void _snack(String text) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+          content: Text(text),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 2)));
+  }
+
+  void _menu() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF141414),
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+      builder: (sheet) => StatefulBuilder(
+        builder: (sheet, setSheet) {
+          Widget row(IconData icon, String label, VoidCallback onTap,
+                  [Widget? trailing]) =>
+              ListTile(
+                leading: Icon(icon, color: Colors.white),
+                title: Text(label,
+                    style: const TextStyle(color: Colors.white)),
+                trailing: trailing,
+                onTap: onTap,
+              );
+          Widget toggle(IconData icon, String label, bool value,
+                  ValueChanged<bool> onChanged) =>
+              row(icon, label, () => onChanged(!value),
+                  Switch(value: value, onChanged: onChanged));
+          return SafeArea(
+            child: SingleChildScrollView(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const SizedBox(height: 10),
+                Container(
+                    width: 44,
+                    height: 5,
+                    decoration: BoxDecoration(
+                        color: Colors.white24,
+                        borderRadius: BorderRadius.circular(3))),
+                row(Icons.download, 'Downloads', () {
+                  Navigator.pop(sheet);
+                  _ch.invokeMethod('downloads').catchError(
+                      (Object e) => debugPrint('Downloads: $e'));
+                }),
+                row(Icons.search, 'Find in page', () async {
+                  Navigator.pop(sheet);
+                  await _findInPage();
+                }),
+                toggle(Icons.block, 'Block ads', ads, (v) {
+                  setState(() => ads = v);
+                  setSheet(() {});
+                  _setPref('browserAds', v);
+                }),
+                toggle(Icons.dark_mode, 'Dark mode', dark, (v) {
+                  setState(() => dark = v);
+                  setSheet(() {});
+                  _setPref('browserDark', v);
+                }),
+                toggle(Icons.desktop_windows, 'Desktop site', desktop,
+                    (v) {
+                  setState(() => desktop = v);
+                  setSheet(() {});
+                  _setPref('browserDesktop', v);
+                }),
+                row(Icons.link, 'Copy page link', () async {
+                  Navigator.pop(sheet);
+                  final text = bottom.text.trim();
+                  if (text.isEmpty) {
+                    _snack('Type an address first, then copy it');
+                    return;
+                  }
+                  await Clipboard.setData(
+                      ClipboardData(text: _toUrl(text)));
+                  if (mounted) _snack('Link copied');
+                }),
+                const SizedBox(height: 10),
+              ]),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _findInPage() async {
+    var text = findQuery;
+    final q = await showDialog<String>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('Find in page'),
+        content: TextField(
+          autofocus: true,
+          controller: TextEditingController(text: text),
+          onChanged: (v) => text = v,
+          onSubmitted: (v) => Navigator.pop(d, v),
+          decoration: const InputDecoration(hintText: 'Find shortcut…'),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(d, ''),
+              child: const Text('Clear')),
+          TextButton(
+              onPressed: () => Navigator.pop(d, text),
+              child: const Text('Find')),
+        ],
+      ),
+    );
+    if (q == null || !mounted) return;
+    setState(() => findQuery = q.trim().toLowerCase());
+    if (findQuery.isNotEmpty) _snack('Showing matches for "$q"');
+  }
+
+  void _tabs() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF141414),
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+      builder: (sheet) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const SizedBox(height: 10),
+          const ListTile(
+            leading: Icon(Icons.tab, color: Colors.white),
+            title: Text('1 tab · BrowsOn home',
+                style: TextStyle(color: Colors.white)),
+          ),
+          ListTile(
+            leading: const Icon(Icons.add, color: Colors.white),
+            title: const Text('New tab',
+                style: TextStyle(color: Colors.white)),
+            onTap: () {
+              Navigator.pop(sheet);
+              setState(() {
+                bottom.clear();
+                smart.clear();
+                findQuery = '';
+              });
+            },
+          ),
+          ListTile(
+            leading:
+                const Icon(Icons.visibility_off, color: Colors.white),
+            title: const Text('New undercover tab',
+                style: TextStyle(color: Colors.white)),
+            onTap: () {
+              Navigator.pop(sheet);
+              browse('https://duckduckgo.com', undercover: true);
+            },
+          ),
+          const SizedBox(height: 10),
+        ]),
+      ),
+    );
+  }
+
+  void _speedTest() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF141414),
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+      builder: (_) => const _SpeedTest(),
+    );
   }
 
   @override
   void dispose() {
-    top.dispose();
+    bottom.dispose();
     smart.dispose();
     super.dispose();
   }
@@ -180,12 +366,46 @@ class _BrowserHomeState extends State<BrowserHome> {
   Widget build(BuildContext context) => Theme(
         data: _theme,
         child: Builder(builder: (context) {
-          final all = [..._fixed, ...mine];
+          final all = [
+            for (final l in [..._fixed, ...mine])
+              if (findQuery.isEmpty ||
+                  l[0].toLowerCase().contains(findQuery))
+                l
+          ];
           return Scaffold(
             backgroundColor: const Color(0xFF080808),
             // Starfield in its own raster layer: as a CustomPaint
             // background of the scrolling list it repainted
             // (40 circles + 3 blurred streaks) on every scroll frame.
+            bottomNavigationBar: SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+                child: Row(children: [
+                  _round(const Icon(Icons.arrow_back),
+                      () => Navigator.pop(context), 'Back'),
+                  const SizedBox(width: 8),
+                  _round(
+                      const Stack(clipBehavior: Clip.none, children: [
+                        Icon(Icons.tab),
+                        Positioned(
+                          right: -6,
+                          top: -6,
+                          child: Text('1',
+                              style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w800)),
+                        ),
+                      ]),
+                      _tabs,
+                      'Tabs'),
+                  const SizedBox(width: 8),
+                  Expanded(
+                      child: _field(bottom, 'Search or enter address')),
+                  const SizedBox(width: 8),
+                  _round(const Icon(Icons.more_vert), _menu, 'Menu'),
+                ]),
+              ),
+            ),
             body: Stack(children: [
               const Positioned.fill(
                   child: RepaintBoundary(
@@ -195,21 +415,12 @@ class _BrowserHomeState extends State<BrowserHome> {
                 child: ListView(padding: const EdgeInsets.all(16), children: [
                   Row(children: [
                     _round(const Icon(Icons.close), () => Navigator.pop(context), 'Close'),
-                    const SizedBox(width: 8),
-                    Expanded(child: _field(top, 'Search or enter address')),
                   ]),
                   const SizedBox(height: 26),
                   const Text('BrowsOn', style: TextStyle(fontSize: 40, fontWeight: FontWeight.w800)),
                   const Text('Browse. Discover. Play.',
                       style: TextStyle(letterSpacing: 1.5, color: Colors.white54)),
                   Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
-                    Expanded(
-                      child: Column(children: [
-                        SizedBox(height: 220, width: double.infinity, child: CustomPaint(painter: _Orb())),
-                        _field(smart, 'Smart search'),
-                      ]),
-                    ),
-                    const SizedBox(width: 12),
                     Glass(
                       radius: 40,
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 18),
@@ -218,16 +429,19 @@ class _BrowserHomeState extends State<BrowserHome> {
                             () => browse('https://duckduckgo.com',
                                 undercover: true)),
                         const SizedBox(height: 20),
-                        _rail(Icons.speed, 'Speed test', () => browse('https://fast.com')),
+                        _rail(Icons.speed, 'Speed test', _speedTest),
                         const SizedBox(height: 20),
                         _rail(Icons.settings, 'Settings', () {
-                          // Was a dead pop to Home; go to Settings tab.
                           Navigator.pop(context);
                           widget.onSettings?.call();
                         }),
-                        const SizedBox(height: 20),
-                        _rail(Icons.download, 'Downloads', () => _ch.invokeMethod('downloads').catchError(
-                            (Object e) => debugPrint('Downloads: $e'))),
+                      ]),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(children: [
+                        SizedBox(height: 220, width: double.infinity, child: CustomPaint(painter: _Orb())),
+                        _field(smart, 'Smart search'),
                       ]),
                     ),
                   ]),
@@ -235,7 +449,14 @@ class _BrowserHomeState extends State<BrowserHome> {
                   Glass(
                     radius: 34,
                     padding: const EdgeInsets.symmetric(vertical: 16),
-                    child: GridView.builder(
+                    child: all.isEmpty
+                        ? Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Text('No shortcut matches "$findQuery".',
+                                style: const TextStyle(
+                                    color: Colors.white54)),
+                          )
+                        : GridView.builder(
                       shrinkWrap: true,
                       physics: const NeverScrollableScrollPhysics(),
                       gridDelegate:
@@ -243,7 +464,7 @@ class _BrowserHomeState extends State<BrowserHome> {
                         crossAxisCount: gridCols(context, target: 115),
                         childAspectRatio: 1.15,
                       ),
-                      itemCount: all.length + 1,
+                      itemCount: all.length + (findQuery.isEmpty ? 1 : 0),
                       itemBuilder: (_, i) {
                         if (i == all.length) {
                           return _link(
@@ -324,4 +545,153 @@ class _Orb extends CustomPainter {
 
   @override
   bool shouldRepaint(_Orb old) => false;
+}
+
+
+/// Real speed test: timed ping + timed download from Cloudflare's
+/// public speed endpoint (no key, no fake numbers). Mbps is bytes
+/// actually received over elapsed time; cancel stops the transfer.
+class _SpeedTest extends StatefulWidget {
+  const _SpeedTest();
+  @override
+  State<_SpeedTest> createState() => _SpeedTestState();
+}
+
+class _SpeedTestState extends State<_SpeedTest> {
+  HttpClient? _client;
+  bool _running = false;
+  String _status = 'Tap Start to measure your real download speed.';
+  double _mbps = 0;
+  int? _pingMs;
+
+  @override
+  void dispose() {
+    _client?.close(force: true);
+    super.dispose();
+  }
+
+  Future<void> _run() async {
+    if (_running) return;
+    setState(() {
+      _running = true;
+      _mbps = 0;
+      _pingMs = null;
+      _status = 'Measuring ping…';
+    });
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    _client = client;
+    try {
+      var best = 1 << 30;
+      for (var i = 0; i < 3; i++) {
+        final sw = Stopwatch()..start();
+        final req = await client.getUrl(
+            Uri.parse('https://speed.cloudflare.com/__down?bytes=0'));
+        final res = await req.close();
+        await res.drain<void>();
+        sw.stop();
+        if (sw.elapsedMilliseconds < best) best = sw.elapsedMilliseconds;
+      }
+      if (!mounted) return;
+      setState(() {
+        _pingMs = best;
+        _status = 'Downloading test data…';
+      });
+      final req = await client.getUrl(
+          Uri.parse('https://speed.cloudflare.com/__down?bytes=25000000'));
+      final res = await req.close();
+      if (res.statusCode != 200) {
+        throw HttpException('HTTP ${res.statusCode}');
+      }
+      var bytes = 0;
+      var lastUi = 0;
+      final sw = Stopwatch()..start();
+      await for (final chunk in res) {
+        bytes += chunk.length;
+        final ms = sw.elapsedMilliseconds;
+        if (ms - lastUi > 200 && mounted) {
+          lastUi = ms;
+          setState(() => _mbps = bytes * 8 / (ms / 1000) / 1e6);
+        }
+        if (ms > 12000) break;
+      }
+      sw.stop();
+      if (!mounted) return;
+      final secs = sw.elapsedMilliseconds / 1000;
+      setState(() {
+        _mbps = secs > 0 ? bytes * 8 / secs / 1e6 : 0;
+        _status =
+            'Downloaded ${(bytes / 1e6).toStringAsFixed(1)} MB in ${secs.toStringAsFixed(1)} s.';
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() => _status =
+            'Speed test failed — check your internet connection.');
+      }
+      debugPrint('Speed test: $e');
+    } finally {
+      client.close(force: true);
+      if (identical(_client, client)) _client = null;
+      if (mounted) setState(() => _running = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 18, 24, 28),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const Text('Speed test',
+                style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.white)),
+            const SizedBox(height: 22),
+            Text(_mbps.toStringAsFixed(1),
+                style: const TextStyle(
+                    fontSize: 56,
+                    height: 1,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.white)),
+            const Text('Mbps download',
+                style: TextStyle(color: Colors.white54)),
+            const SizedBox(height: 14),
+            Text(
+                _pingMs == null ? 'Ping —' : 'Ping $_pingMs ms',
+                style: const TextStyle(color: Colors.white70)),
+            const SizedBox(height: 8),
+            Text(_status,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white54)),
+            const SizedBox(height: 22),
+            Row(children: [
+              Expanded(
+                child: FilledButton(
+                  style: FilledButton.styleFrom(
+                      backgroundColor: Colors.white,
+                      foregroundColor: Colors.black,
+                      padding: const EdgeInsets.symmetric(vertical: 15),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(28))),
+                  onPressed: _running ? null : _run,
+                  child: Text(_running ? 'Testing…' : 'Start'),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: const BorderSide(color: Colors.white24),
+                      padding: const EdgeInsets.symmetric(vertical: 15),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(28))),
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Close'),
+                ),
+              ),
+            ]),
+          ]),
+        ),
+      );
 }

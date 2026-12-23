@@ -64,6 +64,370 @@ Color onairAccentInk(BuildContext context) =>
         ? const Color(0xFF14101F)
         : Colors.white;
 
+// ------------------------------------------------------------ old sheets
+/// White primary button, as the old app's .pri in its dialogs.
+ButtonStyle _whitePri(BuildContext context) {
+  final c = Theme.of(context).colorScheme;
+  return FilledButton.styleFrom(
+      backgroundColor: c.onSurface, foregroundColor: c.surface);
+}
+
+/// Import playlist sheet, exact old dialog: Choose File /
+/// No file chosen, https://…/playlist.m3u + Fetch, CORS note,
+/// preview, Cancel / Add playlist (white, disabled until a
+/// preview loads). Returns (key, channelCount) on Add, where key
+/// is the URL or "file:<path>"; null on Cancel (a picked file
+/// copy is then deleted, never leaked).
+Future<({String key, int count})?> showImportPlaylistSheet(
+    BuildContext context) {
+  return showModalBottomSheet<({String key, int count})>(
+    context: context,
+    isScrollControlled: true,
+    showDragHandle: true,
+    builder: (_) => const _ImportPlaylistSheet(),
+  );
+}
+
+class _ImportPlaylistSheet extends StatefulWidget {
+  const _ImportPlaylistSheet();
+  @override
+  State<_ImportPlaylistSheet> createState() => _ImportSheetState();
+}
+
+class _ImportSheetState extends State<_ImportPlaylistSheet> {
+  final url = TextEditingController();
+  String? filePath; // openFile copy, ours to delete on cancel
+  String? fileName;
+  ({String key, int count, int groups})? preview;
+  bool busy = false;
+  String? error;
+  bool added = false;
+
+  @override
+  void dispose() {
+    url.dispose();
+    // Delete the picked copy unless it is the added playlist
+    // (adding a fetched URL must not leak the earlier pick).
+    if (filePath != null && !(added && preview?.key == 'file:$filePath')) {
+      _dropCopy(filePath!);
+    }
+    super.dispose();
+  }
+
+  static Future<void> _dropCopy(String path) async {
+    if (!RegExp(r'/pl_\d+\.m3u$').hasMatch(path)) return;
+    try {
+      await File(path).delete();
+    } catch (_) {}
+  }
+
+  Future<void> _preview(String key) async {
+    setState(() {
+      busy = true;
+      error = null;
+      preview = null;
+    });
+    try {
+      final list = await fetchPlaylist(key);
+      if (!mounted) return;
+      setState(() => preview = (
+            key: key,
+            count: list.length,
+            groups: {for (final ch in list) ch.category}.length,
+          ));
+    } catch (_) {
+      if (mounted) {
+        setState(() =>
+            error = 'Playlist আনা গেল না। File বা link ঠিক আছে কিনা দেখুন।');
+      }
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> _chooseFile() async {
+    if (busy) return;
+    String? path;
+    try {
+      path =
+          await const MethodChannel('onair').invokeMethod<String>('openFile');
+    } catch (_) {
+      if (mounted) setState(() => error = 'File খোলা গেল না');
+      return;
+    }
+    if (path == null || !mounted) {
+      if (path != null) await _dropCopy(path);
+      return;
+    }
+    final old = filePath;
+    final picked = path;
+    setState(() {
+      filePath = picked;
+      fileName = picked.split('/').last;
+    });
+    if (old != null && old != path) await _dropCopy(old);
+    await _preview('file:$path');
+  }
+
+  Future<void> _fetch() async {
+    final link = url.text.trim();
+    final uri = Uri.tryParse(link);
+    if (uri == null ||
+        !(uri.scheme == 'http' || uri.scheme == 'https') ||
+        uri.host.isEmpty) {
+      setState(() => error = 'সঠিক playlist link দিন');
+      return;
+    }
+    await _preview(link);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+          16, 0, 16, 16 + MediaQuery.viewInsetsOf(context).bottom),
+      child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Import playlist',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 14),
+            Row(children: [
+              OutlinedButton(
+                  onPressed: busy ? null : _chooseFile,
+                  child: const Text('Choose File')),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(fileName ?? 'No file chosen',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: c.onSurfaceVariant)),
+              ),
+            ]),
+            const SizedBox(height: 12),
+            Row(children: [
+              Expanded(
+                child: TextField(
+                  controller: url,
+                  keyboardType: TextInputType.url,
+                  style: TextStyle(color: c.onSurface),
+                  decoration:
+                      const InputDecoration(hintText: 'https://…/playlist.m3u'),
+                  onSubmitted: (_) => _fetch(),
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton(
+                  onPressed: busy ? null : _fetch,
+                  child: Text(busy ? '…' : 'Fetch')),
+            ]),
+            const SizedBox(height: 10),
+            Text(
+                'Remote fetch can fail because of CORS, authentication '
+                'or mixed content. If it does, download the file and '
+                'use the picker. Only import content you are '
+                'authorised to watch.',
+                style: TextStyle(fontSize: 12, color: c.onSurfaceVariant)),
+            if (error != null) ...[
+              const SizedBox(height: 8),
+              Text(error!, style: TextStyle(fontSize: 12, color: c.error)),
+            ],
+            if (preview != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                  '${preview!.count} channels · ${preview!.groups} categories'),
+            ],
+            const SizedBox(height: 16),
+            Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+              TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Cancel')),
+              const SizedBox(width: 8),
+              FilledButton(
+                style: _whitePri(context),
+                onPressed: preview == null || busy
+                    ? null
+                    : () {
+                        added = true;
+                        Navigator.pop(context,
+                            (key: preview!.key, count: preview!.count));
+                      },
+                child: const Text('Add playlist'),
+              ),
+            ]),
+          ]),
+    );
+  }
+}
+
+/// Play a stream link sheet, exact old dialog: URL
+/// (https://…/stream.m3u8 or YouTube link), Name (optional),
+/// Save to favorites toggle, note, Cancel / Play (white).
+/// Direct streams play in the native player; a YouTube link
+/// opens in the in-app browser (ExoPlayer cannot play a watch
+/// page). Favorites use the shared favorites set; the name is
+/// kept in the streamNames pref.
+Future<void> showPlayStreamLinkSheet(BuildContext context) {
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    showDragHandle: true,
+    builder: (_) => const _PlayStreamSheet(),
+  );
+}
+
+class _PlayStreamSheet extends StatefulWidget {
+  const _PlayStreamSheet();
+  @override
+  State<_PlayStreamSheet> createState() => _PlayStreamState();
+}
+
+class _PlayStreamState extends State<_PlayStreamSheet> {
+  final url = TextEditingController();
+  final name = TextEditingController();
+  bool saveFav = false;
+  bool _favTouched = false;
+  bool busy = false;
+  String? error;
+
+  @override
+  void dispose() {
+    url.dispose();
+    name.dispose();
+    super.dispose();
+  }
+
+  static bool _isYouTube(Uri uri) {
+    final h = uri.host.toLowerCase();
+    return h == 'youtu.be' ||
+        h == 'youtube.com' ||
+        h.endsWith('.youtube.com') ||
+        h == 'youtube-nocookie.com' ||
+        h.endsWith('.youtube-nocookie.com');
+  }
+
+  Future<void> _play() async {
+    if (busy) return;
+    final link = url.text.trim();
+    final uri = Uri.tryParse(link);
+    if (uri == null ||
+        !(uri.scheme == 'http' || uri.scheme == 'https') ||
+        uri.host.isEmpty ||
+        link.contains(RegExp(r'\s'))) {
+      setState(() => error = 'সঠিক link দিন');
+      return;
+    }
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      await loadFavorites();
+      if (saveFav != favorites.value.contains(link)) {
+        await toggleFavorite(link);
+      }
+      final label =
+          name.text.trim().isEmpty ? 'Direct stream' : name.text.trim();
+      if (name.text.trim().isNotEmpty) {
+        Map<String, String> names = {};
+        try {
+          final decoded = jsonDecode(await getPref('streamNames') ?? '{}');
+          if (decoded is Map) {
+            names = {
+              for (final e in decoded.entries)
+                if (e.value is String) '${e.key}': e.value as String
+            };
+          }
+        } catch (_) {}
+        names[link] = label;
+        await setPref('streamNames', jsonEncode(names));
+      }
+      if (!mounted) return;
+      Navigator.pop(context);
+      if (_isYouTube(uri)) {
+        await browse(link);
+      } else {
+        await play([link], [label], 0);
+      }
+    } catch (_) {
+      if (mounted) setState(() => error = 'Play করা গেল না');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+          16, 0, 16, 16 + MediaQuery.viewInsetsOf(context).bottom),
+      child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Play a stream link',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 14),
+            TextField(
+              controller: url,
+              autofocus: true,
+              keyboardType: TextInputType.url,
+              style: TextStyle(color: c.onSurface),
+              decoration: const InputDecoration(
+                  hintText: 'https://…/stream.m3u8 or YouTube link'),
+              onSubmitted: (_) => _play(),
+              onChanged: (v) async {
+                // Toggle reflects an already-favourited link.
+                await loadFavorites();
+                if (mounted && !_favTouched && url.text.trim() == v.trim()) {
+                  setState(() => saveFav = favorites.value.contains(v.trim()));
+                }
+              },
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: name,
+              style: TextStyle(color: c.onSurface),
+              decoration: const InputDecoration(hintText: 'Name (optional)'),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Save to favorites'),
+              value: saveFav,
+              onChanged: (v) => setState(() {
+                saveFav = v;
+                _favTouched = true;
+              }),
+            ),
+            Text(
+                'One direct stream (.m3u8, .mp4 …). The same browser '
+                'limits apply as for playlists: CORS, mixed content '
+                'and supported formats.',
+                style: TextStyle(fontSize: 12, color: c.onSurfaceVariant)),
+            if (error != null) ...[
+              const SizedBox(height: 8),
+              Text(error!, style: TextStyle(fontSize: 12, color: c.error)),
+            ],
+            const SizedBox(height: 16),
+            Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+              TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Cancel')),
+              const SizedBox(width: 8),
+              FilledButton(
+                style: _whitePri(context),
+                onPressed: busy ? null : _play,
+                child: const Text('Play'),
+              ),
+            ]),
+          ]),
+    );
+  }
+}
+
 /// Import links and tick one or more playlists; ticked ones are merged.
 /// Pref "playlist": ticked entries, one per line ("" = only Onair Playlist).
 /// Pref "playlists": every saved link.
@@ -74,7 +438,6 @@ class PlaylistSettings extends StatefulWidget {
 }
 
 class _PlaylistState extends State<PlaylistSettings> {
-  final url = TextEditingController();
   List<String> saved = [];
   Set<String> ticked = {builtInPlaylist};
   bool busy = true; // until _load lands: ticks before it were overwritten
@@ -89,28 +452,23 @@ class _PlaylistState extends State<PlaylistSettings> {
     _load();
   }
 
-  @override
-  void dispose() {
-    url.dispose();
-    super.dispose();
-  }
-
   Future<void> _load() async {
     String? playlistPref;
     try {
       playlistPref = await getPref('playlist');
     } catch (_) {}
-    final active = (playlistPref ?? '')
-        .split('\n')
-        .where((e) => e.isNotEmpty)
-        .toSet();
+    final active =
+        (playlistPref ?? '').split('\n').where((e) => e.isNotEmpty).toSet();
     var links = <String>[];
     try {
       final s = await getPref('playlists');
       final dynamic decoded = (s == null || s.isEmpty) ? null : jsonDecode(s);
       // Filter, don't cast: one non-string entry emptied the list.
       if (decoded is List) {
-        links = [for (final e in decoded) if (e is String) e];
+        links = [
+          for (final e in decoded)
+            if (e is String) e
+        ];
       }
     } catch (_) {}
     try {
@@ -124,8 +482,7 @@ class _PlaylistState extends State<PlaylistSettings> {
       }
     } catch (_) {}
     try {
-      final dynamic decoded =
-          jsonDecode(await getPref('playlistMeta') ?? '{}');
+      final dynamic decoded = jsonDecode(await getPref('playlistMeta') ?? '{}');
       if (decoded is Map) {
         meta = {
           for (final e in decoded.entries)
@@ -186,68 +543,45 @@ class _PlaylistState extends State<PlaylistSettings> {
         ],
       ),
     );
-    text.dispose();
+    // Exit animation rebuilds the field after the future completes.
+    Future<void>.delayed(const Duration(milliseconds: 400), text.dispose);
     return result;
   }
 
   Future<void> _saveNames() => setPref('playlistNames', jsonEncode(names));
 
-  /// Shows what is inside before anything is added.
-  Future<void> _add(String key, String start) async {
+  /// Old Import playlist sheet (preview inside the sheet), then
+  /// the name prompt, then save + tick it (keeping other ticks).
+  Future<void> _importSheet() async {
+    if (busy) return;
+    final picked = await showImportPlaylistSheet(context);
+    if (picked == null || !mounted) return;
+    final name = await _askName('Import preview', '${picked.count} channels',
+        picked.key.startsWith('file:') ? 'My playlist' : '');
+    if (name == null || !mounted) {
+      // Cancelled at the name prompt: drop the picked file copy.
+      if (picked.key.startsWith('file:') && !saved.contains(picked.key)) {
+        await _dropCopy(picked.key.substring(5));
+      }
+      return;
+    }
     setState(() => busy = true);
     try {
-      final list = await fetchPlaylist(key);
-      if (!mounted) return;
-      final groups = {for (final c in list) c.category}.length;
-      final name = await _askName(
-          'Import preview', '${list.length} channels · $groups categories', start);
-      if (name != null && mounted) {
-        if (!saved.contains(key)) saved = [...saved, key];
-        if (name.isNotEmpty) names[key] = name;
-        meta[key] = {
-          'count': list.length,
-          'at': DateTime.now().toIso8601String(),
-        };
-        await setPref('playlistMeta', jsonEncode(meta));
-        await setPref('playlists', jsonEncode(saved));
-        await _saveNames();
-        url.clear();
-        // Keep the other ticked playlists: importing one used to
-        // untick Onair Playlist + everything else, shrinking the library.
-        await _apply({...ticked, key});
-      }
+      if (!saved.contains(picked.key)) saved = [...saved, picked.key];
+      if (name.isNotEmpty) names[picked.key] = name;
+      meta[picked.key] = {
+        'count': picked.count,
+        'at': DateTime.now().toIso8601String(),
+      };
+      await setPref('playlistMeta', jsonEncode(meta));
+      await setPref('playlists', jsonEncode(saved));
+      await _saveNames();
+      await _apply({...ticked, picked.key});
     } catch (e) {
-      if (mounted) _say('Playlist আনা গেল না। File বা link ঠিক আছে কিনা দেখুন।');
-    }
-    if (mounted) setState(() => busy = false);
-  }
-
-  Future<void> _import() async {
-    final link = url.text.trim();
-    final uri = Uri.tryParse(link);
-    if (uri == null ||
-        !(uri.scheme == 'http' || uri.scheme == 'https') ||
-        uri.host.isEmpty) {
-      return _say('সঠিক playlist link দিন');
-    }
-    await _add(link, '');
-  }
-
-  Future<void> _importFile() async {
-    try {
-      final path =
-          await const MethodChannel('onair').invokeMethod<String>('openFile');
-      if (path != null && mounted) {
-        await _add('file:$path', 'My playlist');
-        // Cancelled/failed import: the openFile copy is not saved
-        // anywhere, so delete it instead of leaking it in storage.
-        if (!saved.contains('file:$path')) await _dropCopy(path);
-      } else if (path != null) {
-        await _dropCopy(path);
-      }
-    } catch (e) {
-      debugPrint('Import file failed: $e');
-      if (mounted) _say('File খোলা গেল না');
+      debugPrint('Playlist save failed: $e');
+      if (mounted) _say('Playlist save হলো না');
+    } finally {
+      if (mounted) setState(() => busy = false);
     }
   }
 
@@ -364,26 +698,21 @@ class _PlaylistState extends State<PlaylistSettings> {
               ]),
         onChanged: busy
             ? null
-            : (on) => _apply(on == true
-                ? {...ticked, key}
-                : ({...ticked}..remove(key))),
+            : (on) => _apply(
+                on == true ? {...ticked, key} : ({...ticked}..remove(key))),
       );
 
   @override
   Widget build(BuildContext context) => Glass(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          TextField(
-            controller: url,
-            keyboardType: TextInputType.url,
-            decoration: const InputDecoration(hintText: 'M3U link'),
-          ),
-          const SizedBox(height: 12),
-          FilledButton(
-              onPressed: busy ? null : _import,
-              child: Text(busy ? 'আনা হচ্ছে…' : 'Import')),
-          TextButton(
-              onPressed: busy ? null : _importFile,
-              child: const Text('Import from file')),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            FilledButton(
+                onPressed: busy ? null : _importSheet,
+                child: Text(busy ? 'আনা হচ্ছে…' : 'Import playlist')),
+            OutlinedButton(
+                onPressed: busy ? null : () => showPlayStreamLinkSheet(context),
+                child: const Text('Play a stream link')),
+          ]),
           if (_recentlyAdded.isNotEmpty) ...[
             const Padding(
               padding: EdgeInsets.only(top: 8, bottom: 4),
@@ -406,7 +735,8 @@ class _PlaylistState extends State<PlaylistSettings> {
               onPressed: busy ? null : _export,
               child: const Text('Merge ticked playlists → save file')),
           TextButton.icon(
-              onPressed: () => pushOnce(context, 
+              onPressed: () => pushOnce(
+                  context,
                   MaterialPageRoute<void>(
                       builder: (_) => const DownloadsScreen())),
               icon: const Icon(Icons.download_outlined),

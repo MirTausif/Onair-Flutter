@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'bridge.dart';
 import 'i18n.dart';
+import 'live.dart' show LiveScreen;
 import 'show.dart';
 import 'show_fetch.dart';
 import 'theme.dart';
@@ -47,29 +48,67 @@ class _ShowsState extends State<ShowsScreen> {
 
   int _loadGen = 0;
 
+  static double _score(Map m) => m['r'] is num
+      ? (m['r'] as num).toDouble() + (m['p'] == true ? .001 : 0)
+      : -1;
+
   static List<Map> _sorted(List<Map> list) {
-    // Rated first (highest, 10+ above 10), then the rest in your own order.
-    double score(Map m) =>
-        m['r'] is num ? (m['r'] as num) + (m['p'] == true ? .001 : 0) : -1;
+    // Rated first (highest, 10+ above 10), then the rest.
     num order(Map m) => m['o'] is num ? m['o'] as num : 0;
     return list
       ..sort((a, b) {
-        final c = score(b).compareTo(score(a));
+        final c = _score(b).compareTo(_score(a));
         return c != 0 ? c : order(a).compareTo(order(b));
       });
   }
 
-  static Map _clean(Map m) => Map.of(m)
-    ..removeWhere(
-        (k, v) => k == 'r' && v is num && (!v.isFinite || v < 0));
+  /// Your own drag order (list reorder / tier drag), kept only on
+  /// this phone in 'myShowsOrder' so a Firestore merge can never
+  /// silently undo it. Items not in the order yet (new, or rating
+  /// just edited) slot in by rating among the ordered ones.
+  List<String> _order = [];
+
+  List<Map> _applyOrder(List<Map> scoreSorted) {
+    if (_order.isEmpty) return scoreSorted;
+    final pos = {for (var i = 0; i < _order.length; i++) _order[i]: i};
+    final result = [
+      for (final m in scoreSorted)
+        if (pos.containsKey('${m['id']}')) m
+    ]..sort((a, b) => pos['${a['id']}']!.compareTo(pos['${b['id']}']!));
+    for (final m in scoreSorted) {
+      if (pos.containsKey('${m['id']}')) continue;
+      final i = result.indexWhere((e) => _score(e) < _score(m));
+      result.insert(i < 0 ? result.length : i, m);
+    }
+    return result;
+  }
+
+  Future<void> _saveOrder(List<Map> list) async {
+    _order = [for (final m in list) '${m['id']}'];
+    try {
+      await setPref('myShowsOrder', jsonEncode(_order));
+    } catch (_) {}
+  }
+
+  static Map _clean(Map m) {
+    final out = Map.of(m)
+      ..removeWhere((k, v) => k == 'r' && v is num && (!v.isFinite || v < 0));
+    // A stray 10+ flag on a lower (or cleared) rating showed '10+'
+    // on an 8-rated card: the flag only means anything at 10.
+    if (out['p'] == true && !(out['r'] is num && (out['r'] as num) >= 10)) {
+      out.remove('p');
+    }
+    return out;
+  }
 
   Future<List<Map>> _local() async {
     try {
       final raw = await getPref('myShowsLocal');
       if (raw == null) return [];
+      final seen = <String>{};
       return [
         for (final m in jsonDecode(raw) as List)
-          if (m is Map && m['id'] != null) _clean(m)
+          if (m is Map && m['id'] != null && seen.add('${m['id']}')) _clean(m)
       ];
     } catch (_) {
       return [];
@@ -79,8 +118,8 @@ class _ShowsState extends State<ShowsScreen> {
   Future<Set<String>> _tombstones() async {
     try {
       return {
-        for (final e in jsonDecode(await getPref('myShowsDeleted') ?? '[]')
-            as List)
+        for (final e
+            in jsonDecode(await getPref('myShowsDeleted') ?? '[]') as List)
           '$e'
       };
     } catch (_) {
@@ -104,14 +143,20 @@ class _ShowsState extends State<ShowsScreen> {
     // Overlapping loads (two saves in a row): only the newest may
     // publish, or the slower older list overwrites the fresh one.
     final gen = ++_loadGen;
+    try {
+      final rawOrder = await getPref('myShowsOrder');
+      final decoded = rawOrder == null ? null : jsonDecode(rawOrder);
+      if (decoded is List) _order = [for (final e in decoded) '$e'];
+    } catch (_) {}
     // Local first: the list renders instantly, login or not.
     final local = await _local();
     final gone = await _tombstones();
     if (mounted && gen == _loadGen && all == null) {
-      setState(() => all = _sorted(local));
+      setState(() => all = _applyOrder(_sorted(local)));
     }
     try {
-      final r = await const MethodChannel('onair').invokeListMethod<Map>('shows');
+      final r =
+          await const MethodChannel('onair').invokeListMethod<Map>('shows');
       // Copy + sanitize: a NaN/Infinity/negative rating from
       // Firestore poisoned the sort, the average and the tiers,
       // and 'r': -1 is how a cleared rating is stored (merge-save
@@ -137,7 +182,7 @@ class _ShowsState extends State<ShowsScreen> {
           byId[id] = {...cur, ...m};
         }
       }
-      final list = _sorted(byId.values.toList());
+      final list = _applyOrder(_sorted(byId.values.toList()));
       if (gen == _loadGen) await _persist(list);
       if (mounted && gen == _loadGen) {
         setState(() {
@@ -151,7 +196,7 @@ class _ShowsState extends State<ShowsScreen> {
       // black error page.
       if (mounted && gen == _loadGen) {
         setState(() {
-          all = _sorted(local);
+          all = _applyOrder(_sorted(local));
           offline = true;
         });
       }
@@ -206,13 +251,31 @@ class _ShowsState extends State<ShowsScreen> {
             tooltip: tr('Import shows (JSON)'),
             icon: const Icon(Icons.file_upload_outlined),
             onPressed: _import),
-        IconButton(icon: const Icon(Icons.add), onPressed: () => _edit()),
       ]),
       body: list == null
-              ? const Center(child: CircularProgressIndicator())
-              : Column(children: [
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
+          ? const Center(child: CircularProgressIndicator())
+          : Column(children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
+                child: Row(children: [
+                  Expanded(
+                      child: _pill(tr('Channels'), false, () {
+                    // The real channel list, pushed over My Shows;
+                    // back returns here (old Channels/My Shows tabs).
+                    pushOnce(
+                        context,
+                        MaterialPageRoute<void>(
+                            builder: (_) =>
+                                const Scaffold(body: LiveScreen())));
+                  })),
+                  const SizedBox(width: 10),
+                  Expanded(child: _pill(tr('My Shows'), true, null)),
+                ]),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: Row(children: [
+                  Expanded(
                     child: TextField(
                       decoration:
                           InputDecoration(hintText: tr('Search my shows')),
@@ -222,109 +285,124 @@ class _ShowsState extends State<ShowsScreen> {
                           .replaceAll(RegExp(r'\s+'), ' ')),
                     ),
                   ),
-                  const SizedBox(height: 8),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    child: Row(children: [
-                      for (final e in const {
-                        'list': 'List',
-                        'tier': 'Tiers',
-                        'stats': 'Stats'
-                      }.entries)
-                        _chip(tr(e.value), view == e.key, () => view = e.key),
-                      const SizedBox(width: 12),
-                      for (final e in const {
-                        'all': 'All',
-                        'rated': 'Rated',
-                        'wait': 'Waiting'
-                      }.entries)
-                        _chip(tr(e.value), filter == e.key, () => filter = e.key),
-                    ]),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.all(8),
-                    child: Text(tr('{n} shows · {r} rated')
-                          .replaceAll('{n}', '${list.length}')
-                          .replaceAll('{r}', '$rated')),
-                  ),
-                  if (offline)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-                      child: Glass(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 10),
-                        child: Row(children: [
-                          const Icon(Icons.phone_android, size: 18),
-                          const SizedBox(width: 8),
-                          Expanded(
-                              child: Text(
-                                  tr('Sync off — no login needed. Your '
-                                      'list, tiers and stats are saved on '
-                                      'this phone; sync will start once '
-                                      'Firebase is enabled.'),
-                                  style: const TextStyle(fontSize: 13))),
-                          TextButton(
-                              onPressed: _load, child: Text(tr('Retry'))),
-                        ]),
-                      ),
-                    ),
-                  Expanded(
-                    child: list.isEmpty
-                        ? Center(
-                            child: Padding(
-                              padding: const EdgeInsets.all(24),
-                              child: Glass(
-                                child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Icon(Icons.movie_outlined,
-                                          size: 44),
-                                      const SizedBox(height: 10),
-                                      Text(tr('No shows yet'),
-                                          style: const TextStyle(
-                                              fontSize: 17,
-                                              fontWeight: FontWeight.w700)),
-                                      const SizedBox(height: 6),
-                                      Text(
-                                          tr('Add shows you have watched and '
-                                              'rate them — List, Tiers and '
-                                              'Stats will appear here.'),
-                                          textAlign: TextAlign.center),
-                                      const SizedBox(height: 14),
-                                      FilledButton.icon(
-                                          onPressed: () => _edit(),
-                                          icon: const Icon(Icons.add),
-                                          label: Text(tr('Add show'))),
-                                    ]),
-                              ),
-                            ),
-                          )
-                        : shown.isEmpty && view != 'stats'
-                            ? Center(
-                                child: Text(tr('Nothing in this search/filter')))
-                            : view == 'tier'
-                        ? _tierView(shown)
-                        : view == 'stats'
-                            ? _statsView(list)
-                            : ListView.builder(
-                                padding:
-                                    const EdgeInsets.fromLTRB(14, 0, 14, 24),
-                                cacheExtent: 400,
-                                itemCount: shown.length,
-                                itemBuilder: (_, i) => RepaintBoundary(
-                                    child: PosterSemantics(
-                                    label: '${shown[i]['t'] ?? ''}',
-                                    onTap: () => _openDetail(shown[i]),
-                                    onLongPress: () => _edit(shown[i]),
-                                    child: GestureDetector(
-                                        onTap: () => _openDetail(shown[i]),
-                                        onLongPress: () => _edit(shown[i]),
-                                        child: _tile(
-                                            shown[i], rank[shown[i]] ?? 0)))),
-                              ),
+                  const SizedBox(width: 10),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                        backgroundColor: Colors.white,
+                        foregroundColor: Colors.black),
+                    onPressed: () => _edit(),
+                    icon: const Icon(Icons.add, size: 18),
+                    label: Text(tr('Add')),
                   ),
                 ]),
+              ),
+              const SizedBox(height: 8),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: Row(children: [
+                  for (final e in const {
+                    'list': 'List',
+                    'tier': 'Tiers',
+                    'stats': 'Stats'
+                  }.entries)
+                    _chip(tr(e.value), view == e.key, () => view = e.key),
+                  const SizedBox(width: 12),
+                  for (final e in const {
+                    'all': 'All',
+                    'rated': 'Rated',
+                    'wait': 'Waiting'
+                  }.entries)
+                    _chip(tr(e.value), filter == e.key, () => filter = e.key),
+                ]),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(8),
+                child: Text(tr('{n} shows · {r} rated')
+                    .replaceAll('{n}', '${list.length}')
+                    .replaceAll('{r}', '$rated')),
+              ),
+              if (offline)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+                  child: Glass(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 10),
+                    child: Row(children: [
+                      const Icon(Icons.phone_android, size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                          child: Text(
+                              tr('Sync off — no login needed. Your '
+                                  'list, tiers and stats are saved on '
+                                  'this phone; sync will start once '
+                                  'Firebase is enabled.'),
+                              style: const TextStyle(fontSize: 13))),
+                      TextButton(onPressed: _load, child: Text(tr('Retry'))),
+                    ]),
+                  ),
+                ),
+              Expanded(
+                child: list.isEmpty
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Glass(
+                            child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.movie_outlined, size: 44),
+                                  const SizedBox(height: 10),
+                                  Text(tr('No shows yet'),
+                                      style: const TextStyle(
+                                          fontSize: 17,
+                                          fontWeight: FontWeight.w700)),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                      tr('Add shows you have watched and '
+                                          'rate them — List, Tiers and '
+                                          'Stats will appear here.'),
+                                      textAlign: TextAlign.center),
+                                  const SizedBox(height: 14),
+                                  FilledButton.icon(
+                                      onPressed: () => _edit(),
+                                      icon: const Icon(Icons.add),
+                                      label: Text(tr('Add show'))),
+                                ]),
+                          ),
+                        ),
+                      )
+                    : shown.isEmpty && view != 'stats'
+                        ? Center(
+                            child: Text(tr('Nothing in this search/filter')))
+                        : view == 'tier'
+                            ? _tierView(shown)
+                            : view == 'stats'
+                                ? _statsView(list)
+                                : ReorderableListView.builder(
+                                    padding: const EdgeInsets.fromLTRB(
+                                        14, 0, 14, 24),
+                                    buildDefaultDragHandles: false,
+                                    itemCount: shown.length,
+                                    onReorderItem: (oldIndex, newIndex) =>
+                                        _reorder(shown, oldIndex, newIndex),
+                                    itemBuilder: (_, i) => RepaintBoundary(
+                                        key: ValueKey('${shown[i]['id']}'),
+                                        child: PosterSemantics(
+                                            label: '${shown[i]['t'] ?? ''}',
+                                            onTap: () => _openDetail(shown[i]),
+                                            onLongPress: () => _edit(shown[i]),
+                                            child: GestureDetector(
+                                                onTap: () =>
+                                                    _openDetail(shown[i]),
+                                                onLongPress: () =>
+                                                    _edit(shown[i]),
+                                                child: _tile(shown[i],
+                                                    rank[shown[i]] ?? 0,
+                                                    dragIndex: i)))),
+                                  ),
+              ),
+            ]),
     );
   }
 
@@ -358,8 +436,8 @@ class _ShowsState extends State<ShowsScreen> {
             SnackBar(content: Text(tr('Not found in the catalogue'))));
         return;
       }
-      await pushOnce(context, MaterialPageRoute<void>(
-          builder: (_) => ShowDetail(found.first)));
+      await pushOnce(context,
+          MaterialPageRoute<void>(builder: (_) => ShowDetail(found.first)));
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -374,7 +452,8 @@ class _ShowsState extends State<ShowsScreen> {
     final list = [for (final e in all ?? <Map>[]) Map.of(e)];
     if (method == 'showDelete') {
       list.removeWhere((e) => '${e['id']}' == '${m['id']}');
-      final gone = await _tombstones()..add('${m['id']}');
+      final gone = await _tombstones()
+        ..add('${m['id']}');
       await setPref('myShowsDeleted', jsonEncode(gone.toList()));
     } else {
       final i = list.indexWhere((e) => '${e['id']}' == '${m['id']}');
@@ -384,7 +463,7 @@ class _ShowsState extends State<ShowsScreen> {
         list[i] = _clean({...list[i], ...m});
       }
     }
-    final sorted = _sorted(list);
+    final sorted = _applyOrder(_sorted(list));
     await _persist(sorted);
     if (mounted) setState(() => all = sorted);
     try {
@@ -409,7 +488,8 @@ class _ShowsState extends State<ShowsScreen> {
 
   Future<void> _editOnce([Map? m]) async {
     final name = TextEditingController(text: '${m?['t'] ?? ''}');
-    final rating = TextEditingController(text: '${m?['r'] ?? ''}');
+    final rating = TextEditingController(
+        text: m?['p'] == true ? '10+' : '${m?['r'] ?? ''}');
     final poster = TextEditingController(text: '${m?['pp'] ?? ''}');
     var type = m?['ty'] == 'm' ? 'm' : 's';
     final action = await showDialog<String>(
@@ -424,13 +504,13 @@ class _ShowsState extends State<ShowsScreen> {
                 decoration: InputDecoration(hintText: tr('Name'))),
             TextField(
                 controller: rating,
-                keyboardType: const TextInputType.numberWithOptions(
-                    decimal: true),
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
                 decoration: InputDecoration(hintText: tr('Rating 0-10'))),
             TextField(
                 controller: poster,
-                decoration: InputDecoration(
-                    hintText: tr('Poster URL (optional)'))),
+                decoration:
+                    InputDecoration(hintText: tr('Poster URL (optional)'))),
             const SizedBox(height: 8),
             Row(children: [
               ChoiceChip(
@@ -468,8 +548,8 @@ class _ShowsState extends State<ShowsScreen> {
       final yes = await showDialog<bool>(
         context: context,
         builder: (c) => AlertDialog(
-          title: Text(tr('Delete "{t}"?')
-              .replaceAll('{t}', '${m?['t'] ?? ''}')),
+          title:
+              Text(tr('Delete "{t}"?').replaceAll('{t}', '${m?['t'] ?? ''}')),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(c, false),
@@ -480,22 +560,37 @@ class _ShowsState extends State<ShowsScreen> {
           ],
         ),
       );
-      if (yes == true) await _write('showDelete', {'id': m!['id']});
+      if (yes == true) {
+        _order.remove('${m!['id']}');
+        await _write('showDelete', {'id': m['id']});
+        if (all != null) await _saveOrder(all!);
+      }
       return;
     }
     if (action != 'save' || typedName.isEmpty) return;
     // '8,5' is how many keyboards/users write it: accept the
     // comma decimal instead of rejecting the rating.
-    final r = double.tryParse(typedRating.replaceAll(',', '.'));
+    // '10+' is a real old-app rating (above a plain 10.00); a
+    // typed value just over 10 means the same, far over is junk.
+    final plus = typedRating.replaceAll(' ', '') == '10+';
+    final parsed = double.tryParse(typedRating.replaceAll(',', '.'));
+    final r = plus ? 10.0 : parsed;
     // 'NaN'/'Infinity' parse fine and clamp() turned them into a
     // perfect 10: junk must be rejected, not rewarded.
-    if (typedRating.isNotEmpty && (r == null || !r.isFinite)) {
+    if (typedRating.isNotEmpty &&
+        (r == null || !r.isFinite || r < 0 || r > 11)) {
       ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(tr('Rating must be a number (0-10)'))));
       return;
     }
+    final saveId = m?['id'] ?? 's${DateTime.now().millisecondsSinceEpoch}';
+    // A new/changed rating re-slots by score; the rest keep the
+    // order you dragged them into. A title-only edit stays put.
+    if (m == null || r != m['r'] || plus != (m['p'] == true)) {
+      _order.remove('$saveId');
+    }
     await _write('showSave', {
-      'id': m?['id'] ?? 's${DateTime.now().millisecondsSinceEpoch}',
+      'id': saveId,
       't': typedName,
       // Clearing the field un-rates: merge-save cannot delete
       // 'r', so -1 is the stored sentinel (sanitized on load).
@@ -504,17 +599,16 @@ class _ShowsState extends State<ShowsScreen> {
       'ty': type,
       // Only a real URL/path is stored; clearing the field clears
       // the poster ('' reads back as no poster, initials tile).
-      'pp': (typedPoster.startsWith('http') ||
-              typedPoster.startsWith('/'))
+      'pp': (typedPoster.startsWith('http') || typedPoster.startsWith('/'))
           ? typedPoster
           : '',
-      // A new rating moves the show to its own tier again, and
-      // drops a stale 10+ flag that kept showing after a downgrade.
-      if (r != m?['r']) ...{'tv': -1, 'p': false},
+      // A new rating moves the show to its own tier again.
+      if (r != m?['r'] || plus != (m?['p'] == true)) 'tv': -1,
+      'p': plus || (r != null && r > 10),
       'u': DateTime.now().millisecondsSinceEpoch,
     });
+    if (all != null) await _saveOrder(all!);
   }
-
 
   bool _importing = false;
 
@@ -564,24 +658,31 @@ class _ShowsState extends State<ShowsScreen> {
           continue;
         }
         final title = '${m['t']}'.trim();
-        final existing = (all ?? <Map>[]).where(
-            (x) => '${x['t']}'.toLowerCase() == title.toLowerCase());
+        final existing = (all ?? <Map>[])
+            .where((x) => '${x['t']}'.toLowerCase() == title.toLowerCase());
+        final importId = m['id'] ??
+            (existing.isNotEmpty ? existing.first['id'] : 's$now-${added++}');
+        if (m['r'] is num) _order.remove('$importId');
         await _write('showSave', {
-          'id': m['id'] ??
-              (existing.isNotEmpty
-                  ? existing.first['id']
-                  : 's$now-${added++}'),
+          'id': importId,
           't': title,
           if (m['r'] is num && (m['r'] as num).isFinite)
             'r': (m['r'] as num).clamp(0, 10),
+          if (m['r'] is num && (m['r'] as num).isFinite)
+            'p': m['p'] == true || (m['r'] as num) > 10,
           if (m['ty'] == 'm' || m['ty'] == 's') 'ty': m['ty'],
+          if (m['tv'] is num &&
+              (m['tv'] as num) >= -1 &&
+              (m['tv'] as num) < _tiers.length)
+            'tv': (m['tv'] as num).toInt(),
+          if (m['va'] is num && (m['va'] as num).isFinite) 'va': m['va'],
           if (m['pp'] is String &&
-              ('${m['pp']}'.startsWith('http') ||
-                  '${m['pp']}'.startsWith('/')))
+              ('${m['pp']}'.startsWith('http') || '${m['pp']}'.startsWith('/')))
             'pp': m['pp'],
           'u': now,
         });
       }
+      if (all != null) await _saveOrder(all!);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Text(tr('Import done — {n} shows now')
@@ -589,14 +690,133 @@ class _ShowsState extends State<ShowsScreen> {
       }
     } catch (_) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(
-                tr('Could not read that JSON — nothing changed'))));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(tr('Could not read that JSON — nothing changed'))));
       }
     } finally {
       _importing = false;
     }
   }
+
+  /// Drag reorder in List: the shown slice is rearranged inside
+  /// the full list (search/filter safe) and the new order is
+  /// saved on this phone, so it survives restart and sync merge.
+  void _reorder(List<Map> shown, int oldIndex, int newIndex) {
+    final full = all;
+    if (full == null || oldIndex == newIndex) return;
+    // onReorderItem already adjusts newIndex for the removed item.
+    final slice = List<Map>.of(shown);
+    slice.insert(newIndex, slice.removeAt(oldIndex));
+    final positions = [
+      for (final m in shown) full.indexWhere((e) => identical(e, m))
+    ];
+    if (positions.contains(-1)) return;
+    final next = List<Map>.of(full);
+    for (var i = 0; i < positions.length; i++) {
+      next[positions[i]] = slice[i];
+    }
+    setState(() => all = next);
+    _saveOrder(next);
+  }
+
+  /// Tier drag drop. [tier] is a _tiers index, or -1 for Waiting
+  /// (un-rate). [beforeId] inserts before that poster (drop on a
+  /// poster = reorder inside the tier); without it the poster
+  /// lands at the end of the tier band. Order is saved first so
+  /// the save below cannot re-sort the drop away.
+  Future<void> _dropToTier(Map dragged, int tier, {String? beforeId}) async {
+    final full = all;
+    if (full == null) return;
+    final id = '${dragged['id']}';
+    final next = [
+      for (final m in full)
+        if ('${m['id']}' != id) m
+    ];
+    var at = next.length;
+    if (beforeId != null) {
+      final i = next.indexWhere((m) => '${m['id']}' == beforeId);
+      if (i >= 0) at = i;
+    } else if (tier >= 0) {
+      final last =
+          next.lastIndexWhere((m) => m['r'] is num && _tierOf(m) == tier);
+      if (last >= 0) {
+        at = last + 1;
+      } else {
+        final firstLower =
+            next.indexWhere((m) => m['r'] is num && _tierOf(m) > tier);
+        at = firstLower >= 0 ? firstLower : next.length;
+      }
+    }
+    final moved =
+        full.firstWhere((m) => '${m['id']}' == id, orElse: () => dragged);
+    next.insert(at, moved);
+    await _saveOrder(next);
+    await _write('showSave', {
+      'id': dragged['id'],
+      'tv': tier,
+      // 10+ only survives inside GOAT; dragging out drops the flag,
+      // dragging within GOAT must not lose it.
+      'p': tier == 0 && dragged['p'] == true,
+      if (tier < 0) 'r': -1,
+      if (tier >= 0 && dragged['r'] is! num) 'r': _tiers[tier].$2,
+      'u': DateTime.now().millisecondsSinceEpoch,
+    });
+  }
+
+  // A poster drop also lands on the band behind it: the poster
+  // claims the drop, the band waits a beat and stands down.
+  String? _claimedDrop;
+  DateTime? _claimedAt;
+
+  void _posterDrop(Map dragged, Map target, int tier) {
+    _claimedDrop = '${dragged['id']}';
+    _claimedAt = DateTime.now();
+    _dropToTier(dragged, tier, beforeId: '${target['id']}');
+  }
+
+  void _bandDrop(Map dragged, int tier) {
+    Future<void>.delayed(const Duration(milliseconds: 80), () {
+      if (_claimedDrop == '${dragged['id']}' &&
+          _claimedAt != null &&
+          DateTime.now().difference(_claimedAt!) <
+              const Duration(milliseconds: 300)) {
+        _claimedDrop = null;
+        return;
+      }
+      _dropToTier(dragged, tier);
+    });
+  }
+
+  /// Old top tabs: solid white for the page you are on, glass for
+  /// the other. A null tap is the selected tab itself.
+  Widget _pill(String label, bool selected, VoidCallback? onTap) => Material(
+        color: selected
+            ? Colors.white
+            : Theme.of(context).colorScheme.surface.withValues(alpha: .45),
+        borderRadius: BorderRadius.circular(999),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 11),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                  color: Theme.of(context)
+                      .colorScheme
+                      .outline
+                      .withValues(alpha: .35)),
+            ),
+            child: Text(label,
+                style: TextStyle(
+                    fontWeight: FontWeight.w800,
+                    color: selected
+                        ? Colors.black
+                        : Theme.of(context).colorScheme.onSurface)),
+          ),
+        ),
+      );
 
   Widget _chip(String label, bool selected, VoidCallback pick) => Padding(
         padding: const EdgeInsets.only(right: 6),
@@ -624,9 +844,8 @@ class _ShowsState extends State<ShowsScreen> {
     // stringified): only a real path/URL reaches Image.network.
     final raw = m['pp'];
     final path = raw is String ? raw.trim() : '';
-    final built = path.startsWith('/')
-        ? 'https://image.tmdb.org/t/p/w154$path'
-        : path;
+    final built =
+        path.startsWith('/') ? 'https://image.tmdb.org/t/p/w154$path' : path;
     // pp '/null' built a w154/null URL that bypassed the guard.
     final posterUrl = badPoster(built) ? '' : built;
     final title = '${m['t'] ?? '?'}'.trim();
@@ -638,9 +857,9 @@ class _ShowsState extends State<ShowsScreen> {
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
                 colors: [
-                  OnairGlass.violet.withValues(alpha: .50),
-                  OnairGlass.blue.withValues(alpha: .32),
-                ])),
+              OnairGlass.violet.withValues(alpha: .50),
+              OnairGlass.blue.withValues(alpha: .32),
+            ])),
         child: Text(title.isEmpty ? '?' : title,
             maxLines: 3,
             overflow: TextOverflow.ellipsis,
@@ -654,8 +873,7 @@ class _ShowsState extends State<ShowsScreen> {
       height: height,
       child: posterUrl.isEmpty
           ? letter
-          : Image.network(
-              posterUrl,
+          : Image.network(posterUrl,
               cacheWidth: 154,
               fit: BoxFit.cover,
               errorBuilder: (_, __, ___) => letter),
@@ -668,58 +886,149 @@ class _ShowsState extends State<ShowsScreen> {
       if (m['r'] is num) groups[_tierOf(m)].add(m);
     }
     final waiting = shown.where((m) => m['r'] is! num).toList();
-    Widget target(int i, Widget child) => DragTarget<Map>(
-          onAcceptWithDetails: (d) => _write('showSave', {
-            'id': d.data['id'],
-            'tv': i,
-            // Dragging out of GOAT must drop the 10+ flag too.
-            'p': false,
-            if (d.data['r'] is! num) 'r': _tiers[i].$2,
-            'u': DateTime.now().millisecondsSinceEpoch,
-          }),
-          builder: (_, __, ___) => child,
-        );
-    Widget row(String name, Color color, List<Map> items) => Padding(
-          padding: const EdgeInsets.only(bottom: 10),
-          child: Glass(
-            padding: const EdgeInsets.all(10),
-            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              SizedBox(
-                width: 54,
-                child: Column(children: [
-                  Text(name,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                          color: color,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800)),
-                  Text('${items.length}'),
-                ]),
+
+    // Poster with its rating on it, like the old tier grid.
+    Widget tierPoster(Map m) {
+      final r = m['r'];
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Stack(children: [
+          _poster(m, 48, 70),
+          if (r is num)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: Container(
+                color: Colors.black.withValues(alpha: .62),
+                padding: const EdgeInsets.symmetric(vertical: 1),
+                child: Text(m['p'] == true ? '10+' : r.toStringAsFixed(2),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 9,
+                        fontWeight: FontWeight.w800)),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Wrap(spacing: 6, runSpacing: 6, children: [
-                  for (final m in items)
-                    LongPressDraggable<Map>(data: m, feedback: _poster(m, 48, 70), childWhenDragging: Opacity(opacity: .3, child: _poster(m, 48, 70)), child: _poster(m, 48, 70)),
-                ]),
+            ),
+        ]),
+      );
+    }
+
+    // Long-press drag (the old video gesture); dropping on a
+    // poster reorders inside that tier, on the band appends.
+    Widget draggable(Map m, int tier) => DragTarget<Map>(
+          onWillAcceptWithDetails: (d) => '${d.data['id']}' != '${m['id']}',
+          onAcceptWithDetails: (d) => _posterDrop(d.data, m, tier),
+          builder: (_, candidate, __) => LongPressDraggable<Map>(
+            data: m,
+            feedback: Material(
+                color: Colors.transparent, elevation: 8, child: tierPoster(m)),
+            childWhenDragging: Opacity(opacity: .3, child: tierPoster(m)),
+            child: GestureDetector(
+              onTap: () => _openDetail(m),
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(8),
+                  border: candidate.isEmpty
+                      ? null
+                      : Border.all(color: Colors.white, width: 2),
+                ),
+                child: tierPoster(m),
               ),
-            ]),
+            ),
           ),
         );
+
+    // Coloured band per tier: GOAT gold, S+ pink, S orange,
+    // A+ amber, A green… with a solid label block, old style.
+    Widget band(String name, Color color, List<Map> items, int tier) =>
+        DragTarget<Map>(
+          onAcceptWithDetails: (d) => _bandDrop(d.data, tier),
+          builder: (_, candidate, __) => Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: color.withValues(alpha: candidate.isEmpty ? .13 : .30),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                    color:
+                        color.withValues(alpha: candidate.isEmpty ? .45 : .95),
+                    width: candidate.isEmpty ? 1 : 2),
+              ),
+              child:
+                  Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Container(
+                  width: 54,
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  decoration: BoxDecoration(
+                      color: color, borderRadius: BorderRadius.circular(10)),
+                  child: Column(children: [
+                    Text(name,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            color: Colors.black,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w900)),
+                    Text('${items.length}',
+                        style: const TextStyle(
+                            color: Colors.black87,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700)),
+                  ]),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: items.isEmpty
+                      ? Padding(
+                          padding: const EdgeInsets.only(top: 14),
+                          child: Text(tr('Drop a poster here'),
+                              style: TextStyle(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant,
+                                  fontSize: 12)),
+                        )
+                      : Wrap(spacing: 6, runSpacing: 6, children: [
+                          for (final m in items) draggable(m, tier),
+                        ]),
+                ),
+              ]),
+            ),
+          ),
+        );
+
     // Builder: eager children built every tier row (and every poster
     // in it) on open, however far below the fold.
     final tierRows = filter == 'wait' ? 0 : _tiers.length;
+    final showWaiting = waiting.isNotEmpty || filter == 'wait';
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(14, 0, 14, 24),
-      itemCount: tierRows + (waiting.isNotEmpty ? 1 : 0),
-      itemBuilder: (_, i) => i < tierRows
-          ? target(i, row(_tiers[i].$1, _tiers[i].$3, groups[i]))
-          : row(tr('Wait'), Colors.grey, waiting),
+      itemCount: tierRows + (showWaiting ? 1 : 0) + 1,
+      itemBuilder: (_, i) {
+        if (i == 0) {
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Text(
+                tr('Long-press a poster, then drag it to another tier.'),
+                style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant)),
+          );
+        }
+        final j = i - 1;
+        return j < tierRows
+            ? band(_tiers[j].$1, _tiers[j].$3, groups[j], j)
+            : band(tr('Wait'), Colors.grey, waiting, -1);
+      },
     );
   }
 
   Widget _statsView(List<Map> list) {
-    final rated = list.where((m) => m['r'] is num).toList();
+    // By rating, not list position: drag order can put a low
+    // rating at #1, and Highest must still mean highest.
+    final rated = list.where((m) => m['r'] is num).toList()
+      ..sort((a, b) => _score(b).compareTo(_score(a)));
     final counts = List.filled(_tiers.length, 0);
     var sum = 0.0;
     for (final m in rated) {
@@ -750,22 +1059,23 @@ class _ShowsState extends State<ShowsScreen> {
             line(tr('Waiting'), '${list.length - rated.length}'),
             line(tr('Average'),
                 rated.isEmpty ? '—' : (sum / rated.length).toStringAsFixed(2)),
-            line(tr('Rated %'),
-                list.isEmpty ? '—' : '${(rated.length * 100 / list.length).round()}%'),
+            line(
+                tr('Rated %'),
+                list.isEmpty
+                    ? '—'
+                    : '${(rated.length * 100 / list.length).round()}%'),
             line(tr('Median'), () {
               if (rated.isEmpty) return '—';
               final rs = [for (final m in rated) (m['r'] as num).toDouble()]
                 ..sort();
               final mid = rs.length ~/ 2;
-              final med = rs.length.isOdd
-                  ? rs[mid]
-                  : (rs[mid - 1] + rs[mid]) / 2;
+              final med =
+                  rs.length.isOdd ? rs[mid] : (rs[mid - 1] + rs[mid]) / 2;
               return med.toStringAsFixed(2);
             }()),
-            // The list is already sorted from highest to lowest.
             if (rated.isNotEmpty) ...[
-              line('${tr('Highest')} · ${mark(rated.first)}', '${rated.first['t']}'),
-              line('${tr('Lowest')} · ${mark(rated.last)}', '${rated.last['t']}'),
+              line(tr('Highest'), '${rated.first['t']} · ${mark(rated.first)}'),
+              line(tr('Lowest'), '${rated.last['t']} · ${mark(rated.last)}'),
             ],
             line(tr('Series'), '${list.length - movies}'),
             line(tr('Movie'), '$movies'),
@@ -773,22 +1083,34 @@ class _ShowsState extends State<ShowsScreen> {
         ),
         const SizedBox(height: 14),
         Glass(
-          child: Column(children: [
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(tr('By tier'),
+                  style: const TextStyle(
+                      fontSize: 15, fontWeight: FontWeight.w800)),
+            ),
             for (var i = 0; i < _tiers.length; i++)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
                 child: Row(children: [
-                  SizedBox(width: 52, child: Text(_tiers[i].$1)),
+                  SizedBox(
+                      width: 52,
+                      child: Text(_tiers[i].$1,
+                          style: TextStyle(
+                              color: _tiers[i].$3,
+                              fontWeight: FontWeight.w800))),
                   Expanded(
                     child: LinearProgressIndicator(
                         value: counts[i] / biggest,
                         minHeight: 8,
-                        color: _tiers[i].$3),
+                        color: _tiers[i].$3,
+                        backgroundColor: _tiers[i].$3.withValues(alpha: .15)),
                   ),
                   SizedBox(
                       width: 36,
-                      child:
-                          Text('${counts[i]}', textAlign: TextAlign.end)),
+                      child: Text('${counts[i]}', textAlign: TextAlign.end)),
                 ]),
               ),
           ]),
@@ -797,7 +1119,7 @@ class _ShowsState extends State<ShowsScreen> {
     );
   }
 
-  Widget _tile(Map m, int rank) {
+  Widget _tile(Map m, int rank, {int? dragIndex}) {
     final rawPoster = m['pp'];
     final posterPath = rawPoster is String ? rawPoster.trim() : '';
     final builtPoster = posterPath.startsWith('/')
@@ -810,7 +1132,12 @@ class _ShowsState extends State<ShowsScreen> {
       padding: const EdgeInsets.only(bottom: 10),
       child: Glass(
         child: Row(children: [
-          SizedBox(width: 38, child: Text(r is num ? '#$rank' : '–')),
+          SizedBox(
+              width: 40,
+              child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Text(r is num ? '#$rank' : '–'))),
           ClipRRect(
             borderRadius: BorderRadius.circular(10),
             child: SizedBox(
@@ -818,8 +1145,7 @@ class _ShowsState extends State<ShowsScreen> {
               height: 70,
               child: poster.isEmpty
                   ? _poster(m, 48, 70)
-                  : Image.network(
-                      poster,
+                  : Image.network(poster,
                       fit: BoxFit.cover,
                       cacheWidth: 154,
                       gaplessPlayback: true,
@@ -828,18 +1154,29 @@ class _ShowsState extends State<ShowsScreen> {
           ),
           const SizedBox(width: 12),
           Expanded(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text('${m['t'] ?? ''}',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontWeight: FontWeight.w700)),
               Text(tr(m['ty'] == 'm' ? 'Movie' : 'Series') +
-                  '${va is num && va > 0 ? ' · TMDB ${va.toStringAsFixed(1)}' : ''}'),
+                  '${va is num && va.isFinite && va > 0 ? ' · TMDB ${va.toStringAsFixed(1)}' : ''}'),
             ]),
           ),
           if (r is num)
             Text(m['p'] == true ? '10+' : r.toStringAsFixed(2),
                 style: const TextStyle(fontWeight: FontWeight.w800)),
+          if (dragIndex != null)
+            ReorderableDragStartListener(
+              index: dragIndex,
+              child: Padding(
+                padding: const EdgeInsets.only(left: 8),
+                child: Icon(Icons.drag_handle,
+                    size: 20,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant),
+              ),
+            ),
         ]),
       ),
     );

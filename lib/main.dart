@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:math';
+import 'dart:ui';
 import 'i18n.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -9,7 +12,7 @@ import 'shell.dart';
 import 'show_fetch.dart';
 import 'adult.dart';
 import 'manga.dart';
-import 'playlists.dart' show authMode, loadAuthMode;
+import 'playlists.dart' show authMode, chooseGuest, loadAuthMode;
 import 'theme.dart';
 
 Future<void> main() async {
@@ -129,7 +132,7 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
       builder: (_, __, ___) => MaterialApp(
       title: 'Onair',
       // The in-app language now reaches MaterialApp too: dates,
-      // tooltips, text-field/semantics chrome follow বাংলা/日本語
+      // tooltips, text-field/semantics chrome follow the language
       // instead of staying English (bn/ja are LTR; RTL layout is a
       // separate sweep). Rebuilds live via the language listener.
       locale: Locale(
@@ -158,7 +161,8 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
       themeMode: mode,
       // First launch (no saved choice) = old-app login screen;
       // guest choice is remembered, sign-out returns here.
-      home: ValueListenableBuilder<String>(
+      home: _SplashGate(
+        child: ValueListenableBuilder<String>(
         valueListenable: authMode,
         builder: (_, auth, __) => auth == 'guest'
             ? Shell(
@@ -183,10 +187,328 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
           setPref('accent', a);
         },
               )
-            : const LoginScreen(),
+            : const _LoginScreen(),
+        ),
       ),
       ),
       ),
     );
   }
+}
+
+
+/// Old-app splash: black screen, white O ring, brief fade into the
+/// app (login or Home). Shown once per cold start, never on sign-out.
+class _SplashGate extends StatefulWidget {
+  const _SplashGate({required this.child});
+  final Widget child;
+  @override
+  State<_SplashGate> createState() => _SplashGateState();
+}
+
+class _SplashGateState extends State<_SplashGate> {
+  bool _done = false;
+  Timer? _t;
+
+  @override
+  void initState() {
+    super.initState();
+    _t = Timer(const Duration(milliseconds: 1100), () {
+      if (mounted) setState(() => _done = true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _t?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Stack(children: [
+        widget.child,
+        IgnorePointer(
+          ignoring: _done,
+          child: AnimatedOpacity(
+            opacity: _done ? 0 : 1,
+            duration: const Duration(milliseconds: 450),
+            child: const ColoredBox(
+              color: Colors.black,
+              child: Center(
+                child: CustomPaint(
+                    size: Size(104, 104), painter: _OIcon()),
+              ),
+            ),
+          ),
+        ),
+      ]);
+}
+
+/// White O ring with orbit swoosh (splash / BrowsOn mark).
+class _OIcon extends CustomPainter {
+  const _OIcon();
+  @override
+  void paint(Canvas canvas, Size s) {
+    final c = s.center(Offset.zero);
+    final ring = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = s.width * .11
+      ..color = Colors.white;
+    canvas.drawCircle(c, s.width * .30, ring);
+    canvas.save();
+    canvas.translate(c.dx, c.dy);
+    canvas.rotate(-.42);
+    canvas.drawOval(
+        Rect.fromCenter(
+            center: Offset.zero, width: s.width * .98, height: s.width * .34),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = s.width * .035
+          ..color = Colors.white70);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_OIcon old) => false;
+}
+
+/// Old-app login: black space, floating glass shapes, big white
+/// Onair, WATCH LIVE ANYWHERE, glass card with white Google pill,
+/// "or", dark guest pill. Firebase is not configured in this build,
+/// so Google shows the Signing in state then says so honestly —
+/// never a fake login. Guest enters and is remembered.
+class _LoginScreen extends StatefulWidget {
+  const _LoginScreen();
+  @override
+  State<_LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<_LoginScreen> {
+  bool _signingIn = false;
+
+  Future<void> _google() async {
+    if (_signingIn) return;
+    setState(() => _signingIn = true);
+    await Future<void>.delayed(const Duration(milliseconds: 900));
+    if (!mounted) return;
+    setState(() => _signingIn = false);
+    await showDialog<void>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('Google login is not available yet'),
+        content: const Text(
+            'Firebase is not configured in this build, so Google '
+            'login cannot sign you in. Continue as a guest — you can '
+            'watch everything, and favorites, playlists and My Shows '
+            'are saved on this phone.'),
+        actions: [
+          FilledButton(
+              onPressed: () => Navigator.pop(d),
+              child: const Text('Got it')),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _guest() async {
+    if (_signingIn) return;
+    setState(() => _signingIn = true);
+    await chooseGuest();
+    if (mounted) setState(() => _signingIn = false);
+  }
+
+  Widget _pill({
+    required String label,
+    required VoidCallback onTap,
+    required bool white,
+    Widget? leading,
+  }) =>
+      Semantics(
+        button: true,
+        label: label,
+        onTap: _signingIn ? null : onTap,
+        child: GestureDetector(
+          onTap: _signingIn ? null : onTap,
+          child: Container(
+            padding:
+                const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+            decoration: BoxDecoration(
+              color: white ? Colors.white : const Color(0xFF1A1A1A),
+              borderRadius: BorderRadius.circular(30),
+              border: Border.all(
+                  color: white ? Colors.white : Colors.white24),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (leading != null) ...[leading, const SizedBox(width: 12)],
+                Flexible(
+                  child: Text(label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: white
+                              ? const Color(0xFF1F1F1F)
+                              : Colors.white)),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final p = MediaQuery.paddingOf(context);
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(children: [
+        const Positioned.fill(
+            child: RepaintBoundary(
+                child: CustomPaint(painter: _LoginSpace()))),
+        SafeArea(
+          child: SingleChildScrollView(
+            physics: const BouncingScrollPhysics(),
+            padding: EdgeInsets.fromLTRB(24, p.top + 56, 24, 32),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text('Onair',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        fontSize: 64,
+                        height: 1,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white)),
+                const SizedBox(height: 12),
+                const Text('WATCH LIVE ANYWHERE',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        fontSize: 13,
+                        letterSpacing: 4,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white60)),
+                const SizedBox(height: 48),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(30),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                    child: Container(
+                      padding: const EdgeInsets.all(22),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: .07),
+                        borderRadius: BorderRadius.circular(30),
+                        border: Border.all(color: Colors.white24),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (_signingIn) ...[
+                            const Center(
+                              child: SizedBox(
+                                width: 26,
+                                height: 26,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2.5,
+                                    color: Colors.white),
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            const Text('Signing in…',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w600,
+                                    color: Colors.white)),
+                          ] else ...[
+                            _pill(
+                              label: 'Continue with Google',
+                              white: true,
+                              onTap: _google,
+                              leading: const Text('G',
+                                  style: TextStyle(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w900,
+                                      color: Color(0xFF4285F4))),
+                            ),
+                            const SizedBox(height: 18),
+                            const Row(children: [
+                              Expanded(child: Divider(color: Colors.white24)),
+                              Padding(
+                                padding:
+                                    EdgeInsets.symmetric(horizontal: 12),
+                                child: Text('or',
+                                    style: TextStyle(
+                                        color: Colors.white54)),
+                              ),
+                              Expanded(child: Divider(color: Colors.white24)),
+                            ]),
+                            const SizedBox(height: 18),
+                            _pill(
+                              label: 'Continue as guest',
+                              white: false,
+                              onTap: _guest,
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 22),
+                const Text(
+                    'Guests can watch everything. '
+                    'Community chat needs sign-in.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 13, color: Colors.white54)),
+              ],
+            ),
+          ),
+        ),
+      ]),
+    );
+  }
+}
+
+/// Stars + floating frosted-glass shapes behind the login card.
+class _LoginSpace extends CustomPainter {
+  const _LoginSpace();
+  @override
+  void paint(Canvas canvas, Size s) {
+    final r = Random(11);
+    final dot = Paint()..color = Colors.white38;
+    for (var i = 0; i < 70; i++) {
+      canvas.drawCircle(
+          Offset(r.nextDouble() * s.width, r.nextDouble() * s.height),
+          1.1,
+          dot);
+    }
+    void shape(Rect rect, double radius) {
+      final rr = RRect.fromRectAndRadius(rect, Radius.circular(radius));
+      canvas.drawRRect(
+          rr, Paint()..color = Colors.white.withValues(alpha: .05));
+      canvas.drawRRect(
+          rr,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.2
+            ..color = Colors.white.withValues(alpha: .16));
+    }
+
+    shape(
+        Rect.fromLTWH(s.width * .06, s.height * .10, 92, 92), 28);
+    shape(
+        Rect.fromLTWH(s.width * .74, s.height * .16, 64, 64), 32);
+    shape(
+        Rect.fromLTWH(s.width * .82, s.height * .62, 84, 84), 24);
+    shape(
+        Rect.fromLTWH(s.width * .02, s.height * .74, 58, 58), 29);
+    shape(
+        Rect.fromLTWH(s.width * .58, s.height * .86, 72, 72), 36);
+  }
+
+  @override
+  bool shouldRepaint(_LoginSpace old) => false;
 }

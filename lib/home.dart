@@ -8,9 +8,9 @@ import 'browser_home.dart';
 import 'channel.dart' show ChannelLogo;
 import 'data.dart';
 import 'icons.dart';
-import 'playlists.dart' show onairAccentGradient;
 import 'shows.dart';
 import 'wrapped.dart';
+import 'playlists.dart' show showImportPlaylistSheet, showPlayStreamLinkSheet;
 import 'theme.dart';
 
 /// The native player writes EVERY played title into 'recent' (JAV code
@@ -55,6 +55,10 @@ List<Channel> _visibleRecent(List<Channel> list, bool gateOn) => gateOn
           if (!_adultRecent.hasMatch('${c.name} ${c.category} ${c.group}')) c
       ];
 
+/// 16545 -> 16,545 (old Home count style).
+String _comma(int n) => n.toString().replaceAllMapped(
+    RegExp(r'\B(?=(\d{3})+(?!\d))'), (_) => ',');
+
 /// Home screen.
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key, required this.onOpenTab});
@@ -70,6 +74,22 @@ class HomeScreen extends StatelessWidget {
       ));
   }
 
+  static bool _refreshing = false;
+
+  Future<void> _refresh(BuildContext context) async {
+    if (_refreshing) return;
+    _refreshing = true;
+    try {
+      await loadLibrary();
+      if (context.mounted) {
+        _later(context,
+            libraryError.value ? 'Refresh failed' : 'Playlist refreshed');
+      }
+    } finally {
+      _refreshing = false;
+    }
+  }
+
   static bool _watching = false;
 
   Future<void> _watch(
@@ -78,7 +98,7 @@ class HomeScreen extends StatelessWidget {
     _watching = true;
     try {
       if (!await playChannel(list, i) && context.mounted) {
-        _later(context, 'ইন্টারনেট সংযোগ নেই');
+        _later(context, 'No internet connection');
       }
     } finally {
       _watching = false;
@@ -127,7 +147,7 @@ class HomeScreen extends StatelessWidget {
     if (uri == null ||
         !(uri.scheme == 'http' || uri.scheme == 'https') ||
         uri.host.isEmpty) {
-      _later(context, 'সঠিক link দিন');
+      _later(context, 'Enter a valid link');
       return;
     }
     await _watch(
@@ -245,7 +265,7 @@ class HomeScreen extends StatelessWidget {
                     : MediaQuery.sizeOf(context).width < 340
                         ? const Size(80, 22.5)
                         : const Size(114, 32),
-                painter: _Brand(onairAccentGradient(context))),
+                painter: _Brand(c.onSurface)),
           ),
           const Spacer(),
           // Ruposh 2026-12-23: no search bar/button and no Community
@@ -255,6 +275,10 @@ class HomeScreen extends StatelessWidget {
               onTap: () => pushOnce(context, MaterialPageRoute(
                   builder: (_) =>
                       BrowserHome(onSettings: () => onOpenTab(5))))),
+          const SizedBox(width: 10),
+          _RoundButton(_refreshIcon(),
+              label: 'Refresh playlist',
+              onTap: () => _refresh(context)),
         ]),
         const SizedBox(height: 20),
         RepaintBoundary(
@@ -264,6 +288,10 @@ class HomeScreen extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              const Text('Pick a channel',
+                  style: TextStyle(
+                      fontSize: 22, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 6),
               ListenableBuilder(
                 listenable: Listenable.merge([library, libraryError]),
                 builder: (_, __) {
@@ -293,14 +321,10 @@ class HomeScreen extends StatelessWidget {
                   return Text(
                       n == null
                           ? 'Loading playlist…'
-                          : 'Onair Playlist: $n channels',
+                          : 'Onair Playlist · ${_comma(n)} channels',
                       style: muted);
                 },
               ),
-              const SizedBox(height: 8),
-              const Text('Pick a channel',
-                  style: TextStyle(
-                      fontSize: 15, fontWeight: FontWeight.w700)),
               const SizedBox(height: 4),
               ValueListenableBuilder(
                 valueListenable: recent,
@@ -332,10 +356,17 @@ class HomeScreen extends StatelessWidget {
                   },
                 ),
               ),
-              _Pill('Import playlist', onTap: () => onOpenTab(5)),
+              _Pill('Import playlist',
+                  primary: true,
+                  onTap: () async {
+                    final picked = await showImportPlaylistSheet(context);
+                    if (picked != null && context.mounted) {
+                      await loadLibrary();
+                    }
+                  }),
               const SizedBox(height: 10),
               _Pill('Play a stream link',
-                  onTap: () => _streamLink(context)),
+                  onTap: () => showPlayStreamLinkSheet(context)),
             ],
           ),
             )),
@@ -387,7 +418,7 @@ class HomeScreen extends StatelessWidget {
       ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         const _Section('My TV Wrapped'),
-        const _WrappedCard(),
+        _WrappedCard(onStart: () => onOpenTab(1)),
       ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         ValueListenableBuilder(
@@ -526,7 +557,8 @@ class CategoriesScreen extends StatelessWidget {
 
 /// This week's numbers, from the same data as the Wrapped screen.
 class _WrappedCard extends StatefulWidget {
-  const _WrappedCard();
+  const _WrappedCard({this.onStart});
+  final VoidCallback? onStart;
 
   @override
   State<_WrappedCard> createState() => _WrappedCardState();
@@ -639,12 +671,19 @@ class _WrappedCardState extends State<_WrappedCard>
           _load();
         },
         padding: const EdgeInsets.all(16),
-        child: Row(children: [
-          _Stat(time, 'watched this week'),
-          _Stat(data, 'data this week'),
-          _Stat(
-              AdultGate.open || !_adultRecent.hasMatch(top) ? top : '—',
-              'top channel'),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(children: [
+            _Stat(time, 'watched this week'),
+            _Stat(data, 'data this week'),
+            _Stat(
+                AdultGate.open || !_adultRecent.hasMatch(top) ? top : '—',
+                'top channel'),
+          ]),
+          if (top == '—' && widget.onStart != null) ...[
+            const SizedBox(height: 14),
+            _Pill('▶  Start watching',
+                primary: true, onTap: widget.onStart!),
+          ],
         ]),
       );
 }
@@ -718,11 +757,8 @@ class _PillState extends State<_Pill> {
             style: const TextStyle(fontSize: 16)),
       );
     }
-    final c = Theme.of(context).colorScheme;
-    // Glass purple-blue primary pill (theme accent tokens).
-    final ink = c.brightness == Brightness.dark
-        ? const Color(0xFF14101F)
-        : Colors.white;
+    // Old Home: white pill, black text (monochrome glass).
+    const ink = Color(0xFF111111);
     // Primary pill was a bare GestureDetector: no TalkBack button
     // (the non-primary Glass pill already had one via Glass).
     return Semantics(
@@ -741,8 +777,8 @@ class _PillState extends State<_Pill> {
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(26),
+            color: Colors.white,
             border: Border.all(color: Colors.white70, width: 1.2),
-            gradient: onairAccentGradient(context),
           ),
           child: ExcludeSemantics(
               child: Text(widget.text,
@@ -799,22 +835,26 @@ class _YouTubeLogo extends StatelessWidget {
 final _brand = brandPath();
 
 class _Brand extends CustomPainter {
-  const _Brand(this.gradient);
-  final LinearGradient gradient;
+  const _Brand(this.color);
+  final Color color;
 
   @override
   void paint(Canvas canvas, Size size) {
     canvas.scale(size.width / 464.1);
-    // Glass purple-blue brand mark (theme accent tokens).
-    final paint = Paint()
-      ..shader = gradient.createShader(
-          Rect.fromLTWH(0, 0, 464.1, size.height * 464.1 / size.width));
-    canvas.drawPath(_brand, paint);
+    canvas.drawPath(_brand, Paint()..color = color);
   }
 
   @override
-  bool shouldRepaint(_Brand old) => old.gradient != gradient;
+  bool shouldRepaint(_Brand old) => old.color != color;
 }
+
+/// Circular-arrow refresh glyph (24dp grid, like icons.dart).
+Path _refreshIcon() => Path()
+  ..addArc(
+      Rect.fromCircle(center: const Offset(12, 12), radius: 8), -1.2, 4.6)
+  ..moveTo(19.6, 3.6)
+  ..lineTo(19.9, 8.4)
+  ..lineTo(15.2, 7.4);
 
 /// Channels / My Shows count pills (old Home). Channels count is the
 /// merged library size (not favorites — that was the old bug here);
@@ -871,10 +911,10 @@ class _CountsRowState extends State<_CountsRow>
             builder: (_, lib, __) => _Pill(
                 lib == null
                     ? 'Channels (…)'
-                    : 'Channels (${lib.channels.length})',
+                    : 'Channels (${_comma(lib.channels.length)})',
                 onTap: () => widget.onOpenTab(1)),
           ),
-          _Pill(_shows == null ? 'My Shows (…)' : 'My Shows ($_shows)',
+          _Pill(_shows == null ? 'My Shows (…)' : 'My Shows (${_comma(_shows!)})',
               onTap: () async {
             await pushOnce(context,
                 MaterialPageRoute<void>(
