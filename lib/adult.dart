@@ -7577,9 +7577,13 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
         }
       }
     }
+    // Catalogue evidence packet: code, uncensored proof, how many
+    // websites carry it, title. The Worker adds web-search info on
+    // top for actress/studio/code facts; cards stay catalogue-only.
     final String evidenceText = evidence
         .map((JavItem i) =>
-            '${i.code} | ${i.isUncensored ? 'uncensored' : 'censored/unknown'} | ${i.title}')
+            '${i.code} | ${i.isUncensored ? 'uncensored' : 'censored/unknown'} | '
+            '${i.sources.length} websites | ${i.title}')
         .join('\n');
     final List<Map<String, String>> history = _chat
         .map((Map<String, dynamic> m) =>

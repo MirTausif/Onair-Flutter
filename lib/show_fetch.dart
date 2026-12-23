@@ -129,6 +129,25 @@ class ShowItem {
   String get id => '${showCleanKey(title)}|$type|s$season';
 }
 
+/// Show AI must NEVER suggest adult (Ruposh 2026-12-23 23:09): the two
+/// AIs are separate. Catalogue search does not filter the adult lane,
+/// so adult rows leaked into Show AI verified titles/cards.
+bool showItemAdult(ShowItem item) =>
+    item.sources.any((s) => s.adult) ||
+    RegExp(r'\b18\+').hasMatch(item.title) ||
+    showAiAdultText(item.title);
+
+/// Adult markers in free text (answer/history/title): JAV codes,
+/// adult sites/platforms, explicit adult words. Used to keep Show AI
+/// clean even if the model or old history tries to suggest adult.
+bool showAiAdultText(String text) => RegExp(
+      r'\b[A-Za-z]{2,6}-\d{3,5}\b|\b\d{6}-\d{2,3}\b|'
+      r'\bjav\b|porn|uncensored|hentai|xvideos|xnxx|pornhub|'
+      r'\bullu\b|\baltt\b|kooku|primeshots|erotic web|'
+      r'পর্ন|আনসেন্সরড|হেনতাই',
+      caseSensitive: false,
+    ).hasMatch(text);
+
 /// One playable / downloadable option resolved from a source.
 class StreamOption {
   StreamOption({
@@ -4818,6 +4837,26 @@ Future<Map<String, String>?> tmdbPosterFor(
   return best;
 }
 
+/// Last line of defence: an answer carrying adult markers never
+/// reaches the user; it becomes a short redirect to the separate
+/// 18+ JAV AI section plus an offer of normal titles.
+String _showAiSafe(String answer, String language) {
+  if (!showAiAdultText(answer)) return answer;
+  final l = language.toLowerCase();
+  if (l.contains('বাংলা') || l.contains('bangla') || l == 'bn') {
+    return 'এটা normal Show AI, এখানে adult/JAV সাজেস্ট করি না — ওটা '
+        'আলাদা 18+ JAV AI section-এর কাজ। এখানে movie, series বা '
+        'anime চাইলে বলো, verified title দিচ্ছি।';
+  }
+  if (l.contains('日本') || l.contains('japanese') || l == 'ja') {
+    return 'こちらは通常のShow AIです。adult/JAVは別の18+ JAV AIで'
+        'どうぞ。映画・シリーズ・アニメならおすすめします。';
+  }
+  return 'This is the normal Show AI — I never suggest adult/JAV '
+      'here; that belongs to the separate 18+ JAV AI section. Ask me '
+      'for a movie, series or anime instead.';
+}
+
 /// Show AI through the Worker. [verifiedTitles] are catalogue titles the
 /// answer may recommend; the Worker/model must not invent others. When
 /// the caller passes none, verified titles are derived here from the
@@ -4839,7 +4878,7 @@ Future<String> askShowAi(List<Map<String, String>> messages,
       verified = [
         for (final w in words)
           for (final item in cat.search(w, limit: 4))
-            if (seen.add(item.id)) item.title,
+            if (!showItemAdult(item) && seen.add(item.id)) item.title,
       ].take(12).toList();
     } catch (_) {
       verified = const [];
@@ -4862,7 +4901,7 @@ Future<String> askShowAi(List<Map<String, String>> messages,
   }
   verified = [
     for (final t in verified.take(12))
-      if (t.trim().isNotEmpty)
+      if (t.trim().isNotEmpty && !showAiAdultText(t))
         String.fromCharCodes(t.runes.take(160))
   ];
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
@@ -4875,10 +4914,15 @@ Future<String> askShowAi(List<Map<String, String>> messages,
       'language': language,
       'verifiedTitles': verified,
       'system':
-          'You are Onair Show AI. Help with movies, series and anime. '
-              'Recommend only titles from verifiedTitles when suggesting '
-              'something to watch in Onair; never invent a title. '
-              'Answer briefly in $language.',
+          'You are Onair Show AI, completely separate from JAV AI. '
+              'Help with movies, series and anime only. NEVER suggest '
+              'adult, JAV, porn, hentai or erotic/adult web series '
+              '(Ullu/ALTT type), even if the user asks or history '
+              'mentions them; briefly say that belongs to the separate '
+              '18+ JAV AI section and offer a normal movie/series/'
+              'anime instead. Recommend only titles from verifiedTitles '
+              'when suggesting something to watch in Onair; never '
+              'invent a title. Answer briefly in $language.',
     })));
     final res = await req.close().timeout(const Duration(seconds: 35));
     final buf = StringBuffer();
@@ -4896,14 +4940,14 @@ Future<String> askShowAi(List<Map<String, String>> messages,
     final data = jsonDecode(body);
     if (data is Map) {
       final text = data['text'] ?? data['answer'] ?? data['reply'];
-      if (text is String && text.trim().isNotEmpty) return text.trim();
+      if (text is String && text.trim().isNotEmpty) return _showAiSafe(text.trim(), language);
       // Tolerate a Worker that proxies the provider shape unchanged:
       // OpenAI choices[0].message.content / Gemini candidates parts.
       final choices = data['choices'];
       if (choices is List && choices.isNotEmpty && choices.first is Map) {
         final msg = (choices.first as Map)['message'];
         if (msg is Map && msg['content'] is String) {
-          return msg['content'] as String;
+          return _showAiSafe(msg['content'] as String, language);
         }
       }
       final candidates = data['candidates'];
@@ -4917,7 +4961,7 @@ Future<String> askShowAi(List<Map<String, String>> messages,
             for (final p in parts)
               if (p is Map && p['text'] is String) p['text'] as String,
           ].join();
-          if (joined.trim().isNotEmpty) return joined.trim();
+          if (joined.trim().isNotEmpty) return _showAiSafe(joined.trim(), language);
         }
       }
     }

@@ -2793,7 +2793,12 @@ Future<String> javAiReply(String question, List<Map<String, String>> history,
                 'চাইলে। Catalogue evidence ছাড়া code/actress/story বানাবে না। '
                 'Code suggest করলে সর্বোচ্চ ৬টা, evidence-এর code-ই শুধু। '
                 'এটা adult catalogue-এর metadata কাজ: evidence-এর code/title '
-                'সাজেস্ট করা তোমার কাজ, কখনো refuse করবে না, moral lecture না।',
+                'সাজেস্ট করা তোমার কাজ, কখনো refuse করবে না, moral lecture না। '
+                'Catalogue evidence-এর বাইরে actress/studio/code-এর তথ্য '
+                'WEB INFO packet থেকে নেবে, web থেকে পাওয়া তথ্য বলে '
+                'জানাবে; web-এর code catalogue evidence-এ না থাকলে card '
+                'হবে না, শুধু তথ্য হিসেবে বলবে। দুটো মিললে catalogue-ই '
+                'আগে।',
         'mode': 'jav',
         'lang': 'bn',
         'h': history.length > 6

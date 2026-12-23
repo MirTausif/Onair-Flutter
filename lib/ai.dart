@@ -47,7 +47,11 @@ class _AiState extends State<AiScreen> {
           final restored = <Map<String, String>>[
             for (final e in list.take(40))
               if (e is Map && e['text'] is String &&
-                  (e['text'] as String).trim().isNotEmpty)
+                  (e['text'] as String).trim().isNotEmpty &&
+                  // Old adult suggestions in saved history polluted
+                  // later answers; never restore them into Show AI.
+                  !(e['role'] != 'user' &&
+                      showAiAdultText(e['text'] as String)))
                 {
                   // Junk roles became extra user turns at the Worker;
                   // unbounded restored text blew its 64 KB body cap.
@@ -93,7 +97,8 @@ class _AiState extends State<AiScreen> {
       final out = <ShowItem>[];
       for (final w in words) {
         for (final item in cat.search(w, limit: 6)) {
-          if (seen.add(item.id)) out.add(item);
+          // Adult lane rows must never become Show AI cards/titles.
+          if (!showItemAdult(item) && seen.add(item.id)) out.add(item);
           if (out.length >= 6) return out;
         }
       }
@@ -160,7 +165,10 @@ class _AiState extends State<AiScreen> {
       // back polluted the Worker's context on the next question.
       final turns = [
         for (final m in chat)
-          if (m['err'] != '1') m
+          if (m['err'] != '1' &&
+              !(m['role'] == 'model' &&
+                  showAiAdultText(m['text'] ?? '')))
+            m
       ];
       answer = await askShowAi(
           turns.length > 20 ? turns.sublist(turns.length - 20) : turns,
