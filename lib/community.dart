@@ -32,6 +32,8 @@ class _CommunityState extends State<CommunityScreen> {
   final input = TextEditingController();
   Map? user;
   List messages = [];
+  String? notice; // last native chatError, shown as a card not only a toast
+  bool fromCache = false; // feed below is the last saved snapshot
   String? query; // null = search is closed
 
   List? _shownCache;
@@ -159,13 +161,31 @@ class _CommunityState extends State<CommunityScreen> {
                   seen.add('${e['id'] ?? '${e['ts']}-${e['uid']}-${e['text']}'}'))
                 e
           ];
+          state.fromCache = false;
+          state.notice = null;
+          // Save the snapshot so the feed still renders signed-out
+          // / offline / before Firebase config exists.
+          setPref(
+              'communityCache',
+              jsonEncode([
+                for (final e in state.messages.take(150))
+                  {
+                    for (final k in ['id', 'uid', 'name', 'text', 'del', 'ts'])
+                      if ((e as Map)[k] is num ||
+                          e[k] is String ||
+                          e[k] is bool)
+                        k: e[k]
+                  }
+              ]));
         });
-      } else if (call.method == 'chatError' &&
-          state == _live.where((s) => s.mounted).firstOrNull) {
-        // First LIVE copy may be unmounted while a second is on
-        // screen: the error was dropped for everyone.
-        ScaffoldMessenger.of(state.context)
-            .showSnackBar(SnackBar(content: Text('${call.arguments}')));
+      } else if (call.method == 'chatError') {
+        // Keep it on screen as a card: a one-time toast over a
+        // black page read as "Community is broken/empty".
+        state.setState(() => state.notice = '${call.arguments}');
+        if (state == _live.where((s) => s.mounted).firstOrNull) {
+          ScaffoldMessenger.of(state.context)
+              .showSnackBar(SnackBar(content: Text('${call.arguments}')));
+        }
       }
     }
   }
@@ -184,6 +204,21 @@ class _CommunityState extends State<CommunityScreen> {
         _draftTimer?.cancel();
         setState(() {});
       }
+    });
+    getPref('communityCache').then((String? v) {
+      if (!mounted || v == null || messages.isNotEmpty) return;
+      try {
+        final cached = [
+          for (final e in jsonDecode(v) as List)
+            if (e is Map) e
+        ];
+        if (cached.isNotEmpty && messages.isEmpty) {
+          setState(() {
+            messages = cached;
+            fromCache = true;
+          });
+        }
+      } catch (_) {}
     });
     input.addListener(_saveDraft);
     _ch.setMethodCallHandler((call) async => _dispatch(call));
@@ -834,14 +869,57 @@ class _CommunityState extends State<CommunityScreen> {
               ],
             ]),
           ),
-          if (user == null)
+          if (user == null) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+              child: Glass(
+                child: Column(children: [
+                  const Icon(Icons.forum_outlined, size: 40),
+                  const SizedBox(height: 8),
+                  const Text('Onair Community',
+                      style: TextStyle(
+                          fontSize: 18, fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 6),
+                  Text(
+                      notice ??
+                          'Message পড়তে ও লিখতে Google sign-in লাগবে।',
+                      textAlign: TextAlign.center),
+                  if (fromCache) ...[
+                    const SizedBox(height: 6),
+                    const Text('নিচে আগের saved message দেখাচ্ছে।',
+                        style: TextStyle(fontSize: 12)),
+                  ],
+                  const SizedBox(height: 14),
+                  FilledButton.icon(
+                      onPressed: () => _fire('chatSignIn'),
+                      icon: const Icon(Icons.login),
+                      label: const Text('Google দিয়ে Sign in')),
+                  TextButton(
+                      onPressed: () => _fire('chatStart'),
+                      child: const Text('আবার চেষ্টা করুন')),
+                ]),
+              ),
+            ),
             Expanded(
-              child: Center(
-                  child: Glass(
-                      onTap: () => _fire('chatSignIn'),
-                      child: const Text('Google দিয়ে Sign in'))),
-            )
-          else ...[
+              child: messages.isEmpty
+                  ? const Center(
+                      child: Padding(
+                        padding: EdgeInsets.all(24),
+                        child: Text(
+                            'Sign-in হলে এখানে সবার message দেখাবে।',
+                            textAlign: TextAlign.center),
+                      ),
+                    )
+                  : ListView.builder(
+                      reverse: true,
+                      physics: const BouncingScrollPhysics(),
+                      cacheExtent: 400,
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                      itemCount: shown.length,
+                      itemBuilder: (_, i) => _item(shown, i, c),
+                    ),
+            ),
+          ] else ...[
             if (query != null)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),

@@ -463,7 +463,7 @@ class _LiveScreenState extends State<LiveScreen> {
                     : javAir
                         ? 'JAVair · 4 channels'
                         : onairTv
-                            ? 'OnairTV channels'
+                            ? 'OnairTV · 7 channels'
                             : '${country == null ? '' : '${countryName(country!)} · '}${list.length} channels'),
               ),
               Expanded(
@@ -597,8 +597,66 @@ class _LiveScreenState extends State<LiveScreen> {
       _onairFound = found;
     }
     final found = _onairFound;
+    // Old app pushed these as virtual channels (onair://editv etc.)
+    // with their own YouTube pools; that player is not in the
+    // Flutter app yet, and they are not in playlist.gz (only
+    // Mastiii is). Show all 7 honestly instead of a 1-channel list
+    // that looks broken; the 6 are marked, never fake-playable.
+    const virtual = [
+      'GaanBangla', 'Pabna', 'MTunes', 'ChillPill Japan', 'editv',
+      'Phonk Hub'
+    ];
+    final missing = [
+      for (final n in virtual)
+        if (!found.any((c) => _lowerName(c).contains(n.toLowerCase()))) n
+    ];
     return Column(children: [
-      Expanded(child: _list(found, pad)),
+      Expanded(
+        child: ListView.builder(
+          padding: EdgeInsets.only(bottom: pad.bottom + 12),
+          itemCount: found.length + missing.length,
+          itemBuilder: (_, i) {
+            if (i < found.length) {
+              final ch = found[i];
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: _Card(
+                  onTap: () => _open(found, i),
+                  child: Row(children: [
+                    _Logo(ch),
+                    const SizedBox(width: 12),
+                    Expanded(
+                        child: Text(ch.name,
+                            style: const TextStyle(
+                                fontWeight: FontWeight.w700))),
+                    const Icon(Icons.play_arrow),
+                  ]),
+                ),
+              );
+            }
+            final name = missing[i - found.length];
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Glass(
+                radius: 22,
+                padding: const EdgeInsets.all(12),
+                child: Row(children: [
+                  _Logo(Channel(name, '', 'OnairTV', 'General', '')),
+                  const SizedBox(width: 12),
+                  Expanded(
+                      child: Text(name,
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w700))),
+                  const Chip(
+                      label: Text('শীঘ্রই আসছে',
+                          style: TextStyle(fontSize: 11)),
+                      visualDensity: VisualDensity.compact),
+                ]),
+              ),
+            );
+          },
+        ),
+      ),
       if (ok18)
         Padding(
           padding: EdgeInsets.only(bottom: pad.bottom + 12),
@@ -904,8 +962,31 @@ class _Logo extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final letter = Center(
-        child: Text(ch.name.isEmpty ? '?' : ch.name.characters.first));
+    final c = Theme.of(context).colorScheme;
+    final words = ch.name.trim().split(RegExp(r'\s+'))
+      ..removeWhere((w) => w.isEmpty);
+    final initials = words.isEmpty
+        ? '?'
+        : words.take(2).map((w) => String.fromCharCode(w.runes.first)).join().toUpperCase();
+    final letter = Container(
+      width: 46,
+      height: 46,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            c.onSurface.withValues(alpha: .16),
+            c.onSurface.withValues(alpha: .05),
+          ],
+        ),
+        border: Border.all(color: c.onSurface.withValues(alpha: .14)),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Text(initials,
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+    );
     return SizedBox(
       width: 46,
       height: 46,

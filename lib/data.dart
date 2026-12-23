@@ -296,11 +296,30 @@ List<Channel> parseM3u(String text) {
           !_blocked.hasMatch('$name $group $line') &&
           seen.add(line)) {
         final code = _country.firstMatch(a['tvg-id'] ?? '')?[1] ?? '';
-        out.add(Channel(name, line, group, categoryOf(group), a['tvg-logo'] ?? '',
+        out.add(Channel(name, line, group, categoryOf(group), (a['tvg-logo'] ?? '').trim(),
             code.toLowerCase()));
       }
       info = null;
     }
   }
-  return out;
+  // 2,405 of 16,515 built-in channels carry no tvg-logo, but ~280
+  // of them are the same channel (quality/country variant) as one
+  // that does. Fill from the playlist itself before giving up to
+  // a letter placeholder; never invent a logo URL.
+  String key(String name) => name
+      .toLowerCase()
+      .replaceAll(RegExp(r'\([^)]*\)|\[[^\]]*\]'), '')
+      .replaceAll(RegExp(r'[^a-z0-9]'), '');
+  final byName = <String, String>{};
+  for (final c in out) {
+    if (c.logo.startsWith('http')) byName.putIfAbsent(key(c.name), () => c.logo);
+  }
+  return [
+    for (final c in out)
+      if (c.logo.startsWith('http') || byName[key(c.name)] == null)
+        c
+      else
+        Channel(c.name, c.url, c.group, c.category, byName[key(c.name)]!,
+            c.country)
+  ];
 }

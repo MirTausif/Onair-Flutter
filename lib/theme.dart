@@ -171,7 +171,7 @@ BoxDecoration styleBox(BuildContext context, double radius) {
     case 'glass':
       return BoxDecoration(
           borderRadius: r,
-          color: w(dark ? .07 : .55),
+          color: w(dark ? .10 : .60),
           border: Border.all(color: w(dark ? .16 : .75)),
           boxShadow: [sh(k(dark ? .5 : .2), 0, 8, 28, -10)]);
     case 'mini':
@@ -228,7 +228,7 @@ BoxDecoration styleBox(BuildContext context, double radius) {
     default: // spat
       return BoxDecoration(
           borderRadius: BorderRadius.circular(radius > 30 ? 36 : 24),
-          gradient: grad(dark ? [w(.15), w(.06)] : [w(.84), w(.5)]),
+          gradient: grad(dark ? [w(.20), w(.07)] : [w(.88), w(.52)]),
           border: Border.all(color: w(dark ? .16 : .95)),
           boxShadow: [sh(k(dark ? .6 : .22), 0, 18, 30, -12)]);
   }
@@ -651,9 +651,11 @@ class _GlassState extends State<Glass> {
                   begin: Alignment.topLeft,
                   end: Alignment.bottomRight,
                   colors: [
-                    Colors.white.withValues(alpha: dark ? .07 : .75),
-                    Colors.white.withValues(alpha: dark ? .025 : .45),
+                    Colors.white.withValues(alpha: dark ? .14 : .85),
+                    Colors.white.withValues(alpha: dark ? .06 : .55),
+                    Colors.white.withValues(alpha: dark ? .02 : .38),
                   ],
+                  stops: const [0, .45, 1],
                 ),
               ),
               child: Padding(padding: widget.padding, child: widget.child),
@@ -674,9 +676,11 @@ class _GlassState extends State<Glass> {
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
                 colors: [
-                  Colors.white.withValues(alpha: dark ? .07 : .75),
-                  Colors.white.withValues(alpha: dark ? .025 : .45),
+                  Colors.white.withValues(alpha: dark ? .14 : .85),
+                  Colors.white.withValues(alpha: dark ? .06 : .55),
+                  Colors.white.withValues(alpha: dark ? .02 : .38),
                 ],
+                stops: const [0, .45, 1],
               ),
             ),
             child: AnimatedContainer(
@@ -738,9 +742,9 @@ class _GlassState extends State<Glass> {
     return DecoratedBox(
       decoration: BoxDecoration(borderRadius: r, boxShadow: [
         BoxShadow(
-            color: Colors.black.withValues(alpha: dark ? .35 : .14),
-            blurRadius: 16,
-            offset: const Offset(0, 8),
+            color: Colors.black.withValues(alpha: dark ? .5 : .18),
+            blurRadius: 22,
+            offset: const Offset(0, 10),
             blurStyle: BlurStyle.outer),
       ]),
       child: body,
@@ -768,7 +772,7 @@ class GlassEdge extends CustomPainter {
             colors: [
               Color(0x00FFFFFF),
               Color(0x00FFFFFF),
-              Color(0x12FFFFFF),
+              Color(0x1FFFFFFF),
               Color(0x00FFFFFF),
             ],
             stops: [0, .45, .58, .72],
@@ -778,11 +782,11 @@ class GlassEdge extends CustomPainter {
         RRect.fromRectAndRadius(rect.deflate(.7), r),
         Paint()
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.3
+          ..strokeWidth = 1.4
           ..shader = const LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: [Color(0x99E8ECFF), Color(0x2E8A8F99), Color(0x665E86B8)],
+            colors: [Color(0xD9F2F5FF), Color(0x408A8F99), Color(0x885E86B8)],
           ).createShader(rect));
     if (simple) return;
     canvas.drawRRect(

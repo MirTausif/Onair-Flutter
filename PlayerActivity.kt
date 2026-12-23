@@ -22,7 +22,6 @@ import android.widget.TextView
 import androidx.media3.common.VideoSize
 import android.os.Handler
 import android.os.Looper
-import android.widget.HorizontalScrollView
 import org.json.JSONArray
 import org.json.JSONObject
 import android.content.res.Configuration
@@ -83,6 +82,29 @@ class PlayerActivity : Activity() {
     // SHA-256 of the queue urls: identifies the queue a saved
     // index/position belongs to without storing the urls themselves.
     private var queueKey = ""
+    // Custom glass overlay (old-player parity): no ExoPlayer
+    // default controller anywhere; these are its live parts.
+    private var uiVisible = true
+    private var playButton: Button? = null
+    private var prevButton: Button? = null
+    private var nextButton: Button? = null
+    private var seekBar: android.widget.SeekBar? = null
+    private var timeLabel: TextView? = null
+    private var liveBadge: TextView? = null
+    private var spinner: android.widget.ProgressBar? = null
+    private var scrubbing = false
+    private var totalFailures = 0 // engine log: every source failure
+    private var lastError = "" // engine log: last PlaybackException
+    private val hideUiRunnable = Runnable {
+        if (player?.isPlaying == true && !locked) hideUi()
+    }
+    private val overlayTick = object : Runnable {
+        override fun run() {
+            if (player == null || isDestroyed) return
+            refreshOverlay()
+            sleeper.postDelayed(this, 400L)
+        }
+    }
 
     // SharedPreferences getters ClassCast on a wrong-typed stored
     // value (Dart set() writes strings; native restore writes
@@ -265,12 +287,11 @@ class PlayerActivity : Activity() {
             return
         }
         if (shorts) view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-        view.setShowNextButton(true)
-        view.setShowPreviousButton(true)
-        view.setShowFastForwardButton(false)
-        view.setShowRewindButton(false)
-        view.controllerShowTimeoutMs = 3500
-        view.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
+        // Old-player parity: the ExoPlayer default controller
+        // (white centre pause, channel up/down, its own seekbar)
+        // is OFF; the custom glass overlay below is the only UI.
+        view.useController = false
+        view.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
         view.player = p
         playerView = view
         view.subtitleView?.apply {
@@ -315,27 +336,65 @@ class PlayerActivity : Activity() {
             else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
         }
         ratio = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9).getOrElse(start) { 0f }
-        val row = LinearLayout(this)
-        bar = row
+        // Right vertical glass icon rail (old player, landscape):
+        // Quality/Audio/Subtitle/Aspect/Speed/PiP/Lock/Info/More.
+        // Items are inserted in rail order whatever order the
+        // wiring below creates them in; the rail scrolls on short
+        // landscape screens so no item is ever unreachable.
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val railOrder = listOf("Quality", "Audio", "Subtitle", "Aspect",
+            "Speed", "PiP", "Lock", "Info", "More")
         fun button(text: String, action: () -> Unit) {
-            row.addView(glass(text, action).also { icon(it, text) }, LinearLayout.LayoutParams(-2, -2).apply {
-                setMargins(dp(4), dp(4), dp(4), dp(4))
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                tag = text
+                val circle = glassCircle("", 44, 14f) { action() }
+                    .also { icon(it, text, 11) }
+                circle.setOnLongClickListener { toast(text); true }
+                addView(circle, LinearLayout.LayoutParams(dp(44), dp(44)))
+                addView(TextView(this@PlayerActivity).apply {
+                    this.text = text
+                    textSize = 8f
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    setShadowLayer(4f, 0f, 1f, Color.BLACK)
+                    setOnClickListener { action() }
+                }, LinearLayout.LayoutParams(dp(56), -2))
+            }
+            val mine = railOrder.indexOf(text)
+            var at = row.childCount
+            for (i in 0 until row.childCount) {
+                val other = railOrder.indexOf(row.getChildAt(i).tag as? String ?: "")
+                if (other > mine) { at = i; break }
+            }
+            row.addView(item, at, LinearLayout.LayoutParams(-2, -2).apply {
+                setMargins(0, dp(2), 0, dp(2))
             })
         }
-        // Secondary actions live in one More menu (right glass sheet), so the
-        // bottom bar stays minimal: Quality/Audio/Subtitle/Aspect/PiP/Speed/More.
+        // Secondary actions live in one More menu (right glass sheet).
         val more = mutableListOf<Pair<String, () -> Unit>>()
         fun extra(text: String, action: () -> Unit) { more.add(text to action) }
         button("Quality") { pick(C.TRACK_TYPE_VIDEO, "Quality", "Auto") }
         button("Audio") { pick(C.TRACK_TYPE_AUDIO, "Audio", "Auto") }
         button("Subtitle") {
-            choose("Subtitles", listOf("Tracks in this stream", "Load .srt / .vtt file", "Search online",
-                "Translate to Bangla", "Show 0.5s earlier", "Show 0.5s later", "Off")) {
+            choose("Subtitles", listOf("Off", "Tracks in this stream", "Search online",
+                "Load from device (.srt / .vtt)", "Translate to Bangla",
+                "Translate to Japanese", "Shift 0.5s earlier", "Shift 0.5s later")) {
                 when (it) {
+                    0 -> {
+                        subs.clear()
+                        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                    }
                     // Clear external subs only when a track is really
                     // picked: cancelling the sheet used to lose them.
-                    0 -> pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") { subs.clear() }
-                    1 -> {
+                    1 -> pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") { subs.clear() }
+                    2 -> searchSubs()
+                    3 -> {
                         resumeAfterPick = p.isPlaying
                         try {
                             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -347,15 +406,10 @@ class PlayerActivity : Activity() {
                             toast("File বাছার app পাওয়া যায়নি")
                         }
                     }
-                    2 -> searchSubs()
-                    3 -> subs.translate()
-                    4 -> subs.shift(-500)
-                    5 -> subs.shift(500)
-                    else -> {
-                        subs.clear()
-                        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-                    }
+                    4 -> subs.translate("bn")
+                    5 -> subs.translate("ja")
+                    6 -> { subs.shift(-500); toast("Subtitle 0.5s earlier") }
+                    else -> { subs.shift(500); toast("Subtitle 0.5s later") }
                 }
             }
         }
@@ -401,12 +455,17 @@ class PlayerActivity : Activity() {
             setBackgroundColor(Color.argb(140, 0, 0, 0))
             visibility = View.GONE
         }
-        val scroll = HorizontalScrollView(this).apply { addView(row) }
-        // Glass top bar: back, channel name, then the buttons.
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(row, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL))
+            isVerticalScrollBarEnabled = false
+        }
+        // Title top-left with a glass back button (old player).
         val name = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 17f
             maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setShadowLayer(6f, 0f, 1f, Color.BLACK)
             setPadding(dp(12), 0, dp(12), 0)
             text = names.getOrNull(startIndex) ?: ""
         }
@@ -414,18 +473,107 @@ class PlayerActivity : Activity() {
         val head = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(glass("‹") { finish() })
-            addView(name)
+            addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        // Centre cluster: prev/next channel (queue only) flanking
+        // glass -10s/+10s around the big glass play/pause.
+        val centre = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            fun add(b: Button, size: Int, gap: Int) = addView(b,
+                LinearLayout.LayoutParams(dp(size), dp(size)).apply {
+                    setMargins(dp(gap), 0, dp(gap), 0)
+                })
+            prevButton = glassCircle("|◀", 44, 13f) {
+                if (p.hasPreviousMediaItem()) { p.seekToPreviousMediaItem(); p.play() }
+                showUi()
+            }.also { it.contentDescription = "Previous channel"; add(it, 44, 6) }
+            add(glassCircle("-10s", 52, 13f) { seekBy(-10_000L); showUi() }
+                .also { it.contentDescription = "Back 10 seconds" }, 52, 8)
+            playButton = glassCircle("❚❚", 72, 24f) { togglePlay() }
+                .also { it.contentDescription = "Play or pause"; add(it, 72, 8) }
+            add(glassCircle("+10s", 52, 13f) { seekBy(10_000L); showUi() }
+                .also { it.contentDescription = "Forward 10 seconds" }, 52, 8)
+            nextButton = glassCircle("▶|", 44, 13f) {
+                if (p.hasNextMediaItem()) { p.seekToNextMediaItem(); p.play() }
+                showUi()
+            }.also { it.contentDescription = "Next channel"; add(it, 44, 6) }
+        }
+        // Bottom glass panel: seekbar + current/duration, LIVE
+        // badge on live streams (seekbar only when a DVR window
+        // gives a real duration).
+        val times = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            text = "0:00 / 0:00"
+        }
+        timeLabel = times
+        val badge = TextView(this).apply {
+            text = "LIVE"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(Color.argb(220, 200, 30, 40))
+            }
+            visibility = View.GONE
+        }
+        liveBadge = badge
+        val seek = android.widget.SeekBar(this).apply {
+            max = 1000
+            if (Build.VERSION.SDK_INT >= 21) {
+                progressTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+                thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            }
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: android.widget.SeekBar, v: Int, user: Boolean) {
+                    if (user && p.duration > 0) {
+                        val at = p.duration * v / 1000
+                        times.text = "${fmtTime(at)} / ${fmtTime(p.duration)}"
+                    }
+                }
+                override fun onStartTrackingTouch(bar: android.widget.SeekBar) {
+                    scrubbing = true
+                    sleeper.removeCallbacks(hideUiRunnable)
+                }
+                override fun onStopTrackingTouch(bar: android.widget.SeekBar) {
+                    scrubbing = false
+                    if (p.duration > 1000L) {
+                        val at = (p.duration * bar.progress / 1000)
+                            .coerceIn(0L, p.duration - 1000L)
+                        p.seekTo(at)
+                    }
+                    showUi()
+                }
+            })
+        }
+        seekBar = seek
+        val bottom = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = sheet()
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(times)
+            addView(seek, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                setMargins(dp(10), 0, dp(10), 0)
+            })
+            addView(badge)
         }
         val top = FrameLayout(this).apply {
             addView(head, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
-                setMargins(dp(16), dp(10), dp(16), 0)
+                setMargins(dp(16), dp(10), dp(84), 0)
             })
-            scroll.isHorizontalScrollBarEnabled = false
-            addView(scroll, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-                setMargins(dp(24), 0, dp(24), dp(82))
+            addView(centre, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER).apply {
+                setMargins(0, 0, dp(56), 0)
+            })
+            addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+                setMargins(dp(16), 0, dp(84), dp(14))
+            })
+            addView(scroll, FrameLayout.LayoutParams(-2, -1,
+                Gravity.END or Gravity.CENTER_VERTICAL).apply {
+                setMargins(0, dp(8), dp(10), dp(8))
             })
         }
-        view.findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.visibility = View.GONE
         bar = top
         // While locked this layer takes every touch; only Unlock works.
         val shield = FrameLayout(this).apply {
@@ -438,8 +586,7 @@ class PlayerActivity : Activity() {
                 locked = false
                 refreshPipParams()
                 shield.visibility = View.GONE
-                view.useController = true
-                view.showController()
+                showUi()
             }
         }, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
@@ -485,14 +632,15 @@ class PlayerActivity : Activity() {
                 else Player.REPEAT_MODE_OFF
             toast(if (on) "Repeat on" else "Repeat off")
         }
-        extra("Lock") {
+        button("Lock") {
             locked = true
             refreshPipParams()
-            view.useController = false
+            sleeper.removeCallbacks(hideUiRunnable)
             top.visibility = View.GONE
+            uiVisible = false
             shield.visibility = View.VISIBLE
         }
-        extra("Info") { info() }
+        button("Info") { info() }
         button("More") { choose("More", more.map { it.first }) { more[it].second() } }
 
         val root = FrameLayout(this)
@@ -515,7 +663,7 @@ class PlayerActivity : Activity() {
             addView(LinearLayout(this@PlayerActivity).apply {
                 addView(glass("Try again") {
                     fallbackGen++; failures = 0
-                    errorBox?.visibility = View.GONE; p.prepare(); p.play()
+                    errorBox?.visibility = View.GONE; p.prepare(); p.play(); showUi()
                 })
                 addView(glass("Next channel") {
                     fallbackGen++; failures = 0
@@ -528,36 +676,34 @@ class PlayerActivity : Activity() {
         }
         errorBox = box
         errorText = message
+        spinner = android.widget.ProgressBar(this).apply {
+            visibility = View.GONE
+        }
+        root.addView(spinner, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER))
         root.addView(box, FrameLayout.LayoutParams(dp(360), -2, Gravity.CENTER))
         root.addView(shield)
         setContentView(root)
-        view.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener {
-            top.visibility = if (locked) View.GONE else it
-        })
-        // Single tap toggles the UI; double tap seeks -/+10 s showing no UI.
-        // Controller buttons/seekbar are children and still get their touches.
+        // Single tap toggles the glass UI; double tap seeks -/+10 s
+        // showing NO UI. Overlay children (rail/panel/cluster)
+        // still get their own touches first.
         val gestures = android.view.GestureDetector(this,
             object : android.view.GestureDetector.SimpleOnGestureListener() {
                 override fun onDown(e: android.view.MotionEvent) = true
                 override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean {
                     if (locked) return true
-                    if (view.isControllerFullyVisible) view.hideController()
-                    else view.showController()
+                    if (uiVisible) hideUi() else showUi()
                     return true
                 }
                 override fun onDoubleTap(e: android.view.MotionEvent): Boolean {
-                    if (locked || p.isCurrentMediaItemLive) return true
-                    val delta = if (e.x < view.width / 2f) -10_000L else 10_000L
-                    val target = (p.currentPosition + delta).coerceAtLeast(0L)
-                    // Clamp before the exact end: seeking to duration
-                    // ended the item and auto-advanced instead of
-                    // landing near the end the user asked for.
-                    p.seekTo(if (p.duration > 1000L) minOf(target, p.duration - 1000L) else target)
-                    view.hideController()
+                    if (locked) return true
+                    seekBy(if (e.x < view.width / 2f) -10_000L else 10_000L, quiet = true)
+                    hideUi()
                     return true
                 }
             })
         view.setOnTouchListener { _, event -> gestures.onTouchEvent(event) }
+        showUi()
+        sleeper.post(overlayTick)
         current = startIndex
         // JAVair live-sync start offset (46): bridge startSec -> startMs.
         var pendingStartMs = startPosMs
@@ -574,11 +720,15 @@ class PlayerActivity : Activity() {
                 // Play/pause icon in PiP + auto-enter eligibility
                 // (auto-enter only while actually playing).
                 refreshPipParams()
+                refreshOverlay()
+                // Paused UI stays up; playing UI auto-hides in 3.5 s.
+                if (isPlaying && uiVisible) scheduleHide()
                 if (!isPlaying) saveRestoreState()
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_BUFFERING && wasReady) stalls++
+                refreshOverlay()
                 if (playbackState == Player.STATE_READY) {
                     wasReady = true
                     failures = 0
@@ -630,6 +780,9 @@ class PlayerActivity : Activity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                totalFailures++
+                lastError = error.errorCodeName
+                refreshOverlay()
                 val http = (error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode
                 val why = when {
                     http != null -> "Server সাড়া দিয়েছে HTTP $http। লিংকটি বন্ধ বা অনুমতি নেই।"
@@ -695,6 +848,7 @@ class PlayerActivity : Activity() {
                 if (p.currentMediaItemIndex != startIndex) pendingStartMs = 0L
                 subs.clear()
                 errorBox?.visibility = View.GONE
+                refreshOverlay()
                 stalls = 0
                 wasReady = false
                 val now = p.currentMediaItemIndex
@@ -796,7 +950,7 @@ class PlayerActivity : Activity() {
     )
 
     /** Shows an icon instead of the word; the word stays for screen readers. */
-    private fun icon(button: Button, label: String) {
+    private fun icon(button: Button, label: String, padDp: Int = 13) {
         val data = icons[label] ?: return
         val path = android.graphics.Path()
         val parts = data.split(" ")
@@ -825,7 +979,7 @@ class PlayerActivity : Activity() {
         button.text = ""
         button.contentDescription = label
         button.setCompoundDrawables(drawable, null, null, null)
-        button.setPadding(dp(13), 0, dp(13), 0)
+        button.setPadding(dp(padDp), 0, dp(padDp), 0)
         if (Build.VERSION.SDK_INT >= 26) button.tooltipText = label
     }
 
@@ -845,6 +999,119 @@ class PlayerActivity : Activity() {
             setStroke(dp(1), Color.argb(120, 232, 236, 255))
         }
         setOnClickListener { action() }
+    }
+
+    /** Glass circle: translucent fill, bright white rim (old player). */
+    private fun glassCircle(label: String, sizeDp: Int, textSp: Float,
+                            action: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        textSize = textSp
+        setTextColor(Color.WHITE)
+        setShadowLayer(4f, 0f, 1f, Color.BLACK)
+        minWidth = 0
+        minimumWidth = 0
+        minHeight = 0
+        minimumHeight = 0
+        setPadding(0, 0, 0, 0)
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setSize(dp(sizeDp), dp(sizeDp))
+            setColor(Color.argb(64, 255, 255, 255))
+            setStroke(dp(1), Color.argb(170, 255, 255, 255))
+        }
+        setOnClickListener { action() }
+    }
+
+    private fun showUi() {
+        if (locked) return
+        bar?.visibility = View.VISIBLE
+        uiVisible = true
+        refreshOverlay()
+        scheduleHide()
+    }
+
+    private fun hideUi() {
+        sleeper.removeCallbacks(hideUiRunnable)
+        bar?.visibility = View.GONE
+        uiVisible = false
+    }
+
+    /** Auto-hide after 3.5 s, only while actually playing. */
+    private fun scheduleHide() {
+        sleeper.removeCallbacks(hideUiRunnable)
+        if (player?.isPlaying == true && !locked)
+            sleeper.postDelayed(hideUiRunnable, 3500L)
+    }
+
+    private fun togglePlay() {
+        val p = player ?: return
+        if (p.playbackState == Player.STATE_ENDED) {
+            // Replay from the start only if still at the end; a
+            // -10s seek back from the credits keeps its position.
+            if (p.duration <= 0L || p.currentPosition >= p.duration - 1000L)
+                p.seekTo(0L)
+            p.play()
+        } else if (p.playWhenReady) p.pause() else p.play()
+        refreshOverlay()
+        // Pausing keeps the UI up; resuming restarts the 3.5 s hide.
+        if (p.playWhenReady) scheduleHide()
+        else sleeper.removeCallbacks(hideUiRunnable)
+    }
+
+    /** +/-10 s, clamped before the exact end (seeking to duration
+     *  ended the item and auto-advanced instead of landing near
+     *  the end). Live without a DVR window cannot seek. */
+    private fun seekBy(delta: Long, quiet: Boolean = false) {
+        val p = player ?: return
+        if (p.isCurrentMediaItemLive && p.duration <= 0L) {
+            // Double-tap seek shows no UI at all, not even a toast.
+            if (!quiet) toast("Live stream-এ seek করা যায় না")
+            return
+        }
+        val target = (p.currentPosition + delta).coerceAtLeast(0L)
+        p.seekTo(if (p.duration > 1000L) minOf(target, p.duration - 1000L) else target)
+        refreshOverlay()
+    }
+
+    private fun fmtTime(ms: Long): String {
+        val total = (ms.coerceAtLeast(0L) / 1000L).toInt()
+        val h = total / 3600
+        val m = (total % 3600) / 60
+        val sec = total % 60
+        return if (h > 0) String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, sec)
+            else String.format(java.util.Locale.US, "%d:%02d", m, sec)
+    }
+
+    /** Keeps centre cluster, bottom panel and spinner truthful. */
+    private fun refreshOverlay() {
+        val p = player ?: return
+        // playWhenReady, not isPlaying: buffering-to-play still
+        // shows pause, and tapping it really pauses.
+        playButton?.text =
+            if (p.playWhenReady && p.playbackState != Player.STATE_ENDED) "❚❚" else "▶"
+        val queue = p.mediaItemCount > 1
+        prevButton?.visibility = if (queue) View.VISIBLE else View.GONE
+        nextButton?.visibility = if (queue) View.VISIBLE else View.GONE
+        prevButton?.alpha = if (p.hasPreviousMediaItem()) 1f else 0.35f
+        nextButton?.alpha = if (p.hasNextMediaItem()) 1f else 0.35f
+        spinner?.visibility =
+            if (p.playbackState == Player.STATE_BUFFERING) View.VISIBLE
+            else View.GONE
+        val live = p.isCurrentMediaItemLive
+        liveBadge?.visibility = if (live) View.VISIBLE else View.GONE
+        val dur = p.duration
+        seekBar?.isEnabled = dur > 0L
+        if (!scrubbing) {
+            seekBar?.progress =
+                if (dur > 0L) (p.currentPosition.coerceIn(0L, dur) * 1000L / dur).toInt()
+                else 0
+            timeLabel?.text = when {
+                dur > 0L -> "${fmtTime(p.currentPosition)} / ${fmtTime(dur)}"
+                live -> "LIVE"
+                else -> "${fmtTime(p.currentPosition)} / --:--"
+            }
+        }
     }
 
     private fun applyRatio(size: VideoSize) {
@@ -926,13 +1193,49 @@ class PlayerActivity : Activity() {
         return dialog
     }
 
-    private fun choose(title: String, labels: List<String>, selected: Int = -1, header: View? = null, picked: (Int) -> Unit) {
+    private fun choose(title: String, labels: List<String>, selected: Int = -1,
+                       header: View? = null, searchable: Boolean = false,
+                       picked: (Int) -> Unit) {
         side(title) { list, dialog ->
             header?.let { list.addView(it) }
-            labels.forEachIndexed { i, value ->
-                list.addView(glass(if (i == selected) "✓  $value" else value) { dialog.dismiss(); picked(i) },
-                    LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(3), 0, dp(3)) })
+            val rows = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
             }
+            fun fill(filter: String) {
+                rows.removeAllViews()
+                labels.forEachIndexed { i, value ->
+                    if (filter.isNotEmpty() &&
+                        !value.contains(filter, ignoreCase = true)) return@forEachIndexed
+                    rows.addView(glass(if (i == selected) "✓  $value" else value) {
+                        dialog.dismiss(); showUi(); picked(i)
+                    }, LinearLayout.LayoutParams(-1, -2).apply {
+                        setMargins(0, dp(3), 0, dp(3))
+                    })
+                }
+                if (rows.childCount == 0) rows.addView(label("No match", 13f))
+            }
+            // Long Audio/Subtitle language lists get a search header;
+            // filtering keeps the original row indices, so the
+            // picked track is the one the user actually tapped.
+            if (searchable && labels.size > 7) {
+                list.addView(android.widget.EditText(this).apply {
+                    hint = "Search language / track"
+                    setSingleLine()
+                    setTextColor(Color.WHITE)
+                    setHintTextColor(Color.argb(160, 255, 255, 255))
+                    addTextChangedListener(object : android.text.TextWatcher {
+                        override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
+                        override fun onTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {
+                            fill(c?.toString()?.trim() ?: "")
+                        }
+                        override fun afterTextChanged(c: android.text.Editable?) {}
+                    })
+                }, LinearLayout.LayoutParams(-1, -2).apply {
+                    setMargins(0, 0, 0, dp(6))
+                })
+            }
+            list.addView(rows)
+            fill("")
         }
     }
 
@@ -968,7 +1271,22 @@ class PlayerActivity : Activity() {
                     "Frame rate: " + if (v != null && v.frameRate > 0) "${v.frameRate} fps" else none,
                     "Bitrate: " + if (v != null && v.bitrate > 0) "${v.bitrate / 1000} kbps" else none,
                     "Video codec: " + (v?.codecs ?: none),
-                    "Audio codec: " + (a?.codecs ?: none)).joinToString("\n")
+                    "Audio codec: " + (a?.codecs ?: none),
+                    "",
+                    "Engine log",
+                    "State: " + when (p.playbackState) {
+                        Player.STATE_BUFFERING -> "Buffering"
+                        Player.STATE_READY -> if (p.isPlaying) "Playing" else "Paused"
+                        Player.STATE_ENDED -> "Ended"
+                        else -> "Idle"
+                    } + if (p.isCurrentMediaItemLive) " · LIVE" else "",
+                    "Position: " + fmtTime(p.currentPosition) +
+                        if (p.duration > 0) " / " + fmtTime(p.duration) else "",
+                    "Speed: ${p.playbackParameters.speed}x",
+                    "Source: ${p.currentMediaItemIndex + 1}/${p.mediaItemCount}",
+                    "Stalls this source: $stalls",
+                    "Source failures (all): $totalFailures",
+                    "Last error: " + lastError.ifEmpty { "none" }).joinToString("\n")
                 body.postDelayed(this, 1000)
             }
         }
@@ -1154,7 +1472,8 @@ class PlayerActivity : Activity() {
         // instead of falsely showing Auto.
         if (selected == 0 && (type == C.TRACK_TYPE_TEXT || current.isNotEmpty()))
             selected = playing.indexOfFirst { it } + 1
-        choose(title, labels, selected) { n ->
+        choose(title, labels, selected, null,
+            searchable = type != C.TRACK_TYPE_VIDEO) { n ->
             // Sheet left open across an auto-next/manual switch:
             // the captured track groups belong to the old item;
             // applying them would clear/override the new item.
@@ -1174,9 +1493,13 @@ class PlayerActivity : Activity() {
 
     override fun onPictureInPictureModeChanged(inPip: Boolean, config: Configuration) {
         super.onPictureInPictureModeChanged(inPip, config)
-        playerView?.useController = !inPip
-        bar?.visibility = if (inPip || locked) View.GONE
-            else if (playerView?.isControllerFullyVisible == true) View.VISIBLE else View.GONE
+        // Default controller stays off in and out of PiP; the
+        // glass overlay hides in the PiP window and returns after.
+        playerView?.useController = false
+        if (inPip || locked) {
+            bar?.visibility = View.GONE
+            uiVisible = false
+        } else showUi()
     }
 
     @Suppress("DEPRECATION")
@@ -1692,8 +2015,9 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
     @Volatile private var generation = 0
     @Volatile private var translating = false
     @Volatile private var translated = false
-    // Indices already Bangla: a mid-film failure then retry must not
-    // re-send (and re-translate) the Bangla lines as if they were source.
+    @Volatile private var translatedTarget = "" // "bn" / "ja"
+    // Indices already translated: a mid-film failure then retry must
+    // not re-send (and re-translate) those lines as if they were source.
     private val translatedIdx: MutableSet<Int> =
         java.util.Collections.synchronizedSet(mutableSetOf())
     private val handler = Handler(Looper.getMainLooper())
@@ -1745,8 +2069,6 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
             return
         }
         clear()
-        translated = false
-        translatedIdx.clear()
         lines = parsed
         player()?.let {
             it.trackSelectionParameters = it.trackSelectionParameters.buildUpon()
@@ -1766,31 +2088,43 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
             view()?.subtitleView?.setCues(emptyList())
         } catch (e: Exception) { }
         lines = emptyList()
+        translated = false
+        translatedTarget = ""
         translatedIdx.clear()
         offset = 0
         shown = null
     }
 
     /**
-     * AI Bangla subtitle translation (part 39). Worker-only, no key in app.
+     * AI subtitle translation (part 39): Bangla ("bn", spoken-common
+     * + glossary) and Japanese ("ja", natural) share this path.
+     * Worker-only, no key in app.
      * Worker contract (full spec: reports/WORKER-SPECS-C.md):
-     *   POST /subtr {"lines":[<=40 strings],"target":"bn",
-     *                "style":"spoken-common","glossary":1}
-     *        -> 200 {"lines":[same count, same order, Bangla]}
+     *   POST /subtr {"lines":[<=40 strings],"target":"bn"|"ja",
+     *                "style":"spoken-common"|"natural","glossary":1|0}
+     *        -> 200 {"lines":[same count, same order, translated]}
      *   Errors: 400 bad shape, 429 rate limited, 502 model failed.
      * The Worker must preserve count/order and return "" for "" input;
      * the client rejects a mismatched count instead of shifting lines.
      * Sends 40 lines at a time, starting from what is playing now, then
      * wraps to the beginning. Repeated lines come from an in-memory cache.
      */
-    fun translate() {
+    fun translate(target: String = "bn") {
+        val name = if (target == "ja") "Japanese" else "Bangla"
         if (translating) {
             toast("Translation চলছে…")
             return
         }
-        if (translated) {
-            // Second tap re-translated the Bangla lines themselves.
-            toast("Bangla subtitle আগেই তৈরি")
+        if (translated && translatedTarget == target) {
+            // Second tap re-translated the translated lines themselves.
+            toast("$name subtitle আগেই তৈরি")
+            return
+        }
+        if (translatedIdx.isNotEmpty() && translatedTarget.isNotEmpty() &&
+            translatedTarget != target) {
+            // Source lines are already partly translated; translating
+            // them again into another language would garble them.
+            toast("আগে subtitle আবার load করুন, তারপর $name করুন", long = true)
             return
         }
         if (lines.isEmpty()) {
@@ -1802,6 +2136,7 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
         val now = (player()?.currentPosition ?: 0) - offset
         val start = all.indexOfFirst { it.to >= now }.coerceAtLeast(0)
         val source = all.map { it.text }
+        translatedTarget = target
         translating = true
         toast("Translating…")
         kotlin.concurrent.thread {
@@ -1844,9 +2179,9 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
                     try {
                         val body = JSONObject()
                             .put("lines", JSONArray(todo.map { source[it] }))
-                            .put("target", "bn")
-                            .put("style", "spoken-common")
-                            .put("glossary", 1)
+                            .put("target", target)
+                            .put("style", if (target == "bn") "spoken-common" else "natural")
+                            .put("glossary", if (target == "bn") 1 else 0)
                         val got = JSONObject(String(http(
                             "https://onair-ai.tausif01729.workers.dev/subtr",
                             body = body.toString()))).getJSONArray("lines")
@@ -1865,7 +2200,7 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
                     screen.runOnUiThread {
                         if (run == generation) toast(
                             if (failure?.message?.contains("HTTP 404") == true)
-                                "Bangla subtitle Worker route এখনো live হয়নি — original subtitle-ই রইল"
+                                "$name subtitle Worker route এখনো live হয়নি — original subtitle-ই রইল"
                             else
                                 "Translation থেমে গেল: ${failure?.message}",
                             long = true)
@@ -1890,14 +2225,14 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
                 screen.runOnUiThread {
                     if (run == generation) {
                         batch.forEach { n ->
-                            // Blank Bangla for a non-blank line would
+                            // Blank translation for a non-blank line would
                             // blank the cue; keep the original instead.
                             cache[source[n]]?.takeIf { it.isNotBlank() }
                                 ?.let { all[n].text = it }
                         }
                         if (pct >= (quarterShown + 1) * 25 && pct < 100) {
                             quarterShown = pct / 25
-                            toast("Bangla subtitle $pct%")
+                            toast("$name subtitle $pct%")
                         }
                     }
                 }
@@ -1908,8 +2243,8 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
             }
             screen.runOnUiThread {
                 if (run == generation) toast(
-                    if (done >= all.size) "Bangla subtitle তৈরি ($done lines)"
-                    else "Bangla subtitle $done/${all.size} lines" +
+                    if (done >= all.size) "$name subtitle তৈরি ($done lines)"
+                    else "$name subtitle $done/${all.size} lines" +
                         if (skipped > 0) " ($skipped বড় line বাদ)" else "",
                     long = true)
             }

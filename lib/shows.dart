@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'bridge.dart';
 import 'show.dart';
 import 'show_fetch.dart';
 import 'theme.dart';
@@ -17,7 +20,11 @@ const _tiers = <(String, double, Color)>[
   ('Worst', 0, Color(0xFFA3A3B2)),
 ];
 
-/// Read-only view of Firestore "ownerShows". Nothing is written, so saved data is safe.
+/// My Shows: Firestore "ownerShows" when Firebase is configured,
+/// otherwise fully local (phone prefs). The phone build has no
+/// google-services config yet, so the native 'shows' call errors;
+/// that must never be a black login-error page — local data shows
+/// and saves on the phone, and merges up once Firebase works.
 class ShowsScreen extends StatefulWidget {
   const ShowsScreen({super.key});
   @override
@@ -26,7 +33,7 @@ class ShowsScreen extends StatefulWidget {
 
 class _ShowsState extends State<ShowsScreen> {
   List<Map>? all;
-  String? error;
+  bool offline = false; // native/Firebase unavailable: local mode
   String query = '';
   String view = 'list';
   String filter = 'all';
@@ -39,36 +46,113 @@ class _ShowsState extends State<ShowsScreen> {
 
   int _loadGen = 0;
 
+  static List<Map> _sorted(List<Map> list) {
+    // Rated first (highest, 10+ above 10), then the rest in your own order.
+    double score(Map m) =>
+        m['r'] is num ? (m['r'] as num) + (m['p'] == true ? .001 : 0) : -1;
+    num order(Map m) => m['o'] is num ? m['o'] as num : 0;
+    return list
+      ..sort((a, b) {
+        final c = score(b).compareTo(score(a));
+        return c != 0 ? c : order(a).compareTo(order(b));
+      });
+  }
+
+  static Map _clean(Map m) => Map.of(m)
+    ..removeWhere(
+        (k, v) => k == 'r' && v is num && (!v.isFinite || v < 0));
+
+  Future<List<Map>> _local() async {
+    try {
+      final raw = await getPref('myShowsLocal');
+      if (raw == null) return [];
+      return [
+        for (final m in jsonDecode(raw) as List)
+          if (m is Map && m['id'] != null) _clean(m)
+      ];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<Set<String>> _tombstones() async {
+    try {
+      return {
+        for (final e in jsonDecode(await getPref('myShowsDeleted') ?? '[]')
+            as List)
+          '$e'
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> _persist(List<Map> list) => setPref(
+      'myShowsLocal',
+      jsonEncode([
+        for (final m in list)
+          {
+            for (final e in m.entries)
+              if (e.value is num || e.value is String || e.value is bool)
+                '${e.key}': e.value
+          }
+      ]));
+
   Future<void> _load() async {
     if (!mounted) return;
     // Overlapping loads (two saves in a row): only the newest may
     // publish, or the slower older list overwrites the fresh one.
     final gen = ++_loadGen;
-    setState(() => error = null);
+    // Local first: the list renders instantly, login or not.
+    final local = await _local();
+    final gone = await _tombstones();
+    if (mounted && gen == _loadGen && all == null) {
+      setState(() => all = _sorted(local));
+    }
     try {
       final r = await const MethodChannel('onair').invokeListMethod<Map>('shows');
       // Copy + sanitize: a NaN/Infinity/negative rating from
       // Firestore poisoned the sort, the average and the tiers,
       // and 'r': -1 is how a cleared rating is stored (merge-save
       // cannot delete a field), so it must read back as unrated.
-      final list = <Map>[
+      final remote = <Map>[
         for (final m in r ?? <Map>[])
-          Map.of(m)
-            ..removeWhere((k, v) =>
-                k == 'r' && v is num && (!v.isFinite || v < 0)),
+          if (!gone.contains('${m['id']}')) _clean(m)
       ];
-      // Rated first (highest, 10+ above 10), then the rest in your own order.
-      double score(Map m) =>
-          m['r'] is num ? (m['r'] as num) + (m['p'] == true ? .001 : 0) : -1;
-      num order(Map m) => m['o'] is num ? m['o'] as num : 0;
-      list.sort((a, b) {
-        final c = score(b).compareTo(score(a));
-        return c != 0 ? c : order(a).compareTo(order(b));
-      });
-      if (mounted && gen == _loadGen) setState(() => all = list);
-    } catch (e) {
+      // Merge: phone-only shows (added while Firebase was off)
+      // survive and are pushed up; for the same id the newer
+      // edit ('u') wins.
+      final byId = {for (final m in remote) '${m['id']}': m};
+      for (final m in local) {
+        final id = '${m['id']}';
+        final cur = byId[id];
+        if (cur == null) {
+          byId[id] = m;
+          const MethodChannel('onair')
+              .invokeMethod('showSave', m)
+              .catchError((Object _) => null);
+        } else if ((m['u'] is num ? m['u'] as num : 0) >
+            (cur['u'] is num ? cur['u'] as num : 0)) {
+          byId[id] = {...cur, ...m};
+        }
+      }
+      final list = _sorted(byId.values.toList());
+      if (gen == _loadGen) await _persist(list);
       if (mounted && gen == _loadGen) {
-        setState(() => error = 'My Shows আনা গেল না। Owner account-এ login ও internet দেখুন।');
+        setState(() {
+          all = list;
+          offline = false;
+        });
+      }
+    } catch (e) {
+      // No Firebase config / no login / no internet: keep the
+      // local list (possibly empty) and say so — never a dead
+      // black error page.
+      if (mounted && gen == _loadGen) {
+        setState(() {
+          all = _sorted(local);
+          offline = true;
+        });
       }
     }
   }
@@ -119,10 +203,7 @@ class _ShowsState extends State<ShowsScreen> {
       appBar: AppBar(title: const Text('My Shows'), actions: [
         IconButton(icon: const Icon(Icons.add), onPressed: () => _edit()),
       ]),
-      body: error != null
-          ? Center(
-              child: TextButton(onPressed: _load, child: Text('$error\nRetry')))
-          : list == null
+      body: list == null
               ? const Center(child: CircularProgressIndicator())
               : Column(children: [
                   Padding(
@@ -160,8 +241,56 @@ class _ShowsState extends State<ShowsScreen> {
                     padding: const EdgeInsets.all(8),
                     child: Text('${list.length} shows · $rated rated'),
                   ),
+                  if (offline)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+                      child: Glass(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 14, vertical: 10),
+                        child: Row(children: [
+                          const Icon(Icons.phone_android, size: 18),
+                          const SizedBox(width: 8),
+                          const Expanded(
+                              child: Text(
+                                  'Login ছাড়াই phone-এ save হচ্ছে। '
+                                  'Firebase চালু হলে sync হবে।',
+                                  style: TextStyle(fontSize: 13))),
+                          TextButton(
+                              onPressed: _load, child: const Text('Retry')),
+                        ]),
+                      ),
+                    ),
                   Expanded(
-                    child: view == 'tier'
+                    child: list.isEmpty
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Glass(
+                                child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.movie_outlined,
+                                          size: 44),
+                                      const SizedBox(height: 10),
+                                      const Text('এখনো কোনো show নেই',
+                                          style: TextStyle(
+                                              fontSize: 17,
+                                              fontWeight: FontWeight.w700)),
+                                      const SizedBox(height: 6),
+                                      const Text(
+                                          'নিজের দেখা show যোগ করুন, rating দিন — '
+                                          'List, Tiers আর Stats এখানেই দেখাবে।',
+                                          textAlign: TextAlign.center),
+                                      const SizedBox(height: 14),
+                                      FilledButton.icon(
+                                          onPressed: () => _edit(),
+                                          icon: const Icon(Icons.add),
+                                          label: const Text('Add show')),
+                                    ]),
+                              ),
+                            ),
+                          )
+                        : view == 'tier'
                         ? _tierView(shown)
                         : view == 'stats'
                             ? _statsView(list)
@@ -227,15 +356,30 @@ class _ShowsState extends State<ShowsScreen> {
   }
 
   Future<void> _write(String method, Map m) async {
-    try {
-      await const MethodChannel('onair').invokeMethod(method, m);
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('Save হলো না')));
+    // Local first: the change is visible and saved on the phone
+    // even with no login/Firebase; native sync is best-effort.
+    final list = [for (final e in all ?? <Map>[]) Map.of(e)];
+    if (method == 'showDelete') {
+      list.removeWhere((e) => '${e['id']}' == '${m['id']}');
+      final gone = await _tombstones()..add('${m['id']}');
+      await setPref('myShowsDeleted', jsonEncode(gone.toList()));
+    } else {
+      final i = list.indexWhere((e) => '${e['id']}' == '${m['id']}');
+      if (i < 0) {
+        list.add(_clean(Map.of(m)));
+      } else {
+        list[i] = _clean({...list[i], ...m});
       }
     }
-    if (mounted) await _load();
+    final sorted = _sorted(list);
+    await _persist(sorted);
+    if (mounted) setState(() => all = sorted);
+    try {
+      await const MethodChannel('onair').invokeMethod(method, m);
+      if (offline && mounted) setState(() => offline = false);
+    } catch (e) {
+      if (mounted && !offline) setState(() => offline = true);
+    }
   }
 
   bool _editing = false;
