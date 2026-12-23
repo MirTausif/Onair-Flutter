@@ -202,6 +202,51 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(opened)
                     }
+                    "openApp" -> {
+                        // Cast social links (old openApp): open the
+                        // phone's own social app directly, pinned by
+                        // package, so Instagram/X/Facebook/TikTok/
+                        // YouTube/IMDb profiles do not land in Chrome
+                        // first. Browser only when that app is absent.
+                        val link = try {
+                            android.net.Uri.parse(call.argument<String>("value") ?: "")
+                        } catch (e: Exception) { null }
+                        var opened = false
+                        if (link != null &&
+                            (link.scheme == "https" || link.scheme == "http") &&
+                            !link.host.isNullOrEmpty()) {
+                            val host = (link.host ?: "").lowercase()
+                                .removePrefix("www.").removePrefix("m.")
+                            val pkg = when (host) {
+                                "instagram.com" -> "com.instagram.android"
+                                "twitter.com", "x.com" -> "com.twitter.android"
+                                "facebook.com", "fb.com" -> "com.facebook.katana"
+                                "tiktok.com" -> "com.zhiliaoapp.musically"
+                                "youtube.com", "youtu.be" ->
+                                    "com.google.android.youtube"
+                                "imdb.com" -> "com.imdb.mobile"
+                                else -> null
+                            }
+                            if (pkg != null) {
+                                try {
+                                    startActivity(Intent(Intent.ACTION_VIEW, link)
+                                        .setPackage(pkg)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                    opened = true
+                                } catch (e: Exception) {
+                                    // App not installed: browser below.
+                                }
+                            }
+                            if (!opened) {
+                                try {
+                                    startActivity(Intent(Intent.ACTION_VIEW, link)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                    opened = true
+                                } catch (e: Exception) { /* no browser app */ }
+                            }
+                        }
+                        result.success(opened)
+                    }
                     "netType" -> result.success(netType())
                     "storage" -> Thread {
                         val total = try {

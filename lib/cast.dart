@@ -6,7 +6,7 @@ import 'package:flutter/material.dart';
 import 'adult.dart' show ActressProfileScreen;
 import 'adult_fetch.dart' show StarItem, fetchStars;
 import 'bridge.dart'
-    show adminVerified, getPref, openExternalChrome, setPref;
+    show adminVerified, getPref, openSocialApp, setPref;
 import 'show.dart' show ShowDetail;
 import 'show_fetch.dart' show ShowCatalogue, ShowItem, showCleanKey, tmdbViaWorker;
 import 'theme.dart';
@@ -88,15 +88,8 @@ class _CastHeader extends StatelessWidget {
     final p = MediaQuery.paddingOf(context);
     return Container(
       padding: EdgeInsets.fromLTRB(14, p.top + 12, 14, 12),
-      decoration: BoxDecoration(
-        color: Theme.of(context).scaffoldBackgroundColor.withValues(alpha: .92),
-        border: Border(
-            bottom: BorderSide(
-                color: Theme.of(context)
-                    .colorScheme
-                    .onSurface
-                    .withValues(alpha: .08))),
-      ),
+      // Old .nc-h: solid page background, no divider line.
+      color: Theme.of(context).scaffoldBackgroundColor,
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
           if (onBack != null) ...[
@@ -1067,24 +1060,41 @@ class _PersonPageState extends State<_PersonPage> {
 
   Widget _infoGrid(List<(String, String, bool)> rows) {
     final c = Theme.of(context).colorScheme;
-    return Wrap(spacing: 8, runSpacing: 8, children: [
-      for (final (label, value, wide) in rows)
-        SizedBox(
-          width: wide
-              ? double.infinity
-              : (MediaQuery.sizeOf(context).width - 16 * 2 - 8) / 2,
-          child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(label,
-                    style: TextStyle(
-                        fontSize: 11, color: c.onSurfaceVariant)),
-                const SizedBox(height: 2),
-                Text(value,
-                    style: const TextStyle(fontWeight: FontWeight.w700)),
-              ]),
-        ),
-    ]);
+    // Old .sp-g: soft filled cards (rgba white .07, radius 12,
+    // padding 8x11, label 10.5 muted, value 13 semibold), not
+    // plain text and not heavy glass.
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: Wrap(spacing: 8, runSpacing: 8, children: [
+        for (final (label, value, wide) in rows)
+          SizedBox(
+            width: wide
+                ? double.infinity
+                : (MediaQuery.sizeOf(context).width - 16 * 2 - 4 - 8) / 2,
+            child: Container(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+              decoration: BoxDecoration(
+                color: c.onSurface.withValues(alpha: .07),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(label,
+                        style: TextStyle(
+                            fontSize: 10.5,
+                            color:
+                                c.onSurface.withValues(alpha: .6))),
+                    const SizedBox(height: 2),
+                    Text(value,
+                        style: const TextStyle(
+                            fontSize: 13, fontWeight: FontWeight.w600)),
+                  ]),
+            ),
+          ),
+      ]),
+    );
   }
 
   @override
@@ -1165,11 +1175,11 @@ class _PersonPageState extends State<_PersonPage> {
               ? Center(child: Text(tr('Loading…')))
               : ListView(
                   physics: const BouncingScrollPhysics(),
-                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 40),
+                  padding: const EdgeInsets.fromLTRB(14, 6, 14, 40),
                   children: [
                     Row(children: [
                       CircleAvatar(
-                        radius: 42,
+                        radius: 48,
                         backgroundImage:
                             photo is String && photo.isNotEmpty
                                 ? NetworkImage(
@@ -1185,7 +1195,7 @@ class _PersonPageState extends State<_PersonPage> {
                                     fontSize: 30,
                                     fontWeight: FontWeight.w800)),
                       ),
-                      const SizedBox(width: 14),
+                      const SizedBox(width: 16),
                       Expanded(
                         child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1195,9 +1205,14 @@ class _PersonPageState extends State<_PersonPage> {
                                       fontSize: 20,
                                       fontWeight: FontWeight.w800)),
                               if (alsoText.isNotEmpty)
-                                Text(alsoText,
-                                    style: TextStyle(
-                                        color: c.onSurfaceVariant)),
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 8),
+                                  child: Text(alsoText,
+                                      style: TextStyle(
+                                          fontSize: 12,
+                                          height: 1.4,
+                                          color: c.onSurfaceVariant)),
+                                ),
                             ]),
                       ),
                     ]),
@@ -1209,11 +1224,11 @@ class _PersonPageState extends State<_PersonPage> {
                             radius: 14,
                             padding: EdgeInsets.zero,
                             semanticLabel: label,
-                            // Direct external (old target=_blank):
-                            // phone browser / social app, never the
-                            // in-app WebView.
+                            // Direct in the phone's own social app
+                            // (old openApp, package-pinned): never
+                            // Chrome-first, never the in-app WebView.
                             onTap: () async {
-                              final ok = await openExternalChrome(url);
+                              final ok = await openSocialApp(url);
                               if (!ok && context.mounted) {
                                 ScaffoldMessenger.of(context)
                                     .showSnackBar(SnackBar(
@@ -1261,26 +1276,10 @@ class _PersonPageState extends State<_PersonPage> {
                     if (bio.isNotEmpty) ...[
                       const SizedBox(height: 8),
                       // Collapsible, open by default (old <details open>).
-                      ExpansionTile(
-                        initiallyExpanded: true,
-                        tilePadding: EdgeInsets.zero,
-                        childrenPadding: EdgeInsets.zero,
-                        shape: const Border(),
-                        collapsedShape: const Border(),
-                        title: Text(tr('Biography'),
-                            style: const TextStyle(
-                                fontSize: 16, fontWeight: FontWeight.w600)),
-                        children: [
-                          Align(
-                            alignment: Alignment.centerLeft,
-                            child: Text(bio,
-                                style: TextStyle(
-                                    fontSize: 13,
-                                    height: 1.55,
-                                    color: c.onSurfaceVariant)),
-                          ),
-                        ],
-                      ),
+                      // Old <details open><summary>: the triangle
+                      // sits LEFT of "Biography" (▼ open / ▶ closed),
+                      // 16px semibold, bio 13px/1.55 below.
+                      _BioDetails(bio: bio),
                     ],
                     if (_knownFor().isNotEmpty) ...[
                       const SizedBox(height: 20),
@@ -1348,6 +1347,43 @@ class _PersonPageState extends State<_PersonPage> {
                   ],
                 ),
         ),
+      ]),
+    );
+  }
+}
+
+/// Old <details open> biography: ▼/▶ marker left of the title.
+class _BioDetails extends StatefulWidget {
+  const _BioDetails({required this.bio});
+  final String bio;
+  @override
+  State<_BioDetails> createState() => _BioDetailsState();
+}
+
+class _BioDetailsState extends State<_BioDetails> {
+  bool _open = true;
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(2, 0, 2, 14),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        InkWell(
+          onTap: () => setState(() => _open = !_open),
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(children: [
+              Text(_open ? '▼' : '▶',
+                  style: const TextStyle(fontSize: 12)),
+              const SizedBox(width: 6),
+              Text(tr('Biography'),
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.w600)),
+            ]),
+          ),
+        ),
+        if (_open)
+          Text(widget.bio,
+              style: const TextStyle(fontSize: 13, height: 1.55)),
       ]),
     );
   }

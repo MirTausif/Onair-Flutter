@@ -226,6 +226,30 @@ Future<bool> openExternalChrome(String url) async {
   }
 }
 
+/// Opens a Cast social profile in the phone's own app directly
+/// (old openApp): Instagram/X/Facebook/TikTok/YouTube/IMDb are
+/// package-pinned native-side, browser only if that app is absent.
+/// Never Chrome-first and never the in-app WebView.
+Future<bool> openSocialApp(String url) async {
+  if (url.length > 8192 || !_isWebUrl(url)) return false;
+  try {
+    return await _ch.invokeMethod<bool>('openApp', {'value': url}) ??
+        false;
+  } on MissingPluginException {
+    // Older native build without openApp: plain external ACTION_VIEW
+    // still lets Android pick the social app over the browser.
+    try {
+      return await _ch.invokeMethod<bool>('openLink', {'value': url}) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  } catch (e) {
+    debugPrint('openSocialApp failed: $e');
+    return false;
+  }
+}
+
 /// Opens the native player; next/previous move through this list.
 /// [referer] is the page the chosen stream came from (referer-gated
 /// HLS/CDN checks need it on the stream host, which is usually a
