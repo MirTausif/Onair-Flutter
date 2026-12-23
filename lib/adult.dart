@@ -3048,6 +3048,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   Future<void>? _resolveFuture;
   final Set<String> _verifyOpened = <String>{};
   String _note = '';
+  final Set<String> _selTags = <String>{};
 
   @override
   void initState() {
@@ -3144,7 +3145,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           });
         _note = _servers.any((AdultServer s) => s.status == 2)
             ? ''
-            : 'No stream proven yet — yellow may still play, Verify blocked sites.';
+            : tr('No stream proven yet — yellow may still play, Verify blocked sites.');
       });
     } catch (e) {
       debugPrint('detail resolve failed: $e');
@@ -3159,69 +3160,6 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       _pendingSources = <JavSource>[];
       await _resolveSources(next);
     }
-  }
-
-  /// Actress / studio / tags from evidence only: actress = the
-  /// catalogue title tail, studio = code prefix, tags = genre words
-  /// actually present in the title (never invented). Every chip is
-  /// a real search/profile, no dead controls.
-  List<Widget> _metaChips(BuildContext context, JavItem item) {
-    final String actress = actressOfTitle(item.title);
-    final String studio = item.code.contains('-') ? item.prefix : '';
-    const List<String> genreWords = <String>[
-      'Uncensored', 'Creampie', 'Blowjob', 'Big Tits', 'Schoolgirl',
-      'Uniform', 'Cosplay', 'Nurse', 'Teacher', 'Office', 'Married',
-      'Milf', 'Mature', 'Squirting', 'Facial', 'Bukkake', 'Threesome',
-      'Lesbian', 'Massage', 'Outdoor', 'Public', 'Bondage', 'Anal',
-      'Deepthroat', 'Handjob', 'Footjob', 'Titjob', 'Cowgirl',
-      'Doggy', 'POV', 'VR', '4K', 'Decensored', 'Leaked',
-    ];
-    final String low = item.title.toLowerCase();
-    final List<String> tags = <String>[
-      for (final String g in genreWords)
-        if (low.contains(g.toLowerCase())) g,
-    ].take(8).toList();
-    if (actress.isEmpty && studio.isEmpty && tags.isEmpty) {
-      return const <Widget>[];
-    }
-    void push(Widget w) =>
-        pushOnce(context, MaterialPageRoute<void>(builder: (_) => w));
-    return <Widget>[
-      const SizedBox(height: 10),
-      if (actress.isNotEmpty || studio.isNotEmpty)
-        Wrap(spacing: 8, runSpacing: 8, children: <Widget>[
-          if (actress.isNotEmpty)
-            ActionChip(
-              avatar: const Icon(Icons.person, size: 16),
-              label: Text(actress),
-              onPressed: () => push(ActressProfileScreen(name: actress)),
-            ),
-          if (studio.isNotEmpty)
-            ActionChip(
-              avatar: const Icon(Icons.business, size: 16),
-              label: Text(studio),
-              onPressed: () => push(StudioVideosScreen(prefix: studio)),
-            ),
-          if (item.durationSec > 0)
-            Chip(
-              avatar: const Icon(Icons.timer_outlined, size: 16),
-              label: Text('${item.durationSec ~/ 60} min'),
-            ),
-        ]),
-      if (tags.isNotEmpty) ...<Widget>[
-        const SizedBox(height: 10),
-        const Text('Tags',
-            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
-        const SizedBox(height: 6),
-        Wrap(spacing: 8, runSpacing: 8, children: <Widget>[
-          for (final String t in tags)
-            ActionChip(
-              label: Text(t),
-              onPressed: () => push(JavHubScreen(initialQuery: t)),
-            ),
-        ]),
-      ],
-    ];
   }
 
   Future<void> _playServer(AdultServer server) async {
@@ -3334,164 +3272,481 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     }
   }
 
+  /// Tags from evidence only: genre words actually present in the
+  /// title (never invented). Multi-select + Search, old style.
+  List<String> _tagsOf(JavItem item) {
+    const List<String> genreWords = <String>[
+      'Uncensored', 'Creampie', 'Blowjob', 'Big Tits', 'Schoolgirl',
+      'Uniform', 'Cosplay', 'Nurse', 'Teacher', 'Office', 'Married',
+      'Milf', 'Mature', 'Squirting', 'Facial', 'Bukkake', 'Threesome',
+      'Lesbian', 'Massage', 'Outdoor', 'Public', 'Bondage', 'Anal',
+      'Deepthroat', 'Handjob', 'Footjob', 'Titjob', 'Cowgirl',
+      'Doggy', 'POV', 'VR', '4K', 'Decensored', 'Leaked',
+    ];
+    final String low = item.title.toLowerCase();
+    return <String>[
+      for (final String g in genreWords)
+        if (low.contains(g.toLowerCase())) g,
+    ].take(12).toList();
+  }
+
+  Widget _siteIcon(String url, String name) {
+    final String host = Uri.tryParse(url)?.host ?? '';
+    Widget letter() => Container(
+          width: 38,
+          height: 38,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+              color: Theme.of(context)
+                  .colorScheme
+                  .onSurface
+                  .withValues(alpha: .08),
+              borderRadius: BorderRadius.circular(10)),
+          child: Text(name.isEmpty ? '?' : name[0].toUpperCase(),
+              style: const TextStyle(fontWeight: FontWeight.w800)),
+        );
+    if (host.isEmpty) return letter();
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: Image.network(
+        'https://www.google.com/s2/favicons?sz=64&domain=$host',
+        width: 38,
+        height: 38,
+        cacheWidth: 76,
+        fit: BoxFit.cover,
+        errorBuilder: (BuildContext c, Object e, StackTrace? s) => letter(),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) =>
       _gateGuard(() => _buildOpen(context));
 
   Widget _buildOpen(BuildContext context) {
     final JavItem item = widget.item;
+    final ColorScheme c = Theme.of(context).colorScheme;
+    final double width = MediaQuery.sizeOf(context).width;
+    final double heroH = width * 11 / 16;
+    final bool unc = item.isUncensored ||
+        _sources.any((JavSource s) => s.uncensored);
+    final String actress = actressOfTitle(item.title);
+    final String studio = item.code.contains('-') ? item.prefix : '';
+    final List<String> tags = _tagsOf(item);
+    final String meta = <String>[
+      tr('ADULT 18+'),
+      item.siteName,
+      if (item.durationSec > 0)
+        tr('{n} min').replaceAll('{n}', '${item.durationSec ~/ 60}'),
+      tr('{n} sources').replaceAll('{n}', '${_sources.length}'),
+    ].join(' · ');
+    void push(Widget w) =>
+        pushOnce(context, MaterialPageRoute<void>(builder: (_) => w));
     return Scaffold(
-      appBar: AppBar(title: Text(item.code.isEmpty ? item.siteName : item.code)),
       body: ListView(
-        padding: const EdgeInsets.all(14),
+        padding: EdgeInsets.zero,
         children: <Widget>[
-          if (item.poster.isNotEmpty)
-            ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: Image.network(item.poster,
-                  height: 220, width: double.infinity, fit: BoxFit.cover,
-                  cacheWidth: 720,
-                  errorBuilder:
-                      (BuildContext c, Object e, StackTrace? s) =>
-                          const SizedBox.shrink()),
-            ),
-          const SizedBox(height: 10),
-          Row(
+          // Old hero: 16/11 backdrop fade, glass X top-left,
+          // poster overlapping the bottom edge with U on it.
+          Stack(
+            clipBehavior: Clip.none,
             children: <Widget>[
-              if (item.isUncensored ||
-                  _sources.any((JavSource s) => s.uncensored)) ...<Widget>[
-                const UBadge(),
-                const SizedBox(width: 6),
-              ],
-              Expanded(
-                child: Text(
-                    item.code.isEmpty ? item.siteName : item.code,
-                    style: const TextStyle(
-                        fontSize: 18, fontWeight: FontWeight.w800)),
-              ),
-              if (item.code.isNotEmpty)
-                IconButton(
-                  tooltip: 'Copy code',
-                  icon: const Icon(Icons.copy),
-                  onPressed: () async {
-                    await Clipboard.setData(ClipboardData(text: item.code));
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text('${item.code} copied')));
-                    }
-                  },
-                ),
-            ],
-          ),
-          Text(item.title),
-          ..._metaChips(context, item),
-          const SizedBox(height: 12),
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: FilledButton.icon(
-                  onPressed: _playNow,
-                  icon: const Icon(Icons.play_arrow),
-                  label: const Text('Play Now'),
-                ),
-              ),
-              const SizedBox(width: 10),
-              OutlinedButton.icon(
-                onPressed: _busy ? null : _resolveAll,
-                icon: const Icon(Icons.refresh),
-                label: const Text('Refresh'),
-              ),
-            ],
-          ),
-          if (_busy) const LinearProgressIndicator(),
-          if (_note.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: Text(_note, style: const TextStyle(fontSize: 12)),
-            ),
-          const SizedBox(height: 16),
-          const Text('Where to watch',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
-          ..._sources.map((JavSource s) {
-            return ListTile(
-              dense: true,
-              leading:
-                  s.uncensored ? const UBadge() : const Icon(Icons.language),
-              title: Text(s.name),
-              subtitle: Text(s.url,
-                  maxLines: 1, overflow: TextOverflow.ellipsis),
-              trailing: const Icon(Icons.open_in_browser),
-              onTap: () {
-                if (AdultGate.open && s.url.startsWith('http')) {
-                  browse(s.url);
-                }
-              },
-            );
-          }),
-          if (_verify.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              children: _verify.map((AdultSite s) {
-                final bool opened = _verifyOpened.contains(s.id);
-                return ActionChip(
-                  avatar: const Icon(Icons.verified_user, size: 16),
-                  label: Text(opened
-                      ? 'Verify done? Recheck ${s.name}'
-                      : 'Verify ${s.name}'),
-                  onPressed: () async {
-                    if (!AdultGate.open) return;
-                    if (opened) {
-                      _verifyOpened.remove(s.id);
-                      await _liveMerge();
-                    } else {
-                      setState(() => _verifyOpened.add(s.id));
-                      await browse(s.searchUrl(item.code));
-                    }
-                  },
-                );
-              }).toList(),
-            ),
-          ],
-          const SizedBox(height: 16),
-          const Text('Source',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
-          if (_servers.isEmpty && _busy)
-            const ListTile(
-              leading: SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2)),
-              title: Text('Checking servers…'),
-            ),
-          if (_servers.isEmpty && !_busy)
-            const ListTile(title: Text('No server extracted yet')),
-          ..._servers.map((AdultServer s) {
-            return ListTile(
-              dense: true,
-              leading: ServerDot(status: s.status),
-              title: Row(
-                children: <Widget>[
-                  if (s.uncensored) ...<Widget>[
-                    const UBadge(),
-                    const SizedBox(width: 6),
+              SizedBox(
+                width: width,
+                height: heroH,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    if (item.poster.isNotEmpty)
+                      Image.network(item.poster,
+                          width: width,
+                          height: heroH,
+                          fit: BoxFit.cover,
+                          cacheWidth: 780,
+                          errorBuilder:
+                              (BuildContext cc, Object e, StackTrace? s) =>
+                                  Container(
+                                      color: c.surfaceContainerHighest,
+                                      alignment: Alignment.center,
+                                      child: const Icon(
+                                          Icons.movie_outlined,
+                                          size: 40)))
+                    else
+                      Container(
+                          color: c.surfaceContainerHighest,
+                          alignment: Alignment.center,
+                          child: const Icon(Icons.movie_outlined, size: 40)),
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: <Color>[
+                            Colors.black.withValues(alpha: .25),
+                            Colors.transparent,
+                            Theme.of(context).scaffoldBackgroundColor,
+                          ],
+                          stops: const <double>[0, .55, 1],
+                        ),
+                      ),
+                    ),
                   ],
-                  Expanded(child: Text(s.name)),
+                ),
+              ),
+              Positioned(
+                left: 14,
+                top: MediaQuery.paddingOf(context).top + 10,
+                child: ClipOval(
+                  child: BackdropFilter(
+                    filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                    child: Material(
+                      color: Colors.black.withValues(alpha: .38),
+                      child: IconButton(
+                        tooltip: tr('Close'),
+                        icon: const Icon(Icons.close, color: Colors.white),
+                        onPressed: () => Navigator.of(context).maybePop(),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 16,
+                bottom: -44,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Stack(
+                    children: <Widget>[
+                      if (item.poster.isNotEmpty)
+                        Image.network(item.poster,
+                            width: 104,
+                            height: 156,
+                            fit: BoxFit.cover,
+                            cacheWidth: 342,
+                            errorBuilder:
+                                (BuildContext cc, Object e, StackTrace? s) =>
+                                    Container(
+                                        width: 104,
+                                        height: 156,
+                                        color: c.surfaceContainerHighest,
+                                        alignment: Alignment.center,
+                                        child: const Icon(
+                                            Icons.movie_outlined)))
+                      else
+                        Container(
+                            width: 104,
+                            height: 156,
+                            color: c.surfaceContainerHighest,
+                            alignment: Alignment.center,
+                            child: const Icon(Icons.movie_outlined)),
+                      if (unc)
+                        const Positioned(
+                            left: 6, top: 6, child: UBadge()),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(136, 10, 16, 0),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 58),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      if (unc) ...<Widget>[
+                        const UBadge(),
+                        const SizedBox(width: 6),
+                      ],
+                      Expanded(
+                        child: Text(
+                            item.code.isEmpty ? item.siteName : item.code,
+                            style: const TextStyle(
+                                fontSize: 20, fontWeight: FontWeight.w800)),
+                      ),
+                      if (item.code.isNotEmpty)
+                        IconButton(
+                          tooltip: tr('Copy code'),
+                          icon: const Icon(Icons.copy),
+                          onPressed: () async {
+                            await Clipboard.setData(
+                                ClipboardData(text: item.code));
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                      content: Text(tr('{code} copied')
+                                          .replaceAll('{code}', item.code))));
+                            }
+                          },
+                        ),
+                    ],
+                  ),
+                  Text(meta,
+                      style: TextStyle(
+                          fontSize: 12.5, color: c.onSurfaceVariant)),
                 ],
               ),
-              subtitle: Text(
-                s.quality > 0
-                    ? '${s.quality}p · ${adultSiteName(s.site)}'
-                    : adultSiteName(s.site),
-              ),
-              trailing: const Icon(Icons.play_circle_outline),
-              onTap: () => _playServer(s),
-            );
-          }),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                // Description: the catalogue title is the only
+                // description data that exists (no invented story).
+                Text(item.title),
+                if (actress.isNotEmpty || studio.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 12),
+                  Wrap(spacing: 8, runSpacing: 8, children: <Widget>[
+                    if (actress.isNotEmpty)
+                      ActionChip(
+                        avatar: const Icon(Icons.person, size: 16),
+                        label: Text(actress),
+                        onPressed: () =>
+                            push(ActressProfileScreen(name: actress)),
+                      ),
+                    if (studio.isNotEmpty)
+                      ActionChip(
+                        avatar: const Icon(Icons.business, size: 16),
+                        label: Text(studio),
+                        onPressed: () =>
+                            push(StudioVideosScreen(prefix: studio)),
+                      ),
+                  ]),
+                ],
+                if (tags.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 16),
+                  Text(tr('Tags'),
+                      style: const TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 4),
+                  Text(tr('Select tags, then tap Search'),
+                      style: TextStyle(
+                          fontSize: 12, color: c.onSurfaceVariant)),
+                  const SizedBox(height: 8),
+                  Wrap(spacing: 8, runSpacing: 8, children: <Widget>[
+                    for (final String t in tags)
+                      FilterChip(
+                        label: Text(t),
+                        selected: _selTags.contains(t),
+                        onSelected: (bool on) => setState(() {
+                          if (on) {
+                            _selTags.add(t);
+                          } else {
+                            _selTags.remove(t);
+                          }
+                        }),
+                      ),
+                    FilledButton.icon(
+                      onPressed: _selTags.isEmpty
+                          ? null
+                          : () => push(JavHubScreen(
+                              initialQuery: _selTags.join(' '))),
+                      icon: const Icon(Icons.search, size: 18),
+                      label: Text(tr('Search')),
+                    ),
+                  ]),
+                ],
+                const SizedBox(height: 20),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                          '${tr('Where to watch')} · ${_sources.length}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 17, fontWeight: FontWeight.w700)),
+                    ),
+                    IconButton(
+                      tooltip: tr('Refresh'),
+                      icon: const Icon(Icons.refresh),
+                      onPressed: _busy ? null : _resolveAll,
+                    ),
+                    FilledButton.icon(
+                      onPressed: _playNow,
+                      icon: const Icon(Icons.play_arrow),
+                      label: Text(tr('Play Now')),
+                    ),
+                  ],
+                ),
+                if (_busy) const LinearProgressIndicator(),
+                if (_note.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(_note, style: const TextStyle(fontSize: 12)),
+                  ),
+                const SizedBox(height: 10),
+                for (final JavSource s in _sources) ...<Widget>[
+                  Glass(
+                    radius: 18,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 10),
+                    onTap: () {
+                      if (AdultGate.open && s.url.startsWith('http')) {
+                        browse(s.url);
+                      }
+                    },
+                    child: Row(
+                      children: <Widget>[
+                        _siteIcon(s.url, s.name),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Row(
+                                children: <Widget>[
+                                  if (s.uncensored) ...<Widget>[
+                                    const UBadge(),
+                                    const SizedBox(width: 6),
+                                  ],
+                                  Expanded(
+                                    child: Text(s.name,
+                                        style: const TextStyle(
+                                            fontWeight: FontWeight.w700)),
+                                  ),
+                                ],
+                              ),
+                              Text(s.url,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      color: c.onSurfaceVariant)),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(s.uncensored ? tr('Uncensored') : tr('Found'),
+                            style: const TextStyle(fontSize: 11)),
+                        const SizedBox(width: 4),
+                        const Icon(Icons.open_in_browser, size: 18),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                if (_verify.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 4),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: _verify.map((AdultSite s) {
+                      final bool opened = _verifyOpened.contains(s.id);
+                      return ActionChip(
+                        avatar: const Icon(Icons.verified_user, size: 16),
+                        label: Text(opened
+                            ? tr('Verify done? Recheck {name}')
+                                .replaceAll('{name}', s.name)
+                            : tr('Verify {name}')
+                                .replaceAll('{name}', s.name)),
+                        onPressed: () async {
+                          if (!AdultGate.open) return;
+                          if (opened) {
+                            _verifyOpened.remove(s.id);
+                            await _liveMerge();
+                          } else {
+                            setState(() => _verifyOpened.add(s.id));
+                            await browse(s.searchUrl(item.code));
+                          }
+                        },
+                      );
+                    }).toList(),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                Text(tr('Source'),
+                    style: const TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.w800)),
+                if (_servers.isEmpty && _busy)
+                  ListTile(
+                    leading: const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2)),
+                    title: Text(tr('Checking servers…')),
+                  ),
+                if (_servers.isEmpty && !_busy)
+                  ListTile(title: Text(tr('No server extracted yet'))),
+                ..._servers.map((AdultServer s) {
+                  return ListTile(
+                    dense: true,
+                    leading: ServerDot(status: s.status),
+                    title: Row(
+                      children: <Widget>[
+                        if (s.uncensored) ...<Widget>[
+                          const UBadge(),
+                          const SizedBox(width: 6),
+                        ],
+                        Expanded(child: Text(s.name)),
+                      ],
+                    ),
+                    subtitle: Text(
+                      s.quality > 0
+                          ? '${s.quality}p · ${adultSiteName(s.site)}'
+                          : adultSiteName(s.site),
+                    ),
+                    trailing: const Icon(Icons.play_circle_outline),
+                    onTap: () => _playServer(s),
+                  );
+                }),
+                if (actress.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 18),
+                  Text(tr('Performers'),
+                      style: const TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    height: 112 * fontGrow(context),
+                    child: ListView(
+                      scrollDirection: Axis.horizontal,
+                      children: <Widget>[
+                        GestureDetector(
+                          onTap: () =>
+                              push(ActressProfileScreen(name: actress)),
+                          child: SizedBox(
+                            width: 84,
+                            child: Column(
+                              children: <Widget>[
+                                CircleAvatar(
+                                  radius: 34,
+                                  backgroundColor:
+                                      c.surfaceContainerHighest,
+                                  child: Text(
+                                      actress[0].toUpperCase(),
+                                      style: const TextStyle(
+                                          fontSize: 26,
+                                          fontWeight: FontWeight.w800)),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(actress,
+                                    maxLines: 2,
+                                    textAlign: TextAlign.center,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600)),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ],
       ),
     );
   }
+
 }
 
 // ------------------------------------------------- studios / actresses

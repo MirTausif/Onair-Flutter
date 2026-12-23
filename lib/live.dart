@@ -11,6 +11,7 @@ import 'channel.dart' show ChannelLogo;
 import 'theme.dart';
 import 'scanner.dart';
 import 'adult.dart' show AdultGate;
+import 'i18n.dart' show tr;
 import 'adult_fetch.dart'
     show
         JavCatalogue,
@@ -268,8 +269,8 @@ class _LiveScreenState extends State<LiveScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text(offline
-              ? 'ইন্টারনেট সংযোগ নেই'
-              : 'এই channel-এর direct stream নেই')));
+              ? tr('No internet connection')
+              : tr('This channel has no direct stream'))));
     }
   }
 
@@ -665,9 +666,9 @@ class _LiveScreenState extends State<LiveScreen> {
                       child: Text(name,
                           style: const TextStyle(
                               fontWeight: FontWeight.w700))),
-                  const Chip(
-                      label: Text('শীঘ্রই আসছে',
-                          style: TextStyle(fontSize: 11)),
+                  Chip(
+                      label: Text(tr('Coming soon'),
+                          style: const TextStyle(fontSize: 11)),
                       visualDensity: VisualDensity.compact),
                 ]),
               ),
@@ -756,7 +757,7 @@ class _LiveScreenState extends State<LiveScreen> {
               if (!AdultGate.open) return;
               if (urls.isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                    content: Text('$name queue এখনো তৈরি হয়নি')));
+                    content: Text(tr('{name} queue is not ready yet').replaceAll('{name}', name))));
               } else {
                 await play(
                     urls,
@@ -894,7 +895,7 @@ class _LiveScreenState extends State<LiveScreen> {
   }
 
   Widget _list(List<Channel> list, EdgeInsets pad) {
-    if (list.isEmpty) return const Center(child: Text('কিছু পাওয়া যায়নি'));
+    if (list.isEmpty) return Center(child: Text(tr('Nothing found')));
     return GridView.builder(
       cacheExtent: 600,
       padding: EdgeInsets.only(bottom: pad.bottom + 96),

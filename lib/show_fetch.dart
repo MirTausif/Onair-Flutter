@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'bridge.dart';
+import 'i18n.dart' show tr;
 
 /// Show catalogue + website fetching (parts 7-33).
 ///
@@ -2716,18 +2717,18 @@ Future<String?> fetchText(String url, {String referer = ''}) async =>
 String fetchErrorNote(String error, String siteName) {
   switch (error) {
     case 'timeout':
-      return '$siteName সাড়া দিচ্ছে না (timeout)।';
+      return tr('{name} is not responding (timeout).').replaceAll('{name}', siteName);
     case 'blocked':
     case 'challenge':
-      return '$siteName block/verify চাইছে, সরাসরি server পাওয়া যায়নি।';
+      return tr('{name} wants block/verify, no direct server found.').replaceAll('{name}', siteName);
     case 'notFound':
-      return '$siteName-এ এই page আর নেই (404)।';
+      return tr('This page no longer exists on {name} (404).').replaceAll('{name}', siteName);
     case 'tooLarge':
-      return '$siteName page অনেক বড়, পড়া যায়নি।';
+      return tr('{name} page is too large, could not be read.').replaceAll('{name}', siteName);
     case '':
       return '';
     default:
-      return '$siteName থেকে server পাওয়া যায়নি ($error)।';
+      return tr('No server found from {name} ({err}).').replaceAll('{name}', siteName).replaceAll('{err}', '$error');
   }
 }
 
@@ -3703,7 +3704,7 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
       !exact.contains(episode) &&
       spec.isEmpty) {
     return ResolveOutcome(const [],
-        note: 'Ep $episode ${s.siteName}-এ catalogue অনুযায়ী নেই।',
+        note: tr('Ep {ep} is not on {name} per the catalogue.').replaceAll('{ep}', '$episode').replaceAll('{name}', s.siteName),
         episodeTotal: episodeCount(s, season: effSeason));
   }
   var pageUrl = s.pageUrl;
@@ -3851,18 +3852,18 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
   var note = '';
   if (merged.isEmpty) {
     note = droppedLanding
-        ? '${s.siteName} server page থেকে সরাসরি stream বের করা যায়নি। অন্য Source দেখুন।'
+        ? tr('No direct stream could be extracted from the {name} server page. See another source.').replaceAll('{name}', s.siteName)
         : outcome.ok
             ? (s.site == 'deeptoplay'
-                ? 'Deepto Play-তে সরাসরি stream পাওয়া যায়নি (VIP/login হতে পারে)। Where to watch থেকে খুলুন।'
-                : '${s.siteName} page-এ Ep $episode-এর server পাওয়া যায়নি।')
+                ? tr('No direct stream found on Deepto Play (may be VIP/login). Open it from Where to watch.')
+                : tr('No server for Ep {ep} on the {name} page.').replaceAll('{ep}', '$episode').replaceAll('{name}', s.siteName))
             : fetchErrorNote(outcome.error, s.siteName);
   } else if (!merged.any((o) => !o.isDownload)) {
     note = outcome.ok
-        ? '${s.siteName}-এ শুধু download pack পাওয়া গেছে, সরাসরি stream নেই।'
-        : '${fetchErrorNote(outcome.error, s.siteName)} Download pack আছে।';
+        ? tr('Only a download pack was found on {name}, no direct stream.').replaceAll('{name}', s.siteName)
+        : tr('{note} A download pack is available.').replaceAll('{note}', fetchErrorNote(outcome.error, s.siteName));
   } else if (usedSearchFallback) {
-    note = '${s.siteName} পুরনো page কাজ করেনি, search থেকে exact title page নেওয়া হয়েছে।';
+    note = tr('The old {name} page did not work, the exact title page was taken from search.').replaceAll('{name}', s.siteName);
   }
   return ResolveOutcome(merged, note: note, episodeTotal: total);
 }

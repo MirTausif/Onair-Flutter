@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'show.dart' show getJson;
 import 'theme.dart';
+import 'i18n.dart' show tr;
 
 /// Sports. Screenshot 25: "Onair Live Sports", LIVE Football hero card
 /// with Watch Live, chips All TV / Football, filters All/Live/Today/Saved,
@@ -208,8 +209,8 @@ class _SportsScreenState extends State<SportsScreen> {
   /// Play resolver: direct stream -> native player; match page -> browser.
   Future<void> _watch(_Match m) async {
     if (m.links.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('এই ম্যাচের watch link এখনো নেই')));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(tr('No watch link for this match yet'))));
       return;
     }
     if (m.links.length == 1) {
@@ -222,8 +223,8 @@ class _SportsScreenState extends State<SportsScreen> {
         shrinkWrap: true,
         padding: const EdgeInsets.all(14),
         children: [
-          const Text('Watch Live — source বেছে নিন',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+          Text(tr('Watch Live — choose a source'),
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
           for (final l in m.links)
             ListTile(
               leading: Icon(_isStream(_s(l['u']))
@@ -248,8 +249,8 @@ class _SportsScreenState extends State<SportsScreen> {
     final url = _s(l['u']);
     if (!url.startsWith('http')) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text('এই ম্যাচের watch link এখনো নেই')));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(tr('No watch link for this match yet'))));
       }
       return;
     }
@@ -260,9 +261,9 @@ class _SportsScreenState extends State<SportsScreen> {
     } else if (mounted) {
       // Match tap must not silently land in the browser.
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: const Text('Direct stream নেই, শুধু watch page আছে'),
+        content: Text(tr('No direct stream, only a watch page')),
         action: SnackBarAction(
-          label: 'Browser-এ খুলুন',
+          label: tr('Open in browser'),
           onPressed: () => browse(url),
         ),
       ));
@@ -351,7 +352,7 @@ class _SportsScreenState extends State<SportsScreen> {
       return Center(
           child: TextButton(
               onPressed: _load,
-              child: const Text('লোড হয়নি। আবার চেষ্টা করুন')));
+              child: Text(tr('Could not load. Try again'))));
     }
     final shown = _shown;
     final live = [for (final m in shown) if (m.live) m];
@@ -363,8 +364,8 @@ class _SportsScreenState extends State<SportsScreen> {
           : Padding(
               padding: const EdgeInsets.only(bottom: 12),
               child: Text(shown.isEmpty
-                  ? 'এই দিনে কোনো ম্যাচ নেই।'
-                  : 'এখন live ম্যাচ নেই — নিচে আজকের ম্যাচ'),
+                  ? tr('No matches on this day.')
+                  : tr('No live match right now — today matches are below')),
             ),
       if (live.length > 1)
         () => const Padding(
@@ -399,7 +400,7 @@ class _SportsScreenState extends State<SportsScreen> {
                 tvChannels = [];
                 _loadTv();
               },
-              child: const Text('Sports TV আনা গেল না। আবার চেষ্টা করুন')));
+              child: Text(tr('Could not load Sports TV. Try again'))));
     }
     if (tvChannels.isEmpty) {
       return const Center(child: CircularProgressIndicator());
@@ -429,9 +430,9 @@ class _SportsScreenState extends State<SportsScreen> {
               await play([url], [name], 0);
             } else if (mounted) {
               ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                content: const Text('Direct stream নেই, শুধু watch page আছে'),
+                content: Text(tr('No direct stream, only a watch page')),
                 action: SnackBarAction(
-                  label: 'Browser-এ খুলুন',
+                  label: tr('Open in browser'),
                   onPressed: () => browse(url),
                 ),
               ));

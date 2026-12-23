@@ -7,6 +7,7 @@ import 'adult.dart' show AdultGate;
 import 'bridge.dart';
 import 'data.dart';
 import 'theme.dart';
+import 'i18n.dart' show tr;
 
 /// Channel name key -> programmes as [start, stop, title].
 final guide = ValueNotifier<Map<String, List>>({});
@@ -255,10 +256,10 @@ class _EpgGuideState extends State<EpgGuideScreen> {
                 ),
               ),
               if (guide.value.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 14),
-                  child: Text(
-                      'Guide এখনো আনা হয়নি — Settings → Program guide (EPG) থেকে Update EPG করুন'),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  child: Text(tr(
+                      'Guide not loaded yet — use Update EPG from Settings → Program guide (EPG)')),
                 )
               else
                 Padding(
@@ -295,8 +296,8 @@ class _EpgGuideState extends State<EpgGuideScreen> {
                               !await playChannel(list, idx) &&
                               context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                    content: Text('ইন্টারনেট সংযোগ নেই')));
+                                SnackBar(
+                                    content: Text(tr('No internet connection'))));
                           }
                         },
                         child: Row(children: [
@@ -474,18 +475,18 @@ class _EpgState extends State<EpgSettings> {
       for (final n in picked) _sources[n]!,
       if (extra.startsWith('http')) extra,
     ];
-    if (urls.isEmpty) return setState(() => status = 'আগে একটা guide বেছে নিন');
+    if (urls.isEmpty) return setState(() => status = tr('Choose a guide first'));
     // Busy BEFORE the pref awaits: double-tap ran two downloads that
     // overwrote each other's guide/cache.
     setState(() {
       busy = true;
-      status = 'আনা হচ্ছে…';
+      status = tr('Loading… please wait');
     });
     try {
       await _updateInner(extra, urls);
     } catch (e) {
       debugPrint('Guide update failed: $e');
-      if (mounted) setState(() => status = 'Guide আনা গেল না');
+      if (mounted) setState(() => status = tr('Could not load guide'));
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -534,10 +535,17 @@ class _EpgState extends State<EpgSettings> {
     if (!mounted) return;
     setState(() {
       status = all.isEmpty
-          ? 'Guide আনা যায়নি — আগের guide-ই রাখা হলো'
-              '${failed > 0 ? ' · $failed টা source আনা যায়নি' : ''}'
-          : '${all.length} টা channel-এর guide পাওয়া গেছে'
-              '${failed > 0 ? ' · $failed টা source আনা যায়নি' : ''}';
+          ? tr('Guide could not be loaded — the previous guide was kept') +
+              (failed > 0
+                  ? tr(' · {n} sources could not be loaded')
+                      .replaceAll('{n}', '$failed')
+                  : '')
+          : tr('Guide found for {n} channels')
+                  .replaceAll('{n}', '${all.length}') +
+              (failed > 0
+                  ? tr(' · {n} sources could not be loaded')
+                      .replaceAll('{n}', '$failed')
+                  : '');
     });
   }
 
@@ -548,7 +556,7 @@ class _EpgState extends State<EpgSettings> {
     setState(() => busy = true);
     try {
       await clearGuide();
-      if (mounted) setState(() => status = 'Guide মুছে ফেলা হয়েছে');
+      if (mounted) setState(() => status = tr('Guide deleted'));
     } catch (e) {
       debugPrint('Guide clear failed: $e');
     } finally {

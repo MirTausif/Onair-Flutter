@@ -587,6 +587,13 @@ class _Work {
   int episodes = 0;
 }
 
+/// Open a TMDB person profile from a title's cast row (old
+/// castOpen {full:false}: a Stars match goes straight to Stars).
+void openCastPerson(BuildContext context, Map person) => pushOnce(
+    context,
+    MaterialPageRoute<void>(
+        builder: (_) => _PersonPage(person: person, full: false)));
+
 class _PersonPage extends StatefulWidget {
   const _PersonPage({required this.person, this.full = true});
   final Map person;

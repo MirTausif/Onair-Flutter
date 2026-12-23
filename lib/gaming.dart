@@ -7,6 +7,7 @@ import 'adult.dart' show AdultGate;
 import 'bridge.dart';
 import 'channel.dart';
 import 'theme.dart';
+import 'i18n.dart' show tr;
 
 const _base = 'https://onair-sport-live.tausif01729.workers.dev/kick';
 
@@ -268,9 +269,9 @@ class _GamingState extends State<GamingScreen> {
         if (fresh.isEmpty) _noMore = true;
       });
       if (fresh.isEmpty && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text(
-                'আর live stream আনা গেল না — API পরের page দিচ্ছে না')));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(tr(
+                'Could not load more live streams — the API is not giving the next page'))));
       }
     } catch (_) {
       if (!mounted) return;
@@ -278,8 +279,8 @@ class _GamingState extends State<GamingScreen> {
         _moreLoading = false;
         _noMore = true;
       });
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('আর live stream আনা গেল না')));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(tr('Could not load more live streams'))));
     }
   }
 
@@ -489,8 +490,8 @@ class _GamingState extends State<GamingScreen> {
     } else if (slug.isNotEmpty) {
       _channel(slug);
     } else if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('Clip-এর direct link পাওয়া গেল না')));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(tr('Direct clip link not found'))));
     }
   }
 
@@ -604,8 +605,8 @@ class _GamingState extends State<GamingScreen> {
         selected: matureOnly,
         onSelected: (_) {
           if (!ok18) {
-            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                content: Text('Settings-এ "I am above 18" ON করুন')));
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content: Text(tr('Turn ON "I am above 18" in Settings'))));
             return;
           }
           matureOnly = !matureOnly;
@@ -815,7 +816,7 @@ class _GamingState extends State<GamingScreen> {
       return const Center(child: CircularProgressIndicator());
     }
     if (failed && streams.isEmpty) {
-      return _scrollRetry('আনা গেল না। আবার চেষ্টা করুন', _refresh);
+      return _scrollRetry(tr('Could not load. Try again.'), _refresh);
     }
     final shown = [for (final s in streams) if (_visible(s)) s];
     final featured = shown.take(8).toList();
@@ -923,9 +924,9 @@ class _GamingState extends State<GamingScreen> {
       () => Padding(
           padding: const EdgeInsets.only(bottom: 10), child: _filterBar()),
       if (shown.isEmpty)
-        () => const Padding(
-            padding: EdgeInsets.only(bottom: 12),
-            child: Text('কিছু পাওয়া যায়নি')),
+        () => Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Text(tr('Nothing found'))),
       for (final s in shown) () => _stream(s),
       () => _showMore(),
       if (categories.isNotEmpty) ...[
@@ -944,17 +945,17 @@ class _GamingState extends State<GamingScreen> {
               ),
             ),
       ] else if (catsFailed)
-        () => _retry('Category আনা গেল না। আবার চেষ্টা করুন', _loadCategories),
+        () => _retry(tr('Could not load categories. Try again'), _loadCategories),
       () => _section('Popular Clips', action: 'View all ›',
           onAction: () => setState(() => tab = 'Clips')),
       () {
         final list = _shownClips('');
         if (list.isEmpty) {
           return clipsFailed
-              ? _retry('Clips আনা গেল না। আবার চেষ্টা করুন', _loadClips)
-              : const Padding(
-                  padding: EdgeInsets.only(bottom: 12),
-                  child: Text('Clips লোড হচ্ছে…'));
+              ? _retry(tr('Could not load clips. Try again'), _loadClips)
+              : Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Text(tr('Loading clips…')));
         }
         return SizedBox(
           height: 210,
@@ -981,8 +982,8 @@ class _GamingState extends State<GamingScreen> {
           child: _moreLoading
               ? const CircularProgressIndicator()
               : _noMore
-                  ? const Text('আর live stream নেই / আনা গেল না',
-                      style: TextStyle(fontSize: 12))
+                  ? Text(tr('No more live streams / could not load'),
+                      style: const TextStyle(fontSize: 12))
                   : OutlinedButton(
                       onPressed: _loadMore,
                       child: const Text('Show more live channels')),
@@ -1086,8 +1087,8 @@ class _GamingState extends State<GamingScreen> {
         child: list.isEmpty
             ? _scrollRetry(
                 catsFailed
-                    ? 'Category আনা গেল না। আবার চেষ্টা করুন'
-                    : 'এই filter-এ category পাওয়া যায়নি। আবার চেষ্টা করুন',
+                    ? tr('Could not load categories. Try again')
+                    : tr('No category matches this filter. Try again'),
                 _loadCategories)
             : GridView.builder(
                 physics: const AlwaysScrollableScrollPhysics(),
@@ -1111,7 +1112,7 @@ class _GamingState extends State<GamingScreen> {
       return const Center(child: CircularProgressIndicator());
     }
     if (failed && streams.isEmpty) {
-      return _scrollRetry('আনা গেল না। আবার চেষ্টা করুন', _refresh);
+      return _scrollRetry(tr('Could not load. Try again.'), _refresh);
     }
     final shown = [
       for (final s in streams)
@@ -1134,7 +1135,7 @@ class _GamingState extends State<GamingScreen> {
         }
         if (i == shown.length + 1) {
           return shown.isEmpty
-              ? const Text('কিছু পাওয়া যায়নি')
+              ? Text(tr('Nothing found'))
               : _showMore();
         }
         return _stream(shown[i - 1]);
@@ -1206,10 +1207,10 @@ class _GamingState extends State<GamingScreen> {
             final list = _shownClips(find, categoryName: name);
             if (list.isEmpty) {
               return [
-                const Text('এই category-র clips পাওয়া যায়নি'),
+                Text(tr('No clips in this category')),
                 TextButton(
                     onPressed: () => setState(() => tab = 'Clips'),
-                    child: const Text('সব Popular Clips দেখুন')),
+                    child: Text(tr('See all Popular Clips'))),
               ];
             }
             return [for (final clip in list) _clipCard(clip)];
@@ -1224,9 +1225,9 @@ class _GamingState extends State<GamingScreen> {
           if (loading && shown.isEmpty)
             const Center(child: CircularProgressIndicator())
           else if (failed && shown.isEmpty)
-            _retry('আনা গেল না। আবার চেষ্টা করুন', _load)
+            _retry(tr('Could not load. Try again.'), _load)
           else if (shown.isEmpty)
-            const Text('এই category-তে এখন live কেউ নেই')
+            Text(tr('No one is live in this category right now'))
           else ...[
             for (final s in shown) _stream(s),
             _showMore(),
@@ -1270,15 +1271,15 @@ class _GamingState extends State<GamingScreen> {
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
             children: [
-              if (mine.isEmpty) const Text('কিছু পাওয়া যায়নি'),
+              if (mine.isEmpty) Text(tr('Nothing found')),
               if (live.isNotEmpty) ...[
                 _section('Live Now'),
                 for (final s in live) _stream(s),
               ],
               _section('Upcoming'),
-              const Text(
-                  'Upcoming schedule এখান থেকে আনা যায় না — channel খুলে Schedule tab-এ দেখুন।',
-                  style: TextStyle(fontSize: 12)),
+              Text(
+                  tr('The upcoming schedule cannot be loaded from here — open the channel and see the Schedule tab.'),
+                  style: const TextStyle(fontSize: 12)),
               if (offline.isNotEmpty) ...[
                 _section('Offline'),
                 for (final slug in offline)
@@ -1314,7 +1315,7 @@ class _GamingState extends State<GamingScreen> {
   Widget _clipsBody(String find) {
     final shown = _shownClips(find);
     if (clipsFailed && shown.isEmpty) {
-      return _scrollRetry('Clips আনা গেল না। আবার চেষ্টা করুন', _loadClips);
+      return _scrollRetry(tr('Could not load clips. Try again'), _loadClips);
     }
     return ListView.builder(
       physics: const AlwaysScrollableScrollPhysics(),
@@ -1328,7 +1329,7 @@ class _GamingState extends State<GamingScreen> {
         }
         if (shown.isEmpty) {
           return clipsLoaded
-              ? _retry('No clips yet. আবার চেষ্টা করুন', _loadClips)
+              ? _retry(tr('No clips yet. Try again'), _loadClips)
               : const Center(child: CircularProgressIndicator());
         }
         return _clipCard(shown[i - 2]);
@@ -1412,9 +1413,9 @@ class _GamingState extends State<GamingScreen> {
               onTap: () => _channel(_str(live[i]['slug']), live[i]),
             ),
         if (lbTab == 'Top categories' && cats.isEmpty && !loading)
-          _retry('Category আনা গেল না। আবার চেষ্টা করুন', _loadCategories),
+          _retry(tr('Could not load categories. Try again'), _loadCategories),
         if (live.isEmpty && !loading)
-          _retry('Leaderboard আনা গেল না। আবার চেষ্টা করুন', _refresh),
+          _retry(tr('Could not load leaderboard. Try again'), _refresh),
       ],
     );
   }
@@ -1435,24 +1436,23 @@ class _GamingState extends State<GamingScreen> {
                   style: TextStyle(fontSize: 12)),
               const SizedBox(height: 8),
               if (f.isEmpty) ...[
-                const Text(
-                    'কাউকে follow করা নেই, তাই upcoming events দেখানোর source নেই।'),
+                Text(tr(
+                    'You follow no one, so there is no source to show upcoming events from.')),
                 const SizedBox(height: 10),
                 FilledButton(
                     onPressed: () => setState(() => tab = 'Following'),
-                    child: const Text('Following-এ যান')),
+                    child: Text(tr('Go to Following'))),
               ] else ...[
                 if (live.isNotEmpty) ...[
                   _section('Live Now'),
                   for (final s in live) _stream(s),
                 ],
                 _section('Upcoming streams'),
-                const Text(
-                    'Upcoming events-এর source এখন পাওয়া যাচ্ছে না — '
-                    'channel খুলে Schedule tab-এ দেখুন। কিছু বানিয়ে দেখানো হচ্ছে না।'),
+                Text(tr(
+                    'The source for upcoming events is not available right now — open a channel and see the Schedule tab. Nothing is being made up.')),
                 const SizedBox(height: 10),
                 OutlinedButton(
-                    onPressed: _refresh, child: const Text('আবার চেষ্টা করুন')),
+                    onPressed: _refresh, child: Text(tr('Try again'))),
               ],
             ],
           );
@@ -1542,7 +1542,7 @@ class _GamingState extends State<GamingScreen> {
                 _searchCategories(find);
                 _refresh();
               },
-              child: const Text('আবার চেষ্টা করুন')),
+              child: Text(tr('Try again'))),
         ],
         if (searchTab == 'All' || searchTab == 'Channels') ...[
           if (channelSlugs.isNotEmpty) _section('Channels'),

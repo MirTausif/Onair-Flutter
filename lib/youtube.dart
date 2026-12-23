@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'theme.dart';
+import 'i18n.dart' show tr;
 
 /// YouTube without any API key in the app.
 ///
@@ -765,7 +766,7 @@ class _YouTubeState extends State<YouTubeScreen> {
     final id = _videoIdOf(text.trim());
     if (id == null) {
       ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('Link বোঝা গেল না')));
+          .showSnackBar(SnackBar(content: Text(tr('Link not understood'))));
       return;
     }
     _openVideo({'videoId': id, 'title': 'YouTube'});
@@ -1070,11 +1071,11 @@ class _YouTubeState extends State<YouTubeScreen> {
     if (failed) {
       return _centered(
         Column(mainAxisSize: MainAxisSize.min, children: [
-          const Text('YouTube আনা গেল না।'),
-          TextButton(onPressed: _load, child: const Text('আবার চেষ্টা করুন')),
+          Text(tr('Could not load YouTube.')),
+          TextButton(onPressed: _load, child: Text(tr('Try again'))),
           TextButton(
               onPressed: () => browse('https://m.youtube.com'),
-              child: const Text('Browser-এ খুলুন')),
+              child: Text(tr('Open in browser'))),
         ]),
       );
     }
@@ -1120,7 +1121,7 @@ class _YouTubeState extends State<YouTubeScreen> {
                       },
                       child: const Text('Clear'))),
           if (history.isEmpty)
-            const Text('এখনো কোনো video দেখা হয়নি'),
+            Text(tr('No videos watched yet')),
           for (final v in history)
             row(v, () async {
               await setPref(
@@ -1147,7 +1148,7 @@ class _YouTubeState extends State<YouTubeScreen> {
             }),
           head('Subscriptions'),
           if (subs.isEmpty)
-            const Text('এখনো কোনো channel subscribe করা হয়নি'),
+            Text(tr('No channels subscribed yet')),
           for (final s in subs)
             ListTile(
               contentPadding: EdgeInsets.zero,
@@ -1163,14 +1164,14 @@ class _YouTubeState extends State<YouTubeScreen> {
       );
     }
     if (!_isChannel && tab == 'Subs' && subs.isEmpty) {
-      return _centered(const Text('আগে কোনো channel subscribe করুন'));
+      return _centered(Text(tr('Subscribe to a channel first')));
     }
     if (videos.isEmpty && channels.isEmpty) {
       // Dead-end text before: only pull-to-refresh (undiscoverable
       // on an empty page) could retry a failed/empty load.
       return _centered(Column(mainAxisSize: MainAxisSize.min, children: [
-        const Text('কিছু পাওয়া যায়নি'),
-        TextButton(onPressed: _load, child: const Text('আবার চেষ্টা করুন')),
+        Text(tr('Nothing found')),
+        TextButton(onPressed: _load, child: Text(tr('Try again'))),
       ]));
     }
     if ((tab == 'Shorts' || chip == 'Shorts') && channels.isEmpty) {
@@ -1362,9 +1363,9 @@ class _VideoPageState extends State<_VideoPage> {
         // browser opens only if the user taps this explicit action
         // (same as the AppBar 'Open in browser' button).
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: const Text('Direct stream পাওয়া গেল না'),
+          content: Text(tr('Direct stream not found')),
           action: SnackBarAction(
-            label: 'Browser-এ খুলুন',
+            label: tr('Open in browser'),
             onPressed: () => browse(
                 'https://m.youtube.com/watch?v=${Uri.encodeQueryComponent(_id)}'),
           ),
@@ -1372,8 +1373,8 @@ class _VideoPageState extends State<_VideoPage> {
       }
     } catch (_) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text('Stream চালু করা গেল না, আবার চেষ্টা করুন')));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(tr('Could not start stream, try again'))));
       }
     } finally {
       if (mounted) setState(() => playing = false);
@@ -1556,7 +1557,7 @@ class _VideoPageState extends State<_VideoPage> {
               padding: const EdgeInsets.only(top: 14, bottom: 6),
               child: Text(
                   commentsFailed
-                      ? 'Comments আনা গেল না'
+                      ? tr('Could not load comments')
                       : 'Comments (${comments.length})',
                   style: const TextStyle(
                       fontSize: 16, fontWeight: FontWeight.w800)),

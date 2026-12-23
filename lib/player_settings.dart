@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'theme.dart';
+import 'i18n.dart' show tr;
 
 /// Player options. PlayerActivity.kt reads the same keys.
 class PlayerSettings extends StatefulWidget {
@@ -139,7 +140,7 @@ class _PlayerSettingsState extends State<PlayerSettings> {
           _field('userAgent', 'Stream User-Agent', agent),
           _field('referer', 'Stream Referer (optional)', referer,
               helper:
-                  'খালি রাখুন। দিলে সব stream server-এ এই ঠিকানা যাবে।'),
+                  tr('Leave empty. If set, this address is sent to every stream server.')),
           _pick('Preferred quality', qualities, quality, (v) {
             _dirty.add('quality');
             setState(() => quality = v);
@@ -159,7 +160,7 @@ class _PlayerSettingsState extends State<PlayerSettings> {
             contentPadding: EdgeInsets.zero,
             title: const Text('Allow volume boost above 100%'),
             // Old-app warning: loudness enhancer, distortion/hearing.
-            subtitle: const Text('বেশি জোরে শব্দ ফাটতে পারে ও কানের ক্ষতি হতে পারে।'),
+            subtitle: Text(tr('Too loud can distort the sound and damage your hearing.')),
             value: boost,
             onChanged: (v) {
               _dirty.add('boost');

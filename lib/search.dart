@@ -187,7 +187,7 @@ class _SearchScreenState extends State<SearchScreen> {
     if (await netType() == 'Offline') {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('ইন্টারনেট সংযোগ নেই')));
+            SnackBar(content: Text(tr('No internet connection'))));
       }
       return;
     }
@@ -199,7 +199,7 @@ class _SearchScreenState extends State<SearchScreen> {
     // from Recently watched / Continue on Home.
     if (!await playChannel(list, i) && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('ইন্টারনেট সংযোগ নেই')));
+          SnackBar(content: Text(tr('No internet connection'))));
     }
   }
 

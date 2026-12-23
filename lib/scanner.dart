@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'data.dart';
 import 'theme.dart';
+import 'i18n.dart' show tr;
 
 /// url -> working. Unchecked channels are not in the map.
 final scanStatus = ValueNotifier<Map<String, bool>>({});
@@ -254,7 +255,7 @@ class _ScannerState extends State<ScannerSettings> {
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Scanner on'),
-                subtitle: const Text('বন্ধ থাকলে নিজে থেকে re-check হবে না; Scan now তবু চলবে।'),
+                subtitle: Text(tr('When off, there is no automatic re-check; Scan now still works.')),
                 value: scannerOn,
                 onChanged: (v) {
                   _touched = true;

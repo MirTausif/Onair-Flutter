@@ -7,6 +7,7 @@ import 'data.dart';
 import 'show.dart';
 import 'theme.dart';
 import 'youtube.dart' show extractYouTubeStreams;
+import 'i18n.dart' show tr;
 
 // ---------------------------------------------------------------- account
 // Shared account state lives here because this lane may only edit
@@ -139,7 +140,7 @@ class _ImportSheetState extends State<_ImportPlaylistSheet> {
     } catch (_) {
       if (mounted) {
         setState(() =>
-            error = 'Playlist আনা গেল না। File বা link ঠিক আছে কিনা দেখুন।');
+            error = tr('Could not load playlist. Check the file or link.'));
       }
     } finally {
       if (mounted) setState(() => busy = false);
@@ -153,7 +154,7 @@ class _ImportSheetState extends State<_ImportPlaylistSheet> {
       path =
           await const MethodChannel('onair').invokeMethod<String>('openFile');
     } catch (_) {
-      if (mounted) setState(() => error = 'File খোলা গেল না');
+      if (mounted) setState(() => error = tr('Could not open file'));
       return;
     }
     if (path == null || !mounted) {
@@ -176,7 +177,7 @@ class _ImportSheetState extends State<_ImportPlaylistSheet> {
     if (uri == null ||
         !(uri.scheme == 'http' || uri.scheme == 'https') ||
         uri.host.isEmpty) {
-      setState(() => error = 'সঠিক playlist link দিন');
+      setState(() => error = tr('Enter a valid playlist link'));
       return;
     }
     await _preview(link);
@@ -317,7 +318,7 @@ class _PlayStreamState extends State<_PlayStreamSheet> {
         !(uri.scheme == 'http' || uri.scheme == 'https') ||
         uri.host.isEmpty ||
         link.contains(RegExp(r'\s'))) {
-      setState(() => error = 'সঠিক link দিন');
+      setState(() => error = tr('Enter a valid link'));
       return;
     }
     setState(() {
@@ -369,9 +370,9 @@ class _PlayStreamState extends State<_PlayStreamSheet> {
               headers: streams.first.headers);
         } else {
           messenger.showSnackBar(SnackBar(
-            content: const Text('Direct stream পাওয়া গেল না'),
+            content: Text(tr('Direct stream not found')),
             action: SnackBarAction(
-              label: 'Browser-এ খুলুন',
+              label: tr('Open in browser'),
               onPressed: () => browse(link),
             ),
           ));
@@ -380,7 +381,7 @@ class _PlayStreamState extends State<_PlayStreamSheet> {
         await play([link], [label], 0);
       }
     } catch (_) {
-      if (mounted) setState(() => error = 'Play করা গেল না');
+      if (mounted) setState(() => error = tr('Could not play'));
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -607,7 +608,7 @@ class _PlaylistState extends State<PlaylistSettings> {
       await _apply({...ticked, picked.key});
     } catch (e) {
       debugPrint('Playlist save failed: $e');
-      if (mounted) _say('Playlist save হলো না');
+      if (mounted) _say(tr('Playlist could not be saved'));
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -657,7 +658,7 @@ class _PlaylistState extends State<PlaylistSettings> {
 
   Future<void> _exportOnce() async {
     final channels = library.value?.channels ?? <Channel>[];
-    if (channels.isEmpty) return _say('কোনো channel নেই');
+    if (channels.isEmpty) return _say(tr('No channels'));
     final text = StringBuffer('#EXTM3U\n');
     // One compiled pattern: a fresh RegExp per field per channel
     // was ~48k compilations on a full library export.
@@ -670,16 +671,16 @@ class _PlaylistState extends State<PlaylistSettings> {
     try {
       final ok = await const MethodChannel('onair')
           .invokeMethod<bool>('saveFile', {'value': text.toString()});
-      if (mounted && ok == true) _say('File save হয়েছে');
+      if (mounted && ok == true) _say(tr('File saved'));
     } catch (e) {
       debugPrint('Export failed: $e');
-      if (mounted) _say('File save হলো না');
+      if (mounted) _say(tr('File could not be saved'));
     }
   }
 
   String _metaLine(String key) {
     final m = meta[key];
-    if (m == null) return 'Count/date jana nai — abar import korle save hobe';
+    if (m == null) return tr('Count/date unknown — import again to save it');
     final count = m['count'];
     final at = DateTime.tryParse('${m['at'] ?? ''}');
     final date = at == null
@@ -706,7 +707,7 @@ class _PlaylistState extends State<PlaylistSettings> {
                 valueListenable: library,
                 builder: (_, lib, __) => Text(lib == null
                     ? 'Onair Playlist · loading…'
-                    : 'Onair Playlist · ${lib.channels.length} channels (ticked sob merge)'))
+                    : tr('Onair Playlist · {n} channels (all ticked merged)').replaceAll('{n}', '${lib.channels.length}')))
             : Text(_metaLine(key),
                 maxLines: 1, overflow: TextOverflow.ellipsis),
         value: ticked.contains(key),
@@ -736,7 +737,7 @@ class _PlaylistState extends State<PlaylistSettings> {
           Wrap(spacing: 8, runSpacing: 8, children: [
             FilledButton(
                 onPressed: busy ? null : _importSheet,
-                child: Text(busy ? 'আনা হচ্ছে…' : 'Import playlist')),
+                child: Text(busy ? tr('Loading… please wait') : 'Import playlist')),
             OutlinedButton(
                 onPressed: busy ? null : () => showPlayStreamLinkSheet(context),
                 child: const Text('Play a stream link')),

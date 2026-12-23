@@ -6,6 +6,7 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'adult.dart' show AdultGate;
 import 'bridge.dart';
 import 'theme.dart';
+import 'i18n.dart' show tr;
 
 /// Followed Kick channel names, saved on the phone.
 final follows = ValueNotifier<List<String>>([]);
@@ -537,8 +538,8 @@ class _ChannelState extends State<ChannelPage> {
     if (hls.startsWith('http')) {
       await play([hls], [_s(c['title']).isEmpty ? widget.slug : _s(c['title'])], 0);
     } else {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('Live stream link পাওয়া গেল না')));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(tr('Live stream link not found'))));
     }
   }
 
@@ -576,7 +577,7 @@ class _ChannelState extends State<ChannelPage> {
       await play([url], [_s(v['session_title'])], 0);
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Video link পাওয়া গেল না')));
+          SnackBar(content: Text(tr('Video link not found'))));
     }
   }
 
@@ -595,9 +596,9 @@ class _ChannelState extends State<ChannelPage> {
     } else if (mounted) {
       // No direct clip URL: stay native, browser only on explicit tap.
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: const Text('Clip-এর direct link পাওয়া গেল না'),
+        content: Text(tr('Direct clip link not found')),
         action: SnackBarAction(
-          label: 'Kick-এ খুলুন',
+          label: tr('Open in Kick'),
           onPressed: () => browse(
               'https://kick.com/${Uri.encodeComponent(widget.slug)}/clips/${Uri.encodeComponent(_s(v['id']))}'),
         ),
@@ -620,7 +621,7 @@ class _ChannelState extends State<ChannelPage> {
       return Center(
         child: TextButton(
             onPressed: () => _loadChat(),
-            child: const Text('Chat আনা গেল না। আবার চেষ্টা করুন')),
+            child: Text(tr('Could not load chat. Try again'))),
       );
     }
     if (messages.isEmpty) {
@@ -753,7 +754,7 @@ class _ChannelState extends State<ChannelPage> {
         text: 'https://kick.com/${Uri.encodeComponent(widget.slug)}'));
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Channel link copy হয়েছে')));
+          SnackBar(content: Text(tr('Channel link copied'))));
     }
   }
 
@@ -775,12 +776,12 @@ class _ChannelState extends State<ChannelPage> {
                 ? Center(
                     child: TextButton(
                         onPressed: _load,
-                        child: const Text(
-                            'Channel পাওয়া গেল না। আবার চেষ্টা করুন')))
-                : gate
-                    ? const Center(
                         child: Text(
-                            '18+ channel — Settings-এ "I am above 18" ON করুন'))
+                            tr('Channel not found. Try again'))))
+                : gate
+                    ? Center(
+                        child: Text(tr(
+                            '18+ channel — turn ON "I am above 18" in Settings')))
                     : _page(channel!),
       );
 
@@ -879,7 +880,7 @@ class _ChannelState extends State<ChannelPage> {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       const SizedBox(height: 10),
       Text(_s(c['description']).isEmpty
-          ? 'কোনো বিবরণ নেই'
+          ? tr('No description')
           : _s(c['description'])),
       const SizedBox(height: 8),
       Wrap(spacing: 8, runSpacing: 4, children: [
@@ -925,9 +926,9 @@ class _ChannelState extends State<ChannelPage> {
         ],
       ],
       _head('Gift leaderboard'),
-      const Text(
-          'Gift leaderboard Kick login ছাড়া এখানে আনা যায় না — Kick-এ দেখুন।',
-          style: TextStyle(fontSize: 12)),
+      Text(
+          tr('The gift leaderboard cannot be loaded here without Kick login — see it on Kick.'),
+          style: const TextStyle(fontSize: 12)),
       const SizedBox(height: 8),
       OutlinedButton(
           onPressed: () => _openKick('/about'),

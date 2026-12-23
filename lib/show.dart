@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
@@ -10,6 +11,7 @@ import 'cast.dart';
 import 'bridge.dart';
 import 'show_fetch.dart';
 import 'theme.dart';
+import 'i18n.dart' show tr;
 
 /// Plain JSON GET (sports.dart uses this). No token parameter: none
 /// was ever attached, and API keys live in the Worker, not in the
@@ -220,7 +222,7 @@ class _ShowScreenState extends State<ShowScreen> {
       }
     } catch (e) {
       debugPrint('Show catalogue failed: $e');
-      if (mounted) setState(() => error = 'Catalogue লোড হয়নি');
+      if (mounted) setState(() => error = tr('Catalogue not loaded'));
     }
   }
 
@@ -430,7 +432,7 @@ class _ShowScreenState extends State<ShowScreen> {
       (MediaQuery.sizeOf(context).width - pad - (cols - 1) * 10) / cols;
 
   Widget _posterRow(List<ShowItem> items) {
-    if (items.isEmpty) return const Text('কিছু পাওয়া যায়নি');
+    if (items.isEmpty) return Text(tr('Nothing found'));
     return SizedBox(
       height: _rowHeight(context),
       child: ListView.separated(
@@ -521,8 +523,10 @@ class _ShowScreenState extends State<ShowScreen> {
     final adult = AdultGate.open;
     if (adultPlatforms.contains(name) && !adult) {
       _note(AdultGate.enabled.value
-          ? '$name 18+ platform — Adult tab-এ PIN দিন'
-          : '$name 18+ platform — Settings থেকে Adult 18+ চালু করুন');
+          ? tr('{name} is an 18+ platform — enter the PIN in the Adult tab')
+              .replaceAll('{name}', name)
+          : tr('{name} is an 18+ platform — turn on Adult 18+ in Settings')
+              .replaceAll('{name}', name));
       return;
     }
     final items = c.platformItems(name, adult: adult);
@@ -793,8 +797,8 @@ class _ShowScreenState extends State<ShowScreen> {
                 }
                 if (!AdultGate.open) {
                   _note(AdultGate.enabled.value
-                      ? 'Adult tab-এ PIN দিন'
-                      : 'Adult 18+ Settings থেকে চালু করুন');
+                      ? tr('Enter the PIN in the Adult tab')
+                      : tr('Turn on Adult 18+ in Settings'));
                   return;
                 }
                 // JAV / Adult scopes search the typed query itself,
@@ -855,10 +859,11 @@ class _ShowScreenState extends State<ShowScreen> {
                                             initialQuery: q)));
                           },
                           icon: const Icon(Icons.search),
-                          label: Text(
-                              '$searchKind-এ "${query.trim()}" search করুন'),
+                          label: Text(tr('Search "{q}" in {kind}')
+                              .replaceAll('{q}', query.trim())
+                              .replaceAll('{kind}', searchKind)),
                         )
-                      : const Text('কিছু পাওয়া যায়নি')),
+                      : Text(tr('Nothing found'))),
             )
           else
             SliverPadding(
@@ -1023,8 +1028,8 @@ class _ShowScreenState extends State<ShowScreen> {
                       builder: (_) => const AdultHubScreen()));
                 } else {
                   _note(AdultGate.enabled.value
-                      ? 'Adult tab-এ PIN দিন'
-                      : 'Adult 18+ Settings থেকে চালু করুন');
+                      ? tr('Enter the PIN in the Adult tab')
+                      : tr('Turn on Adult 18+ in Settings'));
                 }
               },
               child: Row(children: [
@@ -1047,9 +1052,9 @@ class _ShowScreenState extends State<ShowScreen> {
               ]),
             ),
           ] else if (sections.isEmpty)
-            const Padding(
-              padding: EdgeInsets.only(top: 24),
-              child: Text('কিছু পাওয়া যায়নি'),
+            Padding(
+              padding: const EdgeInsets.only(top: 24),
+              child: Text(tr('Nothing found')),
             )
           else
             for (final section in sections) ...[
@@ -1105,7 +1110,7 @@ class _RowPageState extends State<_RowPage> {
         ),
         Expanded(
           child: shown.isEmpty
-              ? const Center(child: Text('কিছু পাওয়া যায়নি'))
+              ? Center(child: Text(tr('Nothing found')))
               : GridView.builder(
                   cacheExtent: 600,
                   padding: const EdgeInsets.all(14),
@@ -1205,7 +1210,7 @@ class _PlatformPageState extends State<_PlatformPage> {
       if (mounted) {
         setState(() {
           loadingMore = false;
-          note = 'আনা গেল না। আবার চেষ্টা করুন।';
+          note = tr('Could not load. Try again.');
         });
       }
     }
@@ -1274,7 +1279,7 @@ class _PlatformPageState extends State<_PlatformPage> {
         items = [...items, ...extra];
         loadingMore = false;
         note = live.isEmpty
-            ? 'Deepto live catalogue আসেনি, static list দেখাচ্ছে।'
+            ? tr('Deepto live catalogue did not arrive, showing the static list.')
             : '';
       });
       return;
@@ -1288,8 +1293,7 @@ class _PlatformPageState extends State<_PlatformPage> {
         loadingMore = false;
         note = provider.isEmpty
             ? ''
-            : 'Catalogue-এ tagged title নেই — TMDB provider list দেখাচ্ছে। '
-                'Title-এ tap করলে catalogue source খোঁজা হবে।';
+            : tr('No tagged titles in the catalogue — showing the TMDB provider list. Tap a title to search catalogue sources.');
       });
     }
   }
@@ -1391,8 +1395,9 @@ class _PlatformPageState extends State<_PlatformPage> {
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()
           ..showSnackBar(SnackBar(
-              content: Text(
-                  '"${item.title}" catalogue-এ এখনো নেই, source পাওয়া যায়নি।'),
+              content: Text(tr(
+                  '"{t}" is not in the catalogue yet, no source found.')
+                  .replaceAll('{t}', item.title)),
               behavior: SnackBarBehavior.floating));
         return;
       }
@@ -1427,7 +1432,7 @@ class _PlatformPageState extends State<_PlatformPage> {
             child: TextField(
               onChanged: (v) => setState(() => filter = v.trim()),
               decoration: InputDecoration(
-                hintText: '${widget.name}-এ খুঁজুন (${items.length})',
+                hintText: tr('Search in {name} ({n})').replaceAll('{name}', widget.name).replaceAll('{n}', '${items.length}'),
                 prefixIcon: const Icon(Icons.search),
                 isDense: true,
               ),
@@ -1446,18 +1451,21 @@ class _PlatformPageState extends State<_PlatformPage> {
                       child: Column(mainAxisSize: MainAxisSize.min, children: [
                         Text(
                             filter.isNotEmpty
-                                ? '"$filter" ${widget.name}-এ পাওয়া যায়নি।'
+                                ? tr('"{q}" not found in {name}.')
+                                    .replaceAll('{q}', filter)
+                                    .replaceAll('{name}', widget.name)
                                 : widget.deepto
-                                ? 'Deepto Play-এর title পাওয়া যায়নি।'
+                                ? tr('No Deepto Play titles found.')
                                 : adultPlatforms.contains(widget.name)
-                                    ? '${widget.name}-এর title catalogue-এ এখনো নেই।'
-                                    : '${widget.name}-এর tagged title catalogue-এ নেই, '
-                                        'TMDB provider list-ও পাওয়া যায়নি।',
+                                    ? tr('{name} titles are not in the catalogue yet.')
+                                        .replaceAll('{name}', widget.name)
+                                    : tr('No tagged {name} titles in the catalogue, and no TMDB provider list found.')
+                                        .replaceAll('{name}', widget.name),
                             textAlign: TextAlign.center),
                         if (!loadingMore && filter.isEmpty)
                           TextButton(
                               onPressed: _loadMore,
-                              child: const Text('আবার চেষ্টা করুন')),
+                              child: Text(tr('Try again'))),
                       ]),
                     ),
                   )
@@ -1516,10 +1524,10 @@ class _PlatformPageState extends State<_PlatformPage> {
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(fontSize: 12)),
                               if (item.sources.isEmpty)
-                                const Text('source খুঁজতে tap করুন',
+                                Text(tr('Tap to find sources'),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontSize: 10)),
+                                    style: const TextStyle(fontSize: 10)),
                             ]),
                         ),
                       ));
@@ -1564,12 +1572,22 @@ class _ShowDetailState extends State<ShowDetail> {
   int discoveredEps = 0;
   bool _manualSource = false;
   bool _playing = false; // double-tap Play Now queued play() twice
+  // Old-detail extras (TMDB via Worker; empty = not available).
+  String _backdrop = '';
+  String _tagline = '';
+  double _rating = 0;
+  int _runtimeMin = 0;
+  List<String> _genres = [];
+  List<Map> _cast = [];
+  List<ShowItem> _similar = [];
+  int _epRangeStart = 1;
 
   @override
   void initState() {
     super.initState();
     poster = widget.item.poster;
     episode = widget.initialEpisode < 1 ? 1 : widget.initialEpisode;
+    _epRangeStart = ((episode - 1) ~/ 50) * 50 + 1;
     _init();
   }
 
@@ -1581,7 +1599,7 @@ class _ShowDetailState extends State<ShowDetail> {
       debugPrint('Detail catalogue failed: $e');
       if (mounted) {
         setState(() => resolveNote =
-            'Catalogue লোড হয়নি। ফিরে গিয়ে আবার খুলুন।');
+            tr('Catalogue not loaded. Go back and open again.'));
       }
       return;
     }
@@ -1665,6 +1683,7 @@ class _ShowDetailState extends State<ShowDetail> {
       // clamp so the selector shows a real selected episode.
       final total = _episodeTotal;
       if (total > 0 && episode > total) episode = total;
+      _epRangeStart = ((episode - 1) ~/ 50) * 50 + 1;
       // Deepto own thumbnail + overview, never TMDB/MLBD (parts 14/25).
       for (final s in list) {
         if (s.site == 'deeptoplay') {
@@ -1676,6 +1695,7 @@ class _ShowDetailState extends State<ShowDetail> {
     });
     _resolve();
     _tmdbPoster();
+    _tmdbExtra();
   }
 
   /// TMDB-first poster via Worker, year-match guard; anime / Deepto Play /
@@ -1691,6 +1711,130 @@ class _ShowDetailState extends State<ShowDetail> {
     setState(() {
       poster = hit['poster']!;
       if ((hit['overview'] ?? '').isNotEmpty) overview = hit['overview']!;
+    });
+  }
+
+  /// TMDB detail extras via Worker (backdrop, genres, tagline,
+  /// runtime, rating, cast, similar): same skip rules and strict
+  /// exact-title + year guard as the poster — an ambiguous remake
+  /// match shows nothing extra rather than another film's cast.
+  /// Similar titles only surface when the catalogue actually has
+  /// them, so every card tap lands on real sources.
+  Future<void> _tmdbExtra() async {
+    if (widget.deeptoPlay || widget.ownPoster) return;
+    if (widget.item.type == 'anime') return;
+    if (sources.any((s) => s.site == 'deeptoplay' || s.isAnime)) return;
+    if (isBangladeshiPlatformTitle(sources)) return;
+    final clean = widget.item.title
+        .replaceAll(
+            RegExp(r'\s*[-–:]?\s*(season\s*\d{1,2}|s\d{1,2})\s*$',
+                caseSensitive: false),
+            '')
+        .trim();
+    if (clean.isEmpty) return;
+    final kind = widget.item.type == 'movie' ? 'movie' : 'tv';
+    final wantYear = int.tryParse(widget.item.year) ?? 0;
+    final data = await tmdbViaWorker('search/$kind', {
+      'query': clean,
+      'include_adult': 'false',
+      if (wantYear > 0)
+        (kind == 'movie' ? 'primary_release_year' : 'first_air_date_year'):
+            '$wantYear',
+    });
+    if (!mounted || data is! Map || data['results'] is! List) return;
+    final want = showNorm(clean);
+    final exact = <Map>[];
+    for (final r in data['results'] as List) {
+      if (r is! Map || r['id'] == null || r['adult'] == true) continue;
+      final date = '${r['release_date'] ?? r['first_air_date'] ?? ''}';
+      final gotYear =
+          date.length >= 4 ? int.tryParse(date.substring(0, 4)) ?? 0 : 0;
+      if (wantYear > 0 && gotYear > 0 && (gotYear - wantYear).abs() > 1) {
+        continue;
+      }
+      final names = [
+        '${r['title'] ?? ''}',
+        '${r['name'] ?? ''}',
+        '${r['original_title'] ?? ''}',
+        '${r['original_name'] ?? ''}',
+      ].map(showNorm).where((n) => n.isNotEmpty);
+      if (names.contains(want)) exact.add(r);
+    }
+    Map? pick;
+    if (exact.length == 1) {
+      pick = exact.first;
+    } else if (exact.length > 1 && wantYear > 0) {
+      final yearHits = exact.where((r) {
+        final date = '${r['release_date'] ?? r['first_air_date'] ?? ''}';
+        return date.startsWith('$wantYear');
+      }).toList();
+      if (yearHits.length == 1) pick = yearHits.first;
+    }
+    if (pick == null) return;
+    final detail = await tmdbViaWorker('$kind/${pick['id']}', {
+      'language': 'en-US',
+      'append_to_response': 'credits,similar',
+    });
+    if (!mounted || detail is! Map || detail['id'] == null) return;
+    if (detail['adult'] == true) return;
+    final backdropPath = '${detail['backdrop_path'] ?? ''}';
+    final genres = <String>[
+      if (detail['genres'] is List)
+        for (final g in detail['genres'] as List)
+          if (g is Map && '${g['name'] ?? ''}'.isNotEmpty) '${g['name']}',
+    ];
+    var runtime = (detail['runtime'] as num?)?.toInt() ?? 0;
+    if (runtime <= 0 &&
+        detail['episode_run_time'] is List &&
+        (detail['episode_run_time'] as List).isNotEmpty) {
+      runtime =
+          ((detail['episode_run_time'] as List).first as num?)?.toInt() ?? 0;
+    }
+    final castRaw = (detail['credits'] is Map)
+        ? (detail['credits'] as Map)['cast']
+        : null;
+    final cast = <Map>[
+      if (castRaw is List)
+        for (final p in castRaw)
+          if (p is Map && '${p['name'] ?? ''}'.isNotEmpty) p,
+    ].take(12).toList();
+    // Similar -> catalogue only (exact clean-key, year guard).
+    final similar = <ShowItem>[];
+    final simRaw = (detail['similar'] is Map)
+        ? (detail['similar'] as Map)['results']
+        : null;
+    final cat = ShowCatalogue.loaded;
+    if (cat != null && simRaw is List) {
+      final seen = <String>{showCleanKey(widget.item.title)};
+      for (final r in simRaw) {
+        if (similar.length >= 12) break;
+        if (r is! Map || r['adult'] == true) continue;
+        final t = '${r['title'] ?? r['name'] ?? ''}'.trim();
+        if (t.isEmpty || !seen.add(showCleanKey(t))) continue;
+        final date = '${r['release_date'] ?? r['first_air_date'] ?? ''}';
+        final y = date.length >= 4 ? date.substring(0, 4) : '';
+        for (final hit in cat.search(t, limit: 10)) {
+          if (showCleanKey(hit.title) != showCleanKey(t)) continue;
+          if (y.isNotEmpty && hit.year.isNotEmpty && hit.year != y) continue;
+          similar.add(hit);
+          break;
+        }
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      if (backdropPath.startsWith('/')) {
+        _backdrop = 'https://image.tmdb.org/t/p/w780$backdropPath';
+      }
+      _genres = genres;
+      _tagline = '${detail['tagline'] ?? ''}'.trim();
+      _runtimeMin = runtime;
+      _rating = (detail['vote_average'] as num?)?.toDouble() ?? 0;
+      _cast = cast;
+      _similar = similar;
+      if (overview.isEmpty && '${detail['overview'] ?? ''}'.isNotEmpty) {
+        overview = '${detail['overview']}';
+      }
     });
   }
 
@@ -1715,7 +1859,7 @@ class _ShowDetailState extends State<ShowDetail> {
       if (mounted && gen == _resolveGen) {
         setState(() {
           resolving = false;
-          resolveNote = 'Stream খোঁজা গেল না। Source বদলে দেখুন।';
+          resolveNote = tr('Could not find a stream. Try another source.');
         });
       }
       return;
@@ -1779,8 +1923,9 @@ class _ShowDetailState extends State<ShowDetail> {
           if (tries[i]?.hasStream ?? false) {
             chosen = next[i];
             outcome = ResolveOutcome(tries[i]!.options,
-                note: '${s.siteName}-এ সরাসরি stream পাওয়া যায়নি, '
-                    '${chosen.siteName} থেকে চলবে।',
+                note: tr('No direct stream on {a}, will play from {b}.')
+                    .replaceAll('{a}', s.siteName)
+                    .replaceAll('{b}', chosen.siteName),
                 episodeTotal: tries[i]!.episodeTotal);
             break;
           }
@@ -1856,8 +2001,8 @@ class _ShowDetailState extends State<ShowDetail> {
       if (mounted) {
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()
-          ..showSnackBar(const SnackBar(
-              content: Text('Downloads-এ রাখা হলো — Downloads থেকে শুরু করুন।'),
+          ..showSnackBar(SnackBar(
+              content: Text(tr('Saved to Downloads — start it from Downloads.')),
               behavior: SnackBarBehavior.floating));
       }
       return;
@@ -1888,8 +2033,8 @@ class _ShowDetailState extends State<ShowDetail> {
       // re-resolve, which auto-nexts to the next working source.
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(
-            content: Text('এই server চলল না, অন্য source দেখছি।'),
+        ..showSnackBar(SnackBar(
+            content: Text(tr('This server did not work, looking at another source.')),
             behavior: SnackBarBehavior.floating));
       await _resolve();
       return;
@@ -1924,9 +2069,8 @@ class _ShowDetailState extends State<ShowDetail> {
       // below; Source switching stays in-app.
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(
-            content: Text('সরাসরি stream পাওয়া যায়নি। Source বদলান, '
-                'বা নিচে Where to watch থেকে website খুলুন।'),
+        ..showSnackBar(SnackBar(
+            content: Text(tr('No direct stream found. Change the source, or open the website from Where to watch below.')),
             behavior: SnackBarBehavior.floating));
     }
   }
@@ -1961,35 +2105,167 @@ class _ShowDetailState extends State<ShowDetail> {
     }
   }
 
+  /// Genre chip tap: catalogue titles tagged with that genre
+  /// (meta word match, same lane as the Genres chip rows).
+  void _openGenre(String genre) {
+    final cat = ShowCatalogue.loaded;
+    if (cat == null) return;
+    final variants = <String>[
+      genre.toLowerCase(),
+      if (genre == 'Science Fiction') 'sci-fi',
+      if (genre == 'Sci-Fi') 'science fiction',
+    ];
+    var items = const <ShowItem>[];
+    for (final v in variants) {
+      items = cat.browse(word: v, limit: 60);
+      if (items.isNotEmpty) break;
+    }
+    pushOnce(
+        context,
+        MaterialPageRoute<void>(
+            builder: (_) => _RowPage(genre, items,
+                onOpen: (it) => pushOnce(
+                    context,
+                    MaterialPageRoute<void>(
+                        builder: (_) => ShowDetail(it,
+                            preferredSite: it.sources.isEmpty
+                                ? ''
+                                : it.sources.first.site))))));
+  }
+
+  Widget _siteIcon(ShowSource s) {
+    final host = Uri.tryParse(s.origin.isNotEmpty ? s.origin : s.pageUrl)
+            ?.host ??
+        '';
+    Widget letter() => Container(
+          width: 38,
+          height: 38,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+              color: Theme.of(context)
+                  .colorScheme
+                  .onSurface
+                  .withValues(alpha: .08),
+              borderRadius: BorderRadius.circular(10)),
+          child: Text(
+              s.siteName.isEmpty ? '?' : s.siteName[0].toUpperCase(),
+              style: const TextStyle(fontWeight: FontWeight.w800)),
+        );
+    if (host.isEmpty) return letter();
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: Image.network(
+        'https://www.google.com/s2/favicons?sz=64&domain=$host',
+        width: 38,
+        height: 38,
+        cacheWidth: 76,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => letter(),
+      ),
+    );
+  }
+
+  String _runtimeLabel(int min) => min >= 60
+      ? tr('{h}h {m}m')
+          .replaceAll('{h}', '${min ~/ 60}')
+          .replaceAll('{m}', '${min % 60}')
+      : tr('{m}m').replaceAll('{m}', '$min');
+
   @override
   Widget build(BuildContext context) {
     final item = widget.item;
     final eps = _episodeTotal;
+    final epStart = eps <= 0
+        ? 1
+        : (_epRangeStart > eps ? ((eps - 1) ~/ 50) * 50 + 1 : _epRangeStart);
     final seasons =
         ShowCatalogue.loaded?.seasonCards(item.title, type: item.type) ??
-        const <ShowItem>[];
+            const <ShowItem>[];
+    final c = Theme.of(context).colorScheme;
+    final width = MediaQuery.sizeOf(context).width;
+    final heroH = width * 11 / 16;
+    final meta = <String>[
+      tr(item.type == 'movie' ? 'Movie' : 'Series').toUpperCase(),
+      if (item.year.isNotEmpty) item.year,
+      if (_runtimeMin > 0) _runtimeLabel(_runtimeMin),
+      if (_rating > 0) '★ ${_rating.toStringAsFixed(1)}',
+      if (item.season > 0)
+        tr('Season {n}').replaceAll('{n}', '${item.season}'),
+      if (item.dub) 'DUB',
+      tr('{n} sources').replaceAll('{n}', '${sources.length}'),
+    ].join(' · ');
     return Scaffold(
-      appBar: AppBar(
-          title: Text(item.title,
-              maxLines: 1, overflow: TextOverflow.ellipsis)),
-      body: ListView(padding: const EdgeInsets.all(16), children: [
-        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(16),
-            child: _posterImage(context, poster,
-                width: 120,
-                height: 180,
-                cacheWidth: 500,
-                // Catalogue poster first among fallbacks: a TMDB
-                // poster that 404s at load must fall back to it,
-                // not straight to another site's poster (part 24).
-                fallbacks: [
-                  item.poster,
-                  for (final s in sources) s.poster
-                ]),
+      body: ListView(padding: EdgeInsets.zero, children: [
+        // Old hero: 16/11 backdrop fading into the page, glass X
+        // top-left, poster overlapping the hero's bottom edge.
+        Stack(clipBehavior: Clip.none, children: [
+          SizedBox(
+            width: width,
+            height: heroH,
+            child: Stack(fit: StackFit.expand, children: [
+              _posterImage(context, _backdrop,
+                  width: width,
+                  height: heroH,
+                  cacheWidth: 780,
+                  fallbacks: [
+                    poster,
+                    item.poster,
+                    for (final s in sources) s.poster,
+                  ]),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.black.withValues(alpha: .25),
+                      Colors.transparent,
+                      Theme.of(context).scaffoldBackgroundColor,
+                    ],
+                    stops: const [0, .55, 1],
+                  ),
+                ),
+              ),
+            ]),
           ),
-          const SizedBox(width: 14),
-          Expanded(
+          Positioned(
+            left: 14,
+            top: MediaQuery.paddingOf(context).top + 10,
+            child: ClipOval(
+              child: BackdropFilter(
+                filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: Material(
+                  color: Colors.black.withValues(alpha: .38),
+                  child: IconButton(
+                    tooltip: tr('Close'),
+                    icon: const Icon(Icons.close, color: Colors.white),
+                    onPressed: () => Navigator.of(context).maybePop(),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            left: 16,
+            bottom: -44,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: _posterImage(context, poster,
+                  width: 104,
+                  height: 156,
+                  cacheWidth: 342,
+                  fallbacks: [
+                    item.poster,
+                    for (final s in sources) s.poster
+                  ]),
+            ),
+          ),
+        ]),
+        // Title + meta beside the overlapping poster.
+        Padding(
+          padding: const EdgeInsets.fromLTRB(136, 10, 16, 0),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 58),
             child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -1997,187 +2273,416 @@ class _ShowDetailState extends State<ShowDetail> {
                       style: const TextStyle(
                           fontSize: 22, fontWeight: FontWeight.w800)),
                   const SizedBox(height: 6),
-                  Text('${item.year} · ${item.type == 'movie' ? 'Movie' : 'Series'}'
-                      '${item.season > 0 ? ' · Season ${item.season}' : ''}'
-                      '${item.dub ? ' · DUB' : ''}'),
-                  Text('${sources.length} sources'),
-                  if (overview.isNotEmpty) ...[
-                    const SizedBox(height: 8),
-                    const Text('Storyline',
-                        style: TextStyle(fontWeight: FontWeight.w700)),
-                    Text(overview, maxLines: 6, overflow: TextOverflow.ellipsis),
-                  ],
+                  Text(meta,
+                      style:
+                          TextStyle(fontSize: 12.5, color: c.onSurfaceVariant)),
                 ]),
           ),
-        ]),
-        const SizedBox(height: 16),
-        Row(children: [
-          Expanded(
-            child: FilledButton.icon(
-              onPressed: resolving ? null : _playNow,
-              icon: const Icon(Icons.play_arrow),
-              label: Text(resolving ? 'Finding…' : 'Play Now'),
-            ),
-          ),
-          const SizedBox(width: 10),
-          OutlinedButton.icon(
-            onPressed: sources.isEmpty ? null : _pickSource,
-            icon: const Icon(Icons.layers_outlined),
-            label: Text(selected?.siteName ?? 'Source'),
-          ),
-        ]),
-        if (seasons.length > 1) ...[
-          const SizedBox(height: 18),
-          const Text('Seasons',
-              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 8),
-          Wrap(spacing: 8, children: [
-            for (final sn in seasons)
-              ChoiceChip(
-                label: Text('Season ${sn.season}'),
-                selected: sn.season == item.season,
-                onSelected: (_) {
-                  if (sn.season != item.season) {
-                    replaceOnce(context, 
-                        MaterialPageRoute<void>(
-                            builder: (_) => ShowDetail(sn,
-                                preferredSite: widget.preferredSite,
-                                deeptoPlay: widget.deeptoPlay,
-                                ownPoster: widget.ownPoster)));
-                  }
-                },
-              ),
-          ]),
-        ],
-        if (item.type != 'movie' && eps > 1) ...[
-          const SizedBox(height: 18),
-          Row(children: [
-            Expanded(
-              child: Text('Episodes ($eps) · Ep $episode',
-                  style: const TextStyle(
-                      fontSize: 17, fontWeight: FontWeight.w700)),
-            ),
-            IconButton(
-              tooltip: 'আগের episode',
-              icon: const Icon(Icons.skip_previous),
-              onPressed: episode > 1
-                  ? () {
-                      setState(() => episode--);
-                      _resolve();
-                    }
-                  : null,
-            ),
-            IconButton(
-              tooltip: 'পরের episode',
-              icon: const Icon(Icons.skip_next),
-              onPressed: episode < eps
-                  ? () {
-                      setState(() => episode++);
-                      _resolve();
-                    }
-                  : null,
-            ),
-          ]),
-          const SizedBox(height: 8),
-          // All episodes, horizontally scrollable (long anime > 200 eps
-          // must not be truncated, part 20).
-          SizedBox(
-            height: 40 * fontGrow(context),
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: eps,
-              separatorBuilder: (_, __) => const SizedBox(width: 6),
-              itemBuilder: (_, i) {
-                final e = i + 1;
-                return ChoiceChip(
-                  label: Text('$e'),
-                  selected: episode == e,
-                  onSelected: (_) {
-                    setState(() => episode = e);
-                    _resolve();
-                  },
-                );
-              },
-            ),
-          ),
-        ],
-        const SizedBox(height: 18),
-        const Text('Servers / Quality',
-            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-        if (resolving) const LinearProgressIndicator(),
-        if (!resolving && resolveNote.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            child: Text(resolveNote),
-          ),
-        if (!resolving && options.isEmpty && resolveNote.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 8),
-            child: Text('এই source-এ সরাসরি server পাওয়া যায়নি। '
-                'নিচে Where to watch থেকে website খুলুন, বা Source বদলান।'),
-          ),
-        for (final o in options)
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: Icon(o.isDownload
-                ? Icons.download_outlined
-                : Icons.play_circle_outline),
-            title: Text(o.label),
-            subtitle: Text(o.server),
-            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-              if (o.quality > 0) Text('${o.quality}p'),
-              // Save any direct/download option to Downloads (part 33).
-              IconButton(
-                tooltip: 'Downloads-এ রাখুন',
-                icon: const Icon(Icons.download_outlined),
-                onPressed: () async {
-                  await addDownload(DownloadEntry(
-                      title: widget.item.title,
-                      label: o.label,
-                      url: o.url,
-                      site: selected?.siteName ?? o.server,
-                      ref: selected?.pageUrl ?? '',
-                      added: DateTime.now().millisecondsSinceEpoch));
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Downloads-এ রাখা হলো')));
-                  }
-                },
-              ),
-            ]),
-            onTap: () => _playOption(o),
-          ),
-        const SizedBox(height: 18),
-        Text('Where to watch · ${sources.length} websites',
-            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-        for (var si = 0; si < sources.length; si++)
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.open_in_browser),
-            title: Text(sources[si].siteName),
-            subtitle: Text(
-                sources[si].site == 'deeptoplay'
-                    ? (sources[si].hasVideo
-                        ? '${sources[si].title} · Deepto Play-তেই চলবে (VIP সহ)'
-                        : '${sources[si].title} · Deepto Play search page (exact page catalogue-এ নেই)')
-                    : (sources[si].site == 'mlsbd' &&
-                            !sources[si].hasVideo
-                        ? '${sources[si].title} · MLSBD search page (backup, exact page catalogue-এ নেই)'
-                        : (sources[si].hasVideo
-                            ? sources[si].title
-                            : '${sources[si].title} · no video proof')),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis),
-            trailing: Text(
-                '${sources[si].dub ? 'DUB · ' : ''}'
-                '${si == 0 ? 'Best match' : 'Found'}',
-                style: const TextStyle(fontSize: 11)),
-            // Empty pageUrl row was a dead tap (browse('')).
-            onTap: sources[si].pageUrl.isEmpty ? null : () => browse(sources[si].pageUrl),
-          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+          child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (_genres.isNotEmpty) ...[
+                  Wrap(spacing: 8, runSpacing: 8, children: [
+                    for (final g in _genres)
+                      ActionChip(
+                          label: Text(g), onPressed: () => _openGenre(g)),
+                  ]),
+                  const SizedBox(height: 12),
+                ],
+                if (_tagline.isNotEmpty) ...[
+                  Text(_tagline,
+                      style: TextStyle(
+                          fontStyle: FontStyle.italic,
+                          color: c.onSurfaceVariant)),
+                  const SizedBox(height: 10),
+                ],
+                Text(tr('Storyline'),
+                    style: const TextStyle(
+                        fontSize: 17, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 6),
+                // Full width, untruncated; honest placeholder when
+                // neither TMDB nor the catalogue has a storyline.
+                Text(overview.isNotEmpty
+                    ? overview
+                    : tr('No storyline available yet.')),
+                const SizedBox(height: 20),
+                // Where header row: title + season selector + Play Now.
+                Row(children: [
+                  Expanded(
+                    child: Text(
+                        '${tr('Where to watch')} · ${sources.length}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 17, fontWeight: FontWeight.w700)),
+                  ),
+                  if (seasons.length > 1)
+                    DropdownButton<int>(
+                      value: seasons.any((s) => s.season == item.season)
+                          ? item.season
+                          : seasons.first.season,
+                      underline: const SizedBox.shrink(),
+                      items: [
+                        for (final sn in seasons)
+                          DropdownMenuItem(
+                              value: sn.season,
+                              child: Text(tr('Season {n}')
+                                  .replaceAll('{n}', '${sn.season}'))),
+                      ],
+                      onChanged: (v) {
+                        if (v == null || v == item.season) return;
+                        final sn =
+                            seasons.firstWhere((s) => s.season == v);
+                        replaceOnce(
+                            context,
+                            MaterialPageRoute<void>(
+                                builder: (_) => ShowDetail(sn,
+                                    preferredSite: widget.preferredSite,
+                                    deeptoPlay: widget.deeptoPlay,
+                                    ownPoster: widget.ownPoster)));
+                      },
+                    ),
+                  IconButton(
+                    tooltip: tr('Source'),
+                    icon: const Icon(Icons.layers_outlined),
+                    onPressed: sources.isEmpty ? null : _pickSource,
+                  ),
+                  FilledButton.icon(
+                    onPressed: resolving ? null : _playNow,
+                    icon: const Icon(Icons.play_arrow),
+                    label: Text(resolving ? tr('Finding…') : tr('Play Now')),
+                  ),
+                ]),
+                const SizedBox(height: 10),
+                for (var si = 0; si < sources.length; si++) ...[
+                  Glass(
+                    radius: 18,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 10),
+                    onTap: sources[si].pageUrl.isEmpty
+                        ? null
+                        : () => browse(sources[si].pageUrl),
+                    child: Row(children: [
+                      _siteIcon(sources[si]),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(sources[si].siteName,
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w700)),
+                              Text(
+                                  sources[si].site == 'deeptoplay'
+                                      ? (sources[si].hasVideo
+                                          ? tr('{t} · will play on Deepto Play itself (incl. VIP)')
+                                              .replaceAll(
+                                                  '{t}', sources[si].title)
+                                          : tr('{t} · Deepto Play search page (exact page not in catalogue)')
+                                              .replaceAll(
+                                                  '{t}', sources[si].title))
+                                      : (sources[si].site == 'mlsbd' &&
+                                              !sources[si].hasVideo
+                                          ? tr('{t} · MLSBD search page (backup, exact page not in catalogue)')
+                                              .replaceAll(
+                                                  '{t}', sources[si].title)
+                                          : (sources[si].hasVideo
+                                              ? sources[si].title
+                                              : '${sources[si].title} · ${tr('no video proof')}')),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      color: c.onSurfaceVariant)),
+                            ]),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                          '${sources[si].dub ? 'DUB · ' : ''}'
+                          '${si == 0 ? tr('Best match') : tr('Found')}',
+                          style: const TextStyle(fontSize: 11)),
+                      if (sources[si] == selected) ...[
+                        const SizedBox(width: 6),
+                        Icon(Icons.check_circle, size: 18, color: c.primary),
+                      ],
+                      const SizedBox(width: 4),
+                      const Icon(Icons.open_in_browser, size: 18),
+                    ]),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                if (item.type != 'movie' && eps > 1) ...[
+                  const SizedBox(height: 12),
+                  Row(children: [
+                    Expanded(
+                      child: Text(
+                          '${tr('Episodes')} ($eps) · ${tr('Ep {n}').replaceAll('{n}', '$episode')}',
+                          style: const TextStyle(
+                              fontSize: 17, fontWeight: FontWeight.w700)),
+                    ),
+                    IconButton(
+                      tooltip: tr('Previous episode'),
+                      icon: const Icon(Icons.skip_previous),
+                      onPressed: episode > 1
+                          ? () {
+                              setState(() {
+                                episode--;
+                                _epRangeStart =
+                                    ((episode - 1) ~/ 50) * 50 + 1;
+                              });
+                              _resolve();
+                            }
+                          : null,
+                    ),
+                    IconButton(
+                      tooltip: tr('Next episode'),
+                      icon: const Icon(Icons.skip_next),
+                      onPressed: episode < eps
+                          ? () {
+                              setState(() {
+                                episode++;
+                                _epRangeStart =
+                                    ((episode - 1) ~/ 50) * 50 + 1;
+                              });
+                              _resolve();
+                            }
+                          : null,
+                    ),
+                  ]),
+                  if (eps > 50) ...[
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      height: 40 * fontGrow(context),
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: (eps + 49) ~/ 50,
+                        separatorBuilder: (_, __) => const SizedBox(width: 6),
+                        itemBuilder: (_, i) {
+                          final start = i * 50 + 1;
+                          final end = start + 49 > eps ? eps : start + 49;
+                          return ChoiceChip(
+                            label: Text('$start–$end'),
+                            selected: epStart == start,
+                            onSelected: (_) =>
+                                setState(() => _epRangeStart = start),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  GridView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    itemCount:
+                        (epStart + 49 > eps ? eps : epStart + 49) -
+                            epStart +
+                            1,
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 6,
+                            mainAxisSpacing: 8,
+                            crossAxisSpacing: 8,
+                            childAspectRatio: 1.5),
+                    itemBuilder: (_, i) {
+                      final e = epStart + i;
+                      return e == episode
+                          ? FilledButton(
+                              onPressed: () {},
+                              style: FilledButton.styleFrom(
+                                  padding: EdgeInsets.zero),
+                              child: Text('$e'))
+                          : OutlinedButton(
+                              onPressed: () {
+                                setState(() => episode = e);
+                                _resolve();
+                              },
+                              style: OutlinedButton.styleFrom(
+                                  padding: EdgeInsets.zero),
+                              child: Text('$e'));
+                    },
+                  ),
+                ],
+                const SizedBox(height: 18),
+                Text(tr('Servers / Quality'),
+                    style: const TextStyle(
+                        fontSize: 17, fontWeight: FontWeight.w700)),
+                if (resolving) const LinearProgressIndicator(),
+                if (!resolving && resolveNote.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Text(resolveNote),
+                  ),
+                if (!resolving && options.isEmpty && resolveNote.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Text(tr(
+                        'No direct server on this source. Open the website from Where to watch below, or change the source.')),
+                  ),
+                for (final o in options)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(o.isDownload
+                        ? Icons.download_outlined
+                        : Icons.play_circle_outline),
+                    title: Text(o.label),
+                    subtitle: Text(o.server),
+                    trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                      if (o.quality > 0) Text('${o.quality}p'),
+                      IconButton(
+                        tooltip: tr('Save to Downloads'),
+                        icon: const Icon(Icons.download_outlined),
+                        onPressed: () async {
+                          await addDownload(DownloadEntry(
+                              title: widget.item.title,
+                              label: o.label,
+                              url: o.url,
+                              site: selected?.siteName ?? o.server,
+                              ref: selected?.pageUrl ?? '',
+                              added: DateTime.now().millisecondsSinceEpoch));
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                    content: Text(tr('Saved to Downloads'))));
+                          }
+                        },
+                      ),
+                    ]),
+                    onTap: () => _playOption(o),
+                  ),
+                if (_cast.isNotEmpty) ...[
+                  const SizedBox(height: 18),
+                  Text(tr('Cast'),
+                      style: const TextStyle(
+                          fontSize: 17, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    height: 140 * fontGrow(context),
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: _cast.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 12),
+                      itemBuilder: (_, i) {
+                        final p = _cast[i];
+                        final name = '${p['name'] ?? ''}';
+                        final photo = p['profile_path'];
+                        final character = '${p['character'] ?? ''}';
+                        return GestureDetector(
+                          onTap: () => openCastPerson(context, p),
+                          child: SizedBox(
+                            width: 76,
+                            child: Column(children: [
+                              ClipOval(
+                                child: photo is String && photo.isNotEmpty
+                                    ? Image.network(
+                                        'https://image.tmdb.org/t/p/w185$photo',
+                                        width: 68,
+                                        height: 68,
+                                        cacheWidth: 185,
+                                        fit: BoxFit.cover,
+                                        errorBuilder: (_, __, ___) =>
+                                            _castInitial(name, c),
+                                      )
+                                    : _castInitial(name, c),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(name,
+                                  maxLines: 2,
+                                  textAlign: TextAlign.center,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600)),
+                              if (character.isNotEmpty)
+                                Text(character,
+                                    maxLines: 1,
+                                    textAlign: TextAlign.center,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                        fontSize: 11,
+                                        color: c.onSurfaceVariant)),
+                            ]),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+                if (_similar.isNotEmpty) ...[
+                  const SizedBox(height: 18),
+                  Text(tr('More like this'),
+                      style: const TextStyle(
+                          fontSize: 17, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    height: 156 + 52 * fontGrow(context),
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: _similar.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 12),
+                      itemBuilder: (_, i) {
+                        final it = _similar[i];
+                        return GestureDetector(
+                          onTap: () => pushOnce(
+                              context,
+                              MaterialPageRoute<void>(
+                                  builder: (_) => ShowDetail(it,
+                                      preferredSite: it.sources.isEmpty
+                                          ? ''
+                                          : it.sources.first.site))),
+                          child: SizedBox(
+                            width: 104,
+                            child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(14),
+                                    child: _posterImage(context, it.poster,
+                                        width: 104,
+                                        height: 156,
+                                        fallbacks: [
+                                          for (final s in it.sources) s.poster
+                                        ]),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(it.title,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600)),
+                                  Text(
+                                      '${it.year} · ${tr('{n} sources').replaceAll('{n}', '${it.sources.length}')}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                          fontSize: 11,
+                                          color: c.onSurfaceVariant)),
+                                ]),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ]),
+        ),
       ]),
     );
   }
+
+  Widget _castInitial(String name, ColorScheme c) => Container(
+        width: 68,
+        height: 68,
+        alignment: Alignment.center,
+        color: c.surfaceContainerHighest,
+        child: Text(name.isEmpty ? '?' : name[0].toUpperCase(),
+            style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w800)),
+      );
+
 }
 
 /// Downloads (part 33): native engine rows with live progress first,
@@ -2279,13 +2784,13 @@ class _DownloadsState extends State<DownloadsScreen> {
   }
 
   static String _stateLabel(String s) => switch (s) {
-        'QUEUED' => 'অপেক্ষায়',
-        'RUNNING' => 'Download হচ্ছে',
-        'SAVING' => 'Save হচ্ছে',
-        'WAITING_WIFI' => 'Wi-Fi-এর অপেক্ষায়',
-        'PAUSED' => 'থামানো',
-        'DONE' => 'হয়ে গেছে',
-        'FAILED' => 'হয়নি',
+        'QUEUED' => tr('Queued'),
+        'RUNNING' => tr('Downloading'),
+        'SAVING' => tr('Saving'),
+        'WAITING_WIFI' => tr('Waiting for Wi-Fi'),
+        'PAUSED' => tr('Paused'),
+        'DONE' => tr('Done'),
+        'FAILED' => tr('Failed'),
         _ => s,
       };
 
@@ -2313,8 +2818,8 @@ class _DownloadsState extends State<DownloadsScreen> {
     if (!quiet) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text(ok
-            ? (r['error'] ?? 'Download শুরু হলো')
-            : '${r['error'] ?? 'Download শুরু হলো না'}')));
+            ? (r['error'] ?? tr('Download started'))
+            : '${r['error'] ?? tr('Download could not start')}')));
     }
     await _refresh();
     return ok;
@@ -2338,9 +2843,10 @@ class _DownloadsState extends State<DownloadsScreen> {
         // every saved link queued was false when some were refused.
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Text(started == saved.length
-                ? '$startedটা download queue-তে দেওয়া হলো'
-                : '$started/${saved.length}টা download queue-তে দেওয়া হলো, '
-                    'বাকিগুলো শুরু হয়নি')));
+                ? tr('{n} downloads queued').replaceAll('{n}', '$started')
+                : tr('{a}/{b} downloads queued, the rest did not start')
+                    .replaceAll('{a}', '$started')
+                    .replaceAll('{b}', '${saved.length}'))));
       }
     } finally {
       _startingAll = false;
@@ -2351,9 +2857,9 @@ class _DownloadsState extends State<DownloadsScreen> {
   static String _eta(num total, num done, num speed) {
     if (total <= 0 || speed <= 0 || done >= total) return '';
     final sec = ((total - done) / speed).ceil();
-    if (sec < 60) return '~${sec}s বাকি';
-    if (sec < 3600) return '~${(sec / 60).ceil()}m বাকি';
-    return '~${(sec / 3600).toStringAsFixed(1)}h বাকি';
+    if (sec < 60) return tr('~{n}s left').replaceAll('{n}', '$sec');
+    if (sec < 3600) return tr('~{n}m left').replaceAll('{n}', '${(sec / 60).ceil()}');
+    return tr('~{n}h left').replaceAll('{n}', (sec / 3600).toStringAsFixed(1));
   }
 
   Future<void> _nativeAction(String action, Map m) async {
@@ -2410,7 +2916,7 @@ class _DownloadsState extends State<DownloadsScreen> {
         if (state == 'RUNNING' || state == 'QUEUED' ||
             state == 'WAITING_WIFI')
           IconButton(
-            tooltip: 'থামান',
+            tooltip: tr('Pause'),
             icon: const Icon(Icons.pause),
             onPressed: () async {
               await _nativeAction('pause', m);
@@ -2418,7 +2924,7 @@ class _DownloadsState extends State<DownloadsScreen> {
           )
         else if (state == 'PAUSED' || state == 'FAILED')
           IconButton(
-            tooltip: state == 'FAILED' ? 'আবার চেষ্টা' : 'আবার শুরু',
+            tooltip: state == 'FAILED' ? tr('Retry download') : tr('Resume'),
             icon: const Icon(Icons.play_arrow),
             onPressed: () async {
               await _nativeAction('resume', m);
@@ -2428,7 +2934,7 @@ class _DownloadsState extends State<DownloadsScreen> {
         // landing in Download/Onair with its row already gone.
         if (state != 'SAVING')
           IconButton(
-            tooltip: 'মুছুন',
+            tooltip: tr('Delete'),
             icon: const Icon(Icons.delete_outline),
             onPressed: () async {
               await _nativeAction('remove', m);
@@ -2450,7 +2956,7 @@ class _DownloadsState extends State<DownloadsScreen> {
         if (native.any((m) =>
             m['state'] == 'RUNNING' || m['state'] == 'QUEUED'))
           IconButton(
-            tooltip: 'সব থামান',
+            tooltip: tr('Pause all'),
             icon: const Icon(Icons.pause_circle_outline),
             onPressed: () async {
               await dlAction('pauseAll');
@@ -2460,7 +2966,7 @@ class _DownloadsState extends State<DownloadsScreen> {
         if (native.any(
             (m) => m['state'] == 'PAUSED' || m['state'] == 'FAILED'))
           IconButton(
-            tooltip: 'সব আবার শুরু',
+            tooltip: tr('Resume all'),
             icon: const Icon(Icons.play_circle_outline),
             onPressed: () async {
               await dlAction('startAll');
@@ -2469,20 +2975,20 @@ class _DownloadsState extends State<DownloadsScreen> {
           ),
         if (native.isNotEmpty || items.isNotEmpty)
           IconButton(
-            tooltip: 'Finished + saved links মুছুন',
+            tooltip: tr('Delete finished + saved links'),
             icon: const Icon(Icons.delete_sweep_outlined),
             onPressed: () async {
               final yes = await showDialog<bool>(
                 context: context,
                 builder: (d) => AlertDialog(
-                  title: const Text('Finished + saved links মুছবেন?'),
+                  title: Text(tr('Delete finished + saved links?')),
                   actions: [
                     TextButton(
                         onPressed: () => Navigator.pop(d, false),
-                        child: const Text('না')),
+                        child: Text(tr('No'))),
                     FilledButton(
                         onPressed: () => Navigator.pop(d, true),
-                        child: const Text('মুছুন')),
+                        child: Text(tr('Delete'))),
                   ],
                 ),
               );
@@ -2496,9 +3002,10 @@ class _DownloadsState extends State<DownloadsScreen> {
       body: loading
           ? const Center(child: CircularProgressIndicator())
           : native.isEmpty && saved.isEmpty
-              ? const Center(
-                  child: Text('কোনো download নেই\n'
-                      'Title page-এর server-এর পাশে download বোতামে রাখুন'))
+              ? Center(
+                  child: Text(tr('No downloads yet') +
+                      '\n' +
+                      tr('Add one with the download button beside a server on the title page')))
               // Builder, not children: the 1 s progress poll rebuilt
               // every native+saved row each tick, however long the list.
               : ListView.builder(
@@ -2522,7 +3029,7 @@ class _DownloadsState extends State<DownloadsScreen> {
                                 : () => _startAllSaved(saved),
                             icon: const Icon(Icons.playlist_play),
                             label: Text(
-                                _startingAll ? 'শুরু হচ্ছে…' : 'সব শুরু করুন'),
+                                _startingAll ? tr('Starting…') : tr('Start all')),
                           ),
                         ]),
                       );
@@ -2536,7 +3043,7 @@ class _DownloadsState extends State<DownloadsScreen> {
                           '${d.displayFileName} · ${d.status}'),
                       trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                         IconButton(
-                          tooltip: 'Download শুরু করুন',
+                          tooltip: tr('Start download'),
                           icon: _starting.contains(d.url)
                               ? const SizedBox(
                                   width: 20,
@@ -2549,7 +3056,7 @@ class _DownloadsState extends State<DownloadsScreen> {
                               : () => _start(d),
                         ),
                         IconButton(
-                          tooltip: 'মুছুন',
+                          tooltip: tr('Delete'),
                           icon: const Icon(Icons.delete_outline),
                           onPressed: () async {
                             await removeDownload(d.url);

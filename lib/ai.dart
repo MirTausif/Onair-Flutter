@@ -154,14 +154,12 @@ class _AiState extends State<AiScreen> {
         // Route not deployed yet (404) is not an internet problem: say
         // which one it is, catalogue cards below still work either way.
         failure = s.contains('HTTP 404')
-            ? 'Show AI Worker route এখনো live হয়নি। '
-                'নিচে catalogue থেকে verified title দিলাম।'
+            ? tr('The Show AI Worker route is not live yet. Here are verified titles from the catalogue below.')
             : s.contains('TimeoutException')
-                ? 'Show AI উত্তর দিতে দেরি করছে। আবার চেষ্টা করুন — '
-                    'নিচে verified title রইল।'
+                ? tr('Show AI is taking too long to answer. Try again — verified titles are below.')
                 : s.contains('HTTP 429')
-                    ? 'Show AI এখন ব্যস্ত। একটু পরে আবার চেষ্টা করুন।'
-                    : 'উত্তর আনা গেল না। Internet দেখে আবার চেষ্টা করুন।';
+                    ? tr('Show AI is busy right now. Try again in a little while.')
+                    : tr('Could not get an answer. Check your internet and try again.');
       }
     }
     if (!mounted) return;
@@ -176,10 +174,8 @@ class _AiState extends State<AiScreen> {
                 ? null
                 : String.fromCharCodes(answer.runes.take(8000))) ??
             (workerReady
-                ? (failure ?? 'উত্তর আনা গেল না। Internet দেখে আবার চেষ্টা করুন।')
-                : 'Show AI Worker এখনো সেট হয়নি। '
-                    'নিচে catalogue থেকে verified title দিলাম — '
-                    'Worker চালু হলে AI উত্তরও আসবে।'),
+                ? (failure ?? tr('Could not get an answer. Check your internet and try again.'))
+                : tr('The Show AI Worker is not set up yet. Here are verified titles from the catalogue below — AI answers will come once the Worker is live.')),
       });
     });
     _persist();
@@ -219,9 +215,9 @@ class _AiState extends State<AiScreen> {
           ),
           const SizedBox(height: 12),
           if (chat.isEmpty)
-            const Align(
+            Align(
                 alignment: Alignment.centerLeft,
-                child: Text('কোনো chat নেই'))
+                child: Text(tr('No chats')))
           else
             ListTile(
               contentPadding: EdgeInsets.zero,
@@ -229,7 +225,7 @@ class _AiState extends State<AiScreen> {
                   maxLines: 1, overflow: TextOverflow.ellipsis),
               subtitle: Text('${chat.length} messages'),
               trailing: IconButton(
-                tooltip: 'Chat মুছুন',
+                tooltip: tr('Delete chat'),
                 icon: const Icon(Icons.delete_outline),
                 onPressed: busy
                     ? null
@@ -367,10 +363,10 @@ class _AiState extends State<AiScreen> {
                   return Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Padding(
-                          padding: EdgeInsets.fromLTRB(4, 14, 4, 8),
-                          child: Text('Catalogue-এ verified',
-                              style: TextStyle(fontWeight: FontWeight.w700)),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(4, 14, 4, 8),
+                          child: Text(tr('Verified in catalogue'),
+                              style: const TextStyle(fontWeight: FontWeight.w700)),
                         ),
                   SizedBox(
                     // 140 poster + 6 gap + 2 title lines: fixed 190

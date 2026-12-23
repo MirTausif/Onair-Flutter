@@ -24,6 +24,8 @@ import 'dart:typed_data' show BytesBuilder;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 
+import 'i18n.dart' show tr;
+
 /// Existing Onair Worker. Keys live in the Worker, never in the app.
 const String adultWorkerUrl = 'https://onair-ai.tausif01729.workers.dev';
 
@@ -2921,7 +2923,7 @@ Future<List<CreatorItem>> fetchExclusiveCreators() async {
 
 /// Why the last reel fetch came back empty ('' = it did not):
 /// the UI must tell "Reddit blocked us (403)" from "no reels",
-/// instead of one dead "load হয়নি" for both (92 graceful).
+/// instead of one dead "load failed" for both (92 graceful).
 String lastReelFetchError = '';
 
 class ReelItem {
@@ -3008,7 +3010,7 @@ Future<List<ReelItem>> fetchWetreelReels(
     return out;
   } catch (e) {
     debugPrint('wetreel redgifs failed: $e');
-    lastReelFetchError = 'RedGIF reply পড়া গেল না';
+    lastReelFetchError = tr('Could not read RedGIF reply');
     return <ReelItem>[];
   }
 }
@@ -3032,7 +3034,7 @@ Future<List<ReelItem>> fetchRedditReels(
   final AdultFetchResult r = await adultGet(url, timeoutSec: 15);
   if (!r.ok) {
     lastReelFetchError = r.status == 403
-        ? 'Reddit blocked (403) — Open site থেকে Verify করুন'
+        ? tr('Reddit blocked (403) — Verify from Open site')
         : 'Reddit HTTP ${r.status}';
     return <ReelItem>[];
   }
@@ -3101,7 +3103,7 @@ Future<List<ReelItem>> fetchRedditReels(
     return out;
   } catch (e) {
     debugPrint('reddit reels failed: $e');
-    lastReelFetchError = 'Reddit reply পড়া গেল না';
+    lastReelFetchError = tr('Could not read Reddit reply');
     return <ReelItem>[];
   }
 }

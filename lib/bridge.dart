@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'i18n.dart' show tr;
 
 /// Dart side of the Kotlin bridge (MainActivity.kt).
 const _ch = MethodChannel('onair');
@@ -438,13 +439,13 @@ class _InlineReelVideoState extends State<InlineReelVideo>
   @override
   Widget build(BuildContext context) {
     if (_failed) {
-      return const Align(
+      return Align(
         alignment: Alignment.topCenter,
         child: Padding(
-          padding: EdgeInsets.only(top: 54),
+          padding: const EdgeInsets.only(top: 54),
           child: Chip(
-            avatar: Icon(Icons.error_outline, size: 16),
-            label: Text('Inline চলল না — Play চাপুন'),
+            avatar: const Icon(Icons.error_outline, size: 16),
+            label: Text(tr('Inline did not play — tap Play')),
           ),
         ),
       );
@@ -567,7 +568,7 @@ Future<Map> dlAdd(String url, String name, String ext,
     {String referer = ''}) async {
   final String cleanUrl = url.trim();
   if (cleanUrl.length > 8192 || !_isWebUrl(cleanUrl)) {
-    return {'ok': false, 'error': 'সরাসরি download link নয়'};
+    return {'ok': false, 'error': tr('Not a direct download link')};
   }
   try {
     final r = await _ch.invokeMethod<Map>('dlAdd', {
@@ -576,9 +577,9 @@ Future<Map> dlAdd(String url, String name, String ext,
       'ext': ext.length > 10 ? ext.substring(0, 10) : ext,
       'referer': _cleanReferer(referer)
     });
-    return r ?? {'ok': false, 'error': 'Download চালু হলো না'};
+    return r ?? {'ok': false, 'error': tr('Download did not start')};
   } catch (_) {
-    return {'ok': false, 'error': 'Download engine এই build-এ নেই'};
+    return {'ok': false, 'error': tr('Download engine is not in this build')};
   }
 }
 
