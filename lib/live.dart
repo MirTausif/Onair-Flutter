@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show gzip;
 import 'dart:math' show Random;
 import 'dart:typed_data' show Uint8List;
 
@@ -98,10 +99,11 @@ const _icons = {
   'Information': Icons.info_outline,
   'International': Icons.public,
   'General': Icons.tv,
+  'Adult': Icons.no_adult_content,
 };
 
 final _adultChannel = RegExp(
-    r'xxx|mycam|\bmilf|porn|\badult|18\s*\+|\+\s*18|hentai|erotic|\bsex|\bjav|playboy|brazzers|redlight',
+    r'xxx|mycam|\bmilf|porn|\badult|18\s*\+|\+\s*18|hentai|erotic|\bsex|\bjav|playboy|brazzers|redlight|dorcel',
     caseSensitive: false);
 
 // Cached per Channel object: the adult regex + string build ran
@@ -114,6 +116,85 @@ bool _isAdultChannel(Channel c) => _adultCache[c] ??=
     _adultChannel.hasMatch('${c.name} ${c.group} ${c.category}');
 
 String _lowerName(Channel c) => _lowerCache[c] ??= c.name.toLowerCase();
+
+/// Old-app Adult live category: 107 channels (group XXX 92 + XX 15,
+/// Brazzers/Babes/Extasy...). The new playlist.gz was stripped of
+/// them (16,515 rows vs old inbuilt 16,645) and data.dart parseM3u
+/// blocks adult rows from every playlist, so no Adult category
+/// could ever appear even with 18+ ON — the tile, All, search and
+/// filter counts all derive from that library. The exact old
+/// EXTINF rows (name/group/tvg-logo/url, gzip+base64 like the old
+/// inbuilt playlist) live here until playlist.gz + data.dart carry
+/// them again. Decoded lazily and ONLY while AdultGate is open;
+/// deduped against the library by url so a restored playlist
+/// cannot double them. 25 rows carry a playlist logo, the rest
+/// keep the letter placeholder (never an invented logo).
+const _adultM3uGz =
+    'H4sIAIEPLGsC/72ZXW/TMBSG7/kV1bhlqQYXTEhcDPbBxAZoq2BcTU7ipmb5KLZTmv167LRb3eT4'
+    'E5mLTapy+uStfezz2ufl2d3s8sv5u8OjSUGbdnnICS/x+4O7u7uDVx8oenzElL1YcL58N50eHyev'
+    'j14nb5Ojo2lJVnjKMeP36TbqfpHfL/Aqmy5L1JWE8aR60x6/eGl8A0qxDY+YiAmBn605Yp2ZjvuY'
+    'EPopZoRiMz3vY4K002ZtUS4iQslrB/Y6iH7a0AyXllHpY0LoV7gxo0vcBHInF02ZW+GFCAp5wQ1G'
+    'JeHd5DOpC0u+003og4y8ZwEz0LIHy/iLiBDydfcRVbPvkxnG9eSC0HLzS5h4kYQnVZehiq+SrKnE'
+    'i3Dtgby+vDrXwypSzj1gP5u2LmwCOxnkoxDxdrvcQV5KCvE15kE8oSi1qUQixgN5ljZ1Z2NiGeSj'
+    'kxFknW8kgzygH2hbY86xjZtu4zzQV4iTGtnAZR/lgf2xIHa5f2SQzzCUTZ3bB6GP8pmyGpWGuRJP'
+    'fTSSQuQAs4okBWI++d/zJre/W0K5Hsv65x7YW7Fz2hcB66N81j/OSVvZsFUf5ZcAf341qXHuZYAD'
+    'UvybXImvTwT5ucbI7T0hS74S9TwRK6l/gaAzR+DzxgyxHPdlyZFJdEqyBy1LpE8unnvgZmK7NeEc'
+    't2OJO8ecsIUWNu8fO7K+NbRmHFEtbbkN8PipYvmZfqnbupOwy5pjSlFGUKkFkl2Ma9b1e6k+5Vy3'
+    '2n74vn43jNzKddCUZQUOmteqkoZHi3J0OpLzCdE8a3aHhhFrsQ1w5H1sswfFtY5w2ea5669cUIxZ'
+    'U+nl8acIR+JNy6Qt0PLo5rlrlmGWmmjl5rmrtqYt9CueyqeOpAtUF6n408KKbYAj77l4QyzH2t1n'
+    'R1MtiVx7jX7Msl2M68raGjL90nJ3bNuVKryNaaG6WZ/NTHSGSRhXe74qDktxpnt/8FR+50RkUYLy'
+    'tuTyy5shf/okPiS/lsUB8PYTGXP9ppUle1yEs7weMLVVOJIktYyP1YB1PJKSoREYq9E5gYiCVCsB'
+    'CgK9RCRB+2ZkLEfjRiKpGdqZsR6tn4k4YYohAucLckSR5ACWaizJ5Kli7UJ7pgzYgmBXFiuNdrYO'
+    'yqDVf0uefWMIJI/GGUbSo1rLsRjQW0ZSMjSnYzVadxpJ0cDejgXp/G2suRoaZGDCtA45kqaBxR4r'
+    '0nnsWLvOvkkHth2NS481PqrNB0YH9PmRtAwPCmM52pNCJEXqUWOsBjxrxFrr48MKsN4Np5VY9WJw'
+    '3AEKhu68E6+CKQcmsIBBJ6ZoOd2Z0vm/nblOzLuga3viBucziuZzko3qYX8zS3HON8+Tdffoc1+j'
+    'kAHHCMH97uEU/r7zg9DON3IqdX9nB7HONzAK91ocPk1Qx0tmhTg8skBUj0tYlbxzsTB05ccbVG+I'
+    '6X5HpnBVVwlBHe8sVeLQ+4BYj/tBhT040EFk50vuAVa9adBwHbsOA7B6Y6ABO/YfFPDA8EJc9ytd'
+    'hbt/owBh3TocQL8+tF0PNtb/oa+ubauHdtX1TfXgnrq+pR7cUTc21P+ln25op4d30/XN9OBeuqGV'
+    'Ht5JBxrpoX10Uxs9vItuaKKH99ANLfTwDrqhgR7eP4fb59bu+V/WlxDf7CgAAA==';
+List<Channel>? _adultParsed;
+Library? _adultLib;
+List<Channel> _adultLive = const [];
+
+List<Channel> _adultChannels(Library lib) {
+  if (!AdultGate.open) return const [];
+  if (identical(_adultLib, lib)) return _adultLive;
+  _adultLib = lib;
+  try {
+    _adultParsed ??= _parseAdultM3u();
+  } catch (_) {
+    _adultParsed = const [];
+  }
+  final known = {for (final c in lib.channels) c.url};
+  _adultLive = [
+    for (final c in _adultParsed!)
+      if (!known.contains(c.url)) c
+  ];
+  return _adultLive;
+}
+
+List<Channel> _parseAdultM3u() {
+  final text = utf8.decode(gzip.decode(base64Decode(_adultM3uGz)));
+  final attr = RegExp(r'([\w-]+)="([^"]*)"');
+  final out = <Channel>[];
+  String? info;
+  for (final raw in const LineSplitter().convert(text)) {
+    final line = raw.trim();
+    if (line.startsWith('#EXTINF')) {
+      info = line;
+    } else if (line.isNotEmpty && !line.startsWith('#') && info != null) {
+      final a = {for (final m in attr.allMatches(info)) m[1]!: m[2]!};
+      final comma = info.indexOf(',', info.lastIndexOf('"') + 1);
+      final name = comma < 0 ? '' : info.substring(comma + 1).trim();
+      if (name.isNotEmpty) {
+        out.add(Channel(name, line, a['group-title'] ?? 'XXX', 'Adult',
+            (a['tvg-logo'] ?? '').trim()));
+      }
+      info = null;
+    }
+  }
+  return out;
+}
 
 /// OnairTV's own virtual channels (old app onair:// pools). One
 /// list for the header count and the OnairTV page, so the count
@@ -200,7 +281,10 @@ class _LiveScreenState extends State<LiveScreen> {
     if (!mounted) return;
     setState(() {
       ok18 = AdultGate.open;
-      if (!ok18) javAir = false; // turning 18+ off re-gates JAVair now
+      if (!ok18) {
+        javAir = false; // turning 18+ off re-gates JAVair now
+        if (category == 'Adult') category = null;
+      }
     });
   }
 
@@ -259,6 +343,22 @@ class _LiveScreenState extends State<LiveScreen> {
     _epgTick?.cancel();
     search.dispose();
     super.dispose();
+  }
+
+  /// Channels before the hide-dead/favourite/country/language/
+  /// search filters. Adult rows join All and their own category
+  /// only while the gate is open; closed, they are in no list,
+  /// count or search result here.
+  List<Channel> _baseChannels(Library lib) {
+    if (category == 'Adult') {
+      return ok18 ? _adultChannels(lib) : const [];
+    }
+    final base = category == null
+        ? lib.channels
+        : lib.categories[category] ?? lib.channels;
+    if (!ok18 || category != null) return base;
+    final adult = _adultChannels(lib);
+    return adult.isEmpty ? base : [...base, ...adult];
   }
 
   bool _opening = false;
@@ -329,9 +429,7 @@ class _LiveScreenState extends State<LiveScreen> {
             list = _filterCache!;
           } else {
             _filterKey = filterKey;
-            list = category == null
-                ? lib.channels
-                : lib.categories[category] ?? lib.channels;
+            list = _baseChannels(lib);
             if (!ok18) {
               list = list.where((c) => !_isAdultChannel(c)).toList();
             }
@@ -449,7 +547,7 @@ class _LiveScreenState extends State<LiveScreen> {
                     // Visible categories only: adult-only ones are
                     // hidden from the grid while the gate is OFF,
                     // so the raw map length overstated the count.
-                    ? '${lib.categories.values.where((v) => ok18 || v.any((c) => !_isAdultChannel(c))).length} categories'
+                    ? '${lib.categories.values.where((v) => ok18 || v.any((c) => !_isAdultChannel(c))).length + (ok18 && _adultChannels(lib).isNotEmpty ? 1 : 0)} categories'
                     : javAir
                         ? 'JAVair · ${javAirChannels.length} channels'
                         : onairTv
@@ -490,9 +588,7 @@ class _LiveScreenState extends State<LiveScreen> {
     // must equal the list actually shown after applying. Before,
     // country/language rows counted adult channels the gate hides
     // and ignored the other filters, so counts never matched.
-    final base = (category == null
-            ? lib.channels
-            : lib.categories[category] ?? lib.channels)
+    final base = _baseChannels(lib)
         .where((c) =>
             (ok18 || !_isAdultChannel(c)) &&
             (!hideDead.value || scanStatus.value[c.url] != false) &&
@@ -955,6 +1051,7 @@ class _LiveScreenState extends State<LiveScreen> {
       final sorted = lib.categories.entries.toList()
         ..sort((a,b){ final ia=order.indexOf(a.key), ib=order.indexOf(b.key);
           return (ia<0?99:ia).compareTo(ib<0?99:ib); });
+      final adult = ok18 ? _adultChannels(lib) : const <Channel>[];
       _catEntries = <(String, int)>[
         for (final e in sorted)
           if (ok18 || e.value.any((c) => !_isAdultChannel(c)))
@@ -963,7 +1060,8 @@ class _LiveScreenState extends State<LiveScreen> {
               ok18
                   ? e.value.length
                   : e.value.where((c) => !_isAdultChannel(c)).length
-            )
+            ),
+        if (adult.isNotEmpty) ('Adult', adult.length),
       ];
     }
     final entries = _catEntries!;

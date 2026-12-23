@@ -977,6 +977,102 @@ Widget _posterPlaceholder(BuildContext context, String label) {
   );
 }
 
+/// Poster/photo chain: direct (browser UA + site Referer) ->
+/// Worker /img proxy -> other-source poster -> its proxy -> only
+/// then the placeholder. Bare Image.network sent no Referer, so
+/// hotlink-guarded hosts (javtiful.com: 21,941 catalogue posters,
+/// 294 of the hub's first 300) 403'd into blank placeholder cards
+/// on the phone even though every catalogue row has a poster.
+class _ChainImage extends StatefulWidget {
+  const _ChainImage(
+      {super.key,
+      required this.candidates,
+      required this.placeholder,
+      this.cacheWidth = 360});
+  // (url, headers) in try order; placeholder built when exhausted.
+  final List<(String, Map<String, String>)> candidates;
+  final Widget Function(BuildContext) placeholder;
+  final int cacheWidth;
+  @override
+  State<_ChainImage> createState() => _ChainImageState();
+}
+
+class _ChainImageState extends State<_ChainImage> {
+  int _idx = 0;
+  int _advancingFor = -1;
+
+  @override
+  void didUpdateWidget(_ChainImage old) {
+    super.didUpdateWidget(old);
+    // New poster/alt (live merge filled posterAlt): restart chain.
+    if (old.candidates.map(((String, Map<String, String>) c) => c.$1).join('|') !=
+        widget.candidates
+            .map(((String, Map<String, String>) c) => c.$1)
+            .join('|')) {
+      _idx = 0;
+      _advancingFor = -1;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_idx >= widget.candidates.length) {
+      return widget.placeholder(context);
+    }
+    final (String url, Map<String, String> headers) =
+        widget.candidates[_idx];
+    return Image.network(
+      url,
+      fit: BoxFit.cover,
+      width: double.infinity,
+      height: double.infinity,
+      cacheWidth: widget.cacheWidth,
+      headers: headers.isEmpty ? null : headers,
+      loadingBuilder: (BuildContext c, Widget child,
+              ImageChunkEvent? progress) =>
+          progress == null ? child : widget.placeholder(c),
+      errorBuilder: (BuildContext c, Object e, StackTrace? st) {
+        if (_advancingFor != _idx) {
+          _advancingFor = _idx;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) setState(() => _idx++);
+          });
+        }
+        return widget.placeholder(c);
+      },
+    );
+  }
+}
+
+List<(String, Map<String, String>)> _posterCandidates(JavItem item) {
+  final List<(String, Map<String, String>)> out =
+      <(String, Map<String, String>)>[];
+  final Set<String> seen = <String>{};
+  void add(String url, Map<String, String> headers) {
+    if (url.isEmpty || !seen.add(url)) return;
+    out.add((url, headers));
+  }
+
+  if (isRealPosterUrl(item.poster)) {
+    add(item.poster, imageHeadersFor(item.poster, siteId: item.site));
+    add(workerImgProxy(item.poster), const <String, String>{});
+  }
+  if (isRealPosterUrl(item.posterAlt)) {
+    add(item.posterAlt, imageHeadersFor(item.posterAlt));
+    add(workerImgProxy(item.posterAlt), const <String, String>{});
+  }
+  return out;
+}
+
+Widget _itemPoster(JavItem item, {int cacheWidth = 360}) => _ChainImage(
+      key: ValueKey<String>(
+          'poster:${item.code}:${item.url}:${item.posterAlt}'),
+      candidates: _posterCandidates(item),
+      cacheWidth: cacheWidth,
+      placeholder: (BuildContext c) =>
+          _posterPlaceholder(c, item.siteName),
+    );
+
 /// Letter placeholder for a star with no real photo — never a
 /// random video poster, never a broken image.
 Widget _letterPlaceholder(BuildContext context, String name) {
@@ -1043,18 +1139,7 @@ class JavCard extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
-                  if (!isRealPosterUrl(item.poster))
-                    _posterPlaceholder(context, item.siteName)
-                  else
-                    Image.network(
-                      item.poster,
-                      fit: BoxFit.cover,
-                      width: double.infinity,
-                      cacheWidth: 360,
-                      errorBuilder: (BuildContext c, Object e,
-                              StackTrace? s) =>
-                          _posterPlaceholder(c, item.siteName),
-                    ),
+                  _itemPoster(item),
                   _durationBadge(item.durationSec),
                   Positioned(
                     top: 2,
@@ -1308,6 +1393,40 @@ Color _hexColor(String h) =>
 
 // ------------------------------------------------------------------- hub
 
+class _HubFooter extends StatefulWidget {
+  const _HubFooter(
+      {super.key, required this.exhausted, required this.onVisible});
+  final bool exhausted;
+  final VoidCallback onVisible;
+  @override
+  State<_HubFooter> createState() => _HubFooterState();
+}
+
+class _HubFooterState extends State<_HubFooter> {
+  @override
+  void initState() {
+    super.initState();
+    if (!widget.exhausted) {
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => widget.onVisible());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 22),
+        child: Center(
+          child: widget.exhausted
+              ? Text(tr('End of results'),
+                  style: const TextStyle(color: Colors.white54))
+              : const SizedBox(
+                  width: 26,
+                  height: 26,
+                  child: CircularProgressIndicator(strokeWidth: 2.4)),
+        ),
+      );
+}
+
 class JavHubScreen extends StatefulWidget {
   const JavHubScreen({super.key, this.initialQuery = ''});
 
@@ -1321,6 +1440,7 @@ class JavHubScreen extends StatefulWidget {
 
 class _JavHubState extends State<JavHubScreen> with _GateLoad {
   final TextEditingController _search = TextEditingController();
+  final ScrollController _hubScroll = ScrollController();
   String _chip = 'Latest';
   String _query = '';
   // Busy from the first frame when a query arrives with the screen:
@@ -1330,7 +1450,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   bool _liveRunning = false;
   int _livePage = 1;
   bool _liveMoreEnd = false;
-  List<JavItem> _live = <JavItem>[];
+  int _liveStale = 0;
   List<AdultSite> _verify = <AdultSite>[];
   Timer? _debounce;
   List<JavItem>? _visCache;
@@ -1345,7 +1465,23 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   bool _uncOnly = false;
   int _aiLine = 0;
   Timer? _aiTimer;
-
+  // Infinite hub: one append-only merged list. Catalogue paging and
+  // live website pages (browse latest / search) both append here,
+  // deduped by code/url, so scrolling never jumps and never ends
+  // after the first slice. The old hub capped _visible() at 300,
+  // had no scroll listener at all, fetched no live site without a
+  // query, and search live paging hid behind a Load-more button
+  // that declared end when a page folded into catalogue cards.
+  List<JavItem> _hubItems = <JavItem>[];
+  final Set<String> _hubSeen = <String>{};
+  int _catCursor = 0;
+  bool _browseRunning = false;
+  bool _browseStarted = false;
+  int _browsePage = 0;
+  bool _browseEnd = false;
+  int _browseStale = 0;
+  final List<JavItem> _browseCache = <JavItem>[];
+  String _resetForKey = '';
 
   @override
   void initState() {
@@ -1353,6 +1489,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     _query = widget.initialQuery.trim();
     _search.text = _query;
     _liveBusy = _query.isNotEmpty;
+    _hubScroll.addListener(_onHubScroll);
     javSaved.load();
     fetchStars().then((List<StarItem> r) {
       if (mounted) {
@@ -1365,9 +1502,17 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     });
     gateLoad(() {
       JavCatalogue.instance.load().then((_) {
-        if (mounted) setState(() {});
+        if (!mounted) return;
+        setState(() {
+          _visCache = null;
+          _fillHub(36);
+        });
+        if (_query.isNotEmpty) {
+          _runLive();
+        } else {
+          _runBrowseLive();
+        }
       });
-      if (_query.isNotEmpty) _runLive();
     });
   }
 
@@ -1376,11 +1521,89 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     _liveGen++;
     _debounce?.cancel();
     _aiTimer?.cancel();
+    _hubScroll.removeListener(_onHubScroll);
+    _hubScroll.dispose();
     _search.dispose();
     super.dispose();
   }
 
-  List<JavItem> _visible() {
+  void _onHubScroll() {
+    if (!_hubScroll.hasClients) return;
+    final ScrollPosition pos = _hubScroll.position;
+    if (pos.pixels >= pos.maxScrollExtent - 1600) _loadMoreHub();
+  }
+
+  String _hubKeyOf(JavItem i) =>
+      i.code.isNotEmpty ? 'c:${i.code}' : 'u:${i.url}';
+
+  /// Append unseen items; returns how many landed.
+  int _appendHub(List<JavItem> items) {
+    int added = 0;
+    for (final JavItem i in items) {
+      if (_hubSeen.add(_hubKeyOf(i))) {
+        _hubItems.add(i);
+        added++;
+      }
+    }
+    return added;
+  }
+
+  /// Next catalogue slice into the hub list. Cursor walks the full
+  /// filtered catalogue list, not a 300 cap.
+  int _fillHub(int n) {
+    final List<JavItem> all = _visibleAll();
+    int added = 0;
+    while (added < n && _catCursor < all.length) {
+      final JavItem i = all[_catCursor++];
+      if (_hubSeen.add(_hubKeyOf(i))) {
+        _hubItems.add(i);
+        added++;
+      }
+    }
+    return added;
+  }
+
+  bool get _catExhausted => _catCursor >= _visibleAll().length;
+
+  bool get _hubExhausted =>
+      _catExhausted &&
+      (_query.isNotEmpty
+          ? (_liveMoreEnd && !_liveRunning)
+          : (_chip == 'Latest' && !_uncOnly ? _browseEnd : true));
+
+  /// Scroll/footer trigger: grow catalogue, and fetch the next live
+  /// website page in parallel (search page or browse-latest page).
+  void _loadMoreHub() {
+    if (!mounted || !AdultGate.open) return;
+    if (!JavCatalogue.instance.loaded) return;
+    final int added = _fillHub(60);
+    if (added > 0 && mounted) setState(() {});
+    if (_query.isNotEmpty) {
+      if (!_liveRunning && !_liveMoreEnd && _liveDone) {
+        _runLive(more: true);
+      }
+    } else if (_chip == 'Latest' && !_uncOnly) {
+      if (!_browseRunning && !_browseEnd) _runBrowseLive(more: true);
+    }
+  }
+
+  /// Chip/query/filter change: restart the merged list. Browse-live
+  /// cache re-appends for Latest so returning to it is instant and
+  /// still live-merged; other chips are catalogue order only.
+  void _resetHub() {
+    _resetForKey = '$_query|$_chip|$_uncOnly';
+    _hubItems = <JavItem>[];
+    _hubSeen.clear();
+    _catCursor = 0;
+    _visCache = null;
+    _fillHub(36);
+    if (_query.isEmpty && _chip == 'Latest' && !_uncOnly) {
+      _appendHub(_browseCache);
+    }
+  }
+
+  /// Full filtered catalogue list (cached), paged by _fillHub.
+  List<JavItem> _visibleAll() {
     final JavCatalogue cat = JavCatalogue.instance;
     // Cached by query+chip+catalogue size: search/filter/sort over
     // 86k rows ran on EVERY build — each live-site setState, verify
@@ -1389,76 +1612,128 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         '$_query|$_chip|$_uncOnly|${identityHashCode(cat.items)}|${cat.items.length}';
     if (_visKey == key && _visCache != null) return _visCache!;
     _visKey = key;
+    if (!cat.loaded) return _visCache = <JavItem>[];
     if (_query.isNotEmpty) {
-      final List<JavItem> r = cat.search(_query, limit: 150);
+      final List<JavItem> r = cat.search(_query, limit: 5000);
       return _visCache =
           _uncOnly ? r.where((JavItem i) => i.isUncensored).toList() : r;
     }
     if (_uncOnly) {
-      final List<JavItem> out = <JavItem>[];
-      for (final JavItem i in cat.items) {
-        if (i.isUncensored) { out.add(i); if (out.length >= 300) break; }
-      }
-      return _visCache = out;
+      return _visCache =
+          cat.items.where((JavItem i) => i.isUncensored).toList();
     }
     if (_chip == 'Latest') {
-      return _visCache = cat.items.take(300).toList();
+      return _visCache = cat.items;
     }
     if (_chip == 'Popular' || _chip == 'Most Viewed') {
-      // Top 300 by source count without sorting all ~86k rows on
-      // the UI thread (one jank frame per chip tap): count how
-      // many items sit at each source count, find the threshold
-      // count that fills 300, then collect in catalogue order.
-      // Dart's sort is unstable, so equal-count order was already
-      // unspecified; catalogue order is at least deterministic.
-      final Map<int, int> freq = <int, int>{};
-      for (final JavItem i in cat.items) {
-        freq[i.sources.length] = (freq[i.sources.length] ?? 0) + 1;
-      }
-      if (freq.isEmpty) return _visCache = <JavItem>[];
-      final List<int> counts = freq.keys.toList()
-        ..sort((int a, int b) => b.compareTo(a));
-      int threshold = counts.last;
-      int filled = 0;
-      for (final int c in counts) {
-        threshold = c;
-        filled += freq[c]!;
-        if (filled >= 300) break;
-      }
-      // One collect pass: above-threshold buckets are small by
-      // construction (<300 total), the threshold bucket is capped
-      // at what is still needed to reach 300.
-      final int above = filled - freq[threshold]!;
+      // Full order by source count via buckets (no 86k sort, no
+      // 300 cap): catalogue order inside each count bucket.
       final Map<int, List<JavItem>> buckets = <int, List<JavItem>>{};
       for (final JavItem i in cat.items) {
-        final int c = i.sources.length;
-        if (c > threshold) {
-          (buckets[c] ??= <JavItem>[]).add(i);
-        } else if (c == threshold) {
-          final List<JavItem> b = buckets[c] ??= <JavItem>[];
-          if (b.length < 300 - above) b.add(i);
+        (buckets[i.sources.length] ??= <JavItem>[]).add(i);
+      }
+      final List<int> counts = buckets.keys.toList()
+        ..sort((int a, int b) => b.compareTo(a));
+      return _visCache = <JavItem>[
+        for (final int c in counts) ...buckets[c]!
+      ];
+    }
+    // Uncensored / Top Rated: full filtered list, paged by cursor.
+    return _visCache = cat.items
+        .where((JavItem i) =>
+            _chip == 'Uncensored' ? i.isUncensored : i.sources.length >= 3)
+        .toList();
+  }
+
+  /// Fold one live item into the hub: catalogue code merges its
+  /// source + poster into that card (never a duplicate, never
+  /// fewer sources); live-only appends as its own card.
+  /// Returns 1 when a new card landed, 0 when folded/duplicate.
+  int _mergeLiveItem(JavItem i) {
+    final JavItem? cat =
+        i.code.isEmpty ? null : JavCatalogue.instance.exact(i.code);
+    if (cat != null) {
+      final Set<String> have =
+          cat.sources.map((JavSource s) => s.url).toSet();
+      for (final JavSource s in i.sources) {
+        if (have.add(s.url) && cat.sources.length < 40) {
+          cat.sources.add(s);
         }
       }
-      final List<JavItem> out = <JavItem>[];
-      for (final int c in counts) {
-        if (c < threshold) break;
-        out.addAll(buckets[c] ?? const <JavItem>[]);
-      }
-      return _visCache = out.length > 300 ? out.sublist(0, 300) : out;
+      cat.addPosterAlt(i.poster);
+      return 0;
     }
-    // Uncensored / Top Rated: stop at 300 instead of building the
-    // full filtered list (tens of thousands) only to take(300).
-    final List<JavItem> out = <JavItem>[];
-    for (final JavItem i in cat.items) {
-      final bool keep = _chip == 'Uncensored'
-          ? i.isUncensored
-          : i.sources.length >= 3;
-      if (keep) {
-        out.add(i);
-        if (out.length >= 300) break;
+    return _appendHub(<JavItem>[i]);
+  }
+
+  /// Live browse-latest from all 12 JAV sites in parallel (hub
+  /// open + each scroll page), merged with the catalogue above.
+  Future<void> _runBrowseLive({bool more = false}) async {
+    if (!AdultGate.open || _browseRunning || _query.isNotEmpty) return;
+    if (more && _browseEnd) return;
+    if (!more && _browseStarted) return;
+    _browseRunning = true;
+    _browseStarted = true;
+    final int page = more ? _browsePage + 1 : 1;
+    int raw = 0;
+    int fresh = 0;
+    try {
+      await JavCatalogue.instance.load();
+      await liveBrowseJav(
+          enabled: AdultGate.enabledSiteIds,
+          page: page,
+          onSite: (LiveSiteResult r) {
+        if (!mounted) return;
+        raw += r.items.length;
+        setState(() {
+          // Mode may have changed mid-flight (search/Popular):
+          // fold + cache only, never append into the wrong grid.
+          final bool hubIsBrowse =
+              _query.isEmpty && _chip == 'Latest' && !_uncOnly;
+          for (final JavItem i in r.items) {
+            if (hubIsBrowse) {
+              final int landed = _mergeLiveItem(i);
+              fresh += landed;
+              if (landed > 0 &&
+                  !_browseCache.any((JavItem x) => x.url == i.url)) {
+                _browseCache.add(i);
+              }
+            } else {
+              final JavItem? cat = i.code.isEmpty
+                  ? null
+                  : JavCatalogue.instance.exact(i.code);
+              if (cat != null) {
+                cat.addPosterAlt(i.poster);
+              } else if (!_browseCache
+                  .any((JavItem x) => x.url == i.url)) {
+                _browseCache.add(i);
+                fresh++;
+              }
+            }
+          }
+          if (r.verify &&
+              !_verify.any((AdultSite s) => s.id == r.site.id)) {
+            _verify = <AdultSite>[..._verify, r.site];
+          }
+        });
+      });
+    } finally {
+      _browseRunning = false;
+      if (mounted) {
+        setState(() {
+          _browsePage = page;
+          // End only on a truly empty page, or two stale pages
+          // (every hit already known) — never after a few cards.
+          if (raw == 0) {
+            _browseEnd = true;
+          } else if (fresh == 0) {
+            if (++_browseStale >= 2) _browseEnd = true;
+          } else {
+            _browseStale = 0;
+          }
+        });
       }
     }
-    return _visCache = out;
   }
 
   Future<void> _runLive({bool more = false}) async {
@@ -1472,52 +1747,40 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     _query = q;
     final int gen = more ? _liveGen : ++_liveGen;
     final int page = more ? _livePage + 1 : 1;
-    int freshCount = 0;
+    int raw = 0;
+    int fresh = 0;
     setState(() {
       _liveBusy = true;
       _liveDone = false;
       if (!more) {
-        _live = <JavItem>[];
         _verify = <AdultSite>[];
         _livePage = 1;
         _liveMoreEnd = false;
+        _liveStale = 0;
       }
     });
     try {
+      // Catalogue first: folding live hits needs exact() ready, or
+      // a 1-source live duplicate shadows the catalogue card.
+      await JavCatalogue.instance.load();
+      if (!mounted || gen != _liveGen) return;
+      if (!more && _resetForKey != '$_query|$_chip|$_uncOnly') {
+        // Submit without debounce: hub still holds the old list.
+        setState(() {
+          _resetHub();
+        });
+      }
       await liveSearchJav(q,
           enabled: AdultGate.enabledSiteIds,
           page: page,
           onSite: (LiveSiteResult r) {
         // Stale query results must not append under a newer query.
         if (!mounted || gen != _liveGen) return;
+        raw += r.items.length;
         setState(() {
-          final Set<String> seen =
-              _live.map((JavItem i) => i.url).toSet();
-          final List<JavItem> fresh = <JavItem>[];
           for (final JavItem i in r.items) {
-            if (!seen.add(i.url)) continue;
-            // Catalogue + live merged: a live hit for a catalogue
-            // code folds its source into that card (source count
-            // grows, detail Where gains the site) instead of a
-            // second 1-source duplicate card below it. A live-only
-            // poster still shows when the catalogue card has none.
-            final JavItem? cat =
-                i.code.isEmpty ? null : JavCatalogue.instance.exact(i.code);
-            if (cat != null && cat.poster.isNotEmpty) {
-              final Set<String> have =
-                  cat.sources.map((JavSource s) => s.url).toSet();
-              for (final JavSource s in i.sources) {
-                if (have.add(s.url) && cat.sources.length < 40) {
-                  cat.sources.add(s);
-                }
-              }
-              _visCache = null; // source counts changed
-              continue;
-            }
-            fresh.add(i);
+            fresh += _mergeLiveItem(i);
           }
-          freshCount += fresh.length;
-          _live = <JavItem>[..._live, ...fresh];
           if (!more &&
               r.verify &&
               !_verify.any((AdultSite s) => s.id == r.site.id)) {
@@ -1533,7 +1796,16 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
           _liveDone = true;
           if (more) {
             _livePage = page;
-            if (freshCount == 0) _liveMoreEnd = true;
+            // A page whose hits all folded into catalogue cards is
+            // NOT the end (that bug stopped search after a few
+            // videos): end on empty, or two stale pages in a row.
+            if (raw == 0) {
+              _liveMoreEnd = true;
+            } else if (fresh == 0) {
+              if (++_liveStale >= 2) _liveMoreEnd = true;
+            } else {
+              _liveStale = 0;
+            }
           }
         });
       }
@@ -1550,7 +1822,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
 
   Widget _buildOpen(BuildContext context) {
     final JavCatalogue cat = JavCatalogue.instance;
-    final List<JavItem> items = _visible();
+    final List<JavItem> items = _hubItems;
     // Actress / studio top hits, cached per query: the actress loop
     // lowercased every name (and the query) on every hub build.
     if (_query.length >= 3 && cat.loaded) {
@@ -1584,6 +1856,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         // are slivers, nothing pinned over content (Ruposh video
         // 2026-12-24 00:00).
         child: CustomScrollView(
+        controller: _hubScroll,
         slivers: <Widget>[
           SliverToBoxAdapter(
             child: Column(children: <Widget>[
@@ -1625,12 +1898,15 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     _jhCircle(Icons.notifications_none, () {
                       // Bell = newest JAV (old hub Latest): clear any
                       // search so the grid below is the latest list.
+                      _liveGen++;
+                      _liveRunning = false;
                       setState(() {
                         _chip = 'Latest';
                         _query = '';
                         _search.clear();
-                        _visCache = null;
+                        _resetHub();
                       });
+                      _runBrowseLive();
                       ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(content: Text(tr('Latest JAV videos'))));
                     }),
@@ -1675,10 +1951,11 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                                 _query = '';
                                 _liveBusy = false;
                                 _liveDone = false;
-                                _live = <JavItem>[];
                                 _verify = <AdultSite>[];
                                 _verifyOpened.clear();
+                                _resetHub();
                               });
+                              _runBrowseLive();
                             },
                           ),
                         IconButton(
@@ -1706,11 +1983,15 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                           // flash not-found between keystrokes.
                           _liveBusy = _query.isNotEmpty;
                           _liveDone = false;
-                          _live = <JavItem>[];
                           _verify = <AdultSite>[];
                           _verifyOpened.clear();
+                          _resetHub();
                         });
-                        if (_query.isNotEmpty) _runLive();
+                        if (_query.isNotEmpty) {
+                          _runLive();
+                        } else {
+                          _runBrowseLive();
+                        }
                       }
                     });
                   },
@@ -1828,10 +2109,20 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     if (!AdultGate.open) return;
                     if (opened) {
                       _verifyOpened.remove(s.id);
-                      await _runLive();
+                      if (_query.isNotEmpty) {
+                        await _runLive();
+                      } else {
+                        // Browse Verify: refetch page 1 merged.
+                        _browseStarted = false;
+                        _browseEnd = false;
+                        _browseStale = 0;
+                        await _runBrowseLive();
+                      }
                     } else {
                       setState(() => _verifyOpened.add(s.id));
-                      await browse(s.searchUrl(_query));
+                      await browse(_query.isEmpty
+                          ? s.browseUrl()
+                          : s.searchUrl(_query));
                     }
                   },
                 );
@@ -1842,7 +2133,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             const SliverFillRemaining(
                 hasScrollBody: false,
                 child: Center(child: CircularProgressIndicator()))
-          else if (_query.isNotEmpty && items.isEmpty && _live.isEmpty)
+          else if (_query.isNotEmpty && items.isEmpty)
             SliverFillRemaining(
                 hasScrollBody: false,
                 child: Center(
@@ -1857,16 +2148,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                           )
                         : Text(tr('Not found') + ': "$_query"')))
           else if (_query.isNotEmpty) ...<Widget>[
-            _gridSliver(
-                context,
-                _live.isEmpty
-                    ? items
-                    : <JavItem>[...items, ..._live]),
-            if (!_liveMoreEnd && !_liveBusy)
-              SliverToBoxAdapter(
-                  child: TextButton(
-                      onPressed: () => _runLive(more: true),
-                      child: const Text('Load more'))),
+            _gridSliver(context, items),
+            _hubFooter(),
           ] else ...<Widget>[
             SliverToBoxAdapter(
                 child: Column(children: <Widget>[
@@ -1883,6 +2166,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               _categoryChips(context),
             ])),
             _gridSliver(context, items, wide: true),
+            _hubFooter(),
           ],
         ],
         ),
@@ -1890,6 +2174,22 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     );
   }
 
+
+  /// Infinite-scroll footer: building it (near bottom / short
+  /// content) triggers the next catalogue+live page; spinner
+  /// while more can come, end text only when catalogue AND live
+  /// pages are both truly exhausted.
+  Widget _hubFooter() {
+    final bool exhausted = _hubExhausted;
+    return SliverToBoxAdapter(
+      child: _HubFooter(
+        key: ValueKey<String>(
+            'hubfoot:${_hubItems.length}:$_catCursor:$_livePage:$_browsePage:$exhausted'),
+        exhausted: exhausted,
+        onVisible: _loadMoreHub,
+      ),
+    );
+  }
 
   Widget _jhCircle(IconData icon, VoidCallback onTap) => InkWell(
         onTap: onTap,
@@ -1923,7 +2223,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                   value: _uncOnly,
                   onChanged: (bool v) {
                     setSheet(() {});
-                    setState(() { _uncOnly = v; _visCache = null; });
+                    setState(() { _uncOnly = v; _resetHub(); });
                   },
                 ),
               ]),
@@ -2149,14 +2449,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     Expanded(
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(10),
-                        child: isRealPosterUrl(shown[i].poster)
-                            ? Image.network(shown[i].poster,
-                                fit: BoxFit.cover, width: 92,
-                                cacheWidth: 240,
-                                errorBuilder: (BuildContext c, Object e,
-                                        StackTrace? s) =>
-                                    _posterPlaceholder(c, shown[i].siteName))
-                            : _posterPlaceholder(c, shown[i].siteName),
+                        child: _itemPoster(shown[i], cacheWidth: 240),
                       ),
                     ),
                     const SizedBox(height: 3),
@@ -2184,10 +2477,13 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             Padding(
               padding: const EdgeInsets.only(right: 18),
               child: InkWell(
-                onTap: () => setState(() {
-                  _chip = t;
-                  _visCache = null;
-                }),
+                onTap: () {
+                  setState(() {
+                    _chip = t;
+                    _resetHub();
+                  });
+                  if (t == 'Latest') _runBrowseLive();
+                },
                 child: Container(
                   padding: const EdgeInsets.only(bottom: 6),
                   decoration: BoxDecoration(
@@ -2249,7 +2545,13 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             side: const BorderSide(color: Color(0x4DFF50C8)),
             onPressed: () {
               if (_javCategories[i] == 'All') {
-                setState(() => _catSel = 'All');
+                setState(() {
+                  _catSel = 'All';
+                  _query = '';
+                  _search.clear();
+                  _resetHub();
+                });
+                _runBrowseLive();
                 return;
               }
               final String q = _javCategories[i];
@@ -2259,9 +2561,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                 _query = q;
                 _liveBusy = true;
                 _liveDone = false;
-                _live = <JavItem>[];
                 _verify = <AdultSite>[];
-                _visCache = null;
+                _resetHub();
               });
               _runLive();
             },
@@ -2784,18 +3085,7 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
                                       child: Stack(
                                         fit: StackFit.expand,
                                         children: <Widget>[
-                                          if (!isRealPosterUrl(it.poster))
-                                            _posterPlaceholder(
-                                                c, it.siteName)
-                                          else
-                                            Image.network(it.poster,
-                                                fit: BoxFit.cover,
-                                                cacheWidth: 420,
-                                                errorBuilder: (BuildContext cc,
-                                                        Object e,
-                                                        StackTrace? st) =>
-                                                    _posterPlaceholder(
-                                                        cc, it.siteName)),
+                                          _itemPoster(it, cacheWidth: 420),
                                           _durationBadge(it.durationSec),
                                           Positioned(
                                             left: 6,
@@ -4157,16 +4447,24 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     final Set<String> seen = _sources.map((JavSource s) => s.url).toSet();
     final List<JavSource> added = <JavSource>[];
     final List<AdultSite> verify = <AdultSite>[];
+    final String altBefore = widget.item.posterAlt;
     for (final LiveSiteResult r in results) {
       if (r.verify) verify.add(r.site);
       for (final JavItem it in r.items) {
+        // Live poster from another site unblocks a blank detail
+        // hero even when its source was already known.
+        widget.item.addPosterAlt(it.poster);
         for (final JavSource s in it.sources) {
           if (_sources.length + added.length >= 40) break;
           if (seen.add(s.url)) added.add(s);
         }
       }
     }
-    if (added.isEmpty && verify.isEmpty) return;
+    if (added.isEmpty &&
+        verify.isEmpty &&
+        widget.item.posterAlt == altBefore) {
+      return;
+    }
     setState(() {
       _sources = <JavSource>[..._sources, ...added];
       _verify = verify;
@@ -4521,25 +4819,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 child: Stack(
                   fit: StackFit.expand,
                   children: <Widget>[
-                    if (item.poster.isNotEmpty)
-                      Image.network(item.poster,
-                          width: width,
-                          height: heroH,
-                          fit: BoxFit.cover,
-                          cacheWidth: 780,
-                          errorBuilder:
-                              (BuildContext cc, Object e, StackTrace? s) =>
-                                  Container(
-                                      color: c.surfaceContainerHighest,
-                                      alignment: Alignment.center,
-                                      child: const Icon(
-                                          Icons.movie_outlined,
-                                          size: 40)))
-                    else
-                      Container(
-                          color: c.surfaceContainerHighest,
-                          alignment: Alignment.center,
-                          child: const Icon(Icons.movie_outlined, size: 40)),
+                    _itemPoster(item, cacheWidth: 780),
                     DecoratedBox(
                       decoration: BoxDecoration(
                         gradient: LinearGradient(
@@ -4581,28 +4861,10 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                   borderRadius: BorderRadius.circular(14),
                   child: Stack(
                     children: <Widget>[
-                      if (item.poster.isNotEmpty)
-                        Image.network(item.poster,
-                            width: 104,
-                            height: 156,
-                            fit: BoxFit.cover,
-                            cacheWidth: 342,
-                            errorBuilder:
-                                (BuildContext cc, Object e, StackTrace? s) =>
-                                    Container(
-                                        width: 104,
-                                        height: 156,
-                                        color: c.surfaceContainerHighest,
-                                        alignment: Alignment.center,
-                                        child: const Icon(
-                                            Icons.movie_outlined)))
-                      else
-                        Container(
-                            width: 104,
-                            height: 156,
-                            color: c.surfaceContainerHighest,
-                            alignment: Alignment.center,
-                            child: const Icon(Icons.movie_outlined)),
+                      SizedBox(
+                          width: 104,
+                          height: 156,
+                          child: _itemPoster(item, cacheWidth: 342)),
                       if (unc)
                         const Positioned(
                             left: 6, top: 6, child: UBadge()),
@@ -6048,18 +6310,30 @@ class _StarPhotoState extends State<_StarPhoto> {
   @override
   Widget build(BuildContext context) {
     final StarItem st = widget.st;
-    Widget img(String u, Widget Function() onErr) => Image.network(u,
-        fit: BoxFit.cover,
-        width: double.infinity,
-        cacheWidth: 300,
-        errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
-            onErr());
-    Widget letter() => _letterPlaceholder(context, st.name);
-    Widget fallback() =>
-        st.photoFallback.isEmpty ? letter() : img(st.photoFallback, letter);
-    if (st.photo.isNotEmpty) return img(st.photo, fallback);
-    if (_tmdb.isNotEmpty) return img(_tmdb, fallback);
-    return fallback();
+    // DP photo first, fi fallback, each direct (Referer+UA) then
+    // Worker proxy; TMDB only when the seed has no photo. Bare
+    // Image.network blanked hotlink-guarded DP hosts.
+    final List<(String, Map<String, String>)> cands =
+        <(String, Map<String, String>)>[];
+    final Set<String> seen = <String>{};
+    void add(String u) {
+      if (u.isEmpty || !seen.add(u)) return;
+      cands.add((u, imageHeadersFor(u)));
+      final String proxy = workerImgProxy(u);
+      if (seen.add(proxy)) {
+        cands.add((proxy, const <String, String>{}));
+      }
+    }
+
+    add(st.photo);
+    if (st.photo.isEmpty) add(_tmdb);
+    add(st.photoFallback);
+    return _ChainImage(
+      key: ValueKey<String>('star:${st.id}:${st.photo}:${st.photoFallback}'),
+      candidates: cands,
+      cacheWidth: 300,
+      placeholder: (BuildContext c) => _letterPlaceholder(c, st.name),
+    );
   }
 }
 
@@ -7509,12 +7783,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
           return Stack(
             fit: StackFit.expand,
             children: <Widget>[
-              if (item.poster.isNotEmpty)
-                Image.network(item.poster,
-                    fit: BoxFit.cover,
-                    cacheWidth: 720,
-                    errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
-                        const SizedBox.shrink()),
+              _itemPoster(item, cacheWidth: 720),
               // Inline autoplay: settled page only, proven stream only.
               if (i == _page &&
                   _autoplay &&
@@ -7937,16 +8206,10 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
                           for (final JavItem it in cards)
                             ListTile(
                               dense: true,
-                              leading: it.poster.isEmpty
-                                  ? const Icon(Icons.movie)
-                                  : Image.network(it.poster,
-                                      width: 64,
-                                      height: 44,
-                                      fit: BoxFit.cover,
-                                      cacheWidth: 180,
-                                      errorBuilder: (BuildContext c,
-                                              Object e, StackTrace? s) =>
-                                          const Icon(Icons.movie)),
+                              leading: SizedBox(
+                                  width: 64,
+                                  height: 44,
+                                  child: _itemPoster(it, cacheWidth: 180)),
                               title: Row(
                                 children: <Widget>[
                                   if (it.isUncensored) ...<Widget>[

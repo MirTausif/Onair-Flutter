@@ -184,6 +184,62 @@ Future<void> nativeSignOut() async {
 /// Cached in a pref so guests/offline still see the last list.
 final sharedSites = ValueNotifier<List<Map>>([]);
 
+/// Encoded shared entries are NOT websites: Firestore also carries
+/// rows like https://starx.onair/<token> (name 'starx'), one per
+/// token, for search/fetch. Shown raw in My websites they became
+/// endless duplicate 'starx' rows and inflated the Built-in count
+/// (130 on Ruposh's phone). They stay in [sharedSites] untouched —
+/// only the My websites Built-in display excludes them, via
+/// [builtInSharedSites] below. Never filter them out of
+/// [applySharedSites]/the cache, or their real search/fetch use
+/// (and any future reader of the raw list) breaks.
+bool isEncodedSharedSiteUrl(String url) {
+  final String host = Uri.tryParse(url.trim())?.host.toLowerCase() ?? '';
+  return host == 'starx.onair' || host.endsWith('.starx.onair');
+}
+
+/// Dedupe key for a website row: normalized host + path only, so
+/// http/https, www./bare, a trailing slash or a tracking query on
+/// the same site collapse to one row, while genuinely different
+/// paths on one host (example.com/movies vs example.com/series)
+/// stay separate websites.
+String normalizedSiteKey(String url) {
+  final Uri? uri = Uri.tryParse(url.trim());
+  if (uri == null || uri.host.isEmpty) return url.trim().toLowerCase();
+  String host = uri.host.toLowerCase();
+  if (host.startsWith('www.')) host = host.substring(4);
+  if (host.endsWith('.')) host = host.substring(0, host.length - 1);
+  String path = uri.path.toLowerCase().replaceAll(RegExp(r'/+'), '/');
+  while (path.length > 1 && path.endsWith('/')) {
+    path = path.substring(0, path.length - 1);
+  }
+  if (path.isEmpty) path = '/';
+  final String port = uri.hasPort &&
+          !((uri.scheme == 'http' && uri.port == 80) ||
+              (uri.scheme == 'https' && uri.port == 443))
+      ? ':${uri.port}'
+      : '';
+  return '$host$port$path';
+}
+
+/// The real Built-in websites for display: [sites] (already
+/// adult-filtered by the caller, so a hidden adult duplicate can
+/// never shadow a visible row) minus encoded starx.onair entries,
+/// each normalized site once, first row wins. The raw
+/// [sharedSites] list itself is never mutated by this.
+List<Map> builtInSharedSites(List<Map> sites) {
+  final Set<String> seen = <String>{};
+  final List<Map> out = <Map>[];
+  for (final Map e in sites) {
+    final String url = '${e['url'] ?? ''}'.trim();
+    if (!url.toLowerCase().startsWith('http')) continue;
+    if (isEncodedSharedSiteUrl(url)) continue;
+    if (!seen.add(normalizedSiteKey(url))) continue;
+    out.add(e);
+  }
+  return out;
+}
+
 /// Firestore hides (guest read, admin write): [{k,m,e,sn}] where
 /// k is a video/episode URL, m='hide' removes it, m='num' is an
 /// episode renumber record. Applied in Show sourcesFor.

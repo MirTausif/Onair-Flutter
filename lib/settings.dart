@@ -1298,7 +1298,10 @@ class _SettingsState extends State<SettingsScreen> {
 // ------------------------------------------------------- My websites
 // Old app sites-dialog: the user's own websites (local list, type
 // tag + on/off, paste-many) plus the shared built-in list
-// (Firestore sharedSites, guest read). Admins only can add a site
+// (Firestore sharedSites, guest read; encoded starx.onair token
+// rows excluded and duplicates collapsed by builtInSharedSites —
+// the raw sharedSites list stays intact for search/fetch).
+// Admins only can add a site
 // for everyone / remove a built-in one (native re-checks the
 // verified admin; normal users never see those controls).
 // Adult-tagged sites (x/j/w) stay hidden unless the 18+ gate is
@@ -1367,9 +1370,13 @@ class _MyWebsitesState extends State<MyWebsitesScreen> {
   Future<void> _add() async {
     final bool adultOk = AdultGate.open;
     final String tag = (_adultTag(_tag) && !adultOk) ? 'm' : _tag;
+    // Normalized keys: pasting the www./https/trailing-slash twin
+    // of a site already in Mine or Built-in must not add a second
+    // row for the same website.
     final Set<String> have = <String>{
-      for (final Map e in _mine) '${e['url']}',
-      for (final Map e in sharedSites.value) '${e['url']}',
+      for (final Map e in _mine) normalizedSiteKey('${e['url']}'),
+      for (final Map e in builtInSharedSites(sharedSites.value))
+        normalizedSiteKey('${e['url']}'),
     };
     int added = 0;
     for (final String raw
@@ -1381,7 +1388,9 @@ class _MyWebsitesState extends State<MyWebsitesScreen> {
       }
       final Uri? u = Uri.tryParse(url);
       if (u == null || !u.host.contains('.')) continue;
-      if (!have.add(url)) continue;
+      // Encoded token rows are not user websites.
+      if (isEncodedSharedSiteUrl(url)) continue;
+      if (!have.add(normalizedSiteKey(url))) continue;
       _mine.add(<String, dynamic>{
         'name': u.host,
         'url': url,
@@ -1401,6 +1410,7 @@ class _MyWebsitesState extends State<MyWebsitesScreen> {
 
   Future<void> _addForEveryone(Map e) async {
     if (!adminVerified.value) return;
+    if (isEncodedSharedSiteUrl('${e['url'] ?? ''}')) return;
     final bool ok = await sharedSitesAdd(<Map>[
       <String, dynamic>{
         'name': '${e['name'] ?? _host('${e['url']}')}',
@@ -1550,13 +1560,17 @@ class _MyWebsitesState extends State<MyWebsitesScreen> {
           ValueListenableBuilder<List<Map>>(
             valueListenable: sharedSites,
             builder: (BuildContext c, List<Map> shared, Widget? _) {
-              final List<Map> shown = <Map>[
+              // Adult filter first, then drop encoded starx.onair
+              // token rows and collapse duplicates: Built-in shows
+              // each real built-in website once, and shown.length
+              // is that true count (not the raw sharedSites size).
+              final List<Map> shown = builtInSharedSites(<Map>[
                 for (final Map e in shared)
                   if (adultOk ||
                       !(_adultTag('${e['tag'] ?? ''}') ||
                           e['ad'] == true))
                     e
-              ];
+              ]);
               if (shown.isEmpty) return const SizedBox.shrink();
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,

@@ -91,6 +91,26 @@ class JavItem {
   final String siteName;
   final List<JavSource> sources;
   final int durationSec;
+  // Second real poster for the same video (duplicate catalogue row
+  // or a live listing from another site). The primary poster host
+  // can hotlink-block (21,941 catalogue posters sit on
+  // javtiful.com and rendered as blank placeholder cards on the
+  // phone); the card tries primary -> Worker proxy -> this alt
+  // before any placeholder. Mutable: live merge fills it later.
+  String posterAlt = '';
+  void addPosterAlt(String url) {
+    final String u = url.trim();
+    if (u.isEmpty || u == poster || u == posterAlt) return;
+    if (!isRealPosterUrl(u)) return;
+    // Prefer an alt on a different host than the primary: a second
+    // URL on the same blocked host does not unblock the card.
+    if (posterAlt.isNotEmpty &&
+        Uri.tryParse(posterAlt)?.host != Uri.tryParse(poster)?.host &&
+        Uri.tryParse(u)?.host == Uri.tryParse(poster)?.host) {
+      return;
+    }
+    posterAlt = u;
+  }
 
   bool? _uncCache;
   int _uncSrcLen = -1;
@@ -246,16 +266,21 @@ const List<AdultSite> javSites = <AdultSite>[
       browsePagePath: '/categories/jav/{n}/'),
   AdultSite('javhd', 'JavHD', 'https://javhd.today', '/search/video/?s={p}',
       'jav',
+      // Old jls: recent section ajax, page 2+ empty in old app.
+      browsePath: '/?ajax=fp_section&s=recent',
       backups: <List<String>>[
         <String>['https://javdoe.sh', '/search/video/?s={p}'],
       ]),
   AdultSite('javseen', 'JavSeen', 'https://javseen.tv',
       '/search/video/?s={p}', 'jav',
-      browsePath: '/recent/',
+      // Old jls: /recent/[n/]?ajax=browse_videos.
+      browsePath: '/recent/?ajax=browse_videos',
       pagePath: '/search/video/?s={p}&page={n}',
-      browsePagePath: '/recent/{n}/'),
+      browsePagePath: '/recent/{n}/?ajax=browse_videos'),
   AdultSite('njav', 'nJAV', 'https://123av.com', '/en/search?keyword={p}',
       'jav',
+      // Old jls: /en/recent-update/ (page 2+ empty in old app).
+      browsePath: '/en/recent-update/',
       pagePath: '/en/search?keyword={p}&page={n}'),
 ];
 
@@ -774,21 +799,40 @@ class JavCatalogue {
           }
           // First copy may be the malformed one (no poster/title/
           // url); fill its blanks from the duplicate instead of
-          // showing a dead card forever.
-          if (old.poster.isEmpty && poster.isNotEmpty ||
+          // showing a dead card forever. A duplicate poster on
+          // another host becomes posterAlt (card fallback chain),
+          // and a non-javtiful.com poster is promoted over a
+          // javtiful.com primary, which hotlink-blocks Image.network
+          // on the phone (blank placeholder cards, screenshot
+          // 1000628773) while the same video's other-source poster
+          // loads.
+          final bool promote = old.poster.contains('://javtiful.com/') &&
+              poster.isNotEmpty &&
+              !poster.contains('://javtiful.com/');
+          if (promote ||
+              old.poster.isEmpty && poster.isNotEmpty ||
               old.title.isEmpty && title.isNotEmpty ||
               old.url.isEmpty && _str(r[4]).isNotEmpty) {
-            map[code] = JavItem(
+            final JavItem merged = JavItem(
               code: code,
               site: old.site.isNotEmpty ? old.site : _str(r[1]),
               title: old.title.isNotEmpty ? old.title : title,
-              poster: old.poster.isNotEmpty ? old.poster : poster,
+              poster: promote
+                  ? poster
+                  : old.poster.isNotEmpty
+                      ? old.poster
+                      : poster,
               url: old.url.isNotEmpty ? old.url : _str(r[4]),
               siteName:
                   old.siteName.isNotEmpty ? old.siteName : _str(r[6]),
               sources: old.sources,
               durationSec: old.durationSec,
             );
+            merged.addPosterAlt(old.posterAlt);
+            merged.addPosterAlt(promote ? old.poster : poster);
+            map[code] = merged;
+          } else {
+            old.addPosterAlt(poster);
           }
           continue;
         }
@@ -1454,6 +1498,31 @@ bool isRealPosterUrl(String url) {
   return !junk.any(path.contains);
 }
 
+/// Browser headers for poster/photo loads. Image.network alone
+/// sends the Dart UA and no Referer; hotlink-guarded poster hosts
+/// (javtiful.com above all) answer 403 and the card went blank.
+/// Old app <img> sent the page Referer automatically — restore it:
+/// the owning site's origin when known, else the image origin.
+Map<String, String> imageHeadersFor(String url, {String siteId = ''}) {
+  String referer = '';
+  for (final AdultSite s in allAdultSites) {
+    if (s.id == siteId) referer = '${s.base}/';
+  }
+  if (referer.isEmpty) {
+    final Uri? u = Uri.tryParse(url);
+    if (u != null && u.host.isNotEmpty) referer = '${u.origin}/';
+  }
+  return <String, String>{
+    'User-Agent': _ua,
+    if (referer.isNotEmpty) 'Referer': referer,
+  };
+}
+
+/// Worker image proxy (keys stay in the Worker): second chance
+/// when the poster host blocks the phone directly.
+String workerImgProxy(String url) =>
+    '$adultWorkerUrl/img?u=${Uri.encodeComponent(url)}';
+
 const Set<String> _junkTitles = <String>{
   'toggle search', 'toggle menu', 'toggle navigation', 'menu',
   'search', 'home', 'login', 'log in', 'sign up', 'signup',
@@ -1934,6 +2003,31 @@ Future<List<LiveSiteResult>> liveSearchJav(String query,
       .toList();
   final List<Future<LiveSiteResult>> jobs = sites.map((AdultSite s) async {
     final LiveSiteResult r = await liveSearchSite(s, query, page: page);
+    if (onSite != null) onSite(r);
+    return r;
+  }).toList();
+  return Future.wait(jobs);
+}
+
+/// Live browse (hub Latest, no query): every enabled JAV site's
+/// latest listing (old jls paths) fetched in parallel, page by
+/// page. The hub used to show catalogue only until a search was
+/// typed, so no website was ever contacted on hub open and the
+/// grid ended after the first catalogue slice. Blocked sites
+/// surface Verify via LiveSiteResult.verify, never silently drop;
+/// backup domains ride genericAdultList (main fail/empty only).
+Future<List<LiveSiteResult>> liveBrowseJav(
+    {Set<String>? enabled,
+    int page = 1,
+    void Function(LiveSiteResult)? onSite}) async {
+  final List<AdultSite> sites = javSites
+      .where((AdultSite s) => enabled == null || enabled.contains(s.id))
+      .toList();
+  final List<Future<LiveSiteResult>> jobs = sites.map((AdultSite s) async {
+    bool verify = false;
+    final List<JavItem> items = await genericAdultList(s, '',
+        page: page, onVerify: (AdultSite _) => verify = true);
+    final LiveSiteResult r = LiveSiteResult(s, items, verify, false);
     if (onSite != null) onSite(r);
     return r;
   }).toList();
@@ -3368,9 +3462,147 @@ Future<String> _fetchStarsBody() async {
 
 List<StarItem>? _starsCache;
 Future<List<StarItem>>? _starsInFlight;
+bool _starsWorkerRefreshStarted = false;
 
-/// Worker /stars, session-cached: hub + Stars screen + cast share
-/// one download instead of refetching 10.3 MB per open. A failed
+/// Bundled seed parse (isolate): stars-seed.js is
+/// `export default [[name,[aliases],photo,[sites],{extra}],...]`
+/// (extra carries c: ws/we/jv, fi: fallback photo, and the other
+/// old SR fields). Mapped onto the Worker row shape so every
+/// existing reader (photo/fi/cat/aliases/filters/pop sort) works
+/// unchanged offline. Id: extra.id when present, else a stable
+/// seed:<cat>:<name> key (suffixed on same-name collisions, which
+/// are different people and must both survive).
+List<Map<String, dynamic>> _parseStarsSeed(String body) {
+  String t = body.trim();
+  // Seated seed carries a // comment header before export default.
+  final int exportAt = t.indexOf('export default');
+  if (exportAt >= 0) {
+    t = t.substring(exportAt + 'export default'.length).trim();
+  }
+  if (t.endsWith(';')) t = t.substring(0, t.length - 1).trim();
+  final dynamic j = jsonDecode(t);
+  if (j is! List) return <Map<String, dynamic>>[];
+  final List<Map<String, dynamic>> out = <Map<String, dynamic>>[];
+  final Set<String> usedIds = <String>{};
+  for (final dynamic e in j) {
+    if (e is! List || e.isEmpty) continue;
+    final String name = '${e[0]}'.trim();
+    if (name.isEmpty || name.contains('http') || name.contains('@')) {
+      continue;
+    }
+    final Map<String, dynamic> extra = e.length > 4 && e[4] is Map
+        ? Map<String, dynamic>.from(e[4] as Map<dynamic, dynamic>)
+        : <String, dynamic>{};
+    final Map<String, dynamic> m = <String, dynamic>{...extra};
+    m['n'] = name;
+    m['a'] = e.length > 1 && e[1] is List ? e[1] : <dynamic>[];
+    // DP photo/fi preserved exactly as seated in the seed.
+    m['i'] = e.length > 2 ? '${e[2] ?? ''}'.trim() : '';
+    if ('${m['fi'] ?? ''}'.trim().isEmpty && extra['fi'] != null) {
+      m['fi'] = '${extra['fi']}'.trim();
+    }
+    m['s'] = e.length > 3 && e[3] is List ? e[3] : <dynamic>[];
+    // Seed header defaults: c ws, k India when extra omits them.
+    if ('${m['c'] ?? ''}'.trim().isEmpty) m['c'] = 'ws';
+    if ('${m['k'] ?? ''}'.trim().isEmpty) m['k'] = 'India';
+    String id = '${extra['id'] ?? ''}'.trim();
+    if (id.isEmpty) {
+      id = 'seed:${m['c'] ?? ''}:${name.toLowerCase()}';
+    }
+    if (!usedIds.add(id)) {
+      int k = 2;
+      while (!usedIds.add('$id#$k')) {
+        k++;
+      }
+      id = '$id#$k';
+    }
+    m['id'] = id;
+    out.add(m);
+  }
+  return out;
+}
+
+Future<List<StarItem>> _loadStarsSeed() async {
+  try {
+    // Exact stars-seed.js, seated in 3 byte parts (push size limit,
+    // same as newcat.js.part1/2); rejoined bytes are identical.
+    final BytesBuilder bb = BytesBuilder(copy: false);
+    for (int i = 1; i <= 3; i++) {
+      final ByteData part =
+          await rootBundle.load('stars-seed.js.part$i');
+      bb.add(part.buffer
+          .asUint8List(part.offsetInBytes, part.lengthInBytes));
+    }
+    final String body = utf8.decode(bb.takeBytes());
+    if (body.trim().isEmpty) return <StarItem>[];
+    final List<Map<String, dynamic>> rows =
+        await compute(_parseStarsSeed, body);
+    return rows.map(StarItem.new).toList();
+  } catch (e) {
+    // Asset not seated yet / unreadable: Worker path below is the
+    // fallback, Stars must not die with the seed.
+    debugPrint('stars seed load failed: $e');
+    return <StarItem>[];
+  }
+}
+
+/// Merge Worker rows over the seed: Worker fields win, seed
+/// photo/fi survive when the Worker row lacks them, seed-only
+/// stars stay, Worker-only stars append. Matched by id first,
+/// then cat+name (seed ids are synthetic when extra.id is absent).
+List<StarItem> _mergeStars(List<StarItem> seed, List<StarItem> worker) {
+  if (seed.isEmpty) return worker;
+  if (worker.isEmpty) return seed;
+  String keyOf(StarItem st) =>
+      '${st.cat}:${st.name.trim().toLowerCase()}';
+  final Map<String, StarItem> byId = <String, StarItem>{
+    for (final StarItem st in seed) st.id: st
+  };
+  final Map<String, StarItem> byKey = <String, StarItem>{
+    for (final StarItem st in seed) keyOf(st): st
+  };
+  final Set<StarItem> matched = <StarItem>{};
+  final List<StarItem> out = <StarItem>[];
+  for (final StarItem w in worker) {
+    final StarItem? s = byId[w.id] ?? byKey[keyOf(w)];
+    if (s == null) {
+      out.add(w);
+      continue;
+    }
+    matched.add(s);
+    final Map<String, dynamic> m = <String, dynamic>{
+      ...s.raw,
+      ...w.raw,
+    };
+    if ('${m['i'] ?? ''}'.trim().isEmpty) m['i'] = s.raw['i'];
+    if ('${m['fi'] ?? ''}'.trim().isEmpty) m['fi'] = s.raw['fi'];
+    out.add(StarItem(m));
+  }
+  for (final StarItem s in seed) {
+    if (!matched.contains(s)) out.add(s);
+  }
+  return out;
+}
+
+Future<List<StarItem>> _fetchStarsWorker() async {
+  for (int attempt = 0; attempt < 2; attempt++) {
+    try {
+      final String body = await _fetchStarsBody();
+      final List<Map<String, dynamic>> rows =
+          await compute(_parseStars, body);
+      if (rows.isEmpty) continue;
+      return rows.map(StarItem.new).toList();
+    } catch (e) {
+      debugPrint('stars fetch attempt ${attempt + 1} failed: $e');
+    }
+  }
+  return <StarItem>[];
+}
+
+/// Stars, seed-first like old: bundled stars-seed.js parsed in an
+/// isolate returns instantly and works offline; the Worker /stars
+/// refresh then merges over it in the background for the next
+/// open. No seed seated -> Worker only. Session-cached; a failed
 /// or empty load is NOT cached, so the next open / Retry refetches.
 Future<List<StarItem>> fetchStars() {
   final List<StarItem>? hit = _starsCache;
@@ -3379,21 +3611,23 @@ Future<List<StarItem>> fetchStars() {
   }
   return _starsInFlight ??= () async {
     try {
-      for (int attempt = 0; attempt < 2; attempt++) {
-        try {
-          final String body = await _fetchStarsBody();
-          final List<Map<String, dynamic>> rows =
-              await compute(_parseStars, body);
-          if (rows.isEmpty) continue;
-          final List<StarItem> stars =
-              rows.map(StarItem.new).toList();
-          _starsCache = stars;
-          return stars;
-        } catch (e) {
-          debugPrint('stars fetch attempt ${attempt + 1} failed: $e');
+      final List<StarItem> seed = await _loadStarsSeed();
+      if (seed.isNotEmpty) {
+        _starsCache = seed;
+        if (!_starsWorkerRefreshStarted) {
+          _starsWorkerRefreshStarted = true;
+          _fetchStarsWorker().then((List<StarItem> worker) {
+            if (worker.isNotEmpty) {
+              _starsCache = _mergeStars(seed, worker);
+            }
+          }).catchError((Object e) =>
+              debugPrint('stars worker refresh failed: $e'));
         }
+        return seed;
       }
-      return <StarItem>[];
+      final List<StarItem> worker = await _fetchStarsWorker();
+      if (worker.isNotEmpty) _starsCache = worker;
+      return worker;
     } finally {
       _starsInFlight = null;
     }
