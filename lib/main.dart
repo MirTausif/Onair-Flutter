@@ -177,7 +177,12 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
   // every build made Shell's props (and its Settings-page cache
   // key) miss on every language/graphics toggle, rebuilding the
   // hidden Settings tree each time.
-  final _observers = [PushOnceObserver()];
+  // The explicit element type is load-bearing: without it the
+  // field infers List<PushOnceObserver>, and Navigator's
+  // _updateEffectiveObservers (observers + [heroController])
+  // throws a type error in initState — grey screen on launch
+  // (build 98). Inline in MaterialApp it inferred correctly.
+  final _observers = <NavigatorObserver>[PushOnceObserver()];
 
   void _onStyle(String s) {
     _styleTouched = true;
