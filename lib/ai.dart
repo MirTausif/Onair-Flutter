@@ -129,6 +129,24 @@ class _AiState extends State<AiScreen> {
   }
 
   Future<void> _sendInner(String text) async {
+    // Greeting is answered locally: it must never wait on (or fail
+    // with) the Worker, and it invites a question, nothing more.
+    if (RegExp(r'^(hi|hello|hey|হাই|হ্যালো|আসসালামু|কেমন আছো)[\s!.]*$',
+            caseSensitive: false)
+        .hasMatch(text.trim())) {
+      if (!mounted) return;
+      setState(() {
+        busy = false;
+        chat.add({
+          'role': 'model',
+          'text': tr('Hi! Ask me about a movie, series or anime — '
+              'or tell me what kind of thing you want to watch.'),
+        });
+      });
+      _persist();
+      _toEnd();
+      return;
+    }
     final verified = await _verified(text);
     if (!mounted) return;
     setState(() => cards = verified);

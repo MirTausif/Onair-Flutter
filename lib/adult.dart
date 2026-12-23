@@ -6536,6 +6536,46 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
       evidence = exact != null
           ? <JavItem>[exact]
           : cat.search(q, limit: 6);
+      // Bangla/type requests ("Uncensored সাজেস্ট করো", married wife)
+      // match no English catalogue title, so evidence was empty and
+      // the model refused with nothing verified to fall back on.
+      // Build evidence from the catalogue itself for those intents.
+      final String ql = q.toLowerCase();
+      final bool wantUnc = ql.contains('uncensored') ||
+          q.contains('আনসেন্সর') ||
+          ql.contains('no mosaic') ||
+          q.contains('মোজাইক নেই');
+      if (evidence.isEmpty &&
+          (ql.contains('married') || ql.contains('wife') ||
+              q.contains('বউ') || q.contains('স্ত্রী'))) {
+        evidence = cat.search('married wife', limit: 6);
+        if (evidence.isEmpty) evidence = cat.search('housewife', limit: 6);
+      }
+      if (wantUnc) {
+        evidence = evidence.where((JavItem i) => i.isUncensored).toList();
+      }
+      final bool askedType = RegExp(
+              r'দাও|দেখাও|সাজেস্ট|suggest|recommend|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর',
+              caseSensitive: false)
+          .hasMatch(q);
+      if (evidence.isEmpty && askedType && cat.items.isNotEmpty) {
+        // Verified pool: proven-uncensored when asked, else any;
+        // most sources first (likeliest to play), rotated by chat
+        // length so repeat asks do not return the same six.
+        final List<JavItem> pool = <JavItem>[
+          for (final JavItem i in cat.items)
+            if (!wantUnc || i.isUncensored) i
+        ]..sort((JavItem a, JavItem b) =>
+            b.sources.length.compareTo(a.sources.length));
+        if (pool.isNotEmpty) {
+          final int start =
+              (_chat.length * 6) % (pool.length > 60 ? 60 : pool.length);
+          evidence = <JavItem>[
+            for (int k = 0; k < 6 && k < pool.length; k++)
+              pool[(start + k) % pool.length]
+          ];
+        }
+      }
     }
     final String evidenceText = evidence
         .map((JavItem i) =>
@@ -6560,11 +6600,23 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
       if (it != null && seen.add(it.code) && cards.length < 6) cards.add(it);
     }
     final bool asked = RegExp(
-            r'দাও|দেখাও|সাজেস্ট|suggest|recommend|ভিডিও|code|কোড|খুঁজ',
+            r'দাও|দেখাও|সাজেস্ট|suggest|recommend|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর|married|wife',
             caseSensitive: false)
         .hasMatch(q);
     if (cards.isEmpty && asked && evidence.isNotEmpty) {
       cards.addAll(evidence.take(6));
+    }
+    // A provider refusal must never reach the user when verified
+    // catalogue cards exist (phone 2026-12-23: "দুঃখিত, আমি
+    // এধরনের অনুরোধে সাহায্য করতে পারব না" with no cards).
+    if (RegExp(
+            r'সাহায্য করতে পারব না|সাহায্য করতে পারছি না|I can.t help|I cannot help|unable to help',
+            caseSensitive: false)
+        .hasMatch(reply)) {
+      reply = '';
+      if (cards.isEmpty && evidence.isNotEmpty) {
+        cards.addAll(evidence.take(6));
+      }
     }
     if (reply.isEmpty) {
       reply = greeting

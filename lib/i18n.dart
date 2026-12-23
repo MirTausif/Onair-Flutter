@@ -489,6 +489,7 @@ const _words = <String, List<String>>{
   'Show AI is busy right now. Try again in a little while.': ['Show AI এখন ব্যস্ত। একটু পরে আবার চেষ্টা করুন।', 'Show AIは現在混雑しています。少し待って再試行してください。'],
   'Could not get an answer. Check your internet and try again.': ['উত্তর আনা গেল না। Internet দেখে আবার চেষ্টা করুন।', '回答を取得できませんでした。インターネットを確認して再試行してください。'],
   'The Show AI Worker is not set up yet. Here are verified titles from the catalogue below — AI answers will come once the Worker is live.': ['Show AI Worker এখনো সেট হয়নি। নিচে catalogue থেকে verified title দিলাম — Worker চালু হলে AI উত্তরও আসবে।', 'Show AIのWorkerはまだ設定されていません。下にカタログの確認済みタイトルを表示します — Workerが有効になるとAIの回答も届きます。'],
+  'Hi! Ask me about a movie, series or anime — or tell me what kind of thing you want to watch.': ['হাই! Movie, series বা anime নিয়ে জিজ্ঞেস করো — বা বলো কী ধরনের কিছু দেখতে চাও।', 'こんにちは！映画、シリーズ、アニメについて聞いてください。'],
   'No chats': ['কোনো chat নেই', 'チャットがありません'],
   'Delete chat': ['Chat মুছুন', 'チャットを削除'],
   'Verified in catalogue': ['Catalogue-এ verified', 'カタログで確認済み'],
