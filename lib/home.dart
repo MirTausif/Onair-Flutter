@@ -186,6 +186,7 @@ class HomeScreen extends StatelessWidget {
                 width: 190,
                 margin: EdgeInsets.only(right: i == list.length - 1 ? 0 : 12),
                 child: Glass(
+                  radius: 18,
                   onTap: () => _watch(context, list, i),
                   padding: const EdgeInsets.all(14),
                   child: Column(
@@ -285,15 +286,11 @@ class HomeScreen extends StatelessWidget {
         RepaintBoundary(
             child: Glass(
           glow: true,
-          radius: 26,
+          radius: 22,
           padding: const EdgeInsets.all(22),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('Pick a channel',
-                  style: TextStyle(
-                      fontSize: 22, fontWeight: FontWeight.w800)),
-              const SizedBox(height: 6),
               ListenableBuilder(
                 listenable: Listenable.merge([library, libraryError]),
                 builder: (_, __) {
@@ -323,7 +320,7 @@ class HomeScreen extends StatelessWidget {
                   return Text(
                       n == null
                           ? 'Loading playlist…'
-                          : 'Onair Playlist · ${_comma(n)} channels',
+                          : 'Onair Playlist: ${_comma(n)} channels',
                       style: muted);
                 },
               ),
@@ -340,7 +337,9 @@ class HomeScreen extends StatelessWidget {
                     return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(r.isEmpty ? 'Start watching' : r.first.name,
+                    // Old hero: one big title only — recent name,
+                    // else 'Pick a channel' (was both, stacked).
+                    Text(r.isEmpty ? 'Pick a channel' : r.first.name,
                         maxLines: 4,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -358,14 +357,19 @@ class HomeScreen extends StatelessWidget {
                   },
                 ),
               ),
-              _Pill('Import playlist',
-                  primary: true,
+              // One white pill like old: Continue when there is
+              // a recent, Import otherwise (was two white pills).
+              ValueListenableBuilder(
+                valueListenable: recent,
+                builder: (context, all, _) => _Pill('Import playlist',
+                  primary: _visibleRecent(all, AdultGate.open).isEmpty,
                   onTap: () async {
                     final picked = await showImportPlaylistSheet(context);
                     if (picked != null && context.mounted) {
                       await loadLibrary();
                     }
                   }),
+              ),
               const SizedBox(height: 10),
               _Pill('Play a stream link',
                   onTap: () => showPlayStreamLinkSheet(context)),
@@ -707,9 +711,8 @@ class _Section extends StatelessWidget {
         child: Text(text,
             style: TextStyle(
                 fontSize: 15,
-                letterSpacing: 1,
                 fontWeight: FontWeight.w700,
-                color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                color: Theme.of(context).colorScheme.onSurface)),
       );
 }
 
@@ -834,8 +837,8 @@ class _RoundButton extends StatelessWidget {
         onTap: onTap,
         child: Glass(
           onTap: onTap,
-          radius: 22,
-          padding: const EdgeInsets.all(12.5), // 23+25 = 48dp
+          radius: 24,
+          padding: const EdgeInsets.all(12.5), // 23+25 = 48dp circle
           child:
               NavIcon(icon, color: Theme.of(context).colorScheme.onSurface),
         ),

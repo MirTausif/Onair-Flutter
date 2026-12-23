@@ -1228,6 +1228,7 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                           builder: (_) => MangaReaderScreen(
                               manga: widget.item,
                               chapter: c,
+                              chapters: _chapters,
                               adult: widget.adult))),
                 );
               },
@@ -1244,9 +1245,15 @@ class MangaReaderScreen extends StatefulWidget {
       {super.key,
       required this.manga,
       required this.chapter,
+      this.chapters = const <MangaChapter>[],
       this.adult = false});
   final MangaItem manga;
   final MangaChapter chapter;
+
+  /// Full chapter list from detail, for prev/next chapter. Order
+  /// differs per source (MangaDex asc, HTML sites newest-first),
+  /// so adjacency is by chapter NUMBER, never list position.
+  final List<MangaChapter> chapters;
   final bool adult;
   @override
   State<MangaReaderScreen> createState() => _MangaReaderState();
@@ -1449,11 +1456,51 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     });
   }
 
+  static double? _chapterNum(String label) {
+    final RegExpMatch? m =
+        RegExp(r'chapter\s*([0-9]+(?:\.[0-9]+)?)', caseSensitive: false)
+            .firstMatch(label);
+    return m == null ? null : double.tryParse(m.group(1) ?? '');
+  }
+
+  /// Nearest chapter with a higher (dir=1) / lower (dir=-1) number
+  /// than the current one; null when unknown or at the end, so the
+  /// button disables instead of guessing a direction.
+  MangaChapter? _adjacentChapter(int dir) {
+    final double? cur = _chapterNum(widget.chapter.label);
+    if (cur == null) return null;
+    MangaChapter? best;
+    double? bestNum;
+    for (final MangaChapter c in widget.chapters) {
+      if (c.id == widget.chapter.id && c.url == widget.chapter.url) {
+        continue;
+      }
+      final double? n = _chapterNum(c.label);
+      if (n == null || (dir > 0 ? n <= cur : n >= cur)) continue;
+      if (bestNum == null || (dir > 0 ? n < bestNum : n > bestNum)) {
+        best = c;
+        bestNum = n;
+      }
+    }
+    return best;
+  }
+
+  void _openChapter(MangaChapter c) {
+    Navigator.of(context).pushReplacement(MaterialPageRoute<void>(
+        builder: (_) => MangaReaderScreen(
+            manga: widget.manga,
+            chapter: c,
+            chapters: widget.chapters,
+            adult: widget.adult)));
+  }
+
   @override
   Widget build(BuildContext context) {
     if (widget.adult && !mangaAdultAllowed()) {
       return const Scaffold(body: Center(child: Text('18+ is OFF')));
     }
+    final MangaChapter? prevChapter = _adjacentChapter(-1);
+    final MangaChapter? nextChapter = _adjacentChapter(1);
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -1550,9 +1597,35 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                         ),
                       ),
                     Padding(
-                      padding: const EdgeInsets.all(10),
-                      child: Text('${_page + 1} / ${_pages.length}',
-                          style: const TextStyle(color: Colors.white)),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: <Widget>[
+                          IconButton(
+                            tooltip: prevChapter == null
+                                ? 'আগের chapter নেই'
+                                : 'আগের: ${prevChapter.label}',
+                            icon: const Icon(Icons.skip_previous,
+                                color: Colors.white),
+                            onPressed: prevChapter == null
+                                ? null
+                                : () => _openChapter(prevChapter),
+                          ),
+                          Text('${_page + 1} / ${_pages.length}',
+                              style:
+                                  const TextStyle(color: Colors.white)),
+                          IconButton(
+                            tooltip: nextChapter == null
+                                ? 'পরের chapter নেই'
+                                : 'পরের: ${nextChapter.label}',
+                            icon: const Icon(Icons.skip_next,
+                                color: Colors.white),
+                            onPressed: nextChapter == null
+                                ? null
+                                : () => _openChapter(nextChapter),
+                          ),
+                        ],
+                      ),
                     ),
                   ],
                 ),

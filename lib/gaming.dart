@@ -749,6 +749,10 @@ class _GamingState extends State<GamingScreen> {
                               onPressed: () {
                                 _searchCtl.clear();
                                 _find.value = '';
+                                // Pending debounce repopulated the
+                                // cleared category results.
+                                _catDebounce?.cancel();
+                                catRequest++;
                                 setState(() => foundCats = []);
                               }),
                     ),

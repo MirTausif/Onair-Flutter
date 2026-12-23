@@ -219,6 +219,45 @@ String? _videoIdOf(String text) {
   return null;
 }
 
+/// Local History/Liked (old app: account history + local liked
+/// fallback). The Flutter build has no native ytAccountFeed, so
+/// both live on the phone; nothing is invented or synced.
+Future<List<Map<String, dynamic>>> _ytLocal(String key) async {
+  try {
+    final decoded = jsonDecode(await getPref(key) ?? '[]');
+    if (decoded is List) {
+      return [
+        for (final e in decoded)
+          if (e is Map && _s(e['videoId']).isNotEmpty)
+            Map<String, dynamic>.from(e)
+      ];
+    }
+  } catch (_) {}
+  return [];
+}
+
+Map<String, dynamic> _ytEntry(Map v) => {
+      'videoId': _s(v['videoId']),
+      'title': _s(v['title']),
+      'author': _s(v['author']),
+      'authorId': _s(v['authorId']),
+      'lengthSeconds': _n(v['lengthSeconds']),
+      'videoThumbnails': [
+        {'url': _thumb(v)}
+      ],
+    };
+
+Future<void> _ytRecord(String key, Map v, {int cap = 100}) async {
+  if (_s(v['videoId']).isEmpty) return;
+  final list = await _ytLocal(key);
+  final next = [
+    _ytEntry(v),
+    for (final e in list)
+      if (e['videoId'] != _s(v['videoId'])) e
+  ].take(cap).toList();
+  await setPref(key, jsonEncode(next));
+}
+
 /// One playable ad-free stream. [headers] (when the Worker supplies
 /// them) are forwarded to the native player for referer/UA-gated URLs.
 bool _cleanStreamUrl(String u) {
@@ -496,6 +535,7 @@ class _YouTubeState extends State<YouTubeScreen> {
   List<Map> videos = [];
   List<Map> channels = [];
   List<Map<String, dynamic>> subs = [];
+  List<Map<String, dynamic>> history = [], liked = [];
   Map? channelInfo;
   bool loading = true, failed = false, subscribed = false;
   int request = 0;
@@ -536,7 +576,15 @@ class _YouTubeState extends State<YouTubeScreen> {
 
   Future<void> _start() async {
     await _loadSubs();
+    history = await _ytLocal('ytHistory');
+    liked = await _ytLocal('ytLiked');
     await _load();
+  }
+
+  Future<void> _refreshLocal() async {
+    history = await _ytLocal('ytHistory');
+    liked = await _ytLocal('ytLiked');
+    if (mounted) setState(() {});
   }
 
   String get _query {
@@ -681,10 +729,12 @@ class _YouTubeState extends State<YouTubeScreen> {
 
   void _openVideo(Map v) {
     if (_s(v['videoId']).isEmpty) return;
+    _ytRecord('ytHistory', v);
     pushOnce(
         context,
         MaterialPageRoute(
-            builder: (_) => _VideoPage(video: v, shorts: _isShort(v))));
+            builder: (_) => _VideoPage(video: v, shorts: _isShort(v))))
+        .then((_) => _refreshLocal());
   }
 
   Future<void> _pasteLink() async {
@@ -911,6 +961,27 @@ class _YouTubeState extends State<YouTubeScreen> {
                 style: const TextStyle(
                     fontSize: 20, fontWeight: FontWeight.w800)),
           ),
+          PopupMenuButton<String>(
+            tooltip: 'YouTube menu',
+            onSelected: (url) => browse(url),
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                  value: 'https://www.youtube.com/premium',
+                  child: Text('Get YouTube Premium')),
+              PopupMenuItem(
+                  value: 'https://music.youtube.com',
+                  child: Text('YouTube Music')),
+              PopupMenuItem(
+                  value: 'https://www.youtubekids.com',
+                  child: Text('YouTube Kids')),
+              PopupMenuItem(
+                  value: 'https://studio.youtube.com',
+                  child: Text('YouTube Studio')),
+              PopupMenuItem(
+                  value: 'https://www.youtube.com/playables',
+                  child: Text('YouTube Playables')),
+            ],
+          ),
           IconButton(
             tooltip: 'Open in browser',
             icon: const Icon(Icons.open_in_browser),
@@ -1008,34 +1079,87 @@ class _YouTubeState extends State<YouTubeScreen> {
       );
     }
     if (!_isChannel && tab == 'You') {
-      return ListView.builder(
+      Widget head(String s, [Widget? action]) => Padding(
+            padding: const EdgeInsets.only(top: 14, bottom: 4),
+            child: Row(children: [
+              Expanded(
+                  child: Text(s,
+                      style: const TextStyle(
+                          fontSize: 17, fontWeight: FontWeight.w800))),
+              if (action != null) action,
+            ]),
+          );
+      Widget row(Map<String, dynamic> v, VoidCallback onRemove) => ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox(
+                  width: 96,
+                  height: 54,
+                  child: _picture(_thumb(v), 320, Icons.smart_display)),
+            ),
+            title: Text(_s(v['title']),
+                maxLines: 2, overflow: TextOverflow.ellipsis),
+            subtitle: Text(_s(v['author']),
+                maxLines: 1, overflow: TextOverflow.ellipsis),
+            trailing: IconButton(
+                icon: const Icon(Icons.close), onPressed: onRemove),
+            onTap: () => _openVideo(v),
+          );
+      return ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(14),
-        itemCount: subs.length + 1,
-        itemBuilder: (_, i) {
-          if (i == 0) {
-            return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('Subscriptions',
-                      style:
-                          TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
-                  if (subs.isEmpty)
-                    const Text('এখনো কোনো channel subscribe করা হয়নি'),
-                ]);
-          }
-          final s = subs[i - 1];
-          return ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: const CircleAvatar(child: Icon(Icons.person)),
-            title: Text(_s(s['name'])),
-            trailing: IconButton(
-              icon: const Icon(Icons.close),
-              onPressed: () => _toggleSub(_s(s['id']), _s(s['name'])),
+        children: [
+          head('History',
+              history.isEmpty
+                  ? null
+                  : TextButton(
+                      onPressed: () async {
+                        await setPref('ytHistory', '[]');
+                        _refreshLocal();
+                      },
+                      child: const Text('Clear'))),
+          if (history.isEmpty)
+            const Text('এখনো কোনো video দেখা হয়নি'),
+          for (final v in history)
+            row(v, () async {
+              await setPref(
+                  'ytHistory',
+                  jsonEncode([
+                    for (final e in history)
+                      if (e['videoId'] != v['videoId']) e
+                  ]));
+              _refreshLocal();
+            }),
+          head('Liked videos'),
+          if (liked.isEmpty)
+            const Text('No liked videos yet — tap Like on any video '
+                'and it will show up here.'),
+          for (final v in liked)
+            row(v, () async {
+              await setPref(
+                  'ytLiked',
+                  jsonEncode([
+                    for (final e in liked)
+                      if (e['videoId'] != v['videoId']) e
+                  ]));
+              _refreshLocal();
+            }),
+          head('Subscriptions'),
+          if (subs.isEmpty)
+            const Text('এখনো কোনো channel subscribe করা হয়নি'),
+          for (final s in subs)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const CircleAvatar(child: Icon(Icons.person)),
+              title: Text(_s(s['name'])),
+              trailing: IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () => _toggleSub(_s(s['id']), _s(s['name'])),
+              ),
+              onTap: () => _openChannel(_s(s['id']), _s(s['name'])),
             ),
-            onTap: () => _openChannel(_s(s['id']), _s(s['name'])),
-          );
-        },
+        ],
       );
     }
     if (!_isChannel && tab == 'Subs' && subs.isEmpty) {
@@ -1151,6 +1275,7 @@ class _VideoPageState extends State<_VideoPage> {
   List<Map> comments = [], related = [];
   List<YtStream> streams = [];
   bool loading = true, playing = false, commentsFailed = false;
+  bool likedVideo = false;
   // Extraction starts with the page, so Watch is instant when tapped
   // instead of beginning the extractor race at tap time.
   late final Future<List<YtStream>> _extracting;
@@ -1163,6 +1288,12 @@ class _VideoPageState extends State<_VideoPage> {
     _extracting = extractYouTubeStreams(_id);
     _extracting.then((list) {
       if (mounted) setState(() => streams = list);
+    });
+    _ytRecord('ytHistory', widget.video);
+    _ytLocal('ytLiked').then((list) {
+      if (mounted) {
+        setState(() => likedVideo = list.any((e) => e['videoId'] == _id));
+      }
     });
     _load();
   }
@@ -1288,11 +1419,35 @@ class _VideoPageState extends State<_VideoPage> {
               '${_n(v['likeCount']) > 0 ? ' · ${_count(_n(v['likeCount']))} likes' : ''}',
               style: const TextStyle(fontSize: 12)),
           const SizedBox(height: 8),
-          FilledButton.icon(
-            onPressed: playing ? null : () => _play(),
-            icon: const Icon(Icons.play_arrow),
-            label: const Text('Watch ad-free'),
-          ),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            FilledButton.icon(
+              onPressed: playing ? null : () => _play(),
+              icon: const Icon(Icons.play_arrow),
+              label: const Text('Watch ad-free'),
+            ),
+            OutlinedButton.icon(
+              onPressed: () async {
+                final list = await _ytLocal('ytLiked');
+                if (list.any((e) => e['videoId'] == _id)) {
+                  await setPref(
+                      'ytLiked',
+                      jsonEncode([
+                        for (final e in list)
+                          if (e['videoId'] != _id) e
+                      ]));
+                  if (mounted) setState(() => likedVideo = false);
+                } else {
+                  await _ytRecord('ytLiked', detail ?? widget.video,
+                      cap: 200);
+                  if (mounted) setState(() => likedVideo = true);
+                }
+              },
+              icon: Icon(likedVideo
+                  ? Icons.thumb_up
+                  : Icons.thumb_up_outlined),
+              label: Text(likedVideo ? 'Liked' : 'Like'),
+            ),
+          ]),
           if (streams.length > 1)
             Padding(
               padding: const EdgeInsets.only(top: 8),

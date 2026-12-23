@@ -97,6 +97,18 @@ class BrowserActivity : Activity() {
             catch (e: Exception) { false }
         adsOn = prefBool("ads")
         darkOn = prefBool("dark")
+        // Browser-home toggles write string 1/0 to "onair" prefs
+        // (browserAds/browserDark/browserDesktop); honour those too,
+        // otherwise the home toggles silently did nothing.
+        try {
+            val home = getSharedPreferences("onair", MODE_PRIVATE)
+            fun homeBool(k: String) = try {
+                home.getString(k, null) == "1"
+            } catch (e: Exception) { false }
+            if (home.contains("browserAds")) adsOn = homeBool("browserAds")
+            if (home.contains("browserDark")) darkOn = homeBool("browserDark")
+            if (home.contains("browserDesktop")) desktop = homeBool("browserDesktop")
+        } catch (e: Exception) { }
         title = if (undercover) "BrowsOn · Undercover" else "BrowsOn"
         if (undercover) {
             address.hint = "Undercover — history save হবে না"
@@ -118,6 +130,12 @@ class BrowserActivity : Activity() {
             return
         }
         web.settings.javaScriptEnabled = true
+        if (desktop) {
+            web.settings.userAgentString =
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+            web.settings.useWideViewPort = true
+            web.settings.loadWithOverviewMode = true
+        }
         if (hideBar) web.settings.mediaPlaybackRequiresUserGesture = false
         web.settings.domStorageEnabled = true
         web.settings.allowFileAccess = false
@@ -378,6 +396,7 @@ class BrowserActivity : Activity() {
             adsOn = !adsOn
             getSharedPreferences("browser", MODE_PRIVATE)
                 .edit().putBoolean("ads", adsOn).apply()
+            getSharedPreferences("onair", MODE_PRIVATE).edit().putString("browserAds", if (adsOn) "1" else "0").apply()
             toast(if (adsOn) "Block ads ON" else "Block ads OFF")
             web.reload()
         })
@@ -385,11 +404,13 @@ class BrowserActivity : Activity() {
             darkOn = !darkOn
             getSharedPreferences("browser", MODE_PRIVATE)
                 .edit().putBoolean("dark", darkOn).apply()
+            getSharedPreferences("onair", MODE_PRIVATE).edit().putString("browserDark", if (darkOn) "1" else "0").apply()
             if (darkOn) applyDark() else removeDark()
             toast(if (darkOn) "Dark mode ON" else "Dark mode OFF")
         })
         rows.add((if (desktop) "✓ Desktop site" else "Desktop site") to {
             desktop = !desktop
+            getSharedPreferences("onair", MODE_PRIVATE).edit().putString("browserDesktop", if (desktop) "1" else "0").apply()
             web.settings.userAgentString =
                 if (desktop) "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
                 else null

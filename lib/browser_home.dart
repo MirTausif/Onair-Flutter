@@ -162,13 +162,14 @@ class _BrowserHomeState extends State<BrowserHome> {
 
   Future<void> _findInPage() async {
     var text = findQuery;
+    final ctl = TextEditingController(text: text);
     final q = await showDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
         title: const Text('Find in page'),
         content: TextField(
           autofocus: true,
-          controller: TextEditingController(text: text),
+          controller: ctl,
           onChanged: (v) => text = v,
           onSubmitted: (v) => Navigator.pop(d, v),
           decoration: const InputDecoration(hintText: 'Find shortcut…'),
@@ -183,6 +184,8 @@ class _BrowserHomeState extends State<BrowserHome> {
         ],
       ),
     );
+    // Exit animation rebuilds the field; dispose after it.
+    Future<void>.delayed(const Duration(milliseconds: 400), ctl.dispose);
     if (q == null || !mounted) return;
     setState(() => findQuery = q.trim().toLowerCase());
     if (findQuery.isNotEmpty) _snack('Showing matches for "$q"');
@@ -286,10 +289,24 @@ class _BrowserHomeState extends State<BrowserHome> {
         ],
       ),
     );
-    if (ok != true || !mounted || !text.contains('.')) return;
+    if (ok != true || !mounted) return;
+    if (!text.contains('.')) {
+      // Silent return read as a dead Add button.
+      _snack('Enter a valid website address');
+      return;
+    }
     final url = _toUrl(text.trim());
     final host = Uri.tryParse(url)?.host ?? '';
-    if (host.isNotEmpty) _save([...mine, [host.replaceFirst('www.', ''), url]]);
+    if (host.isEmpty) {
+      _snack('Enter a valid website address');
+      return;
+    }
+    if (mine.any((l) => l[1] == url) ||
+        _fixed.any((l) => l[1] == url)) {
+      _snack('Already added');
+      return;
+    }
+    _save([...mine, [host.replaceFirst('www.', ''), url]]);
   }
 
   Widget _field(TextEditingController c, String hint) => Glass(

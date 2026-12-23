@@ -1314,6 +1314,12 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                         title: 'Hentai', sites: hentaiSites))),
                 _navChip('Indian Platforms', Icons.tv,
                     () => _push(const IndianPlatformsScreen())),
+                _navChip(
+                    'Adult Web Series',
+                    Icons.movie,
+                    () => _push(const GenericAdultScreen(
+                        title: 'Adult Web Series',
+                        sites: webSeriesSites))),
                 _navChip('Manga 18+', Icons.menu_book,
                     () => _push(const MangaScreen(adult: true))),
                 _navChip('Collect', Icons.collections_bookmark,

@@ -88,6 +88,8 @@ class PlayerActivity : Activity() {
     private var playButton: Button? = null
     private var prevButton: Button? = null
     private var nextButton: Button? = null
+    private var seekBackButton: Button? = null
+    private var seekFwdButton: Button? = null
     private var seekBar: android.widget.SeekBar? = null
     private var timeLabel: TextView? = null
     private var liveBadge: TextView? = null
@@ -418,24 +420,14 @@ class PlayerActivity : Activity() {
         val railOrder = listOf("Quality", "Audio", "Subtitle", "Aspect",
             "Speed", "PiP", "Lock", "Info", "More")
         fun button(text: String, action: () -> Unit) {
-            val item = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
+            // Old rail: icon-only glass circles, no text labels
+            // (8sp labels under 9 items read as clutter and made
+            // the rail scroll). Long-press/a11y names the item.
+            val item = glassCircle("", 40, 14f) { action() }.apply {
                 tag = text
-                val circle = glassCircle("", 36, 14f) { action() }
-                    .also { icon(it, text, 7) }
-                circle.setOnLongClickListener { toast(text); true }
-                addView(circle, LinearLayout.LayoutParams(dp(36), dp(36)))
-                addView(TextView(this@PlayerActivity).apply {
-                    this.text = text
-                    // 7sp was unreadable on the phone frames.
-                    textSize = 8f
-                    includeFontPadding = false
-                    setTextColor(Color.WHITE)
-                    gravity = Gravity.CENTER
-                    setShadowLayer(4f, 0f, 1f, Color.BLACK)
-                    setOnClickListener { action() }
-                }, LinearLayout.LayoutParams(dp(56), -2))
+                contentDescription = text
+                icon(this, text, 9)
+                setOnLongClickListener { toast(text); true }
             }
             val mine = railOrder.indexOf(text)
             var at = row.childCount
@@ -443,8 +435,8 @@ class PlayerActivity : Activity() {
                 val other = railOrder.indexOf(row.getChildAt(i).tag as? String ?: "")
                 if (other > mine) { at = i; break }
             }
-            row.addView(item, at, LinearLayout.LayoutParams(-2, -2).apply {
-                setMargins(0, dp(1), 0, dp(1))
+            row.addView(item, at, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                setMargins(0, dp(3), 0, dp(3))
             })
         }
         // Secondary actions live in one More menu (right glass sheet).
@@ -548,8 +540,8 @@ class PlayerActivity : Activity() {
             // channel logo burned into the video (1+1 screenshot).
             background = GradientDrawable().apply {
                 cornerRadius = dp(20).toFloat()
-                setColor(Color.argb(110, 12, 12, 18))
-                setStroke(dp(1), Color.argb(130, 255, 255, 255))
+                setColor(Color.argb(80, 12, 12, 18))
+                setStroke(dp(1), Color.argb(90, 255, 255, 255))
             }
             setPadding(dp(14), dp(7), dp(14), dp(7))
             maxWidth = (resources.displayMetrics.widthPixels * 0.62f).toInt()
@@ -574,20 +566,20 @@ class PlayerActivity : Activity() {
                 LinearLayout.LayoutParams(dp(size), dp(size)).apply {
                     setMargins(dp(gap), 0, dp(gap), 0)
                 })
-            prevButton = glassCircle("|◀", 40, 12f) {
+            prevButton = glassCircle("∧", 44, 20f) {
                 if (p.hasPreviousMediaItem()) { p.seekToPreviousMediaItem(); p.play() }
                 showUi()
-            }.also { it.contentDescription = "Previous channel"; add(it, 40, 5) }
-            add(glassCircle("-10s", 48, 12f) { seekBy(-10_000L); showUi() }
-                .also { it.contentDescription = "Back 10 seconds" }, 48, 7)
+            }.also { it.contentDescription = "Previous channel"; add(it, 44, 5) }
+            seekBackButton = glassCircle("-10s", 48, 12f) { seekBy(-10_000L); showUi() }
+                .also { it.contentDescription = "Back 10 seconds"; add(it, 48, 7) }
             playButton = glassCircle("❚❚", 64, 22f) { togglePlay() }
                 .also { it.contentDescription = "Play or pause"; add(it, 64, 7) }
-            add(glassCircle("+10s", 48, 12f) { seekBy(10_000L); showUi() }
-                .also { it.contentDescription = "Forward 10 seconds" }, 48, 7)
-            nextButton = glassCircle("▶|", 40, 12f) {
+            seekFwdButton = glassCircle("+10s", 48, 12f) { seekBy(10_000L); showUi() }
+                .also { it.contentDescription = "Forward 10 seconds"; add(it, 48, 7) }
+            nextButton = glassCircle("∨", 44, 20f) {
                 if (p.hasNextMediaItem()) { p.seekToNextMediaItem(); p.play() }
                 showUi()
-            }.also { it.contentDescription = "Next channel"; add(it, 40, 5) }
+            }.also { it.contentDescription = "Next channel"; add(it, 44, 5) }
         }
         centreCluster = centre
         // Bottom glass panel: seekbar + current/duration, LIVE
@@ -1186,8 +1178,8 @@ class PlayerActivity : Activity() {
         setPadding(dp(14), 0, dp(14), 0)
         background = GradientDrawable().apply {
             cornerRadius = dp(24).toFloat()
-            setColor(Color.argb(88, 20, 20, 24))
-            setStroke(dp(1), Color.argb(160, 232, 236, 255))
+            setColor(Color.argb(64, 20, 20, 24))
+            setStroke(dp(1), Color.argb(110, 255, 255, 255))
         }
         setOnClickListener { action() }
     }
@@ -1211,8 +1203,8 @@ class PlayerActivity : Activity() {
             // Translucent dark glass (old frames): video shows
             // through the circle, bright rim keeps it readable
             // over bright scenes. 150 alpha read as solid black.
-            setColor(Color.argb(96, 12, 12, 18))
-            setStroke(dp(1), Color.argb(220, 255, 255, 255))
+            setColor(Color.argb(64, 12, 12, 18))
+            setStroke(dp(1), Color.argb(150, 255, 255, 255))
         }
         setOnClickListener { action() }
     }
@@ -1294,6 +1286,12 @@ class PlayerActivity : Activity() {
         centreCluster?.alpha = if (buffering) 0.45f else 1f
         val live = p.isCurrentMediaItemLive
         liveBadge?.visibility = if (live) View.VISIBLE else View.GONE
+        // Old live player has no -10/+10 (nothing to seek in a
+        // live edge); VOD keeps them. DVR live (duration>0) too.
+        val seekable = !live || p.duration > 0L
+        seekBackButton?.visibility = if (seekable) View.VISIBLE else View.GONE
+        seekFwdButton?.visibility = if (seekable) View.VISIBLE else View.GONE
+        seekBar?.visibility = if (p.duration > 0L) View.VISIBLE else View.GONE
         val dur = p.duration
         seekBar?.isEnabled = dur > 0L
         if (!scrubbing) {
@@ -1355,8 +1353,8 @@ class PlayerActivity : Activity() {
     private fun sheet() = GradientDrawable().apply {
         cornerRadius = dp(22).toFloat()
         // Old menu frame is frosted/translucent, not near-solid.
-        setColor(Color.argb(168, 18, 18, 22))
-        setStroke(dp(1), Color.argb(130, 232, 236, 255))
+        setColor(Color.argb(150, 18, 18, 22))
+        setStroke(dp(1), Color.argb(90, 255, 255, 255))
     }
 
     private fun label(value: String, size: Float) = TextView(this).apply {

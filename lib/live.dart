@@ -426,7 +426,13 @@ class _LiveScreenState extends State<LiveScreen> {
               ]),
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Text(showCategories
+                child: Text(
+                    style: TextStyle(
+                        fontSize: 13,
+                        color: Theme.of(context)
+                            .colorScheme
+                            .onSurfaceVariant),
+                    showCategories
                     ? '${lib.categories.length} categories'
                     : javAir
                         ? 'JAVair · ${javAirChannels.length} channels'
@@ -480,7 +486,18 @@ class _LiveScreenState extends State<LiveScreen> {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (sheet) => StatefulBuilder(builder: (sheet, set) {
+      backgroundColor: Colors.transparent,
+      showDragHandle: false,
+      builder: (sheet) => GlassSheet(
+        radius: 26,
+        topOnly: true,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius:
+                const BorderRadius.vertical(top: Radius.circular(26)),
+            color: Theme.of(sheet).bottomSheetTheme.backgroundColor,
+          ),
+          child: StatefulBuilder(builder: (sheet, set) {
         Widget showPill() => Padding(
               padding: const EdgeInsets.only(top: 10),
               child: SizedBox(
@@ -549,6 +566,11 @@ class _LiveScreenState extends State<LiveScreen> {
                       : lib.channels.where((c) => _languageCountries[v]!.contains(c.country)).length;
                   final selected = isCountry ? v == co : v == la;
                   return ListTile(
+                    shape: const StadiumBorder(),
+                    selectedTileColor: Theme.of(sheet)
+                        .colorScheme
+                        .onSurface
+                        .withValues(alpha: .09),
                     selected: selected,
                     title: Text(isCountry ? countryName(v) : v),
                     subtitle: Text(n == 1 ? '1 channel' : '${fmtCount(n)} channels'),
@@ -562,7 +584,9 @@ class _LiveScreenState extends State<LiveScreen> {
             const SizedBox(height: 12),
           ]),
         );
-      }),
+          }),
+        ),
+      ),
     );
   }
 
@@ -607,7 +631,7 @@ class _LiveScreenState extends State<LiveScreen> {
     return Column(children: [
       Expanded(
         child: ListView.builder(
-          padding: EdgeInsets.only(bottom: pad.bottom + 12),
+          padding: EdgeInsets.only(bottom: pad.bottom + 96),
           itemCount: found.length + missing.length,
           itemBuilder: (_, i) {
             if (i < found.length) {
@@ -653,7 +677,7 @@ class _LiveScreenState extends State<LiveScreen> {
       ),
       if (ok18)
         Padding(
-          padding: EdgeInsets.only(bottom: pad.bottom + 12),
+          padding: EdgeInsets.only(bottom: pad.bottom + 96),
           child: OutlinedButton(
             onPressed: () {
               _loadJavAirLogos();
@@ -679,7 +703,7 @@ class _LiveScreenState extends State<LiveScreen> {
       for (final ch in javAirChannels) (ch.id, ch.name, ch.queueKey),
     ];
     return ListView.builder(
-      padding: EdgeInsets.only(bottom: pad.bottom + 12),
+      padding: EdgeInsets.only(bottom: pad.bottom + 96),
       itemCount: chans.length,
       itemBuilder: (_, i) {
         final (id, name, queueKey) = chans[i];
@@ -821,7 +845,7 @@ class _LiveScreenState extends State<LiveScreen> {
     }
     final entries = _catEntries!;
     return GridView.builder(
-        padding: EdgeInsets.only(bottom: pad.bottom + 12),
+        padding: EdgeInsets.only(bottom: pad.bottom + 96),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: gridCols(context, target: 175),
           childAspectRatio: 1.35 / fontGrow(context),
@@ -873,7 +897,7 @@ class _LiveScreenState extends State<LiveScreen> {
     if (list.isEmpty) return const Center(child: Text('কিছু পাওয়া যায়নি'));
     return GridView.builder(
       cacheExtent: 600,
-      padding: EdgeInsets.only(bottom: pad.bottom + 12),
+      padding: EdgeInsets.only(bottom: pad.bottom + 96),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: grid ? gridCols(context, target: 175) : 1,
         // 150 at normal font; grows so logo+2-line name+meta fit
@@ -948,7 +972,7 @@ class _Card extends StatelessWidget {
   Widget build(BuildContext context) => GestureDetector(
       onLongPress: onLongPress,
       child: Glass(
-        radius: 22,
+        radius: 18,
         padding: const EdgeInsets.all(12),
         onTap: onTap,
         child: Stack(fit: StackFit.expand, children: [

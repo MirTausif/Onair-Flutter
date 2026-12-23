@@ -38,8 +38,10 @@ class OnairGlass {
   static const violet = Color(0xFF8B5CF6);
   static const indigo = Color(0xFF5A73C8);
   static const blue = Color(0xFF38BDF8);
-  static const deepBase = Color(0xFF070714);
-  static const deepSolid = Color(0xFF151426);
+  // Old tokens verbatim: --bg #080808, dialog #111. The indigo
+  // base invented here tinted every screen teal-grey.
+  static const deepBase = Color(0xFF080808);
+  static const deepSolid = Color(0xFF111111);
 
   static bool isMono(BuildContext context) {
     final c = Theme.of(context).colorScheme;
@@ -58,13 +60,14 @@ class OnairGlass {
       end: Alignment.bottomRight,
       colors: dark
           ? [
-              // Old cards are near-black: light lives at the top
-              // edge only, the body stays deep indigo-black. The
-              // previous .20 hue wash made every card grey-violet.
-              Color.alphaBlend(
-                  h.withValues(alpha: .12), Colors.white.withValues(alpha: .07)),
-              indigo.withValues(alpha: .08),
-              const Color(0xFF05050D).withValues(alpha: .55),
+              // Old liquid fill verbatim: white .09 -> .022 over a
+              // faint blue wash (.12) at the top-left only. Cards
+              // stay near-black and transparent; the opaque
+              // hue-over-white blend read as flat grey-teal.
+              Color.alphaBlend(const Color(0xFF6C96FF).withValues(alpha: .10),
+                  Colors.white.withValues(alpha: .09)),
+              Colors.white.withValues(alpha: .045),
+              Colors.white.withValues(alpha: .022),
             ]
           : [
               Colors.white.withValues(alpha: .88),
@@ -82,16 +85,16 @@ class OnairGlass {
       begin: Alignment.topLeft,
       end: Alignment.bottomRight,
       colors: dark
-          ? [h.withValues(alpha: .42), indigo.withValues(alpha: .34), blue.withValues(alpha: .20)]
+          ? [h.withValues(alpha: .16), indigo.withValues(alpha: .12), blue.withValues(alpha: .07)]
           : [h.withValues(alpha: .30), indigo.withValues(alpha: .22), blue.withValues(alpha: .18)],
     );
   }
 
   static Border border(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
+    // Old --lg-edge: white .15 dark / .75 light.
     return Border.all(
-        color: Color.alphaBlend(hue(context).withValues(alpha: dark ? .34 : .26),
-            Colors.white.withValues(alpha: dark ? .18 : .70)));
+        color: Colors.white.withValues(alpha: dark ? .15 : .75));
   }
 
   /// Coloured depth shadow. Lite graphics: none. Balanced: half blur.
@@ -107,7 +110,7 @@ class OnairGlass {
           offset: const Offset(0, 10),
           blurStyle: BlurStyle.outer),
       BoxShadow(
-          color: hue(context).withValues(alpha: dark ? (strong ? .30 : .18) : .14),
+          color: hue(context).withValues(alpha: dark ? (strong ? .16 : .09) : .10),
           blurRadius: blur + 8,
           offset: const Offset(0, 6),
           blurStyle: BlurStyle.outer),
@@ -360,7 +363,7 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
 ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
   final dark = b == Brightness.dark;
   final tx = dark ? const Color(0xFFF3F1EA) : const Color(0xFF131313);
-  final bg = dark ? OnairGlass.deepBase : const Color(0xFFF4F2FA);
+  final bg = dark ? OnairGlass.deepBase : const Color(0xFFF2F0EB);
   final ac = (accents[accent] ?? accents['mono']!)[dark ? 0 : 1];
   final ink = tx.withValues(alpha: dark ? .07 : .05);
   final rim = tx.withValues(alpha: .18);
@@ -370,14 +373,14 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
   final on = dark || ac.computeLuminance() > .19
       ? const Color(0xFF111111)
       : Colors.white;
-  final solid = dark ? OnairGlass.deepSolid : const Color(0xFFFCFBFF);
+  final solid = dark ? OnairGlass.deepSolid : const Color(0xFFFCFBF8);
   // Frosted tint for sheets/dialogs/menus: content glows through
   // faintly like the old app instead of a flat solid slab. Kept
   // >=.90 alpha so text stays readable even where no real
   // BackdropFilter wraps the surface (Pick/login/PIN add one).
   final frost = dark
-      ? const Color(0xFF17152B).withValues(alpha: .92)
-      : const Color(0xFFFCFBFF).withValues(alpha: .90);
+      ? const Color(0xFF111111).withValues(alpha: .92)
+      : const Color(0xFFFCFBF8).withValues(alpha: .90);
   // Every container colour is set here, so no olive seed tint is left.
   final scheme = ColorScheme.fromSeed(seedColor: ac, brightness: b).copyWith(
     primary: ac,
@@ -934,9 +937,9 @@ class GlassShine extends CustomPainter {
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: [
-            Color(0x14FFFFFF),
+            Color(0x0DFFFFFF),
             Color(0x00FFFFFF),
-            Color(0x1AFFFFFF),
+            Color(0x0AFFFFFF),
             Color(0x00FFFFFF),
           ],
           stops: [0, .38, .55, .72],
@@ -965,20 +968,20 @@ class GlassEdge extends CustomPainter {
         RRect.fromRectAndRadius(rect.deflate(.7), r),
         Paint()
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.4
+          ..strokeWidth = 1.0
           ..shader = LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
             colors: dark
                 ? const [
-                    Color(0xF2F5F8FF),
-                    Color(0x668B5CF6),
-                    Color(0xB338BDF8)
+                    Color(0x80FFFFFF),
+                    Color(0x26FFFFFF),
+                    Color(0x406C96FF)
                   ]
                 : const [
                     Color(0xFFFFFFFF),
-                    Color(0x668B5CF6),
-                    Color(0x8038BDF8)
+                    Color(0xBFFFFFFF),
+                    Color(0x40507DEB)
                   ],
           ).createShader(rect));
     if (simple) return;
@@ -991,7 +994,7 @@ class GlassEdge extends CustomPainter {
           ..shader = const LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: [Color(0x00000000), Color(0x00000000), Color(0x598B5CF6)],
+            colors: [Color(0x00000000), Color(0x00000000), Color(0x2E6C96FF)],
             stops: [0, .55, 1],
           ).createShader(rect));
   }

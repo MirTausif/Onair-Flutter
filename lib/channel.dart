@@ -545,6 +545,9 @@ class _ChannelState extends State<ChannelPage> {
   Future<void> _playVod(Map v) async {
     if (resolving) return;
     if (_rawMature(v) && !AdultGate.open) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text(
+              'This video is 18+. Turn on the 18+ option in Settings.')));
       return;
     }
     setState(() => resolving = true);
@@ -579,6 +582,9 @@ class _ChannelState extends State<ChannelPage> {
 
   Future<void> _playClip(Map v) async {
     if (_rawMature(v) && !AdultGate.open) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text(
+              'This clip is 18+. Turn on the 18+ option in Settings.')));
       return;
     }
     final url = _s(v['clip_url']).isNotEmpty

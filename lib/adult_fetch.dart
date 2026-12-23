@@ -243,6 +243,22 @@ const List<AdultSite> westernSites = <AdultSite>[
       '/search/{d}', 'adult'),
 ];
 
+/// Adult web-series sites (old TB_SITES ow:1: ZMaal / Aagmaal /
+/// IsitMaal). Search paths + browse from old index; IsitMaal browse
+/// is its uncut category (old uc[0]), ZMaal home has no cards so
+/// browse is its /latest list. Cards come from _parseArticleListing:
+/// on ZMaal the poster/title sit OUTSIDE the (empty) anchor, so the
+/// generic anchor parser showed blank posters / nav links.
+const List<AdultSite> webSeriesSites = <AdultSite>[
+  AdultSite('zmaal', 'ZMaal', 'https://zmaal.net', '/?s={p}', 'webseries',
+      browsePath: '/latest'),
+  AdultSite('aagmaal', 'Aagmaal', 'https://aagmaal.com', '/search/{p}/',
+      'webseries'),
+  AdultSite('isitmaal', 'IsitMaal', 'https://isitmaal.com', '/?s={p}',
+      'webseries',
+      browsePath: '/category/uncut-web-series/'),
+];
+
 /// Exclusive top-4 (old ES_DATA order: LeakGallery, PimpBunny,
 /// EroThots, Fapello via sport Worker /lg /pb /et /fp).
 const List<AdultSite> exclusiveSites = <AdultSite>[
@@ -277,8 +293,14 @@ const List<AdultSite> hentaiSites = <AdultSite>[
       browsePath: '/watch/'),
 ];
 
-List<AdultSite> get allAdultSites =>
-    <AdultSite>[...javSites, ...westernSites, ...exclusiveSites, ...wetreelSites, ...hentaiSites];
+List<AdultSite> get allAdultSites => <AdultSite>[
+      ...javSites,
+      ...westernSites,
+      ...webSeriesSites,
+      ...exclusiveSites,
+      ...wetreelSites,
+      ...hentaiSites
+    ];
 
 String adultSiteName(String id) {
   for (final AdultSite s in allAdultSites) {
@@ -1116,10 +1138,93 @@ int _durationOf(String text) {
       (int.tryParse(m.group(3) ?? '0') ?? 0);
 }
 
+/// Article-block listing parser for the web-series sites (old
+/// selectors article.video / article.vp-card / article.thumb-block):
+/// one card per <article>, title-page href must stay on the site
+/// host with a single-segment slug (old re:), poster/title may sit
+/// outside the anchor. Nav/ad/external links never become cards.
+List<JavItem> _parseArticleListing(
+    String html, AdultSite site, String pageUrl, int limit) {
+  final List<JavItem> out = <JavItem>[];
+  final Set<String> seen = <String>{};
+  final String host =
+      (Uri.tryParse(site.base)?.host ?? '').replaceAll('www.', '');
+  final RegExp slugRe = RegExp(r'^/[a-z0-9][a-z0-9%-]*/$');
+  for (final RegExpMatch block in RegExp(r'<article\b[^>]*>(.*?)</article>',
+          caseSensitive: false, dotAll: true)
+      .allMatches(html)) {
+    if (out.length >= limit) break;
+    final String inner = block.group(1) ?? '';
+    String href = '';
+    for (final RegExpMatch a
+        in RegExp(r'''href=["']([^"']+)["']''', caseSensitive: false)
+            .allMatches(inner)) {
+      final String cand = _abs(pageUrl, a.group(1) ?? '');
+      final Uri? u = Uri.tryParse(cand);
+      if (u != null &&
+          u.host.replaceAll('www.', '') == host &&
+          slugRe.hasMatch(u.path)) {
+        href = cand;
+        break;
+      }
+    }
+    if (href.isEmpty || !seen.add(href)) continue;
+    String poster = '';
+    final RegExpMatch? imgTag =
+        RegExp(r'<img\b[^>]*>', caseSensitive: false).firstMatch(inner);
+    if (imgTag != null) {
+      final String tag = imgTag.group(0) ?? '';
+      String attr(String name) {
+        final RegExpMatch? m = RegExp(
+                '$name\\s*=\\s*["\']([^"\']+)["\']',
+                caseSensitive: false)
+            .firstMatch(tag);
+        return m?.group(1)?.trim() ?? '';
+      }
+      String cand = attr('data-src');
+      if (cand.isEmpty) cand = attr('data-lazy-src');
+      if (cand.isEmpty || cand.startsWith('data:')) cand = attr('src');
+      if (!cand.startsWith('data:')) poster = _abs(pageUrl, cand);
+    }
+    String title = '';
+    final RegExpMatch? rt = RegExp(r'class="rtitle"[^>]*>([^<]+)<',
+            caseSensitive: false)
+        .firstMatch(inner);
+    if (rt != null) title = _unescape(rt.group(1) ?? '').trim();
+    if (title.isEmpty && imgTag != null) {
+      final RegExpMatch? alt = RegExp(r'''alt=["']([^"']+)["']''',
+              caseSensitive: false)
+          .firstMatch(imgTag.group(0) ?? '');
+      if (alt != null) title = _unescape(alt.group(1) ?? '').trim();
+    }
+    if (title.isEmpty) {
+      final RegExpMatch? t = RegExp(r'''title=["']([^"']+)["']''',
+              caseSensitive: false)
+          .firstMatch(inner);
+      if (t != null) title = _unescape(t.group(1) ?? '').trim();
+    }
+    if (title.isEmpty && poster.isEmpty) continue;
+    out.add(JavItem(
+      code: '',
+      site: site.id,
+      title: title.isEmpty ? href : title,
+      poster: poster,
+      url: href,
+      siteName: site.name,
+      sources: <JavSource>[JavSource(site.id, href, 0)],
+      durationSec: _durationOf(inner),
+    ));
+  }
+  return out;
+}
+
 /// Generic listing parser: anchors with an image and/or a title.
 /// Works across the WordPress/KVS-style adult sites in the site lists.
 List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
     {String exactCode = '', int limit = 60}) {
+  if (site.tag == 'webseries') {
+    return _parseArticleListing(html, site, pageUrl, limit);
+  }
   final List<JavItem> out = <JavItem>[];
   final Set<String> seen = <String>{};
   final RegExp anchor = RegExp(
@@ -1567,12 +1672,18 @@ Future<int> probeStream(AdultServer server) async {
     final String type =
         (res.headers.contentType?.mimeType ?? '').toLowerCase();
     final List<int> head = <int>[];
+    // Whole-probe deadline, not just idle timeout: a drip-feed
+    // server (1 byte every few seconds) kept the dot on Checking…
+    // forever and raceResolve/_busy never finished.
+    final Stopwatch probeWatch = Stopwatch()..start();
     await for (final List<int> chunk
         in res.timeout(const Duration(seconds: 8))) {
       // Cap the chunk too: a server ignoring Range can send MBs in one
       // chunk before the length check runs.
       head.addAll(chunk.take(2048 - head.length));
-      if (head.length >= 2048) break;
+      if (head.length >= 2048 || probeWatch.elapsed.inSeconds >= 10) {
+        break;
+      }
     }
     if (code == 404 || code == 410) {
       server.status = 0;
