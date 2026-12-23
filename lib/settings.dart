@@ -907,6 +907,20 @@ class _SettingsState extends State<SettingsScreen> {
             const PlaylistSettings(),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            _head(tr('My websites')),
+            Glass(
+              onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                      builder: (_) => const MyWebsitesScreen())),
+              child: Row(children: [
+                const Icon(Icons.language),
+                const SizedBox(width: 12),
+                Expanded(child: Text(tr('My websites'))),
+                const Icon(Icons.chevron_right),
+              ]),
+            ),
+          ]),
+      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _head(tr('Player')),
             const PlayerSettings(),
             _subHead(tr('Channel scanner')),
@@ -1172,6 +1186,287 @@ class _SettingsState extends State<SettingsScreen> {
       padding: EdgeInsets.fromLTRB(14, p.top + 8, 14, p.bottom + 96),
       itemCount: sections.length,
       itemBuilder: (_, i) => RepaintBoundary(child: sections[i]()),
+    );
+  }
+}
+
+// ------------------------------------------------------- My websites
+// Old app sites-dialog: the user's own websites (local list, type
+// tag + on/off, paste-many) plus the shared built-in list
+// (Firestore sharedSites, guest read). Admins only can add a site
+// for everyone / remove a built-in one (native re-checks the
+// verified admin; normal users never see those controls).
+// Adult-tagged sites (x/j/w) stay hidden unless the 18+ gate is
+// truly open, everywhere this screen shows them.
+class MyWebsitesScreen extends StatefulWidget {
+  const MyWebsitesScreen({super.key});
+  @override
+  State<MyWebsitesScreen> createState() => _MyWebsitesState();
+}
+
+class _MyWebsitesState extends State<MyWebsitesScreen> {
+  List<Map> _mine = <Map>[];
+  bool _loaded = false;
+  final TextEditingController _paste = TextEditingController();
+  String _tag = 'm';
+
+  static const Map<String, String> _tags = <String, String>{
+    'm': 'Movie / Series',
+    'a': 'Anime',
+    'd': 'Drama',
+    'x': 'Adult Content',
+    'j': 'JAV',
+    'w': 'Web series',
+  };
+
+  static bool _adultTag(String tag) =>
+      tag.contains('x') || tag.contains('j') || tag.contains('w');
+
+  @override
+  void initState() {
+    super.initState();
+    refreshAdminVerified();
+    startShared();
+    getPref('myWebsites').then((String? s) {
+      if (!mounted) return;
+      try {
+        final dynamic v = s == null ? null : jsonDecode(s);
+        setState(() {
+          _mine = <Map>[
+            for (final e in (v is List ? v : const <dynamic>[]))
+              if (e is Map && '${e['url'] ?? ''}'.startsWith('http')) e
+          ];
+          _loaded = true;
+        });
+      } catch (_) {
+        setState(() => _loaded = true);
+      }
+    }).catchError((Object _) {
+      if (mounted) setState(() => _loaded = true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _paste.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() => setPref('myWebsites', jsonEncode(_mine));
+
+  void _say(String text) => ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(text), behavior: SnackBarBehavior.floating));
+
+  String _host(String url) => Uri.tryParse(url)?.host ?? url;
+
+  Future<void> _add() async {
+    final bool adultOk = AdultGate.open;
+    final String tag = (_adultTag(_tag) && !adultOk) ? 'm' : _tag;
+    final Set<String> have = <String>{
+      for (final Map e in _mine) '${e['url']}',
+      for (final Map e in sharedSites.value) '${e['url']}',
+    };
+    int added = 0;
+    for (final String raw
+        in _paste.text.split(RegExp(r'[\s,;]+'))) {
+      String url = raw.trim();
+      if (url.isEmpty) continue;
+      if (!url.startsWith('http://') && !url.startsWith('https://')) {
+        url = 'https://$url';
+      }
+      final Uri? u = Uri.tryParse(url);
+      if (u == null || !u.host.contains('.')) continue;
+      if (!have.add(url)) continue;
+      _mine.add(<String, dynamic>{
+        'name': u.host,
+        'url': url,
+        'tag': tag,
+        'on': true,
+      });
+      added++;
+    }
+    if (added == 0) {
+      _say(tr('This website is already added'));
+      return;
+    }
+    _paste.clear();
+    setState(() {});
+    await _save();
+  }
+
+  Future<void> _addForEveryone(Map e) async {
+    if (!adminVerified.value) return;
+    final bool ok = await sharedSitesAdd(<Map>[
+      <String, dynamic>{
+        'name': '${e['name'] ?? _host('${e['url']}')}',
+        'url': '${e['url']}',
+        'tag': '${e['tag'] ?? 'm'}',
+        'ad': _adultTag('${e['tag'] ?? ''}'),
+      }
+    ]);
+    if (mounted) {
+      _say(tr(ok
+          ? 'Website added for everyone'
+          : 'Could not save for everyone'));
+    }
+  }
+
+  Future<void> _removeShared(Map e) async {
+    if (!adminVerified.value) return;
+    final bool? yes = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext d) => AlertDialog(
+        title: Text(tr('Remove this website for everyone?')),
+        content: Text('${e['name'] ?? e['url']}'),
+        actions: <Widget>[
+          TextButton(
+              onPressed: () => Navigator.pop(d, false),
+              child: Text(tr('Cancel'))),
+          TextButton(
+              onPressed: () => Navigator.pop(d, true),
+              child: Text(tr('Remove'))),
+        ],
+      ),
+    );
+    if (yes != true) return;
+    final bool ok = await sharedSitesDel('${e['id'] ?? ''}');
+    if (mounted && !ok) _say(tr('Could not save for everyone'));
+  }
+
+  Widget _siteRow(Map e, {required bool shared}) {
+    final String url = '${e['url'] ?? ''}';
+    final String name = '${e['name'] ?? ''}'.isEmpty
+        ? _host(url)
+        : '${e['name']}';
+    final String tag = '${e['tag'] ?? 'm'}';
+    final String type = _tags[tag.isEmpty ? 'm' : tag[0]] ?? tag;
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: const Icon(Icons.language),
+      title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text(
+          shared ? '${tr('Built-in')} · ${tr(type)}\n$url' : '${tr(type)}\n$url',
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis),
+      isThreeLine: true,
+      onTap: () => browse(url),
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: <Widget>[
+        if (!shared)
+          Switch(
+            value: e['on'] != false,
+            onChanged: (bool v) {
+              setState(() => e['on'] = v);
+              _save();
+            },
+          ),
+        ValueListenableBuilder<bool>(
+          valueListenable: adminVerified,
+          builder: (BuildContext c, bool admin, Widget? _) =>
+              !admin
+                  ? const SizedBox.shrink()
+                  : IconButton(
+                      tooltip: shared
+                          ? tr('Remove this website for everyone?')
+                          : tr('Add for everyone (built-in)'),
+                      icon: Icon(shared
+                          ? Icons.delete_outline
+                          : Icons.group_add_outlined),
+                      onPressed: () =>
+                          shared ? _removeShared(e) : _addForEveryone(e),
+                    ),
+        ),
+        if (!shared)
+          IconButton(
+            tooltip: tr('Remove'),
+            icon: const Icon(Icons.close),
+            onPressed: () {
+              setState(() => _mine.remove(e));
+              _save();
+            },
+          ),
+      ]),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool adultOk = AdultGate.open;
+    final List<Map> mine = <Map>[
+      for (final Map e in _mine)
+        if (adultOk || !_adultTag('${e['tag'] ?? ''}')) e
+    ];
+    return Scaffold(
+      appBar: AppBar(title: Text(tr('My websites'))),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+        children: <Widget>[
+          Text(tr('Tap a website to open it in BrowsOn.')),
+          const SizedBox(height: 16),
+          Text(tr('Paste many websites'),
+              style: const TextStyle(fontWeight: FontWeight.w700)),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _paste,
+            minLines: 2,
+            maxLines: 5,
+            decoration: InputDecoration(
+              hintText: tr('Paste websites, one per line'),
+              border: const OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(children: <Widget>[
+            Expanded(child: Text(tr('Website type'))),
+            DropdownButton<String>(
+              value: (_adultTag(_tag) && !adultOk) ? 'm' : _tag,
+              items: <DropdownMenuItem<String>>[
+                for (final MapEntry<String, String> t in _tags.entries)
+                  if (adultOk || !_adultTag(t.key))
+                    DropdownMenuItem<String>(
+                        value: t.key, child: Text(tr(t.value))),
+              ],
+              onChanged: (String? v) =>
+                  setState(() => _tag = v ?? 'm'),
+            ),
+          ]),
+          const SizedBox(height: 8),
+          FilledButton(
+            onPressed: _add,
+            child: Text(tr('Add website')),
+          ),
+          const SizedBox(height: 20),
+          if (!_loaded)
+            const Center(child: CircularProgressIndicator())
+          else if (mine.isEmpty)
+            Text(tr('No website added yet'))
+          else
+            for (final Map e in mine) _siteRow(e, shared: false),
+          const SizedBox(height: 20),
+          ValueListenableBuilder<List<Map>>(
+            valueListenable: sharedSites,
+            builder: (BuildContext c, List<Map> shared, Widget? _) {
+              final List<Map> shown = <Map>[
+                for (final Map e in shared)
+                  if (adultOk ||
+                      !(_adultTag('${e['tag'] ?? ''}') ||
+                          e['ad'] == true))
+                    e
+              ];
+              if (shown.isEmpty) return const SizedBox.shrink();
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text('${tr('Built-in')} (${shown.length})',
+                      style:
+                          const TextStyle(fontWeight: FontWeight.w700)),
+                  for (final Map e in shown)
+                    _siteRow(e, shared: true),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
     );
   }
 }

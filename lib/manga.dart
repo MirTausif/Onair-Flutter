@@ -1753,6 +1753,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
   PageController? _controller;
   String _translation = '';
   bool _translating = false;
+  bool _downloading = false;
 
   @override
   void initState() {
@@ -2026,6 +2027,38 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     return best;
   }
 
+  /// Download every loaded page through the native download
+  /// engine (Download/Onair), oldest page first. Honest count:
+  /// only pages the engine accepted are reported as started.
+  Future<void> _downloadChapter() async {
+    if (_downloading || _pages.isEmpty) return;
+    setState(() => _downloading = true);
+    int ok = 0;
+    try {
+      for (int i = 0; i < _pages.length; i++) {
+        final String url = _pages[i];
+        final String path = Uri.tryParse(url)?.path ?? '';
+        final String ext = path.contains('.')
+            ? path.split('.').last.toLowerCase()
+            : 'jpg';
+        final Map r = await dlAdd(
+            url,
+            '${widget.manga.title} ${widget.chapter.label} '
+            'p${(i + 1).toString().padLeft(3, '0')}',
+            ext.length <= 5 ? ext : 'jpg',
+            referer: _sourceChapter.url);
+        if (r['ok'] == true) ok++;
+      }
+    } finally {
+      if (mounted) setState(() => _downloading = false);
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(ok == 0
+            ? 'Download did not start'
+            : 'Download started: $ok/${_pages.length} pages')));
+  }
+
   void _openChapter(MangaChapter c) {
     Navigator.of(context).pushReplacement(MaterialPageRoute<void>(
         builder: (_) => MangaReaderScreen(
@@ -2048,6 +2081,18 @@ class _MangaReaderState extends State<MangaReaderScreen> {
         title: Text('${widget.manga.title} · ${widget.chapter.label}',
             maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: <Widget>[
+          IconButton(
+            tooltip: 'Download chapter',
+            icon: _downloading
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.download),
+            onPressed: (_downloading || _pages.isEmpty)
+                ? null
+                : _downloadChapter,
+          ),
           IconButton(
             tooltip: 'Translate to Bangla',
             icon: _translating

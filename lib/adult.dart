@@ -1451,8 +1451,16 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     Image.memory(base64Decode(javLogoB64), height: 34),
                     const Spacer(),
                     _jhCircle(Icons.notifications_none, () {
+                      // Bell = newest JAV (old hub Latest): clear any
+                      // search so the grid below is the latest list.
+                      setState(() {
+                        _chip = 'Latest';
+                        _query = '';
+                        _search.clear();
+                        _visCache = null;
+                      });
                       ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text(tr('Coming soon'))));
+                          SnackBar(content: Text(tr('Latest JAV videos'))));
                     }),
                     const SizedBox(width: 8),
                     _jhCircle(Icons.settings_outlined,
