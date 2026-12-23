@@ -306,7 +306,7 @@ bool _isLandingEmbedUrl(String url) {
       .hasMatch(uri.host.toLowerCase())) {
     return true;
   }
-  return RegExp(r'/(e|embed|player)/[a-z0-9._~%/-]+$').hasMatch(path) ||
+  return RegExp(r'/(e|embed|player|watch)/[a-z0-9._~%/-]+$').hasMatch(path) ||
       path.contains('/embed-') ||
       RegExp(r'\.(html?|php|aspx|jsp)$').hasMatch(path);
 }
@@ -460,7 +460,8 @@ Future<void> play(List<String> urls, List<String> names, int index,
         List<String>? referers,
         List<String>? metas,
         bool shorts = false,
-        int startSec = 0}) async {
+        int startSec = 0,
+        int maxFallbacks = -1}) async {
   // Drop dead/malformed queue entries (spec links with no host,
   // javascript:/intent: junk) before they reach the player, keeping
   // names/referers aligned and the chosen index pointing at the
@@ -522,6 +523,10 @@ Future<void> play(List<String> urls, List<String> names, int index,
       if (keptMetas.any((String m) => m.isNotEmpty)) 'metas': keptMetas,
       if (shorts) 'shorts': true,
       if (startSec > 0) 'startSec': startSec,
+      // -1 = native default (every queue item once). Live channel
+      // queues pass a small cap so a dead channel does not
+      // silently walk through neighbouring channels.
+      if (maxFallbacks >= 0) 'maxFallbacks': maxFallbacks,
     });
   } catch (e) {
     debugPrint('play failed: $e');

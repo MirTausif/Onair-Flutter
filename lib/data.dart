@@ -118,8 +118,19 @@ Future<bool> playChannel(List<Channel> list, int i) async {
   // Only nearby channels are sent: Android limits the message size.
   final from = i < 50 ? 0 : i - 50;
   final near = list.sublist(from, (i + 51).clamp(0, list.length));
+  // Auto-next only through same-name backup rows of THIS
+  // channel; a dead channel must not silently become the next
+  // channel in the list.
+  var backups = 0;
+  for (var j = i + 1;
+      j < list.length && list[j].name == list[i].name;
+      j++) {
+    // Landing rows are dropped from the queue natively; they
+    // must not widen the cap into the next channel.
+    if (!isLandingEmbedUrl(list[j].url.trim())) backups++;
+  }
   await play([for (final c in near) c.url], [for (final c in near) c.name],
-      i - from);
+      i - from, maxFallbacks: backups);
   final ch = list[i];
   recent.value = [ch, ...recent.value.where((c) => c.url != ch.url)]
       .take(20)

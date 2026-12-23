@@ -815,6 +815,13 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
   String? _menu; // enhance | speed | quality | ratio
   int _resumeMs = 0; // position to restore after a quality switch
   int _nonce = 0;
+  // Auto-next across extracted qualities: one dead/stalling
+  // stream used to strand the page on an error while other
+  // qualities sat unused.
+  final Set<String> _failedUrls = <String>{};
+  int _stallTicks = 0;
+  int _lastPosMs = -1;
+  bool _wantPlay = true;
 
   @override
   void initState() {
@@ -832,6 +839,9 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
   }
 
   Future<void> _load() async {
+    _failedUrls.clear();
+    _stallTicks = 0;
+    _lastPosMs = -1;
     setState(() {
       _loading = true;
       _error = '';
@@ -916,20 +926,71 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
         _buffering = st['buffering'] == true;
         final err = '${st['error'] ?? ''}';
         if (err.isNotEmpty && _error.isEmpty) {
-          _error = tr('Could not start stream, try again');
+          // Deferred: _nextStream setStates, cannot run inside
+          // this setState.
+          final failedUrl = _stream?.url;
+          Future<void>.microtask(() => _nextStream(failedUrl));
         }
       });
+      // Stall watchdog (no error ever fires): buffering with a
+      // frozen position for ~15 s = dead stream, auto-next.
+      if (_error.isEmpty &&
+          _buffering &&
+          _wantPlay &&
+          _posMs == _lastPosMs &&
+          _stream != null) {
+        if (++_stallTicks >= 38) {
+          _stallTicks = 0;
+          _nextStream();
+        }
+      } else {
+        _stallTicks = 0;
+      }
+      _lastPosMs = _posMs;
       // Quality switch: restore position + settings on the new view.
       if (_resumeMs > 0 && _durMs > 0) {
-        final at = _resumeMs;
+        final at = _resumeMs.clamp(0, _durMs > 1000 ? _durMs - 1000 : 0);
         _resumeMs = 0;
-        await _send('seekTo', {'positionMs': at});
+        if (at > 0) await _send('seekTo', {'positionMs': at});
         await _applySettings();
       }
     } catch (_) {
     } finally {
       _ticking = false;
     }
+  }
+
+  /// Dead/stalling stream: silently move to the next extracted
+  /// quality at the same position; error only when all failed.
+  void _nextStream([String? failedUrl]) {
+    if (!mounted || _error.isNotEmpty) return;
+    final cur = _stream;
+    // Stale microtask from an earlier error poll: the queue
+    // already moved on, do not skip the new stream too.
+    if (failedUrl != null && cur?.url != failedUrl) return;
+    if (cur != null) _failedUrls.add(cur.url);
+    YtStream? next;
+    for (final st in _streams) {
+      if (!_failedUrls.contains(st.url)) {
+        next = st;
+        break;
+      }
+    }
+    if (next == null) {
+      setState(() {
+        _buffering = false;
+        _error = tr('Could not start stream, try again');
+      });
+      return;
+    }
+    setState(() {
+      _stream = next;
+      _resumeMs = _posMs;
+      _buffering = true;
+      _stallTicks = 0;
+      _lastPosMs = -1;
+      _nonce++;
+    });
   }
 
   Future<void> _applySettings() async {
@@ -963,6 +1024,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
   }
 
   void _togglePlay() {
+    _wantPlay = !_playing;
     _send(_playing ? 'pause' : 'play');
     setState(() => _playing = !_playing);
     _showControls();
@@ -1346,6 +1408,10 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
                   _quality = q.$1;
                   _resumeMs = _posMs;
                   _stream = _pick(q.$1);
+                  _failedUrls.remove(_stream?.url);
+                  _error = '';
+                  _stallTicks = 0;
+                  _lastPosMs = -1;
                   _buffering = true;
                   _nonce++;
                 });

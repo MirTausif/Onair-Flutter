@@ -370,6 +370,8 @@ class MainActivity : FlutterActivity() {
                                 ArrayList(call.argument<List<String>>("names") ?: emptyList()))
                             .putExtra("index", call.argument<Int>("index") ?: 0)
                             .putExtra("shorts", call.argument<Boolean>("shorts") ?: false)
+                            .putExtra("maxFallbacks",
+                                call.argument<Int>("maxFallbacks") ?: -1)
                             .putExtra("startMs",
                                 // Cap at 12h: a bogus huge startSec
                                 // overflowed startMs / sought past
@@ -523,13 +525,21 @@ class MainActivity : FlutterActivity() {
                 var sendBody = if (method == "POST") reqBody else ""
                 var headers = extraHeaders
                 var hops = 0
+                // Whole-fetch deadline: per-read timeouts alone let
+                // a drip-feed body hang the resolver thread (and
+                // the Dart future) far past timeoutSec.
+                val deadlineMs = System.currentTimeMillis() +
+                    timeoutMs + 10000L
                 while (true) {
+                    if (System.currentTimeMillis() > deadlineMs) break
                     val conn = current.openConnection()
                         as java.net.HttpURLConnection
                     conn.connectTimeout = timeoutMs
                     conn.readTimeout = timeoutMs
                     conn.instanceFollowRedirects = false
-                    conn.requestMethod = if (sendBody.isNotEmpty()) "POST" else "GET"
+                    conn.requestMethod =
+                        if (method == "POST" && hops == 0 ||
+                            sendBody.isNotEmpty()) "POST" else "GET"
                     conn.setRequestProperty("User-Agent", ua)
                     conn.setRequestProperty("Accept",
                         "text/html,application/xhtml+xml,application/json,*/*")
@@ -562,7 +572,7 @@ class MainActivity : FlutterActivity() {
                                 ?.let { conn.setRequestProperty("Cookie", it) }
                         } catch (e: Exception) { }
                     }
-                    if (sendBody.isNotEmpty()) {
+                    if (conn.requestMethod == "POST") {
                         conn.doOutput = true
                         if (headers.none {
                                 it.key.equals("content-type", true) }) {
@@ -625,6 +635,7 @@ class MainActivity : FlutterActivity() {
                         val chunk = ByteArray(64 * 1024)
                         stream.use { s ->
                             while (buf.size() < 6 * 1024 * 1024) {
+                                if (System.currentTimeMillis() > deadlineMs) break
                                 val n = s.read(chunk)
                                 if (n < 0) break
                                 buf.write(chunk, 0,

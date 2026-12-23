@@ -131,7 +131,7 @@ class ShowItem {
 
 /// One playable / downloadable option resolved from a source.
 class StreamOption {
-  const StreamOption({
+  StreamOption({
     required this.label,
     required this.url,
     this.quality = 0,
@@ -149,6 +149,10 @@ class StreamOption {
   final bool isDownload;
   final int episode;
   final int season;
+  // Probe dot, same language as adult: -1 checking, 0 proven
+  // dead, 1 unverified (may play), 2 stream-proven. Green is
+  // ONLY set from probeStreamUrl evidence.
+  int status = -1;
   bool get isDirect => isDirectStreamUrl(url);
 
   /// Not a direct file: an embed/landing page (Vidara/LuluVid/
@@ -232,6 +236,132 @@ bool isLandingEmbedUrl(String url) {
     return true;
   }
   return RegExp(r'\.(html?|php|aspx|jsp)$').hasMatch(path);
+}
+
+/// Stream probe shared by Show and adult/JAV (adult_fetch
+/// probeStream delegates here, so green means the same thing on
+/// every surface): 2 = stream-proven, 1 = unknown/slow/gated
+/// (yellow, may still play), 0 = proven dead (404/410).
+/// Green needs real media evidence, never a bare 200:
+///  - HLS: #EXTM3U playlist AND its first variant/segment answers
+///    with media bytes (a master playlist pointing at dead
+///    segments used to paint green and then never play);
+///  - MP4-family: ftyp box; TS: 0x47 sync byte;
+///  - a video/* content type whose body is not HTML.
+/// Cookie-gated streams probe yellow (Dart has no CookieManager);
+/// the native player sends the jar cookie and may still play
+/// them — yellow is the honest claim, never a fake green.
+Future<int> probeStreamUrl(String url, {String referer = ''}) async {
+  if (!url.startsWith('http')) return 1;
+  final head = await _probeHead(url, referer, 65536);
+  if (head == null) return 1; // timeout/transport != dead
+  if (head.$1 == 404 || head.$1 == 410) return 0;
+  if (head.$1 != 200 && head.$1 != 206) return 1;
+  final bytes = head.$3;
+  final text = String.fromCharCodes(bytes.take(65536));
+  if (text.contains('#EXTM3U')) {
+    // First media line: variant playlist (master) or segment.
+    String? media;
+    for (final line in text.split('\n')) {
+      final t = line.trim();
+      if (t.isEmpty || t.startsWith('#')) continue;
+      media = t;
+      break;
+    }
+    if (media == null) return 1;
+    var target = _absProbe(head.$4, media);
+    if (target == null) return 1;
+    // Master -> variant playlist -> segment (one extra hop).
+    if (text.contains('#EXT-X-STREAM-INF')) {
+      final variant = await _probeHead(target, referer, 65536);
+      if (variant == null ||
+          (variant.$1 != 200 && variant.$1 != 206)) {
+        return 1;
+      }
+      final vtext = String.fromCharCodes(variant.$3);
+      if (!vtext.contains('#EXTM3U')) return 1;
+      String? seg;
+      for (final line in vtext.split('\n')) {
+        final t = line.trim();
+        if (t.isEmpty || t.startsWith('#')) continue;
+        seg = t;
+        break;
+      }
+      if (seg == null) return 1;
+      target = _absProbe(variant.$4, seg);
+      if (target == null) return 1;
+    }
+    final segHead = await _probeHead(target, referer, 2048);
+    if (segHead == null) return 1;
+    if (segHead.$1 == 404 || segHead.$1 == 410) return 0;
+    if (segHead.$1 != 200 && segHead.$1 != 206) return 1;
+    return _mediaEvidence(segHead.$2, segHead.$3) ? 2 : 1;
+  }
+  return _mediaEvidence(head.$2, bytes) ? 2 : 1;
+}
+
+bool _mediaEvidence(String type, List<int> bytes) {
+  if (bytes.length > 8 &&
+      String.fromCharCodes(bytes.sublist(4, 8)) == 'ftyp') {
+    return true;
+  }
+  if (bytes.isNotEmpty && bytes.first == 0x47) return true; // TS sync
+  final headText =
+      String.fromCharCodes(bytes.take(64)).trimLeft().toLowerCase();
+  if (headText.startsWith('<')) return false; // HTML error page
+  return type.contains('video') ||
+      type.contains('mpegurl') ||
+      type.contains('mp2t');
+}
+
+String? _absProbe(String base, String rel) {
+  try {
+    final u = Uri.parse(base).resolve(rel);
+    return (u.scheme == 'http' || u.scheme == 'https') ? '$u' : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Range GET capped at [cap] bytes with a whole-probe deadline
+/// (drip-feed servers kept dots on Checking forever).
+/// Returns (status, contentType, bytes, finalUrl) or null on
+/// transport fail. finalUrl is post-redirect: relative HLS
+/// segment lines resolve against it, not the requested URL.
+Future<(int, String, List<int>, String)?> _probeHead(
+    String url, String referer, int cap) async {
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 8)
+    ..userAgent = _ua;
+  try {
+    final req = await client
+        .getUrl(Uri.parse(url))
+        .timeout(const Duration(seconds: 8));
+    req.headers.set(HttpHeaders.acceptHeader, '*/*');
+    req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-${cap - 1}');
+    if (referer.startsWith('http')) {
+      req.headers.set(HttpHeaders.refererHeader, referer);
+    }
+    final res = await req.close().timeout(const Duration(seconds: 8));
+    final bytes = <int>[];
+    final watch = Stopwatch()..start();
+    await for (final chunk in res.timeout(const Duration(seconds: 8))) {
+      bytes.addAll(chunk.take(cap - bytes.length));
+      if (bytes.length >= cap || watch.elapsed.inSeconds >= 10) break;
+    }
+    return (
+      res.statusCode,
+      (res.headers.contentType?.mimeType ?? '').toLowerCase(),
+      bytes,
+      res.redirects.isEmpty
+          ? url
+          : '${Uri.parse(url).resolveUri(res.redirects.last.location)}'
+    );
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
 }
 
 // ---------------------------------------------------------------------------

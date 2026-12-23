@@ -27,7 +27,8 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'bridge.dart' show nativeHttpText;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart'
-    show extractDirectStream, isDirectStreamUrl, isLandingEmbedUrl;
+    show extractDirectStream, isDirectStreamUrl, isLandingEmbedUrl,
+        probeStreamUrl;
 
 /// Existing Onair Worker. Keys live in the Worker, never in the app.
 const String adultWorkerUrl = 'https://onair-ai.tausif01729.workers.dev';
@@ -2683,73 +2684,19 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   }
 }
 
-/// Probe a stream URL. Green (2) ONLY when the stream itself answers:
-/// HEAD or Range GET with 200/206 and a video/playlist content type, an
-/// #EXTM3U body, or an mp4 ftyp box. 404/410 = red (0). Anything else
-/// (timeout, embed-only, unknown type) = yellow (1), never green.
+/// Probe a stream URL. Green (2) ONLY on real media evidence
+/// (show_fetch probeStreamUrl: HLS playlist + its first segment,
+/// ftyp, TS sync, non-HTML video type). 404/410 = red (0).
+/// Anything else (timeout, embed-only, cookie-gated, unknown
+/// type) = yellow (1), never green.
 Future<int> probeStream(AdultServer server) async {
-  final String url = server.streamUrl;
-  if (url.isEmpty) {
+  if (server.streamUrl.isEmpty) {
     server.status = 1;
     return 1;
   }
-  final HttpClient client = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 8)
-    ..userAgent = _ua;
-  try {
-    final HttpClientRequest req =
-        await client.getUrl(Uri.parse(url)).timeout(
-              const Duration(seconds: 8),
-            );
-    req.headers.set(HttpHeaders.acceptHeader, '*/*');
-    req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-2047');
-    req.headers.set(HttpHeaders.refererHeader,
-        server.referer.isNotEmpty ? server.referer : server.pageUrl);
-    final HttpClientResponse res =
-        await req.close().timeout(const Duration(seconds: 8));
-    final int code = res.statusCode;
-    final String type =
-        (res.headers.contentType?.mimeType ?? '').toLowerCase();
-    final List<int> head = <int>[];
-    // Whole-probe deadline, not just idle timeout: a drip-feed
-    // server (1 byte every few seconds) kept the dot on Checking…
-    // forever and raceResolve/_busy never finished.
-    final Stopwatch probeWatch = Stopwatch()..start();
-    await for (final List<int> chunk
-        in res.timeout(const Duration(seconds: 8))) {
-      // Cap the chunk too: a server ignoring Range can send MBs in one
-      // chunk before the length check runs.
-      head.addAll(chunk.take(2048 - head.length));
-      if (head.length >= 2048 || probeWatch.elapsed.inSeconds >= 10) {
-        break;
-      }
-    }
-    if (code == 404 || code == 410) {
-      server.status = 0;
-      return 0;
-    }
-    final String text = String.fromCharCodes(head.take(64));
-    final bool playlist = text.contains('#EXTM3U');
-    final bool mp4 = head.length > 8 &&
-        String.fromCharCodes(head.sublist(4, 8)) == 'ftyp';
-    // octet-stream alone is NOT proof: a 200 HTML error page served
-    // as octet-stream painted green (round11 harness). Real streams
-    // behind that type still prove via #EXTM3U / ftyp above.
-    final bool videoType = type.contains('video') ||
-        type.contains('mpegurl') ||
-        type.contains('mp2t');
-    if ((code == 200 || code == 206) && (playlist || mp4 || videoType)) {
-      server.status = 2;
-      return 2;
-    }
-    server.status = 1;
-    return 1;
-  } catch (e) {
-    server.status = 1; // timeout != dead
-    return 1;
-  } finally {
-    client.close(force: true);
-  }
+  server.status = await probeStreamUrl(server.streamUrl,
+      referer: server.referer.isNotEmpty ? server.referer : server.pageUrl);
+  return server.status;
 }
 
 /// Parallel race: resolve+probe up to 24 sources at once, first

@@ -87,6 +87,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
   int _nonce = 0;
   int _errTicks = 0;
   final Set<String> _failed = <String>{};
+  // Stall watchdog: a stream that buffers forever fires no
+  // error, so auto-next never ran and Play Now spun forever.
+  // No position progress while buffering+wantPlay for 15 s =
+  // dead server, same auto-next as an error.
+  int _stallTicks = 0;
+  int _lastPosMs = -1;
 
   MiniVariant? get _current =>
       _index >= 0 && _index < _variants.length ? _variants[_index] : null;
@@ -154,6 +160,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
           }
         }
         _empty = _variants.isEmpty;
+        _stallTicks = 0;
+        _lastPosMs = -1;
       });
     } catch (e) {
       debugPrint('Mini watch load failed: $e');
@@ -180,6 +188,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
       _buffering = true;
       _error = '';
       _errTicks = 0;
+      _stallTicks = 0;
+      _lastPosMs = -1;
       _wantPlay = true;
     });
     _showControls();
@@ -274,9 +284,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
       // Server switch: restore position once the new stream knows
       // its duration (drama_rush quality-switch pattern).
       if (_resumeMs > 0 && _durMs > 0) {
-        final at = _resumeMs;
+        // Clamp inside the new stream: a shorter cut resumed
+        // past its end instantly ended/errored.
+        final at = _resumeMs.clamp(0, _durMs > 1000 ? _durMs - 1000 : 0);
         _resumeMs = 0;
-        await _send('seekTo', {'positionMs': at});
+        if (at > 0) await _send('seekTo', {'positionMs': at});
       }
       if (err.isNotEmpty) {
         // Two consecutive error polls (~0.8 s) before giving up on
@@ -288,6 +300,23 @@ class _MiniWatchState extends State<MiniWatchScreen>
       } else {
         _errTicks = 0;
       }
+      // Stall: buffering, user wants play, position frozen.
+      // ~15 s (38 x 400 ms polls) then auto-next like an error.
+      if (err.isEmpty &&
+          _buffering &&
+          _wantPlay &&
+          !_lifecyclePaused &&
+          !_covered &&
+          _error.isEmpty &&
+          _posMs == _lastPosMs) {
+        if (++_stallTicks >= 38) {
+          _stallTicks = 0;
+          _onStreamError();
+        }
+      } else {
+        _stallTicks = 0;
+      }
+      _lastPosMs = _posMs;
     } catch (_) {
       // View disposed mid-poll (switch / back).
     }
@@ -358,17 +387,29 @@ class _MiniWatchState extends State<MiniWatchScreen>
     _wantPlay = false;
     await _send('pause');
     String clean(String v) => v.replaceAll('|', '/');
+    // Current first, then unfailed, proven-failed last: native
+    // auto-next must not retry a server the mini player already
+    // watched die before trying the rest.
+    final queue = <MiniVariant>[
+      _variants[_index],
+      for (var i = 0; i < _variants.length; i++)
+        if (i != _index && !_failed.contains(_variants[i].url))
+          _variants[i],
+      for (var i = 0; i < _variants.length; i++)
+        if (i != _index && _failed.contains(_variants[i].url))
+          _variants[i],
+    ];
     await play(
-      [for (final v in _variants) v.url],
+      [for (final v in queue) v.url],
       [
-        for (final v in _variants)
+        for (final v in queue)
           '${widget.title} · ${v.siteName} · ${v.label}'
       ],
-      _index,
+      0,
       referer: _current?.referer.isNotEmpty ?? false ? _current!.referer : null,
-      referers: [for (final v in _variants) v.referer],
+      referers: [for (final v in queue) v.referer],
       metas: [
-        for (final v in _variants)
+        for (final v in queue)
           '${clean(v.siteName)}|${clean(v.audio)}|${v.quality}|${clean(v.label)}'
       ],
       startSec: _posMs ~/ 1000,

@@ -71,6 +71,15 @@ class PlayerActivity : Activity() {
     private var fallbackGen = 0
     private var fallbackTarget = -1 // item the pending fallback seeks to
     private var wasReady = false
+    // Stall watchdog + fallback budget (set in onCreate):
+    // queueSize/hasMetas/maxFallbacks mirror the local queue so
+    // overlayTick can auto-next a buffering-forever source.
+    private var queueSize = 0
+    private var hasMetasQueue = false
+    private var maxFallbacks = -1 // -1 = every item once
+    private var stallTicks = 0
+    private var stallPosMs = -1L
+    private var stallRetries = 0
     private val sleeper = Handler(Looper.getMainLooper())
     private val sleep = Runnable { panel?.dismiss(); finish() }
     private var panel: android.app.Dialog? = null
@@ -114,7 +123,64 @@ class PlayerActivity : Activity() {
         override fun run() {
             if (player == null || isDestroyed) return
             refreshOverlay()
+            stallWatchdog()
             sleeper.postDelayed(this, 400L)
+        }
+    }
+
+    /**
+     * A source that buffers forever fires no PlaybackException,
+     * so error auto-next never ran: spinner forever (the JAV
+     * "website plays, app doesn't" shape). Buffering +
+     * playWhenReady + frozen position for ~15 s = dead source:
+     * auto-next like an error (same position on cross-source
+     * VOD), or re-prepare a single/live stream up to 3 times,
+     * then the honest error box. Layout untouched.
+     */
+    private fun stallWatchdog() {
+        val p = player ?: return
+        if (p.playbackState != Player.STATE_BUFFERING ||
+            !p.playWhenReady || errorBox?.visibility == View.VISIBLE) {
+            stallTicks = 0
+            stallPosMs = p.currentPosition
+            if (p.playbackState == Player.STATE_READY) stallRetries = 0
+            return
+        }
+        if (p.currentPosition != stallPosMs) {
+            stallPosMs = p.currentPosition
+            stallTicks = 0
+            return
+        }
+        if (++stallTicks < 38) return
+        stallTicks = 0
+        val failedAt = p.currentMediaItemIndex
+        val cap = if (maxFallbacks >= 0) maxFallbacks
+            else (queueSize - 1).coerceAtLeast(0)
+        val next = when {
+            failedAt + 1 < queueSize -> failedAt + 1
+            shortsMode && queueSize > 1 -> 0
+            else -> -1
+        }
+        if (next >= 0 && failures < cap) {
+            failures++
+            totalFailures++
+            lastError = "stall-timeout"
+            fallbackTarget = next
+            fallbackGen++
+            val pos = if (hasMetasQueue && !p.isCurrentMediaItemLive)
+                p.currentPosition.coerceAtLeast(0L) else 0L
+            toast("এই source চলল না, পরেরটা দেখছি ($failures/$cap)")
+            p.seekTo(next, pos)
+            p.prepare()
+            p.play()
+        } else if (stallRetries < 3) {
+            stallRetries++
+            p.prepare()
+            p.play()
+        } else {
+            errorText?.text =
+                "Stream সময়মতো সাড়া দেয়নি।\nstall-timeout"
+            errorBox?.visibility = View.VISIBLE
         }
     }
 
@@ -169,7 +235,7 @@ class PlayerActivity : Activity() {
                 .containsMatchIn(host)) {
             return true
         }
-        return Regex("""/(e|embed|player)/[a-z0-9._~%/-]+$""").containsMatchIn(path) ||
+        return Regex("""/(e|embed|player|watch)/[a-z0-9._~%/-]+$""").containsMatchIn(path) ||
             path.contains("/embed-") ||
             Regex("""\.(html?|php|aspx|jsp)$""").containsMatchIn(path)
     }
@@ -280,6 +346,9 @@ class PlayerActivity : Activity() {
         val rawMetas = intent.getStringArrayListExtra("metas") ?: arrayListOf()
         val metas = keptIndices.map { rawMetas.getOrNull(it) ?: "" }
         val hasMetas = metas.any { it.contains('|') }
+        queueSize = urls.size
+        hasMetasQueue = hasMetas
+        maxFallbacks = intent.getIntExtra("maxFallbacks", -1)
         val playHeaders = mutableMapOf<String, String>()
         ScopedHttpDataSourceFactory.cleanReferer(
             prefStr(settings, "referer"))
@@ -937,11 +1006,11 @@ class PlayerActivity : Activity() {
             addView(message)
             addView(LinearLayout(this@PlayerActivity).apply {
                 addView(glass("Try again") {
-                    fallbackGen++; failures = 0
+                    fallbackGen++; failures = 0; stallRetries = 0; stallTicks = 0
                     errorBox?.visibility = View.GONE; p.prepare(); p.play(); showUi()
                 })
                 addView(glass("Next channel") {
-                    fallbackGen++; failures = 0
+                    fallbackGen++; failures = 0; stallRetries = 0; stallTicks = 0
                     errorBox?.visibility = View.GONE
                     if (p.hasNextMediaItem()) {
                         p.seekToNextMediaItem(); p.prepare(); p.play()
@@ -1147,7 +1216,13 @@ class PlayerActivity : Activity() {
                     !p.isCurrentMediaItemLive) {
                     p.currentPosition.coerceAtLeast(0L)
                 } else 0L
-                val cap = minOf(6, urls.size - 1 - failedAt + failures)
+                // Budget sized to the ready queue: every source
+                // gets one try (the old 6-failure cap stranded a
+                // good 8th server). Live channel queues pass a
+                // small maxFallbacks so a dead channel does not
+                // walk into neighbouring channels.
+                val cap = if (maxFallbacks >= 0) maxFallbacks
+                    else (urls.size - 1).coerceAtLeast(0)
                 // Shorts loops the queue (REPEAT_MODE_ALL): a failure
                 // on the last reel wraps to the first instead of
                 // sticking on the error box; the failures cap still
@@ -1158,7 +1233,7 @@ class PlayerActivity : Activity() {
                     else -> -1
                 }
                 val parseError = error.errorCode / 1000 == 3
-                if (next >= 0 && (failures < 6 || (parseError && !shortsMode))) {
+                if (next >= 0 && failures < cap) {
                     failures++
                     fallbackTarget = next
                     val gen = ++fallbackGen

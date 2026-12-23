@@ -2188,6 +2188,29 @@ class _ShowDetailState extends State<ShowDetail> {
       }
       resolving = false;
     });
+    _probeOptions(outcome.options, chosen);
+  }
+
+  /// Verify-before-showing for Show servers (same dot language
+  /// as JAV): probe each resolved stream in parallel; green only
+  /// on probeStreamUrl media evidence. Landing embeds stay
+  /// yellow until _readyVariants resolves them to a file.
+  void _probeOptions(List<StreamOption> opts, ShowSource src) {
+    for (final o in opts.take(16)) {
+      if (o.isDownload || o.status != -1) continue;
+      if (o.isLanding) {
+        o.status = 1;
+        continue;
+      }
+      probeStreamUrl(o.url,
+              referer: o.referer.isNotEmpty ? o.referer : src.pageUrl)
+          .then((int st) {
+        o.status = st;
+        if (mounted && identical(options, opts)) setState(() {});
+      }).catchError((Object _) {
+        o.status = 1;
+      });
+    }
   }
 
   // Cached: build() reads this every frame, and episodeCount
@@ -2330,7 +2353,7 @@ class _ShowDetailState extends State<ShowDetail> {
         season: widget.item.season,
         updated: DateTime.now().millisecondsSinceEpoch));
     var ready = await _readyVariants(chosen, first != null ? (firstSource ?? s) : s,
-        optionsSource: s);
+        optionsSource: s, keepFirst: first != null);
     if (ready.isEmpty && mounted) {
       // No server resolved to a file: re-resolve once, which
       // auto-nexts to the next working source, then rebuild.
@@ -2355,6 +2378,7 @@ class _ShowDetailState extends State<ShowDetail> {
           // previous server's page URL to a different host.
           referer:
               v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl,
+          status: v.$2.status,
         ),
     ];
   }
@@ -2363,7 +2387,7 @@ class _ShowDetailState extends State<ShowDetail> {
   /// resolved to files, downloads and duplicates dropped).
   Future<List<(ShowSource, StreamOption)>> _readyVariants(
       StreamOption o, ShowSource s,
-      {ShowSource? optionsSource}) async {
+      {ShowSource? optionsSource, bool keepFirst = false}) async {
     // Cross-source queue (old watch page): chosen server first,
     // then the selected site's other servers, then every other
     // catalogue website's resolved servers in priority order.
@@ -2420,6 +2444,45 @@ class _ShowDetailState extends State<ShowDetail> {
       for (final x in readyLists[i]) {
         if (readyUrls.add(x.url)) ready.add((variants[i].$1, x));
       }
+    }
+    // Verify before Play Now starts: probe the queue head in
+    // parallel (detail probing may already have), then best
+    // first — proven green, then yellow, proven-dead last. A
+    // manual server tap (keepFirst) still plays that server
+    // first unless it is proven dead and a usable one exists.
+    await Future.wait([
+      for (final v in ready.take(12))
+        if (v.$2.status == -1 && !v.$2.isDownload)
+          probeStreamUrl(v.$2.url,
+                  referer:
+                      v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl)
+              .then((int st) => v.$2.status = st)
+              .catchError((Object _) => v.$2.status = 1),
+      // Bounded grace: a slow probe must not strand Play Now;
+      // unprobed rows go yellow and auto-next covers them.
+    ]).timeout(const Duration(seconds: 6), onTimeout: () => const []);
+    for (final v in ready) {
+      if (v.$2.status == -1) v.$2.status = 1;
+    }
+    final order = <(ShowSource, StreamOption), int>{
+      for (var i = 0; i < ready.length; i++) ready[i]: i
+    };
+    ready.sort((a, b) {
+      if (a.$2.status != b.$2.status) {
+        return b.$2.status.compareTo(a.$2.status);
+      }
+      return (order[a] ?? 0).compareTo(order[b] ?? 0);
+    });
+    if (keepFirst && o.status != 0) {
+      // Manual tap first: the tapped row itself, or the file its
+      // landing embed resolved to (readyLists[0]).
+      final mine = <String>{
+        o.url,
+        if (readyLists.isNotEmpty)
+          for (final x in readyLists[0]) x.url,
+      };
+      final at = ready.indexWhere((v) => mine.contains(v.$2.url));
+      if (at > 0) ready.insert(0, ready.removeAt(at));
     }
     return ready;
   }
@@ -3041,9 +3104,9 @@ class _ShowDetailState extends State<ShowDetail> {
                 for (final o in options)
                   ListTile(
                     contentPadding: EdgeInsets.zero,
-                    leading: Icon(o.isDownload
-                        ? Icons.download_outlined
-                        : Icons.play_circle_outline),
+                    leading: o.isDownload
+                        ? const Icon(Icons.download_outlined)
+                        : ServerDot(status: o.status),
                     title: Text(o.label),
                     subtitle: Text(o.server),
                     trailing: Row(mainAxisSize: MainAxisSize.min, children: [
