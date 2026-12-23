@@ -569,10 +569,10 @@ class _EpgState extends State<EpgSettings> {
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           ExpansionTile(
             tilePadding: EdgeInsets.zero,
-            title: const Text('Choose guide sources'),
+            title: Text(tr('Choose guide sources')),
             subtitle: Text(auto
-                ? 'Auto (${picked.length} selected)'
-                : '${picked.length} selected'),
+                ? '${tr('Sources: Auto — ')}${picked.length}'
+                : tr('Sources: your selection')),
             children: [
               for (final n in _sources.keys)
                 SwitchListTile(

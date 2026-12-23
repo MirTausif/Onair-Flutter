@@ -45,13 +45,11 @@ class _SettingsState extends State<SettingsScreen> {
   bool _fpsTouched = false; // tap before load lands wins
   // Cached: creating this future in build re-walked the whole app data
   // directory on every Settings rebuild (every toggle tap).
-  late Future<int?> _storage;
 
   @override
   void initState() {
     super.initState();
     loadViewPrefs();
-    _storage = _readStorage();
     _loadToggles();
     refreshAdminVerified();
     getPref('adultCollectOn')
@@ -59,7 +57,6 @@ class _SettingsState extends State<SettingsScreen> {
         .catchError((_) => false);
   }
 
-  bool _storageError = false;
 
   @override
   void dispose() {
@@ -69,14 +66,12 @@ class _SettingsState extends State<SettingsScreen> {
 
   Future<int?> _readStorage() async {
     try {
-      _storageError = false;
       return await const MethodChannel('onair')
           .invokeMethod<int>('storage');
     } catch (_) {
       // The Storage section sits below the fold: an erroring
       // future nobody has built a FutureBuilder for yet surfaced
       // as an unhandled async error. Remember and report inline.
-      _storageError = true;
       return null;
     }
   }
@@ -223,7 +218,6 @@ class _SettingsState extends State<SettingsScreen> {
     AdultGate.sitesOff.value = {};
     fpsMeterOn.value = false;
     language.value = 'en';
-    _storage = _readStorage();
     if (mounted) setState(() => fpsMeter = false);
     widget.onMode(ThemeMode.system);
     widget.onAccent('mono');
@@ -245,11 +239,7 @@ class _SettingsState extends State<SettingsScreen> {
         builder: (d) => AlertDialog(
           title: Text(tr('Google login is not available yet')),
           content: Text(tr(
-              'Firebase is not configured in this build, so Google '
-              'login is not available. Stay in guest mode — your data '
-              'is being saved '
-              'on this phone. Google login will work once Firebase is '
-              'configured.')),
+              'Google login is not available yet. Stay in guest mode — your data is saved on this phone.')),
           actions: [
             FilledButton(
                 onPressed: () => Navigator.pop(d),
@@ -257,55 +247,6 @@ class _SettingsState extends State<SettingsScreen> {
           ],
         ),
       );
-
-  Future<void> _signOut() async {
-    final yes = await showDialog<bool>(
-      context: context,
-      builder: (d) => AlertDialog(
-        title: Text(tr('Sign out / switch account?')),
-        content: Text(tr(
-            'You will return to the login screen. Favorites, playlists and '
-            'My Shows will stay on this phone and will not be deleted.')),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(d, false),
-              child: Text(tr('No'))),
-          FilledButton(
-              onPressed: () => Navigator.pop(d, true),
-              child: Text(tr('Sign out'))),
-        ],
-      ),
-    );
-    if (yes == true) await signOutToLogin();
-  }
-
-  Future<void> _editProfileName() async {
-    final ctl = TextEditingController(text: profileName.value);
-    final name = await showDialog<String>(
-      context: context,
-      builder: (d) => AlertDialog(
-        title: Text(tr('Profile name')),
-        content: TextField(
-          controller: ctl,
-          autofocus: true,
-          maxLength: 40,
-          decoration: InputDecoration(
-              hintText: tr('Name (saved on this phone)')),
-          onSubmitted: (v) => Navigator.pop(d, v),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(d),
-              child: Text(tr('Cancel'))),
-          FilledButton(
-              onPressed: () => Navigator.pop(d, ctl.text),
-              child: Text(tr('Save'))),
-        ],
-      ),
-    );
-    Future<void>.delayed(const Duration(milliseconds: 400), ctl.dispose);
-    if (name != null) await saveProfileName(name);
-  }
 
   // ------------------------------------------------- PIN + recovery
   static const _recoveryQuestions = [
@@ -536,7 +477,7 @@ class _SettingsState extends State<SettingsScreen> {
       '${tr('Problem reports (local)')}: $reports',
       '${tr('App data')}: ${storage == null ? tr('unknown') : _fmtBytes(storage)}',
       '${tr('Account')}: ${authMode.value == 'guest' ? tr('Guest') : tr('Not signed in')} '
-          '(${tr('Firebase is not configured')})',
+          '',
     ];
     await showDialog<void>(
       context: context,
@@ -613,7 +554,7 @@ class _SettingsState extends State<SettingsScreen> {
       builder: (d) => AlertDialog(
         title: Text(tr('Upload update link (admins only)')),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
-          Text(tr('Firebase is not configured, so the link will not be published to a server — it will only be saved on this phone and copied.')),
+          Text(tr('The link will only be saved on this phone and copied.')),
           TextField(
             controller: ctl,
             keyboardType: TextInputType.url,
@@ -655,7 +596,7 @@ class _SettingsState extends State<SettingsScreen> {
       builder: (d) => AlertDialog(
         title: Text(tr('Report a problem')),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
-          Text(tr('Server reports are off (Firebase is not configured). The report will be saved on this phone and copied to the clipboard.')),
+          Text(tr('The report will be saved on this phone and copied to the clipboard.')),
           TextField(
             controller: ctl,
             autofocus: true,
@@ -956,75 +897,45 @@ class _SettingsState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final c = Theme.of(context).colorScheme;
+    // Old app Settings: dark navy list in every theme.
+    final base = Theme.of(context);
+    return Theme(
+      data: base.copyWith(
+        brightness: Brightness.dark,
+        scaffoldBackgroundColor: const Color(0xFF070D1F),
+        colorScheme: const ColorScheme.dark(
+          surface: Color(0xFF0B1428),
+          onSurface: Color(0xFFF2F5FF),
+          onSurfaceVariant: Color(0xFFA9B4CC),
+          primary: Color(0xFFF2F5FF),
+          onPrimary: Color(0xFF070D1F),
+        ),
+      ),
+      child: Builder(
+        builder: (context) => ColoredBox(
+          color: const Color(0xFF070D1F),
+          child: _buildSettings(context),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSettings(BuildContext context) {
     final p = MediaQuery.paddingOf(context);
     // Order matches the settings screenshots.
     final sections = <Widget Function()>[
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _head(tr('Profile')),
             Glass(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(children: [
-                      Container(
-                        width: 52,
-                        height: 52,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: onairAccentGradient(context),
-                        ),
-                        child: Icon(Icons.person,
-                            color: onairAccentInk(context)),
-                      ),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              ValueListenableBuilder<String>(
-                                valueListenable: profileName,
-                                builder: (_, name, __) => Text(name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                        fontSize: 19,
-                                        fontWeight: FontWeight.w800)),
-                              ),
-                              Text(
-                                  authMode.value == 'guest'
-                                      ? tr('Guest · Firebase is not configured, data is saved on this phone')
-                                      : tr('Not signed in'),
-                                  maxLines: 2,
-                                  style: TextStyle(
-                                      fontSize: 12.5,
-                                      color: c.onSurfaceVariant)),
-                            ]),
-                      ),
-                      IconButton(
-                        tooltip: tr('Edit name'),
-                        icon: const Icon(Icons.edit_outlined),
-                        onPressed: _editProfileName,
-                      ),
-                    ]),
-                    const SizedBox(height: 12),
-                    Wrap(spacing: 10, runSpacing: 10, children: [
-                      OutlinedButton.icon(
-                        onPressed: _googleHonest,
-                        icon: const Text('G',
-                            style: TextStyle(
-                                fontWeight: FontWeight.w900,
-                                color: Color(0xFF4285F4))),
-                        label: Text(tr('Continue with Google')),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _signOut,
-                        icon: const Icon(Icons.logout),
-                        label: Text(tr('Sign out / switch account')),
-                      ),
-                    ]),
-                  ]),
+              onTap: _googleHonest,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              child: Row(children: [
+                const Icon(Icons.person_outline, size: 26),
+                const SizedBox(width: 12),
+                Expanded(child: Text(tr('Sign in to set up your profile.'),
+                    style: const TextStyle(fontSize: 15))),
+                const Icon(Icons.chevron_right, size: 20),
+              ]),
             ),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -1166,6 +1077,7 @@ class _SettingsState extends State<SettingsScreen> {
                 }),
               ]),
             ),
+            Glass(onTap: _clear, child: Text(tr('Clear all local data'))),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _head(tr('Content')),
@@ -1177,72 +1089,48 @@ class _SettingsState extends State<SettingsScreen> {
                   tr('Ticking this adds the Adult category to Categories. A 4-digit PIN is needed.'),
                   style: const TextStyle(fontSize: 12)),
             ),
-            // PIN + recovery question (old app): set with repeat PIN,
-            // forgot flow answers the question (case-insensitive).
-            // Shown even while PIN-locked — forgot must be reachable.
-            const SizedBox(height: 10),
-            Glass(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Column(children: [
-            ListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
-              leading: const Icon(Icons.pin_outlined),
-              title: Text(tr('Set PIN with recovery question')),
-              subtitle: Text(AdultGate.hasPin
-                  ? tr('PIN is set · can be changed with the recovery question')
-                  : tr('Set a PIN and recovery question')),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: _setPinWithRecovery,
-            ),
-            ListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
-              leading: const Icon(Icons.lock_reset),
-              title: Text(tr('Forgot PIN?')),
-              subtitle:
-                  Text(tr('Answer the recovery question to set a new PIN')),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: _forgotPin,
-            ),
-              ]),
-            ),
-            const SizedBox(height: 10),
             // Only when the gate is truly open: with 18+ ON but PIN
             // locked, this section let anyone change/remove the PIN
             // (and flip adult sites) without entering it.
             ListenableBuilder(
               listenable:
                   Listenable.merge([AdultGate.enabled, AdultGate.unlockTick]),
-              builder: (_, __) =>
-                  AdultGate.open ? _adultSitesSection() : const SizedBox(),
+              builder: (_, __) => AdultGate.open
+                  ? Column(children: [
+                      Glass(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Column(children: [
+                          ListTile(
+                            contentPadding:
+                                const EdgeInsets.symmetric(horizontal: 16),
+                            leading: const Icon(Icons.pin_outlined),
+                            title: Text(tr('Set PIN with recovery question')),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: _setPinWithRecovery,
+                          ),
+                          ListTile(
+                            contentPadding:
+                                const EdgeInsets.symmetric(horizontal: 16),
+                            leading: const Icon(Icons.lock_reset),
+                            title: Text(tr('Forgot PIN?')),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: _forgotPin,
+                          ),
+                        ]),
+                      ),
+                      const SizedBox(height: 10),
+                      _adultSitesSection(),
+                    ])
+                  : const SizedBox(),
             ),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head(tr('Storage')),
-            FutureBuilder<int?>(
-              future: _storage,
-              builder: (_, snap) => Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Row(children: [
-                  Expanded(
-                    child: Text(_storageError
-                        ? tr('Could not calculate storage')
-                        : snap.data == null
-                            ? tr('Calculating…')
-                            : '${tr('App data')}: ${_fmtBytes(snap.data!)}'),
-                  ),
-                  IconButton(
-                    tooltip: tr('Refresh storage size'),
-                    icon: const Icon(Icons.refresh),
-                    onPressed: () =>
-                        setState(() => _storage = _readStorage()),
-                  ),
-                ]),
-              ),
-            ),
-            Glass(onTap: _clear, child: Text(tr('Clear all local data'))),
-          ]),
-      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head(tr('App Update')),
+            _head(tr('About')),
+            Glass(
+                child: Text(tr('Onair · version 1.0\nThe first app of Mir Tausif') +
+                    '\nBuild stamp: 2026-12-23 screenshot-fix-2 (beta-55+)')),
+            const SizedBox(height: 10),
+            const SizedBox(height: 10),
             Glass(
                 onTap: _update,
                 child: Row(children: [
@@ -1255,99 +1143,55 @@ class _SettingsState extends State<SettingsScreen> {
                   else
                     const Icon(Icons.system_update_alt),
                 ])),
-            const SizedBox(height: 10),
-            // Admin card lives inside App Update (old app order):
-            // Upload update link, App statistics, Collect mode.
-            // Verified admins only (old app): normal users never
-            // see Collect / statistics / update-upload rows.
             ValueListenableBuilder<bool>(
               valueListenable: adminVerified,
               builder: (_, adm, __) => !adm
                   ? const SizedBox()
-                  : Glass(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                        tr('Admin gate: Firebase is not configured, so admin status cannot be verified. The tools below are local — nothing goes to a server.'),
-                        style: TextStyle(
-                            fontSize: 12.5, color: c.onSurfaceVariant)),
-                    const SizedBox(height: 8),
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.link),
-                      title: Text(tr('Upload update link (admins only)')),
-                      subtitle: Text(tr(
-                          'The build link will be saved on this phone and copied (publishing is off)')),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: _publishUpdateLink,
-                    ),
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.bar_chart),
-                      title: Text(tr('App statistics (admins only)')),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: _statistics,
-                    ),
-                    ValueListenableBuilder<bool>(
-                      valueListenable: _collectOn,
-                      builder: (_, on, __) => InkWell(
-                        onTap: () => _setCollect(!on),
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 52),
-                          child: Row(children: [
-                            const Icon(Icons.collections_bookmark, size: 22),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                        on
-                                            ? tr('Collect mode (admins only): running (pause)')
-                                            : tr('Collect mode (admins only): stopped (start)'),
-                                        style:
-                                            const TextStyle(fontSize: 15.5)),
-                                    Text(
-                                        tr('Admin collect — title pages are collected after Verify'),
-                                        style: TextStyle(
-                                            fontSize: 12,
-                                            color: c.onSurfaceVariant)),
-                                  ]),
-                            ),
-                            const SizedBox(width: 10),
-                            _smallSwitch(on, _setCollect),
-                          ]),
-                        ),
+                  : Padding(
+                      padding: const EdgeInsets.only(top: 10),
+                      child: Glass(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                leading: const Icon(Icons.link),
+                                title: Text(tr('Upload update link (admins only)')),
+                                trailing: const Icon(Icons.chevron_right),
+                                onTap: _publishUpdateLink,
+                              ),
+                              ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                leading: const Icon(Icons.bar_chart),
+                                title: Text(tr('App statistics (admins only)')),
+                                trailing: const Icon(Icons.chevron_right),
+                                onTap: _statistics,
+                              ),
+                              ValueListenableBuilder<bool>(
+                                valueListenable: _collectOn,
+                                builder: (_, on, __) => _toggle(
+                                    tr('Collect mode (admins only)'), on,
+                                    _setCollect),
+                              ),
+                              ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                leading: const Icon(Icons.verified_user),
+                                title: Text(tr('Collect verify (admins only)')),
+                                trailing: const Icon(Icons.chevron_right),
+                                onTap: _collectVerify,
+                              ),
+                              ListTile(
+                                contentPadding: EdgeInsets.zero,
+                                leading: const Icon(Icons.ios_share),
+                                title: Text(tr('Collect export (admins only)')),
+                                trailing: const Icon(Icons.chevron_right),
+                                onTap: _collectExport,
+                              ),
+                            ]),
                       ),
                     ),
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.verified_user),
-                      title: Text(tr('Collect verify (admins only)')),
-                      subtitle: Text(tr(
-                          'Opens Cloudflare site Verify and the collect page')),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: _collectVerify,
-                    ),
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.ios_share),
-                      title: Text(tr('Collect export (admins only)')),
-                      subtitle: Text(tr('Copies collected entries to the clipboard')),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: _collectExport,
-                    ),
-                  ]),
-                  ),
             ),
-            _head(tr('About')),
-            Glass(
-                child: Text(tr(
-                        'Onair\nThe first app of Mir Tausif\nGuest mode: Firebase is not configured, data stays on this phone.') +
-                    '\nBuild stamp: 2026-12-23 screenshot-fix-2 (beta-55+)')),
             const SizedBox(height: 10),
             Glass(
               onTap: _reportProblem,

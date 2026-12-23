@@ -31,7 +31,7 @@ class _PlayerSettingsState extends State<PlayerSettings> {
   };
   final agent = TextEditingController();
   final referer = TextEditingController();
-  String aspect = '0', quality = '';
+  String aspect = '1', quality = ''; // old default: Stretch
   bool background = false, boost = false, pip = true;
   final _dirty = <String>{}; // keys touched before _load finished
   final _waits = <String, Timer>{};
@@ -57,7 +57,7 @@ class _PlayerSettingsState extends State<PlayerSettings> {
     if (!mounted) return;
     setState(() {
       if (!_dirty.contains('aspect')) {
-        aspect = aspects.containsKey(a) ? a! : '0';
+        aspect = aspects.containsKey(a) ? a! : '1';
       }
       if (!_dirty.contains('quality')) {
         quality = qualities.containsKey(q) ? q! : '';
@@ -100,7 +100,7 @@ class _PlayerSettingsState extends State<PlayerSettings> {
       TextField(
         controller: c,
         autocorrect: false,
-        decoration: InputDecoration(labelText: label, helperText: helper),
+        decoration: InputDecoration(labelText: label, helperText: helper, hintText: key == 'userAgent' ? tr('Chrome Android (default)') : 'https://…'),
         onChanged: (v) {
           _dirty.add(key);
           // A referer with spaces/CRLF or no real host would be sent

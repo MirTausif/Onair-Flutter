@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'bridge.dart';
 import 'data.dart';
-import 'show.dart';
 import 'theme.dart';
 import 'youtube.dart' show extractYouTubeStreams;
 import 'i18n.dart' show tr;
@@ -707,7 +706,7 @@ class _PlaylistState extends State<PlaylistSettings> {
                 valueListenable: library,
                 builder: (_, lib, __) => Text(lib == null
                     ? 'Onair Playlist · loading…'
-                    : tr('Onair Playlist · {n} channels (all ticked merged)').replaceAll('{n}', '${lib.channels.length}')))
+                    : tr('Onair Playlist · {n} channels').replaceAll('{n}', '${lib.channels.length}')))
             : Text(_metaLine(key),
                 maxLines: 1, overflow: TextOverflow.ellipsis),
         value: ticked.contains(key),
@@ -738,9 +737,6 @@ class _PlaylistState extends State<PlaylistSettings> {
             FilledButton(
                 onPressed: busy ? null : _importSheet,
                 child: Text(busy ? tr('Loading… please wait') : 'Import playlist')),
-            OutlinedButton(
-                onPressed: busy ? null : () => showPlayStreamLinkSheet(context),
-                child: const Text('Play a stream link')),
           ]),
           if (_recentlyAdded.isNotEmpty) ...[
             const Padding(
@@ -763,13 +759,6 @@ class _PlaylistState extends State<PlaylistSettings> {
           TextButton(
               onPressed: busy ? null : _export,
               child: const Text('Merge ticked playlists → save file')),
-          TextButton.icon(
-              onPressed: () => pushOnce(
-                  context,
-                  MaterialPageRoute<void>(
-                      builder: (_) => const DownloadsScreen())),
-              icon: const Icon(Icons.download_outlined),
-              label: const Text('Downloads')),
         ]),
       );
 }
