@@ -36,7 +36,15 @@ import 'i18n.dart' show tr;
 import 'bridge.dart';
 import 'mini_player.dart';
 import 'theme.dart'
-    show Glass, MarqueeRow, PosterSemantics, fontGrow, gridCols, pushOnce;
+    show
+        Glass,
+        MarqueeRow,
+        OnairBackground,
+        OnairGlass,
+        PosterSemantics,
+        fontGrow,
+        gridCols,
+        pushOnce;
 
 /// Main Settings builder for the JAV hub gear (old jvsetGo exited
 /// the hub overlays to the main Settings tab and back restored the
@@ -1869,8 +1877,12 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     final String actressHit = _actressHit;
     final String studioHit = _studioHit;
     return Scaffold(
-      backgroundColor: const Color(0xFF0B0410),
-      body: DefaultTextStyle.merge(
+      // No own background: canonical navy (OnairBackground brand
+      // gradient, so the white hub text reads in light mode too).
+      backgroundColor: Colors.transparent,
+      body: OnairBackground(
+        brand: true,
+        child: DefaultTextStyle.merge(
         style: const TextStyle(color: Color(0xFFF4EEFA)),
         // Whole hub scrolls up entirely: banner/search/AI/Verify
         // are slivers, nothing pinned over content (Ruposh video
@@ -1896,7 +1908,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                 gradient: LinearGradient(
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
-                  colors: <Color>[Color(0x000B0410), Color(0xFF0B0410)],
+                  colors: <Color>[Color(0x00070D1F), OnairGlass.deepBase],
                   stops: <double>[0.66, 1],
                 ),
               ),
@@ -2163,6 +2175,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             _hubFooter(),
           ],
         ],
+        ),
         ),
       ),
     );

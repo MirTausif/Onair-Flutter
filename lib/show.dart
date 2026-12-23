@@ -51,10 +51,11 @@ Future<dynamic> getJson(Uri url) async {
 
 /// Old Show chip rail, in old order (phone videos 2026-12-23):
 /// Trending / Movies / Series / Anime / Asian / Drama Rush / Deshi /
-/// Genres / 18+ Adult / Cast. Each chip swaps the rows below it.
+/// Genres. Each chip swaps the rows below it. (18+ Adult and Cast
+/// are bottom-nav tabs, so they are not repeated as chips here.)
 const _chips = [
   'Trending', 'Movies', 'Series', 'Anime', 'Asian', 'Drama Rush',
-  'Deshi', 'Genres', '18+ Adult', 'Cast',
+  'Deshi', 'Genres',
 ];
 
 /// Poster with guard (parts 9/25): a bad/empty poster URL never goes
@@ -846,7 +847,7 @@ class _ShowScreenState extends State<ShowScreen> {
                 )));
   }
 
-  /// Old coloured chip pill (flame Trending, pink 18+ Adult, ...).
+  /// Old coloured chip pill (flame Trending, amber Movies, ...).
   Widget _chipPill(String name) {
     final (icon, color) = switch (name) {
       'Trending' => (Icons.local_fire_department, Colors.deepOrange),
@@ -856,22 +857,12 @@ class _ShowScreenState extends State<ShowScreen> {
       'Asian' => (Icons.language, Colors.orange),
       'Drama Rush' => (Icons.bolt, Colors.deepOrange),
       'Deshi' => (Icons.flag_outlined, Colors.green),
-      'Genres' => (Icons.grid_view_outlined, Colors.blue),
-      '18+ Adult' => (Icons.lock_outline, Colors.pink),
-      _ => (Icons.person_outline, Colors.teal),
+      _ => (Icons.grid_view_outlined, Colors.blue),
     };
     final selected = chip == name;
     return GestureDetector(
       onTap: () {
-        if (name == 'Cast') {
-          // Old Cast chip opened the Cast page; it used to only
-          // show a snackbar here (dead control).
-          pushOnce(
-              context,
-              MaterialPageRoute<void>(
-                  builder: (_) =>
-                      const Scaffold(body: CastScreen(showBack: true))));
-        } else if (name != chip) {
+        if (name != chip) {
           // Tapping the selected chip rebuilt the whole page.
           setState(() => chip = name);
         }
@@ -937,7 +928,7 @@ class _ShowScreenState extends State<ShowScreen> {
       };
     }
     final results = _searchCache;
-    final sections = chip == '18+ Adult' ? const [] : _sections;
+    final sections = _sections;
     // Adult-platform continue entries stay hidden while the gate is
     // OFF or PIN-locked (title + poster would leak on the Show tab).
     final visibleCont = AdultGate.open
@@ -1265,41 +1256,8 @@ class _ShowScreenState extends State<ShowScreen> {
                 ),
             ]),
           ),
-          if (chip == 'Drama Rush') const DramaRushSection(),
-          if (chip == '18+ Adult') ...[
-            const SizedBox(height: 16),
-            Glass(
-              onTap: () {
-                if (AdultGate.open) {
-                  pushOnce(context, MaterialPageRoute<void>(
-                      builder: (_) => const AdultHubScreen()));
-                } else {
-                  _note(AdultGate.enabled.value
-                      ? tr('Enter the PIN in the Adult tab')
-                      : tr('Turn on Adult 18+ in Settings'));
-                }
-              },
-              child: Row(children: [
-                const Chip(
-                    label: Text('18+',
-                        style: TextStyle(fontWeight: FontWeight.w800))),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text('Adult',
-                            style: TextStyle(
-                                fontSize: 17, fontWeight: FontWeight.w800)),
-                        Text('$adultCategoryCount categories',
-                            style: const TextStyle(fontSize: 12)),
-                      ]),
-                ),
-                const Icon(Icons.chevron_right),
-              ]),
-            ),
-          ] else if (chip == 'Drama Rush')
-            const SizedBox.shrink()
+          if (chip == 'Drama Rush')
+            const DramaRushSection()
           else if (sections.isEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 24),

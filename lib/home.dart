@@ -418,8 +418,10 @@ class HomeScreen extends StatelessWidget {
   }
 }
 
-// Built once: the tile list and its 9 icon Paths were recreated on
+// Built once: the tile list and its icon Paths were recreated on
 // every Categories rebuild (theme/language/graphics toggle).
+// Tab indices match shell.dart (no Categories in the bottom nav:
+// 7 Cast, 8 Adult, 9 Manga — all still reachable by scrolling).
 final _categoryTiles = <(String, String, Path, int)>[
   ('Live TV', 'Live channels', liveIcon(), 1),
   ('Show', 'Movies & series', showIcon(), 2),
@@ -427,14 +429,16 @@ final _categoryTiles = <(String, String, Path, int)>[
   ('Gaming Arena', 'Streams & clips', gameIcon(), 4),
   ('YouTube', 'YouTube Enhanced', youtubeIcon(), -1),
   ('Community', 'Onair community', chatIcon(), 6),
-  ('Cast', 'Actors & people', castIcon(), 8),
-  ('Adult', '18+ only', adultIcon(), 9),
-  ('Manga', '18+ only', mangaIcon(), 10),
+  ('Cast', 'Actors & people', castIcon(), 7),
+  ('Adult', '18+ only', adultIcon(), 8),
+  ('Manga', '18+ only', mangaIcon(), 9),
   ('Settings', 'App settings', settingsIcon(), 5),
 ];
 
-/// Categories: 2-column glass grid like the Live TV categories screenshots
-/// (icon, name, subtitle), one tile per app section.
+/// Categories grid (not a bottom-nav tab any more — every section
+/// here is already reachable from the nav/Home buttons; kept so
+/// the grid can be pushed from elsewhere if wanted). 2-column
+/// glass grid, one tile per app section, shell tab indices.
 class CategoriesScreen extends StatelessWidget {
   const CategoriesScreen({super.key, required this.onOpenTab});
   final ValueChanged<int> onOpenTab;

@@ -76,8 +76,10 @@ Future<StarItem?> _findStar(String name) async {
   return null;
 }
 
-/// Sticky glass header (old .nc-h): glass round back button,
-/// 20px title, optional full-width search pill below.
+/// Header (old .nc-h): glass round back button, 20px title,
+/// optional full-width search pill below. Transparent — no opaque
+/// layer over the app theme — and not sticky: on the Cast page it
+/// is a sliver, so title+search scroll up with the grid.
 class _CastHeader extends StatelessWidget {
   const _CastHeader({required this.title, this.onBack, this.search});
   final String title;
@@ -86,10 +88,8 @@ class _CastHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = MediaQuery.paddingOf(context);
-    return Container(
+    return Padding(
       padding: EdgeInsets.fromLTRB(14, p.top + 12, 14, 12),
-      // Old .nc-h: solid page background, no divider line.
-      color: Theme.of(context).scaffoldBackgroundColor,
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
           if (onBack != null) ...[
@@ -396,172 +396,190 @@ class _CastScreenState extends State<CastScreen> {
     final c = Theme.of(context).colorScheme;
     final p = MediaQuery.paddingOf(context);
     final wide = MediaQuery.sizeOf(context).width >= 560;
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      _CastHeader(
-        title: tr('Cast'),
-        onBack: widget.showBack
-            ? () => Navigator.of(context).maybePop()
-            : null,
-        search: SizedBox(
-          height: 42,
-          child: TextField(
-            controller: _q,
-            textInputAction: TextInputAction.search,
-            onChanged: (v) {
-              setState(() {});
-              _debounce?.cancel();
-              // Old debounce: 350 ms.
-              _debounce = Timer(const Duration(milliseconds: 350), () {
-                if (mounted && v.trim() != _activeQuery) _load(v);
-              });
-            },
-            onSubmitted: (v) {
-              _debounce?.cancel();
-              _load(v);
-            },
-            style: TextStyle(color: c.onSurface, fontSize: 15),
-            decoration: InputDecoration(
-              hintText: tr('Search actors'),
-              isDense: true,
-              contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              suffixIcon: _q.text.isEmpty
-                  ? null
-                  : IconButton(
-                      icon: const Icon(Icons.close, size: 18),
-                      onPressed: () {
-                        _debounce?.cancel();
-                        _q.clear();
-                        _load('');
-                      }),
-              filled: true,
-              fillColor: c.onSurface.withValues(alpha: .08),
-              border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(21),
-                  borderSide: BorderSide(
-                      color: c.onSurface.withValues(alpha: .18))),
-              enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(21),
-                  borderSide: BorderSide(
-                      color: c.onSurface.withValues(alpha: .18))),
+    // Full-screen scroll: title+search (and the note) are slivers
+    // above the grid, so they scroll up with the content instead
+    // of staying fixed and blocking the top of the screen.
+    return CustomScrollView(
+      controller: _scroll,
+      physics: const BouncingScrollPhysics(),
+      cacheExtent: 400,
+      slivers: [
+        SliverToBoxAdapter(
+          child: _CastHeader(
+            title: tr('Cast'),
+            onBack: widget.showBack
+                ? () => Navigator.of(context).maybePop()
+                : null,
+            search: SizedBox(
+              height: 42,
+              child: TextField(
+                controller: _q,
+                textInputAction: TextInputAction.search,
+                onChanged: (v) {
+                  setState(() {});
+                  _debounce?.cancel();
+                  // Old debounce: 350 ms.
+                  _debounce = Timer(const Duration(milliseconds: 350), () {
+                    if (mounted && v.trim() != _activeQuery) _load(v);
+                  });
+                },
+                onSubmitted: (v) {
+                  _debounce?.cancel();
+                  _load(v);
+                },
+                style: TextStyle(color: c.onSurface, fontSize: 15),
+                decoration: InputDecoration(
+                  hintText: tr('Search actors'),
+                  isDense: true,
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  suffixIcon: _q.text.isEmpty
+                      ? null
+                      : IconButton(
+                          icon: const Icon(Icons.close, size: 18),
+                          onPressed: () {
+                            _debounce?.cancel();
+                            _q.clear();
+                            _load('');
+                          }),
+                  filled: true,
+                  fillColor: c.onSurface.withValues(alpha: .08),
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(21),
+                      borderSide: BorderSide(
+                          color: c.onSurface.withValues(alpha: .18))),
+                  enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(21),
+                      borderSide: BorderSide(
+                          color: c.onSurface.withValues(alpha: .18))),
+                ),
+              ),
             ),
           ),
         ),
-      ),
-      if (_note.isNotEmpty)
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-          child: Row(children: [
-            Expanded(child: Text(_note)),
-            TextButton(
-                onPressed: () => _load(_q.text),
-                child: Text(tr('Retry'))),
-          ]),
-        ),
-      Expanded(
-        child: _loading
-            ? Center(child: Text(tr('Loading…')))
-            : _failed
-                ? Center(
-                    child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      Text(tr('Could not load.')),
-                      const SizedBox(height: 12),
-                      FilledButton(
-                          onPressed: () => _load(_q.text),
-                          child: Text(tr('Try again'))),
-                    ]),
-                  )
-                : _people.isEmpty
-                    ? Center(child: Text(tr('No people found.')))
-                    : GridView.builder(
-                        controller: _scroll,
-                        physics: const BouncingScrollPhysics(),
-                        cacheExtent: 400,
-                        padding:
-                            EdgeInsets.fromLTRB(14, 8, 14, p.bottom + 96),
-                        gridDelegate:
-                            SliverGridDelegateWithFixedCrossAxisCount(
-                          // Old grid: 3 columns, 4 from 560px.
-                          crossAxisCount: wide ? 4 : 3,
-                          mainAxisSpacing: 18,
-                          crossAxisSpacing: 10,
-                          childAspectRatio: 0.72 / fontGrow(context),
-                        ),
-                        itemCount: _people.length + (_loadingMore ? 1 : 0),
-                        itemBuilder: (_, i) {
-                          if (i >= _people.length) {
-                            return Center(child: Text(tr('Loading…')));
-                          }
-                          final person = _people[i];
-                          final name = '${person['name'] ?? ''}';
-                          final photo = person['profile_path'];
-                          final known = person['known_for'];
-                          var knownTitle = '';
-                          if (known is List) {
-                            for (final k in known) {
-                              if (k is Map && _adSafe(k, _adult)) {
-                                knownTitle =
-                                    '${k['title'] ?? k['name'] ?? ''}';
-                                if (knownTitle.isNotEmpty) break;
-                              }
-                            }
-                          }
-                          return RepaintBoundary(
-                            child: GestureDetector(
-                              // Grid tap = full profile (Stars section
-                              // inside), old {full:true}.
-                              onTap: () => pushOnce(
-                                  context,
-                                  MaterialPageRoute(
-                                      builder: (_) => _PersonPage(
-                                          person: person, full: true))),
-                              child: Column(children: [
-                                Expanded(
-                                  child: Center(
-                                    child: ConstrainedBox(
-                                      constraints: const BoxConstraints(
-                                          maxWidth: 120, maxHeight: 120),
-                                      child: AspectRatio(
-                                        aspectRatio: 1,
-                                        child: ClipOval(
-                                          child: photo is String &&
-                                                  photo.isNotEmpty
-                                              ? Image.network(
-                                                  'https://image.tmdb.org/t/p/w185$photo',
-                                                  fit: BoxFit.cover,
-                                                  errorBuilder:
-                                                      (_, __, ___) =>
-                                                          _initial(name, c),
-                                                )
-                                              : _initial(name, c),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 6),
-                                Text(name,
-                                    maxLines: 1,
-                                    textAlign: TextAlign.center,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w700)),
-                                if (knownTitle.isNotEmpty)
-                                  Text(knownTitle,
-                                      maxLines: 1,
-                                      textAlign: TextAlign.center,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                          fontSize: 11,
-                                          color: c.onSurfaceVariant)),
-                              ]),
+        if (_note.isNotEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+              child: Row(children: [
+                Expanded(child: Text(_note)),
+                TextButton(
+                    onPressed: () => _load(_q.text),
+                    child: Text(tr('Retry'))),
+              ]),
+            ),
+          ),
+        if (_loading)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(child: Text(tr('Loading…'))),
+          )
+        else if (_failed)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Text(tr('Could not load.')),
+                const SizedBox(height: 12),
+                FilledButton(
+                    onPressed: () => _load(_q.text),
+                    child: Text(tr('Try again'))),
+              ]),
+            ),
+          )
+        else if (_people.isEmpty)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(child: Text(tr('No people found.'))),
+          )
+        else
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(14, 8, 14, p.bottom + 96),
+            sliver: SliverGrid.builder(
+              gridDelegate:
+                  SliverGridDelegateWithFixedCrossAxisCount(
+                // Old grid: 3 columns, 4 from 560px.
+                crossAxisCount: wide ? 4 : 3,
+                mainAxisSpacing: 18,
+                crossAxisSpacing: 10,
+                childAspectRatio: 0.72 / fontGrow(context),
+              ),
+              itemCount: _people.length + (_loadingMore ? 1 : 0),
+              itemBuilder: (_, i) {
+                if (i >= _people.length) {
+                  return Center(child: Text(tr('Loading…')));
+                }
+                final person = _people[i];
+                final name = '${person['name'] ?? ''}';
+                final photo = person['profile_path'];
+                final known = person['known_for'];
+                var knownTitle = '';
+                if (known is List) {
+                  for (final k in known) {
+                    if (k is Map && _adSafe(k, _adult)) {
+                      knownTitle =
+                          '${k['title'] ?? k['name'] ?? ''}';
+                      if (knownTitle.isNotEmpty) break;
+                    }
+                  }
+                }
+                return RepaintBoundary(
+                  child: GestureDetector(
+                    // Grid tap = full profile (Stars section
+                    // inside), old {full:true}.
+                    onTap: () => pushOnce(
+                        context,
+                        MaterialPageRoute(
+                            builder: (_) => _PersonPage(
+                                person: person, full: true))),
+                    child: Column(children: [
+                      Expanded(
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                                maxWidth: 120, maxHeight: 120),
+                            child: AspectRatio(
+                              aspectRatio: 1,
+                              child: ClipOval(
+                                child: photo is String &&
+                                        photo.isNotEmpty
+                                    ? Image.network(
+                                        'https://image.tmdb.org/t/p/w185$photo',
+                                        fit: BoxFit.cover,
+                                        errorBuilder:
+                                            (_, __, ___) =>
+                                                _initial(name, c),
+                                      )
+                                    : _initial(name, c),
+                              ),
                             ),
-                          );
-                        },
+                          ),
+                        ),
                       ),
-      ),
-    ]);
+                      const SizedBox(height: 6),
+                      Text(name,
+                          maxLines: 1,
+                          textAlign: TextAlign.center,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700)),
+                      if (knownTitle.isNotEmpty)
+                        Text(knownTitle,
+                            maxLines: 1,
+                            textAlign: TextAlign.center,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 11,
+                                color: c.onSurfaceVariant)),
+                    ]),
+                  ),
+                );
+              },
+            ),
+          ),
+      ],
+    );
   }
 
   Widget _initial(String name, ColorScheme c) => Container(

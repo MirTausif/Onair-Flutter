@@ -2076,7 +2076,6 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     final MangaChapter? prevChapter = _adjacentChapter(-1);
     final MangaChapter? nextChapter = _adjacentChapter(1);
     return Scaffold(
-      backgroundColor: Colors.black,
       appBar: AppBar(
         title: Text('${widget.manga.title} · ${widget.chapter.label}',
             maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -2110,7 +2109,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
               child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
               const CircularProgressIndicator(),
               const SizedBox(height: 14),
-              Text(_status, style: const TextStyle(color: Colors.white)),
+              Text(_status),
             ]))
           : _pages.isEmpty
               // Dead end before: back was the only way out.
@@ -2122,8 +2121,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                           _error.isEmpty
                               ? 'Pages could not be loaded'
                               : _error,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: Colors.white)),
+                          textAlign: TextAlign.center),
                       TextButton(
                           onPressed: _load,
                           child: const Text('Try again')),
@@ -2172,8 +2170,8 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                                 errorBuilder: (BuildContext c, Object e,
                                         StackTrace? s) =>
                                     const Center(
-                                        child: Icon(Icons.broken_image,
-                                            color: Colors.white))),
+                                        child:
+                                            Icon(Icons.broken_image))),
                           );
                         },
                       ),
@@ -2198,23 +2196,19 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                             tooltip: prevChapter == null
                                 ? 'No previous chapter'
                                 : 'Previous: ${prevChapter.label}',
-                            icon: const Icon(Icons.skip_previous,
-                                color: Colors.white),
+                            icon: const Icon(Icons.skip_previous),
                             onPressed: prevChapter == null
                                 ? null
                                 : () => _openChapter(prevChapter),
                           ),
                           Text(
                               '${_page + 1} / ${_pages.length}'
-                              '${_sourceItem.siteId == widget.manga.siteId ? '' : ' · ${_sourceItem.source}'}',
-                              style:
-                                  const TextStyle(color: Colors.white)),
+                              '${_sourceItem.siteId == widget.manga.siteId ? '' : ' · ${_sourceItem.source}'}'),
                           IconButton(
                             tooltip: nextChapter == null
                                 ? 'No next chapter'
                                 : 'Next: ${nextChapter.label}',
-                            icon: const Icon(Icons.skip_next,
-                                color: Colors.white),
+                            icon: const Icon(Icons.skip_next),
                             onPressed: nextChapter == null
                                 ? null
                                 : () => _openChapter(nextChapter),

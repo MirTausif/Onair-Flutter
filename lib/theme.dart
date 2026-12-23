@@ -38,10 +38,32 @@ class OnairGlass {
   static const violet = Color(0xFF8B5CF6);
   static const indigo = Color(0xFF5A73C8);
   static const blue = Color(0xFF38BDF8);
-  // Old tokens verbatim: --bg #080808, dialog #111. The indigo
-  // base invented here tinted every screen teal-grey.
-  static const deepBase = Color(0xFF080808);
-  static const deepSolid = Color(0xFF111111);
+  // THE app background, everywhere: the loading screen's navy
+  // gradient. One navy family for splash, login, every tab and
+  // every pushed page — no page invents its own background colour
+  // (pages used to jump black / flat grey / purple per screen).
+  // deepBase is the gradient's middle tone, so a plain Scaffold
+  // (solid scaffoldBackgroundColor) sits invisibly on the same
+  // navy as a page showing the full gradient. Light mode is the
+  // same navy washed pale, never a different hue.
+  static const navyTop = Color(0xFF0E1D42);
+  static const deepBase = Color(0xFF070D1F);
+  static const navyBottom = Color(0xFF040812);
+  static const deepSolid = Color(0xFF0B1428);
+  static const paleTop = Color(0xFFF5F8FE);
+  static const paleBase = Color(0xFFE9EEF8);
+  static const paleBottom = Color(0xFFDEE7F5);
+
+  /// The one background gradient (loading screen = app theme).
+  static LinearGradient appGradient({required bool dark}) =>
+      LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: dark
+            ? const [navyTop, deepBase, navyBottom]
+            : const [paleTop, paleBase, paleBottom],
+        stops: const [0, .55, 1],
+      );
 
   static bool isMono(BuildContext context) {
     final c = Theme.of(context).colorScheme;
@@ -125,6 +147,84 @@ class OnairGlass {
         border: border(context),
         boxShadow: glow ? glowShadow(context, strong: hero) : const [],
       );
+}
+
+/// The single app background: navy gradient + faint blue/violet
+/// light, painted once at the app root (main.dart builder) so
+/// every page — tab, pushed route, dialog backdrop — sits on the
+/// exact same colour. Pages must NOT set their own scaffold
+/// background; the theme scaffold colour is the gradient's
+/// middle tone for pages that paint solid. [brand] forces the
+/// dark navy (splash/login, whose white brand text must read in
+/// light mode too); [dark] overrides the theme lookup for the
+/// root builder, which sits above the Navigator.
+class OnairBackground extends StatelessWidget {
+  const OnairBackground(
+      {super.key, required this.child, this.brand = false, this.dark});
+  final Widget child;
+  final bool brand;
+  final bool? dark;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark =
+        brand || (dark ?? Theme.of(context).brightness == Brightness.dark);
+    return Stack(fit: StackFit.expand, children: [
+      // One repaint-boundary painter for gradient + glows: it
+      // never repaints while content scrolls over it.
+      RepaintBoundary(
+          child: CustomPaint(painter: _AppBackgroundPainter(isDark))),
+      child,
+    ]);
+  }
+}
+
+class _AppBackgroundPainter extends CustomPainter {
+  const _AppBackgroundPainter(this.dark);
+  final bool dark;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    canvas.drawRect(
+        rect,
+        Paint()
+          ..shader =
+              OnairGlass.appGradient(dark: dark).createShader(rect));
+    // Old liquid aurora, kept faint and navy-family in every
+    // accent: blue top-left, violet top-right, soft lift below.
+    final radius =
+        .85 * (size.width < size.height ? size.width : size.height);
+    final glows = <(Alignment, Color)>[
+      (
+        const Alignment(-.8, -1),
+        const Color(0xFF6C96FF).withValues(alpha: dark ? .18 : .12)
+      ),
+      (
+        const Alignment(.85, -.75),
+        const Color(0xFFB884FF).withValues(alpha: dark ? .11 : .07)
+      ),
+      (
+        const Alignment(1, 1),
+        (dark ? Colors.white : const Color(0xFF6C96FF))
+            .withValues(alpha: dark ? .04 : .06)
+      ),
+    ];
+    for (final (at, color) in glows) {
+      final center = Offset(
+          (at.x + 1) / 2 * size.width, (at.y + 1) / 2 * size.height);
+      canvas.drawRect(
+        rect,
+        Paint()
+          ..shader = RadialGradient(
+                  colors: [color, color.withValues(alpha: 0)])
+              .createShader(Rect.fromCircle(center: center, radius: radius)),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_AppBackgroundPainter old) => old.dark != dark;
 }
 
 /// 'high', 'balanced' or 'lite'.
@@ -363,7 +463,9 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
 ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
   final dark = b == Brightness.dark;
   final tx = dark ? const Color(0xFFF3F1EA) : const Color(0xFF131313);
-  final bg = dark ? OnairGlass.deepBase : const Color(0xFFF2F0EB);
+  // Scaffold/surface = middle tone of the navy app gradient
+  // (OnairBackground), so solid pages and gradient pages match.
+  final bg = dark ? OnairGlass.deepBase : OnairGlass.paleBase;
   final ac = (accents[accent] ?? accents['mono']!)[dark ? 0 : 1];
   final ink = tx.withValues(alpha: dark ? .07 : .05);
   final rim = tx.withValues(alpha: .18);
@@ -373,14 +475,14 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
   final on = dark || ac.computeLuminance() > .19
       ? const Color(0xFF111111)
       : Colors.white;
-  final solid = dark ? OnairGlass.deepSolid : const Color(0xFFFCFBF8);
+  final solid = dark ? const Color(0xFF0E1B36) : const Color(0xFFF7F9FE);
   // Frosted tint for sheets/dialogs/menus: content glows through
   // faintly like the old app instead of a flat solid slab. Kept
   // >=.90 alpha so text stays readable even where no real
   // BackdropFilter wraps the surface (Pick/login/PIN add one).
   final frost = dark
-      ? const Color(0xFF111111).withValues(alpha: .92)
-      : const Color(0xFFFCFBF8).withValues(alpha: .90);
+      ? OnairGlass.deepSolid.withValues(alpha: .92)
+      : const Color(0xFFF7F9FE).withValues(alpha: .90);
   // Every container colour is set here, so no olive seed tint is left.
   final scheme = ColorScheme.fromSeed(seedColor: ac, brightness: b).copyWith(
     primary: ac,
@@ -400,7 +502,7 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
     surfaceContainerHigh: solid,
     surfaceContainerHighest: solid,
     onSurface: tx,
-    onSurfaceVariant: dark ? const Color(0xFFA29F97) : const Color(0xFF6B6860),
+    onSurfaceVariant: dark ? const Color(0xFFA9B4CC) : const Color(0xFF5B6B8C),
     outline: rim,
     outlineVariant: rim,
   );
@@ -491,7 +593,9 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
         foregroundColor: tx,
         titleTextStyle:
             TextStyle(color: tx, fontSize: 20, fontWeight: FontWeight.w700),
-        backgroundColor: bg,
+        // Transparent: the navy app gradient shows through, no
+        // solid band of a different shade above the page.
+        backgroundColor: Colors.transparent,
         surfaceTintColor: Colors.transparent,
         scrolledUnderElevation: 0),
     chipTheme: ChipThemeData(

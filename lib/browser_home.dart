@@ -128,7 +128,7 @@ class _BrowserHomeState extends State<BrowserHome>
   void _menu() {
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: const Color(0xFF141414),
+      backgroundColor: OnairGlass.deepSolid,
       shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
       builder: (sheet) => StatefulBuilder(
@@ -249,7 +249,7 @@ class _BrowserHomeState extends State<BrowserHome>
     }
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: const Color(0xFF141414),
+      backgroundColor: OnairGlass.deepSolid,
       shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
       builder: (sheet) => StatefulBuilder(
@@ -393,7 +393,7 @@ class _BrowserHomeState extends State<BrowserHome>
   void _tabs() {
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: const Color(0xFF141414),
+      backgroundColor: OnairGlass.deepSolid,
       shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
       builder: (sheet) => SafeArea(
@@ -437,7 +437,7 @@ class _BrowserHomeState extends State<BrowserHome>
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF141414),
+      backgroundColor: OnairGlass.deepSolid,
       shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
       builder: (_) => const _SpeedTest(),
@@ -622,7 +622,6 @@ class _BrowserHomeState extends State<BrowserHome>
                 l
           ];
           return Scaffold(
-            backgroundColor: const Color(0xFF080808),
             // Starfield in its own raster layer: as a CustomPaint
             // background of the scrolling list it repainted
             // (40 circles + 3 blurred streaks) on every scroll frame.

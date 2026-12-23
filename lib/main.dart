@@ -58,7 +58,9 @@ class OnairApp extends StatefulWidget {
 }
 
 class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
-  ThemeMode mode = ThemeMode.system;
+  // Default theme = the loading screen's dark navy. A saved
+  // light/system choice in Settings still wins on restore.
+  ThemeMode mode = ThemeMode.dark;
   String accent = 'mono';
   String style = 'liquid';
   // A change made before the pref restore lands wins over it (the
@@ -120,7 +122,7 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
     if (!mounted) return;
     setState(() {
       if (!_modeTouched) {
-        mode = ThemeMode.values.asNameMap()[m] ?? ThemeMode.system;
+        mode = ThemeMode.values.asNameMap()[m] ?? ThemeMode.dark;
       }
       if (!_accentTouched) accent = accents.containsKey(a) ? a! : 'mono';
       if (!_styleTouched) style = styles.containsKey(s) ? s! : 'liquid';
@@ -158,7 +160,16 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
       // fixed rows additionally grow via fontGrow (theme.dart).
       builder: (context, child) => MediaQuery.withClampedTextScaling(
         maxScaleFactor: 1.3,
-        child: child ?? const SizedBox.shrink(),
+        // One navy gradient behind the whole Navigator: splash,
+        // login, tabs and pushed pages all share the loading
+        // screen's colour; no page paints its own background.
+        child: OnairBackground(
+          dark: mode == ThemeMode.dark ||
+              (mode == ThemeMode.system &&
+                  MediaQuery.platformBrightnessOf(context) ==
+                      Brightness.dark),
+          child: child ?? const SizedBox.shrink(),
+        ),
       ),
       theme: onairTheme(Brightness.light, accent, style),
       darkTheme: onairTheme(Brightness.dark, accent, style),
@@ -201,7 +212,7 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
 }
 
 
-/// Old-app splash: black screen, white O ring with the Onair
+/// Old-app splash: navy gradient (the app theme), white O ring
 /// wordmark under it, brief fade into the app (login or Home).
 /// Shown once per cold start, never on sign-out.
 class _SplashGate extends StatefulWidget {
@@ -237,8 +248,8 @@ class _SplashGateState extends State<_SplashGate> {
           child: AnimatedOpacity(
             opacity: _done ? 0 : 1,
             duration: const Duration(milliseconds: 450),
-            child: const ColoredBox(
-              color: Colors.black,
+            child: const OnairBackground(
+              brand: true,
               child: Center(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -289,7 +300,7 @@ class _OIcon extends CustomPainter {
   bool shouldRepaint(_OIcon old) => false;
 }
 
-/// Old-app login: black space, floating glass shapes, big white
+/// Old-app login: navy gradient space, floating glass shapes,
 /// Onair, WATCH LIVE ANYWHERE, glass card with white Google pill,
 /// "or", dark guest pill. Google runs the real native sign-in
 /// (bridge signInWithGoogle); success flips authMode to 'google'
@@ -362,7 +373,7 @@ class _LoginScreenState extends State<_LoginScreen> {
             padding:
                 const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
             decoration: BoxDecoration(
-              color: white ? Colors.white : const Color(0xFF1A1A1A),
+              color: white ? Colors.white : OnairGlass.deepSolid,
               borderRadius: BorderRadius.circular(30),
               border: Border.all(
                   color: white ? Colors.white : Colors.white24),
@@ -391,9 +402,12 @@ class _LoginScreenState extends State<_LoginScreen> {
   @override
   Widget build(BuildContext context) {
     final p = MediaQuery.paddingOf(context);
+    // No scaffold colour override: brand navy gradient, the
+    // same background as splash and the app behind it.
     return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(children: [
+      body: OnairBackground(
+          brand: true,
+          child: Stack(children: [
         const Positioned.fill(
             child: RepaintBoundary(
                 child: CustomPaint(painter: _LoginSpace()))),
@@ -501,7 +515,7 @@ class _LoginScreenState extends State<_LoginScreen> {
             ),
           ),
         ),
-      ]),
+          ])),
     );
   }
 }

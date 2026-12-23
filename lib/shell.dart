@@ -76,9 +76,9 @@ class _LoginScreenState extends State<LoginScreen> {
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
     final p = MediaQuery.paddingOf(context);
+    // No background of its own: the root navy gradient shows.
     return Scaffold(
-      body: _Background(
-        child: SafeArea(
+      body: SafeArea(
           child: SingleChildScrollView(
             physics: const BouncingScrollPhysics(),
             padding: EdgeInsets.fromLTRB(24, p.top + 48, 24, 32),
@@ -191,7 +191,6 @@ class _LoginScreenState extends State<LoginScreen> {
             ),
           ),
         ),
-      ),
     );
   }
 }
@@ -241,12 +240,12 @@ class Shell extends StatefulWidget {
   State<Shell> createState() => _ShellState();
 }
 
-/// Tab order (home.dart relies on these). Old app nav was Home,
-/// Live TV, Show, Sports, Gaming Arena, Settings — YouTube was
-/// never in the nav (Ruposh 2026-12-23, it opens from Home/
-/// Categories). 5 visible, then scroll: 0 Home, 1 Live TV, 2 Show,
+/// Tab order (home.dart relies on these). Categories is NOT in
+/// the bottom nav (its sections are already reachable from the
+/// other buttons); YouTube was never in the nav either (opens
+/// from Home). 5 visible, then scroll: 0 Home, 1 Live TV, 2 Show,
 /// 3 Sports, 4 Gaming Arena, then 5 Settings, 6 Community,
-/// 7 Categories, 8 Cast, 9 Adult, 10 Manga.
+/// 7 Cast, 8 Adult, 9 Manga.
 class _ShellState extends State<Shell> {
   int tab = 0;
   final visited = <int>{0};
@@ -266,17 +265,28 @@ class _ShellState extends State<Shell> {
         onMode: widget.onMode,
         onAccent: widget.onAccent);
     // Process-death restore: reopen on the tab the user left. A tap
-    // before the pref lands wins over the restore. Adult/Manga (9/10)
+    // before the pref lands wins over the restore. Adult/Manga (8/9)
     // are never restored: with the gate ON and no PIN, _GatedPage
     // would open straight into Adult on a cold start — those tabs
     // are entered by tap only, gate/PIN asked as usual.
+    // Saved format '2:<tab>' is current. A bare number is from
+    // before Categories left the nav (7 Categories, 8 Cast,
+    // 9 Adult, 10 Manga): map Cast 8->7, drop Categories 7 to
+    // Home, never restore the gated 9/10 — a stale 8 must not
+    // land on Adult now that 8 means Adult.
     getPref('shellTab').then((v) {
-      final int? saved = int.tryParse(v ?? '');
+      final String raw = v ?? '';
+      final bool current = raw.startsWith('2:');
+      int? saved = int.tryParse(current ? raw.substring(2) : raw);
+      if (!current && saved != null) {
+        saved = saved <= 6 ? saved : (saved == 8 ? 7 : null);
+      }
       if (!mounted || _userMoved || saved == null) return;
-      if (saved < 0 || saved > 8 || saved == tab) return; // 9/10 gated, never restored
+      if (saved < 0 || saved > 7 || saved == tab) return; // 8/9 gated, never restored
+      final int target = saved;
       setState(() {
-        tab = saved;
-        visited.add(saved);
+        tab = target;
+        visited.add(target);
       });
     }).catchError((Object e) { debugPrint('Tab pref: $e'); return null; });
     // FPS meter pref must apply at startup, not only after Settings
@@ -297,11 +307,12 @@ class _ShellState extends State<Shell> {
   }
 
   void _go(int i) {
+    if (i < 0 || i > 9) return; // stale index from a removed tab
     _userMoved = true;
     // Tapping the current tab rebuilt the whole shell (IndexedStack
     // + nav) and rewrote the pref for no change.
     if (i == tab) return;
-    setPref('shellTab', '$i');
+    setPref('shellTab', '2:$i');
     setState(() {
       tab = i;
       visited.add(i);
@@ -317,11 +328,10 @@ class _ShellState extends State<Shell> {
     3: const SportsScreen(),
     4: const GamingScreen(),
     6: const CommunityScreen(),
-    7: CategoriesScreen(onOpenTab: _go),
-    8: const CastScreen(),
-    9: _GatedPage(
+    7: const CastScreen(),
+    8: _GatedPage(
         title: 'Adult', icon: adultIcon(), page: widget.adultPage),
-    10: _GatedPage(
+    9: _GatedPage(
         title: 'Manga', icon: mangaIcon(), page: widget.mangaPage),
   };
 
@@ -361,7 +371,7 @@ class _ShellState extends State<Shell> {
     final pages = <Widget>[
       for (var i = 0; i < 5; i++) _fixedPages[i]!,
       _settings(),
-      for (var i = 6; i <= 10; i++) _fixedPages[i]!,
+      for (var i = 6; i <= 9; i++) _fixedPages[i]!,
     ];
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
@@ -374,8 +384,10 @@ class _ShellState extends State<Shell> {
         },
         child: Scaffold(
           extendBody: true,
-          body: _Background(
-            child: Stack(children: [
+          // Transparent: the root navy gradient (main.dart) is
+          // the background for every tab, same as every page.
+          backgroundColor: Colors.transparent,
+          body: Stack(children: [
               // Content is cut at the status bar, the background is not.
               ClipRect(
                 clipper: _BelowStatus(MediaQuery.paddingOf(context).top),
@@ -404,7 +416,6 @@ class _ShellState extends State<Shell> {
                     : const SizedBox(),
               ),
             ]),
-          ),
           bottomNavigationBar: _NavBar(index: tab, onTap: _go),
         ),
       ),
@@ -421,86 +432,6 @@ class _BelowStatus extends CustomClipper<Rect> {
   bool shouldReclip(_BelowStatus old) => old.top != top;
 }
 
-/// Near-black base with faint blue and violet light, like the old app.
-class _Background extends StatelessWidget {
-  const _Background({required this.child});
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = Theme.of(context).colorScheme;
-    final dark = c.brightness == Brightness.dark;
-    // Mono keeps the old navy tint; other colors tint with their accent.
-    final mono = c.primary == c.onSurface;
-    // One RepaintBoundary painter for base + all glows. Before, three
-    // nested full-screen DecoratedBox gradients sat in the same layer
-    // tree as the scrolling content and repainted with it.
-    return Stack(fit: StackFit.expand, children: [
-      RepaintBoundary(
-        child: CustomPaint(
-          painter: _GlowPainter(
-            base: c.surface,
-            // Old body: one glow top-left, one faint bottom-right;
-            // liquid adds blue/violet aurora across the TOP only.
-            // Four full-screen glows washed the whole app teal.
-            glows: [
-              (
-                const Alignment(-.8, -1),
-                mono
-                    ? const Color(0xFF6C96FF)
-                        .withValues(alpha: dark ? .20 : .14)
-                    : c.primary.withValues(alpha: dark ? .18 : .13)
-              ),
-              (
-                const Alignment(.85, -.75),
-                const Color(0xFFB884FF).withValues(alpha: dark ? .13 : .09)
-              ),
-              (
-                const Alignment(1, 1),
-                (mono ? Colors.white : c.primary)
-                    .withValues(alpha: dark ? .05 : .05)
-              ),
-            ],
-          ),
-        ),
-      ),
-      child,
-    ]);
-  }
-}
-
-class _GlowPainter extends CustomPainter {
-  const _GlowPainter({required this.base, required this.glows});
-  final Color base;
-  final List<(Alignment, Color)> glows;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    canvas.drawRect(Offset.zero & size, Paint()..color = base);
-    final radius = .85 * (size.width < size.height ? size.width : size.height);
-    for (final (at, color) in glows) {
-      final center = Offset(
-          (at.x + 1) / 2 * size.width, (at.y + 1) / 2 * size.height);
-      canvas.drawRect(
-        Offset.zero & size,
-        Paint()
-          ..shader = RadialGradient(
-                  colors: [color, color.withValues(alpha: 0)])
-              .createShader(Rect.fromCircle(center: center, radius: radius)),
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(_GlowPainter old) {
-    if (old.base != base || old.glows.length != glows.length) return true;
-    for (var i = 0; i < glows.length; i++) {
-      if (old.glows[i] != glows[i]) return true;
-    }
-    return false;
-  }
-}
-
 const _labels = [
   'Home',
   'Live TV',
@@ -509,7 +440,6 @@ const _labels = [
   'Gaming Arena',
   'Settings',
   'Community',
-  'Categories',
   'Cast',
   'Adult',
   'Manga',
@@ -522,7 +452,6 @@ final _paths = [
   gameIcon(),
   settingsIcon(),
   chatIcon(),
-  categoriesIcon(),
   castIcon(),
   adultIcon(),
   mangaIcon(),
@@ -532,7 +461,7 @@ final _paths = [
 /// toggling "I am above 18" in Settings re-gates (or unlocks) this
 /// already-visited tab immediately. The Adult page additionally needs
 /// the PIN when one is set: opening the tab directly used to bypass
-/// the PIN that only the Categories entry tile asked for.
+/// the PIN asked for elsewhere.
 class _GatedPage extends StatefulWidget {
   const _GatedPage({required this.title, required this.icon, this.page});
   final String title;
@@ -608,7 +537,7 @@ class _GatedPageState extends State<_GatedPage> {
   @override
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
-    // unlockTick too: entering the PIN elsewhere (Settings/Categories)
+    // unlockTick too: entering the PIN elsewhere (Settings)
     // changed AdultGate.open without enabled changing, and this page
     // stayed on the PIN prompt until the tab was rebuilt.
     return ListenableBuilder(

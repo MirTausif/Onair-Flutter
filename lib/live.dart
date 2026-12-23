@@ -455,116 +455,152 @@ class _LiveScreenState extends State<LiveScreen> {
             _filterCache = list;
           }
           final pad = MediaQuery.paddingOf(context);
-          return Padding(
-            padding: EdgeInsets.fromLTRB(14, pad.top + 12, 14, 0),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [
-                Expanded(
-                  child: TextField(
-                    controller: search,
-                    onChanged: (_) {
-                      // Debounced: re-filtering the whole playlist on
-                      // every keystroke was the Live tab's typing lag.
-                      _debounce?.cancel();
-                      _debounce = Timer(const Duration(milliseconds: 250),
-                          () {
-                        final next = search.text.trim().toLowerCase();
-                        if (mounted && next != _q) {
-                          setState(() {
-                            _q = next;
-                            showCategories = false;
-                          });
-                        }
-                      });
-                    },
-                    decoration: InputDecoration(
-                      hintText: 'Search channels',
-                      prefixIcon: const Icon(Icons.search),
-                      isDense: true,
+          // Full-screen scroll: search/List/Filter/refresh, the
+          // playlist dropdown and the All/Categories chips are a
+          // header sliver in the same CustomScrollView as the
+          // channels, so they scroll up with the content instead
+          // of staying fixed and blocking the top of the screen.
+          return Column(children: [
+            Expanded(
+              child: CustomScrollView(
+                cacheExtent: 600,
+                slivers: [
+                  SliverPadding(
+                    padding: EdgeInsets.fromLTRB(14, pad.top + 12, 14, 0),
+                    sliver: SliverToBoxAdapter(
+                      child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: search,
+                                  onChanged: (_) {
+                                    // Debounced: re-filtering the whole playlist on
+                                    // every keystroke was the Live tab's typing lag.
+                                    _debounce?.cancel();
+                                    _debounce = Timer(const Duration(milliseconds: 250),
+                                        () {
+                                      final next = search.text.trim().toLowerCase();
+                                      if (mounted && next != _q) {
+                                        setState(() {
+                                          _q = next;
+                                          showCategories = false;
+                                        });
+                                      }
+                                    });
+                                  },
+                                  decoration: InputDecoration(
+                                    hintText: 'Search channels',
+                                    prefixIcon: const Icon(Icons.search),
+                                    isDense: true,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              OutlinedButton(
+                                onPressed: () {
+                                  gridLayout.value = !grid;
+                                  setPref('layout', grid ? 'grid' : 'list');
+                                },
+                                child: Text(grid ? 'List' : 'Grid'),
+                              ),
+                              const SizedBox(width: 6),
+                              OutlinedButton(
+                                onPressed: () => _filter(lib),
+                                child: Text('Filter${(country==null?0:1)+(language==null?0:1)==0?'':' · ${(country==null?0:1)+(language==null?0:1)}'}'),
+                              ),
+                              const IconButton(
+                                tooltip: 'Refresh',
+                                icon: Icon(Icons.refresh),
+                                onPressed: loadLibrary,
+                              ),
+                            ]),
+                            const SizedBox(height: 8),
+                            SizedBox(
+                              width: double.infinity,
+                              child: OutlinedButton(
+                                onPressed: _playlists,
+                                child: const Row(children: [
+                                  Expanded(child: Text('Onair Playlist')),
+                                  Icon(Icons.expand_more, size: 18),
+                                ]),
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(spacing: 8, children: [
+                              ChoiceChip(
+                                label: const Text('All'),
+                                selected: !showCategories && !favOnly && category == null,
+                                onSelected: (_) => _chipTap(() {
+                                  category = null;
+                                  showCategories = favOnly = false;
+                                  javAir = onairTv = false;
+                                }),
+                              ),
+                              ChoiceChip(
+                                label: Text(category == null ? 'Categories' : catName(category!)),
+                                selected: showCategories || category != null,
+                                onSelected: (_) => _chipTap(() {
+                                  showCategories = true;
+                                  favOnly = false;
+                                  javAir = onairTv = false;
+                                }),
+                              ),
+                            ]),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              child: Text(
+                                  style: TextStyle(
+                                      fontSize: 13,
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .onSurfaceVariant),
+                                  showCategories
+                                  // Visible categories only: adult-only ones are
+                                  // hidden from the grid while the gate is OFF,
+                                  // so the raw map length overstated the count.
+                                  ? '${lib.categories.values.where((v) => ok18 || v.any((c) => !_isAdultChannel(c))).length + (ok18 && _adultChannels(lib).isNotEmpty ? 1 : 0)} categories'
+                                  : javAir
+                                      ? 'JAVair · ${javAirChannels.length} channels'
+                                      : onairTv
+                                          ? 'OnairTV · ${_onairVirtualNames.length} channels'
+                                          : '${country == null ? '' : '${countryName(country!)} · '}${fmtCount(list.length)} channels'),
+                            ),
+                          ]),
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                OutlinedButton(
-                  onPressed: () {
-                    gridLayout.value = !grid;
-                    setPref('layout', grid ? 'grid' : 'list');
-                  },
-                  child: Text(grid ? 'List' : 'Grid'),
-                ),
-                const SizedBox(width: 6),
-                OutlinedButton(
-                  onPressed: () => _filter(lib),
-                  child: Text('Filter${(country==null?0:1)+(language==null?0:1)==0?'':' · ${(country==null?0:1)+(language==null?0:1)}'}'),
-                ),
-                const IconButton(
-                  tooltip: 'Refresh',
-                  icon: Icon(Icons.refresh),
-                  onPressed: loadLibrary,
-                ),
-              ]),
-              const SizedBox(height: 8),
-              SizedBox(
-                width: double.infinity,
-                child: OutlinedButton(
-                  onPressed: _playlists,
-                  child: const Row(children: [
-                    Expanded(child: Text('Onair Playlist')),
-                    Icon(Icons.expand_more, size: 18),
-                  ]),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Wrap(spacing: 8, children: [
-                ChoiceChip(
-                  label: const Text('All'),
-                  selected: !showCategories && !favOnly && category == null,
-                  onSelected: (_) => _chipTap(() {
-                    category = null;
-                    showCategories = favOnly = false;
-                    javAir = onairTv = false;
-                  }),
-                ),
-                ChoiceChip(
-                  label: Text(category == null ? 'Categories' : catName(category!)),
-                  selected: showCategories || category != null,
-                  onSelected: (_) => _chipTap(() {
-                    showCategories = true;
-                    favOnly = false;
-                    javAir = onairTv = false;
-                  }),
-                ),
-              ]),
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Text(
-                    style: TextStyle(
-                        fontSize: 13,
-                        color: Theme.of(context)
-                            .colorScheme
-                            .onSurfaceVariant),
-                    showCategories
-                    // Visible categories only: adult-only ones are
-                    // hidden from the grid while the gate is OFF,
-                    // so the raw map length overstated the count.
-                    ? '${lib.categories.values.where((v) => ok18 || v.any((c) => !_isAdultChannel(c))).length + (ok18 && _adultChannels(lib).isNotEmpty ? 1 : 0)} categories'
-                    : javAir
-                        ? 'JAVair · ${javAirChannels.length} channels'
+                  SliverPadding(
+                    padding:
+                        EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 96),
+                    sliver: javAir && ok18
+                        ? _javAir()
                         : onairTv
-                            ? 'OnairTV · ${_onairVirtualNames.length} channels'
-                            : '${country == null ? '' : '${countryName(country!)} · '}${fmtCount(list.length)} channels'),
+                            ? _onairTv(lib)
+                            : showCategories
+                                ? _categories(lib)
+                                : _list(list),
+                  ),
+                ],
               ),
-              Expanded(
-                child: javAir && ok18
-                    ? _javAir(pad)
-                    : onairTv
-                        ? _onairTv(lib, pad)
-                        : showCategories
-                            ? _categories(lib, pad)
-                            : _list(list, pad),
+            ),
+            // Was fixed below the OnairTV list; kept reachable
+            // instead of scrolling away under the virtual rows.
+            if (onairTv && ok18 && !(javAir && ok18))
+              Padding(
+                padding: EdgeInsets.only(bottom: pad.bottom + 96),
+                child: OutlinedButton(
+                  onPressed: () {
+                    _loadJavAirLogos();
+                    setState(() {
+                      javAir = true;
+                      onairTv = false;
+                    });
+                  },
+                  child: const Text('JAVair 18+ channels'),
+                ),
               ),
-            ]),
-          );
+          ]);
         },
       );
 
@@ -815,7 +851,8 @@ class _LiveScreenState extends State<LiveScreen> {
     }
   }
 
-  Widget _onairTv(Library lib, EdgeInsets pad) {
+  /// Sliver for the Live CustomScrollView (header scrolls too).
+  Widget _onairTv(Library lib) {
     // Cached by library: 7 needles x ~16k channels re-scanned on
     // every Live rebuild (guide/favourite/scan ticks) while this
     // chip was open.
@@ -846,69 +883,50 @@ class _LiveScreenState extends State<LiveScreen> {
       for (final n in virtual)
         if (!found.any((c) => _lowerName(c).contains(n.toLowerCase()))) n
     ];
-    return Column(children: [
-      Expanded(
-        child: ListView.builder(
-          padding: EdgeInsets.only(bottom: pad.bottom + 96),
-          itemCount: found.length + missing.length,
-          itemBuilder: (_, i) {
-            if (i < found.length) {
-              final ch = found[i];
-              return Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: _Card(
-                  onTap: () => _open(found, i),
-                  child: Row(children: [
-                    _Logo(ch),
-                    const SizedBox(width: 12),
-                    Expanded(
-                        child: Text(ch.name,
-                            style: const TextStyle(
-                                fontWeight: FontWeight.w700))),
-                    const Icon(Icons.play_arrow),
-                  ]),
-                ),
-              );
-            }
-            final name = missing[i - found.length];
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: _Card(
-                onTap: () => _playVirtual(name),
-                child: Row(children: [
-                  _Logo(Channel(name, '', 'OnairTV', 'General', '')),
-                  const SizedBox(width: 12),
-                  Expanded(
-                      child: Text(name,
-                          style: const TextStyle(
-                              fontWeight: FontWeight.w700))),
-                  _virtualBusy == name
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(Icons.play_arrow),
-                ]),
-              ),
-            );
-          },
-        ),
-      ),
-      if (ok18)
-        Padding(
-          padding: EdgeInsets.only(bottom: pad.bottom + 96),
-          child: OutlinedButton(
-            onPressed: () {
-              _loadJavAirLogos();
-              setState(() {
-                javAir = true;
-                onairTv = false;
-              });
-            },
-            child: const Text('JAVair 18+ channels'),
+    return SliverList.builder(
+      itemCount: found.length + missing.length,
+      itemBuilder: (_, i) {
+        if (i < found.length) {
+          final ch = found[i];
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: _Card(
+              onTap: () => _open(found, i),
+              child: Row(children: [
+                _Logo(ch),
+                const SizedBox(width: 12),
+                Expanded(
+                    child: Text(ch.name,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w700))),
+                const Icon(Icons.play_arrow),
+              ]),
+            ),
+          );
+        }
+        final name = missing[i - found.length];
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: _Card(
+            onTap: () => _playVirtual(name),
+            child: Row(children: [
+              _Logo(Channel(name, '', 'OnairTV', 'General', '')),
+              const SizedBox(width: 12),
+              Expanded(
+                  child: Text(name,
+                      style: const TextStyle(
+                          fontWeight: FontWeight.w700))),
+              _virtualBusy == name
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.play_arrow),
+            ]),
           ),
-        ),
-    ]);
+        );
+      },
+    );
   }
 
   // JAVair MISM/MISM+/GTJ/NEOB (old app virtual channels, exact old
@@ -917,12 +935,12 @@ class _LiveScreenState extends State<LiveScreen> {
   // javQueue_<id> / javAirResume_<id>; now-playing below is the same
   // deterministic epoch schedule (javAirNow) the Adult hub shows, so
   // both surfaces agree. Until a queue exists the tap says so.
-  Widget _javAir(EdgeInsets pad) {
+  /// Sliver for the Live CustomScrollView (header scrolls too).
+  Widget _javAir() {
     final chans = [
       for (final ch in javAirChannels) (ch.id, ch.name, ch.queueKey),
     ];
-    return ListView.builder(
-      padding: EdgeInsets.only(bottom: pad.bottom + 96),
+    return SliverList.builder(
       itemCount: chans.length,
       itemBuilder: (_, i) {
         final (id, name, queueKey) = chans[i];
@@ -1040,7 +1058,8 @@ class _LiveScreenState extends State<LiveScreen> {
   List<(String, int)>? _catEntries;
   (Library, bool)? _catEntriesKey;
 
-  Widget _categories(Library lib, EdgeInsets pad) {
+  /// Sliver for the Live CustomScrollView (header scrolls too).
+  Widget _categories(Library lib) {
     // Visible count only: the tile showed the full count including
     // adult channels while the gate was OFF. Cached by library+gate:
     // counting scanned every channel on every Live rebuild.
@@ -1065,8 +1084,7 @@ class _LiveScreenState extends State<LiveScreen> {
       ];
     }
     final entries = _catEntries!;
-    return GridView.builder(
-        padding: EdgeInsets.only(bottom: pad.bottom + 96),
+    return SliverGrid.builder(
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: gridCols(context, target: 175),
           childAspectRatio: 1.35 / fontGrow(context),
@@ -1114,11 +1132,15 @@ class _LiveScreenState extends State<LiveScreen> {
       );
   }
 
-  Widget _list(List<Channel> list, EdgeInsets pad) {
-    if (list.isEmpty) return Center(child: Text(tr('Nothing found')));
-    return GridView.builder(
-      cacheExtent: 600,
-      padding: EdgeInsets.only(bottom: pad.bottom + 96),
+  /// Sliver for the Live CustomScrollView (header scrolls too).
+  Widget _list(List<Channel> list) {
+    if (list.isEmpty) {
+      return SliverFillRemaining(
+        hasScrollBody: false,
+        child: Center(child: Text(tr('Nothing found'))),
+      );
+    }
+    return SliverGrid.builder(
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: grid ? gridCols(context, target: 175) : 1,
         // 150 at normal font; grows so logo+2-line name+meta fit

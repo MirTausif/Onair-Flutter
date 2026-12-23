@@ -935,7 +935,6 @@ class _SettingsState extends State<SettingsScreen> {
     return Theme(
       data: base.copyWith(
         brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF070D1F),
         colorScheme: const ColorScheme.dark(
           surface: Color(0xFF0B1428),
           onSurface: Color(0xFFF2F5FF),
@@ -945,8 +944,8 @@ class _SettingsState extends State<SettingsScreen> {
         ),
       ),
       child: Builder(
-        builder: (context) => ColoredBox(
-          color: const Color(0xFF070D1F),
+        builder: (context) => OnairBackground(
+          brand: true,
           child: _buildSettings(context),
         ),
       ),
