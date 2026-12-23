@@ -85,6 +85,7 @@ class DownloadService : Service() {
 
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
+    private var wifiUntilMs = 0L // WifiLock has no timed acquire; cap it manually
 
     /**
      * Keeps the CPU and Wi-Fi awake so downloads continue with the
@@ -105,11 +106,18 @@ class DownloadService : Service() {
             }
         } catch (_: Throwable) {}
         try {
+            // Expired wifi lock: drop it first; the acquire below
+            // re-arms only because lockOn() was called again.
+            if (wifi?.isHeld == true && System.currentTimeMillis() > wifiUntilMs) {
+                try { wifi?.release() } catch (_: Throwable) {}
+                wifi = null
+            }
             if (wifi?.isHeld != true) {
                 val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                 if (wm != null) wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "onair:download").apply {
                     setReferenceCounted(false)
-                    acquire(6 * 60 * 60 * 1000L)
+                    acquire() // WifiLock.acquire() takes no timeout (unlike WakeLock)
+                    wifiUntilMs = System.currentTimeMillis() + 6 * 60 * 60 * 1000L
                 }
             }
         } catch (_: Throwable) {}
@@ -118,7 +126,7 @@ class DownloadService : Service() {
     private fun lockOff() {
         try { wake?.let { if (it.isHeld) it.release() } } catch (_: Throwable) {}
         try { wifi?.let { if (it.isHeld) it.release() } } catch (_: Throwable) {}
-        wake = null; wifi = null
+        wake = null; wifi = null; wifiUntilMs = 0L
     }
 
     private fun build(): Notification {

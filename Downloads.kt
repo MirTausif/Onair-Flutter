@@ -130,7 +130,7 @@ class DlItem(val id: Long) {
             i.url = o.optString("url")
             // Re-filter on restore, same as add(): a tampered name/
             // subDir must not traverse out of Download/ in publish().
-            i.name = o.optString("name").replace(Regex("[\\/:*?\"<>|\p{Cntrl}]"), "_").trim().trim('.').take(100).ifBlank { "video" }
+            i.name = o.optString("name").replace(Regex("[\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.').take(100).ifBlank { "video" }
             // Re-filter on restore, same as add(): a tampered ext
             // must not traverse out of Download/ in publish().
             i.ext = o.optString("ext", "mp4").filter { it.isLetterOrDigit() }.lowercase().take(10).ifBlank { "mp4" }
@@ -140,7 +140,7 @@ class DlItem(val id: Long) {
             i.ua = o.optString("ua").take(512)
             i.parts = o.optInt("parts", 8).coerceIn(1, 32); i.limitBps = o.optLong("limit", 0L).coerceAtLeast(0L)
             i.wifiOnly = o.optBoolean("wifi"); i.retry = o.optBoolean("retry", true)
-            i.subDir = o.optString("sub", "Onair").replace(Regex("[\\/:*?\"<>|\p{Cntrl}]"), "_").trim().trim('.').take(100).ifBlank { "Onair" }; i.hls = o.optBoolean("hls"); i.hlsPick = o.optString("pick").take(8192); i.incog = o.optBoolean("inc")
+            i.subDir = o.optString("sub", "Onair").replace(Regex("[\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.').take(100).ifBlank { "Onair" }; i.hls = o.optBoolean("hls"); i.hlsPick = o.optString("pick").take(8192); i.incog = o.optBoolean("inc")
             i.created = o.optLong("created"); i.finishedAt = o.optLong("fin")
             i.state = try { DlState.valueOf(o.optString("state")) } catch (_: Throwable) { DlState.PAUSED }
             i.total = o.optLong("total", -1L).coerceAtLeast(-1L); i.doneBytes.set(o.optLong("done").coerceAtLeast(0L))
@@ -1581,7 +1581,7 @@ object Downloads {
     private fun freeBytes(f: File): Long = try { StatFs(f.path).availableBytes } catch (_: Throwable) { Long.MAX_VALUE }
 
     private fun safe(s: String): String =
-        s.replace(Regex("[\\/:*?\"<>|\p{Cntrl}]"), "_").trim().trim('.').take(100)
+        s.replace(Regex("[\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.').take(100)
 
     private fun httpErr(code: Int) = DlException(
         when (code) {
