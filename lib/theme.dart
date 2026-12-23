@@ -195,7 +195,7 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
       borderRadius: BorderRadius.circular(radius),
       borderSide: BorderSide(color: color, width: width));
   final button = ButtonStyle(
-    shape: const WidgetStatePropertyAll(pill),
+    shape: WidgetStatePropertyAll(pill),
     side: WidgetStatePropertyAll(BorderSide(color: edge, width: width)),
     elevation: WidgetStatePropertyAll(raised),
   );
