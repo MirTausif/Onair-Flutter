@@ -755,6 +755,16 @@ class InlineVideoView(
         root.addView(texture, FrameLayout.LayoutParams(-1, -1))
         val url = params["url"] as? String ?: ""
         val referer = params["referer"] as? String ?: ""
+        // Per-stream headers from the resolver (UA/Cookie): the
+        // scoped factory host-scopes credentials and drops junk,
+        // same as the fullscreen player. Without this the mini
+        // player fetched bare and gated CDNs answered 403.
+        val extraHeaders = (params["headers"] as? Map<*, *>)
+            ?.entries?.mapNotNull { (k, v) ->
+                val name = k as? String ?: return@mapNotNull null
+                val value = v as? String ?: return@mapNotNull null
+                name to value
+            }?.toMap() ?: emptyMap()
         val muted = params["muted"] as? Boolean ?: true
         val loop = params["loop"] as? Boolean ?: true
         if (url.startsWith("http://") || url.startsWith("https://")) {
@@ -770,8 +780,8 @@ class InlineVideoView(
                 "Mozilla/5.0 (Linux; Android 13; RMX3363) " +
                     "AppleWebKit/537.36 (KHTML, like Gecko) " +
                     "Chrome/124.0 Mobile Safari/537.36",
-                if (cleanReferer != null) mapOf("Referer" to cleanReferer)
-                else emptyMap(),
+                (if (cleanReferer != null) mapOf("Referer" to cleanReferer)
+                else emptyMap()) + extraHeaders,
                 setOfNotNull(ScopedHttpDataSourceFactory.hostOf(url),
                     ScopedHttpDataSourceFactory.hostOf(cleanReferer)))
             val p = ExoPlayer.Builder(context)

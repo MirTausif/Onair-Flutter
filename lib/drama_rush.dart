@@ -983,15 +983,22 @@ Future<List<YtStream>> _dramaStreamsFor(String id,
 }
 
 Future<List<YtStream>> _dramaStreamsForInner(String id) async {
-  try {
-    final list = await extractYouTubeStreams(id)
+  // Main extractor and extra InnerTube clients race in parallel:
+  // sequential tries stacked 20 s + 12 s before the alt-upload
+  // search even started, so a bot-walled title spun ~a minute
+  // then dead-ended. Main wins when it answers (HLS ladder);
+  // extra clients are already done by then when it does not.
+  final results = await Future.wait([
+    extractYouTubeStreams(id)
         .timeout(const Duration(seconds: 20),
-            onTimeout: () => const <YtStream>[]);
-    if (list.isNotEmpty) return list;
-  } catch (_) {
-    // Fall through to the extra clients.
-  }
-  return _dramaExtraStreams(id);
+            onTimeout: () => const <YtStream>[])
+        .catchError((Object _) => const <YtStream>[]),
+    _dramaExtraStreams(id)
+        .timeout(const Duration(seconds: 16),
+            onTimeout: () => const <YtStream>[])
+        .catchError((Object _) => const <YtStream>[]),
+  ]);
+  return results[0].isNotEmpty ? results[0] : results[1];
 }
 
 Set<String> _dramaTokens(String text) => text
@@ -1226,10 +1233,15 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
     // Bounded overall so the spinner still ends honestly.
     final watch = Stopwatch()..start();
     var list = const <YtStream>[];
+    // Alt-upload search runs beside the first extraction, not
+    // after it fails: its 14 s page fetches were pure dead time
+    // in the failure path.
+    final altIdsFuture = _dramaAltIds(widget.item)
+        .catchError((Object _) => const <String>[]);
     try {
       list = await _dramaStreamsFor(widget.item.id);
       if (list.isEmpty && watch.elapsed < const Duration(seconds: 40)) {
-        for (final altId in await _dramaAltIds(widget.item)) {
+        for (final altId in await altIdsFuture) {
           if (gen != _loadGen || !mounted) return;
           final remaining = 55 - watch.elapsed.inSeconds;
           if (remaining < 8) break;
@@ -1505,6 +1517,11 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
                 .map((e) => e.value)
                 .firstOrNull ??
             '',
+        // Worker-supplied UA/Cookie for this stream: dropping
+        // them played the URL bare and the CDN answered 403
+        // while fullscreen (bridge headers) played it.
+        if (stream.headers != null && stream.headers!.isNotEmpty)
+          'headers': stream.headers,
         'muted': false,
         'loop': false,
       },
@@ -1740,7 +1757,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
         },
         child: Container(
           height: 44,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 6),
           decoration: BoxDecoration(
             gradient: active ? _playGrad : null,
             color: active ? null : Colors.black.withValues(alpha: .45),
@@ -1748,16 +1765,20 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
             border: Border.all(color: Colors.white24),
           ),
           child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-            Icon(icon, color: Colors.white, size: 17),
-            const SizedBox(width: 6),
+            Icon(icon, color: Colors.white, size: 15),
+            const SizedBox(width: 4),
+            // FittedBox, not ellipsis: Enhance/Quality/Ratio were
+            // clipped mid-word at the phone's font scale.
             Flexible(
-              child: Text(label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600)),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(label,
+                    maxLines: 1,
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600)),
+              ),
             ),
           ]),
         ),

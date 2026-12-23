@@ -77,8 +77,10 @@ class ShowSource {
     required this.meta,
     required this.langs,
     this.adult = false,
-  })  : normTitle = showNorm(title),
-        key = showCleanKey(title);
+    String? normTitle,
+    String? key,
+  })  : normTitle = normTitle ?? showNorm(title),
+        key = key ?? showCleanKey(title);
   final String site;
   final String title;
   final String year;
@@ -100,6 +102,15 @@ class ShowSource {
   /// platformItems scans every source, re-normalising meta per tap
   /// over ~86k rows was the chip-tap lag.
   late final String normMeta = showNorm(meta);
+
+  /// Poster verdict cached once: browse() re-ran badPoster (Uri
+  /// parse + regex) for every one of ~87k rows on every chip scan.
+  late final bool posterOk = !badPoster(poster);
+
+  /// Lowercase browse haystack cached once: browse(word:) rebuilt
+  /// and lowercased this string per row per scan (Genres chip =
+  /// 10 word scans, ~285k row visits, in one build frame).
+  late final String browseHay = '$meta $langs $title'.toLowerCase();
 
   String get siteName => showSites[site]?.name ?? site;
   String get origin => showSites[site]?.origin ?? '';
@@ -173,6 +184,14 @@ class StreamOption {
   // ONLY set from probeStreamUrl evidence.
   int status = -1;
   bool get isDirect => isDirectStreamUrl(url);
+
+  /// Playable in the mini/fullscreen player: a watch stream, or a
+  /// download row whose URL is itself the direct file (MLBD FSL
+  /// CDN, pixeldrain api, mp4/mkv). hasStream/note/auto-next used
+  /// !isDownload alone, so an FSL-only MLBD title read "download
+  /// pack only" and Play Now auto-nexted away from a file that
+  /// would have streamed (screenshot 23:5x).
+  bool get isPlayable => !isDownload || isDirect;
 
   /// Not a direct file: an embed/landing page (Vidara/LuluVid/
   /// FileMoon /e/…), an episode/watch page, or an unknown-shape
@@ -694,6 +713,10 @@ List<List<Object?>> parseMlcat(String js) {
       '',
       _s(at(9, r)),
       adultRow ? 1 : 0, // adult flag (col 12)
+      // Cols 13/14: norm/key here in the isolate, not 87k regex
+      // runs on the UI thread in _sourceFromRow after load.
+      showNorm(title),
+      showCleanKey(title),
     ]);
   }
   return out;
@@ -794,6 +817,8 @@ List<List<Object?>> parseSiteCat(List<String> args) {
       meta,
       metaParts.length > 8 ? metaParts[8] : '',
       adultFlag ? 1 : 0,
+      showNorm(title), // col 13, see parseMlcat
+      showCleanKey(title), // col 14
     ]);
   }
   return out;
@@ -813,6 +838,8 @@ ShowSource _sourceFromRow(List<Object?> r) => ShowSource(
       meta: _s(r[10]),
       langs: _s(r[11]),
       adult: r.length > 12 && _i(r[12]) == 1,
+      normTitle: r.length > 13 ? _s(r[13]) : null,
+      key: r.length > 14 ? _s(r[14]) : null,
     );
 
 /// Deepto Play titles from old build-91 OTT_CAT (121 rows:
@@ -1776,6 +1803,31 @@ bool _isBdTagged(ShowSource s) =>
 // Catalogue
 // ---------------------------------------------------------------------------
 
+/// hay.replaceAll(' ', '').contains(word) without allocating the
+/// flattened string per row. A word containing a space can never
+/// match the flattened haystack, exactly as before.
+bool _containsFlat(String hay, String word) {
+  if (word.isEmpty || word.contains(' ')) return false;
+  var from = 0;
+  while (true) {
+    final i = hay.indexOf(word[0], from);
+    if (i < 0) return false;
+    from = i + 1;
+    var h = i, w = 0;
+    while (w < word.length && h < hay.length) {
+      final c = hay.codeUnitAt(h);
+      if (c == 0x20) {
+        h++;
+        continue;
+      }
+      if (c != word.codeUnitAt(w)) break;
+      h++;
+      w++;
+    }
+    if (w == word.length) return true;
+  }
+}
+
 class ShowCatalogue {
   ShowCatalogue(List<ShowSource> all, this.counts)
       : sources = [for (final s in all) if (!s.adult) s],
@@ -1812,6 +1864,8 @@ class ShowCatalogue {
     // sources; keeping them through memory pressure defeated the shed.
     _browseCache.clear();
     _platformCache.clear();
+    _searchCache.clear();
+    _animePerSite = null;
   }
 
   static Future<ShowCatalogue>? _loading;
@@ -1852,7 +1906,19 @@ class ShowCatalogue {
     final sources = <ShowSource>[];
     for (var i = 0; i < jobs.length; i++) {
       counts[names[i]] = jobs[i].length;
-      sources.addAll(jobs[i].map(_sourceFromRow));
+      // Chunked: converting ~87k rows in one synchronous loop
+      // froze the UI right as the catalogue landed. Yield a frame
+      // between slices; order is unchanged.
+      final rows = jobs[i];
+      for (var at = 0; at < rows.length; at += 8000) {
+        final end = at + 8000 > rows.length ? rows.length : at + 8000;
+        for (var r = at; r < end; r++) {
+          sources.add(_sourceFromRow(rows[r]));
+        }
+        if (end < rows.length) {
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
     }
     final deepto = deeptoSources();
     counts['deeptoplay'] = deepto.length;
@@ -2055,11 +2121,32 @@ class ShowCatalogue {
     );
   }
 
+  /// Repeat-query cache (24-entry LRU): search() scans all ~87k
+  /// sources synchronously on the UI thread, and the same query
+  /// recurs (backspace, continue row, detail similar row).
+  final Map<String, List<ShowItem>> _searchCache = {};
+
   /// Instant catalogue search: every word must match, exact/starts-with
   /// first, duplicate cards from different sources merged into one item
   /// whose Source list keeps every site.
+
   List<ShowItem> search(String query, {int limit = 60}) {
     if (limit <= 0) return const []; // take(-1) throws RangeError
+    final cacheKey = '$limit|$query';
+    final hit = _searchCache.remove(cacheKey);
+    if (hit != null) {
+      _searchCache[cacheKey] = hit; // LRU refresh
+      return List.of(hit); // caller may hold/mutate its own list
+    }
+    final out = _searchUncached(query, limit: limit);
+    _searchCache[cacheKey] = out;
+    if (_searchCache.length > 24) {
+      _searchCache.remove(_searchCache.keys.first);
+    }
+    return List.of(out);
+  }
+
+  List<ShowItem> _searchUncached(String query, {int limit = 60}) {
     // A pasted mega-query made every-word matching scan 86k titles
     // once per word; cap length/words and dedupe repeated words.
     final capped = query.runes.length > 240
@@ -2190,6 +2277,29 @@ class ShowCatalogue {
   /// [filter] matches type, site, or a meta genre/lang word.
   final Map<String, List<ShowItem>> _browseCache = {};
 
+  /// Cached per-site anime lists for browseAnime (see there);
+  /// dropped by shedMemory.
+  Map<String, List<ShowSource>>? _animePerSite;
+
+  int _warmAt = 0;
+
+  /// Build posterOk/browseHay for the next [slice] rows; returns
+  /// true when every row is warm. First word-browse otherwise
+  /// builds both for up to ~86k rows in one synchronous scan
+  /// (measured 2.8 s for a full scan in a desktop debug harness;
+  /// the old code paid that on EVERY scan). Callers drive this
+  /// from idle slices so no single frame pays it all.
+  bool warmRowCaches([int slice = 2000]) {
+    final end =
+        _warmAt + slice > sources.length ? sources.length : _warmAt + slice;
+    for (var i = _warmAt; i < end; i++) {
+      sources[i].posterOk;
+      sources[i].browseHay;
+    }
+    _warmAt = end;
+    return _warmAt >= sources.length;
+  }
+
   /// platformItems results (key name|adult|limit), 8-entry LRU:
   /// every platform tap re-scanned the whole pool + sourcesFor per
   /// tagged group on the UI thread, including back-and-forth taps.
@@ -2209,13 +2319,12 @@ class ShowCatalogue {
     final out = <ShowItem>[];
     var skipped = 0;
     for (final s in sources) {
-      if (badPoster(s.poster) || !s.hasVideo) continue;
+      if (!s.posterOk || !s.hasVideo) continue;
       if (type.isNotEmpty && s.type != type) continue;
       if (site.isNotEmpty && s.site != site) continue;
       if (word.isNotEmpty) {
-        final hay = '${s.meta} ${s.langs} ${s.title}'.toLowerCase();
-        if (!hay.contains(word) &&
-            !hay.replaceAll(' ', '').contains(word)) {
+        final hay = s.browseHay;
+        if (!hay.contains(word) && !_containsFlat(hay, word)) {
           continue;
         }
       }
@@ -2256,14 +2365,22 @@ class ShowCatalogue {
       'anix', 'aniwatch', 'animesuge', 'animelok', 'animedekho',
       'toonworld', 'movielinkbd',
     ];
-    final perSite = <String, List<ShowSource>>{
-      for (final site in order) site: <ShowSource>[],
-    };
-    for (final s in sources) {
-      if (badPoster(s.poster) || !s.hasVideo) continue;
-      if (!s.isAnime) continue;
-      if (type.isNotEmpty && s.type != type) continue;
-      perSite[s.site]?.add(s);
+    // Per-site anime lists built once, not per call: the Anime
+    // chip calls browseAnime 6x (skip/type variants) and each call
+    // re-scanned all ~87k sources and re-allocated ~22k-entry
+    // lists in the same build frame. Type filter applies while
+    // walking the cached lists below.
+    var perSite = _animePerSite;
+    if (perSite == null) {
+      perSite = <String, List<ShowSource>>{
+        for (final site in order) site: <ShowSource>[],
+      };
+      for (final s in sources) {
+        if (!s.posterOk || !s.hasVideo) continue;
+        if (!s.isAnime) continue;
+        perSite[s.site]?.add(s);
+      }
+      _animePerSite = perSite;
     }
     final seen = <String>{};
     final out = <ShowItem>[];
@@ -2278,6 +2395,7 @@ class ShowCatalogue {
           final s = list[at[site]!];
           at[site] = at[site]! + 1;
           progressed = true;
+          if (type.isNotEmpty && s.type != type) continue;
           final gk = '${s.key}|${s.type}|${s.season}';
           if (!seen.add(gk)) continue;
           if (skipped < skip) {
@@ -2513,7 +2631,7 @@ int qualityRank(int q) {
 List<StreamOption> sortOptions(List<StreamOption> list) {
   final out = List<StreamOption>.of(list);
   out.sort((a, b) {
-    if (a.isDownload != b.isDownload) return a.isDownload ? 1 : -1;
+    if (a.isPlayable != b.isPlayable) return a.isPlayable ? -1 : 1;
     if (a.isDirect != b.isDirect) return a.isDirect ? -1 : 1;
     final q = qualityRank(a.quality).compareTo(qualityRank(b.quality));
     if (q != 0) return q;
@@ -4286,7 +4404,7 @@ Future<List<StreamOption>> resolveDownloadOptions(
   final packs = <StreamOption>[];
   final perQuality = <int, int>{};
   for (final o in sortOptions(options)) {
-    if (!o.isDownload) continue;
+    if (!o.isDownload || o.isDirect) continue;
     // Up to 2 servers per quality: a dead 1080p host must not
     // crowd out its same-quality backup.
     if ((perQuality[o.quality] ?? 0) >= 2) continue;
@@ -4329,7 +4447,7 @@ class ResolveOutcome {
   final List<StreamOption> options;
   final String note;
   final int episodeTotal;
-  bool get hasStream => options.any((o) => !o.isDownload);
+  bool get hasStream => options.any((o) => o.isPlayable);
 }
 
 /// Site search patterns from old index.html TB_SITES, used only when
@@ -4539,11 +4657,16 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   // search fallback / UI auto-next source — landing HTML never
   // plays (Hope ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED).
   var droppedLanding = false;
-  if (spec.any((o) => !o.isDownload) && s.site != 'movibd') {
+  // MLBD excluded: its spec file may be the 720p FSL while the
+  // pack chain holds 1080p — the page/host resolve below is the
+  // primary-quality route and must still run in the background.
+  if (spec.any((o) => o.isPlayable) &&
+      s.site != 'movibd' &&
+      s.site != 'movielinkbd') {
     final before = spec.length;
     spec = await resolveLandingOptions(spec);
     droppedLanding = spec.length < before;
-    if (spec.any((o) => !o.isDownload)) {
+    if (spec.any((o) => o.isPlayable)) {
       return ResolveOutcome(spec,
           episodeTotal: episodeCount(s, season: effSeason));
     }
@@ -4564,7 +4687,8 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   // ToonWorld): start extracting their direct file now, in
   // parallel with the title-page fetch, instead of after it.
   final specDlFuture =
-      spec.any((o) => o.isDownload) && !spec.any((o) => !o.isDownload)
+      spec.any((o) => o.isDownload && !o.isDirect) &&
+          !spec.any((o) => o.isPlayable)
           ? resolveDownloadOptions(spec, s)
               .catchError((Object _) => const <StreamOption>[])
           : null;
@@ -4667,7 +4791,7 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
       // search rows, or that backup could never play.
       (allowSearchFallback || isSearchPage) &&
       (spec.isEmpty || droppedLanding) &&
-      !spec.any((o) => !o.isDownload)) {
+      !spec.any((o) => o.isPlayable)) {
     // Title page gone/blocked/empty, or every catalogue embed failed
     // to resolve to a file: old search pattern, exact title only.
     // Skipped when a spec pack already exists and nothing was
@@ -4744,7 +4868,7 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   // mlRace), and for any site left with no watch stream. Site up
   // => video must come; "download pack only" is the last resort,
   // not the answer while a host page holds a playable file.
-  final hadStream = merged.any((o) => !o.isDownload);
+  final hadStream = merged.any((o) => o.isPlayable);
   var usedDownloadHost = false;
   if (within(24) &&
       merged.any((o) => o.isDownload) &&
@@ -4764,14 +4888,14 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
       final byUrl = <String, StreamOption>{};
       for (final o in merged) {
         final prev = byUrl[o.url];
-        if (prev == null || (prev.isDownload && !o.isDownload)) {
+        if (prev == null || (!prev.isPlayable && o.isPlayable)) {
           byUrl[o.url] = o;
         }
       }
       merged = sortOptions(byUrl.values.toList());
     }
   }
-  if (specDlFuture != null && !merged.any((o) => !o.isDownload)) {
+  if (specDlFuture != null && !merged.any((o) => o.isPlayable)) {
     final specStreams = await specDlFuture.timeout(
         const Duration(seconds: 6),
         onTimeout: () => const <StreamOption>[]);
@@ -4813,7 +4937,7 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
                 ? tr('No direct stream found on Deepto Play (may be VIP/login). Open it from Where to watch.')
                 : tr('No server for Ep {ep} on the {name} page.').replaceAll('{ep}', '$episode').replaceAll('{name}', s.siteName))
             : fetchErrorNote(outcome.error, s.siteName);
-  } else if (!merged.any((o) => !o.isDownload)) {
+  } else if (!merged.any((o) => o.isPlayable)) {
     note = outcome.ok
         ? tr('Only a download pack was found on {name}, no direct stream.').replaceAll('{name}', s.siteName)
         : tr('{note} A download pack is available.').replaceAll('{note}', fetchErrorNote(outcome.error, s.siteName));
@@ -5529,7 +5653,11 @@ Future<String> askShowAi(List<Map<String, String>> messages,
               '18+ JAV AI section and offer a normal movie/series/'
               'anime instead. Recommend only titles from verifiedTitles '
               'when suggesting something to watch in Onair; never '
-              'invent a title. Answer briefly in $language.',
+              'invent a title. Personality: sleep-deprived best friend, '
+              'dark/dry Instagram-comment humour, one-two line punchline '
+              'then the helpful answer, never repeat a joke, jokes OFF '
+              'when user is upset or has an app problem. Answer in '
+              '$language only.',
     })));
     final res = await req.close().timeout(const Duration(seconds: 35));
     final buf = StringBuffer();

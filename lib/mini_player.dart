@@ -19,6 +19,7 @@ class MiniVariant {
     this.referer = '',
     this.status,
     this.uncensored = false,
+    this.headers = const <String, String>{},
   });
   final String url;
   final String label;
@@ -30,6 +31,9 @@ class MiniVariant {
   // Null (Show) = no dot claimed.
   final int? status;
   final bool uncensored;
+  // Per-stream headers (UA/Cookie the resolver proved with);
+  // native scopes credentials to the stream/referer hosts.
+  final Map<String, String> headers;
 }
 
 /// Old watch page: small player on top, detail/about and the
@@ -118,11 +122,42 @@ class _MiniWatchState extends State<MiniWatchScreen>
     super.dispose();
   }
 
+  // Landing/embed HTML must never reach ExoPlayer (parse error,
+  // then every server "fails" in turn): adult embed-only rows and
+  // unresolved Show embeds slipped in here while the fullscreen
+  // bridge gate dropped them, so mini played nothing and expand
+  // did nothing. Direct media (extension / googlevideo / FSL-CDN
+  // shapes) always passes; known embed hosts and /e|embed|player|
+  // watch/ pages drop, the next real server plays instead.
+  static bool _isLanding(String url) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null || uri.host.isEmpty) return true;
+    final path = uri.path.toLowerCase();
+    if (RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts)$').hasMatch(path) ||
+        path.contains('/videoplayback') ||
+        path.endsWith('/get_video') ||
+        (uri.host.toLowerCase() == 'cdn.fnckcdn.com' &&
+            path.startsWith('/d/')) ||
+        path.startsWith('/api/file/')) {
+      return false;
+    }
+    if (RegExp(
+            r'(^|\.)(vidara\.|luluvid\.|lulustream\.|filemoon\.|morencius\.com|vidhide|streamwish\.|cloudwish\.|turbovidhls\.com|turbocloud\.|vidmoly\.|abyss\.|strmup\.cc|listeamed\.net|mixdrop\.|dood|myvidplay\.com|streamtape\.|voe\.|earnvid\.|surrit\.|fc2stream\.tv|javhdz\.today|supremejav\.com|evsishere\.xyz|playmogo\.com|ds2play\.|sexjavhd\.online|videplay\.us|javplayers\.com|dooplayer\.com|vsembed\.|findjav\.com|javside\.|emturbovid\.|emturbovip\.com|playmate\.to|mxdrop\.to|streamsb\.|sbplay\.|goload\.|fembed\.|streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|megaplay\.buzz|rabbitstream\.net|dokicloud\.one|vidcloud\.|javclan\.com|javship\.tv)')
+        .hasMatch(uri.host.toLowerCase())) {
+      return true;
+    }
+    return RegExp(r'/(e|embed|player|watch)/[a-z0-9._~%/-]+$')
+            .hasMatch(path) ||
+        path.contains('/embed-') ||
+        RegExp(r'\.(html?|php|aspx|jsp)$').hasMatch(path);
+  }
+
   List<MiniVariant> _dedupe(List<MiniVariant> list) {
     final seen = <String>{};
     return <MiniVariant>[
       for (final v in list)
-        if (v.url.startsWith('http') && seen.add(v.url)) v,
+        if (v.url.startsWith('http') && !_isLanding(v.url) && seen.add(v.url))
+          v,
     ];
   }
 
@@ -447,6 +482,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                     creationParams: <String, dynamic>{
                       'url': cur.url,
                       'referer': cur.referer,
+                      if (cur.headers.isNotEmpty) 'headers': cur.headers,
                       'muted': false,
                       'loop': false,
                     },

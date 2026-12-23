@@ -1058,6 +1058,20 @@ class _MarqueeRowState extends State<MarqueeRow>
 
   void _tick() {
     if (!_ctl.hasClients || widget.itemCount == 0) return;
+    // Offscreen marquee (scrolled past / below the fold) must not
+    // jumpTo every frame: two Show platform rows plus studio rows
+    // elsewhere kept layout+paint scheduling alive while the user
+    // was reading rows far below. Position resumes on return
+    // because _last still advances below.
+    final box = context.findRenderObject();
+    if (box is RenderBox && box.hasSize) {
+      final dy = box.localToGlobal(Offset.zero).dy;
+      final screenH = MediaQuery.sizeOf(context).height;
+      if (dy > screenH || dy + box.size.height < 0) {
+        _last = _anim.lastElapsedDuration ?? _last;
+        return;
+      }
+    }
     final Duration now = _anim.lastElapsedDuration ?? Duration.zero;
     final double dt =
         (now - _last).inMicroseconds / Duration.microsecondsPerSecond;
@@ -1105,9 +1119,11 @@ class _MarqueeRowState extends State<MarqueeRow>
           scrollDirection: Axis.horizontal,
           padding: widget.padding,
           itemCount: widget.itemCount * 2,
-          itemBuilder: (BuildContext c, int i) => SizedBox(
-            width: widget.itemWidth,
-            child: widget.itemBuilder(c, i % widget.itemCount),
+          itemBuilder: (BuildContext c, int i) => RepaintBoundary(
+            child: SizedBox(
+              width: widget.itemWidth,
+              child: widget.itemBuilder(c, i % widget.itemCount),
+            ),
           ),
         ),
       ),

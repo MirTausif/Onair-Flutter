@@ -24,7 +24,13 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'adult_fetch.dart';
 import 'show.dart' show ShowDetail;
 import 'show_fetch.dart'
-    show ShowCatalogue, ShowItem, badPoster, showNorm, tmdbViaWorker;
+    show
+        ShowCatalogue,
+        ShowItem,
+        badPoster,
+        isLandingEmbedUrl,
+        showNorm,
+        tmdbViaWorker;
 import 'jav_hub_assets.dart';
 import 'i18n.dart' show tr;
 import 'bridge.dart';
@@ -475,7 +481,12 @@ class _ExactLogoImageState extends State<_ExactLogoImage> {
     return out;
   }
 
+  // width/height infinity: without them SvgPicture sized to its
+  // intrinsic viewBox and floated small inside the tile instead
+  // of filling it (Blacked/Tushy/Pure Taboo letter/small tiles).
   Widget _svg(String svg) => SvgPicture.string(_svgInk(svg),
+      width: double.infinity,
+      height: double.infinity,
       fit: BoxFit.contain,
       alignment: Alignment.center,
       placeholderBuilder: (BuildContext c) => widget.fallback(),
@@ -1126,6 +1137,30 @@ Widget _grid(BuildContext context, List<JavItem> items,
   );
 }
 
+/// Lazy sliver twin of [_grid] for the JAV hub CustomScrollView:
+/// header scrolls away with the page, cards still build lazily.
+Widget _gridSliver(BuildContext context, List<JavItem> items,
+    {bool wide = false}) {
+  final List<JavItem> shown = items
+      .where((JavItem it) =>
+          it.code.isNotEmpty || _cardTitle(it).isNotEmpty)
+      .toList();
+  return SliverPadding(
+    padding: const EdgeInsets.all(10),
+    sliver: SliverGrid.builder(
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: wide ? 2 : gridCols(context, target: 170),
+        crossAxisSpacing: 10,
+        mainAxisSpacing: 12,
+        childAspectRatio: wide ? 1.02 : 0.62,
+      ),
+      itemCount: shown.length,
+      itemBuilder: (BuildContext context, int i) =>
+          RepaintBoundary(child: JavCard(item: shown[i])),
+    ),
+  );
+}
+
 
 /// Old Adult hub tile icon: verbatim AD_BX SVG path (24x24) drawn
 /// white on the old gradient. Parser covers M/L/H/V/C/Q/Z + the
@@ -1545,8 +1580,13 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       backgroundColor: const Color(0xFF0B0410),
       body: DefaultTextStyle.merge(
         style: const TextStyle(color: Color(0xFFF4EEFA)),
-        child: Column(
-        children: <Widget>[
+        // Whole hub scrolls up entirely: banner/search/AI/Verify
+        // are slivers, nothing pinned over content (Ruposh video
+        // 2026-12-24 00:00).
+        child: CustomScrollView(
+        slivers: <Widget>[
+          SliverToBoxAdapter(
+            child: Column(children: <Widget>[
           // Old .jh-top: cherry/moon/pagoda banner, back circle,
           // JAV wordmark + bell/gear, search pill over the art.
           Container(
@@ -1572,14 +1612,15 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
+                  // One bar like old .jh-bar (height 23, wordmark
+                  // 22.5): back + small wordmark + bell/gear in a
+                  // single row, not two tall rows (Ruposh 23:59:
+                  // wordmark/banner still much bigger than old).
                   Row(children: <Widget>[
                     _jhCircle(Icons.chevron_left,
                         () => Navigator.of(context).maybePop()),
-                    const Spacer(),
-                  ]),
-                  const SizedBox(height: 14),
-                  Row(children: <Widget>[
-                    Image.memory(base64Decode(javLogoB64), height: 22),
+                    const SizedBox(width: 8),
+                    Image.memory(base64Decode(javLogoB64), height: 19),
                     const Spacer(),
                     _jhCircle(Icons.notifications_none, () {
                       // Bell = newest JAV (old hub Latest): clear any
@@ -1597,7 +1638,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     _jhCircle(Icons.settings_outlined,
                         () => _openAdultSettings(context)),
                   ]),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 12),
                 TextField(
                   controller: _search,
                   decoration: InputDecoration(
@@ -1796,55 +1837,53 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                 );
               }).toList(),
             ),
-          Expanded(
-            child: !cat.loaded && cat.error.isEmpty
-                ? const Center(child: CircularProgressIndicator())
-                : _query.isNotEmpty && items.isEmpty && _live.isEmpty
-                    ? Center(
-                        child: _liveBusy || !_liveDone
-                            ? const Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  CircularProgressIndicator(),
-                                  SizedBox(height: 12),
-                                  Text('Checking…'),
-                                ],
-                              )
-                            : Text(tr('Not found') + ': "$_query"'))
-                    : _query.isNotEmpty
-                        ? Column(
+            ])),
+          if (!cat.loaded && cat.error.isEmpty)
+            const SliverFillRemaining(
+                hasScrollBody: false,
+                child: Center(child: CircularProgressIndicator()))
+          else if (_query.isNotEmpty && items.isEmpty && _live.isEmpty)
+            SliverFillRemaining(
+                hasScrollBody: false,
+                child: Center(
+                    child: _liveBusy || !_liveDone
+                        ? const Column(
+                            mainAxisSize: MainAxisSize.min,
                             children: <Widget>[
-                              Expanded(
-                                  child: _grid(
-                                      context,
-                                      _live.isEmpty
-                                          ? items
-                                          : <JavItem>[
-                                              ...items,
-                                              ..._live
-                                            ])),
-                              if (!_liveMoreEnd && !_liveBusy)
-                                TextButton(
-                                    onPressed: () =>
-                                        _runLive(more: true),
-                                    child: const Text('Load more')),
+                              CircularProgressIndicator(),
+                              SizedBox(height: 12),
+                              Text('Checking…'),
                             ],
                           )
-                        : ListView(children: <Widget>[
-                            _hubRow(context, tr('Studios'), tr('See All'),
-                                () => _push(const JavStudiosScreen()),
-                                _studioTiles(context)),
-                            _hubRow(context, tr('Actresses'), tr('See All'),
-                                () => _push(const ActressesScreen()),
-                                _actressTiles(context)),
-                            _hubRow(context, tr('Shorts'), 'VIEW ALL',
-                                () => _push(const JavShortsScreen()),
-                                _shortTiles(context, items)),
-                            _sortTabs(context),
-                            _categoryChips(context),
-                            _grid(context, items, shrink: true, wide: true),
-                          ]),
-          ),
+                        : Text(tr('Not found') + ': "$_query"')))
+          else if (_query.isNotEmpty) ...<Widget>[
+            _gridSliver(
+                context,
+                _live.isEmpty
+                    ? items
+                    : <JavItem>[...items, ..._live]),
+            if (!_liveMoreEnd && !_liveBusy)
+              SliverToBoxAdapter(
+                  child: TextButton(
+                      onPressed: () => _runLive(more: true),
+                      child: const Text('Load more'))),
+          ] else ...<Widget>[
+            SliverToBoxAdapter(
+                child: Column(children: <Widget>[
+              _hubRow(context, tr('Studios'), tr('See All'),
+                  () => _push(const JavStudiosScreen()),
+                  _studioTiles(context)),
+              _hubRow(context, tr('Actresses'), tr('See All'),
+                  () => _push(const ActressesScreen()),
+                  _actressTiles(context)),
+              _hubRow(context, tr('Shorts'), 'VIEW ALL',
+                  () => _push(const JavShortsScreen()),
+                  _shortTiles(context, items)),
+              _sortTabs(context),
+              _categoryChips(context),
+            ])),
+            _gridSliver(context, items, wide: true),
+          ],
         ],
         ),
       ),
@@ -1856,13 +1895,13 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         onTap: onTap,
         customBorder: const CircleBorder(),
         child: Container(
-          width: 40,
-          height: 40,
+          width: 34,
+          height: 34,
           decoration: BoxDecoration(
             color: Colors.white.withValues(alpha: 0.1),
             shape: BoxShape.circle,
           ),
-          child: Icon(icon, color: Colors.white, size: 22),
+          child: Icon(icon, color: Colors.white, size: 19),
         ),
       );
 
@@ -1967,7 +2006,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                 fontWeight: FontWeight.w900)));
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(6),
+      padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(16),
@@ -4256,11 +4295,21 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
 
   List<MiniVariant> _toVariants(List<AdultServer> ordered) {
     final Set<String> seenUrl = <String>{};
+    // Stream rows only: an embed-only playUrl is landing HTML —
+    // ExoPlayer parse-errors on it and the bridge gate drops it,
+    // so the mini queue "played" nothing server after server.
+    // raceResolve resolves embeds to files; one that would not
+    // resolve stays a yellow detail row, never a mini variant.
+    String urlOf(AdultServer s) => s.streamUrl.isNotEmpty
+        ? s.streamUrl
+        : (s.embedUrl.isNotEmpty && !isLandingEmbedUrl(s.embedUrl)
+            ? s.embedUrl
+            : '');
     return <MiniVariant>[
       for (final AdultServer s in ordered)
-        if (s.playUrl.isNotEmpty && seenUrl.add(s.playUrl))
+        if (urlOf(s).isNotEmpty && seenUrl.add(urlOf(s)))
           MiniVariant(
-            url: s.playUrl,
+            url: urlOf(s),
             label: s.name,
             siteName: adultSiteName(s.site),
             quality: s.quality,
@@ -4278,7 +4327,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   /// player's loading state, never in front of Play Now).
   Future<List<MiniVariant>> _miniVariants({AdultServer? first}) async {
     if (!AdultGate.open) return const <MiniVariant>[];
-    if (first != null && first.playUrl.isEmpty) {
+    if (first != null &&
+        first.streamUrl.isEmpty &&
+        (first.embedUrl.isEmpty || isLandingEmbedUrl(first.embedUrl))) {
       // Server row with no stream yet: resolve its page in-app;
       // website only via Where/Verify, never here.
       if (first.pageUrl.startsWith('http')) {
@@ -4286,7 +4337,11 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             <JavSource>[JavSource(first.site, first.pageUrl, 0)]);
         if (!mounted || !AdultGate.open) return const <MiniVariant>[];
         final List<AdultServer> usableFresh = fresh
-            .where((AdultServer s) => s.status != 0 && s.playUrl.isNotEmpty)
+            .where((AdultServer s) =>
+                s.status != 0 &&
+                (s.streamUrl.isNotEmpty ||
+                    (s.embedUrl.isNotEmpty &&
+                        !isLandingEmbedUrl(s.embedUrl))))
             .toList()
           ..sort(_serverOrder);
         if (usableFresh.isNotEmpty) {
@@ -4297,36 +4352,57 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                     (AdultServer s) => !known.contains(s.playUrl)),
                 ..._servers,
               ]);
-          return _toVariants(usableFresh);
+          // Fall through with the fresh stream first so the rest
+          // of the queue stays as auto-next backups.
+          first = usableFresh.first;
         }
       }
-      if (mounted) {
-        setState(() => _note =
-            tr('Stream not found on this server — try another server / Verify'));
+      final AdultServer? picked = first;
+      if (picked != null &&
+          picked.streamUrl.isEmpty &&
+          (picked.embedUrl.isEmpty || isLandingEmbedUrl(picked.embedUrl))) {
+        // This server would not resolve: other servers still get
+        // their turn instead of an empty mini page.
+        if (mounted) {
+          setState(() => _note = tr(
+              'Stream not found on this server — try another server / Verify'));
+        }
+        first = null;
       }
-      return const <MiniVariant>[];
     }
     if (first == null) {
-      // Wait for an in-flight resolve (bounded) instead of
-      // declaring no stream because _servers is still empty.
-      if (_busy) {
-        await _resolveFuture
-            ?.timeout(const Duration(seconds: 25), onTimeout: () {});
+      // A proven/usable stream already resolved plays NOW: waiting
+      // out the whole busy resolve (then live-merge) first was the
+      // mini page spinning while a green server sat ready. Only
+      // wait when nothing stream-shaped exists yet, and cap the
+      // whole chain at 40 s (four 25 s waits stacked past the
+      // mini loader's own cap and returned empty).
+      bool usable() => _servers.any((AdultServer s) =>
+          s.status != 0 &&
+          (s.streamUrl.isNotEmpty ||
+              (s.embedUrl.isNotEmpty && !isLandingEmbedUrl(s.embedUrl))));
+      final watch = Stopwatch()..start();
+      Duration left() {
+        final r = 40 - watch.elapsed.inSeconds;
+        return Duration(seconds: r < 1 ? 1 : r);
+      }
+
+      if (!usable() && _busy) {
+        await _resolveFuture?.timeout(left(), onTimeout: () {});
       }
       if (!mounted || !AdultGate.open) return const <MiniVariant>[];
-      if (_servers.isEmpty) {
-        await _resolveAll()
-            .timeout(const Duration(seconds: 25), onTimeout: () {});
+      if (!usable() && _servers.isEmpty) {
+        await _resolveAll().timeout(left(), onTimeout: () {});
       }
-      if (!_servers.any((AdultServer s) => s.status != 0) &&
-          widget.item.code.isNotEmpty) {
+      if (!usable() &&
+          !_servers.any((AdultServer s) => s.status != 0) &&
+          widget.item.code.isNotEmpty &&
+          watch.elapsed < const Duration(seconds: 25)) {
         // One live-merge + re-resolve retry instead of dumping
         // the user into the source website.
-        await _liveMerge()
-            .timeout(const Duration(seconds: 25), onTimeout: () {});
+        await _liveMerge().timeout(left(), onTimeout: () {});
         if (_busy) {
-          await _resolveFuture
-              ?.timeout(const Duration(seconds: 25), onTimeout: () {});
+          await _resolveFuture?.timeout(left(), onTimeout: () {});
         }
       }
       if (!mounted || !AdultGate.open) return const <MiniVariant>[];
@@ -4941,7 +5017,7 @@ class _JavStudioLogoTile extends StatelessWidget {
                 fontWeight: FontWeight.w900)));
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(10),
+      padding: const EdgeInsets.all(4),
       decoration:
           BoxDecoration(color: bg, borderRadius: BorderRadius.circular(20)),
       child: url.isEmpty
@@ -5274,7 +5350,7 @@ class _StudioLogo extends StatelessWidget {
             : letter();
     return Container(
       width: double.infinity,
-      padding: EdgeInsets.all(_stLogoFixPad.contains(name) ? 3 : 10),
+      padding: EdgeInsets.all(_stLogoFixPad.contains(name) ? 2 : 4),
       decoration: BoxDecoration(
           color: bg, borderRadius: BorderRadius.circular(20)),
       child: inner,
@@ -7550,6 +7626,40 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
 
 // ---------------------------------------------------------------- JAV AI
 
+/// Animated typing indicator: a real AI answer takes a few seconds;
+/// showing "ভাবছি…" with moving dots makes the wait read as thinking,
+/// not as a frozen/canned reply (Ruposh 2026-12-24).
+class _TypingDots extends StatefulWidget {
+  const _TypingDots({required this.label});
+  final String label;
+  @override
+  State<_TypingDots> createState() => _TypingDotsState();
+}
+
+class _TypingDotsState extends State<_TypingDots>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 1200))
+    ..repeat();
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: _c,
+        builder: (BuildContext context, Widget? _) {
+          final int lit = (_c.value * 3).floor() % 3;
+          return Text(
+            '${widget.label}${'.' * (lit + 1)}',
+            style: const TextStyle(fontStyle: FontStyle.italic),
+          );
+        },
+      );
+}
+
 class JavAiScreen extends StatefulWidget {
   const JavAiScreen({super.key});
   @override
@@ -7638,6 +7748,11 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     setState(() {
       _chat.add(<String, dynamic>{'r': 'u', 't': q, 'cards': <JavItem>[]});
       _busy = true;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _scroll.hasClients) {
+        _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      }
     });
     try {
       await _sendInner(q);
@@ -7748,7 +7863,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     // catalogue cards exist (phone 2026-12-23: "দুঃখিত, আমি
     // এধরনের অনুরোধে সাহায্য করতে পারব না" with no cards).
     if (RegExp(
-            r"সাহায্য করতে পারব না|সাহায্য করতে পারছি না|can['’]?t help|cannot help|unable to help|sorry,? but I",
+            r"(সাহায্য|সহায়তা|সহায়তা) করতে পার(ব|ছি) না|can['’]?t help|cannot help|unable to help|sorry,? but I|দুঃখিত[^।\n]{0,40}পার(ব|ছি) না",
             caseSensitive: false)
         .hasMatch(reply)) {
       reply = '';
@@ -7761,9 +7876,15 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
           ? 'হাই! কী ধরনের ভিডিও খুঁজছো বলো, আমি catalogue থেকে verified '
               'code এনে দিচ্ছি।'
           : cards.isNotEmpty
-              ? 'Catalogue থেকে verified এইগুলো পেলাম:'
-              : 'এইটা catalogue-এ verified পেলাম না, তাই বানিয়ে বলছি না। '
-                  'Actress বা ধরনটা আরেকটু স্পষ্ট করে বলো।';
+              // Honest: this text means the AI reply did not arrive
+              // (Worker/provider failure) — never dress a local
+              // fallback up as the AI talking (Ruposh 2026-12-24).
+              ? 'AI-এর উত্তরটা এইবার আসেনি, আবার পাঠালে গল্পসহ '
+                  'উত্তর দেব। ততক্ষণ catalogue থেকে verified '
+                  'এইগুলো রেখে দিলাম:'
+              : 'AI-এর উত্তরটা এইবার আসেনি। আরেকবার পাঠাও, '
+                  'আমি আছি — actress বা ধরনটা বললেই verified '
+                  'code এনে দিচ্ছি।';
     }
     if (!mounted) return;
     setState(() {
@@ -7862,7 +7983,19 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
               },
             ),
           ),
-          if (_busy) const LinearProgressIndicator(),
+          if (_busy)
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(12, 4, 12, 4),
+                child: Card(
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                    child: _TypingDots(label: 'ভাবছি'),
+                  ),
+                ),
+              ),
+            ),
           SizedBox(
             height: 44,
             child: ListView(

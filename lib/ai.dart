@@ -454,7 +454,20 @@ class _AiState extends State<AiScreen> {
                 },
               ),
             ),
-            if (busy) const LinearProgressIndicator(),
+            if (busy)
+              const Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(12, 4, 12, 4),
+                  child: Card(
+                    child: Padding(
+                      padding:
+                          EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                      child: _ShowTypingDots(),
+                    ),
+                  ),
+                ),
+              ),
             if (chat.isEmpty && !busy)
               Padding(
                 padding: const EdgeInsets.fromLTRB(10, 0, 10, 4),
@@ -495,5 +508,36 @@ class _AiState extends State<AiScreen> {
             ),
           ]),
         ),
+      );
+}
+
+
+/// Animated typing indicator while the Worker LLM answers, so the
+/// wait reads as thinking, not a frozen/canned reply.
+class _ShowTypingDots extends StatefulWidget {
+  const _ShowTypingDots();
+  @override
+  State<_ShowTypingDots> createState() => _ShowTypingDotsState();
+}
+
+class _ShowTypingDotsState extends State<_ShowTypingDots>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 1200))
+    ..repeat();
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: _c,
+        builder: (context, _) {
+          final lit = (_c.value * 3).floor() % 3;
+          return Text('Thinking${'.' * (lit + 1)}',
+              style: const TextStyle(fontStyle: FontStyle.italic));
+        },
       );
 }

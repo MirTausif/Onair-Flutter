@@ -11,6 +11,14 @@
 
       cp AndroidManifest.xml android/app/src/main/AndroidManifest.xml
 
+  android:largeHeap="true" (below) is deliberate: Show (~87k rows)
+  + JAV (~86k) catalogues, decoded poster cache and the player
+  share one process; the default per-app heap on the owner's
+  8 GB phone was OOM-killing the app on tab switches. If the
+  workflow keeps sed-patching the template instead of copying
+  this file, it must add largeHeap there too or this does
+  nothing.
+
   It still relies on the generated android/ tree for:
     - @style/LaunchTheme and @style/NormalTheme (res/values/styles.xml)
     - @mipmap/ic_launcher (workflow copies ic_launcher.png in)
@@ -76,6 +84,7 @@
         android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:label="Onair Beta"
+        android:largeHeap="true"
         android:usesCleartextTraffic="true">
         <!-- label matches the current beta build (workflow sed sets
              "Onair Beta" and applicationId com.onair.tv.beta); change

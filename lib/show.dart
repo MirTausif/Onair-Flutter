@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data' show Uint8List;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart' show Priority, SchedulerBinding;
 
 import 'adult.dart';
 import 'ai.dart';
@@ -61,6 +63,19 @@ const _chips = [
 /// poster ([fallbacks]) instead of a dead box while another catalogue
 /// site has a working one; only when every candidate fails is the
 /// plain box shown, never a broken image.
+/// TMDB posters are seated mostly as w500 (7,654 rows) and some
+/// original: cacheWidth only caps decode, the phone still
+/// downloaded every full byte on a slow line. Rewrite the known
+/// TMDB size segment to the size actually displayed (w342 cards,
+/// w780 hero); other hosts are untouched (no guessed variants).
+String _sizedPoster(String url, int cacheWidth) {
+  if (!url.contains('image.tmdb.org/t/p/')) return url;
+  final want = cacheWidth > 500 ? 'w780' : 'w342';
+  return url.replaceFirst(
+      RegExp(r'image\.tmdb\.org/t/p/(?:w\d+|original|h\d+)/'),
+      'image.tmdb.org/t/p/$want/');
+}
+
 Widget _posterImage(BuildContext context, String url,
     {double? width,
     double? height,
@@ -147,7 +162,7 @@ class _PosterWithFallbackState extends State<_PosterWithFallback> {
           child: const Icon(Icons.movie_outlined, size: 36),
         );
     if (_index >= candidates.length) return box();
-    return Image.network(candidates[_index],
+    return Image.network(_sizedPoster(candidates[_index], widget.cacheWidth),
         width: widget.width,
         height: widget.height,
         cacheWidth: widget.cacheWidth,
@@ -195,11 +210,19 @@ class _ShowScreenState extends State<ShowScreen> {
   final PageController _heroPage = PageController();
   Timer? _heroTimer;
   int _heroIndex = 0;
+  // Hero page changes rebuild ONLY the hero (dots + zoom), not the
+  // whole Show page: onPageChanged used to setState the screen, so
+  // every 4s auto-advance rebuilt sections, marquees and every
+  // poster row underneath.
+  final ValueNotifier<int> _heroTick = ValueNotifier<int>(0);
   int _heroCount = 0;
   DateTime _heroTouched = DateTime.fromMillisecondsSinceEpoch(0);
   // build() caches: search() scans every catalogue source and the
   // continue row searched per entry — both reran on every rebuild
   // (chip tap, gate toggle, each keystroke's setState).
+  // Chip sections cached per chip: _sections rebuilt its lists
+  // (and browse cache keys) on every build, hero tick included.
+  final Map<String, List<(String, List<ShowItem>)>> _sectionsCache = {};
   String _searchKey = '';
   List<ShowItem> _searchCache = const [];
   final Map<String, ShowItem?> _contCache = {};
@@ -224,6 +247,7 @@ class _ShowScreenState extends State<ShowScreen> {
   void dispose() {
     _searchDebounce?.cancel();
     _heroTimer?.cancel();
+    _heroTick.dispose();
     _heroPage.dispose();
     searchBox.dispose();
     super.dispose();
@@ -238,12 +262,82 @@ class _ShowScreenState extends State<ShowScreen> {
         setState(() {
           cat = c;
           cont = cw;
+          _sectionsCache.clear();
+          _searchKey = '';
+          _contCache.clear();
         });
+        _warmSections();
       }
     } catch (e) {
       debugPrint('Show catalogue failed: $e');
       if (mounted) setState(() => error = tr('Catalogue not loaded'));
     }
+  }
+
+  /// Pre-warm every chip's browse rows in idle slices after the
+  /// catalogue lands, so the first tap on Movies/Series/Anime/
+  /// Genres reads the browse cache instead of scanning ~87k rows
+  /// synchronously inside build (the tab-switch hang). One browse
+  /// per idle task; idle tasks defer while the user is scrolling.
+  /// Same calls _sections makes, same order of results.
+  void _warmSections() {
+    final c = cat;
+    if (c == null) return;
+    final jobs = <void Function()>[
+      // Screenshot chips first.
+      () => _b(type: 'movie'),
+      () => _b(type: 'movie', skip: 24),
+      () => _b(type: 'movie', skip: 48),
+      () => _b(type: 'tv'),
+      () => _b(type: 'tv', skip: 24),
+      () => _b(type: 'movie', word: 'bangla'),
+      () => _b(type: 'movie', word: 'tamil'),
+      () => _b(type: 'movie', word: 'telugu'),
+      () => _ba(),
+      () => _ba(skip: 24),
+      () => _ba(skip: 48),
+      () => _ba(skip: 72),
+      () => _ba(skip: 96),
+      () => _ba(type: 'movie'),
+      () => _b(word: 'korean'),
+      () => _b(word: 'chinese'),
+      () => _b(word: 'japanese'),
+      () => _b(word: 'malaysian'),
+      () => _b(type: 'movie', word: 'korean'),
+      () => _b(word: 'taiwan'),
+      () => _b(word: 'bangla'),
+      for (final g in const [
+        'action', 'comedy', 'adventure', 'animation', 'crime',
+        'horror', 'romance', 'sci-fi', 'thriller', 'drama',
+      ])
+        () => _b(word: g),
+    ];
+    var at = 0;
+    // Cheap type-only rows first (Movies/Series paint), then
+    // row-cache slices, then the word/anime scans that need them.
+    // A single full word scan building every row cache at once
+    // would itself be the hang, idle task or not.
+    var rowsWarm = false;
+    void step() {
+      if (!mounted || !identical(cat, c)) return;
+      try {
+        if (at < 5) {
+          jobs[at++]();
+        } else if (!rowsWarm) {
+          rowsWarm = c.warmRowCaches();
+        } else if (at < jobs.length) {
+          jobs[at++]();
+        } else {
+          return;
+        }
+      } catch (e) {
+        debugPrint('Show warm-up failed: $e');
+        return;
+      }
+      SchedulerBinding.instance.scheduleTask(step, Priority.idle);
+    }
+
+    SchedulerBinding.instance.scheduleTask(step, Priority.idle);
   }
 
   void _note(String text) => ScaffoldMessenger.of(context)
@@ -279,6 +373,8 @@ class _ShowScreenState extends State<ShowScreen> {
   /// Rows under the selected chip, old headings in old order.
   /// Empty rows are hidden instead of old empty placeholder boxes.
   List<(String, List<ShowItem>)> get _sections {
+    final hit = _sectionsCache[chip];
+    if (hit != null) return hit;
     final all = switch (chip) {
       'Movies' => [
           ('Popular Movies', _b(type: 'movie')),
@@ -330,7 +426,7 @@ class _ShowScreenState extends State<ShowScreen> {
           ('Upcoming Movies', _b(type: 'movie', skip: 24)),
         ],
     };
-    return [for (final r in all) if (r.$2.isNotEmpty) r];
+    return _sectionsCache[chip] = [for (final r in all) if (r.$2.isNotEmpty) r];
   }
 
   /// Old row heading: title + chevron, tap opens the full grid page
@@ -462,7 +558,7 @@ class _ShowScreenState extends State<ShowScreen> {
       height: _rowHeight(context),
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
-        cacheExtent: 400,
+        cacheExtent: 280,
         itemCount: items.length,
         separatorBuilder: (_, __) => const SizedBox(width: 10),
         itemBuilder: (_, i) =>
@@ -484,7 +580,9 @@ class _ShowScreenState extends State<ShowScreen> {
     final width = MediaQuery.sizeOf(context).width;
     // Old .nf-hero aspect-ratio 16/10, radius 24; cap on wide screens.
     final height = width > 600 ? 220.0 : (width - 28) * 10 / 16;
-    return ClipRRect(
+    return ValueListenableBuilder<int>(
+      valueListenable: _heroTick,
+      builder: (_, __, ___) => ClipRRect(
       borderRadius: BorderRadius.circular(24),
       child: SizedBox(
         height: height,
@@ -494,7 +592,10 @@ class _ShowScreenState extends State<ShowScreen> {
             child: PageView.builder(
               controller: _heroPage,
               itemCount: items.length,
-              onPageChanged: (i) => setState(() => _heroIndex = i),
+              onPageChanged: (i) {
+                _heroIndex = i;
+                _heroTick.value = i;
+              },
               itemBuilder: (_, i) {
                 final m = items[i];
                 return PosterSemantics(
@@ -601,6 +702,7 @@ class _ShowScreenState extends State<ShowScreen> {
             ),
         ]),
       ),
+      ),
     );
   }
 
@@ -634,25 +736,39 @@ class _ShowScreenState extends State<ShowScreen> {
   /// Old platform tile: square logo box with the name under it.
   /// Exact OTT_LIST logos (49/49) from platform-logos.js; letter
   /// placeholder only if a logo is somehow missing, never a poster.
+  // Decoded logo bytes cached by name: _platformLogo base64-decoded
+  // on every build and Image.memory got a fresh Uint8List each
+  // time, so the image cache missed and re-decoded all visible
+  // logos on every chip tap / hero tick. Same bytes instance =
+  // cache hit.
+  static final Map<String, Uint8List> _logoBytes = {};
+
   Widget _platformLogo(String name) {
     final String data = platformLogos[name] ?? '';
     final int comma = data.indexOf(',');
     if (data.startsWith('data:') && comma > 0) {
       try {
-        return Image.memory(base64Decode(data.substring(comma + 1)),
+        final bytes = _logoBytes[name] ??=
+            base64Decode(data.substring(comma + 1));
+        return Image.memory(bytes,
             width: double.infinity,
             height: double.infinity,
-            fit: BoxFit.contain,
+            // 144px square full-bleed tile: cover fills the box
+            // edge-to-edge like old app (contain+padding left
+            // white/glass margins, Ruposh 2026-12-23 23:55).
+            fit: BoxFit.cover,
             alignment: Alignment.center,
             cacheWidth: 240,
             errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-                Text(name[0].toUpperCase(),
+                Center(child: Text(name[0].toUpperCase(),
                     style: const TextStyle(
-                        fontSize: 24, fontWeight: FontWeight.w800)));
+                        fontSize: 24, fontWeight: FontWeight.w800))));
       } catch (_) {}
     }
-    return Text(name[0].toUpperCase(),
-        style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w800));
+    return Center(
+        child: Text(name[0].toUpperCase(),
+            style:
+                const TextStyle(fontSize: 24, fontWeight: FontWeight.w800)));
   }
 
   Widget _platformChip(String name) => SizedBox(
@@ -660,15 +776,18 @@ class _ShowScreenState extends State<ShowScreen> {
         child: GestureDetector(
           onTap: () => _openPlatform(name),
           child: Column(children: [
-            // SQUARE logo box (user 21:42): the old 84x64 rectangle
-            // left the square 144px logos floating in a wide box.
-            // AspectRatio 1 + contain + centre = no crop/stretch.
+            // SQUARE logo box, logo fills it edge-to-edge (old
+            // app): zero padding + cover + rounded clip. The 6px
+            // padding was the white/empty margin Ruposh saw.
             Glass(
               radius: 18,
-              padding: const EdgeInsets.all(6),
+              padding: EdgeInsets.zero,
               child: AspectRatio(
                 aspectRatio: 1,
-                child: Center(child: _platformLogo(name)),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(18),
+                  child: _platformLogo(name),
+                ),
               ),
             ),
             const SizedBox(height: 4),
@@ -752,7 +871,8 @@ class _ShowScreenState extends State<ShowScreen> {
               MaterialPageRoute<void>(
                   builder: (_) =>
                       const Scaffold(body: CastScreen(showBack: true))));
-        } else {
+        } else if (name != chip) {
+          // Tapping the selected chip rebuilt the whole page.
           setState(() => chip = name);
         }
       },
@@ -1030,7 +1150,7 @@ class _ShowScreenState extends State<ShowScreen> {
               height: _rowHeight(context),
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
-                cacheExtent: 400,
+                cacheExtent: 280,
                 itemCount: visibleCont.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 10),
                 itemBuilder: (_, i) {
@@ -2109,7 +2229,7 @@ class _ShowDetailState extends State<ShowDetail> {
       // below tries the other websites instead of spinning.
       outcome = await resolveSourceDetailed(s,
               episode: ep, season: widget.item.season)
-          .timeout(const Duration(seconds: 24),
+          .timeout(const Duration(seconds: 16),
               onTimeout: () => ResolveOutcome(
                   specOptions(s, episode: ep, season: widget.item.season),
                   note: tr('{name} is not responding (timeout).')
@@ -2138,7 +2258,7 @@ class _ShowDetailState extends State<ShowDetail> {
       for (final candidate in sources) {
         if (identical(candidate, s)) continue;
         final cached = _optsCache[_optKey(candidate)] ?? const [];
-        if (cached.any((o) => !o.isDownload)) {
+        if (cached.any((o) => o.isPlayable)) {
           outcome = ResolveOutcome(cached,
               note: tr('No direct stream on {a}, will play from {b}.')
                   .replaceAll('{a}', s.siteName)
@@ -2197,7 +2317,7 @@ class _ShowDetailState extends State<ShowDetail> {
         // hostage; whoever finished with a stream by then wins,
         // the rest keep resolving into the pre-resolve cache.
         await raceDone.future
-            .timeout(const Duration(seconds: 16), onTimeout: () {});
+            .timeout(const Duration(seconds: 12), onTimeout: () {});
         if (!mounted || gen != _resolveGen || selected != s) return;
         for (var i = 0; i < next.length; i++) {
           if (tries[i]?.hasStream ?? false) {
@@ -2353,6 +2473,79 @@ class _ShowDetailState extends State<ShowDetail> {
                 ))).whenComplete(() => _playing = false);
   }
 
+  /// Download-pack / dead-primary escape for Play Now: race the
+  /// next distinct websites (priority order, cache first) for a
+  /// playable stream instead of returning empty while other
+  /// catalogue sites hold the title (MLBD pack screenshot).
+  /// Bounded 14 s; results join the pre-resolve cache so the
+  /// mini queue keeps every server found.
+  Future<(ShowSource, StreamOption)?> _tryOtherSources(
+      ShowSource? exclude) async {
+    for (final candidate in sources) {
+      if (identical(candidate, exclude)) continue;
+      final hit = (_optsCache[_optKey(candidate)] ?? const <StreamOption>[])
+          .where((o) => o.isPlayable)
+          .firstOrNull;
+      if (hit != null) return (candidate, hit);
+    }
+    final next = <ShowSource>[];
+    // Distinct sites, plus one same-site sibling row (another
+    // MLBD pack/quality row may hold the playable file).
+    final triedSites = <String>{};
+    for (final candidate in sources) {
+      if (identical(candidate, exclude)) continue;
+      if (candidate.site == exclude?.site && next.isNotEmpty) continue;
+      if (triedSites.add(candidate.site)) next.add(candidate);
+      if (next.length >= 4) break;
+    }
+    if (next.isEmpty) return null;
+    final ep = episode;
+    final tries = List<ResolveOutcome?>.filled(next.length, null);
+    final done = Completer<void>();
+    var finished = 0;
+    void check() {
+      if (done.isCompleted) return;
+      for (var i = 0; i < tries.length; i++) {
+        final o = tries[i];
+        if (o == null) return; // higher priority still running
+        if (o.hasStream) {
+          done.complete();
+          return;
+        }
+      }
+      if (finished >= next.length) done.complete();
+    }
+
+    for (var i = 0; i < next.length; i++) {
+      final idx = i;
+      resolveSourceDetailed(next[idx],
+              episode: ep,
+              season: widget.item.season,
+              allowSearchFallback: false)
+          .catchError((Object e) => const ResolveOutcome([]))
+          .then((o) {
+        tries[idx] = o;
+        finished++;
+        if (o.options.isNotEmpty) _optsCache[_optKey(next[idx])] = o.options;
+        check();
+      });
+    }
+    await done.future.timeout(const Duration(seconds: 14), onTimeout: () {});
+    for (var i = 0; i < next.length; i++) {
+      final hit =
+          tries[i]?.options.where((o) => o.isPlayable).firstOrNull;
+      if (hit != null) return (next[i], hit);
+    }
+    // Late finishers may have landed in cache during the timeout.
+    for (final candidate in next) {
+      final hit = (_optsCache[_optKey(candidate)] ?? const <StreamOption>[])
+          .where((o) => o.isPlayable)
+          .firstOrNull;
+      if (hit != null) return (candidate, hit);
+    }
+    return null;
+  }
+
   /// Background resolve for the watch page: catalogue sources are
   /// already on the detail, so this only waits for the in-flight
   /// stream resolve (bounded) and builds the ready queue. It runs
@@ -2366,20 +2559,27 @@ class _ShowDetailState extends State<ShowDetail> {
     for (var i = 0; i < 40 && sources.isEmpty && mounted; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 200));
     }
-    if (resolving) {
+    // A playable row already on the detail (catalogue spec /
+    // resolved server) plays NOW; waiting out the background
+    // resolve first was the mini page spinning on Finding while
+    // a stream sat ready. Only wait when nothing playable yet.
+    final havePlayable = (first != null && first.isPlayable) ||
+        options.any((o) => o.isPlayable) ||
+        _optsCache.values.any((l) => l.any((o) => o.isPlayable));
+    if (!havePlayable && resolving) {
       // Await the same fetch; on timeout fall through with the
       // catalogue spec rows, which _readyVariants landing-resolves.
       await _resolveFuture
-          ?.timeout(const Duration(seconds: 12), onTimeout: () {});
-    } else if (options.isEmpty && selected != null) {
+          ?.timeout(const Duration(seconds: 10), onTimeout: () {});
+    } else if (!havePlayable && options.isEmpty && selected != null) {
       await _resolve()
-          .timeout(const Duration(seconds: 12), onTimeout: () {});
+          .timeout(const Duration(seconds: 10), onTimeout: () {});
     }
     if (!mounted) return const <MiniVariant>[];
     final s = selected;
     if (s == null) return const <MiniVariant>[];
     // Download-only but direct-file rows stream too (MLBD FSL).
-    bool playable(StreamOption o) => !o.isDownload || o.isDirect;
+    bool playable(StreamOption o) => o.isPlayable;
     final stream = options.where(playable).toList();
     var chosen = first != null && playable(first)
         ? first
@@ -2397,6 +2597,15 @@ class _ShowDetailState extends State<ShowDetail> {
           chosenSource = candidate;
           break;
         }
+      }
+    }
+    if (chosen == null && mounted) {
+      // Pack-only / dead primary: other websites get their turn
+      // before the mini page may say no stream.
+      final other = await _tryOtherSources(s);
+      if (other != null) {
+        chosen = other.$2;
+        chosenSource = other.$1;
       }
     }
     if (chosen == null) return const <MiniVariant>[];
@@ -2418,17 +2627,13 @@ class _ShowDetailState extends State<ShowDetail> {
         keepFirst: first != null);
     if (ready.isEmpty &&
         mounted &&
-        watch.elapsed < const Duration(seconds: 15)) {
-      // No server resolved to a file: re-resolve once, which
-      // auto-nexts to the next working source, then rebuild.
-      // Past the budget, honest empty + Retry beats Finding…
-      await _resolve()
-          .timeout(const Duration(seconds: 12), onTimeout: () {});
-      final s2 = selected;
-      final stream2 =
-          options.where((o) => !o.isDownload || o.isDirect).toList();
-      if (s2 != null && stream2.isNotEmpty) {
-        ready = await _readyVariants(stream2.first, s2);
+        watch.elapsed < const Duration(seconds: 20)) {
+      // Every queued server was landing/dead: other websites race
+      // before giving up (re-resolving the same dead primary was
+      // the old loop). Past the budget, honest empty + Retry.
+      final other = await _tryOtherSources(chosenSource);
+      if (other != null && mounted) {
+        ready = await _readyVariants(other.$2, other.$1);
       }
     }
     return <MiniVariant>[

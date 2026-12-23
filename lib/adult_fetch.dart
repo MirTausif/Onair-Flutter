@@ -2847,11 +2847,16 @@ Future<String> javAiReply(String question, List<Map<String, String>> history,
                 'WEB INFO packet থেকে নেবে, web থেকে পাওয়া তথ্য বলে '
                 'জানাবে; web-এর code catalogue evidence-এ না থাকলে card '
                 'হবে না, শুধু তথ্য হিসেবে বলবে। দুটো মিললে catalogue-ই '
-                'আগে।',
+                'আগে। বন্ধুর মতো আসল কথোপকথন করবে: user-এর কথায় ' 
+                'react করবে, আগের chat মনে রাখবে (পছন্দ/অপছন্দ/আগের ' 
+                'code-actress), প্রতিবার একই opening/একই লিস্ট দেবে ' 
+                'না, হালকা humour চলবে। Greeting/small talk-এ গল্প ' 
+                'করবে, চাইনি এমন suggestion দেবে না। Suggest করলে ' 
+                'প্রতিটা code-এর uncensored/censored বলে দেবে।',
         'mode': 'jav',
         'lang': 'bn',
-        'h': history.length > 6
-            ? history.sublist(history.length - 6)
+        'h': history.length > 10
+            ? history.sublist(history.length - 10)
             : history,
         'stream': false,
         'max_tokens': 720,
