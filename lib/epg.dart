@@ -12,20 +12,63 @@ import 'theme.dart';
 final guide = ValueNotifier<Map<String, List>>({});
 
 const _base = 'https://epgshare01.online/epgshare01/epg_ripper_';
+// The old app's full source list (same URLs). Existing names are kept
+// so a saved 'epgSources' selection still matches.
 const _sources = {
-  'India': '${_base}IN1.xml.gz',
   'United States': '${_base}US2.xml.gz',
   'United Kingdom': '${_base}UK1.xml.gz',
   'Canada': '${_base}CA2.xml.gz',
   'Australia': '${_base}AU1.xml.gz',
+  'India': '${_base}IN1.xml.gz',
   'Germany': '${_base}DE1.xml.gz',
   'France': '${_base}FR1.xml.gz',
   'Spain': '${_base}ES1.xml.gz',
   'Italy': '${_base}IT1.xml.gz',
+  'South Africa': '${_base}ZA1.xml.gz',
+  'Nigeria': '${_base}NG1.xml.gz',
+  'UAE and Arabic': '${_base}AE1.xml.gz',
+  'Ireland': '${_base}IE1.xml.gz',
+  'New Zealand': '${_base}NZ1.xml.gz',
+  'Netherlands': '${_base}NL1.xml.gz',
+  'Portugal': '${_base}PT1.xml.gz',
+  'Poland': '${_base}PL1.xml.gz',
+  'Romania': '${_base}RO1.xml.gz',
   'Turkey': '${_base}TR1.xml.gz',
   'Brazil': '${_base}BR1.xml.gz',
-  'UAE and Arabic': '${_base}AE1.xml.gz',
+  'Mexico': '${_base}MX1.xml.gz',
+  'Kenya': '${_base}KE1.xml.gz',
+  'Al Jazeera channels': '${_base}ALJAZEERA1.xml.gz',
+  'US sports channels': '${_base}US_SPORTS1.xml.gz',
+  'US local stations (very large file)': '${_base}US_LOCALS1.xml.gz',
+  'Pluto TV (US)': 'https://i.mjh.nz/PlutoTV/us.xml.gz',
+  'Samsung TV Plus (US)': 'https://i.mjh.nz/SamsungTVPlus/us.xml.gz',
+  'Plex (US)': 'https://i.mjh.nz/Plex/us.xml.gz',
+  'The Roku Channel': 'https://i.mjh.nz/Roku/all.xml.gz',
 };
+// Country code per source for Auto (old app: a source is auto-picked
+// when at least 3 channels carry its country; fallback United States).
+const _sourceCountry = {
+  'United States': 'us', 'United Kingdom': 'uk', 'Canada': 'ca',
+  'Australia': 'au', 'India': 'in', 'Germany': 'de', 'France': 'fr',
+  'Spain': 'es', 'Italy': 'it', 'South Africa': 'za', 'Nigeria': 'ng',
+  'UAE and Arabic': 'ae', 'Ireland': 'ie', 'New Zealand': 'nz',
+  'Netherlands': 'nl', 'Portugal': 'pt', 'Poland': 'pl',
+  'Romania': 'ro', 'Turkey': 'tr', 'Brazil': 'br', 'Mexico': 'mx',
+  'Kenya': 'ke',
+};
+
+Set<String> _autoSources() {
+  final n = <String, int>{};
+  for (final c in library.value?.channels ?? <Channel>[]) {
+    final k = c.country.trim().toLowerCase();
+    if (k.length == 2) n[k] = (n[k] ?? 0) + 1;
+  }
+  final picked = {
+    for (final e in _sourceCountry.entries)
+      if ((n[e.value] ?? 0) >= 3) e.key
+  };
+  return picked.isEmpty ? {'United States'} : picked;
+}
 
 final _keyNoise = RegExp(r'\(.*?\)|\[.*?\]|\b(hd|fhd|sd|4k)\b');
 final _keySep = RegExp(r'[\s\-_.|:]');
@@ -391,6 +434,8 @@ class EpgSettings extends StatefulWidget {
 class _EpgState extends State<EpgSettings> {
   final link = TextEditingController();
   Set<String> picked = {};
+  bool auto = true; // 'epgSources' empty/'auto' = Auto, as the old app
+  bool _touched = false;
   String status = '';
   bool busy = false;
 
@@ -409,16 +454,22 @@ class _EpgState extends State<EpgSettings> {
   Future<void> _load() async {
     final p = await getPref('epgSources') ?? '';
     final l = await getPref('epgLink') ?? '';
-    if (!mounted) return;
+    if (!mounted || _touched) return;
     setState(() {
-      picked = p.split('\n').where(_sources.containsKey).toSet();
+      final saved = p.split('\n').where(_sources.containsKey).toSet();
+      auto = saved.isEmpty;
+      picked = auto ? _autoSources() : saved;
       if (link.text.isEmpty) link.text = l; // don't clobber typing
     });
   }
 
+  void _persist() =>
+      setPref('epgSources', auto ? 'auto' : picked.join('\n'));
+
   Future<void> _update() async {
     if (busy) return;
     final extra = link.text.trim();
+    if (auto) picked = _autoSources(); // library may have loaded since
     final urls = [
       for (final n in picked) _sources[n]!,
       if (extra.startsWith('http')) extra,
@@ -441,7 +492,7 @@ class _EpgState extends State<EpgSettings> {
   }
 
   Future<void> _updateInner(String extra, List<String> urls) async {
-    await setPref('epgSources', picked.join('\n'));
+    _persist();
     await setPref('epgLink', extra);
     final wanted = {
       for (final c in library.value?.channels ?? <Channel>[]) _key(c.name)
@@ -508,18 +559,52 @@ class _EpgState extends State<EpgSettings> {
   @override
   Widget build(BuildContext context) => Glass(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Wrap(spacing: 8, children: [
-            for (final n in _sources.keys)
-              FilterChip(
-                label: Text(n),
-                selected: picked.contains(n),
-                onSelected: (on) =>
-                    setState(() => on ? picked.add(n) : picked.remove(n)),
+          ExpansionTile(
+            tilePadding: EdgeInsets.zero,
+            title: const Text('Choose guide sources'),
+            subtitle: Text(auto
+                ? 'Auto (${picked.length} selected)'
+                : '${picked.length} selected'),
+            children: [
+              for (final n in _sources.keys)
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(n),
+                  value: picked.contains(n),
+                  onChanged: (on) {
+                    _touched = true;
+                    setState(() {
+                      auto = false;
+                      on ? picked.add(n) : picked.remove(n);
+                    });
+                    _persist();
+                  },
+                ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                    onPressed: () {
+                      _touched = true;
+                      setState(() {
+                        auto = true;
+                        picked = _autoSources();
+                      });
+                      _persist();
+                    },
+                    child: const Text('Back to Auto')),
               ),
-          ]),
+            ],
+          ),
           TextField(
             controller: link,
-            decoration: const InputDecoration(hintText: 'Extra EPG link (optional)'),
+            autocorrect: false,
+            decoration: const InputDecoration(
+                labelText: 'Extra EPG link (optional)'),
+            onChanged: (v) {
+              _touched = true;
+              setPref('epgLink', v.trim());
+            },
           ),
           const SizedBox(height: 8),
           Wrap(spacing: 8, children: [

@@ -7,8 +7,10 @@ import 'bridge.dart';
 import 'community.dart';
 import 'search.dart';
 import 'browser_home.dart';
+import 'channel.dart' show ChannelLogo;
 import 'data.dart';
 import 'icons.dart';
+import 'playlists.dart' show onairAccentGradient;
 import 'shows.dart';
 import 'wrapped.dart';
 import 'theme.dart';
@@ -171,39 +173,7 @@ class HomeScreen extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Row(children: [
-                        Container(
-                          width: 44,
-                          height: 44,
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            color: c.onSurface.withValues(alpha: .12),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: ch.logo.isEmpty
-                              ? Text(
-                                  ch.name.isEmpty
-                                      ? '?'
-                                      : ch.name.characters.first,
-                                  style: const TextStyle(
-                                      fontSize: 18,
-                                      fontWeight: FontWeight.w700))
-                              : ClipRRect(
-                                  borderRadius: BorderRadius.circular(12),
-                                  child: Image.network(ch.logo,
-                                      width: 44,
-                                      height: 44,
-                                      fit: BoxFit.contain,
-                                      cacheWidth: 132,
-                                      gaplessPlayback: true,
-                                      errorBuilder: (_, __, ___) => Text(
-                                          ch.name.isEmpty
-                                              ? '?'
-                                              : ch.name.characters.first,
-                                          style: const TextStyle(
-                                              fontSize: 18,
-                                              fontWeight: FontWeight.w700))),
-                                ),
-                        ),
+                        ChannelLogo(name: ch.name, logo: ch.logo, size: 44, radius: 12),
                         const Spacer(),
                         // Real toggle, not a dead star: tapping it used
                         // to play the channel like the rest of the card.
@@ -277,7 +247,7 @@ class HomeScreen extends StatelessWidget {
                     : MediaQuery.sizeOf(context).width < 340
                         ? const Size(80, 22.5)
                         : const Size(114, 32),
-                painter: _Brand(c.onSurface)),
+                painter: _Brand(onairAccentGradient(context))),
           ),
           const Spacer(),
           // Global search (parts 6-7) had no entry point anywhere.
@@ -349,6 +319,10 @@ class HomeScreen extends StatelessWidget {
                 },
               ),
               const SizedBox(height: 8),
+              const Text('Pick a channel',
+                  style: TextStyle(
+                      fontSize: 15, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 4),
               ValueListenableBuilder(
                 valueListenable: recent,
                 builder: (context, all, _) => ListenableBuilder(
@@ -462,15 +436,7 @@ class HomeScreen extends StatelessWidget {
           },
         ),
         const SizedBox(height: 10),
-        Wrap(spacing: 10, runSpacing: 10, children: [
-          ValueListenableBuilder(
-              valueListenable: favorites,
-              builder: (_, f, __) => _Pill('Channels (${f.length})',
-                  onTap: () => onOpenTab(1))),
-          _Pill('My Shows',
-              onTap: () => pushOnce(context,
-                  MaterialPageRoute<void>(builder: (_) => const ShowsScreen()))),
-        ]),
+        _CountsRow(onOpenTab: onOpenTab),
       ]),
     ];
     // Lazy: sections below the fold are not built until scrolled to.
@@ -769,9 +735,9 @@ class _PillState extends State<_Pill> {
       );
     }
     final c = Theme.of(context).colorScheme;
-    // .19 crossover, not .35: white on light amber was 3.77:1.
-    final ink = c.primary.computeLuminance() > .19
-        ? const Color(0xFF111111)
+    // Glass purple-blue primary pill (theme accent tokens).
+    final ink = c.brightness == Brightness.dark
+        ? const Color(0xFF14101F)
         : Colors.white;
     // Primary pill was a bare GestureDetector: no TalkBack button
     // (the non-primary Glass pill already had one via Glass).
@@ -792,11 +758,7 @@ class _PillState extends State<_Pill> {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(26),
             border: Border.all(color: Colors.white70, width: 1.2),
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [c.primary, Color.lerp(c.primary, Colors.black, .17)!],
-            ),
+            gradient: onairAccentGradient(context),
           ),
           child: ExcludeSemantics(
               child: Text(widget.text,
@@ -853,15 +815,88 @@ class _YouTubeLogo extends StatelessWidget {
 final _brand = brandPath();
 
 class _Brand extends CustomPainter {
-  const _Brand(this.color);
-  final Color color;
+  const _Brand(this.gradient);
+  final LinearGradient gradient;
 
   @override
   void paint(Canvas canvas, Size size) {
     canvas.scale(size.width / 464.1);
-    canvas.drawPath(_brand, Paint()..color = color);
+    // Glass purple-blue brand mark (theme accent tokens).
+    final paint = Paint()
+      ..shader = gradient.createShader(
+          Rect.fromLTWH(0, 0, 464.1, size.height * 464.1 / size.width));
+    canvas.drawPath(_brand, paint);
   }
 
   @override
-  bool shouldRepaint(_Brand old) => old.color != color;
+  bool shouldRepaint(_Brand old) => old.gradient != gradient;
+}
+
+/// Channels / My Shows count pills (old Home). Channels count is the
+/// merged library size (not favorites — that was the old bug here);
+/// My Shows count is the local list (Firebase off: phone-only),
+/// reloaded when the app resumes so a show added in My Shows shows.
+class _CountsRow extends StatefulWidget {
+  const _CountsRow({required this.onOpenTab});
+  final ValueChanged<int> onOpenTab;
+  @override
+  State<_CountsRow> createState() => _CountsRowState();
+}
+
+class _CountsRowState extends State<_CountsRow>
+    with WidgetsBindingObserver {
+  int? _shows;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _load();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final raw = await getPref('myShowsLocal');
+      final list = raw == null || raw.isEmpty ? const [] : jsonDecode(raw);
+      if (mounted) {
+        setState(() => _shows = list is List ? list.length : 0);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _shows = 0);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Wrap(
+        spacing: 10,
+        runSpacing: 10,
+        children: [
+          ValueListenableBuilder(
+            valueListenable: library,
+            builder: (_, lib, __) => _Pill(
+                lib == null
+                    ? 'Channels (…)'
+                    : 'Channels (${lib.channels.length})',
+                onTap: () => widget.onOpenTab(1)),
+          ),
+          _Pill(_shows == null ? 'My Shows (…)' : 'My Shows ($_shows)',
+              onTap: () async {
+            await pushOnce(context,
+                MaterialPageRoute<void>(
+                    builder: (_) => const ShowsScreen()));
+            _load();
+          }),
+        ],
+      );
 }

@@ -7,6 +7,7 @@ import 'data.dart';
 import 'dart:convert';
 import 'epg.dart';
 import 'playlists.dart';
+import 'channel.dart' show ChannelLogo;
 import 'theme.dart';
 import 'scanner.dart';
 import 'adult.dart' show AdultGate;
@@ -962,42 +963,6 @@ class _Logo extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = Theme.of(context).colorScheme;
-    final words = ch.name.trim().split(RegExp(r'\s+'))
-      ..removeWhere((w) => w.isEmpty);
-    final initials = words.isEmpty
-        ? '?'
-        : words.take(2).map((w) => String.fromCharCode(w.runes.first)).join().toUpperCase();
-    final letter = Container(
-      width: 46,
-      height: 46,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            c.onSurface.withValues(alpha: .16),
-            c.onSurface.withValues(alpha: .05),
-          ],
-        ),
-        border: Border.all(color: c.onSurface.withValues(alpha: .14)),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Text(initials,
-          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
-    );
-    return SizedBox(
-      width: 46,
-      height: 46,
-      child: !dataSaver.value && ch.logo.startsWith('http')
-          ? Image.network(ch.logo,
-              width: 46,
-              height: 46,
-              fit: BoxFit.contain,
-              gaplessPlayback: true,
-              cacheWidth: 140, errorBuilder: (_, __, ___) => letter)
-          : letter,
-    );
+    return ChannelLogo(name: ch.name, logo: ch.logo, size: 46, dataSaver: dataSaver.value);
   }
 }

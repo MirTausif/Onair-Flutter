@@ -201,6 +201,10 @@ class _ShowsState extends State<ShowsScreen> {
     final shown = _cacheShown;
     return Scaffold(
       appBar: AppBar(title: const Text('My Shows'), actions: [
+        IconButton(
+            tooltip: 'Import shows (JSON)',
+            icon: const Icon(Icons.file_upload_outlined),
+            onPressed: _import),
         IconButton(icon: const Icon(Icons.add), onPressed: () => _edit()),
       ]),
       body: list == null
@@ -252,7 +256,8 @@ class _ShowsState extends State<ShowsScreen> {
                           const SizedBox(width: 8),
                           const Expanded(
                               child: Text(
-                                  'Login ছাড়াই phone-এ save হচ্ছে। '
+                                  'Sync off — login লাগবে না। List, tiers, '
+                                  'stats সব এই phone-এই save হচ্ছে; '
                                   'Firebase চালু হলে sync হবে।',
                                   style: TextStyle(fontSize: 13))),
                           TextButton(
@@ -290,7 +295,10 @@ class _ShowsState extends State<ShowsScreen> {
                               ),
                             ),
                           )
-                        : view == 'tier'
+                        : shown.isEmpty && view != 'stats'
+                            ? const Center(
+                                child: Text('এই search/filter-এ কিছু নেই'))
+                            : view == 'tier'
                         ? _tierView(shown)
                         : view == 'stats'
                             ? _statsView(list)
@@ -397,19 +405,41 @@ class _ShowsState extends State<ShowsScreen> {
   Future<void> _editOnce([Map? m]) async {
     final name = TextEditingController(text: '${m?['t'] ?? ''}');
     final rating = TextEditingController(text: '${m?['r'] ?? ''}');
+    final poster = TextEditingController(text: '${m?['pp'] ?? ''}');
+    var type = m?['ty'] == 'm' ? 'm' : 's';
     final action = await showDialog<String>(
       context: context,
       builder: (c) => AlertDialog(
         title: Text(m == null ? 'Add show' : 'Edit show'),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          TextField(
-              controller: name,
-              decoration: const InputDecoration(hintText: 'Name')),
-          TextField(
-              controller: rating,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(hintText: 'Rating 0-10')),
-        ]),
+        content: StatefulBuilder(
+          builder: (c, setLocal) =>
+              Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+                controller: name,
+                decoration: const InputDecoration(hintText: 'Name')),
+            TextField(
+                controller: rating,
+                keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true),
+                decoration: const InputDecoration(hintText: 'Rating 0-10')),
+            TextField(
+                controller: poster,
+                decoration: const InputDecoration(
+                    hintText: 'Poster URL (optional)')),
+            const SizedBox(height: 8),
+            Row(children: [
+              ChoiceChip(
+                  label: const Text('Series'),
+                  selected: type == 's',
+                  onSelected: (_) => setLocal(() => type = 's')),
+              const SizedBox(width: 8),
+              ChoiceChip(
+                  label: const Text('Movie'),
+                  selected: type == 'm',
+                  onSelected: (_) => setLocal(() => type = 'm')),
+            ]),
+          ]),
+        ),
         actions: [
           if (m != null)
             TextButton(
@@ -423,8 +453,10 @@ class _ShowsState extends State<ShowsScreen> {
     );
     final typedName = name.text.trim();
     final typedRating = rating.text.trim();
+    final typedPoster = poster.text.trim();
     name.dispose();
     rating.dispose();
+    poster.dispose();
     if (!mounted) return;
     if (action == 'delete') {
       // Destructive and synced: one stray tap must not delete.
@@ -463,11 +495,99 @@ class _ShowsState extends State<ShowsScreen> {
       // 'r', so -1 is the stored sentinel (sanitized on load).
       // Before, the old rating silently survived the clear.
       'r': r == null ? -1 : r.clamp(0, 10),
+      'ty': type,
+      // Only a real URL/path is stored; clearing the field clears
+      // the poster ('' reads back as no poster, initials tile).
+      'pp': (typedPoster.startsWith('http') ||
+              typedPoster.startsWith('/'))
+          ? typedPoster
+          : '',
       // A new rating moves the show to its own tier again, and
       // drops a stale 10+ flag that kept showing after a downgrade.
       if (r != m?['r']) ...{'tv': -1, 'p': false},
       'u': DateTime.now().millisecondsSinceEpoch,
     });
+  }
+
+
+  bool _importing = false;
+
+  /// Restore shows from a pasted JSON export (list of maps with
+  /// t/r/ty/pp/id, or plain title strings). Local merge only:
+  /// existing ids keep the newer edit, nothing is invented, and a
+  /// bad paste changes nothing.
+  Future<void> _import() async {
+    if (_importing) return;
+    _importing = true;
+    try {
+      final ctrl = TextEditingController();
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('Import shows'),
+          content: TextField(
+            controller: ctrl,
+            maxLines: 6,
+            decoration: const InputDecoration(
+                hintText: 'JSON list paste করুন — [{"t":"Name","r":9.5}]'),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(c, false),
+                child: const Text('Cancel')),
+            FilledButton(
+                onPressed: () => Navigator.pop(c, true),
+                child: const Text('Import')),
+          ],
+        ),
+      );
+      final text = ctrl.text.trim();
+      ctrl.dispose();
+      if (ok != true || text.isEmpty || !mounted) return;
+      final decoded = jsonDecode(text);
+      if (decoded is! List) throw const FormatException('not a list');
+      var added = 0;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      for (final e in decoded) {
+        final Map m;
+        if (e is String && e.trim().isNotEmpty) {
+          m = {'t': e.trim()};
+        } else if (e is Map && '${e['t'] ?? ''}'.trim().isNotEmpty) {
+          m = e;
+        } else {
+          continue;
+        }
+        final title = '${m['t']}'.trim();
+        final existing = (all ?? <Map>[]).where(
+            (x) => '${x['t']}'.toLowerCase() == title.toLowerCase());
+        await _write('showSave', {
+          'id': m['id'] ??
+              (existing.isNotEmpty
+                  ? existing.first['id']
+                  : 's$now-${added++}'),
+          't': title,
+          if (m['r'] is num && (m['r'] as num).isFinite)
+            'r': (m['r'] as num).clamp(0, 10),
+          if (m['ty'] == 'm' || m['ty'] == 's') 'ty': m['ty'],
+          if (m['pp'] is String &&
+              ('${m['pp']}'.startsWith('http') ||
+                  '${m['pp']}'.startsWith('/')))
+            'pp': m['pp'],
+          'u': now,
+        });
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('Import শেষ — এখন ${all?.length ?? 0} shows')));
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('JSON পড়া গেল না, কিছু বদলায়নি')));
+      }
+    } finally {
+      _importing = false;
+    }
   }
 
   Widget _chip(String label, bool selected, VoidCallback pick) => Padding(
@@ -501,12 +621,26 @@ class _ShowsState extends State<ShowsScreen> {
         : path;
     // pp '/null' built a w154/null URL that bypassed the guard.
     final posterUrl = badPoster(built) ? '' : built;
-    final letter = Center(
-        child: Text('${m['t'] ?? '?'}',
+    final title = '${m['t'] ?? '?'}'.trim();
+    final letter = Container(
+        alignment: Alignment.center,
+        padding: const EdgeInsets.all(4),
+        decoration: BoxDecoration(
+            gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  OnairGlass.violet.withValues(alpha: .50),
+                  OnairGlass.blue.withValues(alpha: .32),
+                ])),
+        child: Text(title.isEmpty ? '?' : title,
             maxLines: 3,
             overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: 10)));
+            style: const TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w700,
+                color: Colors.white)));
     return SizedBox(
       width: width,
       height: height,
@@ -608,6 +742,18 @@ class _ShowsState extends State<ShowsScreen> {
             line('Waiting', '${list.length - rated.length}'),
             line('Average',
                 rated.isEmpty ? '—' : (sum / rated.length).toStringAsFixed(2)),
+            line('Rated %',
+                list.isEmpty ? '—' : '${(rated.length * 100 / list.length).round()}%'),
+            line('Median', () {
+              if (rated.isEmpty) return '—';
+              final rs = [for (final m in rated) (m['r'] as num).toDouble()]
+                ..sort();
+              final mid = rs.length ~/ 2;
+              final med = rs.length.isOdd
+                  ? rs[mid]
+                  : (rs[mid - 1] + rs[mid]) / 2;
+              return med.toStringAsFixed(2);
+            }()),
             // The list is already sorted from highest to lowest.
             if (rated.isNotEmpty) ...[
               line('Highest · ${mark(rated.first)}', '${rated.first['t']}'),
@@ -663,12 +809,13 @@ class _ShowsState extends State<ShowsScreen> {
               width: 48,
               height: 70,
               child: poster.isEmpty
-                  ? const Icon(Icons.movie_outlined)
+                  ? _poster(m, 48, 70)
                   : Image.network(
                       poster,
                       fit: BoxFit.cover,
                       cacheWidth: 154,
-                      errorBuilder: (_, __, ___) => const Icon(Icons.movie_outlined)),
+                      gaplessPlayback: true,
+                      errorBuilder: (_, __, ___) => _poster(m, 48, 70)),
             ),
           ),
           const SizedBox(width: 12),

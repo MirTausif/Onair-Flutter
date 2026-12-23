@@ -11,13 +11,22 @@ class PlayerSettings extends StatefulWidget {
 }
 
 class _PlayerSettingsState extends State<PlayerSettings> {
+  // Order/labels are the old app's 10. Values keep PlayerActivity.kt's
+  // meaning (1 Stretch, 2 Fill, 7 Smart, 8 Crop); 9 Auto is new and the
+  // player treats an unknown index as Fit until it learns Auto.
   static const aspects = {
-    '0': 'Original / Fit', '1': 'Stretch', '2': 'Crop to fill',
-    '3': '1:1', '4': '4:3', '5': '16:9', '6': '21:9',
+    '0': 'Original / Fit', '9': 'Auto', '3': '1:1', '4': '4:3',
+    '5': '16:9', '6': '21:9', '2': 'Fill (crop to fill)',
+    '8': 'Crop (zoomed)', '1': 'Stretch',
+    '7': 'Smart stretch (cut black borders)',
   };
+  // '' = Highest (legacy, no cap); 'auto' = adaptive (player parses no
+  // number, so also no cap, but the choice itself is remembered).
   static const qualities = {
-    '': 'Highest available', '1080': 'Up to 1080p', '720': 'Up to 720p',
-    '480': 'Up to 480p', '360': 'Up to 360p',
+    'auto': 'Auto', '': 'Highest available', '2160': '2160p 4K',
+    '1440': '1440p QHD', '1080': '1080p Full HD', '720': '720p HD',
+    '576': '576p', '480': '480p', '360': '360p', '240': '240p',
+    '144': '144p',
   };
   final agent = TextEditingController();
   final referer = TextEditingController();

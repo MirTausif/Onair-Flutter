@@ -304,12 +304,13 @@ class PlayerActivity : Activity() {
                 prefStr(settings, "subAlpha")?.toIntOrNull() ?: 255)
             val window = faded(prefStr(settings, "subWin") ?: "#000000",
                 prefStr(settings, "subWinA")?.toIntOrNull() ?: 0)
-            val back = Color.argb(
-                (prefStr(settings, "subBg")?.toIntOrNull() ?: 0).coerceIn(0, 255),
-                0, 0, 0)
+            val back = faded(prefStr(settings, "subBgColor") ?: "#000000",
+                (prefStr(settings, "subBg")?.toIntOrNull() ?: 0).coerceIn(0, 255))
             val edge = when (prefStr(settings, "subEdge")) {
                 "0" -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_NONE
                 "1" -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE
+                // Raised/Depressed have no CaptionStyleCompat type;
+                // drop shadow is the closest readable rendering.
                 else -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
             }
             setApplyEmbeddedStyles(false)
@@ -318,6 +319,11 @@ class PlayerActivity : Activity() {
                     "1" -> android.graphics.Typeface.SANS_SERIF
                     "2" -> android.graphics.Typeface.SERIF
                     "3" -> android.graphics.Typeface.MONOSPACE
+                    "4" -> android.graphics.Typeface.create("casual", android.graphics.Typeface.NORMAL)
+                    "5" -> android.graphics.Typeface.create("cursive", android.graphics.Typeface.NORMAL)
+                    // Small caps has no Android typeface family; sans
+                    // is the closest (preview shows the casing).
+                    "6" -> android.graphics.Typeface.SANS_SERIF
                     else -> null
                 }))
             setFractionalTextSize(androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION *
@@ -325,7 +331,7 @@ class PlayerActivity : Activity() {
                 // through; a NaN text size broke subtitle layout.
                 (prefStr(settings, "subSize")?.toFloatOrNull()
                     ?.takeIf { it.isFinite() } ?: 1f)
-                    .coerceIn(0.25f, 3f))
+                    .coerceIn(0.25f, 4f))
         }
         val start = prefStr(settings, "aspect")?.toIntOrNull() ?: 0
         // Shorts fill-crop must win over the saved aspect (this used to
@@ -416,8 +422,8 @@ class PlayerActivity : Activity() {
         var aspect = start
         button("Aspect") {
             val labels = listOf("Original / Fit", "Stretch", "Fill (crop to fill)", "1:1", "4:3", "16:9", "21:9",
-                "Smart stretch (cut black borders)", "Crop (zoomed)")
-            val ratios = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9, 0f, 0f)
+                "Smart stretch (cut black borders)", "Crop (zoomed)", "Auto")
+            val ratios = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9, 0f, 0f, 0f)
             choose("Aspect ratio", labels, aspect) {
                 aspect = it
                 view.resizeMode = when (it) {

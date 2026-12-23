@@ -149,6 +149,108 @@ String _img(dynamic v) {
   return _s(v);
 }
 
+
+/// Honest channel count: always the actual list length handed in.
+/// Never hardcode an old total (old 16,653 vs current list) and
+/// never invent OnairTV/JAVair counts — callers pass list.length.
+String channelCountLabel(int count, [String noun = 'channels']) =>
+    '$count $noun';
+
+/// Initials for a logo placeholder: first letters of the first two
+/// real words, skipping bracket/quality noise like "[HD]".
+String channelInitials(String name) {
+  final words = name
+      .replaceAll(RegExp(r'[\[\](){}|]'), ' ')
+      .split(RegExp(r'\s+'))
+      .where((w) => w.isNotEmpty && RegExp(r'[A-Za-z0-9]').hasMatch(w))
+      .toList();
+  if (words.isEmpty) return '?';
+  return words
+      .take(2)
+      .map((w) => String.fromCharCode(w.runes.first))
+      .join()
+      .toUpperCase();
+}
+
+/// Shared channel logo: cached network image over a deterministic
+/// purple-blue initials placeholder. Missing/broken logo, or
+/// [dataSaver] on (Settings "no logos"), shows the initials tile —
+/// never a blank box, never an invented logo URL. Home/Live should
+/// pass dataSaver.value here so every surface behaves the same.
+class ChannelLogo extends StatelessWidget {
+  const ChannelLogo({
+    super.key,
+    required this.name,
+    required this.logo,
+    this.size = 46,
+    this.dataSaver = false,
+    this.radius = 14,
+  });
+  final String name, logo;
+  final double size, radius;
+  final bool dataSaver;
+
+  @override
+  Widget build(BuildContext context) {
+    // Stable hue per channel from its name (same tile every visit).
+    var hash = 0;
+    for (final r in name.runes) {
+      hash = (hash * 31 + r) & 0x7fffffff;
+    }
+    final hues = <(Color, Color)>[
+      (OnairGlass.violet, OnairGlass.blue),
+      (OnairGlass.indigo, OnairGlass.violet),
+      (const Color(0xFF6C3FD8), OnairGlass.indigo),
+      (OnairGlass.blue, OnairGlass.indigo),
+    ];
+    final (a, b) = hues[hash % hues.length];
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final placeholder = Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            a.withValues(alpha: dark ? .55 : .38),
+            b.withValues(alpha: dark ? .35 : .24),
+          ],
+        ),
+        border: OnairGlass.border(context),
+        borderRadius: BorderRadius.circular(radius),
+      ),
+      child: Text(channelInitials(name),
+          style: TextStyle(
+              fontSize: size * .34,
+              fontWeight: FontWeight.w800,
+              color: dark ? Colors.white : const Color(0xFF241B4D))),
+    );
+    final url = logo.trim();
+    if (dataSaver || !url.startsWith('http')) return placeholder;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(radius),
+      child: SizedBox(
+        width: size,
+        height: size,
+        child: Stack(fit: StackFit.expand, children: [
+          placeholder,
+          Image.network(
+            url,
+            fit: BoxFit.contain,
+            // Decode near display size: full-size logos in a long
+            // list were memory + scroll cost for no visual gain.
+            cacheWidth: (size * 3).round(),
+            gaplessPlayback: true,
+            errorBuilder: (_, __, ___) => placeholder,
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
 class ChannelPage extends StatefulWidget {
   const ChannelPage({super.key, required this.slug, required this.fetch});
   final String slug;
@@ -162,12 +264,15 @@ class _ChannelState extends State<ChannelPage> {
   bool loading = true, failed = false, gate = false, resolving = false, ok18 = false;
   String tab = 'Chat'; // Chat | Videos | Clips | About
   List<Map> messages = [], videos = [], clips = [];
-  bool chatFailed = false, listsLoaded = false;
+  bool chatFailed = false, listsLoaded = false, saver = false;
   Timer? _poll, _viewers;
 
   @override
   void initState() {
     super.initState();
+    getPref('dataSaver').then((v) {
+      if (mounted && v == '1') setState(() => saver = true);
+    }).catchError((Object _) => null);
     AdultGate.enabled.addListener(_gateChanged);
     AdultGate.unlockTick.addListener(_gateChanged);
     _load();
@@ -491,13 +596,25 @@ class _ChannelState extends State<ChannelPage> {
                 child: SizedBox(
                   width: 128,
                   height: 72,
-                  child: thumb.startsWith('http')
+                  child: !saver && thumb.startsWith('http')
                       ? Image.network(thumb,
                           fit: BoxFit.cover,
                           cacheWidth: 360,
-                          errorBuilder: (_, __, ___) =>
-                              const Icon(Icons.play_arrow))
-                      : const Icon(Icons.play_arrow),
+                          gaplessPlayback: true,
+                          errorBuilder: (_, __, ___) => ChannelLogo(
+                              name: _s(v['session_title']).isEmpty
+                                  ? _s(v['title'])
+                                  : _s(v['session_title']),
+                              logo: '',
+                              size: 72,
+                              radius: 10))
+                      : ChannelLogo(
+                          name: _s(v['session_title']).isEmpty
+                              ? _s(v['title'])
+                              : _s(v['session_title']),
+                          logo: '',
+                          size: 72,
+                          radius: 10),
                 ),
               ),
               const SizedBox(width: 10),
@@ -569,16 +686,12 @@ class _ChannelState extends State<ChannelPage> {
           ],
           ListTile(
             contentPadding: EdgeInsets.zero,
-            leading: CircleAvatar(
+            leading: ChannelLogo(
+                name: _s(c['name']).isEmpty ? widget.slug : _s(c['name']),
+                logo: _s(c['avatar']),
+                size: 56,
                 radius: 28,
-                backgroundImage: _s(c['avatar']).startsWith('http')
-                    ? ResizeImage(NetworkImage(_s(c['avatar'])), width: 112)
-                    : null,
-                onBackgroundImageError:
-                    _s(c['avatar']).startsWith('http') ? (_, __) {} : null,
-                child: _s(c['avatar']).startsWith('http')
-                    ? null
-                    : const Icon(Icons.person)),
+                dataSaver: saver),
             title: Text(
                 '${_s(c['name'])}${c['verified'] == true ? ' ✓' : ''}',
                 style: const TextStyle(fontWeight: FontWeight.w800)),

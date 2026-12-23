@@ -11,11 +11,170 @@ import 'gaming.dart';
 import 'home.dart';
 import 'icons.dart';
 import 'live.dart';
+import 'playlists.dart' show chooseGuest, onairAccentGradient, onairAccentInk;
 import 'settings.dart';
 import 'show.dart';
 import 'sports.dart';
 import 'youtube.dart';
 import 'theme.dart';
+
+/// First-launch login, like the old app: big Onair, Continue with
+/// Google (white pill), Continue as guest, guest note. Firebase
+/// config nai in this build, so Google cannot really sign in — the
+/// tap says that honestly instead of faking a login. Guest enters
+/// and the choice is remembered (authMode pref, playlists.dart);
+/// Settings > Profile can sign out / switch back to this screen.
+class LoginScreen extends StatelessWidget {
+  const LoginScreen({super.key});
+
+  Future<void> _google(BuildContext context) => showDialog<void>(
+        context: context,
+        builder: (d) => AlertDialog(
+          title: const Text('Google login ekhon hobe na'),
+          content: const Text(
+              'Ei build-e Firebase config nai, tai Google diye login '
+              'kora jabe na. Guest hishebe dhukun — favorites, playlist '
+              'ar My Shows phone-ei save thakbe. Firebase config ele '
+              'Google login chalu hobe.'),
+          actions: [
+            FilledButton(
+                onPressed: () => Navigator.pop(d),
+                child: const Text('Bujhlam')),
+          ],
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    final p = MediaQuery.paddingOf(context);
+    return Scaffold(
+      body: _Background(
+        child: SafeArea(
+          child: SingleChildScrollView(
+            physics: const BouncingScrollPhysics(),
+            padding: EdgeInsets.fromLTRB(24, p.top + 48, 24, 32),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const SizedBox(height: 24),
+                Semantics(
+                  label: 'Onair',
+                  child: CustomPaint(
+                    size: const Size(220, 62),
+                    painter: _LoginBrand(onairAccentGradient(context)),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Text('Welcome to Onair',
+                    style: TextStyle(
+                        fontSize: 26,
+                        fontWeight: FontWeight.w800,
+                        color: c.onSurface)),
+                const SizedBox(height: 8),
+                Text(
+                    'Live TV, movies, series ar aro onek kichu — '
+                    'ek app-ei.',
+                    style: TextStyle(color: c.onSurfaceVariant)),
+                const SizedBox(height: 40),
+                // Continue with Google: white pill like the old app.
+                Semantics(
+                  button: true,
+                  label: 'Continue with Google',
+                  onTap: () => _google(context),
+                  child: GestureDetector(
+                    onTap: () => _google(context),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 20, vertical: 16),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(28),
+                        border: Border.all(
+                            color: c.onSurface.withValues(alpha: .15)),
+                      ),
+                      child: const Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text('G',
+                              style: TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w900,
+                                  color: Color(0xFF4285F4))),
+                          SizedBox(width: 12),
+                          Flexible(
+                            child: Text('Continue with Google',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700,
+                                    color: Color(0xFF1F1F1F))),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Semantics(
+                  button: true,
+                  label: 'Continue as guest',
+                  onTap: chooseGuest,
+                  child: GestureDetector(
+                    onTap: chooseGuest,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 20, vertical: 16),
+                      decoration: BoxDecoration(
+                        gradient: onairAccentGradient(context),
+                        borderRadius: BorderRadius.circular(28),
+                        border: Border.all(color: Colors.white38),
+                      ),
+                      child: Text('Continue as guest',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w800,
+                              color: onairAccentInk(context))),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 20),
+                Text(
+                    'Guest hishebe dhukle login charai sob cholbe. '
+                    'Favorites, playlist ar My Shows ei phone-ei save '
+                    'thakbe — onno phone-e sync hobe na, karon ekhon '
+                    'Firebase config nai.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        fontSize: 13, color: c.onSurfaceVariant)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+final _loginBrand = brandPath();
+
+class _LoginBrand extends CustomPainter {
+  const _LoginBrand(this.gradient);
+  final LinearGradient gradient;
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.scale(size.width / 464.1);
+    final paint = Paint()
+      ..shader = gradient.createShader(
+          Rect.fromLTWH(0, 0, 464.1, size.height * 464.1 / size.width));
+    canvas.drawPath(_loginBrand, paint);
+  }
+
+  @override
+  bool shouldRepaint(_LoginBrand old) => old.gradient != gradient;
+}
 
 class Shell extends StatefulWidget {
   const Shell({

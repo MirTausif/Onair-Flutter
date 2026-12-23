@@ -7,6 +7,63 @@ import 'data.dart';
 import 'show.dart';
 import 'theme.dart';
 
+// ---------------------------------------------------------------- account
+// Shared account state lives here because this lane may only edit
+// home/settings/playlists/main/shell and playlists.dart is already
+// imported by settings (home/shell/main import it too, no cycle:
+// playlists never imports them back).
+//
+// Firebase config nai in this build, so Google sign-in cannot really
+// happen: the login screen says so honestly and only Guest enters.
+// authMode: '' = no choice yet (login screen), 'guest' = entered.
+final authMode = ValueNotifier<String>('');
+final profileName = ValueNotifier<String>('Guest');
+
+Future<void> loadAuthMode() async {
+  try {
+    final m = await getPref('authMode');
+    authMode.value = m == 'guest' ? 'guest' : '';
+    final n = await getPref('profileName');
+    if (n != null && n.trim().isNotEmpty) profileName.value = n.trim();
+  } catch (_) {
+    authMode.value = '';
+  }
+}
+
+Future<void> chooseGuest() async {
+  authMode.value = 'guest';
+  await setPref('authMode', 'guest');
+}
+
+/// Sign out / switch account: back to the login screen. Local data
+/// (favorites, playlists, My Shows) stays on the phone.
+Future<void> signOutToLogin() async {
+  authMode.value = '';
+  await setPref('authMode', '');
+}
+
+Future<void> saveProfileName(String name) async {
+  final n = name.trim().isEmpty ? 'Guest' : name.trim();
+  profileName.value = n;
+  await setPref('profileName', n);
+}
+
+/// Old-app glass purple-blue accent, from the theme tokens
+/// (accents['violet'] + accents['blue'], [dark, light] pairs).
+LinearGradient onairAccentGradient(BuildContext context) {
+  final dark = Theme.of(context).brightness == Brightness.dark;
+  return LinearGradient(
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+    colors: [accents['violet']![dark ? 0 : 1], accents['blue']![dark ? 0 : 1]],
+  );
+}
+
+Color onairAccentInk(BuildContext context) =>
+    Theme.of(context).brightness == Brightness.dark
+        ? const Color(0xFF14101F)
+        : Colors.white;
+
 /// Import links and tick one or more playlists; ticked ones are merged.
 /// Pref "playlist": ticked entries, one per line ("" = only Onair Playlist).
 /// Pref "playlists": every saved link.
@@ -22,6 +79,9 @@ class _PlaylistState extends State<PlaylistSettings> {
   Set<String> ticked = {builtInPlaylist};
   bool busy = true; // until _load lands: ticks before it were overwritten
   Map<String, String> names = {};
+  // key -> {count, at}: channel count + import date per playlist,
+  // recorded on import (old app showed count + date on the row).
+  Map<String, Map<String, dynamic>> meta = {};
 
   @override
   void initState() {
@@ -60,6 +120,17 @@ class _PlaylistState extends State<PlaylistSettings> {
         names = {
           for (final e in decoded.entries)
             if (e.value is String) '${e.key}': e.value as String
+        };
+      }
+    } catch (_) {}
+    try {
+      final dynamic decoded =
+          jsonDecode(await getPref('playlistMeta') ?? '{}');
+      if (decoded is Map) {
+        meta = {
+          for (final e in decoded.entries)
+            if (e.value is Map)
+              '${e.key}': Map<String, dynamic>.from(e.value as Map)
         };
       }
     } catch (_) {}
@@ -133,6 +204,11 @@ class _PlaylistState extends State<PlaylistSettings> {
       if (name != null && mounted) {
         if (!saved.contains(key)) saved = [...saved, key];
         if (name.isNotEmpty) names[key] = name;
+        meta[key] = {
+          'count': list.length,
+          'at': DateTime.now().toIso8601String(),
+        };
+        await setPref('playlistMeta', jsonEncode(meta));
         await setPref('playlists', jsonEncode(saved));
         await _saveNames();
         url.clear();
@@ -193,7 +269,11 @@ class _PlaylistState extends State<PlaylistSettings> {
   }
 
   Future<void> _remove(String link) async {
-    setState(() => saved = saved.where((e) => e != link).toList());
+    setState(() {
+      saved = saved.where((e) => e != link).toList();
+      meta.remove(link);
+    });
+    await setPref('playlistMeta', jsonEncode(meta));
     await setPref('playlists', jsonEncode(saved));
     if (ticked.contains(link)) await _apply({...ticked}..remove(link));
     if (link.startsWith('file:')) await _dropCopy(link.substring(5));
@@ -235,10 +315,38 @@ class _PlaylistState extends State<PlaylistSettings> {
     }
   }
 
+  String _metaLine(String key) {
+    final m = meta[key];
+    if (m == null) return 'Count/date jana nai — abar import korle save hobe';
+    final count = m['count'];
+    final at = DateTime.tryParse('${m['at'] ?? ''}');
+    final date = at == null
+        ? ''
+        : ' · ${at.year}-${at.month.toString().padLeft(2, '0')}-${at.day.toString().padLeft(2, '0')}';
+    return '${count is num ? '${count.toInt()} channels' : 'channels ?'}$date';
+  }
+
+  /// Saved playlists newest-first (only ones with a recorded date).
+  List<String> get _recentlyAdded {
+    final dated = [
+      for (final k in saved)
+        if (meta[k]?['at'] != null) k
+    ]..sort((a, b) => '${meta[b]!['at']}'.compareTo('${meta[a]!['at']}'));
+    return dated.take(5).toList();
+  }
+
   Widget _row(String key, String label) => CheckboxListTile(
         contentPadding: EdgeInsets.zero,
         controlAffinity: ListTileControlAffinity.leading,
         title: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle: key == builtInPlaylist
+            ? ValueListenableBuilder(
+                valueListenable: library,
+                builder: (_, lib, __) => Text(lib == null
+                    ? 'Onair Playlist · loading…'
+                    : 'Onair Playlist · ${lib.channels.length} channels (ticked sob merge)'))
+            : Text(_metaLine(key),
+                maxLines: 1, overflow: TextOverflow.ellipsis),
         value: ticked.contains(key),
         secondary: key == builtInPlaylist
             ? null
@@ -276,6 +384,22 @@ class _PlaylistState extends State<PlaylistSettings> {
           TextButton(
               onPressed: busy ? null : _importFile,
               child: const Text('Import from file')),
+          if (_recentlyAdded.isNotEmpty) ...[
+            const Padding(
+              padding: EdgeInsets.only(top: 8, bottom: 4),
+              child: Text('Recently added',
+                  style: TextStyle(fontWeight: FontWeight.w700)),
+            ),
+            for (final k in _recentlyAdded)
+              ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.playlist_add_check),
+                title: Text(names[k] ?? k,
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
+                subtitle: Text(_metaLine(k)),
+              ),
+          ],
           _row(builtInPlaylist, 'Onair Playlist'),
           for (final link in saved) _row(link, names[link] ?? link),
           TextButton(

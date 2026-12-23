@@ -49,12 +49,19 @@ Future<void> _autoScan() async {
 }
 
 Future<void> _autoScanInner() async {
-  final days = int.tryParse(await getPref('recheck') ?? '') ?? 0;
-  if (days <= 0) return;
+  if (await getPref('scannerOn') == '0') return; // Scanner on toggle
+  // Hours now (old app: 1/6/12 hours, 1/3/7 days); migrate the old
+  // day-only 'recheck' pref when the new key was never written.
+  var hours = int.tryParse(await getPref('recheckHours') ?? '');
+  if (hours == null) {
+    final days = int.tryParse(await getPref('recheck') ?? '') ?? 0;
+    hours = days > 0 ? days * 24 : 0;
+  }
+  if (hours <= 0) return;
   final last = int.tryParse(await getPref('lastScan') ?? '') ?? 0;
-  if (DateTime.now().millisecondsSinceEpoch - last < days * 86400000) return;
+  if (DateTime.now().millisecondsSinceEpoch - last < hours * 3600000) return;
   final count = int.tryParse(await getPref('scanCount') ?? '') ?? 100;
-  await scan(count <= 0 ? 100 : count);
+  await scan(count == 0 ? 100 : count); // -1 = All
 }
 
 Future<bool> _alive(String url) async {
@@ -89,7 +96,7 @@ Future<void> scan(int count, {bool onlyDead = false}) async {
             : !scanStatus.value.containsKey(u))
         .toList();
     if (todo.isEmpty && !onlyDead) todo = web;
-    todo = todo.take(count < 0 ? 0 : count).toList();
+    todo = count < 0 ? todo : todo.take(count).toList(); // -1 = All
     // Mutate one working copy: spreading the whole (up to 16k-entry)
     // status map every 5 channels was O(n^2) copying per round.
     // Progress updates already rebuild listeners reading the map.
@@ -109,6 +116,17 @@ Future<void> scan(int count, {bool onlyDead = false}) async {
     // next auto re-check for days because of it.
     if (!_stop) {
       await setPref('lastScan', '${DateTime.now().millisecondsSinceEpoch}');
+      // 'Delete permanently': channels found dead THIS round go to the
+      // removed list (same store the Dead sheet uses, so Restore there
+      // can still undo). 'Move to Dead list' (default) only marks them.
+      if (await getPref('deadAction') == 'delete') {
+        final deadNow = [for (final u in todo) if (working[u] == false) u];
+        if (deadNow.isNotEmpty) {
+          final gone = await removedChannels()..addAll(deadNow);
+          await setPref('removed', jsonEncode(gone.toList()));
+          await loadLibrary();
+        }
+      }
     }
   } finally {
     scanProgress.value = null;
@@ -122,7 +140,9 @@ class ScannerSettings extends StatefulWidget {
 }
 
 class _ScannerState extends State<ScannerSettings> {
-  int count = 100, recheck = 0;
+  int count = 100, recheck = 0; // recheck in hours; count -1 = All
+  bool scannerOn = true;
+  String deadAction = 'list';
   bool _touched = false; // pick before load lands wins
 
   @override
@@ -133,11 +153,19 @@ class _ScannerState extends State<ScannerSettings> {
 
   Future<void> _load() async {
     final n = int.tryParse(await getPref('scanCount') ?? '');
-    final d = int.tryParse(await getPref('recheck') ?? '');
+    var h = int.tryParse(await getPref('recheckHours') ?? '');
+    if (h == null) {
+      final d = int.tryParse(await getPref('recheck') ?? '') ?? 0;
+      h = d > 0 ? d * 24 : 0;
+    }
+    final on = await getPref('scannerOn');
+    final act = await getPref('deadAction');
     if (!mounted || _touched) return;
     setState(() {
-      count = const [100, 200, 500].contains(n) ? n! : 100;
-      recheck = const [0, 1, 3, 7].contains(d) ? d! : 0;
+      count = const [25, 50, 100, 250, 500, -1].contains(n) ? n! : 100;
+      recheck = const [0, 1, 6, 12, 24, 72, 168].contains(h) ? h! : 0;
+      scannerOn = on != '0';
+      deadAction = act == 'delete' ? 'delete' : 'list';
     });
   }
 
@@ -223,25 +251,46 @@ class _ScannerState extends State<ScannerSettings> {
             final dead = scanStatus.value.values.where((v) => !v).length;
             final running = scanProgress.value != null;
             return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Scanner on'),
+                subtitle: const Text('বন্ধ থাকলে নিজে থেকে re-check হবে না; Scan now তবু চলবে।'),
+                value: scannerOn,
+                onChanged: (v) {
+                  _touched = true;
+                  setState(() => scannerOn = v);
+                  setPref('scannerOn', v ? '1' : '0');
+                },
+              ),
               Row(children: [
                 const Expanded(child: Text('Channels per round')),
-                Pick<int>(title: 'Channels per round', value: count, items: const {100: '100', 200: '200', 500: '500'}, onChanged: (v) {
+                Pick<int>(title: 'Channels per round', value: count, items: const {25: '25', 50: '50', 100: '100', 250: '250', 500: '500', -1: 'All'}, onChanged: (v) {
                     _touched = true;
                     setState(() => count = v);
-                    setPref('scanCount', '$count');
+                    setPref('scanCount', '$v');
                   }),
               ]),
               Row(children: [
                 const Expanded(child: Text('Re-check every')),
-                Pick<int>(title: 'Re-check every', value: recheck, items: const {0: 'Off', 1: '1 day', 3: '3 days', 7: '7 days'}, onChanged: (v) {
+                Pick<int>(title: 'Re-check every', value: recheck, items: const {0: 'Off', 1: '1 hour', 6: '6 hours', 12: '12 hours', 24: '1 day', 72: '3 days', 168: '7 days'}, onChanged: (v) {
                     _touched = true;
                     setState(() => recheck = v);
-                    setPref('recheck', '$recheck');
+                    setPref('recheckHours', '$v');
+                    // Keep the legacy day key roughly in step.
+                    setPref('recheck', '${v ~/ 24}');
+                  }),
+              ]),
+              Row(children: [
+                const Expanded(child: Text('When a channel is dead')),
+                Pick<String>(title: 'When a channel is dead', value: deadAction, items: const {'list': 'Move to Dead list', 'delete': 'Delete permanently'}, onChanged: (v) {
+                    _touched = true;
+                    setState(() => deadAction = v);
+                    setPref('deadAction', v);
                   }),
               ]),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('Show only working channels'),
+                title: const Text('Show only working channels (hide red dot)'),
                 value: hideDead.value,
                 onChanged: (v) {
                   hideDead.value = v;

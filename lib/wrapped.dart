@@ -17,6 +17,8 @@ final _adultName = RegExp(
 
 class _WrappedState extends State<WrappedScreen> {
   Map<String, dynamic> days = {};
+  List<String> recentNames = [];
+  bool loading = true;
   int range = 7; // 0 = all
   bool byData = false;
 
@@ -50,9 +52,28 @@ class _WrappedState extends State<WrappedScreen> {
             clean['${d.key}'] = day;
           }
         }
-        setState(() => days = clean);
+        if (mounted) setState(() => days = clean);
       }
     } catch (_) {}
+    // Recent history (local pref) complements the wrapped totals;
+    // adult names stay hidden while the gate is closed.
+    try {
+      final raw = await getPref('recent');
+      if (raw != null && mounted) {
+        final list = jsonDecode(raw);
+        if (list is List) {
+          setState(() => recentNames = [
+                for (final m in list)
+                  if (m is Map &&
+                      '${m['n'] ?? ''}'.isNotEmpty &&
+                      (AdultGate.open ||
+                          !_adultName.hasMatch('${m['n']}')))
+                    '${m['n']}'
+              ].take(10).toList());
+        }
+      }
+    } catch (_) {}
+    if (mounted) setState(() => loading = false);
   }
 
   String _time(num s) => s < 3600
@@ -102,18 +123,26 @@ class _WrappedState extends State<WrappedScreen> {
   Widget _graph() {
     final count = range == 7 ? 7 : 30;
     final now = DateTime.now();
+    num daySecs(String key) {
+      final day = days[key];
+      if (day is! Map) return 0;
+      var sum = 0.0;
+      for (final e in day.entries) {
+        if (!AdultGate.open && _adultName.hasMatch('${e.key}')) continue;
+        sum += ((e.value as List)[0] as num).toDouble();
+      }
+      return sum;
+    }
+
     final secs = <num>[
       for (var i = count - 1; i >= 0; i--)
-        ((days[DateTime(now.year, now.month, now.day - i)
-                    .toIso8601String()
-                    .substring(0, 10)] as Map?)
-                ?.values
-                .fold<num>(0, (a, v) => a + ((v as List)[0] as num))) ??
-            0
+        daySecs(DateTime(now.year, now.month, now.day - i)
+            .toIso8601String()
+            .substring(0, 10))
     ];
     final most = secs.fold<num>(0, (a, v) => v > a ? v : a);
     final scale = most < 1 ? 1 : most;
-    final color = Theme.of(context).colorScheme.primary;
+    final color = OnairGlass.hue(context);
     return Glass(
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text('Last $count days · highest ${_time(most)}'),
@@ -127,7 +156,14 @@ class _WrappedState extends State<WrappedScreen> {
                   height: 3 + 77 * s / scale,
                   margin: const EdgeInsets.symmetric(horizontal: 1),
                   decoration: BoxDecoration(
-                      color: color.withValues(alpha: s == 0 ? .2 : .9),
+                      gradient: LinearGradient(
+                          begin: Alignment.bottomCenter,
+                          end: Alignment.topCenter,
+                          colors: [
+                            color.withValues(alpha: s == 0 ? .18 : .55),
+                            OnairGlass.blue
+                                .withValues(alpha: s == 0 ? .18 : .95),
+                          ]),
                       borderRadius: BorderRadius.circular(3)),
                 ),
               ),
@@ -166,40 +202,147 @@ class _WrappedState extends State<WrappedScreen> {
       ..sort((a, b) => b.value[k].compareTo(a.value[k]));
     final secs = total.values.fold<num>(0, (a, v) => a + v[0]);
     final bytes = total.values.fold<num>(0, (a, v) => a + v[1]);
+    // Honest derived stats, all from the same local pref: active
+    // days in range, best day, daily average, channel count.
+    final perDay = <String, num>{};
+    for (final d in days.entries) {
+      if (d.key.compareTo(from) < 0 || d.key.compareTo(today) > 0) continue;
+      var sum = 0.0;
+      for (final c in (d.value as Map).entries) {
+        if (!AdultGate.open && adultName.hasMatch('${c.key}')) continue;
+        sum += ((c.value as List)[0] as num).toDouble();
+      }
+      if (sum > 0) perDay[d.key] = sum;
+    }
+    final activeDays = perDay.length;
+    final best = perDay.entries.fold<MapEntry<String, num>?>(
+        null, (a, e) => a == null || e.value > a.value ? e : a);
+    final rangeDays = range == 0 ? activeDays : range;
+    Widget stat(String label, String value) => SizedBox(
+          width: 150,
+          child: Glass(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(value,
+                      style: const TextStyle(
+                          fontSize: 19, fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 2),
+                  Text(label, style: const TextStyle(fontSize: 12)),
+                ]),
+          ),
+        );
     return Scaffold(
       appBar: AppBar(title: const Text('My TV Wrapped')),
-      body: ListView(padding: const EdgeInsets.all(14), children: [
-        Wrap(spacing: 8, children: [
-          for (final e in {1: 'Today', 7: '7 days', 30: '30 days', 0: 'All'}.entries)
-            ChoiceChip(
-                label: Text(e.value),
-                selected: range == e.key,
-                onSelected: (_) => setState(() => range = e.key)),
-        ]),
-        const SizedBox(height: 14),
-        Glass(child: Text('Watch time: ${_time(secs)}\nData used: ${_size(bytes)}')),
-        const SizedBox(height: 14),
-        if (range != 1) ...[_graph(), const SizedBox(height: 14)],
-        Wrap(spacing: 8, children: [
-          ChoiceChip(
-              label: const Text('By time'),
-              selected: !byData,
-              onSelected: (_) => setState(() => byData = false)),
-          ChoiceChip(
-              label: const Text('By data'),
-              selected: byData,
-              onSelected: (_) => setState(() => byData = true)),
-        ]),
-        for (var i = 0; i < top.length && i < 10; i++)
-          ListTile(
-            leading: Text('${i + 1}'),
-            title: Text(top[i].key, maxLines: 1, overflow: TextOverflow.ellipsis),
-            trailing: Text('${_time(top[i].value[0])} · ${_size(top[i].value[1])}'),
-          ),
-        if (top.isEmpty) const ListTile(title: Text('এখনো কোনো হিসাব নেই')),
-        const SizedBox(height: 14),
-        OutlinedButton(onPressed: _reset, child: const Text('Reset Wrapped data')),
-      ]),
+      body: loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(padding: const EdgeInsets.all(14), children: [
+              Wrap(spacing: 8, children: [
+                for (final e in {1: 'Today', 7: '7 days', 30: '30 days', 0: 'All'}.entries)
+                  ChoiceChip(
+                      label: Text(e.value),
+                      selected: range == e.key,
+                      onSelected: (_) => setState(() => range = e.key)),
+              ]),
+              const SizedBox(height: 14),
+              // Hero: the old "My TV Wrapped" card, purple-blue glass.
+              Container(
+                decoration: OnairGlass.card(context,
+                    radius: 26, glow: true, hero: true),
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('My TV Wrapped',
+                          style: TextStyle(
+                              fontSize: 22, fontWeight: FontWeight.w800)),
+                      const SizedBox(height: 6),
+                      Text(secs == 0
+                          ? 'এই সময়ে এখনো দেখা হয়নি'
+                          : 'Watch time: ${_time(secs)} · Data: ${_size(bytes)}'),
+                      if (top.isNotEmpty)
+                        Text(
+                            'সবচেয়ে বেশি: ${top.first.key} (${_time(top.first.value[0])})'),
+                    ]),
+              ),
+              const SizedBox(height: 14),
+              if (secs == 0 && top.isEmpty)
+                Glass(
+                  child: Column(children: [
+                    const Icon(Icons.bar_chart_outlined, size: 40),
+                    const SizedBox(height: 8),
+                    const Text('এখনো কোনো হিসাব নেই',
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 4),
+                    const Text(
+                        'Channel দেখলেই এখানে সময়, data আর top channel '
+                        'জমবে — সব হিসাব এই phone-এই থাকে।',
+                        textAlign: TextAlign.center),
+                  ]),
+                )
+              else ...[
+                Wrap(spacing: 10, runSpacing: 10, children: [
+                  stat('Watch time', _time(secs)),
+                  stat('Data used', _size(bytes)),
+                  stat('Active days', '$activeDays'),
+                  stat('Channels', '${total.length}'),
+                  stat('Daily average',
+                      rangeDays == 0 ? '—' : _time(secs / rangeDays)),
+                  stat('Best day',
+                      best == null ? '—' : '${best.key} · ${_time(best.value)}'),
+                ]),
+                const SizedBox(height: 14),
+                if (range != 1) ...[_graph(), const SizedBox(height: 14)],
+                Wrap(spacing: 8, children: [
+                  ChoiceChip(
+                      label: const Text('By time'),
+                      selected: !byData,
+                      onSelected: (_) => setState(() => byData = false)),
+                  ChoiceChip(
+                      label: const Text('By data'),
+                      selected: byData,
+                      onSelected: (_) => setState(() => byData = true)),
+                ]),
+                const SizedBox(height: 6),
+                for (var i = 0; i < top.length && i < 10; i++)
+                  ListTile(
+                    leading: CircleAvatar(
+                        radius: 15,
+                        backgroundColor: OnairGlass.hue(context)
+                            .withValues(alpha: .25),
+                        child: Text('${i + 1}',
+                            style: const TextStyle(
+                                fontWeight: FontWeight.w800))),
+                    title: Text(top[i].key,
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: secs > 0
+                        ? LinearProgressIndicator(
+                            value: (top[i].value[0] / secs)
+                                .clamp(0.0, 1.0)
+                                .toDouble(),
+                            minHeight: 5,
+                            color: OnairGlass.hue(context))
+                        : null,
+                    trailing: Text(
+                        '${_time(top[i].value[0])} · ${_size(top[i].value[1])}'),
+                  ),
+              ],
+              if (recentNames.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                const Text('Recently watched',
+                    style:
+                        TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                const SizedBox(height: 6),
+                Wrap(spacing: 8, runSpacing: 8, children: [
+                  for (final n in recentNames) Chip(label: Text(n)),
+                ]),
+              ],
+              const SizedBox(height: 14),
+              OutlinedButton(
+                  onPressed: _reset, child: const Text('Reset Wrapped data')),
+            ]),
     );
   }
 }

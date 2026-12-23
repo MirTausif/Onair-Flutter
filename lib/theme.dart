@@ -23,6 +23,101 @@ const styles = <String, String>{
   'spat': 'Spatial UI',
 };
 
+
+/// Old-app Liquid Glass tokens: deep indigo base, violet -> blue
+/// light, bright rim, soft coloured glow. One place for every card,
+/// hero and placeholder so screens stop inventing flat black/green
+/// fills. Perf rule: gradients + one outer shadow only — never a
+/// per-card BackdropFilter (dozens of live blurs was the scroll lag).
+/// The monochrome accent is preserved: primary/buttons stay
+/// black/off-white; only the ambient glass light keeps the old
+/// purple-blue tint, exactly like the old app's mono look.
+class OnairGlass {
+  static const violet = Color(0xFF8B5CF6);
+  static const indigo = Color(0xFF5A73C8);
+  static const blue = Color(0xFF38BDF8);
+  static const deepBase = Color(0xFF070714);
+  static const deepSolid = Color(0xFF151426);
+
+  static bool isMono(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    return c.primary == accents['mono']![c.brightness == Brightness.dark ? 0 : 1];
+  }
+
+  /// Ambient hue: purple-blue for mono, the chosen accent otherwise.
+  static Color hue(BuildContext context) =>
+      isMono(context) ? violet : Theme.of(context).colorScheme.primary;
+
+  static LinearGradient cardGradient(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final h = hue(context);
+    return LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: dark
+          ? [
+              Color.alphaBlend(h.withValues(alpha: .20), Colors.white.withValues(alpha: .10)),
+              indigo.withValues(alpha: .13),
+              blue.withValues(alpha: .05),
+            ]
+          : [
+              Colors.white.withValues(alpha: .88),
+              Color.alphaBlend(h.withValues(alpha: .10), Colors.white.withValues(alpha: .62)),
+              blue.withValues(alpha: .16),
+            ],
+      stops: const [0, .48, 1],
+    );
+  }
+
+  static LinearGradient heroGradient(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final h = hue(context);
+    return LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: dark
+          ? [h.withValues(alpha: .42), indigo.withValues(alpha: .34), blue.withValues(alpha: .20)]
+          : [h.withValues(alpha: .30), indigo.withValues(alpha: .22), blue.withValues(alpha: .18)],
+    );
+  }
+
+  static Border border(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return Border.all(
+        color: Color.alphaBlend(hue(context).withValues(alpha: dark ? .34 : .26),
+            Colors.white.withValues(alpha: dark ? .18 : .70)));
+  }
+
+  /// Coloured depth shadow. Lite graphics: none. Balanced: half blur.
+  static List<BoxShadow> glowShadow(BuildContext context, {bool strong = false}) {
+    final gfx = gfxOf(context);
+    if (gfx == 'lite') return const [];
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final blur = (strong ? 34.0 : 22.0) / (gfx == 'balanced' ? 2 : 1);
+    return [
+      BoxShadow(
+          color: Colors.black.withValues(alpha: dark ? .48 : .16),
+          blurRadius: blur,
+          offset: const Offset(0, 10),
+          blurStyle: BlurStyle.outer),
+      BoxShadow(
+          color: hue(context).withValues(alpha: dark ? (strong ? .30 : .18) : .14),
+          blurRadius: blur + 8,
+          offset: const Offset(0, 6),
+          blurStyle: BlurStyle.outer),
+    ];
+  }
+
+  static BoxDecoration card(BuildContext context,
+          {double radius = 24, bool glow = false, bool hero = false}) =>
+      BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        gradient: hero ? heroGradient(context) : cardGradient(context),
+        border: border(context),
+        boxShadow: glow ? glowShadow(context, strong: hero) : const [],
+      );
+}
+
 /// 'high', 'balanced' or 'lite'.
 final graphics = ValueNotifier<String>('high');
 
@@ -259,7 +354,7 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
 ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
   final dark = b == Brightness.dark;
   final tx = dark ? const Color(0xFFF3F1EA) : const Color(0xFF131313);
-  final bg = dark ? const Color(0xFF080808) : const Color(0xFFF2F0EB);
+  final bg = dark ? OnairGlass.deepBase : const Color(0xFFF4F2FA);
   final ac = (accents[accent] ?? accents['mono']!)[dark ? 0 : 1];
   final ink = tx.withValues(alpha: dark ? .07 : .05);
   final rim = tx.withValues(alpha: .18);
@@ -269,7 +364,7 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
   final on = dark || ac.computeLuminance() > .19
       ? const Color(0xFF111111)
       : Colors.white;
-  final solid = dark ? const Color(0xFF17171A) : const Color(0xFFFAF9F6);
+  final solid = dark ? OnairGlass.deepSolid : const Color(0xFFFCFBFF);
   // Every container colour is set here, so no olive seed tint is left.
   final scheme = ColorScheme.fromSeed(seedColor: ac, brightness: b).copyWith(
     primary: ac,
@@ -647,16 +742,7 @@ class _GlassState extends State<Glass> {
             child: DecoratedBox(
               decoration: BoxDecoration(
                 borderRadius: r,
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [
-                    Colors.white.withValues(alpha: dark ? .14 : .85),
-                    Colors.white.withValues(alpha: dark ? .06 : .55),
-                    Colors.white.withValues(alpha: dark ? .02 : .38),
-                  ],
-                  stops: const [0, .45, 1],
-                ),
+                gradient: OnairGlass.cardGradient(context),
               ),
               child: Padding(padding: widget.padding, child: widget.child),
             ),
@@ -672,16 +758,7 @@ class _GlassState extends State<Glass> {
           child: DecoratedBox(
             decoration: BoxDecoration(
               borderRadius: r,
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  Colors.white.withValues(alpha: dark ? .14 : .85),
-                  Colors.white.withValues(alpha: dark ? .06 : .55),
-                  Colors.white.withValues(alpha: dark ? .02 : .38),
-                ],
-                stops: const [0, .45, 1],
-              ),
+              gradient: OnairGlass.cardGradient(context),
             ),
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 220),
@@ -740,13 +817,8 @@ class _GlassState extends State<Glass> {
   Widget _frost(Widget body, BorderRadius r, bool dark, {bool on = true}) {
     if (!on || gfxOf(context) != 'high') return body;
     return DecoratedBox(
-      decoration: BoxDecoration(borderRadius: r, boxShadow: [
-        BoxShadow(
-            color: Colors.black.withValues(alpha: dark ? .5 : .18),
-            blurRadius: 22,
-            offset: const Offset(0, 10),
-            blurStyle: BlurStyle.outer),
-      ]),
+      decoration: BoxDecoration(
+          borderRadius: r, boxShadow: OnairGlass.glowShadow(context)),
       child: body,
     );
   }
@@ -786,7 +858,7 @@ class GlassEdge extends CustomPainter {
           ..shader = const LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: [Color(0xD9F2F5FF), Color(0x408A8F99), Color(0x885E86B8)],
+            colors: [Color(0xE6F2F5FF), Color(0x668B5CF6), Color(0xAA38BDF8)],
           ).createShader(rect));
     if (simple) return;
     canvas.drawRRect(
@@ -797,7 +869,7 @@ class GlassEdge extends CustomPainter {
           ..shader = const LinearGradient(
             begin: Alignment.centerLeft,
             end: Alignment.centerRight,
-            colors: [Color(0x3362DCD3), Color(0x00000000), Color(0x44B79BFF)],
+            colors: [Color(0x5538BDF8), Color(0x00000000), Color(0x668B5CF6)],
           ).createShader(rect));
   }
 

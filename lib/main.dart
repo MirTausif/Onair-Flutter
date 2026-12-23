@@ -9,6 +9,7 @@ import 'shell.dart';
 import 'show_fetch.dart';
 import 'adult.dart';
 import 'manga.dart';
+import 'playlists.dart' show authMode, loadAuthMode;
 import 'theme.dart';
 
 Future<void> main() async {
@@ -25,6 +26,9 @@ Future<void> main() async {
   // on Adult could bypass the PIN (and the gate flashed OFF for users
   // who left it ON). load() catches its own errors.
   await AdultGate.load();
+  // Awaited like the PIN: until the saved choice lands authMode is
+  // '' and a returning guest would flash the login screen.
+  await loadAuthMode();
   runApp(const OnairApp());
 }
 
@@ -152,7 +156,12 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
       theme: onairTheme(Brightness.light, accent, style),
       darkTheme: onairTheme(Brightness.dark, accent, style),
       themeMode: mode,
-      home: Shell(
+      // First launch (no saved choice) = old-app login screen;
+      // guest choice is remembered, sign-out returns here.
+      home: ValueListenableBuilder<String>(
+        valueListenable: authMode,
+        builder: (_, auth, __) => auth == 'guest'
+            ? Shell(
         adultPage: (_) => const AdultHubScreen(),
         mangaPage: (_) => const MangaScreen(),
         mode: mode,
@@ -173,6 +182,8 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
           setState(() => accent = a);
           setPref('accent', a);
         },
+              )
+            : const LoginScreen(),
       ),
       ),
       ),
