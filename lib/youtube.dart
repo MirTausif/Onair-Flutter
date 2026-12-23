@@ -1196,7 +1196,12 @@ class _VideoPageState extends State<_VideoPage> {
     if (playing) return;
     setState(() => playing = true);
     try {
-      final list = streams.isNotEmpty ? streams : await _extracting;
+      // Empty extraction is not cached: a re-tap retries instead of
+      // reusing the first failed future forever.
+      final list = streams.isNotEmpty
+          ? streams
+          : await extractYouTubeStreams(_id);
+      if (mounted && list.isNotEmpty) setState(() => streams = list);
       if (!mounted) return;
       final stream = chosen ?? (list.isEmpty ? null : list.first);
       if (stream != null) {
@@ -1222,10 +1227,17 @@ class _VideoPageState extends State<_VideoPage> {
                   ''
           ]);
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text('Direct stream পাওয়া গেল না, browser-এ খুলছি')));
-        await browse(
-            'https://m.youtube.com/watch?v=${Uri.encodeQueryComponent(_id)}');
+        // Tap must stay native: never auto-open the browser. The
+        // browser opens only if the user taps this explicit action
+        // (same as the AppBar 'Open in browser' button).
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: const Text('Direct stream পাওয়া গেল না'),
+          action: SnackBarAction(
+            label: 'Browser-এ খুলুন',
+            onPressed: () => browse(
+                'https://m.youtube.com/watch?v=${Uri.encodeQueryComponent(_id)}'),
+          ),
+        ));
       }
     } catch (_) {
       if (mounted) {

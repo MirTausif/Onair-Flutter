@@ -103,6 +103,12 @@ Future<void> loadRecent() async {
 /// Opens the player and remembers the channel. Returns false when offline.
 Future<bool> playChannel(List<Channel> list, int i) async {
   if (i < 0 || i >= list.length) return false;
+  // A landing/embed page is dropped by play()'s queue gate, which
+  // would silently play the NEXT channel instead of the tapped one.
+  final tapped = list[i].url.trim();
+  if (!tapped.startsWith('http') || isLandingEmbedUrl(tapped)) {
+    return false;
+  }
   if (await netType() == 'Offline') return false;
   // Only nearby channels are sent: Android limits the message size.
   final from = i < 50 ? 0 : i - 50;

@@ -236,10 +236,15 @@ class _SportsScreenState extends State<SportsScreen> {
         ],
       ),
     );
-    if (picked != null && mounted) await _openLink(m, picked);
+    // The sheet row already shows a browser icon for non-streams:
+    // picking it is the explicit browser choice.
+    if (picked != null && mounted) {
+      await _openLink(m, picked, explicitBrowser: true);
+    }
   }
 
-  Future<void> _openLink(_Match m, Map l) async {
+  Future<void> _openLink(_Match m, Map l,
+      {bool explicitBrowser = false}) async {
     final url = _s(l['u']);
     if (!url.startsWith('http')) {
       if (mounted) {
@@ -250,8 +255,17 @@ class _SportsScreenState extends State<SportsScreen> {
     }
     if (_isStream(url)) {
       await play([url], ['${m.home} vs ${m.away}'], 0);
-    } else {
+    } else if (explicitBrowser) {
       await browse(url);
+    } else if (mounted) {
+      // Match tap must not silently land in the browser.
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: const Text('Direct stream নেই, শুধু watch page আছে'),
+        action: SnackBarAction(
+          label: 'Browser-এ খুলুন',
+          onPressed: () => browse(url),
+        ),
+      ));
     }
   }
 
@@ -413,8 +427,14 @@ class _SportsScreenState extends State<SportsScreen> {
             if (!url.startsWith('http')) return;
             if (_isStream(url)) {
               await play([url], [name], 0);
-            } else {
-              await browse(url);
+            } else if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content: const Text('Direct stream নেই, শুধু watch page আছে'),
+                action: SnackBarAction(
+                  label: 'Browser-এ খুলুন',
+                  onPressed: () => browse(url),
+                ),
+              ));
             }
           },
         );

@@ -1195,7 +1195,9 @@ class _CommunityState extends State<CommunityScreen> {
     final (kind, url) = media;
     if (kind == 'vid') {
       return TextButton.icon(
-          onPressed: () => browse(url),
+          // _media only trusts direct-media hosts (Cloudinary/Giphy/
+          // Tenor): play natively, never dump the tap in the browser.
+          onPressed: () => play([url], const ['Video'], 0),
           icon: Icon(Icons.play_circle, color: color),
           label: Text('Video', style: TextStyle(color: color)));
     }

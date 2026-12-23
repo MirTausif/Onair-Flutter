@@ -6,6 +6,7 @@ import 'bridge.dart';
 import 'data.dart';
 import 'show.dart';
 import 'theme.dart';
+import 'youtube.dart' show extractYouTubeStreams;
 
 // ---------------------------------------------------------------- account
 // Shared account state lives here because this lane may only edit
@@ -345,9 +346,36 @@ class _PlayStreamState extends State<_PlayStreamSheet> {
         await setPref('streamNames', jsonEncode(names));
       }
       if (!mounted) return;
+      // Capture before pop: the sheet context dies with the sheet,
+      // the snackbar needs the messenger above it.
+      final messenger = ScaffoldMessenger.of(context);
       Navigator.pop(context);
       if (_isYouTube(uri)) {
-        await browse(link);
+        // YouTube link plays natively through the same extractor as
+        // the YouTube tab; browser only on the explicit action.
+        final id = uri.host.toLowerCase() == 'youtu.be'
+            ? (uri.pathSegments.isEmpty ? '' : uri.pathSegments.first)
+            : (uri.queryParameters['v'] ??
+                (uri.pathSegments.length > 1 &&
+                        (uri.pathSegments.first == 'shorts' ||
+                            uri.pathSegments.first == 'live' ||
+                            uri.pathSegments.first == 'embed')
+                    ? uri.pathSegments[1]
+                    : ''));
+        final streams = await extractYouTubeStreams(id);
+        if (streams.isNotEmpty) {
+          await play([for (final s in streams) s.url],
+              [for (final s in streams) '$label · ${s.label}'], 0,
+              headers: streams.first.headers);
+        } else {
+          messenger.showSnackBar(SnackBar(
+            content: const Text('Direct stream পাওয়া গেল না'),
+            action: SnackBarAction(
+              label: 'Browser-এ খুলুন',
+              onPressed: () => browse(link),
+            ),
+          ));
+        }
       } else {
         await play([link], [label], 0);
       }

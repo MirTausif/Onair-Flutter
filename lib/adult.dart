@@ -2273,9 +2273,15 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     if (!mounted) return;
     Navigator.of(context).pop();
     if (photos.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('Gallery photos load হয়নি — site খুলছি (Verify)')));
-      await browse(card.url);
+      // Card tap stays in-app: website only if the user taps Verify.
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: const Text('Gallery photos load হয়নি'),
+        action: SnackBarAction(
+            label: 'Verify',
+            onPressed: () {
+              if (AdultGate.open) browse(card.url);
+            }),
+      ));
       return;
     }
     pushOnce(
@@ -2763,9 +2769,14 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
     if (!mounted) return;
     Navigator.of(context).pop();
     if (photos.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('Gallery photos load হয়নি — site খুলছি (Verify)')));
-      await browse(url);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: const Text('Gallery photos load হয়নি'),
+        action: SnackBarAction(
+            label: 'Verify',
+            onPressed: () {
+              if (AdultGate.open) browse(url);
+            }),
+      ));
       return;
     }
     pushOnce(
@@ -2788,6 +2799,50 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
           .toList();
     });
     await setPref('reelSavedMeta', jsonEncode(_reels));
+  }
+
+  /// Saved-reel card plays in the native player (saved streamUrl
+  /// queue); old entries without one resolve the page in-app.
+  /// Never dumps the card tap into the website.
+  Future<void> _playSavedReel(Map<String, dynamic> r) async {
+    if (!AdultGate.open) return;
+    final List<Map<String, dynamic>> queue = <Map<String, dynamic>>[
+      r,
+      ..._reels.where((Map<String, dynamic> e) => e != r),
+    ];
+    final List<String> urls = <String>[];
+    final List<String> names = <String>[];
+    final List<String> referers = <String>[];
+    for (final Map<String, dynamic> e in queue) {
+      final String stream = '${e['streamUrl'] ?? ''}';
+      if (!stream.startsWith('http') || urls.contains(stream)) continue;
+      urls.add(stream);
+      final String t = '${e['title'] ?? e['creator'] ?? ''}';
+      names.add(t.isEmpty ? 'Saved reel' : t);
+      referers.add('${e['pageUrl'] ?? e['url'] ?? e['page'] ?? ''}');
+      if (urls.length >= 20) break;
+    }
+    if (urls.isEmpty) {
+      final String page = '${r['pageUrl'] ?? r['url'] ?? r['page'] ?? ''}';
+      if (page.startsWith('http')) {
+        final List<AdultServer> servers =
+            await raceResolve(<JavSource>[JavSource('', page, 0)]);
+        if (!mounted || !AdultGate.open) return;
+        for (final AdultServer srv in servers) {
+          if (srv.status == 0 || srv.playUrl.isEmpty) continue;
+          urls.add(srv.playUrl);
+          names.add('${r['title'] ?? 'Saved reel'}');
+          referers.add(srv.pageUrl);
+        }
+      }
+    }
+    if (!mounted || !AdultGate.open) return;
+    if (urls.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Reel stream পাওয়া যায়নি — আবার চেষ্টা করুন')));
+      return;
+    }
+    await play(urls, names, 0, shorts: true, referers: referers);
   }
 
   Widget _body() {
@@ -2888,11 +2943,8 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
       itemBuilder: (BuildContext c, int i) {
         final Map<String, dynamic> r = _reels[i];
         final String poster = '${r['poster'] ?? r['thumb'] ?? ''}';
-        final String page = '${r['pageUrl'] ?? r['url'] ?? r['page'] ?? ''}';
         return InkWell(
-          onTap: () {
-            if (AdultGate.open && page.startsWith('http')) browse(page);
-          },
+          onTap: () => _playSavedReel(r),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
@@ -3127,7 +3179,38 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             s.playUrl.isNotEmpty && seenUrl.add(s.playUrl))
         .toList();
     if (ready.isEmpty) {
-      if (server.pageUrl.startsWith('http')) await browse(server.pageUrl);
+      // Server row with no stream yet: resolve its page in-app and
+      // play natively; website only via Where/Verify, never here.
+      if (server.pageUrl.startsWith('http')) {
+        final List<AdultServer> fresh = await raceResolve(
+            <JavSource>[JavSource(server.site, server.pageUrl, 0)]);
+        if (!mounted || !AdultGate.open) return;
+        final List<AdultServer> usableFresh = fresh
+            .where((AdultServer s) => s.status != 0 && s.playUrl.isNotEmpty)
+            .toList();
+        if (usableFresh.isNotEmpty) {
+          final Set<String> known =
+              _servers.map((AdultServer s) => s.playUrl).toSet();
+          setState(() => _servers = <AdultServer>[
+                ...fresh.where(
+                    (AdultServer s) => !known.contains(s.playUrl)),
+                ..._servers,
+              ]);
+          await play(
+            usableFresh.map((AdultServer s) => s.playUrl).toList(),
+            usableFresh
+                .map((AdultServer s) => '${s.name} · ${widget.item.code}')
+                .toList(),
+            0,
+            referers: usableFresh.map((AdultServer s) => s.pageUrl).toList(),
+          );
+          return;
+        }
+      }
+      if (mounted) {
+        setState(() => _note =
+            'এই server-এর stream পাওয়া যায়নি — অন্য server / Verify চেষ্টা করুন');
+      }
       return;
     }
     // Per-server referer: each queue item carries its own source
@@ -3150,12 +3233,26 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     if (_busy) await _resolveFuture;
     if (!mounted || !AdultGate.open) return;
     if (_servers.isEmpty) await _resolveAll();
-    final List<AdultServer> usable =
+    List<AdultServer> usable =
         _servers.where((AdultServer s) => s.status != 0).toList();
+    if (usable.isEmpty && widget.item.code.isNotEmpty) {
+      // Play Now must resolve in-app: one live-merge + re-resolve
+      // retry instead of dumping the user into the source website.
+      await _liveMerge();
+      if (_busy) await _resolveFuture;
+      if (!mounted || !AdultGate.open) return;
+      usable = _servers.where((AdultServer s) => s.status != 0).toList();
+    }
     if (usable.isNotEmpty) {
       await _playServer(usable.first);
-    } else if (_sources.isNotEmpty) {
-      await browse(_sources.first.url);
+    } else if (_servers.any((AdultServer s) => s.playUrl.isNotEmpty)) {
+      // Only red (probe-dead) rows left: still try natively, the
+      // probe can false-negative; never the website.
+      await _playServer(
+          _servers.firstWhere((AdultServer s) => s.playUrl.isNotEmpty));
+    } else if (mounted) {
+      setState(() => _note =
+          'Stream পাওয়া যায়নি — Refresh / Verify চেষ্টা করুন');
     }
   }
 
@@ -5590,9 +5687,18 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     srv ??= await resolveShortStream(tapped);
     if (srv != null && srv.status == 0) srv = null;
     if (!AdultGate.open || !mounted || gen != _loadGen) return;
+    if ((srv == null || srv.playUrl.isEmpty) && manual) {
+      // Manual tap retries the native resolve once; a short card
+      // never dumps the user into the website.
+      srv = await resolveShortStream(tapped);
+      if (srv != null && srv.status == 0) srv = null;
+      if (!AdultGate.open || !mounted || gen != _loadGen) return;
+    }
     if (srv == null || srv.playUrl.isEmpty) {
-      // Autoplay never dumps the user into the browser; manual tap does.
-      if (manual) await browse(tapped.url);
+      if (manual && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Short stream পাওয়া যায়নি — আবার চেষ্টা করুন')));
+      }
       return;
     }
     // Queue = this + already-resolved following shorts, in order.
@@ -6398,8 +6504,8 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
 
 /// Exclusive (top-4 first: Fapello, LeakGallery, PimpBunny, EroThots,
 /// then Wetreel/Reddit) and Hentai sections. Browse + search lists;
-/// tapping a card opens the same Where/Source detail, and the site
-/// button opens the website itself via browse().
+/// tapping a card opens the same Where/Source detail, and a site
+/// chip filters that site's list in-app (website = Where/Verify).
 class GenericAdultScreen extends StatefulWidget {
   const GenericAdultScreen(
       {super.key, required this.title, required this.sites});
@@ -6414,6 +6520,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   List<JavItem> _items = <JavItem>[];
   bool _busy = true; // load starts in gateLoad: no not-found flash
   int _loadGen = 0;
+  String _onlySite = ''; // '' = all sites, else one site id
 
   @override
   void initState() {
@@ -6426,7 +6533,9 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
     final int gen = ++_loadGen;
     setState(() => _busy = true);
     final List<AdultSite> sites = widget.sites
-        .where((AdultSite s) => AdultGate.siteOn(s.id))
+        .where((AdultSite s) =>
+            AdultGate.siteOn(s.id) &&
+            (_onlySite.isEmpty || s.id == _onlySite))
         .toList();
     try {
       // Per-site catch: one throwing site used to lose every list and
@@ -6475,10 +6584,19 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                 return Padding(
                   padding: const EdgeInsets.only(right: 8, top: 8, bottom: 8),
                   child: ActionChip(
-                    avatar: const Icon(Icons.open_in_browser, size: 16),
+                    avatar: Icon(
+                        _onlySite == s.id
+                            ? Icons.check_circle
+                            : Icons.language,
+                        size: 16),
                     label: Text(s.name),
                     onPressed: () {
-                      if (AdultGate.open) browse(s.browseUrl());
+                      if (!AdultGate.open) return;
+                      // Site chip browses that site in-app; tapping
+                      // again clears back to all sites.
+                      setState(
+                          () => _onlySite = _onlySite == s.id ? '' : s.id);
+                      _load(_box.text.trim());
                     },
                   ),
                 );
@@ -6520,7 +6638,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
             child: _items.isEmpty && !_busy
                 ? const Center(
                     child: Text(
-                        'No list loaded — open a site above (Verify), then search again'))
+                        'No list loaded — site chip / search আবার চেষ্টা করুন'))
                 : _grid(context, _items),
           ),
         ],
@@ -6837,7 +6955,33 @@ class _AdultCollectState extends State<AdultCollectScreen> with _GateLoad {
                   ),
                   onTap: () {
                     final String u = e['url'] ?? '';
-                    if (AdultGate.open && u.startsWith('http')) browse(u);
+                    if (!AdultGate.open || !u.startsWith('http')) return;
+                    // Entry card opens the native detail (in-app
+                    // resolve + Where/Verify), never the website.
+                    final String host = Uri.tryParse(u)?.host ?? '';
+                    AdultSite? match;
+                    for (final AdultSite site in javSites) {
+                      if (Uri.tryParse(site.base)?.host == host) {
+                        match = site;
+                        break;
+                      }
+                    }
+                    final String code = e['code'] ?? '';
+                    pushOnce(
+                        context,
+                        MaterialPageRoute<void>(
+                            builder: (_) => JavDetailScreen(
+                                item: JavItem(
+                                  code: code,
+                                  site: match?.id ?? host,
+                                  title: code.isEmpty ? u : code,
+                                  poster: '',
+                                  url: u,
+                                  siteName: match?.name ?? host,
+                                  sources: <JavSource>[
+                                    JavSource(match?.id ?? host, u, 0),
+                                  ],
+                                ))));
                   },
                 );
               },
@@ -7553,7 +7697,40 @@ class _CreatorScreen extends StatelessWidget {
                             await play(<String>[u],
                                 <String>['${v['t'] ?? creator.name}'], 0);
                           } else if (u.startsWith('http')) {
-                            await browse(u);
+                            // Video card resolves in-app and plays
+                            // natively; never the website.
+                            final List<AdultServer> servers =
+                                await raceResolve(<JavSource>[
+                              JavSource(creator.source, u, 0)
+                            ]);
+                            if (!context.mounted || !AdultGate.open) {
+                              return;
+                            }
+                            final List<AdultServer> usable = servers
+                                .where((AdultServer srv) =>
+                                    srv.status != 0 &&
+                                    srv.playUrl.isNotEmpty)
+                                .toList();
+                            if (usable.isEmpty) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                      content: Text(
+                                          'Video stream পাওয়া যায়নি — আবার চেষ্টা করুন')));
+                              return;
+                            }
+                            await play(
+                              usable
+                                  .map((AdultServer srv) => srv.playUrl)
+                                  .toList(),
+                              usable
+                                  .map((AdultServer srv) =>
+                                      '${v['t'] ?? creator.name}')
+                                  .toList(),
+                              0,
+                              referers: usable
+                                  .map((AdultServer srv) => srv.pageUrl)
+                                  .toList(),
+                            );
                           }
                         },
                       );

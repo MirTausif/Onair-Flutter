@@ -256,8 +256,12 @@ class _LiveScreenState extends State<LiveScreen> {
 
   Future<void> _openOnce(List<Channel> list, int i) async {
     if (!await playChannel(list, i) && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('ইন্টারনেট সংযোগ নেই')));
+      final offline = await netType() == 'Offline';
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(offline
+              ? 'ইন্টারনেট সংযোগ নেই'
+              : 'এই channel-এর direct stream নেই')));
     }
   }
 

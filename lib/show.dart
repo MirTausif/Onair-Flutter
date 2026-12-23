@@ -1825,7 +1825,15 @@ class _ShowDetailState extends State<ShowDetail> {
           site: s.siteName,
           ref: s.pageUrl,
           added: DateTime.now().millisecondsSinceEpoch));
-      await browse(o.url);
+      // Native only: a download tap queues in Downloads, it never
+      // opens the website (browse is Where to watch only).
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(const SnackBar(
+              content: Text('Downloads-এ রাখা হলো — Downloads থেকে শুরু করুন।'),
+              behavior: SnackBarBehavior.floating));
+      }
       return;
     }
     final streams = options.where((x) => !x.isDownload).toList();
@@ -1885,16 +1893,15 @@ class _ShowDetailState extends State<ShowDetail> {
     } else if (options.isNotEmpty) {
       await _playOption(options.first);
     } else if (selected != null) {
-      // Honest fallback: no direct stream, website opens instead of
-      // feeding a landing page to the player.
+      // Play Now is native-player only: no stream means no player
+      // and no website either. The website lives in Where to watch
+      // below; Source switching stays in-app.
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(const SnackBar(
-            content: Text('সরাসরি stream পাওয়া যায়নি, website খুলছে।'),
+            content: Text('সরাসরি stream পাওয়া যায়নি। Source বদলান, '
+                'বা নিচে Where to watch থেকে website খুলুন।'),
             behavior: SnackBarBehavior.floating));
-      if (selected!.pageUrl.isNotEmpty) {
-        await browse(selected!.pageUrl);
-      }
     }
   }
 
@@ -2521,7 +2528,9 @@ class _DownloadsState extends State<DownloadsScreen> {
                           },
                         ),
                       ]),
-                      onTap: () => browse(d.url),
+                      // Native player only; website is Where to watch.
+                      onTap: () => play([d.url], [d.title], 0,
+                          referer: d.ref.isEmpty ? null : d.ref),
                     );
                   },
                 ),

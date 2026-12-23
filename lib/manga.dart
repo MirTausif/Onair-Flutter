@@ -1,5 +1,9 @@
 // Manga section for Onair Flutter (parts 94-95).
-// Sources: MangaDex public API (no key) + Madara-style sites list.
+// Sources: MangaDex public API (no key) + Madara/Themesia/Next.js
+// sites parsed natively. Chips SELECT a source and search/read
+// in-app; no chip (or anything here) opens a website, so the
+// MangaDex verification page can never appear — MangaDex is
+// API-only, and a blocked/challenge answer is a note, not a page.
 // Reader: PageView + zoom + saved progress. Bangla translation goes
 // through the Onair Worker only (no API key in app): page image ->
 // POST /manga-ocr (Gemini vision OCR+Bangla, spec in adult_fetch.dart
@@ -95,37 +99,68 @@ class MangaItem {
     required this.description,
     this.source = 'MangaDex',
     this.url = '',
+    this.siteId = 'mangadex',
   });
   final String id;
   final String title;
   final String cover;
   final String description;
   final String source;
-  final String url;
+  final String url; // detail page fetched natively, never browsed
+  final String siteId;
 }
 
 class MangaChapter {
-  MangaChapter(this.id, this.label);
+  MangaChapter(this.id, this.label, {this.url = ''});
   final String id;
   final String label;
+  final String url; // non-MangaDex chapter page, fetched natively
 }
 
-/// Madara / Themesia-style manga sites (browse + search in-app list,
-/// tap a site to open it, search parses its listing page).
+/// Manga sources. A chip selects one; search, chapters and pages
+/// are fetched and parsed in-app (native grid/detail/reader).
+/// Bases verified 2026-12-23: MangaBuddy now lives on comizy.io,
+/// Asura on asurascans.com (/browse/comics?search=), Flame search
+/// is client-side so /browse is parsed and filtered locally.
 const List<AdultSite> mangaSites = <AdultSite>[
   AdultSite('mangadex', 'MangaDex', 'https://mangadex.org',
       '/search?q={q}', 'manga'),
-  AdultSite('mangabuddy', 'MangaBuddy', 'https://mangabuddy.com',
+  AdultSite('mangabuddy', 'MangaBuddy', 'https://comizy.io',
       '/search?q={p}', 'manga'),
   AdultSite('manhuaplus', 'ManhuaPlus', 'https://manhuaplus.com',
-      '/?s={p}&post_type=wp-manga', 'manga'),
+      '/?s={p}&post_type=wp-manga', 'manga',
+      browsePath: '/manga/'),
   AdultSite('mangareader', 'MangaReader', 'https://mangareader.to',
       '/search?keyword={q}', 'manga'),
-  AdultSite('asurascans', 'Asura Scans', 'https://asuracomic.net',
-      '/series?search={q}', 'manga'),
+  AdultSite('asurascans', 'Asura Scans', 'https://asurascans.com',
+      '/browse/comics?search={q}', 'manga',
+      browsePath: '/browse/comics'),
   AdultSite('flamecomics', 'Flame Comics', 'https://flamecomics.xyz',
-      '/series?search={q}', 'manga'),
+      '/browse', 'manga',
+      browsePath: '/browse'),
 ];
+
+AdultSite? mangaSiteById(String id) {
+  for (final AdultSite s in mangaSites) {
+    if (s.id == id) return s;
+  }
+  return null;
+}
+
+/// Last native-fetch problem, shown as a note in-app. A blocked or
+/// verification answer is reported here — never opened as a page.
+String mangaLastNote = '';
+
+bool _isChallenge(String body) =>
+    body.contains('/edge/challenge') ||
+    body.contains('Just a moment') ||
+    body.contains('cf-chl') ||
+    body.contains('Verify you are human') ||
+    body.contains('Attention Required');
+
+const String _blockedNote =
+    'এই source এখন উত্তর দিচ্ছে না (block/verification)। '
+    'Website খোলা হবে না — অন্য source chip বেছে নিন বা আবার চেষ্টা করুন।';
 
 Future<List<MangaItem>> mangaDexSearch(String query,
     {bool adult = false}) async {
@@ -136,7 +171,13 @@ Future<List<MangaItem>> mangaDexSearch(String query,
       '&includes[]=cover_art&$ratings'
       '${query.trim().isEmpty ? '&order[followedCount]=desc' : '&title=${Uri.encodeComponent(query.trim())}'}';
   final AdultFetchResult r = await adultGet(url, timeoutSec: 15);
-  if (!r.ok) return <MangaItem>[];
+  // API-only: a challenge/blocked answer is a note, never the
+  // mangadex.org verification page.
+  if (!r.ok || _isChallenge(r.body) || !r.body.trimLeft().startsWith('{')) {
+    mangaLastNote = _blockedNote;
+    return <MangaItem>[];
+  }
+  mangaLastNote = '';
   try {
     final dynamic j = jsonDecode(r.body);
     final List<dynamic> data =
@@ -171,12 +212,13 @@ Future<List<MangaItem>> mangaDexSearch(String query,
         title: '${titleMap['en'] ?? (titleMap.isEmpty ? 'Untitled' : titleMap.values.first)}',
         cover: cover,
         description: '${descMap['en'] ?? ''}',
-        url: 'https://mangadex.org/title/${m['id']}',
+        url: '', // API-only; no website page exists to open
       ));
     }
     return out;
   } catch (e) {
     debugPrint('MangaDex search failed: $e');
+    mangaLastNote = _blockedNote;
     return <MangaItem>[];
   }
 }
@@ -279,6 +321,478 @@ Future<List<String>> mangaDexPages(String chapterId) async {
   }
 }
 
+
+// ---- native non-MangaDex sources -------------------------------------
+// Listing/detail/chapter HTML is fetched with adultGet and parsed
+// here; the grid, detail and reader stay fully in-app. Parsers are
+// pure (html in, models out) so the harness can sim them on fixtures
+// copied from the real sites (Comizy/Flame __NEXT_DATA__, Madara
+// anchors, Asura Astro anchors).
+
+String _htmlUnescape(String s) {
+  String out = s
+      .replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (Match m) {
+        final int? v = int.tryParse(m.group(1)!, radix: 16);
+        return v == null ? '' : String.fromCharCode(v);
+      })
+      .replaceAllMapped(RegExp(r'&#(\d+);'), (Match m) {
+        final int? v = int.tryParse(m.group(1)!);
+        return v == null ? '' : String.fromCharCode(v);
+      })
+      .replaceAll('&quot;', '"')
+      .replaceAll('&apos;', "'")
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&nbsp;', ' ')
+      .replaceAll('&amp;', '&'); // last: never double-unescape
+  return out;
+}
+
+String _stripHtml(String s) => _htmlUnescape(s
+        .replaceAll(
+            RegExp(r'<script[\s\S]*?</script>', caseSensitive: false), ' ')
+        .replaceAll(
+            RegExp(r'<style[\s\S]*?</style>', caseSensitive: false), ' ')
+        .replaceAll(RegExp(r'<[^>]+>'), ' '))
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .trim();
+
+String _absUrl(String base, String href) {
+  final String h = _htmlUnescape(href.trim());
+  if (h.isEmpty ||
+      h.startsWith('#') ||
+      h.startsWith('javascript:') ||
+      h.startsWith('data:') ||
+      h.startsWith('mailto:')) {
+    return '';
+  }
+  try {
+    final Uri u = Uri.parse(base).resolve(h);
+    return (u.scheme == 'http' || u.scheme == 'https') ? u.toString() : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+String _attr(String attrs, String name) {
+  final Match? m = RegExp(
+          '$name\\s*=\\s*"([^"]*)"|$name\\s*=\\s*\'([^\']*)\'',
+          caseSensitive: false)
+      .firstMatch(attrs);
+  return _htmlUnescape(m?.group(1) ?? m?.group(2) ?? '');
+}
+
+dynamic _nextData(String html) {
+  final Match? m = RegExp(
+          r'<script[^>]+id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>')
+      .firstMatch(html);
+  if (m == null) return null;
+  try {
+    return jsonDecode(m.group(1)!);
+  } catch (_) {
+    return null;
+  }
+}
+
+bool _badCover(String url) {
+  final String u = url.toLowerCase();
+  return u.isEmpty ||
+      u.contains('dflazy') ||
+      u.contains('placeholder') ||
+      u.contains('logo') ||
+      u.contains('avatar') ||
+      u.contains('default-pp') ||
+      u.contains('no-image') ||
+      u.contains('blank.');
+}
+
+bool _genericTitle(String t) => const <String>{
+      '',
+      'unnamed',
+      'image',
+      'cover',
+      'thumbnail',
+      'logo',
+      'hot',
+      'new',
+    }.contains(t.trim().toLowerCase());
+
+bool _badMangaHref(String href) {
+  final String h = _htmlUnescape(href.trim()).toLowerCase();
+  if (h.isEmpty ||
+      h.startsWith('#') ||
+      h.startsWith('javascript:') ||
+      h.startsWith('mailto:')) {
+    return true;
+  }
+  if (RegExp(r'chapter[-/]?\d').hasMatch(h) ||
+      h.contains('/genre') ||
+      h.contains('manga-genre') ||
+      h.contains('/login') ||
+      h.contains('/register') ||
+      h.contains('/bookmark') ||
+      h.contains('/search') ||
+      h.contains('?s=') ||
+      h.contains('/page/') ||
+      h.contains('/feed') ||
+      RegExp(r'\.(jpg|jpeg|png|webp|gif|css|js)(\?|$)').hasMatch(h)) {
+    return true;
+  }
+  final List<String> seg = (Uri.tryParse(h)?.pathSegments ?? <String>[])
+      .where((String x) => x.isNotEmpty)
+      .toList();
+  if (seg.isEmpty) return true;
+  return const <String>{
+    'manga',
+    'series',
+    'comics',
+    'comic',
+    'browse',
+    'home',
+    'latest',
+    'popular',
+    'genres',
+    'genre',
+  }.contains(seg.last);
+}
+
+/// Listing page -> native grid items. __NEXT_DATA__ first (Comizy
+/// ssrItems name/url/cover, Flame series title/series_id/cover);
+/// otherwise Madara/Themesia/Astro anchors (title attr or img alt,
+/// data-src cover). Nav/genre/chapter links never become cards.
+List<MangaItem> mangaParseListing(String html, AdultSite site, String pageUrl) {
+  final List<MangaItem> out = <MangaItem>[];
+  final Set<String> seen = <String>{};
+  void add(String title, String url, String cover, String desc) {
+    final String t = _stripHtml(title);
+    final String u = _absUrl(pageUrl, url);
+    final String c = _absUrl(pageUrl, cover);
+    if (t.length < 2 || u.isEmpty || _badMangaHref(u) || !seen.add(u)) {
+      return;
+    }
+    out.add(MangaItem(
+      id: u,
+      title: t,
+      cover: _badCover(c) ? '' : c,
+      description: _stripHtml(desc),
+      source: site.name,
+      url: u,
+      siteId: site.id,
+    ));
+  }
+
+  void walk(dynamic o) {
+    if (o is Map) {
+      final String title = '${o['name'] ?? o['title'] ?? ''}';
+      final String cover = '${o['cover'] ?? ''}';
+      if (title.isNotEmpty && cover.isNotEmpty) {
+        String url = '${o['url'] ?? ''}';
+        if (url.isEmpty && o['series_id'] != null) {
+          url = '/series/${o['series_id']}';
+        }
+        String cov = cover;
+        if (!cov.startsWith('http') && o['series_id'] != null) {
+          cov = 'https://cdn.flamecomics.xyz/uploads/images/series/'
+              '${o['series_id']}/$cover';
+        }
+        if (url.isNotEmpty) add(title, url, cov, '${o['description'] ?? ''}');
+      }
+      o.values.forEach(walk);
+    } else if (o is List) {
+      o.forEach(walk);
+    }
+  }
+
+  final dynamic nd = _nextData(html);
+  if (nd != null) walk(nd);
+  // SSR list is authoritative; anchors would only add nav noise.
+  if (out.isNotEmpty) return out.take(60).toList();
+
+  for (final Match m in RegExp(r'<a\b([^>]*)>([\s\S]*?)</a>',
+          caseSensitive: false)
+      .allMatches(html)) {
+    final String attrs = m.group(1)!;
+    final String inner = m.group(2)!;
+    final String href = _attr(attrs, 'href');
+    if (_badMangaHref(href)) continue;
+    final Match? img =
+        RegExp(r'<img\b([^>]*)>', caseSensitive: false).firstMatch(inner);
+    String cover = '';
+    String alt = '';
+    if (img != null) {
+      final String ia = img.group(1)!;
+      cover = _attr(ia, 'data-src');
+      if (_badCover(cover)) cover = _attr(ia, 'data-lazy-src');
+      if (_badCover(cover)) cover = _attr(ia, 'src');
+      alt = _attr(ia, 'alt');
+    } else if (!RegExp(r'/(manga|series|comics?|title)/').hasMatch(href)) {
+      continue; // text-only nav link, not a title card
+    }
+    String title = _attr(attrs, 'title');
+    if (_genericTitle(title)) title = alt;
+    if (_genericTitle(title) ||
+        RegExp(r'^[\d.\s★☆/]+$').hasMatch(title.trim())) {
+      // Asura card text is just the rating; the title is the img alt.
+      title = alt.isNotEmpty && !_genericTitle(alt)
+          ? alt
+          : _stripHtml(inner);
+    }
+    add(title, href, cover, '');
+    if (out.length >= 60) break;
+  }
+  return out;
+}
+
+String _stableId(String s) {
+  int h1 = 0x811c9dc5;
+  int h2 = 5381;
+  for (final int c in s.codeUnits) {
+    h1 = ((h1 ^ c) * 0x01000193) & 0x7fffffff;
+    h2 = ((h2 * 33) ^ c) & 0x7fffffff;
+  }
+  return 'm$h1-$h2-${s.length}';
+}
+
+double _chapterNum(String s) {
+  final Match? m =
+      RegExp(r'chapter[- ]?(\d+(?:\.\d+)?)', caseSensitive: false)
+          .firstMatch(s);
+  return double.tryParse(m?.group(1) ?? '') ?? 1e9;
+}
+
+/// Detail page -> chapter list, oldest first. Flame chapters live
+/// in __NEXT_DATA__ (token URL /series/{id}/{token}); other sites
+/// use chapter anchors (Comizy data-chapter-name, Madara/Themesia
+/// "Chapter N" text). Duplicate URLs collapse to one row.
+List<MangaChapter> mangaParseChapters(
+    String html, MangaItem item, String pageUrl) {
+  final List<MangaChapter> out = <MangaChapter>[];
+  final Set<String> seen = <String>{};
+  void add(String label, String url) {
+    final String u = _absUrl(pageUrl, url);
+    if (u.isEmpty || !seen.add(u)) return;
+    out.add(MangaChapter(_stableId(u), label, url: u));
+  }
+
+  void walk(dynamic o) {
+    if (o is Map) {
+      // Comizy initialManga.chapters (latest 50 SSR) + firstChapter:
+      // name/url pairs whose url is a chapter page.
+      final String chUrl = '${o['url'] ?? ''}';
+      final String chName = '${o['name'] ?? ''}'.trim();
+      if (chName.isNotEmpty && chUrl.toLowerCase().contains('chapter')) {
+        add(chName, chUrl);
+      }
+      if (o['token'] != null && o['chapter'] != null && o['series_id'] != null) {
+        final String ch = '${o['chapter']}';
+        final String num =
+            ch.endsWith('.00') ? ch.substring(0, ch.length - 3) : ch;
+        final String title = '${o['title'] ?? ''}'.trim();
+        add('Chapter $num${title.isNotEmpty ? ' — $title' : ''}',
+            '/series/${o['series_id']}/${o['token']}');
+      }
+      o.values.forEach(walk);
+    } else if (o is List) {
+      o.forEach(walk);
+    }
+  }
+
+  final dynamic nd = _nextData(html);
+  if (nd != null) walk(nd);
+  if (out.isEmpty) {
+    for (final Match m in RegExp(r'<a\b([^>]*)>([\s\S]*?)</a>',
+            caseSensitive: false)
+        .allMatches(html)) {
+      final String href = _attr(m.group(1)!, 'href');
+      if (!href.toLowerCase().contains('chapter') ||
+          href.startsWith('#') ||
+          href.startsWith('javascript:')) {
+        continue;
+      }
+      final String inner = m.group(2)!;
+      final Match? named = RegExp(
+              r'data-chapter-name[^>]*>([\s\S]*?)</span>',
+              caseSensitive: false)
+          .firstMatch(inner);
+      String label = named == null ? '' : _stripHtml(named.group(1)!);
+      if (label.isEmpty) {
+        final double n = _chapterNum('${_stripHtml(inner)} $href');
+        if (n >= 1e9) continue; // "Start Reading" etc., no number
+        label = 'Chapter ${n == n.roundToDouble() ? n.toInt() : n}';
+      }
+      add(label, href);
+      if (out.length >= 3000) break;
+    }
+  }
+  final List<MapEntry<int, MangaChapter>> indexed =
+      out.asMap().entries.toList()
+        ..sort((MapEntry<int, MangaChapter> a, MapEntry<int, MangaChapter> b) {
+          final int c = _chapterNum('${a.value.label} ${a.value.url}')
+              .compareTo(_chapterNum('${b.value.label} ${b.value.url}'));
+          return c != 0 ? c : a.key.compareTo(b.key);
+        });
+  return <MangaChapter>[for (final MapEntry<int, MangaChapter> e in indexed) e.value]
+      .take(3000)
+      .toList();
+}
+
+/// Chapter page -> page image URLs in reading order. Comizy pages
+/// live in __NEXT_DATA__ initialChapter.pages; Madara/Themesia/
+/// Flame use reader <img> tags (scan starts at the reader container
+/// so header logos/covers never become page 1).
+List<String> mangaParsePages(String html, String pageUrl) {
+  final List<String> out = <String>[];
+  final Set<String> seen = <String>{};
+  void add(String url) {
+    final String u = _absUrl(pageUrl, _htmlUnescape(url).replaceAll(r'\/', '/'));
+    final String low = u.toLowerCase();
+    if (u.isEmpty ||
+        low.contains('logo') ||
+        low.contains('avatar') ||
+        low.contains('banner') ||
+        low.contains('dflazy') ||
+        low.contains('placeholder') ||
+        low.contains('thumbnail') ||
+        low.contains('default-pp') ||
+        low.contains('/icon') ||
+        low.contains('sprite') ||
+        !RegExp(r'\.(jpg|jpeg|png|webp|gif|avif)(\?|$)').hasMatch(low)) {
+      return;
+    }
+    if (seen.add(u)) out.add(u);
+  }
+
+  void walk(dynamic o) {
+    if (o is Map) {
+      final dynamic pages = o['pages'];
+      if (pages is List) {
+        for (final dynamic pg in pages) {
+          if (pg is Map && pg['url'] != null) add('${pg['url']}');
+          if (pg is String) add(pg);
+        }
+      }
+      o.values.forEach(walk);
+    } else if (o is List) {
+      o.forEach(walk);
+    }
+  }
+
+  final dynamic nd = _nextData(html);
+  if (nd != null) walk(nd);
+  if (out.isNotEmpty) return out.take(400).toList();
+
+  String scope = html;
+  final Match? reader = RegExp(
+          r'<div[^>]+(?:class|id)="[^"]*(reading-content|readerarea|chapter-content|page-break)',
+          caseSensitive: false)
+      .firstMatch(html);
+  if (reader != null) scope = html.substring(reader.start);
+  for (final Match m
+      in RegExp(r'<img\b([^>]*)>', caseSensitive: false).allMatches(scope)) {
+    final String ia = m.group(1)!;
+    String src = _attr(ia, 'data-src');
+    if (_badCover(src)) src = _attr(ia, 'data-lazy-src');
+    if (_badCover(src)) src = _attr(ia, 'src');
+    add(src);
+    if (out.length >= 400) break;
+  }
+  if (out.length < 3) {
+    for (final Match m in RegExp(
+            r'https?:\\?/\\?/[^"\s<>]+?\.(?:jpg|jpeg|png|webp)(?:\?[^"\s<>]*)?')
+        .allMatches(html)) {
+      add(m.group(0)!);
+      if (out.length >= 400) break;
+    }
+  }
+  return out;
+}
+
+class MangaDetailData {
+  MangaDetailData(this.chapters, this.description, this.cover);
+  final List<MangaChapter> chapters;
+  final String description;
+  final String cover;
+}
+
+String _metaContent(String html, String property) {
+  final Match? m = RegExp(
+          '<meta[^>]+property="$property"[^>]+content="([^"]*)"'
+          '|<meta[^>]+content="([^"]*)"[^>]+property="$property"',
+          caseSensitive: false)
+      .firstMatch(html);
+  return _htmlUnescape(m?.group(1) ?? m?.group(2) ?? '');
+}
+
+/// Native search/browse for one non-MangaDex source. Flame search
+/// is client-side: its /browse list is parsed and filtered here.
+Future<List<MangaItem>> mangaSiteSearch(AdultSite site, String query) async {
+  mangaLastNote = '';
+  final String q = query.trim();
+  final String url =
+      (q.isEmpty || site.id == 'flamecomics') ? site.browseUrl() : site.searchUrl(q);
+  final AdultFetchResult r = await adultGet(url, timeoutSec: 20);
+  if (!r.ok || _isChallenge(r.body)) {
+    mangaLastNote = _blockedNote;
+    return <MangaItem>[];
+  }
+  List<MangaItem> items = mangaParseListing(r.body, site, r.url);
+  if (site.id == 'flamecomics' && q.isNotEmpty) {
+    final List<String> words = q.toLowerCase().split(RegExp(r'\s+'));
+    items = items
+        .where((MangaItem i) =>
+            words.every((String w) => i.title.toLowerCase().contains(w)))
+        .toList();
+  }
+  if (items.isEmpty) {
+    mangaLastNote = '${site.name}-এ কিছু পাওয়া যায়নি। '
+        'অন্য নাম বা অন্য source chip চেষ্টা করুন।';
+  }
+  return items;
+}
+
+Future<MangaDetailData> mangaSiteDetail(MangaItem item) async {
+  mangaLastNote = '';
+  final AdultSite? site = mangaSiteById(item.siteId);
+  final AdultFetchResult r =
+      await adultGet(item.url, timeoutSec: 20, referer: site?.base ?? '');
+  if (!r.ok || _isChallenge(r.body)) {
+    mangaLastNote = _blockedNote;
+    return MangaDetailData(<MangaChapter>[], '', '');
+  }
+  final List<MangaChapter> chapters = mangaParseChapters(r.body, item, r.url);
+  if (chapters.isEmpty) {
+    mangaLastNote = '${item.source}-এ chapter list পাওয়া যায়নি।';
+  }
+  return MangaDetailData(
+    chapters,
+    _stripHtml(_metaContent(r.body, 'og:description')),
+    _absUrl(r.url, _metaContent(r.body, 'og:image')),
+  );
+}
+
+Future<List<String>> mangaSitePages(MangaChapter chapter, MangaItem item) async {
+  mangaLastNote = '';
+  final AdultFetchResult r =
+      await adultGet(chapter.url, timeoutSec: 20, referer: item.url);
+  if (!r.ok || _isChallenge(r.body)) {
+    mangaLastNote = _blockedNote;
+    return <String>[];
+  }
+  final List<String> pages = mangaParsePages(r.body, r.url);
+  if (pages.isEmpty) {
+    mangaLastNote = '${item.source}-এ এই chapter-এর page পাওয়া যায়নি।';
+  }
+  return pages;
+}
+
+/// Cover/page CDNs often check Referer; MangaDex uploads do not.
+Map<String, String>? mangaImageHeaders(MangaItem item, {String referer = ''}) {
+  if (item.siteId == 'mangadex') return null;
+  final String ref =
+      referer.isNotEmpty ? referer : (mangaSiteById(item.siteId)?.base ?? '');
+  return ref.isEmpty ? null : <String, String>{'Referer': ref};
+}
+
 class MangaScreen extends StatefulWidget {
   const MangaScreen({super.key, this.adult = false});
   final bool adult; // coordinator/hub only opens this when 18+ is ON
@@ -291,6 +805,8 @@ class _MangaState extends State<MangaScreen> {
   List<MangaItem> _items = <MangaItem>[];
   bool _busy = true;
   int _req = 0;
+  AdultSite _site = mangaSites.first; // chip-selected native source
+  String _note = '';
 
   @override
   void initState() {
@@ -320,14 +836,23 @@ class _MangaState extends State<MangaScreen> {
   }
 
   Future<void> _load(String q) async {
+    if (widget.adult && !mangaAdultAllowed()) return;
     final int mine = ++_req;
-    setState(() => _busy = true);
-    final List<MangaItem> r =
-        await mangaDexSearch(q, adult: widget.adult);
+    final AdultSite site = _site;
+    setState(() {
+      _busy = true;
+      _note = '';
+    });
+    // Native only: MangaDex via API, other sources parsed in-app.
+    // No website (and no verification page) is ever opened here.
+    final List<MangaItem> r = site.id == 'mangadex'
+        ? await mangaDexSearch(q, adult: widget.adult)
+        : await mangaSiteSearch(site, q);
     if (!mounted || mine != _req) return; // stale search never wins
     setState(() {
       _items = r;
       _busy = false;
+      _note = mangaLastNote;
     });
   }
 
@@ -353,10 +878,10 @@ class _MangaState extends State<MangaScreen> {
             padding: const EdgeInsets.all(12),
             child: TextField(
               controller: _box,
-              decoration: const InputDecoration(
-                hintText: 'Search manga (MangaDex)…',
-                prefixIcon: Icon(Icons.search),
-                border: OutlineInputBorder(),
+              decoration: InputDecoration(
+                hintText: 'Search manga (${_site.name})…',
+                prefixIcon: const Icon(Icons.search),
+                border: const OutlineInputBorder(),
               ),
               onSubmitted: _load,
             ),
@@ -370,20 +895,28 @@ class _MangaState extends State<MangaScreen> {
                 return Padding(
                   padding:
                       const EdgeInsets.only(right: 8, top: 8, bottom: 8),
-                  child: ActionChip(
-                    avatar: const Icon(Icons.open_in_browser, size: 16),
+                  child: ChoiceChip(
+                    avatar: const Icon(Icons.menu_book, size: 16),
                     label: Text(s.name),
-                    onPressed: () {
+                    selected: s.id == _site.id,
+                    onSelected: (_) {
                       if (widget.adult && !mangaAdultAllowed()) return;
-                      browse(_box.text.trim().isEmpty
-                          ? s.browseUrl()
-                          : s.searchUrl(_box.text.trim()));
+                      // Select + load natively; never open the website.
+                      setState(() => _site = s);
+                      _load(_box.text.trim());
                     },
                   ),
                 );
               }).toList(),
             ),
           ),
+          if (_note.isNotEmpty && !_busy)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
+              child: Text(_note,
+                  style: TextStyle(
+                      color: Theme.of(context).colorScheme.error)),
+            ),
           if (_busy) const LinearProgressIndicator(),
           Expanded(
             child: _items.isEmpty && !_busy
@@ -393,7 +926,7 @@ class _MangaState extends State<MangaScreen> {
                     child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                        const Text('No manga found'),
+                        Text('No manga found on ${_site.name}'),
                         TextButton(
                             onPressed: () => _load(_box.text.trim()),
                             child: const Text('আবার চেষ্টা করুন')),
@@ -433,6 +966,7 @@ class _MangaState extends State<MangaScreen> {
                                     ? const Center(
                                         child: Icon(Icons.menu_book))
                                     : Image.network(m.cover,
+                                        headers: mangaImageHeaders(m),
                                         fit: BoxFit.cover,
                                         width: double.infinity,
                                         cacheWidth: 360,
@@ -475,6 +1009,9 @@ class _MangaDetailState extends State<MangaDetailScreen> {
   List<MangaChapter> _chapters = <MangaChapter>[];
   bool _busy = true;
   String _bangla = '';
+  String _note = '';
+  String _desc = '';
+  String _cover = '';
 
   @override
   void initState() {
@@ -494,12 +1031,21 @@ class _MangaDetailState extends State<MangaDetailScreen> {
   void _loadChapters() {
     if (_chaptersStarted) return;
     _chaptersStarted = true;
-    mangaDexChapters(widget.item.id, adult: widget.adult)
-        .then((List<MangaChapter> c) {
+    // Native only: MangaDex API feed, other sources parsed in-app.
+    final Future<MangaDetailData> fut = widget.item.siteId == 'mangadex'
+        ? mangaDexChapters(widget.item.id, adult: widget.adult).then(
+            (List<MangaChapter> c) => MangaDetailData(c, '', ''))
+        : mangaSiteDetail(widget.item);
+    fut.then((MangaDetailData d) {
       if (!mounted) return;
       setState(() {
-        _chapters = c;
+        _chapters = d.chapters;
         _busy = false;
+        _note = mangaLastNote;
+        if (d.description.isNotEmpty) _desc = d.description;
+        if (d.cover.isNotEmpty && widget.item.cover.isEmpty) {
+          _cover = d.cover;
+        }
       });
     }).catchError((Object e) {
       debugPrint('manga chapters failed: $e');
@@ -578,10 +1124,13 @@ class _MangaDetailState extends State<MangaDetailScreen> {
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(14, 14, 14, 0),
             sliver: SliverList.list(children: <Widget>[
-          if (widget.item.cover.isNotEmpty)
+          if ((widget.item.cover.isNotEmpty ? widget.item.cover : _cover)
+              .isNotEmpty)
             ClipRRect(
               borderRadius: BorderRadius.circular(14),
-              child: Image.network(widget.item.cover,
+              child: Image.network(
+                  widget.item.cover.isNotEmpty ? widget.item.cover : _cover,
+                  headers: mangaImageHeaders(widget.item),
                   height: 260,
                   width: double.infinity,
                   fit: BoxFit.cover,
@@ -593,10 +1142,16 @@ class _MangaDetailState extends State<MangaDetailScreen> {
           Text(widget.item.title,
               style:
                   const TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
-          if (widget.item.description.isNotEmpty)
+          if ((widget.item.description.isNotEmpty
+                  ? widget.item.description
+                  : _desc)
+              .isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 8),
-              child: Text(widget.item.description,
+              child: Text(
+                  widget.item.description.isNotEmpty
+                      ? widget.item.description
+                      : _desc,
                   maxLines: 6, overflow: TextOverflow.ellipsis),
             ),
           const SizedBox(height: 10),
@@ -625,8 +1180,26 @@ class _MangaDetailState extends State<MangaDetailScreen> {
               style: const TextStyle(
                   fontSize: 16, fontWeight: FontWeight.w800)),
           if (_busy) const LinearProgressIndicator(),
+          if (_note.isNotEmpty && !_busy)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(_note,
+                  style: TextStyle(
+                      color: Theme.of(context).colorScheme.error)),
+            ),
           if (!_busy && _chapters.isEmpty)
-            const ListTile(title: Text('No English chapters on MangaDex')),
+            TextButton(
+                onPressed: () {
+                  _chaptersStarted = false;
+                  setState(() => _busy = true);
+                  _loadChapters();
+                },
+                child: const Text('আবার চেষ্টা করুন')),
+          if (!_busy && _chapters.isEmpty)
+            ListTile(
+                title: Text(widget.item.siteId == 'mangadex'
+                    ? 'No English chapters on MangaDex'
+                    : 'No chapters found on ${widget.item.source}')),
             ]),
           ),
           SliverPadding(
@@ -722,7 +1295,10 @@ class _MangaReaderState extends State<MangaReaderScreen> {
       return;
     }
     _loadStarted = true;
-    final List<String> pages = await mangaDexPages(widget.chapter.id);
+    // Native only: MangaDex at-home API, other sources parsed in-app.
+    final List<String> pages = widget.manga.siteId == 'mangadex'
+        ? await mangaDexPages(widget.chapter.id)
+        : await mangaSitePages(widget.chapter, widget.manga);
     final String? saved =
         await getPref('mangaPage:${widget.chapter.id}');
     if (saved != null && saved.isNotEmpty) {
@@ -895,8 +1471,12 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                   child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
-                      const Text('Pages could not be loaded',
-                          style: TextStyle(color: Colors.white)),
+                      Text(
+                          mangaLastNote.isEmpty
+                              ? 'Pages could not be loaded'
+                              : mangaLastNote,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.white)),
                       TextButton(
                           onPressed: _load,
                           child: const Text('আবার চেষ্টা করুন')),
@@ -928,6 +1508,8 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                             minScale: 1,
                             maxScale: 4,
                             child: Image.network(_pages[i],
+                                headers: mangaImageHeaders(widget.manga,
+                                    referer: widget.chapter.url),
                                 fit: BoxFit.contain,
                                 cacheWidth: cacheW,
                                 loadingBuilder: (BuildContext c, Widget child,
