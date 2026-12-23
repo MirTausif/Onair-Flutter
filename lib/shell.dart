@@ -754,27 +754,35 @@ class _NavBarState extends State<_NavBar> {
         physics: const BouncingScrollPhysics(),
         itemCount: _labels.length,
         itemExtent: w,
-        itemBuilder: (_, i) => Stack(children: [
-          // Selected circle/pill is a FIXED size, centered exactly
-          // in the item (Center), never stretched to the item width
-          // or offset by the press point — it used to drift left/
-          // right of the icon (Ruposh 2026-12-23).
-          if (i == widget.index)
-            Center(
-              child: SizedBox(
-                width: w - 10 > 68 ? 68 : w - 10,
-                height: 52,
+        // Stack alignment + Positioned.fill: the capsule AND the
+        // icon+label column share the exact item center. Before,
+        // the capsule was Center()ed but _NavButton shrink-wrapped
+        // to its label width at the Stack's default topStart, so
+        // the icon sat left of the circle and the wide capsule
+        // overlapped the next label (Show/Sports screenshot,
+        // Ruposh 2026-12-23).
+        itemBuilder: (_, i) => Stack(
+          alignment: Alignment.center,
+          children: [
+            if (i == widget.index)
+              // Inset 6dp each side: never touches the neighbour
+              // item, whatever the screen width / scroll offset.
+              SizedBox(
+                width: w - 12 > 60 ? 60 : w - 12,
+                height: 50,
                 child: _Capsule(dark: dark),
               ),
+            Positioned.fill(
+              child: _NavButton(
+                label: tr(_labels[i]),
+                path: _paths[i],
+                filled: i == 4,
+                active: i == widget.index,
+                onTap: () => widget.onTap(i),
+              ),
             ),
-          _NavButton(
-            label: tr(_labels[i]),
-            path: _paths[i],
-            filled: i == 4,
-            active: i == widget.index,
-            onTap: () => widget.onTap(i),
-          ),
-        ]),
+          ],
+        ),
       );
     });
     // Lite/Balanced: no backdrop blur at all, just a solid/translucent bar.
@@ -979,6 +987,7 @@ class _NavButtonState extends State<_NavButton> {
             ),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 NavIcon(widget.path, color: color, filled: widget.filled),
                 const SizedBox(height: 2),
@@ -995,6 +1004,7 @@ class _NavButtonState extends State<_NavButton> {
                     child: Text(widget.label,
                         maxLines: 1,
                         softWrap: false,
+                        textAlign: TextAlign.center,
                         textScaler: TextScaler.noScaling,
                         style: TextStyle(
                             fontSize: MediaQuery.sizeOf(context).width < 340
