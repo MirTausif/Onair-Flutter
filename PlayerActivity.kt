@@ -92,6 +92,7 @@ class PlayerActivity : Activity() {
     private var timeLabel: TextView? = null
     private var liveBadge: TextView? = null
     private var spinner: android.widget.ProgressBar? = null
+    private var centreCluster: View? = null
     private var scrubbing = false
     private var totalFailures = 0 // engine log: every source failure
     private var lastError = "" // engine log: last PlaybackException
@@ -416,13 +417,14 @@ class PlayerActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 tag = text
-                val circle = glassCircle("", 44, 14f) { action() }
-                    .also { icon(it, text, 11) }
+                val circle = glassCircle("", 36, 14f) { action() }
+                    .also { icon(it, text, 7) }
                 circle.setOnLongClickListener { toast(text); true }
-                addView(circle, LinearLayout.LayoutParams(dp(44), dp(44)))
+                addView(circle, LinearLayout.LayoutParams(dp(36), dp(36)))
                 addView(TextView(this@PlayerActivity).apply {
                     this.text = text
-                    textSize = 8f
+                    textSize = 7f
+                    includeFontPadding = false
                     setTextColor(Color.WHITE)
                     gravity = Gravity.CENTER
                     setShadowLayer(4f, 0f, 1f, Color.BLACK)
@@ -436,7 +438,7 @@ class PlayerActivity : Activity() {
                 if (other > mine) { at = i; break }
             }
             row.addView(item, at, LinearLayout.LayoutParams(-2, -2).apply {
-                setMargins(0, dp(2), 0, dp(2))
+                setMargins(0, dp(1), 0, dp(1))
             })
         }
         // Secondary actions live in one More menu (right glass sheet).
@@ -519,25 +521,41 @@ class PlayerActivity : Activity() {
             setBackgroundColor(Color.argb(140, 0, 0, 0))
             visibility = View.GONE
         }
+        row.setPadding(0, dp(6), 0, dp(6))
         val scroll = android.widget.ScrollView(this).apply {
-            addView(row, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL))
+            // Top-anchored, never centre-anchored: a centred child
+            // taller than the landscape screen clips its first and
+            // last items beyond reach (Audio/More cut in screenshot).
+            addView(row, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
             isVerticalScrollBarEnabled = false
+            isFillViewport = false
+            overScrollMode = View.OVER_SCROLL_NEVER
         }
         // Title top-left with a glass back button (old player).
         val name = TextView(this).apply {
             setTextColor(Color.WHITE)
-            textSize = 17f
+            textSize = 15f
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setShadowLayer(6f, 0f, 1f, Color.BLACK)
-            setPadding(dp(12), 0, dp(12), 0)
+            // Dark glass pill: bare title collided with the
+            // channel logo burned into the video (1+1 screenshot).
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.argb(150, 12, 12, 18))
+                setStroke(dp(1), Color.argb(90, 255, 255, 255))
+            }
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            maxWidth = (resources.displayMetrics.widthPixels * 0.62f).toInt()
             text = names.getOrNull(startIndex) ?: ""
         }
         heading = name
         val head = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(glass("‹") { finish() })
-            addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(name, LinearLayout.LayoutParams(-2, -2).apply {
+                setMargins(dp(8), 0, 0, 0)
+            })
         }
         // Centre cluster: prev/next channel (queue only) flanking
         // glass -10s/+10s around the big glass play/pause.
@@ -547,21 +565,22 @@ class PlayerActivity : Activity() {
                 LinearLayout.LayoutParams(dp(size), dp(size)).apply {
                     setMargins(dp(gap), 0, dp(gap), 0)
                 })
-            prevButton = glassCircle("|◀", 44, 13f) {
+            prevButton = glassCircle("|◀", 40, 12f) {
                 if (p.hasPreviousMediaItem()) { p.seekToPreviousMediaItem(); p.play() }
                 showUi()
-            }.also { it.contentDescription = "Previous channel"; add(it, 44, 6) }
-            add(glassCircle("-10s", 52, 13f) { seekBy(-10_000L); showUi() }
-                .also { it.contentDescription = "Back 10 seconds" }, 52, 8)
-            playButton = glassCircle("❚❚", 72, 24f) { togglePlay() }
-                .also { it.contentDescription = "Play or pause"; add(it, 72, 8) }
-            add(glassCircle("+10s", 52, 13f) { seekBy(10_000L); showUi() }
-                .also { it.contentDescription = "Forward 10 seconds" }, 52, 8)
-            nextButton = glassCircle("▶|", 44, 13f) {
+            }.also { it.contentDescription = "Previous channel"; add(it, 40, 5) }
+            add(glassCircle("-10s", 48, 12f) { seekBy(-10_000L); showUi() }
+                .also { it.contentDescription = "Back 10 seconds" }, 48, 7)
+            playButton = glassCircle("❚❚", 64, 22f) { togglePlay() }
+                .also { it.contentDescription = "Play or pause"; add(it, 64, 7) }
+            add(glassCircle("+10s", 48, 12f) { seekBy(10_000L); showUi() }
+                .also { it.contentDescription = "Forward 10 seconds" }, 48, 7)
+            nextButton = glassCircle("▶|", 40, 12f) {
                 if (p.hasNextMediaItem()) { p.seekToNextMediaItem(); p.play() }
                 showUi()
-            }.also { it.contentDescription = "Next channel"; add(it, 44, 6) }
+            }.also { it.contentDescription = "Next channel"; add(it, 40, 5) }
         }
+        centreCluster = centre
         // Bottom glass panel: seekbar + current/duration, LIVE
         // badge on live streams (seekbar only when a DVR window
         // gives a real duration).
@@ -586,10 +605,27 @@ class PlayerActivity : Activity() {
         liveBadge = badge
         val seek = android.widget.SeekBar(this).apply {
             max = 1000
-            if (Build.VERSION.SDK_INT >= 21) {
-                progressTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-                thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            // Thin old-player track: the stock SeekBar drew a
+            // thick white slab across the bottom panel.
+            fun track(color: Int) = GradientDrawable().apply {
+                cornerRadius = dp(2).toFloat()
+                setColor(color)
+                setSize(0, dp(3))
             }
+            progressDrawable = android.graphics.drawable.LayerDrawable(arrayOf(
+                track(Color.argb(70, 255, 255, 255)),
+                android.graphics.drawable.ClipDrawable(
+                    track(Color.WHITE), Gravity.START,
+                    android.graphics.drawable.ClipDrawable.HORIZONTAL)))
+            thumb = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setSize(dp(13), dp(13))
+                setColor(Color.WHITE)
+                setStroke(dp(1), Color.argb(120, 0, 0, 0))
+            }
+            thumbOffset = dp(6)
+            splitTrack = false
+            setPadding(dp(6), dp(10), dp(6), dp(10))
             setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: android.widget.SeekBar, v: Int, user: Boolean) {
                     if (user && p.duration > 0) {
@@ -616,7 +652,7 @@ class PlayerActivity : Activity() {
         val bottom = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             background = sheet()
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setPadding(dp(14), dp(2), dp(14), dp(2))
             addView(times)
             addView(seek, LinearLayout.LayoutParams(0, -2, 1f).apply {
                 setMargins(dp(10), 0, dp(10), 0)
@@ -624,18 +660,28 @@ class PlayerActivity : Activity() {
             addView(badge)
         }
         val top = FrameLayout(this).apply {
+            // Top/bottom scrims (old player): controls stay readable
+            // over any video without a hard panel edge.
+            addView(View(this@PlayerActivity).apply {
+                background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(Color.argb(150, 0, 0, 0), Color.TRANSPARENT))
+            }, FrameLayout.LayoutParams(-1, dp(84), Gravity.TOP))
+            addView(View(this@PlayerActivity).apply {
+                background = GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
+                    intArrayOf(Color.argb(150, 0, 0, 0), Color.TRANSPARENT))
+            }, FrameLayout.LayoutParams(-1, dp(84), Gravity.BOTTOM))
             addView(head, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
-                setMargins(dp(16), dp(10), dp(84), 0)
+                setMargins(dp(14), dp(10), dp(72), 0)
             })
             addView(centre, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER).apply {
-                setMargins(0, 0, dp(56), 0)
+                setMargins(0, 0, dp(48), 0)
             })
             addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
-                setMargins(dp(16), 0, dp(84), dp(14))
+                setMargins(dp(14), 0, dp(72), dp(12))
             })
             addView(scroll, FrameLayout.LayoutParams(-2, -1,
-                Gravity.END or Gravity.CENTER_VERTICAL).apply {
-                setMargins(0, dp(8), dp(10), dp(8))
+                Gravity.END).apply {
+                setMargins(0, dp(4), dp(8), dp(4))
             })
         }
         bar = top
@@ -707,8 +753,11 @@ class PlayerActivity : Activity() {
         button("Info") { info() }
         button("More") { choose("More", more.map { it.first }) { more[it].second() } }
 
-        val root = FrameLayout(this)
-        root.addView(view)
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        // Pillarbox/letterbox stays plain black (old player); any
+        // blurred sides are the channel's own broadcast frame.
+        view.setBackgroundColor(Color.BLACK)
+        root.addView(view, FrameLayout.LayoutParams(-1, -1))
         root.addView(night)
         root.addView(top, FrameLayout.LayoutParams(-1, -1))
         val message = TextView(this).apply {
@@ -742,8 +791,13 @@ class PlayerActivity : Activity() {
         errorText = message
         spinner = android.widget.ProgressBar(this).apply {
             visibility = View.GONE
+            if (Build.VERSION.SDK_INT >= 21)
+                indeterminateTintList =
+                    android.content.res.ColorStateList.valueOf(Color.WHITE)
         }
-        root.addView(spinner, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER))
+        // Above the centre cluster, never on top of play/+10s.
+        root.addView(spinner, FrameLayout.LayoutParams(dp(40), dp(40),
+            Gravity.CENTER).apply { setMargins(0, 0, dp(48), dp(150)) })
         root.addView(box, FrameLayout.LayoutParams(dp(360), -2, Gravity.CENTER))
         root.addView(shield)
         setContentView(root)
@@ -1091,8 +1145,10 @@ class PlayerActivity : Activity() {
         background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setSize(dp(sizeDp), dp(sizeDp))
-            setColor(Color.argb(64, 255, 255, 255))
-            setStroke(dp(1), Color.argb(170, 255, 255, 255))
+            // Dark glass (old player): white-translucent vanished
+            // over bright video and read as broken/transparent.
+            setColor(Color.argb(150, 12, 12, 18))
+            setStroke(dp(1), Color.argb(200, 255, 255, 255))
         }
         setOnClickListener { action() }
     }
@@ -1169,9 +1225,9 @@ class PlayerActivity : Activity() {
         nextButton?.visibility = if (queue) View.VISIBLE else View.GONE
         prevButton?.alpha = if (p.hasPreviousMediaItem()) 1f else 0.35f
         nextButton?.alpha = if (p.hasNextMediaItem()) 1f else 0.35f
-        spinner?.visibility =
-            if (p.playbackState == Player.STATE_BUFFERING) View.VISIBLE
-            else View.GONE
+        val buffering = p.playbackState == Player.STATE_BUFFERING
+        spinner?.visibility = if (buffering) View.VISIBLE else View.GONE
+        centreCluster?.alpha = if (buffering) 0.45f else 1f
         val live = p.isCurrentMediaItemLive
         liveBadge?.visibility = if (live) View.VISIBLE else View.GONE
         val dur = p.duration
