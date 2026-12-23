@@ -1970,14 +1970,12 @@ class _ShowDetailState extends State<ShowDetail> {
   List<int> _qualityCache = const [];
 
   String _optKey(ShowSource s) => '${s.site}|${s.pageUrl}|$episode';
-  int _epRangeStart = 1;
 
   @override
   void initState() {
     super.initState();
     poster = widget.item.poster;
     episode = widget.initialEpisode < 1 ? 1 : widget.initialEpisode;
-    _epRangeStart = ((episode - 1) ~/ 50) * 50 + 1;
     _init();
   }
 
@@ -2076,7 +2074,6 @@ class _ShowDetailState extends State<ShowDetail> {
       // clamp so the selector shows a real selected episode.
       final total = _episodeTotal;
       if (total > 0 && episode > total) episode = total;
-      _epRangeStart = ((episode - 1) ~/ 50) * 50 + 1;
       // Deepto own thumbnail + overview, never TMDB/MLBD (parts 14/25).
       for (final s in list) {
         if (s.site == 'deeptoplay') {
@@ -2522,9 +2519,28 @@ class _ShowDetailState extends State<ShowDetail> {
   /// (Avengers screenshot: a slow resolve stranded it grey).
   void _playNow() => _openMini();
 
+  String _miniMeta(int season, int ep, int websiteCount) => <String>[
+        tr(widget.item.type == 'movie' ? 'Movie' : 'Series'),
+        if (widget.item.year.isNotEmpty) widget.item.year,
+        if (season > 0) tr('Season {n}').replaceAll('{n}', '$season'),
+        if (widget.item.type != 'movie')
+          tr('Ep {n}').replaceAll('{n}', '$ep'),
+        if (websiteCount > 0) '$websiteCount ${tr('websites')}',
+      ].join(' · ');
+
   void _openMini({StreamOption? first}) {
     if (_playing) return;
     _playing = true;
+    // Season/episode selector lives inside the mini player,
+    // never on this card (Ruposh 2026-12-24).
+    final seasonNos = <int>{
+      if (widget.item.season > 0) widget.item.season,
+      for (final sn in ShowCatalogue.loaded
+              ?.seasonCards(widget.item.title, type: widget.item.type) ??
+          const <ShowItem>[])
+        if (sn.season > 0) sn.season,
+    }.toList()
+      ..sort();
     // pushOnce drops a double-tap; the guard clears when the
     // watch page pops so back-then-Play works again.
     pushOnce(
@@ -2534,17 +2550,17 @@ class _ShowDetailState extends State<ShowDetail> {
                   title: widget.item.title,
                   poster: poster.isNotEmpty ? poster : widget.item.poster,
                   about: overview,
-                  meta: <String>[
-                    tr(widget.item.type == 'movie' ? 'Movie' : 'Series'),
-                    if (widget.item.year.isNotEmpty) widget.item.year,
-                    if (widget.item.season > 0)
-                      tr('Season {n}')
-                          .replaceAll('{n}', '${widget.item.season}'),
-                    if (widget.item.type != 'movie')
-                      tr('Ep {n}').replaceAll('{n}', '$episode'),
-                    if (sources.isNotEmpty)
-                      '${sources.map((x) => x.site).toSet().length} ${tr('websites')}',
-                  ].join(' · '),
+                  meta: _miniMeta(widget.item.season, episode,
+                      sources.map((x) => x.site).toSet().length),
+                  seasons: widget.item.type == 'movie'
+                      ? const <int>[]
+                      : seasonNos,
+                  season: widget.item.season,
+                  episode: episode,
+                  episodeTotal: _episodeTotal,
+                  loadEpisode: widget.item.type == 'movie'
+                      ? null
+                      : (sn, ep) => _miniEpisode(sn, ep),
                   loadVariants: () =>
                       _miniVariants(first: first, firstSource: selected),
                   // Old admin Remove: hide every catalogue source
@@ -2560,6 +2576,134 @@ class _ShowDetailState extends State<ShowDetail> {
                         },
                   ]),
                 ))).whenComplete(() => _playing = false);
+  }
+
+  /// Mini-player season/episode pick. Same season reuses this
+  /// detail's resolve (episode state syncs, so Back + Play Now
+  /// continue that episode); another season resolves that
+  /// season card's catalogue sources directly, priority order,
+  /// landing embeds resolved to files, proven servers first.
+  Future<MiniEpisodeData> _miniEpisode(int season, int ep) async {
+    if (season == widget.item.season || season <= 0) {
+      if (ep != episode) {
+        episode = ep;
+        options = const [];
+        await _resolve()
+            .timeout(const Duration(seconds: 18), onTimeout: () {});
+      }
+      final variants = await _miniVariants();
+      return MiniEpisodeData(
+        variants: variants,
+        episodeTotal: _episodeTotal,
+        meta: _miniMeta(widget.item.season, ep,
+            sources.map((x) => x.site).toSet().length),
+      );
+    }
+    final cat = ShowCatalogue.loaded ?? await ShowCatalogue.load();
+    var list = cat.sourcesFor(widget.item.title,
+        year: widget.item.year,
+        type: widget.item.type,
+        season: season,
+        preferredSite: widget.preferredSite,
+        deeptoPlay: widget.deeptoPlay);
+    if (!AdultGate.open) {
+      list = [for (final s in list) if (!s.adult) s];
+    }
+    list = _dedupeShowSources(list);
+    var total = 0;
+    for (final s in list) {
+      final n = episodeCount(s, season: season);
+      if (n > total) total = n;
+    }
+    // First 6 distinct websites in priority order, parallel.
+    final jobs = <(ShowSource, Future<ResolveOutcome>)>[];
+    final seenSites = <String>{};
+    for (final s in list) {
+      if (!seenSites.add(s.site)) continue;
+      jobs.add((
+        s,
+        resolveSourceDetailed(s, episode: ep, season: season)
+            .timeout(const Duration(seconds: 16),
+                onTimeout: () => ResolveOutcome(
+                    specOptions(s, episode: ep, season: season)))
+            .catchError((Object e) => const ResolveOutcome([])),
+      ));
+      if (jobs.length >= 6) break;
+    }
+    final outcomes = await Future.wait([for (final j in jobs) j.$2]);
+    var pairs = <(ShowSource, StreamOption)>[
+      for (var i = 0; i < jobs.length; i++)
+        for (final o in outcomes[i].options)
+          if (o.isPlayable) (jobs[i].$1, o),
+    ];
+    // Landing embeds resolve to their file or drop out.
+    final capped = pairs.take(24).toList();
+    final readyLists = await Future.wait([
+      for (final v in capped)
+        if (v.$2.isLanding)
+          resolveLandingOptions([v.$2])
+              .timeout(const Duration(seconds: 14),
+                  onTimeout: () => const <StreamOption>[])
+        else
+          Future<List<StreamOption>>.value([v.$2]),
+    ]);
+    pairs = <(ShowSource, StreamOption)>[];
+    final readyUrls = <String>{};
+    for (var i = 0; i < readyLists.length; i++) {
+      for (final x in readyLists[i]) {
+        if (readyUrls.add(x.url)) pairs.add((capped[i].$1, x));
+      }
+    }
+    // Proven-playable first, same dot language as Play Now.
+    await Future.wait([
+      for (final v in pairs.take(12))
+        if (v.$2.status == -1)
+          probeStreamUrl(v.$2.url,
+                  referer:
+                      v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl)
+              .then((int st) => v.$2.status = st)
+              .catchError((Object _) => v.$2.status = 1),
+    ]).timeout(const Duration(seconds: 4), onTimeout: () => const []);
+    for (final v in pairs) {
+      if (v.$2.status == -1) v.$2.status = 1;
+    }
+    final order = <(ShowSource, StreamOption), int>{
+      for (var i = 0; i < pairs.length; i++) pairs[i]: i
+    };
+    pairs.sort((a, b) {
+      if (a.$2.status != b.$2.status) {
+        return b.$2.status.compareTo(a.$2.status);
+      }
+      return (order[a] ?? 0).compareTo(order[b] ?? 0);
+    });
+    if (pairs.isNotEmpty) {
+      await saveContinue(ContinueEntry(
+          title: widget.item.title,
+          year: widget.item.year,
+          type: widget.item.type,
+          poster: poster,
+          site: pairs.first.$1.site,
+          pageUrl: pairs.first.$1.pageUrl,
+          episode: ep,
+          season: season,
+          updated: DateTime.now().millisecondsSinceEpoch));
+    }
+    return MiniEpisodeData(
+      variants: <MiniVariant>[
+        for (final v in pairs)
+          MiniVariant(
+            url: v.$2.url,
+            label: v.$2.label,
+            siteName: v.$1.siteName,
+            audio: showAudioLabel(v.$1, v.$2),
+            quality: v.$2.quality,
+            referer: v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl,
+            status: v.$2.status,
+          ),
+      ],
+      episodeTotal: total,
+      meta: _miniMeta(season, ep, list.map((x) => x.site).toSet().length),
+    );
   }
 
   /// Download-pack / dead-primary escape for Play Now: race the
@@ -2960,13 +3104,6 @@ class _ShowDetailState extends State<ShowDetail> {
   @override
   Widget build(BuildContext context) {
     final item = widget.item;
-    final eps = _episodeTotal;
-    final epStart = eps <= 0
-        ? 1
-        : (_epRangeStart > eps ? ((eps - 1) ~/ 50) * 50 + 1 : _epRangeStart);
-    final seasons =
-        ShowCatalogue.loaded?.seasonCards(item.title, type: item.type) ??
-            const <ShowItem>[];
     final c = Theme.of(context).colorScheme;
     final width = MediaQuery.sizeOf(context).width;
     final heroH = width * 11 / 16;
@@ -3219,8 +3356,9 @@ class _ShowDetailState extends State<ShowDetail> {
                 ),
                 const SizedBox(height: 22),
                 // Where header: distinct websites count (old
-                // "Where to watch · 5 websites"), season selector,
-                // Source sheet. Rows grouped by website below.
+                // "Where to watch · 5 websites") + Source sheet.
+                // Season/episode selector is inside the mini
+                // player, never on this card (Ruposh 2026-12-24).
                 Row(children: [
                   Expanded(
                     child: Text(
@@ -3230,32 +3368,6 @@ class _ShowDetailState extends State<ShowDetail> {
                         style: const TextStyle(
                             fontSize: 17, fontWeight: FontWeight.w700)),
                   ),
-                  if (seasons.length > 1)
-                    DropdownButton<int>(
-                      value: seasons.any((s) => s.season == item.season)
-                          ? item.season
-                          : seasons.first.season,
-                      underline: const SizedBox.shrink(),
-                      items: [
-                        for (final sn in seasons)
-                          DropdownMenuItem(
-                              value: sn.season,
-                              child: Text(tr('Season {n}')
-                                  .replaceAll('{n}', '${sn.season}'))),
-                      ],
-                      onChanged: (v) {
-                        if (v == null || v == item.season) return;
-                        final sn =
-                            seasons.firstWhere((s) => s.season == v);
-                        replaceOnce(
-                            context,
-                            MaterialPageRoute<void>(
-                                builder: (_) => ShowDetail(sn,
-                                    preferredSite: widget.preferredSite,
-                                    deeptoPlay: widget.deeptoPlay,
-                                    ownPoster: widget.ownPoster)));
-                      },
-                    ),
                   IconButton(
                     tooltip: tr('Source'),
                     icon: const Icon(Icons.layers_outlined),
@@ -3355,98 +3467,6 @@ class _ShowDetailState extends State<ShowDetail> {
                     ),
                     const SizedBox(height: 8),
                   ],
-                if (item.type != 'movie' && eps > 1) ...[
-                  const SizedBox(height: 12),
-                  Row(children: [
-                    Expanded(
-                      child: Text(
-                          '${tr('Episodes')} ($eps) · ${tr('Ep {n}').replaceAll('{n}', '$episode')}',
-                          style: const TextStyle(
-                              fontSize: 17, fontWeight: FontWeight.w700)),
-                    ),
-                    IconButton(
-                      tooltip: tr('Previous episode'),
-                      icon: const Icon(Icons.skip_previous),
-                      onPressed: episode > 1
-                          ? () {
-                              setState(() {
-                                episode--;
-                                _epRangeStart =
-                                    ((episode - 1) ~/ 50) * 50 + 1;
-                              });
-                              _resolve();
-                            }
-                          : null,
-                    ),
-                    IconButton(
-                      tooltip: tr('Next episode'),
-                      icon: const Icon(Icons.skip_next),
-                      onPressed: episode < eps
-                          ? () {
-                              setState(() {
-                                episode++;
-                                _epRangeStart =
-                                    ((episode - 1) ~/ 50) * 50 + 1;
-                              });
-                              _resolve();
-                            }
-                          : null,
-                    ),
-                  ]),
-                  if (eps > 50) ...[
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      height: 40 * fontGrow(context),
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: (eps + 49) ~/ 50,
-                        separatorBuilder: (_, __) => const SizedBox(width: 6),
-                        itemBuilder: (_, i) {
-                          final start = i * 50 + 1;
-                          final end = start + 49 > eps ? eps : start + 49;
-                          return ChoiceChip(
-                            label: Text('$start–$end'),
-                            selected: epStart == start,
-                            onSelected: (_) =>
-                                setState(() => _epRangeStart = start),
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 10),
-                  GridView.builder(
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    itemCount:
-                        (epStart + 49 > eps ? eps : epStart + 49) -
-                            epStart +
-                            1,
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: 6,
-                            mainAxisSpacing: 8,
-                            crossAxisSpacing: 8,
-                            childAspectRatio: 1.5),
-                    itemBuilder: (_, i) {
-                      final e = epStart + i;
-                      return e == episode
-                          ? FilledButton(
-                              onPressed: () {},
-                              style: FilledButton.styleFrom(
-                                  padding: EdgeInsets.zero),
-                              child: Text('$e'))
-                          : OutlinedButton(
-                              onPressed: () {
-                                setState(() => episode = e);
-                                _resolve();
-                              },
-                              style: OutlinedButton.styleFrom(
-                                  padding: EdgeInsets.zero),
-                              child: Text('$e'));
-                    },
-                  ),
-                ],
                 if (_similar.isNotEmpty) ...[
                   const SizedBox(height: 18),
                   Text(tr('More like this'),

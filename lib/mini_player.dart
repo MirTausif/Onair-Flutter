@@ -37,9 +37,25 @@ class MiniVariant {
   final Map<String, String> headers;
 }
 
+/// Result of picking another season/episode inside the mini
+/// player: the new ready queue plus that season's episode total
+/// and meta line.
+class MiniEpisodeData {
+  const MiniEpisodeData({
+    required this.variants,
+    this.episodeTotal = 0,
+    this.meta = '',
+  });
+  final List<MiniVariant> variants;
+  final int episodeTotal;
+  final String meta;
+}
+
 /// Old watch page: small player on top; below it ONLY the old
 /// pp-body — Refresh / Download row, title + Info, meta line,
-/// description/storyline, and the verified-admin Remove row.
+/// description/storyline, the season/episode selector (series:
+/// it lives HERE inside the mini player, never on the detail
+/// card — Ruposh 2026-12-24), and the verified-admin Remove row.
 /// No Servers / Quality / Source / Audio list below the player
 /// (Ruposh 2026-12-24): source/audio/quality switching lives
 /// inside the player gear menu only (native fullscreen queue
@@ -60,6 +76,11 @@ class MiniWatchScreen extends StatefulWidget {
     this.loadVariants,
     this.emptyNote = '',
     this.onRemoveAdmin,
+    this.seasons = const <int>[],
+    this.season = 0,
+    this.episode = 1,
+    this.episodeTotal = 0,
+    this.loadEpisode,
   });
   final String title;
   final String poster;
@@ -76,6 +97,16 @@ class MiniWatchScreen extends StatefulWidget {
   /// removes this video for everyone (Firestore hides). Null =
   /// no Remove row is ever built.
   final Future<bool> Function()? onRemoveAdmin;
+
+  /// Series season/episode selector inside the mini player.
+  /// [loadEpisode] resolves the picked season/episode's queue;
+  /// null (movie / adult) = no selector is ever built.
+  final List<int> seasons;
+  final int season;
+  final int episode;
+  final int episodeTotal;
+  final Future<MiniEpisodeData> Function(int season, int episode)?
+      loadEpisode;
   @override
   State<MiniWatchScreen> createState() => _MiniWatchState();
 }
@@ -112,6 +143,17 @@ class _MiniWatchState extends State<MiniWatchScreen>
   int _loadGen = 0; // stale loader completion must not clobber Retry
   bool _info = false; // old pp-info: storyline 3 lines -> full
   bool _removing = false;
+  int _season = 0;
+  int _episode = 1;
+  int _epTotal = 0;
+  int _epRangeStart = 1;
+  String _meta = '';
+  // Black-video watchdog: audio/position advance but no video
+  // frame ever arrives (unsupported codec track, e.g. HEVC the
+  // phone cannot decode) — ExoPlayer fires no error, so the
+  // page sat black forever (Naruto screenshot). ~4 s of playing
+  // with videoWidth 0 = dead server, auto-next like an error.
+  int _blackTicks = 0;
 
   MiniVariant? get _current =>
       _index >= 0 && _index < _variants.length ? _variants[_index] : null;
@@ -122,6 +164,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
     WidgetsBinding.instance.addObserver(this);
     _variants = _dedupe(widget.initialVariants);
     if (_variants.isNotEmpty) _index = 0;
+    _season = widget.season;
+    _episode = widget.episode < 1 ? 1 : widget.episode;
+    _epTotal = widget.episodeTotal;
+    _epRangeStart = ((_episode - 1) ~/ 50) * 50 + 1;
+    _meta = widget.meta;
     _poll = Timer.periodic(const Duration(milliseconds: 400), (_) => _tick());
     if (widget.loadVariants != null) _load();
     _armHide();
@@ -177,6 +224,14 @@ class _MiniWatchState extends State<MiniWatchScreen>
     final out = <MiniVariant>[];
     for (final v in list) {
       if (!v.url.startsWith('http') || _isLanding(v.url)) continue;
+      // MovieLinkBD's 1DM download-guide ad mp4 sits on the title
+      // page and page scans handed it over as the movie stream
+      // (Bonolota Express played the guide). Never a server.
+      if (RegExp(r'movielinkapp\.com/vid/|1dm[-_]?guide|mlbd[-_]?1dm',
+              caseSensitive: false)
+          .hasMatch(v.url)) {
+        continue;
+      }
       final uri = Uri.tryParse(v.url);
       final hostPath = uri == null
           ? v.url
@@ -280,13 +335,80 @@ class _MiniWatchState extends State<MiniWatchScreen>
     _failed.clear();
     _error = '';
     _resumeMs = _posMs;
-    if (widget.loadVariants != null) {
+    if (widget.loadEpisode != null) {
+      // Re-resolve the episode actually on screen (the selector
+      // may have moved past the one Play Now opened with).
+      _pickEpisode(_season, _episode, keepPosition: true);
+    } else if (widget.loadVariants != null) {
       _load();
     } else if (_current != null) {
       setState(() {
         _nonce++;
         _buffering = true;
         _wantPlay = true;
+      });
+    }
+    _showControls();
+  }
+
+  /// Season/episode pick inside the mini player: resolve that
+  /// episode's queue and start it from 0 (Refresh keeps the
+  /// position instead). The old queue keeps playing until the
+  /// new one lands, so a slow website never blacks the page.
+  Future<void> _pickEpisode(int season, int episode,
+      {bool keepPosition = false}) async {
+    final loader = widget.loadEpisode;
+    if (loader == null || _loading) return;
+    final gen = ++_loadGen;
+    setState(() {
+      _season = season;
+      _episode = episode;
+      _epRangeStart = ((episode - 1) ~/ 50) * 50 + 1;
+      _loading = true;
+      _empty = false;
+      _error = '';
+      if (!keepPosition) {
+        _failed.clear();
+        _resumeMs = 0;
+        _posMs = 0;
+      }
+    });
+    try {
+      final data =
+          await loader(season, episode).timeout(const Duration(seconds: 50));
+      if (!mounted || gen != _loadGen) return;
+      final list = _dedupe(data.variants);
+      setState(() {
+        _loading = false;
+        if (data.episodeTotal > 0) _epTotal = data.episodeTotal;
+        if (data.meta.isNotEmpty) _meta = data.meta;
+        if (list.isNotEmpty) {
+          _variants = list;
+          _index = 0;
+          _nonce++;
+          _buffering = true;
+          _wantPlay = true;
+          _blackTicks = 0;
+          _stallTicks = 0;
+          _lastPosMs = -1;
+          if (!keepPosition) _resumeMs = 0;
+        }
+        _empty = _variants.isEmpty;
+        if (list.isEmpty) {
+          _error = widget.emptyNote.isNotEmpty
+              ? widget.emptyNote
+              : tr('No direct stream found. Tap Refresh to try again.');
+        }
+      });
+    } catch (e) {
+      debugPrint('Mini episode load failed: $e');
+      if (!mounted || gen != _loadGen) return;
+      setState(() {
+        _loading = false;
+        _empty = _variants.isEmpty;
+        _error = widget.emptyNote.isNotEmpty
+            ? widget.emptyNote
+            : tr('No direct stream found. Tap Refresh to try again.');
       });
     }
     _showControls();
@@ -455,6 +577,28 @@ class _MiniWatchState extends State<MiniWatchScreen>
         }
       } else {
         _stallTicks = 0;
+      }
+      // Black video: playing, position past 3 s, not buffering,
+      // yet no video frame size ever reported — the chosen track
+      // is a codec this phone cannot decode (audio-only black
+      // screen, no ExoPlayer error). ~4 s then auto-next server.
+      final videoW = st['videoWidth'];
+      if (err.isEmpty &&
+          _playing &&
+          !_buffering &&
+          _wantPlay &&
+          !_covered &&
+          _error.isEmpty &&
+          _durMs > 0 &&
+          _posMs > 3000 &&
+          videoW is num &&
+          videoW.toInt() <= 0) {
+        if (++_blackTicks >= 10) {
+          _blackTicks = 0;
+          _onStreamError();
+        }
+      } else {
+        _blackTicks = 0;
       }
       _lastPosMs = _posMs;
     } catch (_) {
@@ -781,7 +925,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // the Show or the Adult/JAV path (same widget); switching
     // stays inside the player gear menu only.
     final about = _decodeHtml(widget.about).trim();
-    final meta = _decodeHtml(widget.meta).trim();
+    final meta = _decodeHtml(_meta).trim();
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
       children: [
@@ -837,6 +981,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
                     color: c.onSurface.withValues(alpha: .82))),
           ),
         ],
+        // Season/episode selector: inside the mini player only,
+        // never on the detail card (Ruposh 2026-12-24).
+        if (widget.loadEpisode != null &&
+            (widget.seasons.length > 1 || _epTotal > 1))
+          _episodeSection(c),
         // Old admin bar at the foot of the watch page; guests
         // never see it (adminVerified is the verified-admin gate).
         if (widget.onRemoveAdmin != null)
@@ -934,6 +1083,108 @@ class _MiniWatchState extends State<MiniWatchScreen>
     'diams': '♦', 'check': '✓', 'cross': '✗', 'star': '★',
     'Tab': '\t', 'NewLine': '\n',
   };
+
+  Widget _episodeSection(ColorScheme c) {
+    final eps = _epTotal;
+    final epStart = eps <= 0
+        ? 1
+        : (_epRangeStart > eps ? ((eps - 1) ~/ 50) * 50 + 1 : _epRangeStart);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const SizedBox(height: 22),
+      Row(children: [
+        Expanded(
+          child: Text(
+              eps > 1
+                  ? '${tr('Episodes')} ($eps) · ${tr('Ep {n}').replaceAll('{n}', '$_episode')}'
+                  : tr('Episodes'),
+              style:
+                  const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+        ),
+        if (widget.seasons.length > 1)
+          DropdownButton<int>(
+            value: widget.seasons.contains(_season)
+                ? _season
+                : widget.seasons.first,
+            underline: const SizedBox.shrink(),
+            items: [
+              for (final sn in widget.seasons)
+                DropdownMenuItem(
+                    value: sn,
+                    child: Text(
+                        tr('Season {n}').replaceAll('{n}', '$sn'))),
+            ],
+            onChanged: _loading
+                ? null
+                : (v) {
+                    if (v == null || v == _season) return;
+                    _pickEpisode(v, 1);
+                  },
+          ),
+        if (eps > 1) ...[
+          IconButton(
+            tooltip: tr('Previous episode'),
+            icon: const Icon(Icons.skip_previous),
+            onPressed: _episode > 1 && !_loading
+                ? () => _pickEpisode(_season, _episode - 1)
+                : null,
+          ),
+          IconButton(
+            tooltip: tr('Next episode'),
+            icon: const Icon(Icons.skip_next),
+            onPressed: _episode < eps && !_loading
+                ? () => _pickEpisode(_season, _episode + 1)
+                : null,
+          ),
+        ],
+      ]),
+      if (eps > 50) ...[
+        const SizedBox(height: 8),
+        SizedBox(
+          height: 40,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: (eps + 49) ~/ 50,
+            separatorBuilder: (_, __) => const SizedBox(width: 6),
+            itemBuilder: (_, i) {
+              final start = i * 50 + 1;
+              final end = start + 49 > eps ? eps : start + 49;
+              return ChoiceChip(
+                label: Text('$start–$end'),
+                selected: epStart == start,
+                onSelected: (_) => setState(() => _epRangeStart = start),
+              );
+            },
+          ),
+        ),
+      ],
+      if (eps > 1) ...[
+        const SizedBox(height: 10),
+        GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          itemCount: (epStart + 49 > eps ? eps : epStart + 49) - epStart + 1,
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 6,
+              mainAxisSpacing: 8,
+              crossAxisSpacing: 8,
+              childAspectRatio: 1.5),
+          itemBuilder: (_, i) {
+            final e = epStart + i;
+            return e == _episode
+                ? FilledButton(
+                    onPressed: () {},
+                    style: FilledButton.styleFrom(padding: EdgeInsets.zero),
+                    child: Text('$e'))
+                : OutlinedButton(
+                    onPressed:
+                        _loading ? null : () => _pickEpisode(_season, e),
+                    style: OutlinedButton.styleFrom(padding: EdgeInsets.zero),
+                    child: Text('$e'));
+          },
+        ),
+      ],
+    ]);
+  }
 
   /// Old pp-act button: icon over label, disabled at 35% (the
   /// Download button before a stream exists).

@@ -2813,6 +2813,12 @@ List<StreamOption> specOptions(ShowSource s,
     }
     final cleanUrl = Uri.encodeFull(trimmed);
     if ((Uri.tryParse(cleanUrl)?.host ?? '').isEmpty) return;
+    // Guide/ad media is never a catalogue server row either.
+    if (RegExp(r'movielinkapp\.com/vid/|1dm[-_]?guide|mlbd[-_]?1dm',
+            caseSensitive: false)
+        .hasMatch(cleanUrl)) {
+      return;
+    }
     if (out.any((o) => o.url == cleanUrl)) return;
     out.add(StreamOption(
         label: label,
@@ -3218,7 +3224,11 @@ int _qualityIn(String s) {
 final RegExp _junkStreamRe = RegExp(
     r'thumb|preview|trailer|teaser|paywall|vip[-_]?only|poster|banner|'
     r'promo|sample|audio[-_]?only|/ads?/|adserver|doubleclick|'
-    r'googlesyndication|exoclick|popads',
+    r'googlesyndication|exoclick|popads|'
+    // MovieLinkBD 1DM download-guide ad video on every title page
+    // (img.movielinkapp.com/vid/mlbd-1dm-guide.mp4): page scans
+    // offered it as the movie stream and Play Now played the guide.
+    r'movielinkapp\.com/vid/|1dm[-_]?guide|mlbd[-_]?1dm',
     caseSensitive: false);
 
 String _unescapeEmbed(String html) => html
@@ -3851,7 +3861,11 @@ List<StreamOption> extractOptions(String html, ShowSource s,
     u = parsed.toString();
     if (u == s.pageUrl) return;
     if (junkHostRe.hasMatch(u)) return;
-    if (!download && trailerRe.hasMatch(u)) return;
+    // Trailer/preview/guide-ad media on the title page is never
+    // this title's stream (MLBD 1DM guide mp4 played as the movie).
+    if (!download && (trailerRe.hasMatch(u) || _junkStreamRe.hasMatch(u))) {
+      return;
+    }
     if (out.any((o) => o.url == u)) return;
     if (out.length >= 40) return;
     var epNo = 0;

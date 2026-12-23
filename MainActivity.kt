@@ -20,6 +20,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import io.flutter.embedding.android.FlutterActivity
@@ -791,6 +792,12 @@ class InlineVideoView(
                 setOfNotNull(ScopedHttpDataSourceFactory.hostOf(url),
                     ScopedHttpDataSourceFactory.hostOf(cleanReferer)))
             val p = ExoPlayer.Builder(context)
+                // Decoder fallback: first-choice decoder failing
+                // (HEVC profile this phone rejects) left audio
+                // playing on a black screen with no error.
+                .setRenderersFactory(
+                    DefaultRenderersFactory(context)
+                        .setEnableDecoderFallback(true))
                 .setMediaSourceFactory(
                     DefaultMediaSourceFactory(DefaultDataSource.Factory(context, http)))
                 .build()
@@ -906,6 +913,10 @@ class InlineVideoView(
                         ?.coerceAtLeast(0L) ?: 0L),
                     "playing" to (p?.isPlaying ?: false),
                     "buffering" to (p?.playbackState == Player.STATE_BUFFERING),
+                    // 0 while playing = black video (undecodable
+                    // track); Dart auto-nexts to another server.
+                    "videoWidth" to (p?.videoSize?.width ?: 0),
+                    "videoHeight" to (p?.videoSize?.height ?: 0),
                     "error" to error))
                 else -> result.notImplemented()
             }
