@@ -23,6 +23,7 @@ final gridLayout = ValueNotifier(true);
 final dataSaver = ValueNotifier(false);
 final catNames = ValueNotifier<Map<String, String>>({});
 String catName(String key) => catNames.value[key] ?? key;
+String fmtCount(int n) => n.toString().replaceAllMapped(RegExp(r'(\d)(?=(\d{3})+$)'), (m) => '${m[1]},');
 
 // The playlist has no language field, so it is estimated from the country.
 const _languageCountries = {
@@ -354,7 +355,7 @@ class _LiveScreenState extends State<LiveScreen> {
                       });
                     },
                     decoration: InputDecoration(
-                      hintText: 'Search',
+                      hintText: 'Search channels',
                       prefixIcon: const Icon(Icons.search),
                       isDense: true,
                     ),
@@ -371,7 +372,7 @@ class _LiveScreenState extends State<LiveScreen> {
                 const SizedBox(width: 6),
                 OutlinedButton(
                   onPressed: () => _filter(lib),
-                  child: Text(country == null && language == null ? 'Filter' : 'Filter •'),
+                  child: Text('Filter${(country==null?0:1)+(language==null?0:1)==0?'':' · ${(country==null?0:1)+(language==null?0:1)}'}'),
                 ),
                 const IconButton(
                   tooltip: 'Refresh',
@@ -385,7 +386,7 @@ class _LiveScreenState extends State<LiveScreen> {
                 child: OutlinedButton(
                   onPressed: _playlists,
                   child: const Row(children: [
-                    Expanded(child: Text('Playlists')),
+                    Expanded(child: Text('Onair Playlist')),
                     Icon(Icons.expand_more, size: 18),
                   ]),
                 ),
@@ -410,52 +411,6 @@ class _LiveScreenState extends State<LiveScreen> {
                     javAir = onairTv = false;
                   }),
                 ),
-                ChoiceChip(
-                  label: const Text('★ Favorites'),
-                  selected: favOnly,
-                  onSelected: (_) => _chipTap(() {
-                    category = null;
-                    showCategories = false;
-                    favOnly = true;
-                    javAir = onairTv = false;
-                  }),
-                ),
-                ChoiceChip(
-                  label: const Text('OnairTV'),
-                  selected: onairTv,
-                  onSelected: (_) => _chipTap(() {
-                    // Was: javAir = onairTv = false at the end made
-                    // this chip a dead control.
-                    onairTv = true;
-                    javAir = false;
-                    category = null;
-                    showCategories = favOnly = false;
-                  }),
-                ),
-                if (ok18)
-                  ChoiceChip(
-                    label: const Text('JAVair 18+'),
-                    selected: javAir,
-                    onSelected: (_) {
-                      _loadJavAirLogos();
-                      _chipTap(() {
-                        javAir = true;
-                        onairTv = false;
-                        category = null;
-                        showCategories = favOnly = false;
-                      });
-                    },
-                  ),
-                ActionChip(
-                  label: const Text('EPG'),
-                  onPressed: () {
-                    _debounce?.cancel();
-                    pushOnce(
-                      context,
-                        MaterialPageRoute(
-                            builder: (_) => const EpgGuideScreen()));
-                  },
-                ),
               ]),
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),
@@ -465,7 +420,7 @@ class _LiveScreenState extends State<LiveScreen> {
                         ? 'JAVair · 4 channels'
                         : onairTv
                             ? 'OnairTV · 7 channels'
-                            : '${country == null ? '' : '${countryName(country!)} · '}${list.length} channels'),
+                            : '${country == null ? '' : '${countryName(country!)} · '}${fmtCount(list.length)} channels'),
               ),
               Expanded(
                 child: javAir && ok18
@@ -492,82 +447,111 @@ class _LiveScreenState extends State<LiveScreen> {
         ),
       );
 
-  /// Country picker with search. An empty result clears the filter.
+  /// Old-app filter sheet: Filter channels -> Country / Language
+  /// rows -> picker page (Back / title / Clear, search, counts,
+  /// check on selected) -> white "Show N channels" pill.
   Future<void> _filter(Library lib) async {
     final counts = <String, int>{};
     for (final c in lib.channels) {
-      if (c.country.isNotEmpty) {
-        counts[c.country] = (counts[c.country] ?? 0) + 1;
-      }
+      if (c.country.isNotEmpty) counts[c.country] = (counts[c.country] ?? 0) + 1;
     }
     final codes = counts.keys.toList()
       ..sort((a, b) => countryName(a).compareTo(countryName(b)));
+    int shownCount(String? co, String? la) => lib.channels.where((c) =>
+        (co == null || c.country == co) &&
+        (la == null || _languageCountries[la]!.contains(c.country)) &&
+        (ok18 || !_isAdultChannel(c))).length;
+    var page = 0; // 0 menu, 1 country, 2 language
     var find = '';
-    final picked = await showModalBottomSheet<String>(
+    String? co = country, la = language;
+    await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       builder: (sheet) => StatefulBuilder(builder: (sheet, set) {
-        final shown = codes
-            .where((c) => countryName(c).toLowerCase().contains(find))
-            .toList();
+        Widget showPill() => Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  style: FilledButton.styleFrom(
+                      backgroundColor: Colors.white,
+                      foregroundColor: Colors.black,
+                      padding: const EdgeInsets.symmetric(vertical: 14)),
+                  onPressed: () {
+                    setState(() { country = co; language = la; showCategories = false; });
+                    Navigator.pop(sheet);
+                  },
+                  child: Text('Show ${fmtCount(shownCount(co, la))} channels'),
+                ),
+              ),
+            );
+        if (page == 0) {
+          return Padding(
+            padding: EdgeInsets.fromLTRB(14, 14, 14, 14 + MediaQuery.viewInsetsOf(sheet).bottom),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('Filter channels', style: TextStyle(fontSize: 13)),
+              ListTile(
+                title: const Text('Country'),
+                trailing: Text(co == null ? 'All' : countryName(co!)),
+                onTap: () => set(() { page = 1; find = ''; }),
+              ),
+              ListTile(
+                title: const Text('Language'),
+                trailing: Text(la ?? 'All'),
+                onTap: () => set(() { page = 2; find = ''; }),
+              ),
+              showPill(),
+            ]),
+          );
+        }
+        final isCountry = page == 1;
+        final items = isCountry
+            ? codes.where((c) => countryName(c).toLowerCase().contains(find)).toList()
+            : _languageCountries.keys.where((l) => l.toLowerCase().contains(find)).toList();
         return Padding(
-          padding: EdgeInsets.fromLTRB(
-              14, 14, 14, MediaQuery.viewInsetsOf(sheet).bottom),
+          padding: EdgeInsets.fromLTRB(14, 14, 14, MediaQuery.viewInsetsOf(sheet).bottom),
           child: Column(children: [
             Row(children: [
-              const Expanded(
-                  child: Text('Country',
-                      style: TextStyle(
-                          fontSize: 18, fontWeight: FontWeight.w700))),
+              OutlinedButton(onPressed: () => set(() => page = 0), child: const Text('‹ Back')),
+              Expanded(child: Text(isCountry ? 'Country' : 'Language',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700))),
               OutlinedButton(
-                  onPressed: () {
-                    language = null;
-                    Navigator.pop(sheet, '\u0000lang');
-                  },
+                  onPressed: () => set(() { if (isCountry) { co = null; } else { la = null; } }),
                   child: const Text('Clear')),
             ]),
-            DropdownButton<String>(
-              isExpanded: true,
-              hint: const Text('Language'),
-              value: language,
-              items: [
-                for (final l in _languageCountries.keys)
-                  DropdownMenuItem(value: l, child: Text(l))
-              ],
-              onChanged: (v) {
-                language = v;
-                Navigator.pop(sheet, '\u0000lang');
-              },
-            ),
+            const SizedBox(height: 8),
             TextField(
-              decoration: const InputDecoration(
-                  hintText: 'Search country', isDense: true),
+              decoration: InputDecoration(
+                  hintText: isCountry ? 'Search country' : 'Search language', isDense: true),
               onChanged: (v) => set(() => find = v.trim().toLowerCase()),
             ),
             Expanded(
               child: ListView.builder(
-                itemCount: shown.length,
-                itemBuilder: (_, i) => ListTile(
-                  title: Text(countryName(shown[i])),
-                  subtitle: Text('${counts[shown[i]]} channels'),
-                  selected: shown[i] == country,
-                  onTap: () => Navigator.pop(sheet, shown[i]),
-                ),
+                itemCount: items.length,
+                itemBuilder: (_, i) {
+                  final v = items[i];
+                  final n = isCountry
+                      ? counts[v]!
+                      : lib.channels.where((c) => _languageCountries[v]!.contains(c.country)).length;
+                  final selected = isCountry ? v == co : v == la;
+                  return ListTile(
+                    selected: selected,
+                    title: Text(isCountry ? countryName(v) : v),
+                    subtitle: Text(n == 1 ? '1 channel' : '${fmtCount(n)} channels'),
+                    trailing: selected ? const Icon(Icons.check) : null,
+                    onTap: () => set(() { if (isCountry) { co = v; } else { la = v; } }),
+                  );
+                },
               ),
             ),
+            showPill(),
+            const SizedBox(height: 12),
           ]),
         );
       }),
     );
-    if (picked != null && mounted) {
-      setState(() {
-        if (picked != '\u0000lang') {
-          country = picked.isEmpty ? null : picked;
-        }
-        showCategories = false;
-      });
-    }
   }
 
   // Screenshot 20-21: OnairTV's own channels first (matched by name in
@@ -811,8 +795,12 @@ class _LiveScreenState extends State<LiveScreen> {
     final key = (lib, ok18);
     if (_catEntriesKey != key || _catEntries == null) {
       _catEntriesKey = key;
+      const order = ['General','Sports','News','Music','Movies','Anime','Kids','Information','Food','Religion','Travel','International','Entertainment','Documentary','Education','Lifestyle','Culture','Uncategorized'];
+      final sorted = lib.categories.entries.toList()
+        ..sort((a,b){ final ia=order.indexOf(a.key), ib=order.indexOf(b.key);
+          return (ia<0?99:ia).compareTo(ib<0?99:ib); });
       _catEntries = <(String, int)>[
-        for (final e in lib.categories.entries)
+        for (final e in sorted)
           if (ok18 || e.value.any((c) => !_isAdultChannel(c)))
             (
               e.key,
@@ -831,9 +819,20 @@ class _LiveScreenState extends State<LiveScreen> {
           mainAxisSpacing: 10,
           crossAxisSpacing: 10,
         ),
-        itemCount: entries.length,
+        itemCount: entries.length + 1,
         itemBuilder: (_, i) {
-          final (key, count) = entries[i];
+          if (i == 0) {
+            return _Card(
+              onTap: () => setState(() { onairTv = true; showCategories = false; }),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center, children: [
+                  const Icon(Icons.sensors),
+                  const SizedBox(height: 6),
+                  const Text('OnairTV', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+                  const Text('7 channels'),
+                ]));
+          }
+          final (key, count) = entries[i - 1];
           return
             _Card(
               onLongPress: () => _renameCategory(key),
@@ -852,7 +851,7 @@ class _LiveScreenState extends State<LiveScreen> {
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                           fontSize: 17, fontWeight: FontWeight.w700)),
-                  Text('$count channels',
+                  Text('${fmtCount(count)} channels',
                       maxLines: 1, overflow: TextOverflow.ellipsis),
                 ],
               ),

@@ -1546,8 +1546,43 @@ class PlayerActivity : Activity() {
         // instead of falsely showing Auto.
         if (selected == 0 && (type == C.TRACK_TYPE_TEXT || current.isNotEmpty()))
             selected = playing.indexOfFirst { it } + 1
-        choose(title, labels, selected, null,
-            searchable = type != C.TRACK_TYPE_VIDEO) { n ->
+        // Old app Quality sheet lists every standard height; ones
+        // this stream does not offer stay visible as "not available"
+        // (tapping only explains), plus a single-variant note.
+        val display = mutableListOf<String>()
+        val rowOf = mutableListOf<Int>() // display row -> labels index, -1 unavailable
+        if (type == C.TRACK_TYPE_VIDEO) {
+            display.add(labels[0]); rowOf.add(0)
+            val have = labels.drop(1).mapNotNull {
+                it.substringBefore('p').toIntOrNull() }.toSet()
+            for (h in listOf(2160, 1440, 1080, 720, 576, 480, 360, 240, 144)) {
+                val idx = labels.indexOfFirst {
+                    it.substringBefore('p').toIntOrNull() == h }
+                val name = when (h) {
+                    2160 -> "2160p 4K"; 1440 -> "1440p QHD"
+                    1080 -> "1080p Full HD"; 720 -> "720p HD"
+                    else -> "${h}p"
+                }
+                if (idx > 0) { display.add(name); rowOf.add(idx) }
+                else if (h !in have) {
+                    display.add("$name not available"); rowOf.add(-1)
+                }
+            }
+            // Non-standard heights the stream really has stay listed.
+            labels.forEachIndexed { i, l ->
+                if (i > 0 && i !in rowOf) { display.add(l); rowOf.add(i) }
+            }
+            if (choices.size <= 1)
+                display.add("This stream offers a single variant.")
+                    .also { rowOf.add(-1) }
+        } else {
+            display.addAll(labels); rowOf.addAll(labels.indices)
+        }
+        val displaySelected = rowOf.indexOf(selected)
+        choose(title, display, displaySelected, null,
+            searchable = type != C.TRACK_TYPE_VIDEO) { dn ->
+            val n = rowOf.getOrElse(dn) { -1 }
+            if (n < 0) { toast("Not available in this stream"); return@choose }
             // Sheet left open across an auto-next/manual switch:
             // the captured track groups belong to the old item;
             // applying them would clear/override the new item.
