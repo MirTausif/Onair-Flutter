@@ -28,6 +28,7 @@ import android.content.res.Configuration
 import android.os.Build
 import android.view.Gravity
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import androidx.media3.common.C
@@ -85,9 +86,12 @@ class PlayerActivity : Activity() {
     // Custom glass overlay (old-player parity): no ExoPlayer
     // default controller anywhere; these are its live parts.
     private var uiVisible = true
-    private var playButton: Button? = null
-    private var prevButton: Button? = null
-    private var nextButton: Button? = null
+    private var playButton: ImageView? = null
+    private var prevButton: ImageView? = null
+    private var nextButton: ImageView? = null
+    private var lastBtn: ImageView? = null
+    private var moreSetter: ((Boolean) -> Unit)? = null
+    private var playShown: Boolean? = null
     private var seekBackButton: Button? = null
     private var seekFwdButton: Button? = null
     private var seekBar: android.widget.SeekBar? = null
@@ -408,57 +412,36 @@ class PlayerActivity : Activity() {
             else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
         }
         ratio = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9).getOrElse(start) { 0f }
-        // Right vertical glass icon rail (old player, landscape):
-        // Quality/Audio/Subtitle/Aspect/Speed/PiP/Lock/Info/More.
-        // Items are inserted in rail order whatever order the
-        // wiring below creates them in; the rail scrolls on short
-        // landscape screens so no item is ever unreachable.
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
+        // ===== Onair 2.0 player layout (same as the old app) =====
+        // Top glass bar (back | title | info), centre prev/play/next,
+        // bottom glass panel: seek row + expandable icon row.
+        val night = View(this).apply {
+            setBackgroundColor(Color.argb(140, 0, 0, 0))
+            visibility = View.GONE
         }
-        val railOrder = listOf("Quality", "Audio", "Subtitle", "Aspect",
-            "Speed", "PiP", "Lock", "Info", "More")
-        fun button(text: String, action: () -> Unit) {
-            // Old rail: icon-only glass circles, no text labels
-            // (8sp labels under 9 items read as clutter and made
-            // the rail scroll). Long-press/a11y names the item.
-            val item = glassCircle("", 40, 14f) { action() }.apply {
-                tag = text
-                contentDescription = text
-                icon(this, text, 9)
-                setOnLongClickListener { toast(text); true }
-            }
-            val mine = railOrder.indexOf(text)
-            var at = row.childCount
-            for (i in 0 until row.childCount) {
-                val other = railOrder.indexOf(row.getChildAt(i).tag as? String ?: "")
-                if (other > mine) { at = i; break }
-            }
-            row.addView(item, at, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
-                setMargins(0, dp(3), 0, dp(3))
-            })
-        }
-        // Secondary actions live in one More menu (right glass sheet).
-        val more = mutableListOf<Pair<String, () -> Unit>>()
-        fun extra(text: String, action: () -> Unit) { more.add(text to action) }
-        button("Quality") { pick(C.TRACK_TYPE_VIDEO, "Quality", "Auto") }
-        button("Audio") { pick(C.TRACK_TYPE_AUDIO, "Audio", "Auto") }
-        button("Subtitle") {
-            choose("Subtitles", listOf("Off", "Tracks in this stream", "Search online",
-                "Load from device (.srt / .vtt)", "Translate to Bangla",
-                "Translate to Japanese", "Shift 0.5s earlier", "Shift 0.5s later")) {
+        val actions = HashMap<String, () -> Unit>()
+        var aspect = start
+        var enhLevel = 0
+        var subSel = 0
+        var sleepMin = 0
+        var mirrored = false
+        actions["qual"] = { pick(C.TRACK_TYPE_VIDEO, "Quality", "Auto") }
+        actions["aud"] = { pick(C.TRACK_TYPE_AUDIO, "Audio track", "Auto") }
+        actions["cc"] = {
+            choose("Subtitles", listOf("Off", "Translate to Bangla", "Translate to Japanese",
+                "Search subtitles", "Load from device…", "Tracks in this stream",
+                "Shift 0.5s earlier", "Shift 0.5s later"), subSel, leftAlign = true) {
                 when (it) {
                     0 -> {
+                        subSel = 0
                         subs.clear()
                         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
                     }
-                    // Clear external subs only when a track is really
-                    // picked: cancelling the sheet used to lose them.
-                    1 -> pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") { subs.clear() }
-                    2 -> searchSubs()
-                    3 -> {
+                    1 -> { subSel = 1; subs.translate("bn") }
+                    2 -> { subSel = 2; subs.translate("ja") }
+                    3 -> searchSubs()
+                    4 -> {
                         resumeAfterPick = p.isPlaying
                         try {
                             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -470,154 +453,173 @@ class PlayerActivity : Activity() {
                             toast("File বাছার app পাওয়া যায়নি")
                         }
                     }
-                    4 -> subs.translate("bn")
-                    5 -> subs.translate("ja")
+                    // Clear external subs only when a track is really
+                    // picked: cancelling the sheet used to lose them.
+                    5 -> pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") { subs.clear() }
                     6 -> { subs.shift(-500); toast("Subtitle 0.5s earlier") }
                     else -> { subs.shift(500); toast("Subtitle 0.5s later") }
                 }
             }
         }
-        var aspect = start
-        button("Aspect") {
-            val labels = listOf("Original / Fit", "Stretch", "Fill (crop to fill)", "1:1", "4:3", "16:9", "21:9",
-                "Smart stretch (cut black borders)", "Crop (zoomed)", "Auto")
-            val ratios = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9, 0f, 0f, 0f)
-            choose("Aspect ratio", labels, aspect) {
-                aspect = it
-                view.resizeMode = when (it) {
-                    1, 7 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                    2, 8 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                }
-                ratio = ratios[it]
-                applyRatio(p.videoSize)
-                zoom(if (it == 8) 1.2f else 1f, if (it == 8) 1.2f else 1f)
-                if (it == 7) view.postDelayed({ cutBorders() }, 300)
+        val aspectLabels = listOf("Original / Fit", "Stretch", "Fill (crop to fill)", "1:1", "4:3",
+            "16:9", "21:9", "Smart stretch (cut black borders)", "Crop (zoomed)", "Auto")
+        val aspectRatios = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9, 0f, 0f, 0f)
+        // Old menu order (indices stay the saved-pref numbers).
+        val aspectOrder = listOf(0, 9, 3, 4, 5, 6, 2, 8, 1, 7)
+        fun setAspect(it: Int) {
+            aspect = it
+            view.resizeMode = when (it) {
+                1, 7 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                2, 8 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
             }
+            ratio = aspectRatios[it]
+            applyRatio(p.videoSize)
+            zoom(if (it == 8) 1.2f else 1f, if (it == 8) 1.2f else 1f)
+            if (it == 7) view.postDelayed({ cutBorders() }, 300)
         }
-        extra("Mute") {
+        actions["asp"] = {
+            choose("Aspect ratio", aspectOrder.map { aspectLabels[it] },
+                aspectOrder.indexOf(aspect)) { setAspect(aspectOrder[it]) }
+        }
+        // Fullscreen button: quick Original <-> Fill-the-screen switch.
+        actions["fs"] = {
+            if (aspect == 2) { setAspect(0); toast("Original / Fit") }
+            else { setAspect(2); toast("Fill screen") }
+        }
+        var muteBtn: ImageView? = null
+        var enhBtn: ImageView? = null
+        var mirBtn: ImageView? = null
+        var loopBtn: ImageView? = null
+        actions["mute"] = {
             p.volume = if (p.volume > 0f) 0f else 1f
+            muteBtn?.setImageDrawable(iconDrawable(if (p.volume > 0f) "vol" else "mute", 20))
             toast(if (p.volume > 0f) "Sound on" else "Muted")
         }
-        extra("Mirror") {
-            val surface = view.videoSurfaceView ?: return@extra
-            surface.scaleX = -surface.scaleX
+        actions["mir"] = {
+            val surface = view.videoSurfaceView
+            if (surface != null) {
+                surface.scaleX = -surface.scaleX
+                mirrored = !mirrored
+                setActive(mirBtn, "mir", mirrored)
+            }
         }
-        extra("Enhance") {
-            choose("Quality enhancer (colour and contrast)", listOf("Off", "Low", "Medium", "High")) {
+        actions["enh"] = {
+            choose("Quality enhancer", listOf("Off", "Low", "Medium", "High"), enhLevel,
+                leftAlign = true,
+                note = "Sharpens and adds contrast and colour for a clearer, richer picture. It cannot add real detail.") {
+                enhLevel = it
                 enhance(it)
+                setActive(enhBtn, "enh", it > 0)
             }
         }
-        if (Build.VERSION.SDK_INT >= 26) button("PiP") {
-            try {
-                enterPictureInPictureMode(pipParams())
-            } catch (e: Exception) {
-                Toast.makeText(this, "এই ফোনে PiP চালু করা যায়নি", Toast.LENGTH_SHORT).show()
+        actions["last"] = {
+            if (last >= 0 && last < p.mediaItemCount) p.seekToDefaultPosition(last)
+            else toast("আগের কোনো channel নেই")
+        }
+        actions["opt"] = { speedPanel() }
+        actions["slp"] = {
+            val minutes = intArrayOf(0, 15, 30, 45, 60, 90)
+            choose("Sleep timer", minutes.map { if (it == 0) "Off" else "$it minutes" },
+                minutes.indexOf(sleepMin)) {
+                sleepMin = minutes[it]
+                sleeper.removeCallbacks(sleep)
+                if (minutes[it] > 0) sleeper.postDelayed(sleep, minutes[it] * 60_000L)
             }
         }
-        val night = View(this).apply {
-            setBackgroundColor(Color.argb(140, 0, 0, 0))
-            visibility = View.GONE
+        actions["loop"] = {
+            val on = p.repeatMode != Player.REPEAT_MODE_ONE
+            p.repeatMode = if (on) Player.REPEAT_MODE_ONE
+                else if (shortsMode) Player.REPEAT_MODE_ALL
+                else Player.REPEAT_MODE_OFF
+            setActive(loopBtn, "loop", on)
+            toast(if (on) "Repeat on" else "Repeat off")
         }
-        row.setPadding(0, dp(6), 0, dp(6))
-        val scroll = android.widget.ScrollView(this).apply {
-            // Top-anchored, never centre-anchored: a centred child
-            // taller than the landscape screen clips its first and
-            // last items beyond reach (Audio/More cut in screenshot).
-            addView(row, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
-            isVerticalScrollBarEnabled = false
-            isFillViewport = false
-            overScrollMode = View.OVER_SCROLL_NEVER
+        actions["pip"] = {
+            if (Build.VERSION.SDK_INT >= 26) {
+                try {
+                    enterPictureInPictureMode(pipParams())
+                } catch (e: Exception) {
+                    Toast.makeText(this, "এই ফোনে PiP চালু করা যায়নি", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
-        // Title top-left with a glass back button (old player).
+        actions["info"] = { info() }
+
+        /** Glass icon button; every press re-shows the UI first. */
+        fun ib(iconKey: String, label: String, key: String = iconKey): ImageView =
+            glassIcon(iconKey, 40, 20, label) { showUi(); actions[key]?.invoke() }
+
+        // ---- Top glass bar ----
         val name = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 15f
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setShadowLayer(6f, 0f, 1f, Color.BLACK)
-            // Dark glass pill: bare title collided with the
-            // channel logo burned into the video (1+1 screenshot).
-            background = GradientDrawable().apply {
-                cornerRadius = dp(20).toFloat()
-                setColor(Color.argb(80, 12, 12, 18))
-                setStroke(dp(1), Color.argb(90, 255, 255, 255))
-            }
-            setPadding(dp(14), dp(7), dp(14), dp(7))
-            maxWidth = (resources.displayMetrics.widthPixels * 0.62f).toInt()
             text = names.getOrNull(startIndex) ?: ""
         }
         heading = name
+        val infoB = ib("info", "Stream details")
         val head = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            // Old frame: back is a glass CIRCLE, not a pill.
+            background = glassBg(false, false, 28)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             addView(glassCircle("‹", 40, 20f) { finish() }
                 .also { it.contentDescription = "Back" },
                 LinearLayout.LayoutParams(dp(40), dp(40)))
-            addView(name, LinearLayout.LayoutParams(-2, -2).apply {
-                setMargins(dp(8), 0, 0, 0)
+            addView(name, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                setMargins(dp(10), 0, dp(10), 0)
             })
+            addView(infoB, LinearLayout.LayoutParams(dp(40), dp(40)))
         }
-        // Centre cluster: prev/next channel (queue only) flanking
-        // glass -10s/+10s around the big glass play/pause.
+
+        // ---- Centre: previous | play/pause | next ----
         val centre = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            fun add(b: Button, size: Int, gap: Int) = addView(b,
+            fun add(b: View, size: Int) = addView(b,
                 LinearLayout.LayoutParams(dp(size), dp(size)).apply {
-                    setMargins(dp(gap), 0, dp(gap), 0)
+                    setMargins(dp(8), 0, dp(8), 0)
                 })
-            prevButton = glassCircle("∧", 44, 20f) {
+            prevButton = glassIcon("prev", 60, 26, "Previous channel") {
                 if (p.hasPreviousMediaItem()) { p.seekToPreviousMediaItem(); p.play() }
                 showUi()
-            }.also { it.contentDescription = "Previous channel"; add(it, 44, 5) }
-            seekBackButton = glassCircle("-10s", 48, 12f) { seekBy(-10_000L); showUi() }
-                .also { it.contentDescription = "Back 10 seconds"; add(it, 48, 7) }
-            playButton = glassCircle("❚❚", 64, 22f) { togglePlay() }
-                .also { it.contentDescription = "Play or pause"; add(it, 64, 7) }
-            seekFwdButton = glassCircle("+10s", 48, 12f) { seekBy(10_000L); showUi() }
-                .also { it.contentDescription = "Forward 10 seconds"; add(it, 48, 7) }
-            nextButton = glassCircle("∨", 44, 20f) {
+            }.also { add(it, 60) }
+            playButton = glassIcon("pause", 76, 34, "Play or pause") { togglePlay() }
+                .also { add(it, 76) }
+            nextButton = glassIcon("next", 60, 26, "Next channel") {
                 if (p.hasNextMediaItem()) { p.seekToNextMediaItem(); p.play() }
                 showUi()
-            }.also { it.contentDescription = "Next channel"; add(it, 44, 5) }
+            }.also { add(it, 60) }
         }
         centreCluster = centre
-        // Bottom glass panel: seekbar + current/duration, LIVE
-        // badge on live streams (seekbar only when a DVR window
-        // gives a real duration).
+
+        // ---- Bottom glass panel ----
         val times = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            text = "0:00 / 0:00"
+            setTextColor(Color.argb(190, 255, 255, 255))
+            textSize = 12.5f
+            text = "0:00"
         }
         timeLabel = times
         val badge = TextView(this).apply {
-            // Old frame: plain red LIVE text in the bottom bar,
-            // not a filled red pill.
             text = "LIVE"
             textSize = 12f
-            setTextColor(Color.rgb(255, 59, 48))
+            setTextColor(Color.rgb(255, 69, 58))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setShadowLayer(4f, 0f, 1f, Color.BLACK)
             visibility = View.GONE
         }
         liveBadge = badge
         val seek = android.widget.SeekBar(this).apply {
             max = 1000
-            // Thin old-player track: the stock SeekBar drew a
-            // thick white slab across the bottom panel.
+            // Thin old-player track. Layer ids are mandatory or the
+            // track never clips by progress (thick white slab bug).
             fun track(color: Int) = GradientDrawable().apply {
                 cornerRadius = dp(2).toFloat()
                 setColor(color)
                 setSize(0, dp(3))
             }
-            // Layer ids are mandatory: without android.R.id.background
-            // / progress the SeekBar never clips by progress and the
-            // white track stretched over the whole view height (the
-            // thick white slab in Ruposh's screenshot). Insets keep
-            // the 3dp track centred in the taller touch area.
             progressDrawable = android.graphics.drawable.LayerDrawable(arrayOf(
-track(Color.argb(70, 255, 255, 255)),
+                track(Color.argb(60, 255, 255, 255)),
                 android.graphics.drawable.ClipDrawable(
                     track(Color.WHITE), Gravity.START,
                     android.graphics.drawable.ClipDrawable.HORIZONTAL))).apply {
@@ -628,13 +630,12 @@ track(Color.argb(70, 255, 255, 255)),
             }
             thumb = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setSize(dp(13), dp(13))
+                setSize(dp(10), dp(10))
                 setColor(Color.WHITE)
-                setStroke(dp(1), Color.argb(120, 0, 0, 0))
             }
-            thumbOffset = dp(6)
+            thumbOffset = dp(5)
             splitTrack = false
-            setPadding(dp(6), dp(10), dp(6), dp(10))
+            setPadding(dp(5), dp(10), dp(5), dp(10))
             setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: android.widget.SeekBar, v: Int, user: Boolean) {
                     if (user && p.duration > 0) {
@@ -658,40 +659,99 @@ track(Color.argb(70, 255, 255, 255)),
             })
         }
         seekBar = seek
-        val bottom = LinearLayout(this).apply {
+
+        fun gap(b: View, w: Int = 40) = LinearLayout.LayoutParams(dp(w), dp(40)).apply {
+            setMargins(dp(4), 0, dp(4), 0)
+        }
+        // Collapsed tail (right of LIVE): ...  speed  quality  aspect
+        val tail = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        // Expanded row: the full icon set, right aligned, scrolls on narrow screens.
+        val rowB = LinearLayout(this).apply {
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        }
+        val rowBScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            visibility = View.GONE
+            addView(rowB, FrameLayout.LayoutParams(-1, -2))
+        }
+        fun setMore(open: Boolean) {
+            rowBScroll.visibility = if (open) View.VISIBLE else View.GONE
+            tail.visibility = if (open) View.GONE else View.VISIBLE
+        }
+        moreSetter = { setMore(it) }
+
+        val moreB = ImageView(this).apply {
+            setImageDrawable(iconDrawable("more", 20))
+            scaleType = ImageView.ScaleType.CENTER
+            contentDescription = "More controls"
+            isClickable = true
+            setOnClickListener { setMore(true); showUi() }
+        }
+        tail.addView(moreB, LinearLayout.LayoutParams(dp(34), dp(40)))
+        fun trio(): List<ImageView> = listOf(
+            ib("opt", "Playback speed"), ib("qual", "Quality"), ib("asp", "Aspect ratio"))
+        trio().forEach { tail.addView(it, gap(it)) }
+
+        val muteB = ib("vol", "Mute", "mute"); muteBtn = muteB
+        val lastB = ib("last", "Last channel"); lastBtn = lastB
+        val audB = ib("aud", "Audio track")
+        val ccB = ib("cc", "Subtitles")
+        val slpB = ib("slp", "Sleep timer").apply {
+            // Night dimmer (new-app extra) stays reachable: long-press Sleep.
+            setOnLongClickListener {
+                night.visibility = if (night.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                toast(if (night.visibility == View.VISIBLE) "Night dim on" else "Night dim off")
+                true
+            }
+        }
+        val enhB = ib("enh", "Quality enhancer"); enhBtn = enhB
+        val mirB = ib("mir", "Mirror"); mirBtn = mirB
+        val loopB = ib("loop", "Loop video"); loopBtn = loopB
+        val fsB = ib("fs", "Fill screen")
+        val lockB = ib("lock", "Lock screen")
+        val rowBItems = mutableListOf<View>(muteB, lastB, audB, ccB, slpB, enhB, mirB, loopB)
+        if (Build.VERSION.SDK_INT >= 26) rowBItems.add(ib("pip", "Picture in picture"))
+        rowBItems.add(fsB); rowBItems.add(lockB)
+        rowBItems.addAll(trio())
+        rowBItems.forEach { rowB.addView(it, gap(it)) }
+        setMore(false)
+
+        val rowA = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            background = sheet()
-            setPadding(dp(14), dp(2), dp(14), dp(2))
             addView(times)
             addView(seek, LinearLayout.LayoutParams(0, -2, 1f).apply {
-                setMargins(dp(10), 0, dp(10), 0)
+                setMargins(dp(6), 0, dp(8), 0)
             })
-            addView(badge)
+            addView(badge, LinearLayout.LayoutParams(-2, -2).apply {
+                setMargins(0, 0, dp(6), 0)
+            })
+            addView(tail)
+        }
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassBg(false, false, 28)
+            setPadding(dp(14), dp(6), dp(10), dp(6))
+            addView(rowA, LinearLayout.LayoutParams(-1, -2))
+            addView(rowBScroll, LinearLayout.LayoutParams(-1, -2))
         }
         val top = FrameLayout(this).apply {
-            // Top/bottom scrims (old player): controls stay readable
-            // over any video without a hard panel edge.
-            addView(View(this@PlayerActivity).apply {
-                background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(Color.argb(150, 0, 0, 0), Color.TRANSPARENT))
-            }, FrameLayout.LayoutParams(-1, dp(84), Gravity.TOP))
-            addView(View(this@PlayerActivity).apply {
-                background = GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
-                    intArrayOf(Color.argb(150, 0, 0, 0), Color.TRANSPARENT))
-            }, FrameLayout.LayoutParams(-1, dp(84), Gravity.BOTTOM))
-            addView(head, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
-                setMargins(dp(14), dp(10), dp(72), 0)
-            })
-            // Dead centre like the old frames; the old 48dp right
-            // margin shifted play/pause visibly left of centre.
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            // Keep clear of the camera hole in landscape.
+            setOnApplyWindowInsetsListener { v, ins ->
+                var l = 0
+                var r = 0
+                if (Build.VERSION.SDK_INT >= 28) ins.displayCutout?.let {
+                    l = it.safeInsetLeft; r = it.safeInsetRight
+                }
+                v.setPadding(dp(10) + l, dp(10), dp(10) + r, dp(10))
+                ins
+            }
+            addView(head, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+            // Dead centre like the old frames.
             addView(centre, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
-            addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
-                setMargins(dp(14), 0, dp(72), dp(12))
-            })
-            addView(scroll, FrameLayout.LayoutParams(-2, -1,
-                Gravity.END).apply {
-                setMargins(0, dp(4), dp(8), dp(4))
-            })
+            addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         }
         bar = top
         // While locked this layer takes every touch; only Unlock works.
@@ -708,59 +768,15 @@ track(Color.argb(70, 255, 255, 255)),
                 showUi()
             }
         }, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
-
-        extra("Last channel") {
-            if (last >= 0 && last < p.mediaItemCount) p.seekToDefaultPosition(last)
-            else toast("আগের কোনো channel নেই")
-        }
-        button("Speed") {
-            if (p.isCurrentMediaItemLive) toast("Live stream-এ speed বদলানো যায় না")
-            else {
-                val speeds = floatArrayOf(0.25f, 0.5f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
-                val slider = android.widget.SeekBar(this).apply {
-                    max = 15
-                    progress = ((p.playbackParameters.speed * 4).toInt() - 1).coerceIn(0, 15)
-                    setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
-                        override fun onProgressChanged(bar: android.widget.SeekBar, v: Int, user: Boolean) {
-                            if (user) p.setPlaybackSpeed((v + 1) / 4f)
-                        }
-                        override fun onStartTrackingTouch(bar: android.widget.SeekBar) {}
-                        override fun onStopTrackingTouch(bar: android.widget.SeekBar) {
-                            toast("${(bar.progress + 1) / 4f}x")
-                        }
-                    })
-                }
-                choose("Playback speed", speeds.map { "${it}x" },
-                    speeds.indexOfFirst { it == p.playbackParameters.speed }, slider) { p.setPlaybackSpeed(speeds[it]) }
-            }
-        }
-        extra("Sleep") {
-            val minutes = intArrayOf(0, 15, 30, 45, 60, 90)
-            choose("Sleep timer", minutes.map { if (it == 0) "Off" else "$it minutes" }) {
-                sleeper.removeCallbacks(sleep)
-                if (minutes[it] > 0) sleeper.postDelayed(sleep, minutes[it] * 60_000L)
-            }
-        }
-        extra("Night") {
-            night.visibility = if (night.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        }
-        extra("Repeat") {
-            val on = p.repeatMode != Player.REPEAT_MODE_ONE
-            p.repeatMode = if (on) Player.REPEAT_MODE_ONE
-                else if (shortsMode) Player.REPEAT_MODE_ALL
-                else Player.REPEAT_MODE_OFF
-            toast(if (on) "Repeat on" else "Repeat off")
-        }
-        button("Lock") {
+        actions["lock"] = {
             locked = true
             refreshPipParams()
             sleeper.removeCallbacks(hideUiRunnable)
+            top.animate().cancel()
             top.visibility = View.GONE
             uiVisible = false
             shield.visibility = View.VISIBLE
         }
-        button("Info") { info() }
-        button("More") { choose("More", more.map { it.first }) { more[it].second() } }
 
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         // Pillarbox/letterbox stays plain black (old player); any
@@ -804,9 +820,8 @@ track(Color.argb(70, 255, 255, 255)),
                 indeterminateTintList =
                     android.content.res.ColorStateList.valueOf(Color.WHITE)
         }
-        // Above the centre cluster, never on top of play/+10s.
-        root.addView(spinner, FrameLayout.LayoutParams(dp(40), dp(40),
-            Gravity.CENTER).apply { setMargins(0, 0, 0, dp(150)) })
+        // Old frames: a spinning ring around the play button.
+        root.addView(spinner, FrameLayout.LayoutParams(dp(84), dp(84), Gravity.CENTER))
         root.addView(box, FrameLayout.LayoutParams(dp(360), -2, Gravity.CENTER))
         // Old-player swipe indicator (gShow): centre pill with %.
         swipeLabel = TextView(this).apply {
@@ -1122,58 +1137,146 @@ track(Color.argb(70, 255, 255, 255)),
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
 
-    // Line icons on a 24x24 grid. "M" starts a line, the other points continue it.
-    private val icons = mapOf(
-        "Quality" to "M3 7 21 7 M3 17 21 17 M9 4 9 10 M15 14 15 20",
-        "Audio" to "M9 18 9 5 19 3 19 16 M9 18 6 20 4 18 6 16 9 18 M19 16 16 18 14 16 16 14 19 16",
-        "Subtitle" to "M3 5 21 5 21 19 3 19 3 5 M6 15 12 15 M15 15 18 15",
-        "Aspect" to "M4 9 4 4 9 4 M15 4 20 4 20 9 M20 15 20 20 15 20 M9 20 4 20 4 15",
-        "Mute" to "M4 9 8 9 13 5 13 19 8 15 4 15 4 9 M16 9 21 15 M21 9 16 15",
-        "Mirror" to "M12 3 12 21 M9 7 3 17 9 17 9 7 M15 7 21 17 15 17 15 7",
-        "Enhance" to "M12 3 14 10 21 12 14 14 12 21 10 14 3 12 10 10 12 3",
-        "PiP" to "M3 5 21 5 21 19 3 19 3 5 M12 12 18 12 18 16 12 16 12 12",
-        "Last channel" to "M9 5 4 10 9 15 M4 10 15 10 20 14 20 19",
-        "Speed" to "M4 18 3 13 6 8 12 6 18 8 21 13 20 18 M12 15 16 10",
-        "Sleep" to "M14 3 8 5 4 11 6 18 12 21 18 19 21 14 15 15 11 11 11 7 14 3",
-        "Night" to "M12 3 18 5 21 12 18 19 12 21 6 19 3 12 6 5 12 3 12 21",
-        "Repeat" to "M4 11 4 7 19 7 M16 4 19 7 16 10 M20 13 20 17 5 17 M8 14 5 17 8 20",
-        "Lock" to "M6 11 18 11 18 20 6 20 6 11 M8 11 8 6 10 4 14 4 16 6 16 11",
-        "More" to "M5 12 6 12 M12 12 13 12 M19 12 20 12",
-        "Info" to "M12 3 18 5 21 12 18 19 12 21 6 19 3 12 6 5 12 3 M12 11 12 17 M12 7 12 8",
-    )
+    private val iconCache = HashMap<String, List<Pair<android.graphics.Path, Int>>>()
 
-    /** Shows an icon instead of the word; the word stays for screen readers. */
-    private fun icon(button: Button, label: String, padDp: Int = 13) {
-        val data = icons[label] ?: return
-        val path = android.graphics.Path()
-        val parts = data.split(" ")
-        var i = 0
-        while (i < parts.size) {
-            val move = parts[i].startsWith("M")
-            val x = parts[i].removePrefix("M").toFloat()
-            val y = parts[i + 1].toFloat()
-            if (move) path.moveTo(x, y) else path.lineTo(x, y)
-            i += 2
+    /** Old-app line icons (exact SVG paths from Onair 2.0), drawn natively. */
+    private fun iconDrawable(key: String, sizeDp: Int, tint: Int = Color.WHITE): IconDrawable {
+        val parts = iconCache.getOrPut(key) {
+            (OLD_ICONS[key] ?: emptyList()).mapNotNull { (d, mode) ->
+                try {
+                    androidx.core.graphics.PathParser.createPathFromPathData(d)?.let { it to mode }
+                } catch (e: Exception) { null }
+            }
         }
-        val size = dp(22)
-        path.transform(android.graphics.Matrix().apply { setScale(size / 24f, size / 24f) })
-        val shape = android.graphics.drawable.shapes.PathShape(path, size.toFloat(), size.toFloat())
-        val drawable = android.graphics.drawable.ShapeDrawable(shape).apply {
-            paint.color = Color.WHITE
-            paint.style = android.graphics.Paint.Style.STROKE
-            paint.strokeWidth = dp(2).toFloat()
-            paint.strokeCap = android.graphics.Paint.Cap.ROUND
-            paint.strokeJoin = android.graphics.Paint.Join.ROUND
-            paint.isAntiAlias = true
-            intrinsicWidth = size
-            intrinsicHeight = size
-            setBounds(0, 0, size, size)
+        return IconDrawable(parts, dp(sizeDp), tint)
+    }
+
+    /** Translucent glass: circle or rounded rectangle; active = bright white (toggle on). */
+    private fun glassBg(active: Boolean, oval: Boolean, radiusDp: Int = 22): GradientDrawable =
+        GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            if (active) intArrayOf(Color.argb(245, 255, 255, 255), Color.argb(228, 212, 212, 220))
+            else intArrayOf(Color.argb(72, 255, 255, 255), Color.argb(80, 14, 14, 20))).apply {
+            if (oval) shape = GradientDrawable.OVAL else cornerRadius = dp(radiusDp).toFloat()
+            setStroke(dp(1), Color.argb(if (active) 235 else 115, 255, 255, 255))
         }
-        button.text = ""
-        button.contentDescription = label
-        button.setCompoundDrawables(drawable, null, null, null)
-        button.setPadding(dp(padDp), 0, dp(padDp), 0)
-        if (Build.VERSION.SDK_INT >= 26) button.tooltipText = label
+
+    /** Round glass icon button with a small press-scale (tactile feedback). */
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private fun glassIcon(key: String, sizeDp: Int, iconDp: Int, label: String,
+                          action: () -> Unit): ImageView = ImageView(this).apply {
+        setImageDrawable(iconDrawable(key, iconDp))
+        scaleType = ImageView.ScaleType.CENTER
+        contentDescription = label
+        isClickable = true
+        isFocusable = true
+        background = glassBg(false, true)
+        setOnClickListener { action() }
+        setOnLongClickListener { toast(label); true }
+        setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN ->
+                    v.animate().scaleX(0.9f).scaleY(0.9f).setDuration(80).start()
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
+            }
+            false
+        }
+    }
+
+    /** Toggle look: bright white circle + dark icon when on (old frames). */
+    private fun setActive(button: ImageView?, key: String, on: Boolean) {
+        button ?: return
+        button.background = glassBg(on, true)
+        button.setImageDrawable(iconDrawable(key, 20,
+            if (on) Color.rgb(18, 18, 22) else Color.WHITE))
+    }
+
+    /** One row of a side panel: glass pill; selected = white pill, dark text. */
+    private fun optionRow(text: String, selected: Boolean, left: Boolean,
+                          action: () -> Unit) = TextView(this).apply {
+        this.text = if (selected && left) "✔  $text" else text
+        textSize = 16f
+        setTextColor(if (selected) Color.rgb(18, 18, 22) else Color.WHITE)
+        if (selected) setTypeface(typeface, android.graphics.Typeface.BOLD)
+        gravity = if (left) Gravity.CENTER_VERTICAL or Gravity.START else Gravity.CENTER
+        setPadding(dp(18), 0, dp(18), 0)
+        isClickable = true
+        background = glassBg(selected, false, 18)
+        alpha = if (text.endsWith("not available")) 0.5f else 1f
+        setOnClickListener { action() }
+    }
+
+    /** Small pill (speed presets). */
+    private fun chip(text: String, enabled: Boolean, action: () -> Unit) = TextView(this).apply {
+        this.text = text
+        textSize = 15f
+        setTextColor(Color.WHITE)
+        gravity = Gravity.CENTER
+        isClickable = enabled
+        this.isEnabled = enabled
+        alpha = if (enabled) 1f else 0.4f
+        background = glassBg(false, false, 20)
+        setOnClickListener { action() }
+    }
+
+    /** Playback speed panel: slider 0.25x..4x + presets (recorded videos only). */
+    private fun speedPanel() {
+        val p = player ?: return
+        val live = p.isCurrentMediaItemLive
+        fun fmt(s: Float) = if (s % 1f == 0f) "${s.toInt()}×" else "${s}×"
+        side("Playback speed") { list, _ ->
+            val cur = label(fmt(p.playbackParameters.speed), 15f)
+            val slider = android.widget.SeekBar(this).apply {
+                max = 15
+                progress = ((p.playbackParameters.speed * 4).roundToInt() - 1).coerceIn(0, 15)
+                isEnabled = !live
+                progressTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+                thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+                setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(bar: android.widget.SeekBar, v: Int, user: Boolean) {
+                        if (user) {
+                            val s = (v + 1) / 4f
+                            p.setPlaybackSpeed(s)
+                            cur.text = fmt(s)
+                        }
+                    }
+                    override fun onStartTrackingTouch(bar: android.widget.SeekBar) {}
+                    override fun onStopTrackingTouch(bar: android.widget.SeekBar) {}
+                })
+            }
+            val slider0 = slider
+            val reset = chip("1×", !live) {
+                p.setPlaybackSpeed(1f)
+                slider0.progress = 3
+                cur.text = fmt(1f)
+            }
+            list.addView(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(cur, LinearLayout.LayoutParams(dp(54), -2))
+                addView(slider, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(reset, LinearLayout.LayoutParams(dp(56), dp(40)).apply {
+                    setMargins(dp(8), 0, 0, 0)
+                })
+            })
+            val presets = floatArrayOf(1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
+            for (start in presets.indices step 4) {
+                list.addView(LinearLayout(this).apply {
+                    for (i in start until minOf(start + 4, presets.size)) {
+                        val s = presets[i]
+                        addView(chip(fmt(s), !live) {
+                            p.setPlaybackSpeed(s)
+                            slider0.progress = (s * 4).roundToInt() - 1
+                            cur.text = fmt(s)
+                        }, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                            setMargins(dp(3), dp(4), dp(3), dp(4))
+                        })
+                    }
+                })
+            }
+            if (live) list.addView(label("Speed can only be changed on recorded videos, not live streams.", 12.5f)
+                .apply { alpha = 0.7f })
+        }
     }
 
     /** Translucent pill with a bright rim, matching the app's glass look. */
@@ -1221,7 +1324,11 @@ track(Color.argb(70, 255, 255, 255)),
 
     private fun showUi() {
         if (locked) return
-        bar?.visibility = View.VISIBLE
+        bar?.let { b ->
+            b.animate().cancel()
+            if (b.visibility != View.VISIBLE) { b.alpha = 0f; b.visibility = View.VISIBLE }
+            b.animate().alpha(1f).setDuration(150).start()
+        }
         uiVisible = true
         refreshOverlay()
         scheduleHide()
@@ -1229,8 +1336,14 @@ track(Color.argb(70, 255, 255, 255)),
 
     private fun hideUi() {
         sleeper.removeCallbacks(hideUiRunnable)
-        bar?.visibility = View.GONE
+        moreSetter?.invoke(false)
         uiVisible = false
+        bar?.let { b ->
+            b.animate().cancel()
+            b.animate().alpha(0f).setDuration(150).withEndAction {
+                if (!uiVisible) b.visibility = View.GONE
+            }.start()
+        }
     }
 
     /** Auto-hide after 3.5 s, only while actually playing. */
@@ -1284,9 +1397,13 @@ track(Color.argb(70, 255, 255, 255)),
         val p = player ?: return
         // playWhenReady, not isPlaying: buffering-to-play still
         // shows pause, and tapping it really pauses.
-        playButton?.text =
-            if (p.playWhenReady && p.playbackState != Player.STATE_ENDED) "❚❚" else "▶"
+        val showPause = p.playWhenReady && p.playbackState != Player.STATE_ENDED
+        if (playShown != showPause) {
+            playShown = showPause
+            playButton?.setImageDrawable(iconDrawable(if (showPause) "pause" else "play", 34))
+        }
         val queue = p.mediaItemCount > 1
+        lastBtn?.visibility = if (queue) View.VISIBLE else View.GONE
         prevButton?.visibility = if (queue) View.VISIBLE else View.GONE
         nextButton?.visibility = if (queue) View.VISIBLE else View.GONE
         prevButton?.alpha = if (p.hasPreviousMediaItem()) 1f else 0.35f
@@ -1301,7 +1418,7 @@ track(Color.argb(70, 255, 255, 255)),
         val seekable = !live || p.duration > 0L
         seekBackButton?.visibility = if (seekable) View.VISIBLE else View.GONE
         seekFwdButton?.visibility = if (seekable) View.VISIBLE else View.GONE
-        seekBar?.visibility = if (p.duration > 0L) View.VISIBLE else View.GONE
+        seekBar?.visibility = View.VISIBLE // old player: thin bar always shown
         val dur = p.duration
         seekBar?.isEnabled = dur > 0L
         if (!scrubbing) {
@@ -1360,11 +1477,11 @@ track(Color.argb(70, 255, 255, 255)),
         sleeper.postDelayed(hideSwipe, 700L)
     }
 
-    private fun sheet() = GradientDrawable().apply {
-        cornerRadius = dp(22).toFloat()
+    private fun sheet() = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(Color.argb(165, 66, 58, 70), Color.argb(175, 22, 18, 26))).apply {
+        cornerRadius = dp(26).toFloat()
         // Old menu frame is frosted/translucent, not near-solid.
-        setColor(Color.argb(150, 18, 18, 22))
-        setStroke(dp(1), Color.argb(90, 255, 255, 255))
+        setStroke(dp(1), Color.argb(100, 255, 255, 255))
     }
 
     private fun label(value: String, size: Float) = TextView(this).apply {
@@ -1375,22 +1492,40 @@ track(Color.argb(70, 255, 255, 255)),
     }
 
     /** Glass panel on the right side, like the old player. */
-    private fun side(title: String, fill: (android.widget.LinearLayout, android.app.Dialog) -> Unit): android.app.Dialog {
+    private fun side(title: String, top: Boolean = false,
+                     fill: (android.widget.LinearLayout, android.app.Dialog) -> Unit): android.app.Dialog {
         try { panel?.dismiss() } catch (e: Exception) { }
         val dialog = android.app.Dialog(this)
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
-            addView(label(title, 15f))
+            addView(label(title, 17f).apply {
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
         }
         fill(list, dialog)
-        dialog.setContentView(android.widget.ScrollView(this).apply { addView(list) })
+        // Old menu: at most 60% of the screen height, scrolls inside.
+        val scroller = object : android.widget.ScrollView(this) {
+            override fun onMeasure(w: Int, h: Int) {
+                super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(
+                    (resources.displayMetrics.heightPixels * 0.6f).toInt(),
+                    View.MeasureSpec.AT_MOST))
+            }
+        }
+        scroller.addView(list)
+        dialog.setContentView(scroller)
         dialog.window?.apply {
             setBackgroundDrawable(sheet())
             clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
-            attributes = attributes.apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; x = dp(12) }
+            attributes = attributes.apply {
+                // Old frames: panel hangs above the bottom bar on the right
+                // (details panel: top right).
+                gravity = Gravity.END or (if (top) Gravity.TOP else Gravity.BOTTOM)
+                x = dp(12)
+                y = if (top) dp(76) else dp(100)
+            }
         }
         dialog.setCanceledOnTouchOutside(true)
         // Async callers (subtitle search) can land after Back was
@@ -1398,7 +1533,11 @@ track(Color.argb(70, 255, 255, 255)),
         // BadTokenException. Hand back the unshown dialog instead.
         if (isFinishing || isDestroyed) return dialog
         try { dialog.show() } catch (e: Exception) { return dialog }
-        dialog.window?.setLayout(dp(290), -2)
+        dialog.window?.setLayout(
+            minOf(dp(320), resources.displayMetrics.widthPixels - dp(24)), -2)
+        if (Build.VERSION.SDK_INT >= 31) {
+            try { dialog.window?.setBackgroundBlurRadius(50) } catch (e: Exception) { }
+        }
         dialog.window?.decorView?.systemUiVisibility = window.decorView.systemUiVisibility
         dialog.window?.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
         panel = dialog
@@ -1407,6 +1546,7 @@ track(Color.argb(70, 255, 255, 255)),
 
     private fun choose(title: String, labels: List<String>, selected: Int = -1,
                        header: View? = null, searchable: Boolean = false,
+                       leftAlign: Boolean = false, note: String? = null,
                        picked: (Int) -> Unit) {
         side(title) { list, dialog ->
             header?.let { list.addView(it) }
@@ -1418,9 +1558,14 @@ track(Color.argb(70, 255, 255, 255)),
                 labels.forEachIndexed { i, value ->
                     if (filter.isNotEmpty() &&
                         !value.contains(filter, ignoreCase = true)) return@forEachIndexed
-                    rows.addView(glass(if (i == selected) "✓  $value" else value) {
+                    // A trailing hint line (not a choice) stays plain text.
+                    if (value.startsWith("This stream offers")) {
+                        rows.addView(label(value, 12.5f).apply { alpha = 0.7f })
+                        return@forEachIndexed
+                    }
+                    rows.addView(optionRow(value, i == selected, leftAlign) {
                         dialog.dismiss(); showUi(); picked(i)
-                    }, LinearLayout.LayoutParams(-1, -2).apply {
+                    }, LinearLayout.LayoutParams(-1, dp(46)).apply {
                         setMargins(0, dp(3), 0, dp(3))
                     })
                 }
@@ -1448,6 +1593,7 @@ track(Color.argb(70, 255, 255, 255)),
             }
             list.addView(rows)
             fill("")
+            if (note != null) list.addView(label(note, 12.5f).apply { alpha = 0.7f })
         }
     }
 
@@ -1455,7 +1601,7 @@ track(Color.argb(70, 255, 255, 255)),
         val p = player ?: return
         val body = label("", 13f)
         val meter = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
-        val dialog = side("Stream health") { list, _ -> list.addView(meter); list.addView(body) }
+        val dialog = side("Stream health", top = true) { list, _ -> list.addView(meter); list.addView(body) }
         val tick = object : Runnable {
             override fun run() {
                 if (!dialog.isShowing || isDestroyed) return
@@ -2498,3 +2644,74 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
         }
     }
 }
+
+/** Line-icon drawable: paths are on a 24x24 grid, drawn natively (no assets). */
+internal class IconDrawable(
+    private val parts: List<Pair<android.graphics.Path, Int>>,
+    private val px: Int,
+    private val tint: Int
+) : android.graphics.drawable.Drawable() {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private var alphaValue = 255
+
+    override fun getIntrinsicWidth() = px
+    override fun getIntrinsicHeight() = px
+
+    override fun draw(canvas: android.graphics.Canvas) {
+        val b = bounds
+        val s = minOf(b.width(), b.height()) / 24f
+        canvas.save()
+        canvas.translate(b.left + (b.width() - 24f * s) / 2f, b.top + (b.height() - 24f * s) / 2f)
+        canvas.scale(s, s)
+        paint.color = tint
+        paint.alpha = alphaValue * Color.alpha(tint) / 255
+        for ((path, mode) in parts) {
+            // mode: 0 stroke, 1 fill, 2 dashed stroke, 3 fill + stroke
+            if (mode == 1 || mode == 3) {
+                paint.style = Paint.Style.FILL
+                paint.pathEffect = null
+                canvas.drawPath(path, paint)
+            }
+            if (mode != 1) {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 1.9f
+                paint.pathEffect = if (mode == 2) android.graphics.DashPathEffect(floatArrayOf(2f, 3f), 0f) else null
+                canvas.drawPath(path, paint)
+            }
+        }
+        canvas.restore()
+    }
+
+    override fun setAlpha(alpha: Int) { alphaValue = alpha }
+    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {}
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
+}
+
+/** Exact icon shapes from the old app (Onair 2.0 index.html). Modes: 0 stroke, 1 fill, 2 dashed, 3 fill+stroke. */
+private val OLD_ICONS: Map<String, List<Pair<String, Int>>> = mapOf(
+        "vol" to listOf("M4 9.5v5h3.5L12 19V5L7.5 9.5z" to 0, "M15.5 9a4 4 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11" to 0),
+        "mute" to listOf("M4 9.5v5h3.5L12 19V5L7.5 9.5z" to 0, "M16 9.5l5 5M21 9.5l-5 5" to 0),
+        "last" to listOf("M3 12a9 9 0 1 0 3-6.7" to 0, "M3 4v5h5" to 0, "M12 8v4l3 2" to 0),
+        "aud" to listOf("m5 8 6 6" to 0, "m4 14 6-6 2-3" to 0, "M2 5h12" to 0, "M7 2h1" to 0, "m22 22-5-10-5 10" to 0, "M14 18h6" to 0),
+        "cc" to listOf("M6 5H18A3 3 0 0 1 21 8V16A3 3 0 0 1 18 19H6A3 3 0 0 1 3 16V8A3 3 0 0 1 6 5z" to 0, "M10 10.5a2.5 2.5 0 1 0 0 3M17 10.5a2.5 2.5 0 1 0 0 3" to 0),
+        "slp" to listOf("M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" to 0),
+        "enh" to listOf("M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" to 0, "M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z" to 0),
+        "mir" to listOf("M12 3v18" to 2, "M8 7L3 17h5z" to 0, "M16 7l5 10h-5z" to 0),
+        "loop" to listOf("m17 2 4 4-4 4" to 0, "M3 11v-1a4 4 0 0 1 4-4h14" to 0, "m7 22-4-4 4-4" to 0, "M21 13v1a4 4 0 0 1-4 4H3" to 0),
+        "pip" to listOf("M5 5H19A2 2 0 0 1 21 7V17A2 2 0 0 1 19 19H5A2 2 0 0 1 3 17V7A2 2 0 0 1 5 5z" to 0, "M13 11H18A1 1 0 0 1 19 12V15A1 1 0 0 1 18 16H13A1 1 0 0 1 12 15V12A1 1 0 0 1 13 11z" to 3),
+        "fs" to listOf("M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" to 0),
+        "lock" to listOf("M7 11H17A2 2 0 0 1 19 13V18A2 2 0 0 1 17 20H7A2 2 0 0 1 5 18V13A2 2 0 0 1 7 11z" to 0, "M8 11V8a4 4 0 0 1 8 0v3" to 0),
+        "more" to listOf("M4.3 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z" to 1, "M10.3 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z" to 1, "M16.3 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z" to 1),
+        "opt" to listOf("M4 13a8 8 0 1 0 16 0a8 8 0 1 0 -16 0z" to 0, "M12 13l3-3M9 3h6" to 0),
+        "qual" to listOf("M4 7h10M18 7h2M4 17h2M10 17h10" to 0, "M14 7a2 2 0 1 0 4 0a2 2 0 1 0 -4 0z" to 0, "M6 17a2 2 0 1 0 4 0a2 2 0 1 0 -4 0z" to 0),
+        "asp" to listOf("M5 6H19A2 2 0 0 1 21 8V16A2 2 0 0 1 19 18H5A2 2 0 0 1 3 16V8A2 2 0 0 1 5 6z" to 0, "M7 10V8h2M17 14v2h-2" to 0),
+        "info" to listOf("M3.5 12a8.5 8.5 0 1 0 17 0a8.5 8.5 0 1 0 -17 0z" to 0, "M12 11v5.5M12 7.8v.4" to 0),
+        "prev" to listOf("M6 5H6.4A1 1 0 0 1 7.4 6V18A1 1 0 0 1 6.4 19H6A1 1 0 0 1 5 18V6A1 1 0 0 1 6 5z" to 1, "M19 5.5v13L9.5 12z" to 1),
+        "next" to listOf("M5 5.5v13L14.5 12z" to 1, "M17.6 5H18A1 1 0 0 1 19 6V18A1 1 0 0 1 18 19H17.6A1 1 0 0 1 16.6 18V6A1 1 0 0 1 17.6 5z" to 1),
+        "play" to listOf("M8 5v14l11-7z" to 1),
+        "pause" to listOf("M7.2 5H8.8A1.2 1.2 0 0 1 10 6.2V17.8A1.2 1.2 0 0 1 8.8 19H7.2A1.2 1.2 0 0 1 6 17.8V6.2A1.2 1.2 0 0 1 7.2 5z" to 1, "M15.2 5H16.8A1.2 1.2 0 0 1 18 6.2V17.8A1.2 1.2 0 0 1 16.8 19H15.2A1.2 1.2 0 0 1 14 17.8V6.2A1.2 1.2 0 0 1 15.2 5z" to 1)
+)
