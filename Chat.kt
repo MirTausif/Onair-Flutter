@@ -77,13 +77,34 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
             }
             .requestEmail().build())
 
-    private fun isAdmin(u: FirebaseUser) = u.isEmailVerified && u.email?.lowercase() in admins
+    // Admin is ONLY these two emails (Ruposh 2026-12-24): signed in,
+    // email verified, exact allowlist match (trim + case-insensitive).
+    // Every other signed-in user and every guest is not admin. Dart
+    // re-checks the same allowlist (bridge.dart adminEmails).
+    private fun isAdmin(u: FirebaseUser) = u.isEmailVerified &&
+        u.email?.trim()?.lowercase() in admins
+
+    private fun isGold(u: FirebaseUser) = u.isEmailVerified &&
+        u.email?.trim()?.lowercase() == "tausif01729@gmail.com"
+
+    /** Exactly which build-time config piece is missing, or null.
+     *  Surfaced to Dart so the login dialog names it instead of a
+     *  bare "not available": google_app_id missing = the
+     *  google-services plugin/json never landed in the build (stale
+     *  workflow or missing GOOGLE_SERVICES_JSON secret);
+     *  default_web_client_id missing = json has no web OAuth client
+     *  for this package, so no ID token can be requested. */
+    private fun missingConfig(): String? = when {
+        !hasConfig() -> "missing:google_app_id"
+        activity.resources.getIdentifier(
+            "default_web_client_id", "string", activity.packageName) == 0 ->
+            "missing:default_web_client_id"
+        else -> null
+    }
 
     /** Google sign-in can really run: Firebase config resources and
      *  the web client id the ID token is requested for both exist. */
-    private fun configured(): Boolean = hasConfig() &&
-        activity.resources.getIdentifier(
-            "default_web_client_id", "string", activity.packageName) != 0
+    private fun configured(): Boolean = missingConfig() == null
 
     /** For the Flutter admin gate: verified admin only, else false.
      *  No init() error push here: this is polled at startup and a
@@ -110,6 +131,8 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
             "user" to (u != null),
             "admin" to (u != null && isAdmin(u)),
             "email" to (u?.email ?: ""),
+            "emailVerified" to (u?.isEmailVerified == true),
+            "photo" to (u?.photoUrl?.toString() ?: ""),
             "name" to (u?.let { name(it) } ?: ""),
             "uid" to (u?.uid ?: ""))
     }
@@ -145,11 +168,23 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
         val u = auth.currentUser
         invoke("chatUser",
             u?.let { mapOf("uid" to it.uid, "name" to name(it),
-                "email" to (it.email ?: ""), "admin" to isAdmin(it)) })
+                "email" to (it.email ?: ""), "admin" to isAdmin(it),
+                "emailVerified" to it.isEmailVerified,
+                "photo" to (it.photoUrl?.toString() ?: "")) })
     }
 
     private fun ready(): Boolean {
         init()
+        return FirebaseApp.getApps(activity).isNotEmpty()
+    }
+
+    /** ready() without init()'s Bangla chatError push: the login
+     *  flow reports a localized code+detail to Dart instead, and a
+     *  config-missing toast behind the login dialog is noise. */
+    private fun readyQuiet(): Boolean {
+        if (FirebaseApp.getApps(activity).isEmpty() && hasConfig()) {
+            try { FirebaseApp.initializeApp(activity) } catch (_: Exception) { }
+        }
         return FirebaseApp.getApps(activity).isNotEmpty()
     }
 
@@ -250,8 +285,7 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
             b.set(cr, hashMapOf<String, Any>("uid" to u.uid,
                 "name" to name(u), "text" to "[poll]" + pr.id,
                 "adm" to true,
-                "gold" to (u.isEmailVerified &&
-                    u.email?.lowercase() == "tausif01729@gmail.com"),
+                "gold" to isGold(u),
                 "ts" to FieldValue.serverTimestamp()))
             b.commit()
                 .addOnSuccessListener { reply(result, pr.id) }
@@ -573,8 +607,13 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
         // Without google-services config / default_web_client_id the
         // sign-in returns no ID token and login silently does
         // nothing; report not_configured instead of a dead picker.
-        if (!configured() || !ready()) {
-            finishSignIn("not_configured")
+        val missing = missingConfig()
+        if (missing != null) {
+            finishSignIn("not_configured", missing)
+            return
+        }
+        if (!readyQuiet()) {
+            finishSignIn("not_configured", "missing:firebase_init")
             return
         }
         val c = google()
@@ -593,21 +632,40 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
         }
     }
 
-    fun onResult(data: Intent?) {
-        if (!ready()) {
-            finishSignIn("not_configured")
+    /** Dart gave up waiting (timeout) or the engine is being
+     *  replaced: release the pending result instead of leaving
+     *  every later tap answering "busy" for the process lifetime. */
+    fun cancelSignIn() {
+        if (pendingSignIn != null) finishSignIn("cancelled")
+    }
+
+    fun onResult(data: Intent?, resultCode: Int) {
+        // Picker backed out with no intent at all: a clean cancel,
+        // not a failed:<exception> the user did nothing to cause.
+        if (data == null && resultCode != Activity.RESULT_OK) {
+            finishSignIn("cancelled")
+            return
+        }
+        if (!readyQuiet()) {
+            finishSignIn("not_configured",
+                missingConfig() ?: "missing:firebase_init")
             return
         }
         try {
             val token = GoogleSignIn.getSignedInAccountFromIntent(data)
                 .getResult(ApiException::class.java).idToken
             if (token.isNullOrEmpty()) {
-                finishSignIn("not_configured")
+                // Picker succeeded but no ID token came back: the
+                // web client id the token was requested for does not
+                // match this app in Firebase (package/SHA-1/web
+                // client), named so it is diagnosable from the phone.
+                finishSignIn("not_configured", "no_id_token")
                 return
             }
             auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null))
                 .addOnSuccessListener {
                     start()
+                    pushUser()
                     finishSignIn("ok")
                 }
                 .addOnFailureListener { e ->
@@ -673,7 +731,7 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
         if (t.isEmpty()) return
         try {
         db.collection("chat").add(hashMapOf("uid" to u.uid, "name" to name(u), "text" to t,
-            "adm" to isAdmin(u), "gold" to (u.isEmailVerified && u.email?.lowercase() == "tausif01729@gmail.com"),
+            "adm" to isAdmin(u), "gold" to isGold(u),
             "ts" to FieldValue.serverTimestamp()))
             .addOnFailureListener { error("Message যায়নি। আপনি block বা timeout থাকতে পারেন।") }
         } catch (_: Exception) { error("Message যায়নি।") }

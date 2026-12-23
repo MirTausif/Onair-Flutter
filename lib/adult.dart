@@ -2150,7 +2150,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               leading: const CircleAvatar(child: Icon(Icons.person)),
               title: Text(actressHit),
               subtitle: const Text('Actress profile'),
-              onTap: () => _push(ActressProfileScreen(name: actressHit)),
+              onTap: () => _push(ActressProfileScreen(
+                  name: actressHit, javTheme: true)),
             ),
           if (studioHit.isNotEmpty)
             ListTile(
@@ -2198,7 +2199,9 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                   () => _push(const JavStudiosScreen()),
                   _studioTiles(context)),
               _hubRow(context, tr('Actresses'), tr('See All'),
-                  () => _push(const ActressesScreen()),
+                  // JAV hub See All = JAV actresses only, JAV theme
+                  // (old app) — never the generic all-Stars page.
+                  () => _push(const ActressesScreen(javOnly: true)),
                   _actressTiles(context)),
               _hubRow(context, tr('Shorts'), 'VIEW ALL',
                   () => _push(const JavShortsScreen()),
@@ -2420,10 +2423,12 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         itemBuilder: (BuildContext c, int i) {
           final String name = tiles[i][0];
           final String photo = tiles[i][1];
+          final StarItem star = _hubStars[i];
           return Padding(
             padding: const EdgeInsets.only(right: 12),
             child: InkWell(
-              onTap: () => _push(ActressProfileScreen(name: name)),
+              onTap: () => _push(ActressProfileScreen(
+                  name: name, star: star, javTheme: true)),
               child: SizedBox(
                 width: 72,
                 child: Column(children: <Widget>[
@@ -6279,8 +6284,14 @@ class StudioVideosScreen extends StatelessWidget {
   }
 }
 
+/// Stars page. [javOnly] = the JAV hub's Actresses page: JAV
+/// actresses only (no Western / Web Series chips or rows), JAV
+/// purple/pink theme, pink-ring circles, 3-column grid — exactly
+/// the old app. The generic Stars page (Adult hub tile) is the
+/// default and stays as it was.
 class ActressesScreen extends StatefulWidget {
-  const ActressesScreen({super.key});
+  const ActressesScreen({super.key, this.javOnly = false});
+  final bool javOnly;
   @override
   State<ActressesScreen> createState() => _ActressesState();
 }
@@ -6289,6 +6300,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
   List<StarItem> _stars = <StarItem>[];
   bool _busy = true;
   String _cat = 'all'; // all | ws | we | jv | saved (old STAR_CATS + saved)
+  bool get _jav => widget.javOnly;
   String _q = '';
   String _sort = 'pop'; // pop | new | az | za (old STX.sort)
   final Map<String, String> _filters = <String, String>{};
@@ -6299,6 +6311,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
   @override
   void initState() {
     super.initState();
+    if (_jav) _cat = 'jv';
     actressSaved.load();
     actressSaved.ids.addListener(_marksChanged);
     gateLoad(_loadStars);
@@ -6349,6 +6362,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
       _shownKey = shownKey;
       final List<StarItem> list = _stars
           .where((StarItem st) =>
+              (!_jav || st.cat == 'jv') &&
               (_cat == 'all' ||
                   st.cat == _cat ||
                   (_cat == 'saved' && actressSaved.has(st.name))) &&
@@ -6388,23 +6402,49 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
     final List<StarItem> shown = _shownCache!;
     // Title/search/chips/count scroll away with the grid
     // (sliver header) instead of blocking the view fixed.
-    return Scaffold(
-      body: SafeArea(
-        child: CustomScrollView(
+    final Widget scroll = CustomScrollView(
           slivers: <Widget>[
             SliverToBoxAdapter(
               child: Column(
                 children: <Widget>[
                   Row(
                     children: <Widget>[
-                      IconButton(
-                        tooltip: 'Back',
-                        icon: const Icon(Icons.arrow_back),
-                        onPressed: () =>
-                            Navigator.of(context).maybePop(),
-                      ),
-                      const Text('Stars',
-                          style: TextStyle(
+                      if (_jav)
+                        Padding(
+                          padding: const EdgeInsets.only(left: 10),
+                          child: InkWell(
+                            onTap: () =>
+                                Navigator.of(context).maybePop(),
+                            customBorder: const CircleBorder(),
+                            child: Container(
+                              width: 34,
+                              height: 34,
+                              decoration: const BoxDecoration(
+                                color: Color(0xFFFF2FB3),
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(Icons.chevron_left,
+                                  color: Colors.white, size: 20),
+                            ),
+                          ),
+                        )
+                      else
+                        IconButton(
+                          tooltip: 'Back',
+                          icon: const Icon(Icons.arrow_back),
+                          onPressed: () =>
+                              Navigator.of(context).maybePop(),
+                        ),
+                      if (_jav) ...<Widget>[
+                        const SizedBox(width: 10),
+                        Container(
+                            width: 4,
+                            height: 20,
+                            color: const Color(0xFFFF2FB3)),
+                        const SizedBox(width: 8),
+                      ],
+                      Text(_jav ? tr('Actresses') : 'Stars',
+                          style: const TextStyle(
                               fontSize: 20,
                               fontWeight: FontWeight.w800)),
                     ],
@@ -6416,10 +6456,40 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                 Expanded(
                   child: TextField(
                     controller: _searchCtl,
+                    style: _jav
+                        ? const TextStyle(color: Colors.white)
+                        : null,
                     decoration: InputDecoration(
-                      hintText: 'Search stars',
+                      hintText:
+                          _jav ? tr('Search actresses') : 'Search stars',
+                      hintStyle: _jav
+                          ? const TextStyle(color: Colors.white54)
+                          : null,
+                      filled: _jav,
+                      fillColor:
+                          _jav ? const Color(0x8C280A32) : null,
+                      prefixIcon: _jav
+                          ? const Icon(Icons.search,
+                              color: Colors.white70)
+                          : null,
                       border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(24)),
+                          borderRadius: BorderRadius.circular(24),
+                          borderSide: _jav
+                              ? const BorderSide(
+                                  color: Color(0x59FF50C8))
+                              : const BorderSide()),
+                      enabledBorder: _jav
+                          ? OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(24),
+                              borderSide: const BorderSide(
+                                  color: Color(0x59FF50C8)))
+                          : null,
+                      focusedBorder: _jav
+                          ? OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(24),
+                              borderSide: const BorderSide(
+                                  color: Color(0xFFFF2FB3)))
+                          : null,
                       isDense: true,
                     ),
                     onChanged: (String v) =>
@@ -6454,18 +6524,37 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
             child: ListView(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: const <List<String>>[
-                <String>['all', 'All'],
-                <String>['ws', 'Web Series'],
-                <String>['we', 'Western'],
-                <String>['jv', 'JAV'],
-                <String>['saved', 'Saved'],
-              ].map((List<String> c) {
+              children: (_jav
+                      ? const <List<String>>[
+                          <String>['jv', 'JAV'],
+                          <String>['saved', 'Saved'],
+                        ]
+                      : const <List<String>>[
+                          <String>['all', 'All'],
+                          <String>['ws', 'Web Series'],
+                          <String>['we', 'Western'],
+                          <String>['jv', 'JAV'],
+                          <String>['saved', 'Saved'],
+                        ])
+                  .map((List<String> c) {
                 return Padding(
                   padding: const EdgeInsets.only(right: 8),
                   child: ChoiceChip(
                     label: Text(c[1]),
                     selected: _cat == c[0],
+                    selectedColor:
+                        _jav ? const Color(0xFFFF2FB3) : null,
+                    backgroundColor:
+                        _jav ? const Color(0xFF2A0A2E) : null,
+                    labelStyle: _jav
+                        ? TextStyle(
+                            color: _cat == c[0]
+                                ? Colors.white
+                                : Colors.white70)
+                        : null,
+                    side: _jav
+                        ? const BorderSide(color: Color(0x59FF50C8))
+                        : null,
                     onSelected: (_) => setState(() => _cat = c[0]),
                   ),
                 );
@@ -6478,12 +6567,14 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
               padding: const EdgeInsets.fromLTRB(14, 2, 14, 4),
               child: Text(
                   _busy && _stars.isEmpty
-                      ? 'Loading stars…'
+                      ? (_jav ? 'Loading actresses…' : 'Loading stars…')
                       : '${shown.length} Stars',
                   style: const TextStyle(fontSize: 11)),
             ),
           ),
-          if (_busy) const LinearProgressIndicator(),
+          if (_busy)
+            LinearProgressIndicator(
+                color: _jav ? const Color(0xFFFF2FB3) : null),
                 ],
               ),
             ),
@@ -6493,7 +6584,8 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                 sliver: SliverGrid.builder(
                     gridDelegate:
                         SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: gridCols(context, target: 115),
+                      crossAxisCount:
+                          _jav ? 3 : gridCols(context, target: 115),
                       crossAxisSpacing: 10,
                       mainAxisSpacing: 10,
                       childAspectRatio: 0.82,
@@ -6506,13 +6598,27 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                             context,
                             MaterialPageRoute<void>(
                                 builder: (_) => ActressProfileScreen(
-                                    name: st.name, star: st))),
+                                    name: st.name,
+                                    star: st,
+                                    javTheme: _jav))),
                         child: Column(
                           children: <Widget>[
                             Expanded(
                               child: AspectRatio(
                                 aspectRatio: 1,
-                                child: ClipOval(child: _starPhoto(st)),
+                                child: _jav
+                                    ? Container(
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          border: Border.all(
+                                              color:
+                                                  const Color(0xFFFF2FB3),
+                                              width: 2),
+                                        ),
+                                        child: ClipOval(
+                                            child: _starPhoto(st)),
+                                      )
+                                    : ClipOval(child: _starPhoto(st)),
                               ),
                             ),
                             const SizedBox(height: 5),
@@ -6537,6 +6643,33 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                     : _starsEmpty(context),
               ),
           ],
+        );
+    if (!_jav) {
+      return Scaffold(body: SafeArea(child: scroll));
+    }
+    // JAV theme: dark purple gradient + white text, like the hub.
+    return Scaffold(
+      backgroundColor: const Color(0xFF1A0A20),
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: <Color>[
+              Color(0xFF2A0A2E),
+              Color(0xFF1A0A20),
+              OnairGlass.deepBase,
+            ],
+          ),
+        ),
+        child: SafeArea(
+          child: DefaultTextStyle.merge(
+            style: const TextStyle(color: Color(0xFFF4EEFA)),
+            child: IconTheme.merge(
+              data: const IconThemeData(color: Colors.white),
+              child: scroll,
+            ),
+          ),
         ),
       ),
     );
@@ -6687,7 +6820,10 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
     final Map<String, String> draft = Map<String, String>.from(_filters);
     int countFor(Map<String, String> f) => _stars
         .where((StarItem st) =>
-            (_cat == 'all' || st.cat == _cat) &&
+            (!_jav || st.cat == 'jv') &&
+            (_cat == 'all' ||
+                st.cat == _cat ||
+                (_cat == 'saved' && actressSaved.has(st.name))) &&
             f.entries.every((MapEntry<String, String> e) =>
                 _starField(st, e.key) == e.value))
         .length;
@@ -6765,7 +6901,10 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                               final Map<String, int> counts =
                                   <String, int>{};
                               for (final StarItem st in _stars) {
-                                if (_cat != 'all' && st.cat != _cat) {
+                                if (_jav && st.cat != 'jv') continue;
+                                if (_cat != 'all' &&
+                                    _cat != 'saved' &&
+                                    st.cat != _cat) {
                                   continue;
                                 }
                                 final String v = _starField(st, def[0]);
@@ -7245,9 +7384,14 @@ String _soUrl(String key, String handle) {
 }
 
 class ActressProfileScreen extends StatefulWidget {
-  const ActressProfileScreen({super.key, required this.name, this.star});
+  const ActressProfileScreen(
+      {super.key, required this.name, this.star, this.javTheme = false});
   final String name;
   final StarItem? star;
+  // Opened from a JAV context (hub actress, JAV Actresses page,
+  // Shorts Visit profile): dark purple/pink JAV theme, never the
+  // generic Stars theme (Ruposh 2026-12-24).
+  final bool javTheme;
   @override
   State<ActressProfileScreen> createState() => _ActressProfileState();
 }
@@ -7271,11 +7415,37 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
   // source lands; seed photo alone showed "1 photo".
   List<String> _livePhotos = <String>[];
   bool _photosBusy = false;
+  // Star row resolved by name when the caller had none (Shorts
+  // Visit profile, hub search hit): chips/facts/photo/socials
+  // need it, a name-only profile showed none of them.
+  StarItem? _starByName;
+  StarItem? get _star => widget.star ?? _starByName;
+  bool get _jav => widget.javTheme;
 
   @override
   void initState() {
     super.initState();
     actressSaved.load();
+    if (widget.star == null) {
+      fetchStars().then((List<StarItem> r) {
+        if (!mounted) return;
+        final String want = widget.name.trim().toLowerCase();
+        StarItem? hit;
+        for (final StarItem st in r) {
+          final bool match = st.name.trim().toLowerCase() == want ||
+              st.aliases
+                  .any((String a) => a.trim().toLowerCase() == want);
+          if (!match) continue;
+          hit ??= st;
+          if (_jav && st.cat == 'jv') {
+            hit = st;
+            break;
+          }
+          if (!_jav) break;
+        }
+        if (hit != null) setState(() => _starByName = hit);
+      }).catchError((Object e) => debugPrint('star lookup failed: $e'));
+    }
     gateLoad(_load);
   }
 
@@ -7322,8 +7492,8 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     // aliases are searched too while confirmed rows are < 12.
     // Catalogue rows stay first, no dup urls. Photos fetch in
     // parallel (old phxStarLoad), merged per source.
-    final bool jav = widget.star == null || widget.star!.cat == 'jv';
-    fetchStarPhotos(widget.name, widget.star?.aliases ?? <String>[],
+    final bool jav = _jav || _star == null || _star!.cat == 'jv';
+    fetchStarPhotos(widget.name, _star?.aliases ?? <String>[],
         jav: jav, onPhotos: (List<String> fresh) {
       if (!mounted || !AdultGate.open) return;
       final Set<String> seen = _livePhotos.toSet();
@@ -7378,7 +7548,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
       await searchName(widget.name);
       // Aliases (old spLoad: name + up to 3 aliases, skipped once
       // 12+ rows confirmed).
-      final List<String> aliases = (widget.star?.aliases ?? <String>[])
+      final List<String> aliases = (_star?.aliases ?? <String>[])
           .where((String a) =>
               a.trim().isNotEmpty &&
               a.trim().toLowerCase() != widget.name.toLowerCase())
@@ -7426,7 +7596,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
         _photosCache != null) {
       return _photosCache!;
     }
-    final StarItem? st = widget.star;
+    final StarItem? st = _star;
     final List<String> out = <String>[];
     final Set<String> seen = <String>{};
     void add(String u) {
@@ -7452,11 +7622,11 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
   bool _photosTab = false;
   bool _bioOpen = true;
 
-  String _raw(String k) => '${widget.star?.raw[k] ?? ''}'.trim();
+  String _raw(String k) => '${_star?.raw[k] ?? ''}'.trim();
 
   /// Old spInfo fact cards, same order/keys.
   List<List<String>> _facts() {
-    final StarItem? st = widget.star;
+    final StarItem? st = _star;
     if (st == null) return <List<String>>[];
     final List<List<String>> out = <List<String>>[];
     void add(String label, String v) {
@@ -7505,7 +7675,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
   /// Old spBody chips: measurements / cup / height / hair.
   List<String> _bodyChips() {
     final List<String> out = <String>[];
-    final StarItem? st = widget.star;
+    final StarItem? st = _star;
     if (st == null) return out;
     int cm2in(num cm) => (cm / 2.54).round();
     final List<String> m = _raw('m').split('-');
@@ -7535,7 +7705,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
   /// buttons, now with real icons. Tap opens the phone's own
   /// app directly (openSocialApp), browser only as fallback.
   List<Widget> _socialButtons() {
-    final StarItem? st = widget.star;
+    final StarItem? st = _star;
     final String name = widget.name;
     // (brand, url, isSearch)
     final List<(String, String, bool)> out =
@@ -7635,7 +7805,8 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     }
     out.sort(((String, String, bool) a, (String, String, bool) b) =>
         _soOrder.indexOf(a.$1).compareTo(_soOrder.indexOf(b.$1)));
-    final Color ink = Theme.of(context).colorScheme.onSurface;
+    final Color ink =
+        _jav ? Colors.white : Theme.of(context).colorScheme.onSurface;
     return <Widget>[
       for (final (String, String, bool) d in out)
         Padding(
@@ -7660,16 +7831,20 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(14),
                   border: Border.all(
-                    color: d.$3
-                        ? Theme.of(context)
-                            .colorScheme
-                            .outline
-                            .withValues(alpha: 0.45)
-                        : Theme.of(context).colorScheme.outline,
+                    color: _jav
+                        ? const Color(0x59FF50C8)
+                        : d.$3
+                            ? Theme.of(context)
+                                .colorScheme
+                                .outline
+                                .withValues(alpha: 0.45)
+                            : Theme.of(context).colorScheme.outline,
                   ),
-                  color: Theme.of(context)
-                      .colorScheme
-                      .surfaceContainerHighest,
+                  color: _jav
+                      ? const Color(0xFF2A0A2E)
+                      : Theme.of(context)
+                          .colorScheme
+                          .surfaceContainerHighest,
                 ),
                 child: Center(
                   child: SvgPicture.string(
@@ -7692,7 +7867,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
       _gateGuard(() => _buildOpen(context));
 
   Widget _buildOpen(BuildContext context) {
-    final StarItem? st = widget.star;
+    final StarItem? st = _star;
     final List<String> photos = _photos;
     final List<List<String>> facts = _facts();
     final String bio =
@@ -7705,9 +7880,42 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                 ? 'Western'
                 : 'Web Series';
     return Scaffold(
+      backgroundColor: _jav ? const Color(0xFF1A0A20) : null,
       appBar: AppBar(
-        title: Text(widget.name,
-            maxLines: 1, overflow: TextOverflow.ellipsis),
+        backgroundColor: _jav ? const Color(0xFF1A0A20) : null,
+        foregroundColor: _jav ? Colors.white : null,
+        elevation: 0,
+        leading: _jav
+            ? Padding(
+                padding: const EdgeInsets.all(10),
+                child: InkWell(
+                  onTap: () => Navigator.of(context).maybePop(),
+                  customBorder: const CircleBorder(),
+                  child: Container(
+                    decoration: const BoxDecoration(
+                      color: Color(0xFFFF2FB3),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(Icons.chevron_left,
+                        color: Colors.white, size: 20),
+                  ),
+                ),
+              )
+            : null,
+        title: _jav
+            ? Row(children: <Widget>[
+                Container(
+                    width: 4,
+                    height: 20,
+                    color: const Color(0xFFFF2FB3)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(widget.name,
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
+                ),
+              ])
+            : Text(widget.name,
+                maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: <Widget>[
           ListenableBuilder(
             listenable: actressSaved.ids,
@@ -7730,7 +7938,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
           ),
         ],
       ),
-      body: CustomScrollView(
+      body: _javWrap(CustomScrollView(
         slivers: <Widget>[
           SliverToBoxAdapter(
             child: Padding(
@@ -7741,9 +7949,17 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
-                      SizedBox(
+                      Container(
                         width: 84,
                         height: 84,
+                        decoration: _jav
+                            ? BoxDecoration(
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                    color: const Color(0xFFFF2FB3),
+                                    width: 2),
+                              )
+                            : null,
                         child: ClipOval(
                           child: st != null
                               ? _starPhoto(st)
@@ -7783,12 +7999,17 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                                     padding: const EdgeInsets.symmetric(
                                         horizontal: 9, vertical: 4),
                                     decoration: BoxDecoration(
+                                      color: _jav
+                                          ? const Color(0xFF2A0A2E)
+                                          : null,
                                       borderRadius:
                                           BorderRadius.circular(20),
                                       border: Border.all(
-                                          color: Theme.of(context)
-                                              .colorScheme
-                                              .outlineVariant),
+                                          color: _jav
+                                              ? const Color(0x59FF50C8)
+                                              : Theme.of(context)
+                                                  .colorScheme
+                                                  .outlineVariant),
                                     ),
                                     child: Text(chip,
                                         style:
@@ -7830,9 +8051,15 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 12, vertical: 8),
                             decoration: BoxDecoration(
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .surfaceContainerHighest,
+                              color: _jav
+                                  ? const Color(0xFF2A0A2E)
+                                  : Theme.of(context)
+                                      .colorScheme
+                                      .surfaceContainerHighest,
+                              border: _jav
+                                  ? Border.all(
+                                      color: const Color(0x2EFF50C8))
+                                  : null,
                               borderRadius: BorderRadius.circular(14),
                             ),
                             child: Column(
@@ -7883,12 +8110,17 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                         child: FilledButton(
                           style: FilledButton.styleFrom(
                             backgroundColor: !_photosTab
-                                ? const Color(0xFF2D4BFF)
-                                : Theme.of(context)
-                                    .colorScheme
-                                    .surfaceContainerHighest,
-                            foregroundColor:
-                                !_photosTab ? Colors.white : null,
+                                ? (_jav
+                                    ? const Color(0xFFFF2FB3)
+                                    : const Color(0xFF2D4BFF))
+                                : _jav
+                                    ? const Color(0xFF2A0A2E)
+                                    : Theme.of(context)
+                                        .colorScheme
+                                        .surfaceContainerHighest,
+                            foregroundColor: !_photosTab || _jav
+                                ? Colors.white
+                                : null,
                             shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(22)),
                           ),
@@ -7902,12 +8134,17 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                         child: FilledButton(
                           style: FilledButton.styleFrom(
                             backgroundColor: _photosTab
-                                ? const Color(0xFF2D4BFF)
-                                : Theme.of(context)
-                                    .colorScheme
-                                    .surfaceContainerHighest,
-                            foregroundColor:
-                                _photosTab ? Colors.white : null,
+                                ? (_jav
+                                    ? const Color(0xFFFF2FB3)
+                                    : const Color(0xFF2D4BFF))
+                                : _jav
+                                    ? const Color(0xFF2A0A2E)
+                                    : Theme.of(context)
+                                        .colorScheme
+                                        .surfaceContainerHighest,
+                            foregroundColor: _photosTab || _jav
+                                ? Colors.white
+                                : null,
                             shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(22)),
                           ),
@@ -8031,6 +8268,31 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                       'Load more ($_catShown/$_catTotal)')),
             ),
         ],
+      )),
+    );
+  }
+
+  /// JAV theme shell: dark purple gradient + white text/icons.
+  Widget _javWrap(Widget child) {
+    if (!_jav) return child;
+    return Container(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: <Color>[
+            Color(0xFF2A0A2E),
+            Color(0xFF1A0A20),
+            OnairGlass.deepBase,
+          ],
+        ),
+      ),
+      child: DefaultTextStyle.merge(
+        style: const TextStyle(color: Color(0xFFF4EEFA)),
+        child: IconTheme.merge(
+          data: const IconThemeData(color: Colors.white),
+          child: child,
+        ),
       ),
     );
   }
@@ -8676,8 +8938,16 @@ class _PhotoViewerState extends State<_PhotoViewer>
 /// Only a proven streamUrl goes inline (embed pages stay poster);
 /// manual Play still opens the native queue. No detail/Where here.
 class JavShortsScreen extends StatefulWidget {
-  const JavShortsScreen({super.key, this.actress = ''});
+  const JavShortsScreen(
+      {super.key,
+      this.actress = '',
+      this.initialItems = const <JavItem>[],
+      this.startIndex = 0});
   final String actress;
+  // Opened from a shorts-profile grid tap: start the reel on the
+  // tapped short with her already-loaded shorts around it.
+  final List<JavItem> initialItems;
+  final int startIndex;
   @override
   State<JavShortsScreen> createState() => _JavShortsState();
 }
@@ -8686,7 +8956,8 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
   List<JavItem> _items = <JavItem>[];
   final Map<int, AdultServer?> _streams = <int, AdultServer?>{};
   final Set<int> _resolving = <int>{};
-  final PageController _pages = PageController();
+  late final PageController _pages =
+      PageController(initialPage: widget.startIndex);
   bool _busy = true;
   int _page = 0;
   bool _autoplay = false; // until pref read; default ON (see initState)
@@ -8694,12 +8965,31 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
   bool _launching = false;
   bool _growingShorts = false;
   int _loadGen = 0;
+  int _growPage = 1; // last Javtiful page loaded into the reel
+  bool _growEnd = false; // a page added zero new shorts (twice)
+  final Set<String> _expandedTitles = <String>{};
+  // Actress name -> real star photo for the reel profile chip.
+  final Map<String, String> _starPhotos = <String, String>{};
 
   @override
   void initState() {
     super.initState();
     shortLiked.load();
     shortSaved.load();
+    actressSaved.load();
+    fetchStars().then((List<StarItem> r) {
+      if (!mounted) return;
+      setState(() {
+        for (final StarItem st in r) {
+          if (st.cat != 'jv') continue;
+          final String photo =
+              st.photo.isEmpty ? st.photoFallback : st.photo;
+          if (photo.isNotEmpty) {
+            _starPhotos[st.name.trim().toLowerCase()] = photo;
+          }
+        }
+      });
+    }).catchError((Object e) => debugPrint('shorts stars failed: $e'));
     getPref('javShortsAutoplay').then((String? v) {
       if (!mounted) return;
       setState(() => _autoplay = v == null || v == '1');
@@ -8709,6 +8999,23 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
   }
 
   void _loadShorts() {
+      if (widget.initialItems.isNotEmpty) {
+        // Profile-grid entry: reel on the tapped short instantly,
+        // infinite grow continues from Javtiful page 2.
+        _loadGen++;
+        setState(() {
+          _items = _javtifulOnly(widget.initialItems);
+          _busy = false;
+          _page = widget.startIndex.clamp(0, _items.length - 1);
+          _growPage = 1;
+          _growEnd = false;
+          _streams.clear();
+          _resolving.clear();
+        });
+        _prefetch(_page);
+        _armAutoplay(_page);
+        return;
+      }
       // Generation guard: a slow first load overwrote a Retry's
       // result, and stale index-keyed streams pointed at the old
       // list's shorts after a reload.
@@ -8728,6 +9035,8 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
           _items = items;
           _busy = false;
           _page = 0;
+          _growPage = 1;
+          _growEnd = false;
           _streams.clear();
           _resolving.clear();
         });
@@ -8789,29 +9098,61 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
         }
       });
     }
-    // Grow the reel near the end with more Javtiful shorts only
-    // (infinite swipe) — catalogue posters never enter the reel.
-    if (i > _items.length - 6 &&
-        widget.actress.isEmpty &&
-        !_growingShorts) {
+    // Grow the reel near the end with the next Javtiful page
+    // (infinite swipe, actress reels included) — catalogue
+    // posters never enter the reel. A page that adds zero new
+    // shorts is retried once with the following page; only then
+    // is the reel truly exhausted and growing stops.
+    if (i > _items.length - 6 && !_growingShorts && !_growEnd) {
       _growingShorts = true;
       final int gen = _loadGen;
-      fetchJavShorts().then((List<JavItem> r) {
-        _growingShorts = false;
-        if (!mounted || gen != _loadGen) return;
-        final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
-        final List<JavItem> more = _javtifulOnly(r)
-            .where((JavItem e) => seen.add(e.url))
-            .toList();
-        if (more.isNotEmpty) {
-          setState(() => _items = <JavItem>[..._items, ...more]);
+      () async {
+        try {
+          for (int attempt = 0; attempt < 2; attempt++) {
+            final List<JavItem> r = await fetchJavShorts(
+                actress: widget.actress, page: _growPage + 1);
+            if (!mounted || gen != _loadGen) return;
+            _growPage++;
+            final Set<String> seen =
+                _items.map((JavItem e) => e.url).toSet();
+            final List<JavItem> more = _javtifulOnly(r)
+                .where((JavItem e) => seen.add(e.url))
+                .toList();
+            if (more.isNotEmpty) {
+              setState(() => _items = <JavItem>[..._items, ...more]);
+              return;
+            }
+          }
+          _growEnd = true;
+        } catch (e) {
+          debugPrint('shorts grow failed: $e');
+        } finally {
+          _growingShorts = false;
         }
-      }).catchError((Object e) {
-        _growingShorts = false;
-        debugPrint('shorts grow failed: $e');
-      });
+      }();
     }
   }
+
+  Widget _railButton(IconData icon, String label,
+          {Color color = Colors.white, required VoidCallback onTap}) =>
+      Padding(
+        padding: const EdgeInsets.only(bottom: 16),
+        child: InkWell(
+          onTap: onTap,
+          customBorder: const CircleBorder(),
+          child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
+            Icon(icon, color: color, size: 30, shadows: const <Shadow>[
+              Shadow(color: Colors.black54, blurRadius: 6)
+            ]),
+            const SizedBox(height: 2),
+            Text(label,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600)),
+          ]),
+        ),
+      );
 
   Future<void> _play(int i, {bool manual = false}) async {
     if (_launching) return;
@@ -8924,114 +9265,762 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
           final String name = actressOfTitle(item.title);
           final AdultServer? srv = _streams[i];
           final bool resolving = _resolving.contains(i);
-          return Stack(
-            fit: StackFit.expand,
-            children: <Widget>[
-              _itemPoster(item, cacheWidth: 720),
-              // Inline autoplay: settled page only, proven stream only.
-              if (i == _page &&
-                  _autoplay &&
-                  srv != null &&
-                  srv.status != 0 &&
-                  srv.streamUrl.isNotEmpty)
-                InlineReelVideo(
-                    key: ValueKey<String>(srv.streamUrl),
-                    url: srv.streamUrl,
-                    referer: srv.pageUrl),
-              Positioned(
-                left: 14,
-                right: 14,
-                bottom: 28,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Row(
-                      children: <Widget>[
-                        if (item.isUncensored) ...<Widget>[
-                          const UBadge(),
-                          const SizedBox(width: 6),
+          final String photo =
+              _starPhotos[name.trim().toLowerCase()] ?? '';
+          final bool expanded = _expandedTitles.contains(item.url);
+          // Instagram-reel frame: 9:16 video centred, small black
+          // bars top/bottom (or sides) only when the phone's
+          // aspect differs — never a stretched/cropped poster.
+          return LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints cons) {
+              double vw = cons.maxWidth;
+              double vh = vw * 16 / 9;
+              if (vh > cons.maxHeight) {
+                vh = cons.maxHeight;
+                vw = vh * 9 / 16;
+              }
+              return Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  Center(
+                    child: SizedBox(
+                      width: vw,
+                      height: vh,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: <Widget>[
+                          _itemPoster(item, cacheWidth: 720),
+                          // Inline autoplay: settled page only,
+                          // proven stream only. Tap video = sound
+                          // on/off (mute icon top-right, bridge).
+                          if (i == _page &&
+                              _autoplay &&
+                              srv != null &&
+                              srv.status != 0 &&
+                              srv.streamUrl.isNotEmpty)
+                            InlineReelVideo(
+                                key: ValueKey<String>(srv.streamUrl),
+                                url: srv.streamUrl,
+                                referer: srv.pageUrl),
+                          const Positioned(
+                            left: 0,
+                            right: 0,
+                            bottom: 0,
+                            height: 190,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: <Color>[
+                                    Colors.transparent,
+                                    Color(0xB3000000),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
                         ],
-                        Expanded(
-                          child: Text(
-                              item.code.isEmpty ? item.siteName : item.code,
-                              style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w900)),
-                        ),
-                        if (resolving)
-                          const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(
-                                  strokeWidth: 2, color: Colors.white))
-                        else if (srv != null)
-                          ServerDot(status: srv.status),
-                      ],
+                      ),
                     ),
-                    Text(item.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Colors.white)),
-                    const SizedBox(height: 8),
-                    // Wrap, not Row: chip + Play 1080p + like/save +
-                    // autoplay + counter overflowed a 320dp reel
-                    // (yellow/black stripes over the controls).
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
+                  ),
+                  // Top bar: back + Shorts + autoplay toggle.
+                  Positioned(
+                    left: 6,
+                    right: 6,
+                    top: MediaQuery.of(context).padding.top + 4,
+                    child: Row(children: <Widget>[
+                      IconButton(
+                        tooltip: 'Back',
+                        icon: const Icon(Icons.arrow_back,
+                            color: Colors.white),
+                        onPressed: () =>
+                            Navigator.of(context).maybePop(),
+                      ),
+                      const Text('Shorts',
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 17,
+                              fontWeight: FontWeight.w800)),
+                      const Spacer(),
+                      if (resolving)
+                        const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 2, color: Colors.white))
+                      else if (srv != null)
+                        ServerDot(status: srv.status),
+                      IconButton(
+                        tooltip:
+                            _autoplay ? 'Autoplay ON' : 'Autoplay OFF',
+                        icon: Icon(
+                            _autoplay
+                                ? Icons.play_circle
+                                : Icons.play_circle_outline,
+                            color: Colors.white),
+                        onPressed: () {
+                          setState(() => _autoplay = !_autoplay);
+                          setPref(
+                              'javShortsAutoplay', _autoplay ? '1' : '0');
+                        },
+                      ),
+                    ]),
+                  ),
+                  // Right rail: like / comment (full title page) /
+                  // save. Mute is tap-on-video with its icon at
+                  // the video's top-right (InlineReelVideo).
+                  Positioned(
+                    right: 8,
+                    bottom: 120,
+                    child: ListenableBuilder(
+                      listenable: Listenable.merge(<Listenable>[
+                        shortLiked.ids,
+                        shortSaved.ids,
+                      ]),
+                      builder: (BuildContext c, Widget? child) =>
+                          Column(children: <Widget>[
+                        _railButton(
+                          shortLiked.has(item.url)
+                              ? Icons.favorite
+                              : Icons.favorite_border,
+                          'Like',
+                          color: shortLiked.has(item.url)
+                              ? Colors.redAccent
+                              : Colors.white,
+                          onTap: () => shortLiked.toggle(item.url),
+                        ),
+                        _railButton(
+                          Icons.mode_comment_outlined,
+                          'Details',
+                          onTap: () => pushOnce(
+                              context,
+                              MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      JavDetailScreen(item: item))),
+                        ),
+                        _railButton(
+                          shortSaved.has(item.url)
+                              ? Icons.bookmark
+                              : Icons.bookmark_border,
+                          'Save',
+                          onTap: () => shortSaved.toggle(item.url),
+                        ),
+                      ]),
+                    ),
+                  ),
+                  // Bottom: profile chip + Follow, title + more,
+                  // code / time / quality + Play.
+                  Positioned(
+                    left: 14,
+                    right: 74,
+                    bottom: 26,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         if (name.isNotEmpty)
-                          ActionChip(
-                            avatar: const Icon(Icons.person, size: 16),
-                            label: Text(name,
+                          Row(children: <Widget>[
+                            Expanded(
+                                child: InkWell(
+                              onTap: () => pushOnce(
+                                  context,
+                                  MaterialPageRoute<void>(
+                                      builder: (_) =>
+                                          JavShortsProfileScreen(
+                                              name: name,
+                                              photo: photo))),
+                              child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Container(
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                            color:
+                                                const Color(0xFFFF2FB3),
+                                            width: 2),
+                                      ),
+                                      child: CircleAvatar(
+                                        radius: 17,
+                                        backgroundImage: photo.isEmpty
+                                            ? null
+                                            : NetworkImage(photo),
+                                        onBackgroundImageError:
+                                            (Object e, StackTrace? st) {},
+                                        child: photo.isEmpty
+                                            ? Text(
+                                                name[0].toUpperCase(),
+                                                style: const TextStyle(
+                                                    fontWeight:
+                                                        FontWeight.w900))
+                                            : null,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Flexible(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: <Widget>[
+                                          Text(name,
+                                              maxLines: 1,
+                                              overflow:
+                                                  TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                  color: Colors.white,
+                                                  fontSize: 14,
+                                                  fontWeight:
+                                                      FontWeight.w800)),
+                                          Text(
+                                              '@${name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '')}',
+                                              maxLines: 1,
+                                              overflow:
+                                                  TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                  color: Colors.white70,
+                                                  fontSize: 11)),
+                                        ],
+                                      ),
+                                    ),
+                                  ]),
+                            )),
+                            const SizedBox(width: 10),
+                            ListenableBuilder(
+                              listenable: actressSaved.ids,
+                              builder:
+                                  (BuildContext c, Widget? child) =>
+                                      OutlinedButton(
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: Colors.white,
+                                  side: const BorderSide(
+                                      color: Color(0xFFFF2FB3)),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 12, vertical: 4),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  shape: RoundedRectangleBorder(
+                                      borderRadius:
+                                          BorderRadius.circular(18)),
+                                ),
+                                onPressed: () =>
+                                    actressSaved.toggle(name),
+                                child: Text(
+                                    actressSaved.has(name)
+                                        ? 'Following'
+                                        : 'Follow',
+                                    style:
+                                        const TextStyle(fontSize: 12)),
+                              ),
+                            ),
+                          ]),
+                        const SizedBox(height: 8),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: <Widget>[
+                            if (item.isUncensored) ...<Widget>[
+                              const UBadge(),
+                              const SizedBox(width: 6),
+                            ],
+                            Expanded(
+                              child: Text(item.title,
+                                  maxLines: expanded ? 6 : 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13.5)),
+                            ),
+                            if (item.title.length > 70)
+                              InkWell(
+                                onTap: () => setState(() {
+                                  if (expanded) {
+                                    _expandedTitles.remove(item.url);
+                                  } else {
+                                    _expandedTitles.add(item.url);
+                                  }
+                                }),
+                                child: Padding(
+                                  padding:
+                                      const EdgeInsets.only(left: 6),
+                                  child: Text(
+                                      expanded ? 'less' : 'more',
+                                      style: const TextStyle(
+                                          color: Colors.white70,
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700)),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Row(children: <Widget>[
+                          Expanded(
+                            child: Text(
+                                <String>[
+                                  if (item.code.isNotEmpty) item.code,
+                                  if (item.durationSec > 0)
+                                    _fmtDuration(item.durationSec),
+                                  if (srv != null && srv.quality > 0)
+                                    '${srv.quality}p',
+                                  '${i + 1}/${_items.length}',
+                                ].join(' · '),
                                 maxLines: 1,
-                                overflow: TextOverflow.ellipsis),
-                            onPressed: () => pushOnce(
-                                context,
-                                MaterialPageRoute<void>(
-                                    builder: (_) =>
-                                        ActressProfileScreen(name: name))),
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 11.5)),
                           ),
-                        FilledButton.icon(
-                          icon: const Icon(Icons.play_arrow),
-                          label: Text(srv == null
-                              ? 'Play'
-                              : 'Play ${srv.quality > 0 ? '${srv.quality}p' : ''}'),
-                          onPressed: () => _play(i, manual: true),
-                        ),
-                        MarkButtons(
-                            id: item.url,
-                            liked: shortLiked,
-                            saved: shortSaved,
-                            color: Colors.white),
-                        IconButton(
-                          tooltip: _autoplay
-                              ? 'Autoplay ON'
-                              : 'Autoplay OFF',
-                          icon: Icon(
-                              _autoplay
-                                  ? Icons.play_circle
-                                  : Icons.play_circle_outline,
-                              color: Colors.white),
-                          onPressed: () {
-                            setState(() => _autoplay = !_autoplay);
-                            setPref('javShortsAutoplay',
-                                _autoplay ? '1' : '0');
-                            // Inline view mounts/unmounts on rebuild.
-                          },
-                        ),
-                        Text('${i + 1}/${_items.length}',
-                            style: const TextStyle(color: Colors.white70)),
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor:
+                                  const Color(0xFFFF2FB3),
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 6),
+                              minimumSize: Size.zero,
+                              tapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            icon: const Icon(Icons.play_arrow,
+                                size: 17),
+                            label: Text(
+                                srv == null
+                                    ? 'Play'
+                                    : 'Play ${srv.quality > 0 ? '${srv.quality}p' : ''}',
+                                style:
+                                    const TextStyle(fontSize: 12.5)),
+                            onPressed: () => _play(i, manual: true),
+                          ),
+                        ]),
                       ],
                     ),
-                  ],
-                ),
-              ),
-            ],
+                  ),
+                ],
+              );
+            },
           );
         },
+      ),
+    );
+  }
+}
+
+
+/// Shorts profile (old Javtiful profile): avatar, name, N SHORTS,
+/// red Visit profile, Latest/Popular, 3-column grid with views +
+/// duration, infinite scroll (next Javtiful page appended,
+/// deduped; end only when a page adds nothing new twice).
+class JavShortsProfileScreen extends StatefulWidget {
+  const JavShortsProfileScreen(
+      {super.key, required this.name, this.photo = ''});
+  final String name;
+  final String photo;
+  @override
+  State<JavShortsProfileScreen> createState() =>
+      _JavShortsProfileState();
+}
+
+class _JavShortsProfileState extends State<JavShortsProfileScreen>
+    with _GateLoad {
+  List<JavItem> _items = <JavItem>[];
+  bool _busy = true; // first page
+  bool _loadingMore = false;
+  bool _exhausted = false;
+  bool _error = false;
+  int _page = 0; // last page loaded
+  String _sort = 'latest'; // latest | popular
+  final ScrollController _scroll = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    _scroll.addListener(_onScroll);
+    gateLoad(_loadFirst);
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _onScroll() {
+    if (!_scroll.hasClients) return;
+    final ScrollPosition pos = _scroll.position;
+    if (pos.pixels >= pos.maxScrollExtent - 900) _loadMore();
+  }
+
+  /// Few shorts = grid shorter than the screen = nothing to
+  /// scroll, so the scroll listener would never fire and the
+  /// footer spinner would sit forever. Fill until scrollable.
+  void _maybeFill() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      if (_scroll.position.maxScrollExtent <= 900) _loadMore();
+    });
+  }
+
+  Future<void> _loadFirst() async {
+    if (mounted) {
+      setState(() {
+        _busy = true;
+        _error = false;
+      });
+    }
+    try {
+      List<JavItem> items =
+          _javtifulOnly(await fetchJavShorts(actress: widget.name));
+      if (items.isEmpty) {
+        items =
+            _javtifulOnly(await fetchJavShorts(actress: widget.name));
+      }
+      if (!mounted) return;
+      setState(() {
+        _items = items;
+        _page = 1;
+        _busy = false;
+        _exhausted = items.isEmpty;
+      });
+      _maybeFill();
+    } catch (e) {
+      debugPrint('shorts profile load failed: $e');
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = true;
+        });
+      }
+    }
+  }
+
+  Future<void> _loadMore() async {
+    if (_busy || _loadingMore || _exhausted || _error) return;
+    _loadingMore = true;
+    if (mounted) setState(() {});
+    try {
+      for (int attempt = 0; attempt < 2; attempt++) {
+        final List<JavItem> r = await fetchJavShorts(
+            actress: widget.name, page: _page + 1);
+        if (!mounted) return;
+        _page++;
+        final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
+        final List<JavItem> more =
+            _javtifulOnly(r).where((JavItem e) => seen.add(e.url)).toList();
+        if (more.isNotEmpty) {
+          setState(() => _items = <JavItem>[..._items, ...more]);
+          _maybeFill();
+          return;
+        }
+      }
+      // Two pages added nothing new: truly exhausted.
+      if (mounted) setState(() => _exhausted = true);
+    } catch (e) {
+      // A failed page is not the end: footer offers Retry.
+      debugPrint('shorts profile page failed: $e');
+      if (mounted) setState(() => _error = true);
+    } finally {
+      _loadingMore = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  List<JavItem> get _shown {
+    if (_sort != 'popular') return _items;
+    final List<JavItem> out = List<JavItem>.from(_items);
+    out.sort((JavItem a, JavItem b) {
+      if (b.views != a.views) return b.views.compareTo(a.views);
+      return b.durationSec.compareTo(a.durationSec);
+    });
+    return out;
+  }
+
+  static String _compactViews(int v) {
+    if (v >= 1000000) {
+      return '${(v / 1000000).toStringAsFixed(1)}M';
+    }
+    if (v >= 1000) return '${(v / 1000).toStringAsFixed(1)}K';
+    return '$v';
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _gateGuard(() => _buildOpen(context));
+
+  Widget _buildOpen(BuildContext context) {
+    final List<JavItem> shown = _shown;
+    return Scaffold(
+      backgroundColor: const Color(0xFF1A0A20),
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: <Color>[
+              Color(0xFF2A0A2E),
+              Color(0xFF1A0A20),
+              OnairGlass.deepBase,
+            ],
+          ),
+        ),
+        child: SafeArea(
+          child: DefaultTextStyle.merge(
+            style: const TextStyle(color: Color(0xFFF4EEFA)),
+            child: CustomScrollView(
+              controller: _scroll,
+              slivers: <Widget>[
+                SliverToBoxAdapter(
+                  child: Column(children: <Widget>[
+                    Row(children: <Widget>[
+                      Padding(
+                        padding: const EdgeInsets.only(left: 10, top: 6),
+                        child: InkWell(
+                          onTap: () =>
+                              Navigator.of(context).maybePop(),
+                          customBorder: const CircleBorder(),
+                          child: Container(
+                            width: 34,
+                            height: 34,
+                            decoration: const BoxDecoration(
+                              color: Color(0xFFFF2FB3),
+                              shape: BoxShape.circle,
+                            ),
+                            child: const Icon(Icons.chevron_left,
+                                color: Colors.white, size: 20),
+                          ),
+                        ),
+                      ),
+                    ]),
+                    const SizedBox(height: 10),
+                    Container(
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                            color: const Color(0xFFFF2FB3), width: 2.5),
+                      ),
+                      child: CircleAvatar(
+                        radius: 44,
+                        backgroundImage: widget.photo.isEmpty
+                            ? null
+                            : NetworkImage(widget.photo),
+                        onBackgroundImageError:
+                            (Object e, StackTrace? st) {},
+                        child: widget.photo.isEmpty
+                            ? Text(
+                                widget.name.isEmpty
+                                    ? '?'
+                                    : widget.name[0].toUpperCase(),
+                                style: const TextStyle(
+                                    fontSize: 34,
+                                    fontWeight: FontWeight.w900))
+                            : null,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(widget.name,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            fontSize: 20, fontWeight: FontWeight.w900)),
+                    const SizedBox(height: 3),
+                    Text(
+                        _busy
+                            ? 'SHORTS'
+                            : '${_items.length}${_exhausted ? '' : '+'} SHORTS',
+                        style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 1.2)),
+                    const SizedBox(height: 12),
+                    Padding(
+                      padding:
+                          const EdgeInsets.symmetric(horizontal: 16),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: FilledButton(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: const Color(0xFFE5484D),
+                            foregroundColor: Colors.white,
+                            padding:
+                                const EdgeInsets.symmetric(vertical: 13),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(24)),
+                          ),
+                          // Star profile in JAV theme, never generic.
+                          onPressed: () => pushOnce(
+                              context,
+                              MaterialPageRoute<void>(
+                                  builder: (_) => ActressProfileScreen(
+                                      name: widget.name,
+                                      javTheme: true))),
+                          child: const Text('Visit profile',
+                              style:
+                                  TextStyle(fontWeight: FontWeight.w800)),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: <Widget>[
+                        for (final List<String> t in const <List<String>>[
+                          <String>['latest', 'Latest'],
+                          <String>['popular', 'Popular'],
+                        ])
+                          Padding(
+                            padding:
+                                const EdgeInsets.symmetric(horizontal: 6),
+                            child: ChoiceChip(
+                              label: Text(t[1]),
+                              selected: _sort == t[0],
+                              selectedColor: const Color(0xFFFF2FB3),
+                              backgroundColor: const Color(0xFF2A0A2E),
+                              labelStyle: TextStyle(
+                                  color: _sort == t[0]
+                                      ? Colors.white
+                                      : Colors.white70),
+                              side: const BorderSide(
+                                  color: Color(0x59FF50C8)),
+                              onSelected: (_) =>
+                                  setState(() => _sort = t[0]),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                  ]),
+                ),
+                if (_busy)
+                  const SliverFillRemaining(
+                    hasScrollBody: false,
+                    child: Center(child: CircularProgressIndicator()),
+                  )
+                else if (shown.isEmpty)
+                  SliverFillRemaining(
+                    hasScrollBody: false,
+                    child: Center(
+                      child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            const Text('No shorts loaded'),
+                            TextButton(
+                                onPressed: _loadFirst,
+                                child: const Text('Retry')),
+                          ]),
+                    ),
+                  )
+                else ...<Widget>[
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+                    sliver: SliverGrid.builder(
+                      gridDelegate:
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: 3,
+                        crossAxisSpacing: 6,
+                        mainAxisSpacing: 6,
+                        childAspectRatio: 0.62,
+                      ),
+                      itemCount: shown.length,
+                      itemBuilder: (BuildContext c, int i) {
+                        final JavItem item = shown[i];
+                        return InkWell(
+                          onTap: () => pushOnce(
+                              context,
+                              MaterialPageRoute<void>(
+                                  builder: (_) => JavShortsScreen(
+                                        actress: widget.name,
+                                        initialItems: shown,
+                                        startIndex: i,
+                                      ))),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(10),
+                            child: Stack(
+                                fit: StackFit.expand,
+                                children: <Widget>[
+                                  _itemPoster(item, cacheWidth: 300),
+                                  const Positioned(
+                                    left: 0,
+                                    right: 0,
+                                    bottom: 0,
+                                    height: 56,
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        gradient: LinearGradient(
+                                          begin: Alignment.topCenter,
+                                          end: Alignment.bottomCenter,
+                                          colors: <Color>[
+                                            Colors.transparent,
+                                            Color(0x99000000),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  Positioned(
+                                    left: 6,
+                                    right: 6,
+                                    bottom: 5,
+                                    child: Row(children: <Widget>[
+                                      if (item.views > 0) ...<Widget>[
+                                        const Icon(
+                                            Icons.remove_red_eye_outlined,
+                                            color: Colors.white,
+                                            size: 13),
+                                        const SizedBox(width: 3),
+                                        Text(_compactViews(item.views),
+                                            style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 10.5,
+                                                fontWeight:
+                                                    FontWeight.w700)),
+                                      ],
+                                      const Spacer(),
+                                      if (item.durationSec > 0)
+                                        Text(
+                                            _fmtDuration(
+                                                item.durationSec),
+                                            style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 10.5,
+                                                fontWeight:
+                                                    FontWeight.w700)),
+                                    ]),
+                                  ),
+                                ]),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 18),
+                      child: Center(
+                        child: _error
+                            ? TextButton.icon(
+                                onPressed: () {
+                                  setState(() => _error = false);
+                                  _loadMore();
+                                },
+                                icon: const Icon(Icons.refresh, size: 16),
+                                label: const Text('Retry loading more'),
+                              )
+                            : _exhausted
+                                ? const Text('End of shorts',
+                                    style:
+                                        TextStyle(color: Colors.white54))
+                                : const SizedBox(
+                                    width: 24,
+                                    height: 24,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2.4)),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

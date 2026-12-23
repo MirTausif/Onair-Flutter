@@ -41,7 +41,7 @@ class MainActivity : FlutterActivity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == Chat.REQUEST) chat?.onResult(data)
+        if (requestCode == Chat.REQUEST) chat?.onResult(data, resultCode)
         if (requestCode == 7302) {
             val done = openResult
             openResult = null
@@ -111,6 +111,7 @@ class MainActivity : FlutterActivity() {
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "onair")
         // Engine recreated: the old Chat's Firestore listener would
         // otherwise keep invoking the dead channel forever.
+        chat?.cancelSignIn()
         chat?.stop()
         val c = Chat(this, channel).also { chat = it }
         channel.setMethodCallHandler { call, result ->
@@ -150,6 +151,7 @@ class MainActivity : FlutterActivity() {
                     // Dart localizes the code instead.
                     "chatSignIn" -> c.signIn(result,
                         call.argument<Boolean>("quiet") == true)
+                    "chatSignInCancel" -> { c.cancelSignIn(); result.success(null) }
                     "chatUserState" -> result.success(c.userState())
                     "chatSignOut" -> { c.signOut(); result.success(null) }
                     "chatSend" -> { call.argument<String>("value")?.let { c.send(it) }; result.success(null) }

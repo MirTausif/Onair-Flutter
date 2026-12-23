@@ -180,7 +180,7 @@ class _SettingsState extends State<SettingsScreen> {
     // Every pref key the app writes (grep getPref/setPref), incl. adult
     // history/collect/JAVair queues and recent searches — clear-all
     // used to leave those behind.
-    const clearKeys = ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'adult18', 'adultPin', 'adultSitesOff', 'ytSubs', 'follows', 'catNames', 'recent', 'lang', 'style', 'theme', 'accent', 'fpsMeter', 'subAlpha', 'subWin', 'subWinA', 'recentSearches', 'epgLink', 'epgSources', 'playlistNames', 'removed', 'adultCollect', 'adultCollectOn', 'javAiHistory', 'sportSaved', 'pip', 'javQueue_jav-mism', 'javQueue_jav-mism-plus', 'javQueue_jav-gtj', 'javQueue_jav-neob', 'javAirResume_jav-mism', 'javAirResume_jav-mism-plus', 'javAirResume_jav-gtj', 'javAirResume_jav-neob', 'learnedDurations', 'exclusiveCreatorMeta', 'exclusiveLiked', 'exclusiveSaved', 'reelLiked', 'reelSaved', 'reelSavedMeta', 'shortLiked', 'shortSaved', 'javShortsAutoplay', 'wetreelAutoplay', 'actressSaved', 'continueWatching', 'downloads', 'links', 'communityDraft', 'showAiHistory', 'shellTab', 'authMode', 'profileName', 'profileEmail', 'pinRecoveryQ', 'pinRecoveryA', 'playlistMeta', 'updateLink', 'problemReports', 'scannerOn', 'recheckHours', 'deadAction', 'subBgColor', 'gamingRecent', 'gamingSearches', 'ytHistory', 'ytLiked', 'communityCache', 'myShowsLocal', 'myShowsDeleted', 'myShowsOrder', 'wrappedSince', 'streamNames', 'browserAds', 'browserDark', 'browserDesktop', 'fav', 'tmdb'];
+    const clearKeys = ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'adult18', 'adultPin', 'adultSitesOff', 'ytSubs', 'follows', 'catNames', 'recent', 'lang', 'style', 'theme', 'accent', 'fpsMeter', 'subAlpha', 'subWin', 'subWinA', 'recentSearches', 'epgLink', 'epgSources', 'playlistNames', 'removed', 'adultCollect', 'adultCollectOn', 'javAiHistory', 'sportSaved', 'pip', 'javQueue_jav-mism', 'javQueue_jav-mism-plus', 'javQueue_jav-gtj', 'javQueue_jav-neob', 'javAirResume_jav-mism', 'javAirResume_jav-mism-plus', 'javAirResume_jav-gtj', 'javAirResume_jav-neob', 'learnedDurations', 'exclusiveCreatorMeta', 'exclusiveLiked', 'exclusiveSaved', 'reelLiked', 'reelSaved', 'reelSavedMeta', 'shortLiked', 'shortSaved', 'javShortsAutoplay', 'wetreelAutoplay', 'actressSaved', 'continueWatching', 'downloads', 'links', 'communityDraft', 'showAiHistory', 'shellTab', 'authMode', 'profileName', 'profileEmail', 'profilePhoto', 'pinRecoveryQ', 'pinRecoveryA', 'playlistMeta', 'updateLink', 'problemReports', 'scannerOn', 'recheckHours', 'deadAction', 'subBgColor', 'gamingRecent', 'gamingSearches', 'ytHistory', 'ytLiked', 'communityCache', 'myShowsLocal', 'myShowsDeleted', 'myShowsOrder', 'wrappedSince', 'streamNames', 'browserAds', 'browserDark', 'browserDesktop', 'fav', 'tmdb'];
     // One failed key must not abandon the rest of the wipe, and
     // ~70 sequential channel round-trips kept the clear spinner
     // (and the window to toggle things back on) open for seconds.
@@ -232,6 +232,7 @@ class _SettingsState extends State<SettingsScreen> {
     // Account choice wiped too: back to the login screen.
     profileName.value = 'Guest';
     profileEmail.value = '';
+    profilePhoto.value = '';
     adminVerified.value = false;
     authMode.value = '';
   }
@@ -299,16 +300,20 @@ class _SettingsState extends State<SettingsScreen> {
     await showDialog<void>(
       context: context,
       builder: (d) => AlertDialog(
-        title: Text(tr(code == 'not_configured'
+        title: Text(tr(code.startsWith('not_configured')
             ? 'Google login is not available yet'
             : 'Sign in')),
-        content: Text(tr(code == 'not_configured'
+        content: Text(tr(code.startsWith('not_configured')
             ? 'Firebase is not configured in this build, so Google '
                 'login is not available. Stay in guest mode — your data is being saved '
                 'on this phone. Google login will work once Firebase is '
                 'configured.'
-            : 'Could not load. Try again'
-                '${code.startsWith('failed:') ? '\n(${code.substring(7)})' : ''}')),
+            : 'Could not load. Try again') +
+            // Exact missing piece / native error code, e.g.
+            // (missing:google_app_id), (google:10).
+            (code.contains(':')
+                ? '\n(${code.split(':').skip(1).join(':')})'
+                : '')),
         actions: [
           FilledButton(
               onPressed: () => Navigator.pop(d),
@@ -963,7 +968,7 @@ class _SettingsState extends State<SettingsScreen> {
             // Google sign-in). Never a signed-in label for a guest.
             ListenableBuilder(
               listenable: Listenable.merge(
-                  [authMode, profileName, profileEmail]),
+                  [authMode, profileName, profileEmail, profilePhoto]),
               builder: (_, __) {
                 final bool google = authMode.value == 'google';
                 return Glass(
@@ -971,11 +976,23 @@ class _SettingsState extends State<SettingsScreen> {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
                   child: Row(children: [
-                    Icon(
-                        google
-                            ? Icons.account_circle_outlined
-                            : Icons.person_outline,
-                        size: 26),
+                    // Google avatar when signed in with one; plain
+                    // icon for guest / no photo / load failure.
+                    if (google &&
+                        profilePhoto.value.startsWith('https://'))
+                      CircleAvatar(
+                        radius: 13,
+                        backgroundImage: NetworkImage(profilePhoto.value),
+                        onBackgroundImageError: (_, __) {},
+                        child: const Icon(
+                            Icons.account_circle_outlined, size: 26),
+                      )
+                    else
+                      Icon(
+                          google
+                              ? Icons.account_circle_outlined
+                              : Icons.person_outline,
+                          size: 26),
                     const SizedBox(width: 12),
                     Expanded(
                       child: Column(

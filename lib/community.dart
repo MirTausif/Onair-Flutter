@@ -96,6 +96,53 @@ class _CommunityState extends State<CommunityScreen> {
     _ch.invokeMethod(method, args).catchError((Object _) => null);
   }
 
+  bool _authBusy = false;
+
+  /// Community sign-in is the app sign-in (bridge): success sets
+  /// authMode 'google' + name/email/avatar and the admin gate
+  /// follows the allowlist. The old fire-and-forget native sign-in
+  /// left Dart in guest mode behind a live native session, which
+  /// showed admin controls to a "guest" and lost the login on
+  /// restart (guest load signs the native session out).
+  Future<void> _signIn() async {
+    if (_authBusy) return;
+    _authBusy = true;
+    final String code = await signInWithGoogle();
+    _authBusy = false;
+    if (!mounted || code == 'cancelled' || code == 'busy') return;
+    if (code == 'ok') {
+      // Re-push the native user now that authMode is google, so
+      // the local admin verdict above is recomputed in-mode.
+      _fire('chatStart');
+      setState(() => notice = null);
+      return;
+    }
+    final bool notConfigured = code.startsWith('not_configured');
+    final String detail =
+        code.contains(':') ? code.split(':').skip(1).join(':') : '';
+    setState(() => notice = tr(notConfigured
+            ? 'Google login is not available yet'
+            : 'Could not load. Try again') +
+        (detail.isEmpty ? '' : ' ($detail)'));
+  }
+
+  /// Community sign-out drops to guest (app stays open, native
+  /// session out, admin off) instead of leaving a google profile
+  /// with no session. Settings > Profile sign-out goes to login.
+  Future<void> _signOut() async {
+    if (_authBusy) return;
+    _authBusy = true;
+    await becomeGuest();
+    _authBusy = false;
+    if (mounted) {
+      setState(() {
+        user = null;
+        banUntil = 0;
+        banBlock = false;
+      });
+    }
+  }
+
   static int _tsOf(Map m) {
     final v = m['ts'];
     // A string ts from another client crashed the cast in build.
@@ -169,8 +216,38 @@ class _CommunityState extends State<CommunityScreen> {
       if (!state.mounted) continue;
       if (call.method == 'chatUser') {
         final a = call.arguments;
-        state.setState(() => state.user = a is Map ? a : null);
-        adminVerified.value = a is Map && a['admin'] == true;
+        // Never trust the native 'admin' flag alone in Dart: the
+        // local user is admin only for a verified allowlist email
+        // in google mode (bridge adminEmails, same two emails as
+        // Chat.kt). A guest / other signed-in user gets no admin
+        // menu, pin, ban or poll controls here either.
+        final bool adm = a is Map &&
+            a['admin'] == true &&
+            a['emailVerified'] == true &&
+            authMode.value == 'google' &&
+            isAdminEmail('${a['email'] ?? ''}');
+        state.setState(() => state.user =
+            a is Map ? {...a, 'admin': adm} : null);
+        // Same reconciliation as the bridge handler (this handler
+        // replaces it while Community is open): profile sync,
+        // downgrade on native sign-out, admin gate. The old code
+        // only flipped adminVerified, so a Community sign-out left
+        // a google profile with no session behind it.
+        applyChatUserState(a is Map
+            ? <String, dynamic>{
+                'configured': true,
+                'user': true,
+                'admin': a['admin'] == true,
+                'emailVerified': a['emailVerified'] == true,
+                'name': a['name'],
+                'email': a['email'],
+                'photo': a['photo'],
+              }
+            : const <String, dynamic>{
+                'configured': true,
+                'user': false,
+                'admin': false,
+              });
       } else if (call.method == 'chatMessages') {
         final a = call.arguments;
         // Filter non-Map rows once here: _shown/_members/_item cast
@@ -709,7 +786,7 @@ class _CommunityState extends State<CommunityScreen> {
         ],
       ),
     );
-    if (action == 'out') _fire('chatSignOut');
+    if (action == 'out') _signOut();
     if (action == 'save' && name.text.trim().isNotEmpty) {
       _fire('chatRename', {'value': name.text.trim()});
     }
@@ -1560,8 +1637,7 @@ class _CommunityState extends State<CommunityScreen> {
                       const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
                   minimumSize: const Size(0, 36),
                 ),
-                onPressed: () =>
-                    _fire(user == null ? 'chatSignIn' : 'chatSignOut'),
+                onPressed: () => user == null ? _signIn() : _signOut(),
                 child: Text(tr(user == null ? 'Sign in' : 'Sign out')),
               ),
             ]),
@@ -1587,7 +1663,7 @@ class _CommunityState extends State<CommunityScreen> {
                   ],
                   const SizedBox(height: 10),
                   FilledButton.icon(
-                      onPressed: () => _fire('chatSignIn'),
+                      onPressed: _signIn,
                       icon: const Icon(Icons.login),
                       label: Text(tr('Continue with Google'))),
                 ]),

@@ -367,17 +367,21 @@ class _LoginScreenState extends State<_LoginScreen> {
     await showDialog<void>(
       context: context,
       builder: (d) => AlertDialog(
-        title: Text(tr(code == 'not_configured'
+        title: Text(tr(code.startsWith('not_configured')
             ? 'Google login is not available yet'
             : 'Sign in')),
-        content: Text(tr(code == 'not_configured'
+        content: Text(tr(code.startsWith('not_configured')
             ? 'Firebase is not configured in this build, so Google '
                 'login is not available. Continue as a guest — favorites, '
                 'playlists and '
                 'My Shows will be saved on this phone. Google login will '
                 'work once Firebase is configured.'
-            : 'Could not load. Try again'
-                '${code.startsWith('failed:') ? '\n(${code.substring(7)})' : ''}')),
+            : 'Could not load. Try again') +
+            // Exact missing piece / native error code, e.g.
+            // (missing:google_app_id), (google:10).
+            (code.contains(':')
+                ? '\n(${code.split(':').skip(1).join(':')})'
+                : '')),
         actions: [
           FilledButton(
               onPressed: () => Navigator.pop(d),

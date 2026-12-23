@@ -33,6 +33,21 @@ class _AuthMode extends ValueNotifier<String> {
 final authMode = _AuthMode();
 final profileName = ValueNotifier<String>('Guest');
 final profileEmail = ValueNotifier<String>('');
+final profilePhoto = ValueNotifier<String>(''); // Google avatar URL
+
+/// Admin is ONLY these two emails (Ruposh 2026-12-24). Enforced
+/// here in Dart AND in Chat.kt isAdmin: signed in (authMode
+/// 'google' + live native user) + email verified + exact allowlist
+/// match (trim + case-insensitive). Any other signed-in user and
+/// every guest is not admin, whatever a native/server 'admin' flag
+/// claims on its own.
+const adminEmails = <String>{
+  'its.ruposhh@gmail.com',
+  'tausif01729@gmail.com',
+};
+
+bool isAdminEmail(String? email) =>
+    adminEmails.contains((email ?? '').trim().toLowerCase());
 
 /// Verified-admin state (old app sitesIsAdmin): true ONLY when
 /// Dart auth state is google-signed-in AND the native side confirms
@@ -46,7 +61,12 @@ class _AdminVerified extends ValueNotifier<bool> {
   _AdminVerified() : super(false);
   @override
   set value(bool v) {
-    super.value = v && authMode.value == 'google';
+    // The setter is the last line for every writer: google mode
+    // AND the current profile email on the exact allowlist.
+    // Writers that learn a fresher email (applyChatUserState,
+    // signInWithGoogle) sync profileEmail before setting this.
+    super.value =
+        v && authMode.value == 'google' && isAdminEmail(profileEmail.value);
   }
 }
 
@@ -80,13 +100,16 @@ void applyChatUserState(Map? s) {
     return;
   }
   final bool user = s['user'] == true;
+  final String stateEmail = '${s['email'] ?? ''}'.trim();
   if (authMode.value == 'google') {
     if (!user) {
       if (s['configured'] == true) {
         profileName.value = 'Guest';
         profileEmail.value = '';
+        profilePhoto.value = '';
         setPref('profileName', 'Guest');
         setPref('profileEmail', '');
+        setPref('profilePhoto', '');
         setPref('authMode', '');
         authMode.value = ''; // also forces adminVerified false
       } else {
@@ -95,17 +118,27 @@ void applyChatUserState(Map? s) {
       return;
     }
     final String name = '${s['name'] ?? ''}'.trim();
-    final String email = '${s['email'] ?? ''}'.trim();
     if (name.isNotEmpty && name != profileName.value) {
       profileName.value = name;
       setPref('profileName', name);
     }
-    if (email != profileEmail.value) {
-      profileEmail.value = email;
-      setPref('profileEmail', email);
+    if (stateEmail != profileEmail.value) {
+      profileEmail.value = stateEmail;
+      setPref('profileEmail', stateEmail);
+    }
+    final String photo = '${s['photo'] ?? ''}'.trim();
+    if (photo != profilePhoto.value) {
+      profilePhoto.value = photo;
+      setPref('profilePhoto', photo);
     }
   }
-  adminVerified.value = user && s['admin'] == true;
+  // All four, never the native flag alone: live user + native
+  // admin verdict + email verified + exact allowlist email. The
+  // setter additionally requires google mode + allowlist profile.
+  adminVerified.value = user &&
+      s['admin'] == true &&
+      s['emailVerified'] == true &&
+      isAdminEmail(stateEmail);
 }
 
 Future<void> refreshAdminVerified() async {
@@ -130,7 +163,9 @@ bool _signingIn = false;
 /// credential). The native call replies only when the flow finishes,
 /// with a code Dart maps to localized UI — native error text is
 /// never shown raw (it is Bangla; English mode must stay English).
-/// Returns 'ok' | 'cancelled' | 'not_configured' | 'failed' | 'busy'.
+/// Returns 'ok' | 'cancelled' | 'not_configured[:detail]' |
+/// 'failed[:detail]' | 'busy'. Detail names the exact missing
+/// config piece / native error code for the dialog.
 /// On 'ok' the Dart account becomes google-signed-in (persisted),
 /// profile name/email land, and admin follows the native verdict.
 Future<String> signInWithGoogle() async {
@@ -143,30 +178,41 @@ Future<String> signInWithGoogle() async {
     if (r == null) return 'failed';
     final String code = '${r['code'] ?? 'failed'}';
     if (code != 'ok' || r['user'] != true) {
-      if (const {'cancelled', 'not_configured', 'busy'}.contains(code)) {
-        return code;
-      }
-      // Keep the native failure detail (ApiException status /
-      // Firebase error code): a bare 'failed' made every login
-      // failure undiagnosable from the phone.
+      if (const {'cancelled', 'busy'}.contains(code)) return code;
+      // Keep the native detail (missing config piece, ApiException
+      // status, Firebase error code): a bare 'not available' /
+      // 'failed' made every login failure undiagnosable.
       final String detail = '${r['detail'] ?? ''}'.trim();
-      return detail.isEmpty ? 'failed' : 'failed:$detail';
+      final String base = code == 'not_configured' ? code : 'failed';
+      return detail.isEmpty ? base : '$base:$detail';
     }
     final String name = '${r['name'] ?? ''}'.trim();
     final String email = '${r['email'] ?? ''}'.trim();
-    // authMode first: the admin setter gate reads it.
+    final String photo = '${r['photo'] ?? ''}'.trim();
+    // authMode + email first: the admin setter gate reads both.
     authMode.value = 'google';
     profileName.value = name.isEmpty ? 'Guest' : name;
     profileEmail.value = email;
+    profilePhoto.value = photo;
     await setPref('authMode', 'google');
     await setPref('profileName', profileName.value);
     await setPref('profileEmail', email);
-    adminVerified.value = r['admin'] == true;
+    await setPref('profilePhoto', photo);
+    adminVerified.value = r['admin'] == true &&
+        r['emailVerified'] == true &&
+        isAdminEmail(email);
     // Re-read once: email-verified/admin can settle a beat after the
     // credential lands; a stale false here hid admin rows until the
     // next Settings open.
     await refreshAdminVerified();
     return 'ok';
+  } on TimeoutException {
+    // Release the native pending result too, or every later tap
+    // answers 'busy' until the process dies.
+    try {
+      await _ch.invokeMethod('chatSignInCancel');
+    } catch (_) {}
+    return 'failed:timeout';
   } catch (_) {
     return 'failed';
   } finally {
@@ -179,9 +225,28 @@ Future<String> signInWithGoogle() async {
 /// native session survives behind a guest profile.
 Future<void> nativeSignOut() async {
   adminVerified.value = false;
+  profilePhoto.value = '';
+  setPref('profilePhoto', '');
   try {
     await _ch.invokeMethod('chatSignOut');
   } catch (_) {}
+}
+
+/// Enter/stay in the app as guest: admin gate closes this frame,
+/// profile is plainly guest, native session signed out so nothing
+/// stale survives behind the guest (Community sign-out uses this;
+/// playlists.chooseGuest is the login-screen twin).
+Future<void> becomeGuest() async {
+  authMode.value = 'guest';
+  profileName.value = 'Guest';
+  profileEmail.value = '';
+  profilePhoto.value = '';
+  adminVerified.value = false;
+  await setPref('authMode', 'guest');
+  await setPref('profileName', 'Guest');
+  await setPref('profileEmail', '');
+  await setPref('profilePhoto', '');
+  await nativeSignOut();
 }
 
 /// Firestore sharedSites (guest read, admin write; old app
@@ -353,8 +418,10 @@ void installBridgeHandler() {
               'configured': true,
               'user': true,
               'admin': a['admin'] == true,
+              'emailVerified': a['emailVerified'] == true,
               'name': a['name'],
               'email': a['email'],
+              'photo': a['photo'],
             }
           : const <String, dynamic>{
               'configured': true,

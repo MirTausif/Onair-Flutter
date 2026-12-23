@@ -82,6 +82,7 @@ class JavItem {
     required this.siteName,
     required this.sources,
     this.durationSec = 0,
+    this.views = 0,
   });
   final String code;
   final String site;
@@ -91,6 +92,9 @@ class JavItem {
   final String siteName;
   final List<JavSource> sources;
   final int durationSec;
+  // Real listing view count when the card itself carried one
+  // ("1.2K views"); 0 = unknown, never invented for the UI.
+  final int views;
   // Second real poster for the same video (duplicate catalogue row
   // or a live listing from another site). The primary poster host
   // can hotlink-block (21,941 catalogue posters sit on
@@ -1805,6 +1809,21 @@ List<JavItem> _parseArticleListing(
 /// to the code, never to the URL) so sources are not lost.
 /// Thumb-anchor and title-anchor for the same video are merged:
 /// taking the first anchor alone gave poster + URL-as-title cards.
+/// View count printed on the listing card itself ("1.2K views",
+/// "3,456 views"); 0 when the card carries none.
+int _viewsOf(String inner) {
+  final String text = inner.replaceAll(RegExp(r'<[^>]+>'), ' ');
+  final RegExpMatch? m = RegExp(
+          r'([0-9][0-9.,]*)\s*([km])?\s*(?:views?|watching)\b',
+          caseSensitive: false)
+      .firstMatch(text);
+  if (m == null) return 0;
+  final double n =
+      double.tryParse((m.group(1) ?? '').replaceAll(',', '')) ?? 0;
+  final String suf = (m.group(2) ?? '').toLowerCase();
+  return (n * (suf == 'k' ? 1000 : suf == 'm' ? 1000000 : 1)).round();
+}
+
 List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
     {String exactCode = '', int limit = 60}) {
   if (site.tag == 'webseries') {
@@ -1824,6 +1843,7 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
     final String poster = _posterFromHtml(inner, pageUrl);
     final String title = _titleFromHtml(inner, m.group(0) ?? '', site.name);
     final int duration = _durationOf(inner);
+    final int views = _viewsOf(inner);
     final JavItem? old = byHref[href];
     if (old == null) {
       order.add(href);
@@ -1836,6 +1856,7 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
         siteName: site.name,
         sources: <JavSource>[JavSource(site.id, href, 0)],
         durationSec: duration,
+        views: views,
       );
     } else {
       final String mergedTitle =
@@ -1849,6 +1870,7 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
         siteName: site.name,
         sources: old.sources,
         durationSec: duration > old.durationSec ? duration : old.durationSec,
+        views: views > old.views ? views : old.views,
       );
     }
   }
@@ -1893,6 +1915,7 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
             proven: hasUncensoredMarker('${it.code} $title $href'))
       ],
       durationSec: it.durationSec,
+      views: it.views,
     ));
   }
   // One poster repeated across many different videos is site chrome
@@ -1919,6 +1942,7 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
         siteName: it.siteName,
         sources: it.sources,
         durationSec: it.durationSec,
+        views: it.views,
       ));
     } else {
       cleaned.add(it);
@@ -4248,11 +4272,21 @@ Future<Uint8List?> fetchLogoBytes(String url, {String referer = ''}) {
 // Javtiful reel: browse/search listing, stream via old ticket POST
 // (javtiful.com/video/<id>/playback), fallback = generic raceResolve.
 
-Future<List<JavItem>> fetchJavShorts({String actress = ''}) async {
+/// Javtiful shorts, page by page (infinite reel / profile grid).
+/// Page 2+ appends Javtiful's page query; callers dedupe by URL,
+/// so a site that ignores the query yields zero new rows and the
+/// caller marks the list exhausted instead of looping forever.
+/// Page 2+ never falls back to catalogue posters (that would fake
+/// more shorts); it returns [] on failure/empty.
+Future<List<JavItem>> fetchJavShorts(
+    {String actress = '', int page = 1}) async {
   final AdultSite site =
       javSites.firstWhere((AdultSite s) => s.id == 'javtiful');
-  final String url =
+  String url =
       actress.isEmpty ? site.browseUrl() : site.searchUrl(actress);
+  if (page > 1) {
+    url += (url.contains('?') ? '&' : '?') + 'page=$page';
+  }
   final AdultFetchResult r = await adultGet(url, timeoutSec: 15);
   if (r.ok) {
     final Set<String> seenShort = <String>{};
@@ -4262,6 +4296,7 @@ Future<List<JavItem>> fetchJavShorts({String actress = ''}) async {
         .toList();
     if (items.isNotEmpty) return items;
   }
+  if (page > 1) return <JavItem>[];
   // Catalogue fallback so the reel is never a dead screen. Await the
   // load: opening Shorts before the hub left items empty here.
   await JavCatalogue.instance.load();
@@ -4378,13 +4413,10 @@ Future<AdultServer?> _javtifulStream(JavItem item) async {
       if (out.isEmpty) return null;
       out.sort((AdultServer a, AdultServer b) =>
           b.quality.compareTo(a.quality));
-      // Probe in preference order (<=1080 first): a red best quality
-      // must fall through to the next server, not play dead.
-      final List<AdultServer> ordered = <AdultServer>[
-        ...out.where((AdultServer s) => s.quality > 0 && s.quality <= 1080),
-        ...out.where((AdultServer s) => s.quality == 0 || s.quality > 1080),
-      ];
-      for (final AdultServer s in ordered.take(3)) {
+      // Highest quality stream available first (Ruposh 2026-12-24);
+      // probe in that order so a dead top quality falls through to
+      // the next server instead of playing dead.
+      for (final AdultServer s in out.take(4)) {
         await probeStream(s, allowPreview: true);
         if (s.status != 0) return s;
       }
