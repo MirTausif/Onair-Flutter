@@ -1002,7 +1002,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     fetchStars().then((List<StarItem> r) {
       if (mounted) {
         setState(() => _hubStars =
-            r.where((StarItem st) => st.cat == 'jv' && st.photo.isNotEmpty).take(20).toList());
+            r.where((StarItem st) => st.cat == 'jv' && st.photo.isNotEmpty).take(18).toList());
       }
     }).catchError((Object e) => debugPrint('hub stars failed: $e'));
     gateLoad(() {
@@ -1409,6 +1409,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                             _hubRow(context, tr('Shorts'), 'VIEW ALL',
                                 () => _push(const JavShortsScreen()),
                                 _shortTiles(context, items)),
+                            _sortTabs(context),
+                            _categoryChips(context),
                             _grid(context, items, shrink: true),
                           ]),
           ),
@@ -1462,15 +1464,40 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         ]);
   }
 
+  // JAV studios only (old hub): code-prefix studios, MOODYZ/S1/SOD
+  // first. The western ST_LIST (Brazzers/Bang Bros) belongs to the
+  // Adult hub Studios screen, never here.
+  static const List<List<String>> _javStudioNames = <List<String>>[
+    <String>['MIDE', 'MOODYZ'], <String>['MIDV', 'MOODYZ'],
+    <String>['SONE', 'S1'], <String>['SSIS', 'S1'], <String>['SSNI', 'S1'],
+    <String>['STARS', 'SOD'], <String>['SDAM', 'SOD'],
+    <String>['IPZZ', 'IdeaPocket'], <String>['IPX', 'IdeaPocket'],
+    <String>['PRED', 'Premium'], <String>['JUQ', 'Madonna'],
+    <String>['JUL', 'Madonna'], <String>['MEYD', 'Tameike Goro'],
+    <String>['CAWD', 'kawaii*'], <String>['START', 'SOD'],
+    <String>['PPPE', 'OPPAI'], <String>['EBWH', 'E-BODY'],
+    <String>['GVH', 'Glory Quest'], <String>['ROE', 'Madonna'],
+    <String>['ADN', 'Attackers'], <String>['ATID', 'Attackers'],
+    <String>['DLDSS', 'DAHLIA'], <String>['NIMA', 'Nadeshiko'],
+    <String>['BLK', 'KIRARI'],
+  ];
+
   Widget _studioTiles(BuildContext context) {
     final JavCatalogue cat = JavCatalogue.instance;
-    final List<List<String>> strip = <List<String>>[
-      for (final List<String> e in cat.studioList)
-        if (cat.studioLogos.containsKey(e[0])) e,
-    ].take(20).toList();
-    final List<List<String>> shown =
-        strip.isNotEmpty ? strip : cat.studioList.take(20).toList();
-    if (shown.isEmpty) {
+    final List<List<String>> shown = <List<String>>[
+      for (final List<String> e in _javStudioNames)
+        if (cat.hasPrefix(e[0])) e,
+    ];
+    if (shown.length < 24) {
+      for (final MapEntry<String, int> e in cat.studios()) {
+        if (shown.length >= 24) break;
+        if (e.key.length < 3 || e.key == 'FC2PPV') continue;
+        if (shown.any((List<String> x) => x[0] == e.key)) continue;
+        shown.add(<String>[e.key, e.key]);
+      }
+    }
+    final List<List<String>> tiles = shown.take(24).toList();
+    if (tiles.isEmpty) {
       return const Padding(
           padding: EdgeInsets.symmetric(horizontal: 14),
           child: Text('…'));
@@ -1480,18 +1507,41 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 10),
-        itemCount: shown.length,
+        itemCount: tiles.length,
         itemBuilder: (BuildContext c, int i) => Padding(
           padding: const EdgeInsets.only(right: 10),
           child: InkWell(
-            onTap: () => _push(_PlatformSearchScreen(name: shown[i][0])),
+            onTap: () =>
+                _push(StudioVideosScreen(prefix: tiles[i][0])),
             child: SizedBox(
               width: 84,
               child: Column(children: <Widget>[
-                Expanded(child: _StudioLogo(
-                    name: shown[i][0], domain: shown[i][1])),
+                Expanded(
+                  child: Container(
+                    width: double.infinity,
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(colors: <Color>[
+                        Color(0xFF2A0A16), Color(0xFF5C0E28)]),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: Colors.white24),
+                    ),
+                    child: Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(6),
+                        child: Text(tiles[i][1],
+                            maxLines: 2,
+                            textAlign: TextAlign.center,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w900)),
+                      ),
+                    ),
+                  ),
+                ),
                 const SizedBox(height: 3),
-                Text(shown[i][0], maxLines: 1,
+                Text('${tiles[i][1]} · ${tiles[i][0]}', maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontSize: 11)),
               ]),
@@ -1503,7 +1553,22 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   }
 
   Widget _actressTiles(BuildContext context) {
-    if (_hubStars.isEmpty) {
+    // 18 actresses: real star photos first; catalogue actresses
+    // (letter avatar, never a video poster as photo) fill the row
+    // so it is never an empty "…" like the phone screenshot.
+    final List<List<String>> tiles = <List<String>>[
+      for (final StarItem st in _hubStars) <String>[st.name, st.photo],
+    ];
+    if (tiles.length < 18) {
+      for (final MapEntry<String, int> e
+          in JavCatalogue.instance.actresses()) {
+        if (tiles.length >= 18) break;
+        if (tiles.any((List<String> x) =>
+            x[0].toLowerCase() == e.key.toLowerCase())) continue;
+        tiles.add(<String>[e.key, '']);
+      }
+    }
+    if (tiles.isEmpty) {
       return const Padding(
           padding: EdgeInsets.symmetric(horizontal: 14),
           child: Text('…'));
@@ -1513,24 +1578,30 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 10),
-        itemCount: _hubStars.length,
+        itemCount: tiles.length,
         itemBuilder: (BuildContext c, int i) {
-          final StarItem st = _hubStars[i];
+          final String name = tiles[i][0];
+          final String photo = tiles[i][1];
           return Padding(
             padding: const EdgeInsets.only(right: 12),
             child: InkWell(
-              onTap: () => _push(ActressProfileScreen(name: st.name)),
+              onTap: () => _push(ActressProfileScreen(name: name)),
               child: SizedBox(
                 width: 72,
                 child: Column(children: <Widget>[
                   CircleAvatar(
                     radius: 34,
-                    backgroundImage: NetworkImage(st.photo),
+                    backgroundImage:
+                        photo.isEmpty ? null : NetworkImage(photo),
                     onBackgroundImageError: (Object e, StackTrace? s) {},
-                    child: const Icon(Icons.person),
+                    child: photo.isEmpty
+                        ? Text(name.isEmpty ? '?' : name[0].toUpperCase(),
+                            style: const TextStyle(
+                                fontSize: 24, fontWeight: FontWeight.w900))
+                        : null,
                   ),
                   const SizedBox(height: 4),
-                  Text(st.name, maxLines: 2, textAlign: TextAlign.center,
+                  Text(name, maxLines: 2, textAlign: TextAlign.center,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 11)),
                 ]),
@@ -1543,7 +1614,20 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   }
 
   Widget _shortTiles(BuildContext context, List<JavItem> items) {
-    final List<JavItem> shown = items.take(20).toList();
+    // Poster cards only: blank Javtiful placeholder tiles (phone
+    // screenshot) must never show; fill from catalogue posters.
+    List<JavItem> shown = items
+        .where((JavItem i) => isRealPosterUrl(i.poster))
+        .take(20)
+        .toList();
+    if (shown.length < 20) {
+      for (final JavItem i in JavCatalogue.instance.items) {
+        if (shown.length >= 20) break;
+        if (!isRealPosterUrl(i.poster)) continue;
+        if (shown.any((JavItem x) => x.code == i.code)) continue;
+        shown.add(i);
+      }
+    }
     return SizedBox(
       height: 150,
       child: ListView.builder(
@@ -1579,6 +1663,72 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                             fontSize: 11, fontWeight: FontWeight.w700)),
                   ]),
             ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sortTabs(BuildContext context) {
+    const List<String> tabs = <String>[
+      'Latest', 'Popular', 'Most Viewed', 'Top Rated'
+    ];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(10, 12, 10, 0),
+      child: Row(
+        children: <Widget>[
+          for (final String t in tabs)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: ChoiceChip(
+                label: Text(tr(t)),
+                selected: _chip == t,
+                onSelected: (_) => setState(() {
+                  _chip = t;
+                  _visCache = null;
+                }),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  // 40 JAV categories (old hub): tap searches catalogue + live.
+  static const List<String> _javCategories = <String>[
+    'Uncensored', 'Married Woman', 'Creampie', 'Big Tits', 'Schoolgirl',
+    'Office Lady', 'Nurse', 'Teacher', 'Cosplay', 'Uniform', 'Maid',
+    'Sister', 'Mother', 'Wife', 'Cheating', 'Massage', 'Hot Spring',
+    'Lesbian', 'Threesome', 'Blowjob', 'Handjob', 'Facial', 'Bukkake',
+    'Squirting', 'Anal', 'Bondage', 'BDSM', 'Rape', 'Sleeping',
+    'Voyeur', 'Amateur', 'Mature', 'MILF', 'Teen', 'Loli', 'Glasses',
+    'Stockings', 'Swimsuit', 'Bunny Girl', 'Idol',
+  ];
+
+  Widget _categoryChips(BuildContext context) {
+    return SizedBox(
+      height: 44,
+      child: ListView.builder(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
+        itemCount: _javCategories.length,
+        itemBuilder: (BuildContext c, int i) => Padding(
+          padding: const EdgeInsets.only(right: 8),
+          child: ActionChip(
+            label: Text(tr(_javCategories[i])),
+            onPressed: () {
+              final String q = _javCategories[i];
+              _search.text = q;
+              setState(() {
+                _query = q;
+                _liveBusy = true;
+                _liveDone = false;
+                _live = <JavItem>[];
+                _verify = <AdultSite>[];
+                _visCache = null;
+              });
+              _runLive();
+            },
           ),
         ),
       ),
