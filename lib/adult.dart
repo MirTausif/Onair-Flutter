@@ -22,7 +22,6 @@ import 'package:flutter/services.dart';
 import 'adult_fetch.dart';
 import 'i18n.dart' show tr;
 import 'bridge.dart';
-import 'manga.dart';
 import 'theme.dart'
     show Glass, PosterSemantics, fontGrow, gridCols, pushOnce;
 
@@ -420,6 +419,7 @@ final LocalMarks exclusiveSaved = LocalMarks('exclusiveSaved');
 final LocalMarks reelLiked = LocalMarks('reelLiked');
 final LocalMarks reelSaved = LocalMarks('reelSaved');
 final LocalMarks actressSaved = LocalMarks('actressSaved');
+final LocalMarks javSaved = LocalMarks('javSaved');
 final LocalMarks shortLiked = LocalMarks('shortLiked');
 final LocalMarks shortSaved = LocalMarks('shortSaved');
 /// Cum Vault pics (old VLT.p): photo urls hearted in the viewer.
@@ -875,6 +875,29 @@ class JavCard extends StatelessWidget {
                           _posterPlaceholder(c, item.siteName),
                     ),
                   _durationBadge(item.durationSec),
+                  Positioned(
+                    top: 2,
+                    right: 2,
+                    child: ValueListenableBuilder<Set<String>>(
+                      valueListenable: javSaved.ids,
+                      builder: (BuildContext c, Set<String> ids, Widget? w) {
+                        final String id =
+                            item.code.isEmpty ? item.url : item.code;
+                        final bool fav = ids.contains(id);
+                        return IconButton(
+                          tooltip: fav ? 'Remove favourite' : 'Favourite',
+                          icon: Icon(
+                              fav ? Icons.favorite : Icons.favorite_border,
+                              color: fav ? Colors.pinkAccent : Colors.white,
+                              size: 20,
+                              shadows: const <Shadow>[
+                                Shadow(color: Colors.black54, blurRadius: 4)
+                              ]),
+                          onPressed: () => javSaved.toggle(id),
+                        );
+                      },
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -895,9 +918,7 @@ class JavCard extends StatelessWidget {
                       fontSize: 12, fontWeight: FontWeight.w700),
                 ),
               ),
-              if (item.sources.length > 1)
-                Text('${item.sources.length}',
-                    style: const TextStyle(fontSize: 11)),
+
             ],
           ),
           if (cardTitle.isNotEmpty)
@@ -912,16 +933,18 @@ class JavCard extends StatelessWidget {
   }
 }
 
-Widget _grid(BuildContext context, List<JavItem> items) {
+Widget _grid(BuildContext context, List<JavItem> items, {bool shrink = false}) {
   // Blank/junk cards (URL subtitle, no title, no code) never show.
   final List<JavItem> shown = items
       .where((JavItem it) =>
           it.code.isNotEmpty || _cardTitle(it).isNotEmpty)
       .toList();
   return GridView.builder(
+    shrinkWrap: shrink,
+    physics: shrink ? const NeverScrollableScrollPhysics() : null,
     padding: const EdgeInsets.all(10),
     gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-      crossAxisCount: gridCols(context, target: 115),
+      crossAxisCount: gridCols(context, target: 170),
       crossAxisSpacing: 10,
       mainAxisSpacing: 12,
       childAspectRatio: 0.62,
@@ -964,14 +987,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   String _studioHit = '';
   int _liveGen = 0;
   final Set<String> _verifyOpened = <String>{};
+  List<StarItem> _hubStars = <StarItem>[];
+  bool _verifyChecked = false;
+  bool _uncOnly = false;
 
-  static const List<String> _chips = <String>[
-    'Latest',
-    'Popular',
-    'Most Viewed',
-    'Top Rated',
-    'Uncensored',
-  ];
 
   @override
   void initState() {
@@ -979,6 +998,13 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     _query = widget.initialQuery.trim();
     _search.text = _query;
     _liveBusy = _query.isNotEmpty;
+    javSaved.load();
+    fetchStars().then((List<StarItem> r) {
+      if (mounted) {
+        setState(() => _hubStars =
+            r.where((StarItem st) => st.cat == 'jv' && st.photo.isNotEmpty).take(20).toList());
+      }
+    }).catchError((Object e) => debugPrint('hub stars failed: $e'));
     gateLoad(() {
       JavCatalogue.instance.load().then((_) {
         if (mounted) setState(() {});
@@ -1001,11 +1027,20 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // 86k rows ran on EVERY build — each live-site setState, verify
     // chip tap and gate tick re-searched the whole catalogue.
     final String key =
-        '$_query|$_chip|${identityHashCode(cat.items)}|${cat.items.length}';
+        '$_query|$_chip|$_uncOnly|${identityHashCode(cat.items)}|${cat.items.length}';
     if (_visKey == key && _visCache != null) return _visCache!;
     _visKey = key;
     if (_query.isNotEmpty) {
-      return _visCache = cat.search(_query, limit: 150);
+      final List<JavItem> r = cat.search(_query, limit: 150);
+      return _visCache =
+          _uncOnly ? r.where((JavItem i) => i.isUncensored).toList() : r;
+    }
+    if (_uncOnly) {
+      final List<JavItem> out = <JavItem>[];
+      for (final JavItem i in cat.items) {
+        if (i.isUncensored) { out.add(i); if (out.length >= 300) break; }
+      }
+      return _visCache = out;
     }
     if (_chip == 'Latest') {
       return _visCache = cat.items.take(300).toList();
@@ -1169,7 +1204,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     final String actressHit = _actressHit;
     final String studioHit = _studioHit;
     return Scaffold(
-      appBar: AppBar(title: const Text('Adult · JAV')),
+      appBar: AppBar(title: const Text('JAV')),
       body: Column(
         children: <Widget>[
           Container(
@@ -1184,25 +1219,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                const Text('JAV',
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 30,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: 3)),
-                Text(
-                  cat.loaded
-                      ? '${cat.items.length} videos · catalogue + live'
-                      : cat.error.isEmpty
-                          ? 'Catalogue loading…'
-                          : cat.error,
-                  style: const TextStyle(color: Colors.white70, fontSize: 12),
-                ),
-                const SizedBox(height: 10),
                 TextField(
                   controller: _search,
                   decoration: InputDecoration(
-                    hintText: 'Code, actress, studio…',
+                    hintText: tr('Search actresses, studios, codes…'),
                     prefixIcon: const Icon(Icons.search),
                     filled: true,
                     border: OutlineInputBorder(
@@ -1231,15 +1251,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                             },
                           ),
                         IconButton(
-                          tooltip: 'Live search 12 sites',
-                          icon: _liveBusy
-                              ? const SizedBox(
-                                  width: 18,
-                                  height: 18,
-                                  child: CircularProgressIndicator(
-                                      strokeWidth: 2))
-                              : const Icon(Icons.travel_explore),
-                          onPressed: _runLive,
+                          tooltip: tr('Filters'),
+                          icon: Icon(Icons.tune,
+                              color: _uncOnly ? Colors.pinkAccent : null),
+                          onPressed: _openFilter,
                         ),
                       ],
                     ),
@@ -1273,66 +1288,59 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               ],
             ),
           ),
-          SizedBox(
-            height: 52 * fontGrow(context),
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: <Widget>[
-                _navChip('JAV AI', Icons.smart_toy,
-                    () => _push(const JavAiScreen())),
-                _navChip('Studios', Icons.business,
-                    () => _push(const StudiosScreen())),
-                _navChip('Stars', Icons.person,
-                    () => _push(const ActressesScreen())),
-                _navChip('Shorts', Icons.swipe_vertical,
-                    () => _push(const JavShortsScreen())),
-                _navChip('JAVair', Icons.live_tv,
-                    () => _push(const JavAirScreen())),
-                _navChip('Western', Icons.public,
-                    () => _push(const WesternScreen())),
-                _navChip('Exclusive Sluts', Icons.lock,
-                    () => _push(const ExclusiveScreen())),
-                _navChip('Wetreel', Icons.swipe_vertical,
-                    () => _push(const WetreelScreen())),
-                _navChip(
-                    'Hentai',
-                    Icons.animation,
-                    () => _push(const GenericAdultScreen(
-                        title: 'Hentai', sites: hentaiSites))),
-                _navChip('Indian Platforms', Icons.tv,
-                    () => _push(const IndianPlatformsScreen())),
-                _navChip(
-                    'Adult Web Series',
-                    Icons.movie,
-                    () => _push(const GenericAdultScreen(
-                        title: 'Adult Web Series',
-                        sites: webSeriesSites))),
-                _navChip('Manga 18+', Icons.menu_book,
-                    () => _push(const MangaScreen(adult: true))),
-                if (adminVerified.value)
-                  _navChip('Collect', Icons.collections_bookmark,
-                      () => _push(const AdultCollectScreen())),
-              ],
-            ),
-          ),
-          SizedBox(
-            height: 42 * fontGrow(context),
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: _chips.map((String c) {
-                return Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ChoiceChip(
-                    label: Text(c),
-                    selected: _chip == c,
-                    onSelected: (_) => setState(() => _chip = c),
+          if (_query.isEmpty) ...<Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+              child: InkWell(
+                onTap: () => _push(const JavAiScreen()),
+                borderRadius: BorderRadius.circular(14),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(colors: <Color>[
+                      Color(0xFF3A1020), Color(0xFF7A0F2E)]),
+                    borderRadius: BorderRadius.circular(14),
                   ),
-                );
-              }).toList(),
+                  child: Row(children: <Widget>[
+                    const Icon(Icons.smart_toy, color: Colors.white),
+                    const SizedBox(width: 10),
+                    Expanded(child: Text(
+                      tr('Ask me — chat to find your video'),
+                      style: const TextStyle(color: Colors.white,
+                          fontWeight: FontWeight.w700))),
+                    const Icon(Icons.chevron_right, color: Colors.white70),
+                  ]),
+                ),
+              ),
             ),
-          ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+              child: InkWell(
+                onTap: () async {
+                  if (!AdultGate.open) return;
+                  if (_verifyChecked) {
+                    setState(() => _verifyChecked = false);
+                  } else {
+                    setState(() => _verifyChecked = true);
+                    await browse('https://supjav.com/');
+                  }
+                },
+                child: Row(children: <Widget>[
+                  Checkbox(
+                    value: _verifyChecked,
+                    onChanged: (bool? v) async {
+                      if (!AdultGate.open) return;
+                      setState(() => _verifyChecked = v ?? false);
+                      if (v == true) await browse('https://supjav.com/');
+                    },
+                  ),
+                  Expanded(child: Text(
+                    tr('Please complete the human verification to get started') +
+                        ' — ' + tr('Verify · SupJav'))),
+                ]),
+              ),
+            ),
+          ],
           if (actressHit.isNotEmpty)
             ListTile(
               leading: const CircleAvatar(child: Icon(Icons.person)),
@@ -1388,26 +1396,195 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                                 ],
                               )
                             : Text(tr('Not found') + ': "$_query"'))
-                    // No spread copy of up to 300 items per build when
-                    // there are no live results to append.
-                    : _grid(
-                        context,
-                        _live.isEmpty
-                            ? items
-                            : <JavItem>[...items, ..._live]),
+                    : _query.isNotEmpty
+                        ? _grid(context,
+                            _live.isEmpty ? items : <JavItem>[...items, ..._live])
+                        : ListView(children: <Widget>[
+                            _hubRow(context, tr('Studios'), tr('See All'),
+                                () => _push(const StudiosScreen()),
+                                _studioTiles(context)),
+                            _hubRow(context, tr('Actresses'), tr('See All'),
+                                () => _push(const ActressesScreen()),
+                                _actressTiles(context)),
+                            _hubRow(context, tr('Shorts'), 'VIEW ALL',
+                                () => _push(const JavShortsScreen()),
+                                _shortTiles(context, items)),
+                            _grid(context, items, shrink: true),
+                          ]),
           ),
         ],
       ),
     );
   }
 
-  Widget _navChip(String label, IconData icon, VoidCallback onTap) {
-    return Padding(
-      padding: const EdgeInsets.only(right: 8, top: 8, bottom: 8),
-      child: ActionChip(
-          avatar: Icon(icon, size: 16), label: Text(label), onPressed: onTap),
+
+  void _openFilter() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (BuildContext c) => StatefulBuilder(
+        builder: (BuildContext c, StateSetter setSheet) => Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+          child: Column(mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(tr('Filters'),
+                    style: const TextStyle(
+                        fontSize: 17, fontWeight: FontWeight.w800)),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(tr('Uncensored only')),
+                  value: _uncOnly,
+                  onChanged: (bool v) {
+                    setSheet(() {});
+                    setState(() { _uncOnly = v; _visCache = null; });
+                  },
+                ),
+              ]),
+        ),
+      ),
     );
   }
+
+  Widget _hubRow(BuildContext context, String title, String seeAll,
+      VoidCallback onSeeAll, Widget child) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 14, 8, 6),
+            child: Row(children: <Widget>[
+              Expanded(child: Text(title,
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.w800))),
+              TextButton(onPressed: onSeeAll, child: Text(seeAll)),
+            ]),
+          ),
+          child,
+        ]);
+  }
+
+  Widget _studioTiles(BuildContext context) {
+    final JavCatalogue cat = JavCatalogue.instance;
+    final List<List<String>> strip = <List<String>>[
+      for (final List<String> e in cat.studioList)
+        if (cat.studioLogos.containsKey(e[0])) e,
+    ].take(20).toList();
+    final List<List<String>> shown =
+        strip.isNotEmpty ? strip : cat.studioList.take(20).toList();
+    if (shown.isEmpty) {
+      return const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 14),
+          child: Text('…'));
+    }
+    return SizedBox(
+      height: 92,
+      child: ListView.builder(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        itemCount: shown.length,
+        itemBuilder: (BuildContext c, int i) => Padding(
+          padding: const EdgeInsets.only(right: 10),
+          child: InkWell(
+            onTap: () => _push(_PlatformSearchScreen(name: shown[i][0])),
+            child: SizedBox(
+              width: 84,
+              child: Column(children: <Widget>[
+                Expanded(child: _StudioLogo(
+                    name: shown[i][0], domain: shown[i][1])),
+                const SizedBox(height: 3),
+                Text(shown[i][0], maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 11)),
+              ]),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _actressTiles(BuildContext context) {
+    if (_hubStars.isEmpty) {
+      return const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 14),
+          child: Text('…'));
+    }
+    return SizedBox(
+      height: 104,
+      child: ListView.builder(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        itemCount: _hubStars.length,
+        itemBuilder: (BuildContext c, int i) {
+          final StarItem st = _hubStars[i];
+          return Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: InkWell(
+              onTap: () => _push(ActressProfileScreen(name: st.name)),
+              child: SizedBox(
+                width: 72,
+                child: Column(children: <Widget>[
+                  CircleAvatar(
+                    radius: 34,
+                    backgroundImage: NetworkImage(st.photo),
+                    onBackgroundImageError: (Object e, StackTrace? s) {},
+                    child: const Icon(Icons.person),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(st.name, maxLines: 2, textAlign: TextAlign.center,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 11)),
+                ]),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _shortTiles(BuildContext context, List<JavItem> items) {
+    final List<JavItem> shown = items.take(20).toList();
+    return SizedBox(
+      height: 150,
+      child: ListView.builder(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        itemCount: shown.length,
+        itemBuilder: (BuildContext c, int i) => Padding(
+          padding: const EdgeInsets.only(right: 10),
+          child: InkWell(
+            onTap: () => _push(const JavShortsScreen()),
+            child: SizedBox(
+              width: 92,
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Expanded(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: isRealPosterUrl(shown[i].poster)
+                            ? Image.network(shown[i].poster,
+                                fit: BoxFit.cover, width: 92,
+                                cacheWidth: 240,
+                                errorBuilder: (BuildContext c, Object e,
+                                        StackTrace? s) =>
+                                    _posterPlaceholder(c, shown[i].siteName))
+                            : _posterPlaceholder(c, shown[i].siteName),
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(shown[i].code, maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 11, fontWeight: FontWeight.w700)),
+                  ]),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
 }
 
 // ------------------------------------------------------- Adult 18+ hub
