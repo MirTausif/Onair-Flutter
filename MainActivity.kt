@@ -161,16 +161,45 @@ class MainActivity : FlutterActivity() {
                     "openLink" -> {
                         // Null/malformed/no-browser must not crash the
                         // update check; https with a real host only.
+                        // Replies true only when a browser really opened.
                         val link = try {
                             android.net.Uri.parse(call.argument<String>("value") ?: "")
                         } catch (e: Exception) { null }
+                        var opened = false
                         if (link != null && link.scheme == "https" &&
                             !link.host.isNullOrEmpty()) {
                             try {
                                 startActivity(Intent(Intent.ACTION_VIEW, link))
+                                opened = true
                             } catch (e: Exception) { /* no browser app */ }
                         }
-                        result.success(null)
+                        result.success(opened)
+                    }
+                    "openChrome" -> {
+                        // Google Lens (photo viewer): external Chrome,
+                        // never the in-app WebView (old openApp). Chrome
+                        // package first, default browser as fallback;
+                        // https with a real host only, reply is honest.
+                        val link = try {
+                            android.net.Uri.parse(call.argument<String>("value") ?: "")
+                        } catch (e: Exception) { null }
+                        var opened = false
+                        if (link != null && link.scheme == "https" &&
+                            !link.host.isNullOrEmpty()) {
+                            try {
+                                startActivity(Intent(Intent.ACTION_VIEW, link)
+                                    .setPackage("com.android.chrome")
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                opened = true
+                            } catch (e: Exception) {
+                                try {
+                                    startActivity(Intent(Intent.ACTION_VIEW, link)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                    opened = true
+                                } catch (e2: Exception) { /* no browser app */ }
+                            }
+                        }
+                        result.success(opened)
                     }
                     "netType" -> result.success(netType())
                     "storage" -> Thread {

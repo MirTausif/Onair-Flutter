@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 
 import 'bridge.dart';
 import 'i18n.dart';
@@ -106,6 +107,11 @@ class _AiState extends State<AiScreen> {
     final text = box.text.trim();
     if (text.isEmpty || busy) return;
     box.clear();
+    await _sendText(text);
+  }
+
+  Future<void> _sendText(String text) async {
+    if (text.trim().isEmpty || busy) return;
     // Mark busy + show the question BEFORE the catalogue wait, or a
     // second tap/submit during it starts a racing duplicate send.
     setState(() {
@@ -198,13 +204,71 @@ class _AiState extends State<AiScreen> {
     });
   }
 
+  void _historySheet() {
+    final firstUser = chat.firstWhere((m) => m['role'] == 'user',
+        orElse: () => const {'text': ''});
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (sheet) => Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Align(
+            alignment: Alignment.centerLeft,
+            child: Text('Chat history',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+          ),
+          const SizedBox(height: 12),
+          if (chat.isEmpty)
+            const Align(
+                alignment: Alignment.centerLeft,
+                child: Text('কোনো chat নেই'))
+          else
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(firstUser['text'] ?? '',
+                  maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: Text('${chat.length} messages'),
+              trailing: IconButton(
+                tooltip: 'Chat মুছুন',
+                icon: const Icon(Icons.delete_outline),
+                onPressed: busy
+                    ? null
+                    : () {
+                        setState(() {
+                          chat.clear();
+                          cards = [];
+                        });
+                        _persist();
+                        Navigator.pop(sheet);
+                      },
+              ),
+              onTap: () => Navigator.pop(sheet),
+            ),
+        ]),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('Show AI'), actions: [
-          if (chat.isNotEmpty)
+        // Old Onair AI header: title + subtitle, history and new-chat.
+        appBar: AppBar(
+          title: const Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Onair AI'),
+                Text('Movies, series, anime, TV, actors…',
+                    style: TextStyle(fontSize: 11)),
+              ]),
+          actions: [
             IconButton(
-              tooltip: 'Chat মুছুন',
-              icon: const Icon(Icons.delete_outline),
+              tooltip: 'Chat history',
+              icon: const Icon(Icons.history),
+              onPressed: _historySheet,
+            ),
+            IconButton(
+              tooltip: 'New chat',
+              icon: const Icon(Icons.add),
               onPressed: busy
                   ? null
                   : () {
@@ -215,7 +279,8 @@ class _AiState extends State<AiScreen> {
                       _persist();
                     },
             ),
-        ]),
+          ],
+        ),
         body: SafeArea(
           child: Column(children: [
             Expanded(
@@ -230,21 +295,73 @@ class _AiState extends State<AiScreen> {
                   if (chat.isEmpty && i == 0) {
                     return const Padding(
                       padding: EdgeInsets.all(12),
-                      child: Text(
-                          'কী দেখবেন বুঝতে পারছেন না? Movie, series বা anime-এর '
-                          'নাম/ধরন লিখুন — catalogue-এ আছে এমন title-ই সাজেস্ট করব।'),
+                      child: Column(children: [
+                        SizedBox(height: 40),
+                        Text('Hi! I am Onair AI',
+                            style: TextStyle(
+                                fontSize: 20, fontWeight: FontWeight.w800)),
+                        SizedBox(height: 8),
+                        Text(
+                            'Ask me about movies, series, anime, cartoons, TV '
+                            'channels, actors, OTT platforms or how to use Onair.',
+                            textAlign: TextAlign.center),
+                      ]),
                     );
                   }
                   if (i < chat.length) {
                     final m = chat[i];
+                    final isUser = m['role'] == 'user';
                     return Align(
-                      alignment: m['role'] == 'user'
+                      alignment: isUser
                           ? Alignment.centerRight
                           : Alignment.centerLeft,
-                      child: Card(
-                          child: Padding(
-                              padding: const EdgeInsets.all(12),
-                              child: SelectableText(m['text'] ?? ''))),
+                      child: Column(
+                        crossAxisAlignment: isUser
+                            ? CrossAxisAlignment.end
+                            : CrossAxisAlignment.start,
+                        children: [
+                          Card(
+                              child: Padding(
+                                  padding: const EdgeInsets.all(12),
+                                  child: SelectableText(m['text'] ?? ''))),
+                          Row(mainAxisSize: MainAxisSize.min, children: [
+                            TextButton.icon(
+                              icon: const Icon(Icons.copy, size: 14),
+                              label: const Text('Copy'),
+                              onPressed: () => Clipboard.setData(
+                                  ClipboardData(text: m['text'] ?? '')),
+                            ),
+                            if (isUser)
+                              TextButton.icon(
+                                icon: const Icon(Icons.edit_outlined, size: 14),
+                                label: const Text('Edit'),
+                                onPressed: () => box.text = m['text'] ?? '',
+                              )
+                            else if (i == chat.length - 1 && !busy)
+                              TextButton.icon(
+                                icon: const Icon(Icons.refresh, size: 14),
+                                label: const Text('Regenerate'),
+                                onPressed: () {
+                                  final lastUser = chat.lastWhere(
+                                      (x) => x['role'] == 'user',
+                                      orElse: () => const {'text': ''});
+                                  if ((lastUser['text'] ?? '').isNotEmpty) {
+                                    // Replace, not duplicate: drop the
+                                    // old answer and its question first.
+                                    setState(() {
+                                      chat.removeLast();
+                                      if (chat.isNotEmpty &&
+                                          chat.last['role'] == 'user') {
+                                        chat.removeLast();
+                                      }
+                                    });
+                                    _sendText(lastUser['text']!);
+                                  }
+                                },
+                              ),
+                          ]),
+                        ],
+                      ),
                     );
                   }
                   return Column(
@@ -319,20 +436,23 @@ class _AiState extends State<AiScreen> {
             if (chat.isEmpty && !busy)
               Padding(
                 padding: const EdgeInsets.fromLTRB(10, 0, 10, 4),
-                child: Wrap(spacing: 8, children: [
-                  for (final q in const [
-                    'ভালো anime সাজেস্ট করুন',
-                    'Bangla movie দেখতে চাই',
-                    'Korean drama সাজেস্ট করুন',
-                  ])
-                    ActionChip(
-                      label: Text(q),
-                      onPressed: () {
-                        box.text = q;
-                        _send();
-                      },
-                    ),
-                ]),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      for (final q in const [
+                        'Suggest a good anime to start with',
+                        'Which OTT platform is best for series?',
+                        'What can I do in the Onair app?',
+                        'Latest movie news',
+                      ])
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: ActionChip(
+                            label: Text(q),
+                            onPressed: () => _sendText(q),
+                          ),
+                        ),
+                    ]),
               ),
             Padding(
               padding: const EdgeInsets.all(10),
@@ -343,9 +463,12 @@ class _AiState extends State<AiScreen> {
                 maxLength: 2000,
                 onSubmitted: (_) => _send(),
                 decoration: InputDecoration(
-                    hintText: 'কিছু জিজ্ঞেস করুন',
-                    suffixIcon: IconButton(
-                        icon: const Icon(Icons.send), onPressed: _send)),
+                    hintText: 'Ask about movies, series, anime…',
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(999)),
+                    suffixIcon: IconButton.filled(
+                        icon: const Icon(Icons.arrow_upward),
+                        onPressed: _send)),
               ),
             ),
           ]),
