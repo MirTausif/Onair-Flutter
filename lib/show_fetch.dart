@@ -1517,11 +1517,17 @@ class ShowCatalogue {
 
   static Future<ShowCatalogue> _load() async {
     Future<String> asset(String name) => rootBundle.loadString(name);
+    Future<String> assetParts(String name, int parts) async {
+      final chunks = await Future.wait(<Future<String>>[
+        for (int i = 1; i <= parts; i++) rootBundle.loadString('$name.part$i'),
+      ]);
+      return chunks.join();
+    }
     final jobs = await Future.wait([
       asset('mlcat.js').then((js) => compute(parseMlcat, js)),
       asset('sitecat.js')
           .then((js) => compute(parseSiteCat, [js, 'SITECAT_B85'])),
-      asset('newcat.js')
+      assetParts('newcat.js', 2)
           .then((js) => compute(parseSiteCat, [js, 'NEWCAT_B85'])),
       asset('newcat2.js')
           .then((js) => compute(parseSiteCat, [js, 'NEWCAT2_B85'])),

@@ -18,6 +18,9 @@ flutter:
     - playlist.gz
     - mlcat.js
     - sitecat.js
-    - newcat.js
+    - newcat.js.part1
+    - newcat.js.part2
     - newcat2.js
-    - indian-logos.js
+    - indian-logos.js.part1
+    - indian-logos.js.part2
+    - indian-logos.js.part3

@@ -42,6 +42,16 @@ final RegExp _uncMarkerRe = RegExp(
 
 bool hasUncensoredMarker(String text) => _uncMarkerRe.hasMatch(text);
 
+
+/// Large catalogue assets are split into .partN files for GitHub push
+/// size limits; joining them restores the exact original file.
+Future<String> _loadParts(String name, int parts) async {
+  final chunks = await Future.wait(<Future<String>>[
+    for (int i = 1; i <= parts; i++) rootBundle.loadString('$name.part$i'),
+  ]);
+  return chunks.join();
+}
+
 class JavSource {
   // [proven] overrides the site/url marker check when the listing
   // title that produced this exact source carried the marker.
@@ -470,8 +480,8 @@ class JavCatalogue {
     loading = true;
     try {
       final List<String> assets = await Future.wait(<Future<String>>[
-        rootBundle.loadString('indian-logos.js'),
-        rootBundle.loadString('newcat.js'),
+        _loadParts('indian-logos.js', 3),
+        _loadParts('newcat.js', 2),
       ]);
       final List<dynamic> parsed =
           await compute(_parseCatalogueAssets, assets);
