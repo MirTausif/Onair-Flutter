@@ -19,32 +19,58 @@ import 'sports.dart';
 import 'theme.dart';
 
 /// First-launch login, like the old app: big Onair, Continue with
-/// Google (white pill), Continue as guest, guest note. Firebase
-/// config is missing in this build, so Google cannot really sign in — the
-/// tap says that honestly instead of faking a login. Guest enters
-/// and the choice is remembered (authMode pref, playlists.dart);
-/// Settings > Profile can sign out / switch back to this screen.
-class LoginScreen extends StatelessWidget {
+/// Google (white pill), Continue as guest, guest note. Google runs
+/// the real native sign-in (bridge signInWithGoogle); success flips
+/// authMode to 'google'. Only not-configured / failed shows a
+/// dialog, cancelled shows nothing — never a fake login. Guest
+/// enters (native session signed out) and the choice is remembered
+/// (authMode pref, playlists.dart); Settings > Profile can sign
+/// out / switch back to this screen.
+class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
 
-  Future<void> _google(BuildContext context) => showDialog<void>(
-        context: context,
-        builder: (d) => GlassSheet(
-            child: AlertDialog(
-          title: Text(tr('Google login is not available yet')),
-          content: Text(tr(
-              'Firebase is not configured in this build, so Google '
-              'login is not available. Continue as a guest — favorites, '
-              'playlists and '
-              'My Shows will be saved on this phone. Google login will '
-              'work once Firebase is configured.')),
-          actions: [
-            FilledButton(
-                onPressed: () => Navigator.pop(d),
-                child: Text(tr('Got it'))),
-          ],
-            )),
-      );
+class _LoginScreenState extends State<LoginScreen> {
+  bool _signingIn = false;
+
+  Future<void> _google() async {
+    if (_signingIn) return;
+    setState(() => _signingIn = true);
+    final String code = await signInWithGoogle();
+    if (!mounted) return;
+    setState(() => _signingIn = false);
+    if (code == 'ok' || code == 'cancelled') return;
+    await showDialog<void>(
+      context: context,
+      builder: (d) => GlassSheet(
+          child: AlertDialog(
+        title: Text(tr(code == 'not_configured'
+            ? 'Google login is not available yet'
+            : 'Sign in')),
+        content: Text(tr(code == 'not_configured'
+            ? 'Firebase is not configured in this build, so Google '
+                'login is not available. Continue as a guest — favorites, '
+                'playlists and '
+                'My Shows will be saved on this phone. Google login will '
+                'work once Firebase is configured.'
+            : 'Could not load. Try again')),
+        actions: [
+          FilledButton(
+              onPressed: () => Navigator.pop(d),
+              child: Text(tr('Got it'))),
+        ],
+          )),
+    );
+  }
+
+  Future<void> _guest() async {
+    if (_signingIn) return;
+    setState(() => _signingIn = true);
+    await chooseGuest();
+    if (mounted) setState(() => _signingIn = false);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -83,9 +109,9 @@ class LoginScreen extends StatelessWidget {
                 Semantics(
                   button: true,
                   label: tr('Continue with Google'),
-                  onTap: () => _google(context),
+                  onTap: _signingIn ? null : _google,
                   child: GestureDetector(
-                    onTap: () => _google(context),
+                    onTap: _signingIn ? null : _google,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 20, vertical: 16),
@@ -116,7 +142,7 @@ class LoginScreen extends StatelessWidget {
                                   color: Color(0xFF4285F4))),
                           const SizedBox(width: 12),
                           Flexible(
-                            child: Text(tr('Continue with Google'),
+                            child: Text(tr(_signingIn ? 'Signing in…' : 'Continue with Google'),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
@@ -133,9 +159,9 @@ class LoginScreen extends StatelessWidget {
                 Semantics(
                   button: true,
                   label: tr('Continue as guest'),
-                  onTap: chooseGuest,
+                  onTap: _signingIn ? null : _guest,
                   child: GestureDetector(
-                    onTap: chooseGuest,
+                    onTap: _signingIn ? null : _guest,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 20, vertical: 16),
@@ -156,10 +182,8 @@ class LoginScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 20),
                 Text(
-                    tr('As a guest, everything works without login. '
-                        'Favorites, playlists and My Shows are saved on '
-                        'this phone only — they will not sync to another '
-                        'phone, because Firebase is not configured yet.'),
+                    tr('Guests can watch everything. '
+                        'Community chat needs sign-in.'),
                     textAlign: TextAlign.center,
                     style: TextStyle(
                         fontSize: 13, color: c.onSurfaceVariant)),

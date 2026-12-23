@@ -168,7 +168,7 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
       home: _SplashGate(
         child: ValueListenableBuilder<String>(
         valueListenable: authMode,
-        builder: (_, auth, __) => auth == 'guest'
+        builder: (_, auth, __) => auth == 'guest' || auth == 'google'
             ? Shell(
         adultPage: (_) => const AdultHubScreen(),
         mangaPage: (_) => const MangaScreen(),
@@ -291,9 +291,11 @@ class _OIcon extends CustomPainter {
 
 /// Old-app login: black space, floating glass shapes, big white
 /// Onair, WATCH LIVE ANYWHERE, glass card with white Google pill,
-/// "or", dark guest pill. Firebase is not configured in this build,
-/// so Google shows the Signing in state then says so honestly —
-/// never a fake login. Guest enters and is remembered.
+/// "or", dark guest pill. Google runs the real native sign-in
+/// (bridge signInWithGoogle); success flips authMode to 'google'
+/// and the shell replaces this screen. Only a not-configured or
+/// failed result shows a dialog — never a fake login. Guest enters
+/// (native session signed out) and is remembered.
 class _LoginScreen extends StatefulWidget {
   const _LoginScreen();
   @override
@@ -306,20 +308,27 @@ class _LoginScreenState extends State<_LoginScreen> {
   Future<void> _google() async {
     if (_signingIn) return;
     setState(() => _signingIn = true);
-    await Future<void>.delayed(const Duration(milliseconds: 900));
+    final String code = await signInWithGoogle();
     if (!mounted) return;
     setState(() => _signingIn = false);
+    // 'ok': authMode is now 'google', the shell is already replacing
+    // this screen. 'cancelled': user backed out of the picker, no
+    // dialog. Only not-configured / failed say so, honestly, with
+    // already-translated copy (native error text is never shown).
+    if (code == 'ok' || code == 'cancelled') return;
     await showDialog<void>(
       context: context,
       builder: (d) => AlertDialog(
-        title: Text(tr('Google login is not available yet')),
-        // Same already-translated copy as shell.dart's login dialog.
-        content: Text(tr(
-            'Firebase is not configured in this build, so Google '
-            'login is not available. Continue as a guest — favorites, '
-            'playlists and '
-            'My Shows will be saved on this phone. Google login will '
-            'work once Firebase is configured.')),
+        title: Text(tr(code == 'not_configured'
+            ? 'Google login is not available yet'
+            : 'Sign in')),
+        content: Text(tr(code == 'not_configured'
+            ? 'Firebase is not configured in this build, so Google '
+                'login is not available. Continue as a guest — favorites, '
+                'playlists and '
+                'My Shows will be saved on this phone. Google login will '
+                'work once Firebase is configured.'
+            : 'Could not load. Try again')),
         actions: [
           FilledButton(
               onPressed: () => Navigator.pop(d),

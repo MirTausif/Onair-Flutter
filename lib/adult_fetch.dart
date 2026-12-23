@@ -19,7 +19,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data' show BytesBuilder;
+import 'dart:typed_data' show BytesBuilder, Uint8List;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
@@ -549,6 +549,49 @@ class JavCatalogue {
   Map<String, String> javStudioLogos = <String, String>{};
   Map<String, String> javStudioLogoBg = <String, String>{};
   bool loaded = false;
+
+  // Exact-logo lookup: exact key first, then a case/space/punct-
+  // insensitive key ("PureTaboo" / "pure taboo" / "PURE TABOO" all
+  // find the seated "Pure Taboo" logo). A name variant must never
+  // fall through to the letter placeholder when the exact collected
+  // logo is in the asset under a slightly different spelling.
+  static String _logoKey(String name) =>
+      name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+  Map<String, Map<String, String>>? _studioLogosNorm;
+  Map<String, String>? _indianLogosNorm;
+  Map<String, String>? _javStudioLogosNorm;
+
+  Map<String, String>? studioLogoFor(String name) {
+    final Map<String, String>? exact = studioLogos[name];
+    if (exact != null) return exact;
+    _studioLogosNorm ??= <String, Map<String, String>>{
+      for (final MapEntry<String, Map<String, String>> e
+          in studioLogos.entries)
+        _logoKey(e.key): e.value,
+    };
+    return _studioLogosNorm![_logoKey(name)];
+  }
+
+  String indianLogoFor(String name) {
+    final String exact = indianLogos[name] ?? '';
+    if (exact.isNotEmpty) return exact;
+    _indianLogosNorm ??= <String, String>{
+      for (final MapEntry<String, String> e in indianLogos.entries)
+        _logoKey(e.key): e.value,
+    };
+    return _indianLogosNorm![_logoKey(name)] ?? '';
+  }
+
+  String javStudioLogoFor(String name) {
+    final String exact = javStudioLogos[name] ?? '';
+    if (exact.isNotEmpty) return exact;
+    _javStudioLogosNorm ??= <String, String>{
+      for (final MapEntry<String, String> e in javStudioLogos.entries)
+        _logoKey(e.key): e.value,
+    };
+    return _javStudioLogosNorm![_logoKey(name)] ?? '';
+  }
+
   List<MapEntry<String, int>>? _studiosCache;
   List<MapEntry<String, int>>? _actressesCache;
   // Indexes built once at load: byActress/byPrefix used to rescan all
@@ -593,6 +636,9 @@ class JavCatalogue {
     _byActress = null;
     _studiosCache = null;
     _actressesCache = null;
+    _studioLogosNorm = null;
+    _indianLogosNorm = null;
+    _javStudioLogosNorm = null;
   }
   bool loading = false;
   String error = '';
@@ -655,6 +701,9 @@ class JavCatalogue {
         javStudioLogos = strMap(parsed[8]);
         javStudioLogoBg = strMap(parsed[9]);
       }
+      _studioLogosNorm = null;
+      _indianLogosNorm = null;
+      _javStudioLogosNorm = null;
       final Map<String, JavItem> map = <String, JavItem>{};
       for (final dynamic r in rows) {
         if (r is! List || r.length < 7) continue;
@@ -3247,33 +3296,219 @@ class StarItem {
   }
 }
 
-Future<List<StarItem>> fetchStars() async {
-  final AdultFetchResult r =
-      await adultGet('$adultWorkerUrl/stars', timeoutSec: 20);
-  if (!r.ok) return <StarItem>[];
+/// Parse the Worker /stars body in an isolate (50,277 rows /
+/// ~10.3 MB: jsonDecode on the UI isolate froze the Stars open).
+/// Every Worker row with a real id+name is kept, in feed order:
+/// the old name filter + dedupe-by-name silently dropped ~576
+/// real stars (same-name stars are different people), and the
+/// catalogue-title fallback that replaced a failed feed invented
+/// fake names ("Absolute Obedience", 2,265 of them).
+List<Map<String, dynamic>> _parseStars(String body) {
+  final dynamic j = jsonDecode(body);
+  final List<dynamic> list = j is Map
+      ? (j['stars'] is List ? j['stars'] as List<dynamic> : <dynamic>[])
+      : j is List
+          ? j
+          : <dynamic>[];
+  final List<Map<String, dynamic>> out = <Map<String, dynamic>>[];
+  for (final Map<dynamic, dynamic> e
+      in list.whereType<Map<dynamic, dynamic>>()) {
+    final Map<String, dynamic> m = Map<String, dynamic>.from(e);
+    final String id = '${m['id'] ?? ''}'.trim();
+    final String name = '${m['n'] ?? m['name'] ?? ''}'.trim();
+    if (id.isEmpty || name.isEmpty) continue;
+    if (name.contains('http') || name.contains('@')) continue;
+    out.add(m);
+  }
+  return out;
+}
+
+/// One direct /stars download. This must NOT go through adultGet:
+/// both the native httpText fetch and the Dart adultGet cap the
+/// body at 6 MB, and the live feed is 10,296,041 bytes — the body
+/// arrived truncated, jsonDecode threw, fetchStars returned [],
+/// and the UI filled the grid with 2,265 catalogue-title fakes.
+/// Direct HttpClient with a 24 MB cap + gzip (autoUncompress).
+Future<String> _fetchStarsBody() async {
+  final HttpClient client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 20)
+    ..userAgent = _ua;
   try {
-    final dynamic j = jsonDecode(r.body);
-    final List<dynamic> list =
-        (j is Map ? j['stars'] as List<dynamic>? : null) ?? <dynamic>[];
-    // No fake stars: tag/category phrases and non-names in the
-    // feed are dropped, duplicates merge keeping a real photo.
-    final Map<String, StarItem> byName = <String, StarItem>{};
-    for (final Map<dynamic, dynamic> e
-        in list.whereType<Map<dynamic, dynamic>>()) {
-      final StarItem st = StarItem(Map<String, dynamic>.from(e));
-      if (st.id.isEmpty || !isLikelyActressName(st.name)) continue;
-      final String key = st.name.trim().toLowerCase();
-      final StarItem? old = byName[key];
-      if (old == null ||
-          (old.photo.isEmpty && st.photo.isNotEmpty)) {
-        byName[key] = st;
+    final HttpClientRequest req = await client
+        .getUrl(Uri.parse('$adultWorkerUrl/stars'))
+        .timeout(const Duration(seconds: 30));
+    req.headers.set(HttpHeaders.acceptHeader, 'application/json,*/*');
+    final HttpClientResponse res =
+        await req.close().timeout(const Duration(seconds: 30));
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw HttpException('stars HTTP ${res.statusCode}');
+    }
+    final BytesBuilder bytes = BytesBuilder(copy: false);
+    final Stopwatch watch = Stopwatch()..start();
+    await for (final List<int> chunk
+        in res.timeout(const Duration(seconds: 30))) {
+      bytes.add(chunk);
+      if (bytes.length > 24 * 1024 * 1024) {
+        throw const HttpException('stars body over 24 MB cap');
+      }
+      if (watch.elapsed.inSeconds > 90) {
+        throw const HttpException('stars body too slow');
       }
     }
-    return byName.values.toList();
-  } catch (e) {
-    debugPrint('stars fetch failed: $e');
-    return <StarItem>[];
+    return utf8.decode(bytes.takeBytes());
+  } finally {
+    client.close(force: true);
   }
+}
+
+List<StarItem>? _starsCache;
+Future<List<StarItem>>? _starsInFlight;
+
+/// Worker /stars, session-cached: hub + Stars screen + cast share
+/// one download instead of refetching 10.3 MB per open. A failed
+/// or empty load is NOT cached, so the next open / Retry refetches.
+Future<List<StarItem>> fetchStars() {
+  final List<StarItem>? hit = _starsCache;
+  if (hit != null && hit.isNotEmpty) {
+    return Future<List<StarItem>>.value(hit);
+  }
+  return _starsInFlight ??= () async {
+    try {
+      for (int attempt = 0; attempt < 2; attempt++) {
+        try {
+          final String body = await _fetchStarsBody();
+          final List<Map<String, dynamic>> rows =
+              await compute(_parseStars, body);
+          if (rows.isEmpty) continue;
+          final List<StarItem> stars =
+              rows.map(StarItem.new).toList();
+          _starsCache = stars;
+          return stars;
+        } catch (e) {
+          debugPrint('stars fetch attempt ${attempt + 1} failed: $e');
+        }
+      }
+      return <StarItem>[];
+    } finally {
+      _starsInFlight = null;
+    }
+  }();
+}
+
+// ------------------------------------------------------- exact logos
+// Studio/platform logo bytes. Image.network / SvgPicture.network
+// send the Dart UA and no Referer, so hotlink/UA-guarded logo
+// hosts (blacked.com, upload.wikimedia.org, assets.psmcdn.net…)
+// answered 403 and exact seated logos fell back to letter
+// placeholders (Blacked B / Tushy T / Twistys T / Pure Taboo P)
+// or, for Team Skeet, an invisible black-on-black SVG. Fetch the
+// bytes with a browser UA + the studio's own Referer, fall back
+// to the Worker /img proxy, and only then give up to the letter.
+final Map<String, Uint8List> _logoFetchCache = <String, Uint8List>{};
+final Map<String, Future<Uint8List?>> _logoFetchInFlight =
+    <String, Future<Uint8List?>>{};
+
+bool _looksLikeLogoBytes(Uint8List b, String contentType) {
+  if (b.length < 16) return false;
+  final String head = String.fromCharCodes(
+      b.take(256).where((int c) => c < 128)).toLowerCase();
+  if (head.contains('<svg')) return true;
+  if (head.contains('<!doctype') || head.contains('<html')) {
+    return false;
+  }
+  if (contentType.startsWith('image/')) return true;
+  // PNG / JPEG / GIF / WEBP / ICO magic.
+  return (b[0] == 0x89 && b[1] == 0x50) ||
+      (b[0] == 0xFF && b[1] == 0xD8) ||
+      head.startsWith('gif8') ||
+      head.startsWith('riff') ||
+      (b[0] == 0 && b[1] == 0 && b[2] == 1 && b[3] == 0);
+}
+
+Future<Uint8List?> _fetchLogoOnce(String url, String referer) async {
+  final HttpClient client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 12)
+    ..userAgent = _ua;
+  try {
+    Uri current = Uri.parse(url);
+    String ref = referer;
+    for (int hop = 0; hop <= 5; hop++) {
+      final HttpClientRequest req = await client
+          .getUrl(current)
+          .timeout(const Duration(seconds: 12));
+      req.followRedirects = false;
+      req.headers.set(HttpHeaders.acceptHeader,
+          'image/avif,image/webp,image/png,image/svg+xml,image/*,*/*;q=0.8');
+      if (ref.isNotEmpty) req.headers.set(HttpHeaders.refererHeader, ref);
+      final HttpClientResponse res =
+          await req.close().timeout(const Duration(seconds: 12));
+      final String? location =
+          res.headers.value(HttpHeaders.locationHeader);
+      final bool redirect = res.statusCode == 301 ||
+          res.statusCode == 302 ||
+          res.statusCode == 303 ||
+          res.statusCode == 307 ||
+          res.statusCode == 308;
+      if (redirect && location != null && location.isNotEmpty) {
+        final Uri next = current.resolve(location);
+        await res.drain<void>().timeout(const Duration(seconds: 5),
+            onTimeout: () {});
+        if (next.host != current.host) ref = '';
+        current = next;
+        continue;
+      }
+      if (res.statusCode < 200 || res.statusCode >= 300) return null;
+      final BytesBuilder bytes = BytesBuilder(copy: false);
+      await for (final List<int> chunk
+          in res.timeout(const Duration(seconds: 15))) {
+        bytes.add(chunk);
+        if (bytes.length > 4 * 1024 * 1024) return null;
+      }
+      final Uint8List body = bytes.takeBytes();
+      final String ct =
+          (res.headers.contentType?.mimeType ?? '').toLowerCase();
+      return _looksLikeLogoBytes(body, ct) ? body : null;
+    }
+    return null;
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Exact-logo bytes for [url]; [referer] is the studio site the
+/// logo belongs to (hotlink guards want their own Referer).
+/// Success is session-cached; failure is not, so a later rebuild
+/// retries instead of pinning the letter placeholder forever.
+Future<Uint8List?> fetchLogoBytes(String url, {String referer = ''}) {
+  final String u = url.trim();
+  if (u.isEmpty) return Future<Uint8List?>.value(null);
+  final Uint8List? hit = _logoFetchCache[u];
+  if (hit != null) return Future<Uint8List?>.value(hit);
+  return _logoFetchInFlight[u] ??= () async {
+    try {
+      String own = referer;
+      if (own.isEmpty) {
+        final Uri? parsed = Uri.tryParse(u);
+        if (parsed != null &&
+            (parsed.scheme == 'http' || parsed.scheme == 'https')) {
+          own = parsed.origin;
+        }
+      }
+      Uint8List? body = await _fetchLogoOnce(u, own);
+      body ??= await _fetchLogoOnce(u, '');
+      body ??= await _fetchLogoOnce(
+          '$adultWorkerUrl/img?u=${Uri.encodeComponent(u)}', '');
+      if (body != null) {
+        if (_logoFetchCache.length > 160) _logoFetchCache.clear();
+        _logoFetchCache[u] = body;
+      }
+      return body;
+    } finally {
+      _logoFetchInFlight.remove(u);
+    }
+  }();
 }
 
 // ---------------------------------------------------------- shorts 86

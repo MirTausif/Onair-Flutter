@@ -9,38 +9,71 @@ import 'youtube.dart' show extractYouTubeStreams;
 import 'i18n.dart' show tr;
 
 // ---------------------------------------------------------------- account
-// Shared account state lives here because this lane may only edit
-// home/settings/playlists/main/shell and playlists.dart is already
-// imported by settings (home/shell/main import it too, no cycle:
-// playlists never imports them back).
-//
-// Firebase config nai in this build, so Google sign-in cannot really
-// happen: the login screen says so honestly and only Guest enters.
-// authMode: '' = no choice yet (login screen), 'guest' = entered.
-final authMode = ValueNotifier<String>('');
-final profileName = ValueNotifier<String>('Guest');
+// authMode/profileName/profileEmail live in bridge.dart (the admin
+// gate there must read authMode; this file imports bridge, so the
+// reverse was a cycle). Re-exported so existing imports of
+// playlists.dart keep working unchanged.
+// authMode: '' = no choice yet (login screen), 'guest' = entered
+// as guest, 'google' = signed in with Google (bridge
+// signInWithGoogle). Admin rows need 'google' AND native verified
+// admin — a stale native session behind a guest profile shows none.
+export 'bridge.dart' show authMode, profileEmail, profileName;
 
 Future<void> loadAuthMode() async {
   try {
     final m = await getPref('authMode');
-    authMode.value = m == 'guest' ? 'guest' : '';
+    authMode.value = m == 'guest' || m == 'google' ? m! : '';
     final n = await getPref('profileName');
     if (n != null && n.trim().isNotEmpty) profileName.value = n.trim();
+    final e = await getPref('profileEmail');
+    if (e != null) profileEmail.value = e.trim();
   } catch (_) {
     authMode.value = '';
+    return;
+  }
+  if (authMode.value == 'guest') {
+    // Kill any stale native Firebase/Google session left behind a
+    // guest profile (the screenshot bug: admin rows visible while
+    // the profile said guest). Profile stays plainly guest.
+    profileName.value = 'Guest';
+    profileEmail.value = '';
+    adminVerified.value = false;
+    await nativeSignOut();
+  } else if (authMode.value == 'google') {
+    // Reconcile with the native session before first frame: gone
+    // session downgrades to login, live one refreshes name/email
+    // and the admin verdict (applyChatUserState).
+    await refreshAdminVerified();
+  } else {
+    adminVerified.value = false;
   }
 }
 
 Future<void> chooseGuest() async {
+  // Guest first (admin gate closes this frame), then sign the
+  // native session out so nothing stale survives behind the guest.
   authMode.value = 'guest';
+  profileName.value = 'Guest';
+  profileEmail.value = '';
+  adminVerified.value = false;
   await setPref('authMode', 'guest');
+  await setPref('profileName', 'Guest');
+  await setPref('profileEmail', '');
+  await nativeSignOut();
 }
 
-/// Sign out / switch account: back to the login screen. Local data
-/// (favorites, playlists, My Shows) stays on the phone.
+/// Sign out / switch account: native session out, back to the
+/// login screen. Local data (favorites, playlists, My Shows)
+/// stays on the phone.
 Future<void> signOutToLogin() async {
   authMode.value = '';
+  profileName.value = 'Guest';
+  profileEmail.value = '';
+  adminVerified.value = false;
   await setPref('authMode', '');
+  await setPref('profileName', 'Guest');
+  await setPref('profileEmail', '');
+  await nativeSignOut();
 }
 
 Future<void> saveProfileName(String name) async {

@@ -10,20 +10,173 @@ const _ch = MethodChannel('onair');
 
 final favorites = ValueNotifier<Set<String>>({});
 
-/// Verified-admin state (old app sitesIsAdmin): true only when the
-/// native side confirms a signed-in, email-verified admin account
-/// (Chat.kt isAdmin, same two emails as the Firestore rules).
-/// Guest / signed-out / unverified / no Firebase = false, so every
-/// admin-only row stays hidden for normal users.
-final adminVerified = ValueNotifier<bool>(false);
+/// Account state. Lives in bridge.dart (playlists.dart re-exports
+/// authMode/profileName) because the admin gate below must read it
+/// and playlists already imports bridge — the other way round was a
+/// cycle, which is how admin rows leaked to guests: native Firebase
+/// kept a stale verified-admin session while Dart said guest, and
+/// refreshAdminVerified trusted the native answer alone.
+/// authMode: '' = no choice yet (login screen), 'guest' = entered
+/// as guest (native signed out), 'google' = signed in with Google
+/// through the login/profile flow in this app.
+class _AuthMode extends ValueNotifier<String> {
+  _AuthMode() : super('');
+  @override
+  set value(String v) {
+    super.value = v;
+    // Leaving google mode (guest / sign-out / clear-all / native
+    // session gone) drops admin in the same frame, whoever set it.
+    if (v != 'google') adminVerified.value = false;
+  }
+}
+
+final authMode = _AuthMode();
+final profileName = ValueNotifier<String>('Guest');
+final profileEmail = ValueNotifier<String>('');
+
+/// Verified-admin state (old app sitesIsAdmin): true ONLY when
+/// Dart auth state is google-signed-in AND the native side confirms
+/// a signed-in, email-verified admin account (Chat.kt isAdmin, same
+/// two emails as the Firestore rules). The setter itself enforces
+/// the Dart half, so every writer — refreshAdminVerified, the
+/// chatUser push handled in community.dart, any future caller —
+/// is gated the same way: a stale native admin session can never
+/// turn admin rows on for a guest / signed-out profile.
+class _AdminVerified extends ValueNotifier<bool> {
+  _AdminVerified() : super(false);
+  @override
+  set value(bool v) {
+    super.value = v && authMode.value == 'google';
+  }
+}
+
+final adminVerified = _AdminVerified();
+
+/// Native user state (Chat.kt userState):
+/// {configured, user, admin, email, name, uid}. Null when the
+/// native side cannot answer (old build / channel failure) —
+/// callers then keep admin off and do not downgrade the profile.
+Future<Map?> chatUserState() async {
+  try {
+    return await _ch
+        .invokeMethod<Map>('chatUserState')
+        .timeout(const Duration(seconds: 5));
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Applies one native user-state map to the Dart account state.
+/// A native user while Dart is guest/'' is a stale or Community-only
+/// session: it never promotes the profile and never enables admin
+/// (the setter gate). A google profile whose native session is gone
+/// (signed out in Community, revoked, cleared) is downgraded to the
+/// login screen honestly instead of showing a signed-in profile
+/// with no session behind it — only when Firebase is configured,
+/// so a build without config does not kick the user out.
+void applyChatUserState(Map? s) {
+  if (s == null) {
+    adminVerified.value = false;
+    return;
+  }
+  final bool user = s['user'] == true;
+  if (authMode.value == 'google') {
+    if (!user) {
+      if (s['configured'] == true) {
+        profileName.value = 'Guest';
+        profileEmail.value = '';
+        setPref('profileName', 'Guest');
+        setPref('profileEmail', '');
+        setPref('authMode', '');
+        authMode.value = ''; // also forces adminVerified false
+      } else {
+        adminVerified.value = false;
+      }
+      return;
+    }
+    final String name = '${s['name'] ?? ''}'.trim();
+    final String email = '${s['email'] ?? ''}'.trim();
+    if (name.isNotEmpty && name != profileName.value) {
+      profileName.value = name;
+      setPref('profileName', name);
+    }
+    if (email != profileEmail.value) {
+      profileEmail.value = email;
+      setPref('profileEmail', email);
+    }
+  }
+  adminVerified.value = user && s['admin'] == true;
+}
 
 Future<void> refreshAdminVerified() async {
+  final Map? s = await chatUserState();
+  if (s != null) {
+    applyChatUserState(s);
+    return;
+  }
+  // Old native build without chatUserState: chatAdmin alone, still
+  // through the google gate in the setter.
   try {
     adminVerified.value =
         await _ch.invokeMethod<bool>('chatAdmin') ?? false;
   } catch (_) {
     adminVerified.value = false;
   }
+}
+
+bool _signingIn = false;
+
+/// Real Google sign-in (Chat.kt signIn -> Google picker -> Firebase
+/// credential). The native call replies only when the flow finishes,
+/// with a code Dart maps to localized UI — native error text is
+/// never shown raw (it is Bangla; English mode must stay English).
+/// Returns 'ok' | 'cancelled' | 'not_configured' | 'failed' | 'busy'.
+/// On 'ok' the Dart account becomes google-signed-in (persisted),
+/// profile name/email land, and admin follows the native verdict.
+Future<String> signInWithGoogle() async {
+  if (_signingIn) return 'busy';
+  _signingIn = true;
+  try {
+    final Map? r = await _ch
+        .invokeMethod<Map>('chatSignIn', {'quiet': true})
+        .timeout(const Duration(minutes: 5));
+    if (r == null) return 'failed';
+    final String code = '${r['code'] ?? 'failed'}';
+    if (code != 'ok' || r['user'] != true) {
+      return const {'cancelled', 'not_configured', 'busy'}.contains(code)
+          ? code
+          : 'failed';
+    }
+    final String name = '${r['name'] ?? ''}'.trim();
+    final String email = '${r['email'] ?? ''}'.trim();
+    // authMode first: the admin setter gate reads it.
+    authMode.value = 'google';
+    profileName.value = name.isEmpty ? 'Guest' : name;
+    profileEmail.value = email;
+    await setPref('authMode', 'google');
+    await setPref('profileName', profileName.value);
+    await setPref('profileEmail', email);
+    adminVerified.value = r['admin'] == true;
+    // Re-read once: email-verified/admin can settle a beat after the
+    // credential lands; a stale false here hid admin rows until the
+    // next Settings open.
+    await refreshAdminVerified();
+    return 'ok';
+  } catch (_) {
+    return 'failed';
+  } finally {
+    _signingIn = false;
+  }
+}
+
+/// Signs the native Firebase/Google session out and drops admin.
+/// Guest choice and sign-out both go through here so no stale
+/// native session survives behind a guest profile.
+Future<void> nativeSignOut() async {
+  adminVerified.value = false;
+  try {
+    await _ch.invokeMethod('chatSignOut');
+  } catch (_) {}
 }
 
 /// Firestore sharedSites (guest read, admin write; old app
@@ -75,6 +228,28 @@ void installBridgeHandler() {
   _ch.setMethodCallHandler((call) async {
     if (call.method == 'sharedSitesPush') applySharedSites(call.arguments);
     if (call.method == 'hidesPush') applyHides(call.arguments);
+    if (call.method == 'chatUser') {
+      // Native session changed (sign-in/out, Community included).
+      // Same rules as applyChatUserState: never promotes a guest,
+      // a google profile with no native session downgrades, admin
+      // only through the google gate. chatError is not shown here:
+      // its text is Bangla and the sign-in flow reports codes that
+      // Dart localizes; Community shows its own notice while open.
+      final dynamic a = call.arguments;
+      applyChatUserState(a is Map
+          ? <String, dynamic>{
+              'configured': true,
+              'user': true,
+              'admin': a['admin'] == true,
+              'name': a['name'],
+              'email': a['email'],
+            }
+          : const <String, dynamic>{
+              'configured': true,
+              'user': false,
+              'admin': false,
+            });
+    }
     return null;
   });
 }

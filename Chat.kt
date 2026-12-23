@@ -80,11 +80,39 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
 
     private fun isAdmin(u: FirebaseUser) = u.isEmailVerified && u.email?.lowercase() in admins
 
-    /** For the Flutter admin gate: verified admin only, else false. */
+    /** Google sign-in can really run: Firebase config resources and
+     *  the web client id the ID token is requested for both exist. */
+    private fun configured(): Boolean = hasConfig() &&
+        activity.resources.getIdentifier(
+            "default_web_client_id", "string", activity.packageName) != 0
+
+    /** For the Flutter admin gate: verified admin only, else false.
+     *  No init() error push here: this is polled at startup and a
+     *  config-missing toast on every launch is noise; the sign-in
+     *  flow itself reports not_configured honestly. */
     fun adminVerified(): Boolean {
+        if (!hasConfig()) return false
         init()
+        if (FirebaseApp.getApps(activity).isEmpty()) return false
         val u = auth.currentUser ?: return false
         return isAdmin(u)
+    }
+
+    /** Full native user state for Dart account reconciliation:
+     *  {configured, user, admin, email, name, uid}. Dart decides
+     *  what it means (guest + native user = stale session, admin
+     *  stays off; google + no user = downgrade to login). */
+    fun userState(): Map<String, Any?> {
+        if (hasConfig()) init()
+        val u = if (FirebaseApp.getApps(activity).isEmpty()) null
+            else auth.currentUser
+        return mapOf(
+            "configured" to configured(),
+            "user" to (u != null),
+            "admin" to (u != null && isAdmin(u)),
+            "email" to (u?.email ?: ""),
+            "name" to (u?.let { name(it) } ?: ""),
+            "uid" to (u?.uid ?: ""))
     }
 
     private fun name(u: FirebaseUser) =
@@ -117,7 +145,8 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
     private fun pushUser() {
         val u = auth.currentUser
         invoke("chatUser",
-            u?.let { mapOf("uid" to it.uid, "name" to name(it), "admin" to isAdmin(it)) })
+            u?.let { mapOf("uid" to it.uid, "name" to name(it),
+                "email" to (it.email ?: ""), "admin" to isAdmin(it)) })
     }
 
     private fun ready(): Boolean {
@@ -502,54 +531,106 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
         } catch (e: Exception) { replyError(result, "stats", e.message) }
     }
 
-    fun signIn() {
-        if (!ready()) return
-        // Without default_web_client_id (google-services plugin) the
+    // The Dart sign-in call that is waiting for the picker/Firebase
+    // result. Replied exactly once with {ok, code, ...userState};
+    // code is ok|cancelled|not_configured|failed|busy so Dart can
+    // localize — raw native error text (Bangla) never reaches the
+    // login/profile UI. Community's fire-and-forget call also lands
+    // here; its result is simply ignored there, and quiet=false
+    // keeps the chatError notice it has always shown.
+    private var pendingSignIn: MethodChannel.Result? = null
+    private var pendingQuiet = false
+
+    private fun finishSignIn(code: String) {
+        val r = pendingSignIn ?: return
+        pendingSignIn = null
+        val quiet = pendingQuiet
+        pendingQuiet = false
+        if (!quiet) {
+            // Community notice, unchanged wording; Dart maps the
+            // Bangla text away in English/Japanese mode there.
+            when (code) {
+                "not_configured" ->
+                    error("Login এখন চালু নেই (Firebase config নেই)")
+                "failed" -> error("Login হয়নি")
+            }
+        }
+        reply(r, userState() + mapOf("ok" to (code == "ok"), "code" to code))
+    }
+
+    fun signIn(result: MethodChannel.Result, quiet: Boolean) {
+        if (pendingSignIn != null) {
+            reply(result, userState() +
+                mapOf("ok" to false, "code" to "busy"))
+            return
+        }
+        pendingSignIn = result
+        pendingQuiet = quiet
+        // Without google-services config / default_web_client_id the
         // sign-in returns no ID token and login silently does
-        // nothing; say so instead of opening a dead picker.
-        if (activity.resources.getIdentifier(
-                "default_web_client_id", "string", activity.packageName) == 0) {
-            error("Login এখন চালু নেই (Firebase config নেই)")
+        // nothing; report not_configured instead of a dead picker.
+        if (!configured() || !ready()) {
+            finishSignIn("not_configured")
             return
         }
         val c = google()
         c.signOut().addOnCompleteListener {
             // Sign-out can complete after the activity finished:
             // launching the picker then is a dead/crashing start.
-            if (activity.isFinishing || activity.isDestroyed) return@addOnCompleteListener
+            if (activity.isFinishing || activity.isDestroyed) {
+                finishSignIn("failed")
+                return@addOnCompleteListener
+            }
             try {
                 activity.startActivityForResult(c.signInIntent, REQUEST)
             } catch (e: Exception) {
-                error("Login এখন চালু নেই (Google sign-in পাওয়া যায়নি)")
+                finishSignIn("failed")
             }
         }
     }
 
     fun onResult(data: Intent?) {
-        if (!ready()) return
+        if (!ready()) {
+            finishSignIn("not_configured")
+            return
+        }
         try {
             val token = GoogleSignIn.getSignedInAccountFromIntent(data)
                 .getResult(ApiException::class.java).idToken
             if (token.isNullOrEmpty()) {
-                error("Login হয়নি (Firebase config নেই)")
+                finishSignIn("not_configured")
                 return
             }
             auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null))
-                .addOnSuccessListener { start() }
-                .addOnFailureListener { error("Login হয়নি: ${it.message}") }
+                .addOnSuccessListener {
+                    start()
+                    finishSignIn("ok")
+                }
+                .addOnFailureListener { finishSignIn("failed") }
         } catch (e: ApiException) {
-            if (e.statusCode != 12501) error("Login হয়নি (code ${e.statusCode})")
+            // 12501 = user cancelled the picker: no error anywhere.
+            finishSignIn(if (e.statusCode == 12501) "cancelled" else "failed")
         } catch (e: Exception) {
             // Null/corrupt result intent throws non-Api exceptions.
-            error("Login হয়নি")
+            finishSignIn("failed")
         }
     }
 
     fun signOut() {
-        if (!ready()) return
-        try { auth.signOut() } catch (_: Exception) { }
+        // No ready()/init() here: guest choice and clear-all sign
+        // out even on a build without Firebase config, and must not
+        // push a config-missing error for doing so. A pending
+        // sign-in waiting on the picker is cancelled, not leaked.
+        if (pendingSignIn != null) finishSignIn("cancelled")
+        // Init first when config exists: without it FirebaseApp is
+        // empty at guest-choice time and the persisted session would
+        // survive the sign-out and reappear on the next init.
+        if (hasConfig()) init()
+        if (FirebaseApp.getApps(activity).isNotEmpty()) {
+            try { auth.signOut() } catch (_: Exception) { }
+            pushUser()
+        }
         try { google().signOut() } catch (_: Exception) { }
-        pushUser()
     }
 
     /**

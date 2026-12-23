@@ -209,6 +209,24 @@ bool isDirectStreamUrl(String url) {
       RegExp(r'hls|playlist|index|stream').hasMatch(path)) {
     return true;
   }
+  // Extension-less direct files (old build-91 dlIsDirect + MLBD FSL):
+  // MovieLinkBD's playable file lives on cdn.fnckcdn.com/d/<id> or
+  // fsl-cdn.movielinkbdcdn*.workers.dev/<id> with no media extension.
+  // Treating it as a landing page sent the resolver fetching a
+  // multi-GB file as HTML and the row stayed "download pack only".
+  final host = uri.host.toLowerCase();
+  if ((host == 'cdn.fnckcdn.com' && path.startsWith('/d/')) ||
+      (RegExp(r'^fsl-cdn\.movielinkbdcdn\d*\.workers\.dev$')
+              .hasMatch(host) &&
+          path.length > 1) ||
+      (RegExp(r'(^|\.)pixeldrain\.[a-z]+$').hasMatch(host) &&
+          path.startsWith('/api/file/')) ||
+      RegExp(r'(^|\.)multi2download\.(store|online)$').hasMatch(host) ||
+      (host == 'dlinstant.xyz' && path.endsWith('/dl.php')) ||
+      (RegExp(r'(^|\.)gdxfiles\.[a-z]+$').hasMatch(host) &&
+          path.startsWith('/file/r2/'))) {
+    return true;
+  }
   return false;
 }
 
@@ -2915,13 +2933,24 @@ final RegExp _challengeRe = RegExp(
 /// (retrying a block only burns time); the caller falls back to the
 /// site search pattern or the next source and says why.
 Future<FetchOutcome> fetchTextDetailed(String url,
+    {String referer = '', int attempts = 2}) {
+  // Hard whole-fetch cap (Bungaku Shoujo screenshot): native 15s +
+  // bridge grace + two Dart attempts stacked to over a minute for
+  // ONE page, and resolve chained several such fetches, so
+  // "Checking servers..." never ended. 20s worst, honest timeout.
+  return _fetchTextDetailedInner(url, referer: referer, attempts: attempts)
+      .timeout(const Duration(seconds: 20),
+          onTimeout: () => const FetchOutcome(null, 'timeout', 0));
+}
+
+Future<FetchOutcome> _fetchTextDetailedInner(String url,
     {String referer = '', int attempts = 2}) async {
   // Native fetch first (old AN.tubeText): WebView cookies/UA pass
   // Cloudflare/age gates Dart HttpClient cannot, and Verify in the
   // browser finally feeds the resolver. Dart loop below is the
   // fallback when native is absent or transport-fails; a native
   // HTTP answer (even 403/challenge) is authoritative, no re-ask.
-  final native = await nativeHttpText(url, referer: referer, timeoutSec: 15);
+  final native = await nativeHttpText(url, referer: referer, timeoutSec: 8);
   if (native != null) {
     final status = (native['status'] as num).toInt();
     final text = '${native['body'] ?? ''}';
@@ -2957,14 +2986,14 @@ Future<FetchOutcome> fetchTextDetailed(String url,
         return const FetchOutcome(null, 'badUrl', 0);
       }
       final req = await client.getUrl(uri)
-          .timeout(const Duration(seconds: 8));
+          .timeout(const Duration(seconds: 6));
       req.headers.set(HttpHeaders.userAgentHeader, _ua);
       req.headers.set(HttpHeaders.acceptHeader,
           'text/html,application/xhtml+xml,application/json');
       if (referer.isNotEmpty) {
         req.headers.set(HttpHeaders.refererHeader, referer);
       }
-      final res = await req.close().timeout(const Duration(seconds: 10));
+      final res = await req.close().timeout(const Duration(seconds: 8));
       final status = res.statusCode;
       if (status == 404 || status == 410) {
         await res.drain<void>().timeout(const Duration(seconds: 3),
@@ -2988,11 +3017,11 @@ Future<FetchOutcome> fetchTextDetailed(String url,
       var bytes = 0;
       var tooLarge = false;
       // Idle timeout alone let a slow-drip body run forever under the
-      // byte cap; the whole body must land inside 15 s.
+      // byte cap; the whole body must land inside 10 s.
       await for (final chunk in res
           .transform(const Utf8Decoder(allowMalformed: true))
-          .timeout(const Duration(seconds: 12))) {
-        if (bodyWatch.elapsed > const Duration(seconds: 15)) {
+          .timeout(const Duration(seconds: 8))) {
+        if (bodyWatch.elapsed > const Duration(seconds: 10)) {
           throw TimeoutException('body deadline');
         }
         bytes += chunk.length;
@@ -3418,7 +3447,7 @@ Future<({String html, String direct})> _fetchEmbedPage(
   // Native first (cookies/UA/referer like the old tubeTextFastRef):
   // embed hosts gate on all three, Dart alone got 403/challenge.
   final native =
-      await nativeHttpText(url, referer: referer, timeoutSec: 12);
+      await nativeHttpText(url, referer: referer, timeoutSec: 8);
   if (native != null) {
     final status = (native['status'] as num).toInt();
     final body = '${native['body'] ?? ''}';
@@ -3579,7 +3608,10 @@ Future<List<StreamOption>> resolveLandingOptions(
   final jobs = <Future<String?>>[
     for (final o in options)
       if (o.isLanding && ++landingSeen <= 8)
+        // One hung embed host must not hold every other server:
+        // 16s cap, that row drops and auto-next plays the rest.
         _resolveEmbedUrl(o.url, o.referer)
+            .timeout(const Duration(seconds: 16), onTimeout: () => null)
       else
         Future<String?>.value(null)
   ];
@@ -3607,6 +3639,38 @@ Future<List<StreamOption>> resolveLandingOptions(
   // Order preserved: a manually chosen server stays first in the
   // player queue; resolveSourceDetailed sorts its merged list itself.
   return out;
+}
+
+/// MovieLinkBD download-anchor decode (old build-91 mlDec): the real
+/// /file/<id> path is XOR-obfuscated in data-dl (base64) with an LCG
+/// seeded by data-ds (hex) advanced data-dr rounds. Flutter never
+/// decoded it, so MLBD rows showed only a generic "download pack"
+/// (or nothing) and Play Now had no file to stream.
+String mlDec(String data, String seedHex, String rounds) {
+  try {
+    var n = int.parse(seedHex, radix: 16) & 0xFFFFFFFF;
+    final r = int.tryParse(rounds) ?? 0;
+    for (var i = 0; i < r; i++) {
+      n = (n * 1103515245 + 12345) & 0xFFFFFFFF;
+    }
+    final bytes = base64Decode(data);
+    final out = StringBuffer();
+    for (final b in bytes) {
+      n = (n * 1103515245 + 12345) & 0xFFFFFFFF;
+      out.writeCharCode(b ^ ((n >> 16) & 255));
+    }
+    return out.toString();
+  } catch (_) {
+    return '';
+  }
+}
+
+/// One HTML attribute value from a tag's attribute string.
+String _attrOf(String attrs, String name) {
+  final m = RegExp('$name\\s*=\\s*["\']([^"\']*)["\']',
+          caseSensitive: false)
+      .firstMatch(attrs);
+  return m?.group(1)?.trim() ?? '';
 }
 
 /// Extracts direct streams, embeds and download links from a title page.
@@ -3838,23 +3902,108 @@ List<StreamOption> extractOptions(String html, ShowSource s,
       .allMatches(text)) {
     add('${s.siteName} server', m.group(0)!);
   }
-  // Download-section links (MoviBD rule: no Watch Online -> these;
-  // Cinedoze/Ullu/KatDrama quality links live behind /links/ anchors
-  // whose label is often just "1080p").
-  final dlHostRe = RegExp(
-      r'download|hubcloud|vcloud|filebee|gdtot|vikingfile|gdflix|filepress|kdlinks|drive\.google|mega\.nz|mediafire|pixeldrain|gofile|1fichier|rapidgator|nitroflare|uploady|usersdrive|indishare|/links/',
-      caseSensitive: false);
+  // Extension-less direct files named in the page (MLBD FSL CDN,
+  // pixeldrain api): playable streams, not download packs.
   for (final m in RegExp(
-          r'''<a[^>]+href=["']([^"']+)["'][^>]*>(.*?)</a>''',
+          r'''https?://(?:cdn\.fnckcdn\.com/d/[A-Za-z0-9_.\-]+|fsl-cdn\.movielinkbdcdn\d*\.workers\.dev/[^\s"'<>]+|pixeldrain\.[a-z]+/api/file/[A-Za-z0-9_-]+)''',
+          caseSensitive: false)
+      .allMatches(text)) {
+    add('${s.siteName} stream', m.group(0)!);
+  }
+  // Anchors: download-section links (MoviBD rule: no Watch Online ->
+  // these; Cinedoze/Ullu/KatDrama quality links live behind /links/
+  // anchors whose label is often just "1080p"), MovieLinkBD encoded
+  // data-dl /file/ links + FSL buttons, and Watch/Server buttons
+  // pointing at an embed/host page (landing-resolved later). A
+  // download-host anchor stays a download row for Downloads, and
+  // resolveDownloadOptions additionally extracts its direct file
+  // as a stream (hubcloud/FSL/etc.), so Play Now plays it.
+  final dlHostRe = RegExp(
+      r'download|hubcloud|vcloud|vegacloud|vegadrive|hubdrive|fastdl|filebee|gdtot|vikingfile|gdflix|gdxfiles|filepress|kdlinks|savelinks|gamerxyt|multicloudlinks|multi2download|dlinstant|drive\.google|mega\.nz|mediafire|pixeldrain|gofile|1fichier|rapidgator|nitroflare|uploady|usersdrive|indishare|/links/',
+      caseSensitive: false);
+  final watchLabelRe = RegExp(
+      r'watch\s*(online|now)|play\s*now|stream\s*now|server\s*\d',
+      caseSensitive: false);
+  for (final m in RegExp(r'<a([^>]*)>(.*?)</a>',
           caseSensitive: false, dotAll: true)
       .allMatches(text)) {
-    final href = m.group(1)!;
-    final label = m.group(2)!.replaceAll(RegExp(r'<[^>]+>'), ' ').trim();
+    final attrs = m.group(1)!;
+    final href = _attrOf(attrs, 'href');
+    final label = m
+        .group(2)!
+        .replaceAll(RegExp(r'<[^>]+>'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    // MovieLinkBD encoded download anchor: decode to /file/<id>.
+    final dataDl = _attrOf(attrs, 'data-dl');
+    if (dataDl.isNotEmpty && s.site == 'movielinkbd') {
+      final file =
+          mlDec(dataDl, _attrOf(attrs, 'data-ds'), _attrOf(attrs, 'data-dr'));
+      if (file.startsWith('/file/')) {
+        final q = _qualityIn(label);
+        add(
+            label.isNotEmpty
+                ? label
+                : '${q > 0 ? '${q}p ' : ''}Download · ${s.siteName}',
+            '${s.origin}$file',
+            download: true);
+        continue;
+      }
+    }
+    if (href.isEmpty || href.startsWith('#')) continue;
+    final dataHost = _attrOf(attrs, 'data-host').toLowerCase();
+    final dataBtn = _attrOf(attrs, 'data-btn').toLowerCase();
     final hay = '$href $label'.toLowerCase();
+    // MLBD FSL button: href is the direct CDN file (stream it) or
+    // another /file/ hop (download row the resolver follows).
+    if (dataHost == 'fsl' || dataBtn.contains('fsl')) {
+      final q = _qualityIn(label);
+      // Direct CDN file streams now; any other FSL href (/file/
+      // hop, hubcloud page) is a download row whose host chain
+      // resolveDownloadOptions follows to the file.
+      final absHref = href.startsWith('/') ? '${s.origin}$href' : href;
+      add('${q > 0 ? '${q}p ' : ''}${s.siteName} FSL', href,
+          download: !isDirectStreamUrl(absHref));
+      continue;
+    }
+    // MLBD /file/<id> anchor (plain-href form of the encoded one).
+    final filePath = RegExp(
+            r'^(?:(?:https?:)?//[^/]*movielinkbd\.(?:cx|de|com|one|tv|work|shop))?(/file/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)',
+            caseSensitive: false)
+        .firstMatch(href);
+    if (filePath != null && s.site == 'movielinkbd') {
+      final q = _qualityIn(label);
+      add(
+          label.isNotEmpty && _qualityIn(label) > 0
+              ? label
+              : '${q > 0 ? '${q}p ' : ''}Download · ${s.siteName}',
+          '${s.origin}${filePath.group(1)}',
+          download: true);
+      continue;
+    }
     if (dlHostRe.hasMatch(hay)) {
       final q = _qualityIn(hay);
       add('${q > 0 ? '${q}p ' : ''}Download · ${s.siteName}', href,
           download: true);
+      continue;
+    }
+    // Watch Online / Server N button to an embed or host page:
+    // a real server row (landing resolution extracts its file).
+    // Same-site navigation labelled "watch" is not a server.
+    if (watchLabelRe.hasMatch(label)) {
+      final abs = href.startsWith('//')
+          ? 'https:$href'
+          : href.startsWith('/')
+              ? '${s.origin}$href'
+              : href;
+      final host = Uri.tryParse(abs)?.host ?? '';
+      final ownHost = Uri.tryParse(s.origin)?.host ?? '';
+      final path = Uri.tryParse(abs)?.path ?? '';
+      if (abs.startsWith('http') &&
+          (host != ownHost ||
+              RegExp(r'^/(p|e|embed|player|watch)/').hasMatch(path))) {
+        add(label, abs);
+      }
     }
   }
   return sortOptions(out);
@@ -3898,6 +4047,278 @@ int discoveredEpisodeTotal(String html, ShowSource s, {int season = 0}) {
   }
   return best;
 }
+
+
+/// ------------------------------------------------------------------
+/// Download-pack / download-host -> direct playable file.
+///
+/// Old build-91 never left a MovieLinkBD title on "download pack":
+/// mlResolve followed /file/<id> (racing MLBD mirrors) to the FSL
+/// button and streamed cdn.fnckcdn.com/d/<id>; hubResolve followed
+/// hubcloud -> gamerxyt "generate direct" -> FSL/10Gbps/pixeldrain
+/// server buttons to the actual file. Flutter only listed the pack
+/// anchor as a download row, so Play Now had nothing to play
+/// (Tamilselvanum screenshot). This is that port, bounded: depth 3,
+/// parallel mirror/server races, per-chain timeout in the caller,
+/// archive (.zip/.rar/.7z) never streamed, positive-only cache.
+/// ------------------------------------------------------------------
+
+final Map<String, (DateTime, String)> _dlResolveCache = {};
+
+final RegExp _archiveRe =
+    RegExp(r'\.(zip|rar|7z|apk|iso)([?#]|$)', caseSensitive: false);
+
+final RegExp _dlHostUrlRe = RegExp(
+    r'(hubcloud|vcloud|vegacloud|vegadrive|hubdrive|fastdl|filebee|'
+    r'gdtot|gdflix|gdxfiles|filepress|kdlinks|savelinks|gamerxyt|'
+    r'multicloudlinks|multi2download|dlinstant|pixeldrain|gofile|'
+    r'mediafire|movibdlink|reqinstant|gdlink|messycloud|vikingfile)\.',
+    caseSensitive: false);
+
+/// Direct playable form of a download URL, or null: media/FSL-CDN/
+/// pixeldrain-api files stream as-is; pixeldrain /u/<id> maps to
+/// its api/file form (old dlFinalUrl).
+String? _dlDirectUrl(String url) {
+  final u = url.trim();
+  if (_archiveRe.hasMatch(u)) return null;
+  final pixel =
+      RegExp(r'pixeldrain\.[a-z]+/(?:u|api/file)/([A-Za-z0-9_-]+)',
+              caseSensitive: false)
+          .firstMatch(u);
+  if (pixel != null) {
+    return 'https://pixeldrain.com/api/file/${pixel.group(1)}';
+  }
+  return isDirectStreamUrl(u) ? u : null;
+}
+
+typedef _Anchor = ({String href, String label, String attrs});
+
+List<_Anchor> _anchorsIn(String html, String baseUrl) {
+  final out = <_Anchor>[];
+  final text = html.replaceAll(r'\/', '/').replaceAll('&amp;', '&');
+  for (final m in RegExp(r'<a([^>]*)>(.*?)</a>',
+          caseSensitive: false, dotAll: true)
+      .allMatches(text)) {
+    final attrs = m.group(1)!;
+    var href = _attrOf(attrs, 'href');
+    // MLBD encoded anchor inside a host/file page too.
+    final dataDl = _attrOf(attrs, 'data-dl');
+    if (dataDl.isNotEmpty) {
+      final file =
+          mlDec(dataDl, _attrOf(attrs, 'data-ds'), _attrOf(attrs, 'data-dr'));
+      if (file.startsWith('/file/')) href = file;
+    }
+    if (href.isEmpty || href.startsWith('#')) continue;
+    if (href.startsWith('//')) href = 'https:$href';
+    if (!href.startsWith('http')) {
+      final base = Uri.tryParse(baseUrl);
+      if (base == null) continue;
+      href = base.resolve(href).toString();
+    }
+    if (!href.startsWith('http')) continue;
+    final label = m
+        .group(2)!
+        .replaceAll(RegExp(r'<[^>]+>'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    out.add((href: href, label: label, attrs: attrs));
+    if (out.length >= 120) break;
+  }
+  return out;
+}
+
+/// First non-null of [jobs] (parallel race, old spdRace): a slow
+/// mirror/server must not hold a working one behind it.
+Future<String?> _firstDirect(List<Future<String?>> jobs) {
+  if (jobs.isEmpty) return Future<String?>.value(null);
+  final done = Completer<String?>();
+  var left = jobs.length;
+  for (final j in jobs) {
+    j.then((v) {
+      if (v != null && v.isNotEmpty && !done.isCompleted) {
+        done.complete(v);
+      } else if (--left == 0 && !done.isCompleted) {
+        done.complete(null);
+      }
+    }, onError: (_) {
+      if (--left == 0 && !done.isCompleted) done.complete(null);
+    });
+  }
+  return done.future;
+}
+
+/// Follow one download-pack/host URL to its direct playable file.
+/// MLBD /file/ pages race the known mirrors (page origin, catalogue
+/// origin, f8vqrr.movielinkbd.de — old mlResolve0) and take the
+/// first page carrying an FSL button / CDN file; hubcloud-style
+/// pages follow gamerxyt/FSL/10Gbps/pixeldrain/direct buttons and
+/// known download-host mirrors, depth-bounded and loop-guarded.
+Future<String?> _resolveDownloadUrl(String url, String referer,
+    {int depth = 0, Set<String>? seen}) async {
+  final direct = _dlDirectUrl(url);
+  if (direct != null) return direct;
+  if (depth > 3 || _archiveRe.hasMatch(url)) return null;
+  final visited = seen ?? <String>{};
+  if (!visited.add(url) || visited.length > 10) return null;
+  final hit = _dlResolveCache[url];
+  if (hit != null &&
+      DateTime.now().difference(hit.$1) < const Duration(minutes: 10)) {
+    return hit.$2;
+  }
+
+  Future<String?> fromHtml(String html, String pageUrl) async {
+    final title =
+        RegExp(r'<title>([^<]*)</title>', caseSensitive: false)
+                .firstMatch(html)
+                ?.group(1) ??
+            '';
+    if (RegExp(r'\.(zip|rar|7z)\b', caseSensitive: false).hasMatch(title)) {
+      return null; // archive pack, never a stream
+    }
+    final inPage = extractDirectStream(html, pageUrl);
+    if (inPage != null && _dlDirectUrl(inPage) != null) return inPage;
+    // Bare FSL-CDN / pixeldrain-api URLs in the page text.
+    final bare = RegExp(
+            r"https?://(?:cdn\.fnckcdn\.com/d/[A-Za-z0-9_.\-]+|fsl-cdn\.movielinkbdcdn\d*\.workers\.dev/[^\s<>]+|pixeldrain\.[a-z]+/api/file/[A-Za-z0-9_-]+)",
+            caseSensitive: false)
+        .firstMatch(html.replaceAll(r'\/', '/'));
+    if (bare != null) {
+      return bare.group(0)!.replaceAll(RegExp(r'''["']+$'''), '');
+    }
+    final anchors = _anchorsIn(html, pageUrl);
+    int score(_Anchor a) {
+      final label = a.label.toLowerCase();
+      final host = Uri.tryParse(a.href)?.host.toLowerCase() ?? '';
+      if (_archiveRe.hasMatch(a.href) ||
+          RegExp(r'\b(zip|rar|7z)\b').hasMatch(label)) {
+        return 99;
+      }
+      if (_attrOf(a.attrs, 'data-host').toLowerCase() == 'fsl' ||
+          _attrOf(a.attrs, 'data-btn').toLowerCase().contains('fsl')) {
+        return 0;
+      }
+      if (RegExp(r'\bfsl\b').hasMatch(label)) return 1;
+      if (label.contains('generate') && label.contains('direct')) return 2;
+      if (RegExp(r'10\s*gbps|instant\s*dl|fast\s*cloud|direct\s*download|'
+              r'download\s*now|download\s*file')
+          .hasMatch(label)) {
+        return 3;
+      }
+      if (_dlDirectUrl(a.href) != null) return 4;
+      if (host.contains('pixeldrain')) return 5;
+      if (_dlHostUrlRe.hasMatch(host)) return 6;
+      if (RegExp(r'^/file/').hasMatch(Uri.tryParse(a.href)?.path ?? '')) {
+        return 7;
+      }
+      if (label.contains('download') &&
+          !RegExp(r'login|signin|register|vip|apk|telegram|winexch|tinyurl')
+              .hasMatch('${a.href} $label')) {
+        return 8;
+      }
+      return 99;
+    }
+
+    final ranked = anchors.where((a) => score(a) < 99).toList()
+      ..sort((a, b) => score(a).compareTo(score(b)));
+    final tries = <_Anchor>[];
+    final triedUrls = <String>{};
+    for (final a in ranked) {
+      if (triedUrls.add(a.href)) tries.add(a);
+      if (tries.length >= 3) break;
+    }
+    if (tries.isEmpty) return null;
+    return _firstDirect([
+      for (final a in tries)
+        _resolveDownloadUrl(a.href, pageUrl,
+            depth: depth + 1, seen: {...visited}),
+    ]);
+  }
+
+  String? result;
+  final uri = Uri.tryParse(url);
+  final isMlbdFile = uri != null &&
+      uri.path.startsWith('/file/') &&
+      RegExp(r'(^|\.)movielinkbd\.(cx|de|com|one|tv|work|shop)$')
+          .hasMatch(uri.host.toLowerCase());
+  if (isMlbdFile) {
+    // Race mirrors: one MLBD host being blocked/slow must not kill
+    // a title the other mirror serves (old mlResolve0 + mlSearch).
+    final origins = <String>{
+      uri.origin,
+      showSites['movielinkbd']!.origin,
+      'https://f8vqrr.movielinkbd.de',
+    };
+    result = await _firstDirect([
+      for (final origin in origins)
+        () async {
+          final pageUrl = '$origin${uri.path}';
+          final out = await fetchTextDetailed(pageUrl,
+                  referer: referer, attempts: 1)
+              .timeout(const Duration(seconds: 11),
+                  onTimeout: () => const FetchOutcome(null, 'timeout', 0));
+          if (!out.ok) return null;
+          return fromHtml(out.text!, pageUrl);
+        }(),
+    ]);
+  } else {
+    final out = await fetchTextDetailed(url, referer: referer, attempts: 1)
+        .timeout(const Duration(seconds: 11),
+            onTimeout: () => const FetchOutcome(null, 'timeout', 0));
+    if (out.ok) result = await fromHtml(out.text!, url);
+  }
+  if (result != null && _dlDirectUrl(result) != null) {
+    if (_dlResolveCache.length >= 60) {
+      _dlResolveCache.remove(_dlResolveCache.keys.first);
+    }
+    _dlResolveCache[url] = (DateTime.now(), result);
+    return result;
+  }
+  return null;
+}
+
+/// Extract playable streams from download-pack/host options (top 4
+/// distinct qualities, parallel, each chain capped). The download
+/// rows themselves stay for Downloads; these stream rows are what
+/// Play Now / the mini player play. Quality comes from the pack
+/// label (1080p pack -> 1080p stream), never invented.
+Future<List<StreamOption>> resolveDownloadOptions(
+    List<StreamOption> options, ShowSource s) async {
+  final packs = <StreamOption>[];
+  final perQuality = <int, int>{};
+  for (final o in sortOptions(options)) {
+    if (!o.isDownload) continue;
+    // Up to 2 servers per quality: a dead 1080p host must not
+    // crowd out its same-quality backup.
+    if ((perQuality[o.quality] ?? 0) >= 2) continue;
+    perQuality[o.quality] = (perQuality[o.quality] ?? 0) + 1;
+    packs.add(o);
+    if (packs.length >= 4) break;
+  }
+  if (packs.isEmpty) return const [];
+  final resolved = await Future.wait([
+    for (final o in packs)
+      _resolveDownloadUrl(o.url, o.referer.isNotEmpty ? o.referer : s.pageUrl)
+          .timeout(const Duration(seconds: 14), onTimeout: () => null)
+          .catchError((Object _) => null),
+  ]);
+  final out = <StreamOption>[];
+  final seenUrls = <String>{};
+  for (var i = 0; i < packs.length; i++) {
+    final direct = resolved[i];
+    if (direct == null || !seenUrls.add(direct)) continue;
+    final q = packs[i].quality > 0 ? packs[i].quality : _qualityIn(direct);
+    out.add(StreamOption(
+        label: '${q > 0 ? '${q}p ' : ''}${s.siteName} stream',
+        url: direct,
+        quality: q,
+        server: s.siteName,
+        referer: packs[i].referer.isNotEmpty ? packs[i].referer : s.pageUrl,
+        episode: packs[i].episode,
+        season: packs[i].season));
+  }
+  return sortOptions(out);
+}
+
 
 /// Resolve outcome with an honest note (parts 14/16/20/27): the UI
 /// shows [note] when no stream was found or a fallback was used,
@@ -4026,8 +4447,89 @@ Future<FetchOutcome> _fetchPage(String url, String referer,
 /// old site search pattern for an exact-title page. MoviBD prefers
 /// download-section links. No dead source is invented: every option
 /// is a catalogue spec link or a link extracted from a fetched page.
+/// Old mlCatDownloads Worker route: catalogue download list for a
+/// MovieLinkBD title ({downloads:[{file,label/quality,episode,
+/// season}]}), file = /file/<id> or a direct FSL CDN URL. Bounded
+/// 5s, exact episode/season filter like the old code; empty on any
+/// failure (the page/mirror/search chain already ran).
+Future<List<StreamOption>> _mlbdWorkerDownloads(ShowSource s,
+    {int episode = 1, int season = 0}) async {
+  try {
+    final url = 'https://onair-sport-live.tausif01729.workers.dev/mlbd'
+        '?q=${Uri.encodeQueryComponent(s.title)}'
+        '&year=${Uri.encodeQueryComponent(s.year)}'
+        '&season=${season > 0 ? season : s.season}';
+    final out = await fetchTextDetailed(url, attempts: 1)
+        .timeout(const Duration(seconds: 5),
+            onTimeout: () => const FetchOutcome(null, 'timeout', 0));
+    if (!out.ok) return const [];
+    final j = jsonDecode(out.text!);
+    if (j is! Map || j['downloads'] is! List) return const [];
+    final rows = (j['downloads'] as List).whereType<Map>().toList();
+    final anyEpisode =
+        rows.any((e) => RegExp(r'\d').hasMatch('${e['episode'] ?? ''}'));
+    final result = <StreamOption>[];
+    for (final e in rows) {
+      final file = '${e['file'] ?? ''}'.trim();
+      final isFile = file.startsWith('/file/');
+      if (!isFile && _dlDirectUrl(file) == null) continue;
+      final rowSeason = int.tryParse('${e['season'] ?? ''}') ?? 0;
+      final wantSeason = season > 0 ? season : s.season;
+      if (rowSeason > 0 && wantSeason > 0 && rowSeason != wantSeason) {
+        continue;
+      }
+      if (s.type != 'movie') {
+        final m = RegExp(r'^(\d+)\s*(?:[-\u2013]\s*(\d+))?$')
+            .firstMatch('${e['episode'] ?? ''}'.trim());
+        if (m != null) {
+          final from = int.tryParse(m.group(1)!) ?? 0;
+          final to = int.tryParse(m.group(2) ?? '') ??
+              (int.tryParse('${e['episodeTo'] ?? ''}') ?? from);
+          if (episode < from || episode > to) continue;
+        } else if (anyEpisode) {
+          continue;
+        }
+      }
+      final label = '${e['quality'] ?? e['label'] ?? ''}'.trim();
+      final q = _qualityIn(label);
+      result.add(StreamOption(
+          label:
+              '${q > 0 ? '${q}p ' : ''}Download \u00b7 MovieLinkBD',
+          url: isFile ? '${s.origin}$file' : file,
+          quality: q,
+          server: 'MovieLinkBD',
+          referer: s.pageUrl,
+          isDownload: true,
+          episode: s.type == 'movie' ? 0 : episode,
+          season: wantSeason));
+      if (result.length >= 8) break;
+    }
+    return sortOptions(result);
+  } catch (_) {
+    return const [];
+  }
+}
+
 Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
+    {int episode = 1, int season = 0, bool allowSearchFallback = true}) {
+  // Backstop cap: internal stage deadlines below normally finish
+  // far sooner with whatever was found; this only stops a chain
+  // of slow fetches stranding "Checking servers..." forever
+  // (Bungaku Shoujo screenshot). Honest timeout, UI auto-nexts.
+  return _resolveSourceDetailedInner(s,
+          episode: episode,
+          season: season,
+          allowSearchFallback: allowSearchFallback)
+      .timeout(const Duration(seconds: 35),
+          onTimeout: () => ResolveOutcome(const [],
+              note: fetchErrorNote('timeout', s.siteName),
+              episodeTotal: episodeCount(s, season: season)));
+}
+
+Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
     {int episode = 1, int season = 0, bool allowSearchFallback = true}) async {
+  final watch = Stopwatch()..start();
+  bool within(int sec) => watch.elapsed < Duration(seconds: sec);
   final effSeason = season > 0 ? season : s.season;
   var spec = specOptions(s, episode: episode, season: effSeason);
   // Catalogue spec servers are often embed pages, not files (Rtally
@@ -4058,6 +4560,14 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
         note: tr('Ep {ep} is not on {name} per the catalogue.').replaceAll('{ep}', '$episode').replaceAll('{name}', s.siteName),
         episodeTotal: episodeCount(s, season: effSeason));
   }
+  // Catalogue pack rows (KatDrama kdlinks, Cinedoze /links/,
+  // ToonWorld): start extracting their direct file now, in
+  // parallel with the title-page fetch, instead of after it.
+  final specDlFuture =
+      spec.any((o) => o.isDownload) && !spec.any((o) => !o.isDownload)
+          ? resolveDownloadOptions(spec, s)
+              .catchError((Object _) => const <StreamOption>[])
+          : null;
   var pageUrl = s.pageUrl;
   var outcome = await _fetchPage(pageUrl, '${s.origin}/');
   var usedSearchFallback = false;
@@ -4106,7 +4616,9 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
       }
       if (epRoute != null) {
         final epUrl = '${s.origin}${epRoute.group(1)}';
-        final epOutcome = await _fetchPage(epUrl, pageUrl, attempts: 1);
+        final epOutcome = await _fetchPage(epUrl, pageUrl, attempts: 1)
+            .timeout(const Duration(seconds: 10),
+                onTimeout: () => const FetchOutcome(null, 'timeout', 0));
         if (epOutcome.ok) {
           found = extractOptions(epOutcome.text!, s,
               episode: episode, season: effSeason);
@@ -4115,7 +4627,40 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
       }
     }
   }
+  // MovieLinkBD mirror + Worker downloads (old mlSearch mirror
+  // f8vqrr.movielinkbd.de, mlCatDownloads Worker route): the
+  // catalogue host being blocked/empty must not dead-end a title
+  // the mirror or the Worker's download list serves.
+  if (s.site == 'movielinkbd' && found.isEmpty && within(14)) {
+    final pageUri = Uri.tryParse(pageUrl);
+    if (pageUri != null && pageUri.host != 'f8vqrr.movielinkbd.de') {
+      final mirrorUrl =
+          'https://f8vqrr.movielinkbd.de${pageUri.path}${pageUri.hasQuery ? '?${pageUri.query}' : ''}';
+      final mirror = await _fetchPage(mirrorUrl, '${s.origin}/', attempts: 1)
+          .timeout(const Duration(seconds: 10),
+              onTimeout: () => const FetchOutcome(null, 'timeout', 0));
+      if (mirror.ok) {
+        final mirrorFound = extractOptions(mirror.text!, s,
+            episode: episode, season: effSeason);
+        if (mirrorFound.isNotEmpty) {
+          found = mirrorFound;
+          outcome = mirror;
+          pageUrl = mirrorUrl;
+          discovered =
+              discoveredEpisodeTotal(mirror.text!, s, season: effSeason);
+        }
+      }
+    }
+  }
+  if (s.site == 'movielinkbd' && found.isEmpty && within(14)) {
+    final workerFound = await _mlbdWorkerDownloads(s,
+        episode: episode, season: effSeason);
+    if (workerFound.isNotEmpty) found = workerFound;
+  }
   if (found.isEmpty &&
+      // Search detour only inside the time budget; a search-only
+      // source's exact-title follow is essential and always runs.
+      (within(14) || isSearchPage) &&
       // A search-only source's exact-title follow is the source
       // itself, not an optional detour: auto-next passes
       // allowSearchFallback:false and must still reach MLSBD/Deepto
@@ -4137,7 +4682,9 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
       if (isSearchPage && outcome.ok) {
         final link = exactTitleLink(outcome.text!, s);
         if (link != null) {
-          final retry = await _fetchPage(link, pageUrl, attempts: 1);
+          final retry = await _fetchPage(link, pageUrl, attempts: 1)
+              .timeout(const Duration(seconds: 12),
+                  onTimeout: () => const FetchOutcome(null, 'timeout', 0));
           if (retry.ok) {
             final retryFound = extractOptions(retry.text!, s,
                 episode: episode, season: effSeason);
@@ -4152,11 +4699,17 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
         }
       } else if (searchUrl != pageUrl) {
         final searchOutcome =
-            await _fetchPage(searchUrl, '${s.origin}/', attempts: 1);
+            await _fetchPage(searchUrl, '${s.origin}/', attempts: 1)
+                .timeout(const Duration(seconds: 8),
+                    onTimeout: () =>
+                        const FetchOutcome(null, 'timeout', 0));
         if (searchOutcome.ok) {
           final link = exactTitleLink(searchOutcome.text!, s);
           if (link != null) {
-            final retry = await _fetchPage(link, searchUrl, attempts: 1);
+            final retry = await _fetchPage(link, searchUrl, attempts: 1)
+                .timeout(const Duration(seconds: 8),
+                    onTimeout: () =>
+                        const FetchOutcome(null, 'timeout', 0));
             if (retry.ok) {
               final retryFound = extractOptions(retry.text!, s,
                   episode: episode, season: effSeason);
@@ -4174,14 +4727,65 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
     }
   }
   // Title-page iframe/watch rows are landing pages too: resolve to
-  // the actual file or drop, same as catalogue embeds above.
-  final foundResolved = await resolveLandingOptions(found);
+  // the actual file or drop, same as catalogue embeds above. Past
+  // the budget, direct rows still show; landing rows drop rather
+  // than holding the whole server list hostage.
+  final foundResolved = within(20)
+      ? await resolveLandingOptions(found)
+      : found.where((o) => o.isDownload || o.isDirect).toList();
   if (foundResolved.length < found.length) droppedLanding = true;
   final seenUrls = <String>{};
-  final merged = sortOptions([
+  var merged = sortOptions([
     for (final o in [...spec, ...foundResolved])
       if (seenUrls.add(o.url)) o,
   ]);
+  // Download pack/host -> direct stream (MLBD FSL, hubcloud, ...):
+  // always for MovieLinkBD (its file IS the primary stream, old
+  // mlRace), and for any site left with no watch stream. Site up
+  // => video must come; "download pack only" is the last resort,
+  // not the answer while a host page holds a playable file.
+  final hadStream = merged.any((o) => !o.isDownload);
+  var usedDownloadHost = false;
+  if (within(24) &&
+      merged.any((o) => o.isDownload) &&
+      (!hadStream || s.site == 'movielinkbd')) {
+    final remaining = 22 - watch.elapsed.inSeconds;
+    final dlStreams = await resolveDownloadOptions(merged, s)
+        .timeout(Duration(seconds: remaining < 4 ? 4 : remaining),
+            onTimeout: () => const <StreamOption>[])
+        .catchError((Object _) => const <StreamOption>[]);
+    if (dlStreams.isNotEmpty) {
+      usedDownloadHost = true;
+      merged = sortOptions([
+        for (final o in [...dlStreams, ...merged])
+          if (seenUrls.add(o.url) || dlStreams.contains(o)) o,
+      ]);
+      // Dedupe by URL keeping the stream row over a same-URL pack.
+      final byUrl = <String, StreamOption>{};
+      for (final o in merged) {
+        final prev = byUrl[o.url];
+        if (prev == null || (prev.isDownload && !o.isDownload)) {
+          byUrl[o.url] = o;
+        }
+      }
+      merged = sortOptions(byUrl.values.toList());
+    }
+  }
+  if (specDlFuture != null && !merged.any((o) => !o.isDownload)) {
+    final specStreams = await specDlFuture.timeout(
+        const Duration(seconds: 6),
+        onTimeout: () => const <StreamOption>[]);
+    if (specStreams.isNotEmpty) {
+      usedDownloadHost = true;
+      final byUrl = <String, StreamOption>{
+        for (final o in merged) o.url: o,
+      };
+      for (final o in specStreams) {
+        byUrl[o.url] = o;
+      }
+      merged = sortOptions(byUrl.values.toList());
+    }
+  }
   final catalogueTotal = episodeCount(s, season: effSeason);
   final total = discovered > catalogueTotal ? discovered : catalogueTotal;
   if (s.site == 'movibd' && merged.isEmpty) {
@@ -4213,6 +4817,9 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
     note = outcome.ok
         ? tr('Only a download pack was found on {name}, no direct stream.').replaceAll('{name}', s.siteName)
         : tr('{note} A download pack is available.').replaceAll('{note}', fetchErrorNote(outcome.error, s.siteName));
+  } else if (usedDownloadHost && !hadStream) {
+    note = tr('No watch server on {name}, will play the direct file.')
+        .replaceAll('{name}', s.siteName);
   } else if (usedSearchFallback) {
     note = tr('The old {name} page did not work, the exact title page was taken from search.').replaceAll('{name}', s.siteName);
   }

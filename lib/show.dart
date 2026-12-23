@@ -1741,24 +1741,26 @@ class _ShowDetailState extends State<ShowDetail> {
   }
 
   Future<void> _init() async {
-    final ShowCatalogue cat;
+    ShowCatalogue? cat;
     try {
-      cat = await ShowCatalogue.load();
+      // Bounded: a catalogue load that never lands stranded the
+      // detail on Finding/Checking with no servers at all. On
+      // timeout/failure the card's own sources still resolve.
+      cat = await ShowCatalogue.load()
+          .timeout(const Duration(seconds: 20));
     } catch (e) {
       debugPrint('Detail catalogue failed: $e');
-      if (mounted) {
-        setState(() => resolveNote =
-            tr('Catalogue not loaded. Go back and open again.'));
-      }
-      return;
+      cat = null;
     }
     if (!mounted) return;
-    var list = cat.sourcesFor(widget.item.title,
+    var list = cat == null
+        ? widget.item.sources
+        : cat.sourcesFor(widget.item.title,
         year: widget.item.year,
         type: widget.item.type,
         season: widget.item.season,
-        preferredSite: widget.preferredSite,
-        deeptoPlay: widget.deeptoPlay);
+            preferredSite: widget.preferredSite,
+            deeptoPlay: widget.deeptoPlay);
     if (list.isEmpty) list = widget.item.sources;
     // Defence in depth: however this detail was opened (search, My
     // Shows, a stale route), adult-flagged sources never show or play
@@ -2008,6 +2010,9 @@ class _ShowDetailState extends State<ShowDetail> {
     final jobs = <Future<void>>[];
     final perSite = <String, int>{};
     for (final src in sources) {
+      // The selected source is the main resolve's job; resolving it
+      // here too doubled the same website fetches and raced itself.
+      if (identical(src, selected)) continue;
       if ((perSite[src.site] ?? 0) >= 2) continue;
       if (perSite.length >= 6 && !perSite.containsKey(src.site)) continue;
       perSite[src.site] = (perSite[src.site] ?? 0) + 1;
@@ -2016,6 +2021,8 @@ class _ShowDetailState extends State<ShowDetail> {
               episode: ep,
               season: widget.item.season,
               allowSearchFallback: false)
+          .timeout(const Duration(seconds: 26),
+              onTimeout: () => const ResolveOutcome([]))
           .then((o) {
         if (gen == _preGen && o.options.isNotEmpty) {
           _optsCache[_optKey(src)] = o.options;
@@ -2046,6 +2053,8 @@ class _ShowDetailState extends State<ShowDetail> {
           langs: '');
       jobs.add(resolveSourceDetailed(mlsbd,
               episode: ep, season: widget.item.season)
+          .timeout(const Duration(seconds: 26),
+              onTimeout: () => const ResolveOutcome([]))
           .then((o) {
         if (!o.hasStream) _mlsbdMissEps.add(ep);
         if (!mounted || gen != _preGen || !o.hasStream) return;
@@ -2095,8 +2104,16 @@ class _ShowDetailState extends State<ShowDetail> {
     });
     ResolveOutcome outcome;
     try {
+      // Bounded (Bungaku Shoujo: Finding/Checking forever): a slow
+      // primary ends in an honest timeout outcome and auto-next
+      // below tries the other websites instead of spinning.
       outcome = await resolveSourceDetailed(s,
-          episode: ep, season: widget.item.season);
+              episode: ep, season: widget.item.season)
+          .timeout(const Duration(seconds: 24),
+              onTimeout: () => ResolveOutcome(
+                  specOptions(s, episode: ep, season: widget.item.season),
+                  note: tr('{name} is not responding (timeout).')
+                      .replaceAll('{name}', s.siteName)));
     } catch (e) {
       debugPrint('Resolve failed: $e');
       if (mounted && gen == _resolveGen) {
@@ -2115,6 +2132,22 @@ class _ShowDetailState extends State<ShowDetail> {
     // a backup source plays. A manual Source pick is never overridden.
     // Deepto list is already Deepto+MLBD/MLSBD only, so the exception
     // holds; the note says which site actually plays.
+    if (!outcome.hasStream && !_manualSource) {
+      // A background pre-resolve may already hold a working backup:
+      // use it instantly instead of re-fetching every website.
+      for (final candidate in sources) {
+        if (identical(candidate, s)) continue;
+        final cached = _optsCache[_optKey(candidate)] ?? const [];
+        if (cached.any((o) => !o.isDownload)) {
+          outcome = ResolveOutcome(cached,
+              note: tr('No direct stream on {a}, will play from {b}.')
+                  .replaceAll('{a}', s.siteName)
+                  .replaceAll('{b}', candidate.siteName));
+          chosen = candidate;
+          break;
+        }
+      }
+    }
     if (!outcome.hasStream && !_manualSource) {
       final idx = sources.indexOf(s);
       // Next 3 distinct sites: three same-site rows (MLBD variants)
@@ -2160,7 +2193,11 @@ class _ShowDetailState extends State<ShowDetail> {
             checkRace();
           });
         }
-        await raceDone.future;
+        // Bounded race: the slowest backup must not hold Play Now
+        // hostage; whoever finished with a stream by then wins,
+        // the rest keep resolving into the pre-resolve cache.
+        await raceDone.future
+            .timeout(const Duration(seconds: 16), onTimeout: () {});
         if (!mounted || gen != _resolveGen || selected != s) return;
         for (var i = 0; i < next.length; i++) {
           if (tries[i]?.hasStream ?? false) {
@@ -2197,7 +2234,7 @@ class _ShowDetailState extends State<ShowDetail> {
   /// yellow until _readyVariants resolves them to a file.
   void _probeOptions(List<StreamOption> opts, ShowSource src) {
     for (final o in opts.take(16)) {
-      if (o.isDownload || o.status != -1) continue;
+      if ((o.isDownload && !o.isDirect) || o.status != -1) continue;
       if (o.isLanding) {
         o.status = 1;
         continue;
@@ -2241,7 +2278,10 @@ class _ShowDetailState extends State<ShowDetail> {
   Future<void> _playOption(StreamOption o) async {
     final s = selected;
     if (s == null || _playing) return;
-    if (!o.isDownload) {
+    // A download row whose URL is itself a playable file (MLBD FSL
+    // CDN, pixeldrain api, direct mp4/mkv) plays in the mini
+    // player; only pack/host pages queue as downloads.
+    if (!o.isDownload || o.isDirect) {
       _openMini(first: o);
       return;
     }
@@ -2320,6 +2360,7 @@ class _ShowDetailState extends State<ShowDetail> {
   /// the Play Now button.
   Future<List<MiniVariant>> _miniVariants(
       {StreamOption? first, ShowSource? firstSource}) async {
+    final watch = Stopwatch()..start();
     // Detail opened before the catalogue finished loading: wait
     // for its sources instead of declaring no stream.
     for (var i = 0; i < 40 && sources.isEmpty && mounted; i++) {
@@ -2329,38 +2370,63 @@ class _ShowDetailState extends State<ShowDetail> {
       // Await the same fetch; on timeout fall through with the
       // catalogue spec rows, which _readyVariants landing-resolves.
       await _resolveFuture
-          ?.timeout(const Duration(seconds: 25), onTimeout: () {});
+          ?.timeout(const Duration(seconds: 12), onTimeout: () {});
     } else if (options.isEmpty && selected != null) {
       await _resolve()
-          .timeout(const Duration(seconds: 25), onTimeout: () {});
+          .timeout(const Duration(seconds: 12), onTimeout: () {});
     }
     if (!mounted) return const <MiniVariant>[];
     final s = selected;
     if (s == null) return const <MiniVariant>[];
-    final stream = options.where((o) => !o.isDownload).toList();
-    final chosen = first != null && !first.isDownload
+    // Download-only but direct-file rows stream too (MLBD FSL).
+    bool playable(StreamOption o) => !o.isDownload || o.isDirect;
+    final stream = options.where(playable).toList();
+    var chosen = first != null && playable(first)
         ? first
         : (stream.isNotEmpty ? stream.first : null);
+    var chosenSource = s;
+    if (chosen == null) {
+      // Selected site gave nothing playable in time: any other
+      // website the background resolve already proved plays now,
+      // instead of an empty Finding page.
+      for (final candidate in sources) {
+        final cached = _optsCache[_optKey(candidate)] ?? const [];
+        final hit = cached.where(playable).firstOrNull;
+        if (hit != null) {
+          chosen = hit;
+          chosenSource = candidate;
+          break;
+        }
+      }
+    }
     if (chosen == null) return const <MiniVariant>[];
     await saveContinue(ContinueEntry(
         title: widget.item.title,
         year: widget.item.year,
         type: widget.item.type,
         poster: poster,
-        site: s.site,
-        pageUrl: s.pageUrl,
+        site: chosenSource.site,
+        pageUrl: chosenSource.pageUrl,
         episode: episode,
         season: widget.item.season,
         updated: DateTime.now().millisecondsSinceEpoch));
-    var ready = await _readyVariants(chosen, first != null ? (firstSource ?? s) : s,
-        optionsSource: s, keepFirst: first != null);
-    if (ready.isEmpty && mounted) {
+    var ready = await _readyVariants(
+        chosen, first != null ? (firstSource ?? s) : chosenSource,
+        // options rows belong to the selected source even when the
+        // chosen stream came from another website's cache.
+        optionsSource: s,
+        keepFirst: first != null);
+    if (ready.isEmpty &&
+        mounted &&
+        watch.elapsed < const Duration(seconds: 15)) {
       // No server resolved to a file: re-resolve once, which
       // auto-nexts to the next working source, then rebuild.
+      // Past the budget, honest empty + Retry beats Finding…
       await _resolve()
-          .timeout(const Duration(seconds: 25), onTimeout: () {});
+          .timeout(const Duration(seconds: 12), onTimeout: () {});
       final s2 = selected;
-      final stream2 = options.where((o) => !o.isDownload).toList();
+      final stream2 =
+          options.where((o) => !o.isDownload || o.isDirect).toList();
       if (s2 != null && stream2.isNotEmpty) {
         ready = await _readyVariants(stream2.first, s2);
       }
@@ -2404,7 +2470,7 @@ class _ShowDetailState extends State<ShowDetail> {
     final variants = <(ShowSource, StreamOption)>[];
     final seenUrl = <String>{};
     void addVariant(ShowSource src, StreamOption x) {
-      if (x.isDownload || variants.length >= 60) return;
+      if ((x.isDownload && !x.isDirect) || variants.length >= 60) return;
       if (!seenUrl.add(x.url)) return;
       variants.add((src, x));
     }
@@ -2433,6 +2499,8 @@ class _ShowDetailState extends State<ShowDetail> {
       for (final v in variants)
         if (v.$2.isLanding && ++landingSeen <= 12)
           resolveLandingOptions([v.$2])
+              .timeout(const Duration(seconds: 14),
+                  onTimeout: () => const <StreamOption>[])
         else if (v.$2.isLanding)
           Future<List<StreamOption>>.value(const [])
         else
@@ -2452,7 +2520,7 @@ class _ShowDetailState extends State<ShowDetail> {
     // first unless it is proven dead and a usable one exists.
     await Future.wait([
       for (final v in ready.take(12))
-        if (v.$2.status == -1 && !v.$2.isDownload)
+        if (v.$2.status == -1 && (!v.$2.isDownload || v.$2.isDirect))
           probeStreamUrl(v.$2.url,
                   referer:
                       v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl)
@@ -2460,7 +2528,7 @@ class _ShowDetailState extends State<ShowDetail> {
               .catchError((Object _) => v.$2.status = 1),
       // Bounded grace: a slow probe must not strand Play Now;
       // unprobed rows go yellow and auto-next covers them.
-    ]).timeout(const Duration(seconds: 6), onTimeout: () => const []);
+    ]).timeout(const Duration(seconds: 4), onTimeout: () => const []);
     for (final v in ready) {
       if (v.$2.status == -1) v.$2.status = 1;
     }
@@ -3089,8 +3157,14 @@ class _ShowDetailState extends State<ShowDetail> {
                 Text(tr('Servers / Quality'),
                     style: const TextStyle(
                         fontSize: 17, fontWeight: FontWeight.w700)),
-                if (resolving) const LinearProgressIndicator(),
-                if (!resolving && resolveNote.isNotEmpty)
+                if (resolving) ...[
+                  const LinearProgressIndicator(),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Text(tr('Checking servers…')),
+                  ),
+                ],
+                if (resolveNote.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 8),
                     child: Text(resolveNote),
@@ -3104,7 +3178,7 @@ class _ShowDetailState extends State<ShowDetail> {
                 for (final o in options)
                   ListTile(
                     contentPadding: EdgeInsets.zero,
-                    leading: o.isDownload
+                    leading: o.isDownload && !o.isDirect
                         ? const Icon(Icons.download_outlined)
                         : ServerDot(status: o.status),
                     title: Text(o.label),

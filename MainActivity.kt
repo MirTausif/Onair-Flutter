@@ -143,7 +143,13 @@ class MainActivity : FlutterActivity() {
                     }
                     "chatStart" -> { c.init(); c.start(); result.success(null) }
                     "chatStop" -> { c.stop(); result.success(null) }
-                    "chatSignIn" -> { c.signIn(); result.success(null) }
+                    // Replies when the picker/Firebase flow finishes
+                    // ({ok, code, ...userState}); quiet=true (login /
+                    // profile) suppresses the Bangla chatError push,
+                    // Dart localizes the code instead.
+                    "chatSignIn" -> c.signIn(result,
+                        call.argument<Boolean>("quiet") == true)
+                    "chatUserState" -> result.success(c.userState())
                     "chatSignOut" -> { c.signOut(); result.success(null) }
                     "chatSend" -> { call.argument<String>("value")?.let { c.send(it) }; result.success(null) }
                     "chatRename" -> { call.argument<String>("value")?.let { c.rename(it) }; result.success(null) }

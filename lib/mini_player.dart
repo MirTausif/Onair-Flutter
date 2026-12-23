@@ -93,6 +93,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   // dead server, same auto-next as an error.
   int _stallTicks = 0;
   int _lastPosMs = -1;
+  int _loadGen = 0; // stale loader completion must not clobber Retry
 
   MiniVariant? get _current =>
       _index >= 0 && _index < _variants.length ? _variants[_index] : null;
@@ -128,6 +129,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   Future<void> _load() async {
     final loader = widget.loadVariants;
     if (loader == null || _loading) return;
+    final gen = ++_loadGen;
     setState(() {
       _loading = true;
       _empty = false;
@@ -135,9 +137,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
     });
     try {
       // Bounded: a hung website resolve must end in the honest
-      // empty state with Retry, not a spinner forever.
-      final list = _dedupe(await loader().timeout(const Duration(seconds: 90)));
-      if (!mounted) return;
+      // empty state with Retry, not Finding/Checking forever
+      // (Bungaku Shoujo screenshot: 90s cap read as stuck).
+      final list = _dedupe(await loader().timeout(const Duration(seconds: 50)));
+      if (!mounted || gen != _loadGen) return;
       setState(() {
         _loading = false;
         if (list.isNotEmpty) {
@@ -165,7 +168,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       });
     } catch (e) {
       debugPrint('Mini watch load failed: $e');
-      if (!mounted) return;
+      if (!mounted || gen != _loadGen) return;
       setState(() {
         _loading = false;
         _empty = _variants.isEmpty;

@@ -417,56 +417,126 @@ Uint8List? _logoBytes(String data) {
 /// strip logos are SVG). SVG goes through flutter_svg, raster keeps
 /// Image; contain + centre, never crop/stretch. On any error the
 /// caller's letter placeholder shows, never a favicon substitute.
-Widget _exactLogoImage(String url, Widget Function() fallback) {
-  final String u = url.trim();
-  final String lower = u.toLowerCase();
-  final String path = lower.split('?').first.split('#').first;
-  final bool isSvg = lower.startsWith('data:image/svg+xml') ||
-      path.endsWith('.svg');
-  if (isSvg) {
-    if (lower.startsWith('data:')) {
-      try {
-        final String payload = u.substring(u.indexOf(',') + 1);
-        final String svg = lower.contains(';base64')
-            ? utf8.decode(base64Decode(payload))
-            : Uri.decodeComponent(payload);
-        return SvgPicture.string(svg,
-            fit: BoxFit.contain,
-            alignment: Alignment.center,
-            placeholderBuilder: (BuildContext c) => fallback(),
-            errorBuilder: (BuildContext c, Object e, StackTrace st) =>
-                fallback());
-      } catch (_) {
-        return fallback();
-      }
+Widget _exactLogoImage(String url, Widget Function() fallback,
+        {bool lightInk = false, String referer = ''}) =>
+    _ExactLogoImage(
+        url: url, fallback: fallback, lightInk: lightInk, referer: referer);
+
+class _ExactLogoImage extends StatefulWidget {
+  const _ExactLogoImage(
+      {required this.url,
+      required this.fallback,
+      required this.lightInk,
+      required this.referer});
+  final String url;
+  final Widget Function() fallback;
+  final bool lightInk;
+  final String referer;
+  @override
+  State<_ExactLogoImage> createState() => _ExactLogoImageState();
+}
+
+class _ExactLogoImageState extends State<_ExactLogoImage> {
+  Future<Uint8List?>? _bytes;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(_ExactLogoImage old) {
+    super.didUpdateWidget(old);
+    if (old.url != widget.url) _load();
+  }
+
+  void _load() {
+    final String u = widget.url.trim();
+    _bytes = u.toLowerCase().startsWith('data:')
+        ? Future<Uint8List?>.value(null)
+        : fetchLogoBytes(u, referer: widget.referer);
+  }
+
+  /// SVG ink fix: currentColor (and a fill-less root on a dark
+  /// card) renders black in flutter_svg — Team Skeet's exact logo
+  /// loaded fine and showed as a blank black card. Point
+  /// currentColor at the card ink; explicit fills stay untouched.
+  String _svgInk(String svg) {
+    final String ink = widget.lightInk ? '#ffffff' : '#111111';
+    String out = svg.replaceAll('currentColor', ink);
+    if (widget.lightInk &&
+        !out.toLowerCase().contains('fill') &&
+        !out.toLowerCase().contains('<style')) {
+      out = out.replaceFirstMapped(
+          RegExp(r'<svg\b', caseSensitive: false),
+          (Match m) => '<svg fill="$ink"');
     }
-    return SvgPicture.network(u,
-        fit: BoxFit.contain,
-        alignment: Alignment.center,
-        placeholderBuilder: (BuildContext c) => fallback(),
-        errorBuilder: (BuildContext c, Object e, StackTrace st) =>
-            fallback());
+    return out;
   }
-  if (lower.startsWith('data:')) {
-    final Uint8List? bytes = _logoBytes(u);
-    if (bytes == null) return fallback();
-    return Image.memory(bytes,
-        width: double.infinity,
-        height: double.infinity,
-        fit: BoxFit.contain,
-        alignment: Alignment.center,
-        cacheWidth: 240,
-        errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-            fallback());
-  }
-  return Image.network(u,
+
+  Widget _svg(String svg) => SvgPicture.string(_svgInk(svg),
+      fit: BoxFit.contain,
+      alignment: Alignment.center,
+      placeholderBuilder: (BuildContext c) => widget.fallback(),
+      errorBuilder: (BuildContext c, Object e, StackTrace st) =>
+          widget.fallback());
+
+  Widget _raster(Uint8List bytes) => Image.memory(bytes,
       width: double.infinity,
       height: double.infinity,
       fit: BoxFit.contain,
       alignment: Alignment.center,
       cacheWidth: 240,
       errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-          fallback());
+          widget.fallback());
+
+  @override
+  Widget build(BuildContext context) {
+    final String u = widget.url.trim();
+    final String lower = u.toLowerCase();
+    final String path = lower.split('?').first.split('#').first;
+    final bool isSvg = lower.startsWith('data:image/svg+xml') ||
+        path.endsWith('.svg');
+    if (lower.startsWith('data:')) {
+      if (isSvg) {
+        try {
+          final String payload = u.substring(u.indexOf(',') + 1);
+          final String svg = lower.contains(';base64')
+              ? utf8.decode(base64Decode(payload))
+              : Uri.decodeComponent(payload);
+          return _svg(svg);
+        } catch (_) {
+          return widget.fallback();
+        }
+      }
+      final Uint8List? bytes = _logoBytes(u);
+      return bytes == null ? widget.fallback() : _raster(bytes);
+    }
+    // Remote exact logo: bytes via fetchLogoBytes (browser UA +
+    // studio Referer + Worker /img fallback). Image.network /
+    // SvgPicture.network sent neither and 403'd into letters.
+    // While loading and on real failure the letter shows — never
+    // a blank card.
+    return FutureBuilder<Uint8List?>(
+      future: _bytes,
+      builder: (BuildContext c, AsyncSnapshot<Uint8List?> snap) {
+        final Uint8List? bytes = snap.data;
+        if (bytes == null) return widget.fallback();
+        final String head = String.fromCharCodes(
+                bytes.take(512).where((int b) => b < 128))
+            .toLowerCase();
+        if (isSvg || head.contains('<svg')) {
+          try {
+            return _svg(utf8.decode(bytes));
+          } catch (_) {
+            return widget.fallback();
+          }
+        }
+        return _raster(bytes);
+      },
+    );
+  }
 }
 
 /// Letter colour that stays readable on a logo card background
@@ -1094,40 +1164,101 @@ class _SvgPathPainter extends CustomPainter {
 
   Path _parse(String d) {
     final Path path = Path()..fillType = PathFillType.evenOdd;
-    final List<String> tok = RegExp(r'[MLHVCQZmlhvcqz]|-?\d*\.?\d+')
+    // 'A' (arc) must tokenize: the Wetreel droplet path is built
+    // from arcs, and without A its 7 arc numbers were eaten as
+    // extra L/C coordinates until num() hit the next command
+    // letter and threw FormatException inside paint() — the tile
+    // painted its blue gradient, then the throw aborted the rest
+    // of the tile, so icon AND label were missing.
+    final List<String> tok = RegExp(r'[MLHVCQAZmlhvcqaz]|-?\d*\.?\d+')
         .allMatches(d)
         .map((RegExpMatch m) => m.group(0)!)
         .toList();
     int i = 0;
     double cx = 0, cy = 0, sx = 0, sy = 0;
     String cmd = '';
-    double num() => double.parse(tok[i++]);
     bool isCmd(String t) => RegExp(r'^[A-Za-z]$').hasMatch(t);
+    // Never throw in paint: a malformed/short tail just ends the
+    // path instead of taking the whole tile down with it.
+    double? num() {
+      if (i >= tok.length || isCmd(tok[i])) return null;
+      return double.tryParse(tok[i++]);
+    }
+
     while (i < tok.length) {
       if (isCmd(tok[i])) cmd = tok[i++];
-      switch (cmd) {
+      if (cmd == 'Z' || cmd == 'z') {
+        path.close();
+        cx = sx;
+        cy = sy;
+        cmd = '';
+        continue;
+      }
+      final bool rel = cmd == cmd.toLowerCase() && cmd.isNotEmpty;
+      final double ox = rel ? cx : 0;
+      final double oy = rel ? cy : 0;
+      switch (cmd.toUpperCase()) {
         case 'M':
-          cx = num(); cy = num(); sx = cx; sy = cy;
-          path.moveTo(cx, cy); cmd = 'L'; break;
+          final double? x = num(), y = num();
+          if (x == null || y == null) return path;
+          cx = ox + x;
+          cy = oy + y;
+          sx = cx;
+          sy = cy;
+          path.moveTo(cx, cy);
+          cmd = rel ? 'l' : 'L';
         case 'L':
-          cx = num(); cy = num(); path.lineTo(cx, cy); break;
+          final double? x = num(), y = num();
+          if (x == null || y == null) return path;
+          cx = ox + x;
+          cy = oy + y;
+          path.lineTo(cx, cy);
         case 'H':
-          cx = num(); path.lineTo(cx, cy); break;
+          final double? x = num();
+          if (x == null) return path;
+          cx = ox + x;
+          path.lineTo(cx, cy);
         case 'V':
-          cy = num(); path.lineTo(cx, cy); break;
+          final double? y = num();
+          if (y == null) return path;
+          cy = oy + y;
+          path.lineTo(cx, cy);
         case 'C':
-          final double x1 = num(), y1 = num(), x2 = num(), y2 = num();
-          cx = num(); cy = num();
-          path.cubicTo(x1, y1, x2, y2, cx, cy); break;
+          final double? x1 = num(), y1 = num(), x2 = num(), y2 = num();
+          final double? x = num(), y = num();
+          if (x1 == null || y1 == null || x2 == null || y2 == null ||
+              x == null || y == null) {
+            return path;
+          }
+          cx = ox + x;
+          cy = oy + y;
+          path.cubicTo(ox + x1, oy + y1, ox + x2, oy + y2, cx, cy);
         case 'Q':
-          final double x1 = num(), y1 = num();
-          cx = num(); cy = num();
-          path.quadraticBezierTo(x1, y1, cx, cy); break;
-        case 'Z':
-        case 'z':
-          path.close(); cx = sx; cy = sy; break;
+          final double? x1 = num(), y1 = num();
+          final double? x = num(), y = num();
+          if (x1 == null || y1 == null || x == null || y == null) {
+            return path;
+          }
+          cx = ox + x;
+          cy = oy + y;
+          path.quadraticBezierTo(ox + x1, oy + y1, cx, cy);
+        case 'A':
+          final double? rx = num(), ry = num(), rot = num();
+          final double? large = num(), sweep = num();
+          final double? x = num(), y = num();
+          if (rx == null || ry == null || rot == null ||
+              large == null || sweep == null || x == null || y == null) {
+            return path;
+          }
+          cx = ox + x;
+          cy = oy + y;
+          path.arcToPoint(Offset(cx, cy),
+              radius: Radius.elliptical(rx.abs(), ry.abs()),
+              rotation: rot,
+              largeArc: large != 0,
+              clockwise: sweep != 0);
         default:
-          i++; break;
+          i++;
       }
     }
     return path;
@@ -1446,9 +1577,9 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                         () => Navigator.of(context).maybePop()),
                     const Spacer(),
                   ]),
-                  const SizedBox(height: 26),
+                  const SizedBox(height: 14),
                   Row(children: <Widget>[
-                    Image.memory(base64Decode(javLogoB64), height: 34),
+                    Image.memory(base64Decode(javLogoB64), height: 22),
                     const Spacer(),
                     _jhCircle(Icons.notifications_none, () {
                       // Bell = newest JAV (old hub Latest): clear any
@@ -1818,7 +1949,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
 
   Widget _javStudioLogo(String name) {
     final JavCatalogue cat = JavCatalogue.instance;
-    final String url = cat.javStudioLogos[name] ?? '';
+    final String url = cat.javStudioLogoFor(name);
     final String bgHex = cat.javStudioLogoBg[name] ?? '';
     Color bg = const Color(0xFF2A0A16);
     if (bgHex.startsWith('#') && bgHex.length == 7) {
@@ -1842,7 +1973,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: Colors.white24),
       ),
-      child: url.isEmpty ? letter() : _exactLogoImage(url, letter),
+      child: url.isEmpty
+          ? letter()
+          : _exactLogoImage(url, letter,
+              lightInk: bg.computeLuminance() <= 0.5),
     );
   }
 
@@ -1884,26 +2018,17 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   }
 
   Widget _actressTiles(BuildContext context) {
-    // 18 actresses: real star photos first; catalogue actresses
-    // (letter avatar, never a video poster as photo) fill the row
-    // so it is never an empty "…" like the phone screenshot.
+    // 18 actresses from the real Worker stars feed only. The old
+    // catalogue-title fill invented fake actress names here too
+    // when the feed failed; an honest loading label instead.
     final List<List<String>> tiles = <List<String>>[
       for (final StarItem st in _hubStars)
         <String>[st.name, st.photo.isEmpty ? st.photoFallback : st.photo],
     ];
-    if (tiles.length < 18) {
-      for (final MapEntry<String, int> e
-          in JavCatalogue.instance.actresses()) {
-        if (tiles.length >= 18) break;
-        if (tiles.any((List<String> x) =>
-            x[0].toLowerCase() == e.key.toLowerCase())) continue;
-        tiles.add(<String>[e.key, '']);
-      }
-    }
     if (tiles.isEmpty) {
       return const Padding(
           padding: EdgeInsets.symmetric(horizontal: 14),
-          child: Text('…'));
+          child: Text('Actresses loading…'));
     }
     return SizedBox(
       height: 104,
@@ -2262,7 +2387,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
     // Old stSection: first 24 studios that have an exact logo.
     final List<List<String>> logoStudios = <List<String>>[
       for (final List<String> e in cat.studioList)
-        if (cat.studioLogos.containsKey(e[0])) e,
+        if (cat.studioLogoFor(e[0]) != null) e,
     ].take(24).toList();
     final List<List<String>> strip =
         logoStudios.isNotEmpty ? logoStudios : cat.studioList.take(24).toList();
@@ -2455,7 +2580,12 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
     }
   }
 
+  bool _loading = false;
+
   Future<void> _load() async {
+    if (_loading) return;
+    _loading = true;
+    if (mounted && !_busy) setState(() => _busy = true);
     await _acquire();
     try {
       final List<JavItem> r = await westernSearch(
@@ -2469,7 +2599,14 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
       });
       if (mounted) {
         setState(() {
-          _items = r.take(24).toList();
+          // Only real cards render: a row item with no poster and
+          // no clean title showed as a blank black card.
+          _items = r
+              .where((JavItem it) =>
+                  isRealPosterUrl(it.poster) &&
+                  _cardTitle(it).isNotEmpty)
+              .take(24)
+              .toList();
           _busy = false;
         });
       }
@@ -2477,6 +2614,7 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
       debugPrint('adult row ${widget.name} failed: $e');
       if (mounted) setState(() => _busy = false);
     } finally {
+      _loading = false;
       _release();
     }
   }
@@ -2525,6 +2663,9 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
         SizedBox(
           height: 118,
           child: _busy
+              // Labelled skeleton, never blank black cards: rows
+              // queue 3-at-a-time, so Asian/BBC/BBW sat as empty
+              // dark boxes with no sign they were still loading.
               ? ListView.builder(
                   scrollDirection: Axis.horizontal,
                   padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -2537,13 +2678,47 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
                           .colorScheme
                           .surfaceContainerHighest,
                       borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                          color: Theme.of(c)
+                              .colorScheme
+                              .outlineVariant),
+                    ),
+                    child: Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 2.5),
+                          ),
+                          const SizedBox(height: 8),
+                          Text('${widget.name} loading…',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11)),
+                        ],
+                      ),
                     ),
                   ),
                 )
               : _items.isEmpty
-                  ? const Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 14),
-                      child: Text('No videos loaded — tap the title to search'),
+                  ? Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      child: Row(
+                        children: <Widget>[
+                          const Expanded(
+                            child: Text(
+                                'No videos loaded — tap the title to search'),
+                          ),
+                          TextButton.icon(
+                            onPressed: _load,
+                            icon: const Icon(Icons.refresh, size: 16),
+                            label: const Text('Retry'),
+                          ),
+                        ],
+                      ),
                     )
                   : ListView.builder(
                       scrollDirection: Axis.horizontal,
@@ -4748,7 +4923,7 @@ class _JavStudioLogoTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final JavCatalogue cat = JavCatalogue.instance;
-    final String url = cat.javStudioLogos[name] ?? '';
+    final String url = cat.javStudioLogoFor(name);
     final String bgHex = cat.javStudioLogoBg[name] ?? '';
     Color bg = const Color(0xFFF2F2EE);
     if (bgHex.startsWith('#') && bgHex.length == 7) {
@@ -4769,7 +4944,10 @@ class _JavStudioLogoTile extends StatelessWidget {
       padding: const EdgeInsets.all(10),
       decoration:
           BoxDecoration(color: bg, borderRadius: BorderRadius.circular(20)),
-      child: url.isEmpty ? letter() : _exactLogoImage(url, letter),
+      child: url.isEmpty
+          ? letter()
+          : _exactLogoImage(url, letter,
+              lightInk: bg.computeLuminance() <= 0.5),
     );
   }
 }
@@ -5061,8 +5239,8 @@ class _StudioLogo extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final JavCatalogue cat = JavCatalogue.instance;
-    final Map<String, String>? logo = cat.studioLogos[name];
-    final String indian = cat.indianLogos[name] ?? '';
+    final Map<String, String>? logo = cat.studioLogoFor(name);
+    final String indian = cat.indianLogoFor(name);
     final String url = logo?['u'] ?? '';
     Color bg = const Color(0xFFF2F2EE);
     if (logo != null) {
@@ -5084,10 +5262,15 @@ class _StudioLogo extends StatelessWidget {
         );
     // Exact collected logo first (SVG included), then the exact
     // collected Indian-platform logo, else letter placeholder.
+    final String ref = domain.contains('.')
+        ? 'https://${domain.replaceAll(RegExp(r'^https?://'), '').split('/').first}/'
+        : '';
+    final bool lightInk = bg.computeLuminance() <= 0.5;
     final Widget inner = url.isNotEmpty
-        ? _exactLogoImage(url, letter)
+        ? _exactLogoImage(url, letter, lightInk: lightInk, referer: ref)
         : indian.isNotEmpty
-            ? _exactLogoImage(indian, letter)
+            ? _exactLogoImage(indian, letter,
+                lightInk: lightInk, referer: ref)
             : letter();
     return Container(
       width: double.infinity,
@@ -5131,7 +5314,6 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
   String _q = '';
   String _sort = 'pop'; // pop | new | az | za (old STX.sort)
   final Map<String, String> _filters = <String, String>{};
-  bool _mergeDone = false;
   List<StarItem>? _shownCache;
   String _shownKey = '';
 
@@ -5140,22 +5322,25 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
     super.initState();
     actressSaved.load();
     actressSaved.ids.addListener(_marksChanged);
-    gateLoad(() {
-      fetchStars().then((List<StarItem> r) {
-        if (!mounted) return;
-        setState(() {
-          _stars = r;
-          _busy = false;
-        });
-        _mergeDone = false; // fresh star list needs the merge again
-        _mergeCatalogue();
-      }).catchError((Object e) {
-        debugPrint('stars load failed: $e');
-        if (mounted) setState(() => _busy = false);
-        _mergeDone = false;
-        _mergeCatalogue();
+    gateLoad(_loadStars);
+  }
+
+  /// Worker /stars only (50,277). No catalogue-title fallback:
+  /// deriving "actresses" from JAV title tails invented fake
+  /// names (Absolute Obedience…) — 2,265 of them filled this
+  /// grid when the feed download was truncated at 6 MB. A failed
+  /// feed now shows loading/retry, never a fake list.
+  void _loadStars() {
+    if (mounted && !_busy) setState(() => _busy = true);
+    fetchStars().then((List<StarItem> r) {
+      if (!mounted) return;
+      setState(() {
+        _stars = r;
+        _busy = false;
       });
-      JavCatalogue.instance.load().then((_) => _mergeCatalogue());
+    }).catchError((Object e) {
+      debugPrint('stars load failed: $e');
+      if (mounted) setState(() => _busy = false);
     });
   }
 
@@ -5167,33 +5352,6 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
   void dispose() {
     actressSaved.ids.removeListener(_marksChanged);
     super.dispose();
-  }
-
-  /// Catalogue JAV actresses merge into the same grid (84): Worker
-  /// stars stay first, catalogue-only names append with their first
-  /// video poster — grid is never Worker-only or catalogue-only.
-  void _mergeCatalogue() {
-    if (!mounted || _mergeDone || !JavCatalogue.instance.loaded) return;
-    _mergeDone = true;
-    final JavCatalogue cat = JavCatalogue.instance;
-    final Set<String> have =
-        _stars.map((StarItem st) => st.name.toLowerCase()).toSet();
-    final List<StarItem> extra = <StarItem>[];
-    for (final MapEntry<String, int> e in cat.actresses()) {
-      if (!isLikelyActressName(e.key, derived: true)) continue;
-      if (!have.add(e.key.toLowerCase())) continue;
-      // No photo: a video poster is not her photo (wrong person /
-      // cover art). The grid shows a letter placeholder instead.
-      extra.add(StarItem(<String, dynamic>{
-        'id': 'cat:${e.key}',
-        'n': e.key,
-        'c': 'jv',
-        'i': '',
-        'count': e.value,
-      }));
-    }
-    if (extra.isEmpty) return;
-    setState(() => _stars = <StarItem>[..._stars, ...extra]);
   }
 
   @override
@@ -5211,7 +5369,6 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
       _shownKey = shownKey;
       final List<StarItem> list = _stars
           .where((StarItem st) =>
-              isLikelyActressName(st.name) &&
               (_cat == 'all' ||
                   st.cat == _cat ||
                   (_cat == 'saved' && actressSaved.has(st.name))) &&
@@ -5319,7 +5476,10 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
             alignment: Alignment.centerLeft,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(14, 2, 14, 4),
-              child: Text('${shown.length} Stars',
+              child: Text(
+                  _busy && _stars.isEmpty
+                      ? 'Loading stars…'
+                      : '${shown.length} Stars',
                   style: const TextStyle(fontSize: 11)),
             ),
           ),
@@ -5367,7 +5527,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                   )
                 : _busy
                     ? const Center(child: CircularProgressIndicator())
-                    : _catalogueActresses(context),
+                    : _starsEmpty(context),
           ),
         ],
       ),
@@ -5682,56 +5842,30 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
     );
   }
 
-  /// Worker empty/blocked: catalogue-derived actresses, never dead.
-  Widget _catalogueActresses(BuildContext context) {
-    final JavCatalogue cat = JavCatalogue.instance;
-    final List<MapEntry<String, int>> list = cat
-        .actresses()
-        .where((MapEntry<String, int> e) =>
-            isLikelyActressName(e.key, derived: true) &&
-            (_q.isEmpty || e.key.toLowerCase().contains(_q)))
-        .toList();
-    if (list.isEmpty) {
-      return const Center(
-          child: Text('Stars could not load — catalogue loading…'));
-    }
-    return GridView.builder(
-      padding: const EdgeInsets.all(10),
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: gridCols(context, target: 115),
-        crossAxisSpacing: 10,
-        mainAxisSpacing: 10,
-        childAspectRatio: 0.72,
+  /// Feed failed (or filter/search matched nothing): honest
+  /// empty state with Retry — never catalogue-title fake names.
+  Widget _starsEmpty(BuildContext context) {
+    final bool feedFailed = _stars.isEmpty;
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(feedFailed ? Icons.cloud_off : Icons.search_off,
+              size: 40),
+          const SizedBox(height: 10),
+          Text(feedFailed
+              ? 'Stars could not load'
+              : 'No stars match this search/filter'),
+          if (feedFailed) ...<Widget>[
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: _loadStars,
+              icon: const Icon(Icons.refresh, size: 18),
+              label: const Text('Retry'),
+            ),
+          ],
+        ],
       ),
-      itemCount: list.length,
-      itemBuilder: (BuildContext context, int i) {
-        final MapEntry<String, int> e = list[i];
-        return InkWell(
-          onTap: () => pushOnce(
-              context,
-              MaterialPageRoute<void>(
-                  builder: (_) => ActressProfileScreen(name: e.key))),
-          child: Column(
-            children: <Widget>[
-              Expanded(
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  // Letter placeholder: no real photo is known, and
-                  // a video poster would be the wrong photo.
-                  child: _letterPlaceholder(context, e.key),
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(e.key,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.w700)),
-              Text('${e.value} videos',
-                  style: const TextStyle(fontSize: 11)),
-            ],
-          ),
-        );
-      },
     );
   }
 }

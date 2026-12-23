@@ -85,7 +85,9 @@ class _SettingsState extends State<SettingsScreen> {
     }
     if (!mounted || _fpsTouched) return;
     setState(() => fpsMeter = f == '1');
-    fpsMeterOn.value = fpsMeter;
+    // Admin-only: a guest must not re-enable it from the saved pref
+    // just by opening Settings (shell gates startup the same way).
+    fpsMeterOn.value = fpsMeter && adminVerified.value;
   }
 
   void _say(String text) => ScaffoldMessenger.of(context).showSnackBar(
@@ -178,7 +180,7 @@ class _SettingsState extends State<SettingsScreen> {
     // Every pref key the app writes (grep getPref/setPref), incl. adult
     // history/collect/JAVair queues and recent searches — clear-all
     // used to leave those behind.
-    const clearKeys = ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'adult18', 'adultPin', 'adultSitesOff', 'ytSubs', 'follows', 'catNames', 'recent', 'lang', 'style', 'theme', 'accent', 'fpsMeter', 'subAlpha', 'subWin', 'subWinA', 'recentSearches', 'epgLink', 'epgSources', 'playlistNames', 'removed', 'adultCollect', 'adultCollectOn', 'javAiHistory', 'sportSaved', 'pip', 'javQueue_jav-mism', 'javQueue_jav-mism-plus', 'javQueue_jav-gtj', 'javQueue_jav-neob', 'javAirResume_jav-mism', 'javAirResume_jav-mism-plus', 'javAirResume_jav-gtj', 'javAirResume_jav-neob', 'learnedDurations', 'exclusiveCreatorMeta', 'exclusiveLiked', 'exclusiveSaved', 'reelLiked', 'reelSaved', 'reelSavedMeta', 'shortLiked', 'shortSaved', 'javShortsAutoplay', 'wetreelAutoplay', 'actressSaved', 'continueWatching', 'downloads', 'links', 'communityDraft', 'showAiHistory', 'shellTab', 'authMode', 'profileName', 'pinRecoveryQ', 'pinRecoveryA', 'playlistMeta', 'updateLink', 'problemReports', 'scannerOn', 'recheckHours', 'deadAction', 'subBgColor', 'gamingRecent', 'gamingSearches', 'ytHistory', 'ytLiked', 'communityCache', 'myShowsLocal', 'myShowsDeleted', 'myShowsOrder', 'wrappedSince', 'streamNames', 'browserAds', 'browserDark', 'browserDesktop', 'fav', 'tmdb'];
+    const clearKeys = ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'adult18', 'adultPin', 'adultSitesOff', 'ytSubs', 'follows', 'catNames', 'recent', 'lang', 'style', 'theme', 'accent', 'fpsMeter', 'subAlpha', 'subWin', 'subWinA', 'recentSearches', 'epgLink', 'epgSources', 'playlistNames', 'removed', 'adultCollect', 'adultCollectOn', 'javAiHistory', 'sportSaved', 'pip', 'javQueue_jav-mism', 'javQueue_jav-mism-plus', 'javQueue_jav-gtj', 'javQueue_jav-neob', 'javAirResume_jav-mism', 'javAirResume_jav-mism-plus', 'javAirResume_jav-gtj', 'javAirResume_jav-neob', 'learnedDurations', 'exclusiveCreatorMeta', 'exclusiveLiked', 'exclusiveSaved', 'reelLiked', 'reelSaved', 'reelSavedMeta', 'shortLiked', 'shortSaved', 'javShortsAutoplay', 'wetreelAutoplay', 'actressSaved', 'continueWatching', 'downloads', 'links', 'communityDraft', 'showAiHistory', 'shellTab', 'authMode', 'profileName', 'profileEmail', 'pinRecoveryQ', 'pinRecoveryA', 'playlistMeta', 'updateLink', 'problemReports', 'scannerOn', 'recheckHours', 'deadAction', 'subBgColor', 'gamingRecent', 'gamingSearches', 'ytHistory', 'ytLiked', 'communityCache', 'myShowsLocal', 'myShowsDeleted', 'myShowsOrder', 'wrappedSince', 'streamNames', 'browserAds', 'browserDark', 'browserDesktop', 'fav', 'tmdb'];
     // One failed key must not abandon the rest of the wipe, and
     // ~70 sequential channel round-trips kept the clear spinner
     // (and the window to toggle things back on) open for seconds.
@@ -229,24 +231,91 @@ class _SettingsState extends State<SettingsScreen> {
     if (mounted) _say(tr('Deleted. Close and reopen the app.'));
     // Account choice wiped too: back to the login screen.
     profileName.value = 'Guest';
+    profileEmail.value = '';
+    adminVerified.value = false;
     authMode.value = '';
   }
 
 
   // ---------------------------------------------------------- profile
-  Future<void> _googleHonest() => showDialog<void>(
+  bool _profileBusy = false;
+
+  /// Profile tap: guest -> real Google sign-in; signed in -> sign
+  /// out / switch account. Admin rows follow automatically: they
+  /// need authMode 'google' AND native verified admin (bridge).
+  Future<void> _profileTap() async {
+    if (_profileBusy) return;
+    if (authMode.value == 'google') {
+      final String? action = await showDialog<String>(
         context: context,
         builder: (d) => AlertDialog(
-          title: Text(tr('Google login is not available yet')),
-          content: Text(tr(
-              'Google login is not available yet. Stay in guest mode — your data is saved on this phone.')),
+          title: Text(profileName.value),
+          content: Text(profileEmail.value.isEmpty
+              ? tr('Sign out / switch account?')
+              : '${profileEmail.value}\n\n'
+                  '${tr('Sign out / switch account?')}'),
           actions: [
-            FilledButton(
+            TextButton(
                 onPressed: () => Navigator.pop(d),
-                child: Text(tr('Got it'))),
+                child: Text(tr('Cancel'))),
+            TextButton(
+                onPressed: () => Navigator.pop(d, 'switch'),
+                child: Text(tr('Sign out / switch account'))),
+            FilledButton(
+                onPressed: () => Navigator.pop(d, 'out'),
+                child: Text(tr('Sign out'))),
           ],
         ),
       );
+      if (!mounted || action == null) return;
+      if (action == 'out') {
+        _profileBusy = true;
+        fpsMeterOn.value = false;
+        // authMode '' returns the app to the login screen; local
+        // data stays. Native session is signed out too.
+        await signOutToLogin();
+        _profileBusy = false;
+        return;
+      }
+      // Switch: fall through to the picker. Native sign-in signs
+      // the Google client out first so the account chooser shows;
+      // cancelling keeps the current session/profile untouched.
+    }
+    _profileBusy = true;
+    final String code = await signInWithGoogle();
+    _profileBusy = false;
+    if (!mounted) return;
+    if (code == 'ok') {
+      // Admin may have just landed: restore the FPS pref for admins,
+      // keep it off for everyone else.
+      final String? f = await getPref('fpsMeter');
+      if (mounted && !_fpsTouched) {
+        setState(() => fpsMeter = f == '1');
+        fpsMeterOn.value = fpsMeter && adminVerified.value;
+      }
+      return;
+    }
+    if (code == 'cancelled') return;
+    await showDialog<void>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: Text(tr(code == 'not_configured'
+            ? 'Google login is not available yet'
+            : 'Sign in')),
+        content: Text(tr(code == 'not_configured'
+            ? 'Firebase is not configured in this build, so Google '
+                'login is not available. Stay in guest mode — your data is being saved '
+                'on this phone. Google login will work once Firebase is '
+                'configured.'
+            : 'Could not load. Try again')),
+        actions: [
+          FilledButton(
+              onPressed: () => Navigator.pop(d),
+              child: Text(tr('Got it'))),
+        ],
+      ),
+    );
+  }
 
   // ------------------------------------------------- PIN + recovery
   static const _recoveryQuestions = [
@@ -481,8 +550,7 @@ class _SettingsState extends State<SettingsScreen> {
       'hides: ${hides.value.length}',
       'appStats installs: ${stats.length}'
           '${stats.isEmpty ? ' (Firebase not configured or no records)' : ''}',
-      '${tr('Account')}: ${authMode.value == 'guest' ? tr('Guest') : tr('Not signed in')} '
-          '',
+      '${tr('Account')}: ${authMode.value == 'google' ? (profileEmail.value.isEmpty ? profileName.value : profileEmail.value) : authMode.value == 'guest' ? tr('Guest') : tr('Not signed in')}',
     ];
     await showDialog<void>(
       context: context,
@@ -890,16 +958,53 @@ class _SettingsState extends State<SettingsScreen> {
     final sections = <Widget Function()>[
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _head(tr('Profile')),
-            Glass(
-              onTap: _googleHonest,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              child: Row(children: [
-                const Icon(Icons.person_outline, size: 26),
-                const SizedBox(width: 12),
-                Expanded(child: Text(tr('Sign in to set up your profile.'),
-                    style: const TextStyle(fontSize: 15))),
-                const Icon(Icons.chevron_right, size: 20),
-              ]),
+            // Live account state: google shows name + email (tap =
+            // sign out / switch), guest shows Sign in (tap = real
+            // Google sign-in). Never a signed-in label for a guest.
+            ListenableBuilder(
+              listenable: Listenable.merge(
+                  [authMode, profileName, profileEmail]),
+              builder: (_, __) {
+                final bool google = authMode.value == 'google';
+                return Glass(
+                  onTap: _profileTap,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                  child: Row(children: [
+                    Icon(
+                        google
+                            ? Icons.account_circle_outlined
+                            : Icons.person_outline,
+                        size: 26),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                              google
+                                  ? (profileName.value.isEmpty
+                                      ? profileEmail.value
+                                      : profileName.value)
+                                  : tr('Sign in'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 15)),
+                          Text(
+                              google
+                                  ? profileEmail.value
+                                  : tr('Guest'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 12, color: Colors.white54)),
+                        ],
+                      ),
+                    ),
+                    const Icon(Icons.chevron_right, size: 20),
+                  ]),
+                );
+              },
             ),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -1106,7 +1211,7 @@ class _SettingsState extends State<SettingsScreen> {
             _head(tr('About')),
             Glass(
                 child: Text(tr('Onair · version 1.0\nThe first app of Mir Tausif') +
-                    '\nBuild stamp: 2026-12-23 screenshot-fix-2 (beta-55+)')),
+                    '\nBuild stamp: 2026-12-24 screenshot-fix-3 (beta-84+)')),
             const SizedBox(height: 10),
             const SizedBox(height: 10),
             Glass(
