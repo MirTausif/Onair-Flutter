@@ -53,6 +53,7 @@ class _SettingsState extends State<SettingsScreen> {
     loadViewPrefs();
     _storage = _readStorage();
     _loadToggles();
+    refreshAdminVerified();
     getPref('adultCollectOn')
         .then((v) => _collectOn.value = v == '1')
         .catchError((_) => false);
@@ -520,6 +521,7 @@ class _SettingsState extends State<SettingsScreen> {
   }
 
   Future<void> _statistics() async {
+    if (!adminVerified.value) return;
     final shows = await _countPrefList('myShowsLocal');
     final collect = await _countPrefList('adultCollect');
     final reports = await _countPrefList('problemReports');
@@ -559,6 +561,7 @@ class _SettingsState extends State<SettingsScreen> {
   }
 
   Future<void> _setCollect(bool on) async {
+    if (!adminVerified.value) return;
     _collectOn.value = on;
     await setPref('adultCollectOn', on ? '1' : '0');
     if (mounted) {
@@ -567,6 +570,7 @@ class _SettingsState extends State<SettingsScreen> {
   }
 
   Future<void> _collectVerify() async {
+    if (!adminVerified.value) return;
     if (!AdultGate.open) {
       return _say(tr('Collect verify needs 18+ ON and PIN unlock (from the Adult section)'));
     }
@@ -577,6 +581,7 @@ class _SettingsState extends State<SettingsScreen> {
   }
 
   Future<void> _collectExport() async {
+    if (!adminVerified.value) return;
     final entries = <Map<String, String>>[];
     try {
       final raw = await getPref('adultCollect');
@@ -596,6 +601,7 @@ class _SettingsState extends State<SettingsScreen> {
   }
 
   Future<void> _publishUpdateLink() async {
+    if (!adminVerified.value) return;
     final ctl = TextEditingController(
         text: await getPref('updateLink') ?? '');
     if (!mounted) {
@@ -1128,12 +1134,17 @@ class _SettingsState extends State<SettingsScreen> {
                             : k[0].toUpperCase() + k.substring(1)
                     },
                     onChanged: widget.onAccent)),
-            _toggle(tr('FPS meter (admin only)'), fpsMeter, (v) {
-              _fpsTouched = true;
-              setState(() => fpsMeter = v);
-              fpsMeterOn.value = v;
-              setPref('fpsMeter', v ? '1' : '');
-            }),
+            ValueListenableBuilder<bool>(
+              valueListenable: adminVerified,
+              builder: (_, adm, __) => adm
+                  ? _toggle(tr('FPS meter (admin only)'), fpsMeter, (v) {
+                      _fpsTouched = true;
+                      setState(() => fpsMeter = v);
+                      fpsMeterOn.value = v;
+                      setPref('fpsMeter', v ? '1' : '');
+                    })
+                  : const SizedBox(),
+            ),
             ListenableBuilder(
               listenable: Listenable.merge([gridLayout, dataSaver]),
               builder: (_, __) => Column(children: [
@@ -1247,7 +1258,13 @@ class _SettingsState extends State<SettingsScreen> {
             const SizedBox(height: 10),
             // Admin card lives inside App Update (old app order):
             // Upload update link, App statistics, Collect mode.
-            Glass(
+            // Verified admins only (old app): normal users never
+            // see Collect / statistics / update-upload rows.
+            ValueListenableBuilder<bool>(
+              valueListenable: adminVerified,
+              builder: (_, adm, __) => !adm
+                  ? const SizedBox()
+                  : Glass(
               padding: const EdgeInsets.all(16),
               child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1324,6 +1341,7 @@ class _SettingsState extends State<SettingsScreen> {
                       onTap: _collectExport,
                     ),
                   ]),
+                  ),
             ),
             _head(tr('About')),
             Glass(

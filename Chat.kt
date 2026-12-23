@@ -75,6 +75,13 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
 
     private fun isAdmin(u: FirebaseUser) = u.isEmailVerified && u.email?.lowercase() in admins
 
+    /** For the Flutter admin gate: verified admin only, else false. */
+    fun adminVerified(): Boolean {
+        init()
+        val u = auth.currentUser ?: return false
+        return isAdmin(u)
+    }
+
     private fun name(u: FirebaseUser) =
         // getString ClassCasts on a wrong-typed stored value.
         ((try { prefs.getString("name_" + u.uid, null) }

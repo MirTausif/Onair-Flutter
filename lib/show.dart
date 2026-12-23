@@ -379,20 +379,22 @@ class _ShowScreenState extends State<ShowScreen> {
                             fontWeight: FontWeight.w800)),
                   ),
                 ),
-              Positioned(
-                left: 6,
-                bottom: 6,
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                      color: Colors.black54,
-                      borderRadius: BorderRadius.circular(6)),
-                  child: Text(item.primarySite,
-                      style:
-                          const TextStyle(color: Colors.white, fontSize: 10)),
+              // Poster source name is admin-only (old app srcNameOk).
+              if (adminVerified.value)
+                Positioned(
+                  left: 6,
+                  bottom: 6,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                        color: Colors.black54,
+                        borderRadius: BorderRadius.circular(6)),
+                    child: Text(item.primarySite,
+                        style: const TextStyle(
+                            color: Colors.white, fontSize: 10)),
+                  ),
                 ),
-              ),
             ]),
           ),
           const SizedBox(height: 6),

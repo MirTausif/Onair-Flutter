@@ -1310,8 +1310,9 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                         sites: webSeriesSites))),
                 _navChip('Manga 18+', Icons.menu_book,
                     () => _push(const MangaScreen(adult: true))),
-                _navChip('Collect', Icons.collections_bookmark,
-                    () => _push(const AdultCollectScreen())),
+                if (adminVerified.value)
+                  _navChip('Collect', Icons.collections_bookmark,
+                      () => _push(const AdultCollectScreen())),
               ],
             ),
           ),
@@ -1439,6 +1440,9 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
   @override
   void initState() {
     super.initState();
+    refreshAdminVerified().then((_) {
+      if (mounted) setState(() {});
+    });
     gateLoad(() {
       JavCatalogue.instance.load().then((_) {
         if (mounted) setState(() {});
@@ -7258,8 +7262,13 @@ class _AdultCollectState extends State<AdultCollectScreen> with _GateLoad {
   }
 
   @override
-  Widget build(BuildContext context) =>
-      _gateGuard(() => _buildOpen(context));
+  Widget build(BuildContext context) => !adminVerified.value
+      ? Scaffold(
+          appBar: AppBar(title: const Text('Collect (admin)')),
+          body: const Center(
+              child: Text('Admins only. Sign in with a verified '
+                  'admin account.')))
+      : _gateGuard(() => _buildOpen(context));
 
   Widget _buildOpen(BuildContext context) {
     return Scaffold(

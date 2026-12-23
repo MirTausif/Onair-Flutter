@@ -165,6 +165,7 @@ class _CommunityState extends State<CommunityScreen> {
       if (call.method == 'chatUser') {
         final a = call.arguments;
         state.setState(() => state.user = a is Map ? a : null);
+        adminVerified.value = a is Map && a['admin'] == true;
       } else if (call.method == 'chatMessages') {
         final a = call.arguments;
         // Filter non-Map rows once here: _shown/_members/_item cast

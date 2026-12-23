@@ -250,10 +250,15 @@ class _ShellState extends State<Shell> {
     // A toggle flipped in Settings before this read lands wins
     // over the restore (it used to snap back).
     final fpsBefore = fpsMeterOn.value;
-    getPref('fpsMeter')
-        .then((v) {
-          if (fpsMeterOn.value == fpsBefore) fpsMeterOn.value = v == '1';
-        })
+    refreshAdminVerified().then((_) {
+      if (!adminVerified.value) {
+        fpsMeterOn.value = false;
+        return;
+      }
+      getPref('fpsMeter').then((v) {
+        if (fpsMeterOn.value == fpsBefore) fpsMeterOn.value = v == '1';
+      });
+    })
         .catchError((Object e) { debugPrint('FPS pref: $e'); });
   }
 

@@ -10,6 +10,22 @@ const _ch = MethodChannel('onair');
 
 final favorites = ValueNotifier<Set<String>>({});
 
+/// Verified-admin state (old app sitesIsAdmin): true only when the
+/// native side confirms a signed-in, email-verified admin account
+/// (Chat.kt isAdmin, same two emails as the Firestore rules).
+/// Guest / signed-out / unverified / no Firebase = false, so every
+/// admin-only row stays hidden for normal users.
+final adminVerified = ValueNotifier<bool>(false);
+
+Future<void> refreshAdminVerified() async {
+  try {
+    adminVerified.value =
+        await _ch.invokeMethod<bool>('chatAdmin') ?? false;
+  } catch (_) {
+    adminVerified.value = false;
+  }
+}
+
 Future<void>? _favoritesLoading;
 
 Future<void> loadFavorites() {

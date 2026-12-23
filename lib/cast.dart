@@ -5,7 +5,8 @@ import 'i18n.dart';
 import 'package:flutter/material.dart';
 import 'adult.dart' show ActressProfileScreen;
 import 'adult_fetch.dart' show StarItem, fetchStars;
-import 'bridge.dart' show getPref, openExternalChrome, setPref;
+import 'bridge.dart'
+    show adminVerified, getPref, openExternalChrome, setPref;
 import 'show.dart' show ShowDetail;
 import 'show_fetch.dart' show ShowCatalogue, ShowItem, showCleanKey, tmdbViaWorker;
 import 'theme.dart';
@@ -888,10 +889,11 @@ class _PersonPageState extends State<_PersonPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   if (hit != null && hit.dub) _chip('DUB'),
-                  // Source label: catalogue site, else TMDB.
-                  _chip(hit?.primarySite.isNotEmpty == true
-                      ? hit!.primarySite
-                      : 'TMDB'),
+                  // Source label is admin-only (old app srcNameOk).
+                  if (adminVerified.value)
+                    _chip(hit?.primarySite.isNotEmpty == true
+                        ? hit!.primarySite
+                        : 'TMDB'),
                 ]),
           ),
         ]),
