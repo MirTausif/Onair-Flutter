@@ -7614,7 +7614,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     // catalogue cards exist (phone 2026-12-23: "দুঃখিত, আমি
     // এধরনের অনুরোধে সাহায্য করতে পারব না" with no cards).
     if (RegExp(
-            r'সাহায্য করতে পারব না|সাহায্য করতে পারছি না|I can.t help|I cannot help|unable to help',
+            r"সাহায্য করতে পারব না|সাহায্য করতে পারছি না|can['’]?t help|cannot help|unable to help|sorry,? but I",
             caseSensitive: false)
         .hasMatch(reply)) {
       reply = '';
