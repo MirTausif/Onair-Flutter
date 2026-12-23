@@ -20,6 +20,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'adult_fetch.dart';
+import 'jav_hub_assets.dart';
 import 'i18n.dart' show tr;
 import 'bridge.dart';
 import 'theme.dart'
@@ -933,7 +934,8 @@ class JavCard extends StatelessWidget {
   }
 }
 
-Widget _grid(BuildContext context, List<JavItem> items, {bool shrink = false}) {
+Widget _grid(BuildContext context, List<JavItem> items,
+    {bool shrink = false, bool wide = false}) {
   // Blank/junk cards (URL subtitle, no title, no code) never show.
   final List<JavItem> shown = items
       .where((JavItem it) =>
@@ -944,16 +946,100 @@ Widget _grid(BuildContext context, List<JavItem> items, {bool shrink = false}) {
     physics: shrink ? const NeverScrollableScrollPhysics() : null,
     padding: const EdgeInsets.all(10),
     gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-      crossAxisCount: gridCols(context, target: 170),
+      crossAxisCount: wide ? 2 : gridCols(context, target: 170),
       crossAxisSpacing: 10,
       mainAxisSpacing: 12,
-      childAspectRatio: 0.62,
+      childAspectRatio: wide ? 1.02 : 0.62,
     ),
     itemCount: shown.length,
     itemBuilder: (BuildContext context, int i) =>
         RepaintBoundary(child: JavCard(item: shown[i])),
   );
 }
+
+
+/// Old Adult hub tile icon: verbatim AD_BX SVG path (24x24) drawn
+/// white on the old gradient. Parser covers M/L/H/V/C/Q/Z + the
+/// Wetreel <g transform> wrapper; fill-rule evenodd honoured.
+class _OldTileIcon extends StatelessWidget {
+  const _OldTileIcon(this.svg, {this.size = 27});
+  final String svg;
+  final double size;
+  @override
+  Widget build(BuildContext context) => CustomPaint(
+      size: Size.square(size), painter: _SvgPathPainter(svg));
+}
+
+class _SvgPathPainter extends CustomPainter {
+  _SvgPathPainter(this.svg);
+  final String svg;
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Paint paint = Paint()..color = Colors.white;
+    canvas.scale(size.width / 24, size.height / 24);
+    // Wetreel wrapper: translate(12 12.4) scale(.066) translate(-256 -253.5)
+    final RegExp tr = RegExp(
+        r'translate\(([\d.]+) ([\d.]+)\) scale\(([\d.]+)\) translate\((-?[\d.]+) (-?[\d.]+)\)');
+    final RegExpMatch? tm = tr.firstMatch(svg);
+    if (tm != null) {
+      canvas.translate(double.parse(tm.group(1)!), double.parse(tm.group(2)!));
+      final double k = double.parse(tm.group(3)!);
+      canvas.scale(k, k);
+      canvas.translate(double.parse(tm.group(4)!), double.parse(tm.group(5)!));
+    }
+    for (final RegExpMatch m
+        in RegExp(r'd="([^"]+)"').allMatches(svg)) {
+      canvas.drawPath(_parse(m.group(1)!), paint);
+    }
+  }
+
+  Path _parse(String d) {
+    final Path path = Path()..fillType = PathFillType.evenOdd;
+    final List<String> tok = RegExp(r'[MLHVCQZmlhvcqz]|-?\d*\.?\d+')
+        .allMatches(d)
+        .map((RegExpMatch m) => m.group(0)!)
+        .toList();
+    int i = 0;
+    double cx = 0, cy = 0, sx = 0, sy = 0;
+    String cmd = '';
+    double num() => double.parse(tok[i++]);
+    bool isCmd(String t) => RegExp(r'^[A-Za-z]$').hasMatch(t);
+    while (i < tok.length) {
+      if (isCmd(tok[i])) cmd = tok[i++];
+      switch (cmd) {
+        case 'M':
+          cx = num(); cy = num(); sx = cx; sy = cy;
+          path.moveTo(cx, cy); cmd = 'L'; break;
+        case 'L':
+          cx = num(); cy = num(); path.lineTo(cx, cy); break;
+        case 'H':
+          cx = num(); path.lineTo(cx, cy); break;
+        case 'V':
+          cy = num(); path.lineTo(cx, cy); break;
+        case 'C':
+          final double x1 = num(), y1 = num(), x2 = num(), y2 = num();
+          cx = num(); cy = num();
+          path.cubicTo(x1, y1, x2, y2, cx, cy); break;
+        case 'Q':
+          final double x1 = num(), y1 = num();
+          cx = num(); cy = num();
+          path.quadraticBezierTo(x1, y1, cx, cy); break;
+        case 'Z':
+        case 'z':
+          path.close(); cx = sx; cy = sy; break;
+        default:
+          i++; break;
+      }
+    }
+    return path;
+  }
+
+  @override
+  bool shouldRepaint(_SvgPathPainter old) => old.svg != svg;
+}
+
+Color _hexColor(String h) =>
+    Color(0xFF000000 | int.parse(h.substring(1), radix: 16));
 
 // ------------------------------------------------------------------- hub
 
@@ -990,6 +1076,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   List<StarItem> _hubStars = <StarItem>[];
   bool _verifyChecked = false;
   bool _uncOnly = false;
+  int _aiLine = 0;
+  Timer? _aiTimer;
 
 
   @override
@@ -1005,6 +1093,9 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             r.where((StarItem st) => st.cat == 'jv' && st.photo.isNotEmpty).take(18).toList());
       }
     }).catchError((Object e) => debugPrint('hub stars failed: $e'));
+    _aiTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (mounted) setState(() => _aiLine = (_aiLine + 1) % 4);
+    });
     gateLoad(() {
       JavCatalogue.instance.load().then((_) {
         if (mounted) setState(() {});
@@ -1017,6 +1108,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   void dispose() {
     _liveGen++;
     _debounce?.cancel();
+    _aiTimer?.cancel();
     _search.dispose();
     super.dispose();
   }
@@ -1204,37 +1296,82 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     final String actressHit = _actressHit;
     final String studioHit = _studioHit;
     return Scaffold(
-      appBar: AppBar(title: const Text('JAV')),
-      body: Column(
+      backgroundColor: const Color(0xFF0B0410),
+      body: DefaultTextStyle.merge(
+        style: const TextStyle(color: Color(0xFFF4EEFA)),
+        child: Column(
         children: <Widget>[
+          // Old .jh-top: cherry/moon/pagoda banner, back circle,
+          // JAV wordmark + bell/gear, search pill over the art.
           Container(
             width: double.infinity,
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(colors: <Color>[
-                Color(0xFF1A1A1A),
-                Color(0xFF3A1020),
-              ]),
+            decoration: BoxDecoration(
+              image: DecorationImage(
+                image: MemoryImage(base64Decode(javBannerB64)),
+                fit: BoxFit.cover,
+                alignment: Alignment.topCenter,
+              ),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
+            child: Container(
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: <Color>[Color(0x000B0410), Color(0xFF0B0410)],
+                  stops: <double>[0.66, 1],
+                ),
+              ),
+              padding: EdgeInsets.fromLTRB(
+                  9, MediaQuery.of(context).padding.top + 8, 9, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(children: <Widget>[
+                    _jhCircle(Icons.chevron_left,
+                        () => Navigator.of(context).maybePop()),
+                    const Spacer(),
+                  ]),
+                  const SizedBox(height: 26),
+                  Row(children: <Widget>[
+                    Image.memory(base64Decode(javLogoB64), height: 34),
+                    const Spacer(),
+                    _jhCircle(Icons.notifications_none, () {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text(tr('Coming soon'))));
+                    }),
+                    const SizedBox(width: 8),
+                    _jhCircle(Icons.settings_outlined, () {
+                      Navigator.of(context).maybePop();
+                    }),
+                  ]),
+                  const SizedBox(height: 16),
                 TextField(
                   controller: _search,
                   decoration: InputDecoration(
                     hintText: tr('Search actresses, studios, codes…'),
-                    prefixIcon: const Icon(Icons.search),
+                    hintStyle: const TextStyle(color: Colors.white54),
                     filled: true,
+                    fillColor: const Color(0x8C280A32),
+                    prefixIcon: const Icon(Icons.search, color: Colors.white70),
                     border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(14),
-                        borderSide: BorderSide.none),
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: const BorderSide(
+                            color: Color(0x59FF50C8))),
+                    enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: const BorderSide(
+                            color: Color(0x59FF50C8))),
+                    focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: const BorderSide(
+                            color: Color(0xFFFF2FB3))),
                     suffixIcon: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
                         if (_search.text.isNotEmpty)
                           IconButton(
                             tooltip: 'Clear',
-                            icon: const Icon(Icons.close),
+                            icon: const Icon(Icons.close, color: Colors.white70),
                             onPressed: () {
                               _debounce?.cancel();
                               _liveGen++;
@@ -1253,7 +1390,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                         IconButton(
                           tooltip: tr('Filters'),
                           icon: Icon(Icons.tune,
-                              color: _uncOnly ? Colors.pinkAccent : null),
+                              color: _uncOnly ? const Color(0xFFFF2FB3) : Colors.white70),
                           onPressed: _openFilter,
                         ),
                       ],
@@ -1285,29 +1422,54 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                   },
                   onSubmitted: (_) => _runLive(),
                 ),
-              ],
+                ],
+              ),
             ),
           ),
           if (_query.isEmpty) ...<Widget>[
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
               child: InkWell(
                 onTap: () => _push(const JavAiScreen()),
-                borderRadius: BorderRadius.circular(14),
+                borderRadius: BorderRadius.circular(18),
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                   decoration: BoxDecoration(
-                    gradient: const LinearGradient(colors: <Color>[
-                      Color(0xFF3A1020), Color(0xFF7A0F2E)]),
-                    borderRadius: BorderRadius.circular(14),
+                    color: const Color(0xFF2A0A2E),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: const Color(0x59FF50C8)),
                   ),
                   child: Row(children: <Widget>[
-                    const Icon(Icons.smart_toy, color: Colors.white),
-                    const SizedBox(width: 10),
-                    Expanded(child: Text(
-                      tr('Ask me — chat to find your video'),
-                      style: const TextStyle(color: Colors.white,
-                          fontWeight: FontWeight.w700))),
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: const BoxDecoration(
+                        gradient: LinearGradient(colors: <Color>[
+                          Color(0xFFFF2FB3), Color(0xFFC4128A)]),
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(Icons.auto_awesome,
+                          color: Colors.white, size: 22),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                        child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 400),
+                      child: Text(
+                        tr(const <String>[
+                          'Not sure which JAV to watch? Ask me 🫦',
+                          'Tell me the story, I will find the code',
+                          'Uncensored, amateur, married wife — whatever you want, just say it',
+                          'Ask me — chat to find your video',
+                        ][_aiLine]),
+                        key: ValueKey<int>(_aiLine),
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700),
+                      ),
+                    )),
                     const Icon(Icons.chevron_right, color: Colors.white70),
                   ]),
                 ),
@@ -1411,14 +1573,29 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                                 _shortTiles(context, items)),
                             _sortTabs(context),
                             _categoryChips(context),
-                            _grid(context, items, shrink: true),
+                            _grid(context, items, shrink: true, wide: true),
                           ]),
           ),
         ],
+        ),
       ),
     );
   }
 
+
+  Widget _jhCircle(IconData icon, VoidCallback onTap) => InkWell(
+        onTap: onTap,
+        customBorder: const CircleBorder(),
+        child: Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.1),
+            shape: BoxShape.circle,
+          ),
+          child: Icon(icon, color: Colors.white, size: 22),
+        ),
+      );
 
   void _openFilter() {
     showModalBottomSheet<void>(
@@ -1449,19 +1626,54 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
 
   Widget _hubRow(BuildContext context, String title, String seeAll,
       VoidCallback onSeeAll, Widget child) {
-    return Column(crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 14, 8, 6),
-            child: Row(children: <Widget>[
-              Expanded(child: Text(title,
-                  style: const TextStyle(
-                      fontSize: 16, fontWeight: FontWeight.w800))),
-              TextButton(onPressed: onSeeAll, child: Text(seeAll)),
-            ]),
-          ),
-          child,
-        ]);
+    // Old .jh-sec panel: translucent, pink border, pink bar title.
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 14, 12, 0),
+      padding: const EdgeInsets.fromLTRB(0, 12, 0, 10),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.04),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0x2EFF50C8)),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 0, 8, 10),
+              child: Row(children: <Widget>[
+                Container(width: 4, height: 20,
+                    color: const Color(0xFFFF2FB3)),
+                const SizedBox(width: 8),
+                if (title == tr('Shorts')) ...<Widget>[
+                  Container(
+                    width: 26, height: 26,
+                    decoration: BoxDecoration(
+                        color: Colors.red,
+                        borderRadius: BorderRadius.circular(7)),
+                    child: const Icon(Icons.play_arrow,
+                        color: Colors.white, size: 17),
+                  ),
+                  const SizedBox(width: 7),
+                ],
+                Expanded(child: Text(title,
+                    style: const TextStyle(
+                        fontSize: 17, fontWeight: FontWeight.w800,
+                        color: Colors.white))),
+                TextButton(
+                    onPressed: onSeeAll,
+                    child: Text(seeAll,
+                        style: TextStyle(
+                            color: seeAll == 'VIEW ALL'
+                                ? Colors.redAccent
+                                : const Color(0xFFFF8AD8),
+                            fontSize: 13,
+                            fontWeight: seeAll == 'VIEW ALL'
+                                ? FontWeight.w800
+                                : FontWeight.w400))),
+              ]),
+            ),
+            child,
+          ]),
+    );
   }
 
   // JAV studios: old JVH_STU_ORD/JVH_LOGO seed (996/647).
@@ -1583,8 +1795,14 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               child: SizedBox(
                 width: 72,
                 child: Column(children: <Widget>[
-                  CircleAvatar(
-                    radius: 34,
+                  Container(
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                          color: const Color(0xFFFF2FB3), width: 2),
+                    ),
+                    child: CircleAvatar(
+                    radius: 32,
                     backgroundImage:
                         photo.isEmpty ? null : NetworkImage(photo),
                     onBackgroundImageError: (Object e, StackTrace? s) {},
@@ -1593,6 +1811,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                             style: const TextStyle(
                                 fontSize: 24, fontWeight: FontWeight.w900))
                         : null,
+                    ),
                   ),
                   const SizedBox(height: 4),
                   Text(name, maxLines: 2, textAlign: TextAlign.center,
@@ -1623,10 +1842,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       }
     }
     return SizedBox(
-      height: 150,
+      height: 168,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 14),
         itemCount: shown.length,
         itemBuilder: (BuildContext c, int i) => Padding(
           padding: const EdgeInsets.only(right: 10),
@@ -1668,19 +1887,37 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       'Latest', 'Popular', 'Most Viewed', 'Top Rated'
     ];
     return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 12, 10, 0),
+      padding: const EdgeInsets.fromLTRB(12, 16, 12, 0),
       child: Row(
         children: <Widget>[
           for (final String t in tabs)
             Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: ChoiceChip(
-                label: Text(tr(t)),
-                selected: _chip == t,
-                onSelected: (_) => setState(() {
+              padding: const EdgeInsets.only(right: 18),
+              child: InkWell(
+                onTap: () => setState(() {
                   _chip = t;
                   _visCache = null;
                 }),
+                child: Container(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  decoration: BoxDecoration(
+                    border: Border(
+                        bottom: BorderSide(
+                            color: _chip == t
+                                ? const Color(0xFFFF2FB3)
+                                : Colors.transparent,
+                            width: 2)),
+                  ),
+                  child: Text(tr(t),
+                      style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: _chip == t
+                              ? FontWeight.w800
+                              : FontWeight.w500,
+                          color: _chip == t
+                              ? Colors.white
+                              : Colors.white60)),
+                ),
               ),
             ),
         ],
@@ -1690,28 +1927,43 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
 
   // 40 JAV categories (old hub): tap searches catalogue + live.
   static const List<String> _javCategories = <String>[
-    'Uncensored', 'Married Woman', 'Creampie', 'Big Tits', 'Schoolgirl',
-    'Office Lady', 'Nurse', 'Teacher', 'Cosplay', 'Uniform', 'Maid',
-    'Sister', 'Mother', 'Wife', 'Cheating', 'Massage', 'Hot Spring',
-    'Lesbian', 'Threesome', 'Blowjob', 'Handjob', 'Facial', 'Bukkake',
-    'Squirting', 'Anal', 'Bondage', 'BDSM', 'Rape', 'Sleeping',
-    'Voyeur', 'Amateur', 'Mature', 'MILF', 'Teen', 'Loli', 'Glasses',
-    'Stockings', 'Swimsuit', 'Bunny Girl', 'Idol',
+    'All', 'Uncensored', 'VR', 'Amateur', 'Beautiful Girl', 'Big Tits',
+    'Solowork', 'Married Woman', 'Creampie', 'Facial', 'Deep Throat',
+    'School Uniform', 'Cosplay', 'Blowjob', 'Squirting', 'Anal',
+    'Lesbian', 'Threesome/Foursome', 'Masturbation', 'Bondage',
+    'Mature', 'NTR', 'Massage', 'Office', 'Nurse', 'Teacher', 'Maid',
+    'Hot Spring', 'Outdoor', 'POV', 'Debut', 'Idol', 'Swimsuit',
+    'Lingerie', 'Pantyhose', 'Mini Skirt', 'Glasses', 'Tattoo',
+    'Pregnant', 'Facials',
   ];
+  String _catSel = 'All';
 
   Widget _categoryChips(BuildContext context) {
     return SizedBox(
       height: 44,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
         itemCount: _javCategories.length,
         itemBuilder: (BuildContext c, int i) => Padding(
           padding: const EdgeInsets.only(right: 8),
           child: ActionChip(
             label: Text(tr(_javCategories[i])),
+            backgroundColor: _catSel == _javCategories[i]
+                ? const Color(0xFFFF2FB3)
+                : const Color(0xFF1A0A20),
+            labelStyle: TextStyle(
+                color: _catSel == _javCategories[i]
+                    ? Colors.white
+                    : const Color(0xFFDDDDDD)),
+            side: const BorderSide(color: Color(0x4DFF50C8)),
             onPressed: () {
+              if (_javCategories[i] == 'All') {
+                setState(() => _catSel = 'All');
+                return;
+              }
               final String q = _javCategories[i];
+              setState(() => _catSel = q);
               _search.text = q;
               setState(() {
                 _query = q;
@@ -1776,6 +2028,9 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
 
   Widget _tile(String label, IconData icon, Color a, Color b,
       VoidCallback onTap) {
+    final List<String>? old = adultTileIcons
+        .where((List<String> e) => e[0] == label)
+        .firstOrNull;
     // Glass like Live/Gaming/Show cards; the hub tiles were the
     // only flat surfaceContainerHighest boxes in the sections.
     return Glass(
@@ -1792,14 +2047,23 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                 gradient: LinearGradient(
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
-                    colors: <Color>[a, b]),
+                    colors: old == null
+                        ? <Color>[a, b]
+                        : <Color>[_hexColor(old[1]), _hexColor(old[2])]),
                 borderRadius: BorderRadius.circular(16),
               ),
-              child: Icon(icon, color: Colors.white, size: 27),
+              clipBehavior: Clip.antiAlias,
+              child: label == 'JAV'
+                  ? Image.memory(base64Decode(javTileB64),
+                      fit: BoxFit.cover, width: 52, height: 52)
+                  : old != null && old[3].isNotEmpty
+                      ? Center(child: _OldTileIcon(old[3], size: 30))
+                      : Icon(icon, color: Colors.white, size: 27),
             ),
             const SizedBox(height: 8),
-            Text(label,
-                maxLines: 1,
+            Text(tr(label),
+                maxLines: 2,
+                textAlign: TextAlign.center,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
                     fontSize: 13, fontWeight: FontWeight.w800)),
