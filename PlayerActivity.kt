@@ -92,6 +92,11 @@ class PlayerActivity : Activity() {
     private var timeLabel: TextView? = null
     private var liveBadge: TextView? = null
     private var spinner: android.widget.ProgressBar? = null
+    private var swipeLabel: TextView? = null // brightness/volume %
+    private var swipeMode = 0 // 0 undecided, 1 brightness, 2 volume
+    private var swipeAccum = 0f
+    private var swipeVolFrac = 0f // sub-step volume remainder
+    private val hideSwipe = Runnable { swipeLabel?.visibility = View.GONE }
     private var centreCluster: View? = null
     private var scrubbing = false
     private var totalFailures = 0 // engine log: every source failure
@@ -801,6 +806,16 @@ class PlayerActivity : Activity() {
         root.addView(spinner, FrameLayout.LayoutParams(dp(40), dp(40),
             Gravity.CENTER).apply { setMargins(0, 0, 0, dp(150)) })
         root.addView(box, FrameLayout.LayoutParams(dp(360), -2, Gravity.CENTER))
+        // Old-player swipe indicator (gShow): centre pill with %.
+        swipeLabel = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            background = sheet()
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+        }
+        root.addView(swipeLabel, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         root.addView(shield)
         setContentView(root)
         // Single tap toggles the glass UI; double tap seeks -/+10 s
@@ -820,8 +835,54 @@ class PlayerActivity : Activity() {
                     hideUi()
                     return true
                 }
+                // Old player: vertical swipe, left half brightness,
+                // right half volume (index.html GZ gesture). Only a
+                // clearly vertical drag engages, so taps, double-tap
+                // seek and horizontal moves are untouched.
+                override fun onScroll(e1: android.view.MotionEvent?,
+                    e2: android.view.MotionEvent, dx: Float, dy: Float): Boolean {
+                    if (locked || e1 == null) return false
+                    if (swipeMode == 0) {
+                        swipeAccum += dy
+                        if (kotlin.math.abs(swipeAccum) < dp(24)) return false
+                        swipeMode = if (e1.x < view.width / 2f) 1 else 2
+                    }
+                    val frac = dy / view.height.coerceAtLeast(1)
+                    if (swipeMode == 1) {
+                        val attrs = window.attributes
+                        val cur = if (attrs.screenBrightness >= 0f)
+                            attrs.screenBrightness else 0.5f
+                        val next = (cur + frac).coerceIn(0.02f, 1f)
+                        attrs.screenBrightness = next
+                        window.attributes = attrs
+                        showSwipe("Brightness ${(next * 100).roundToInt()}%")
+                    } else {
+                        val am = getSystemService(Context.AUDIO_SERVICE)
+                            as android.media.AudioManager
+                        val max = am.getStreamMaxVolume(
+                            android.media.AudioManager.STREAM_MUSIC)
+                        val cur = am.getStreamVolume(
+                            android.media.AudioManager.STREAM_MUSIC)
+                        // Per-event steps are <1 volume notch on a
+                        // slow swipe; carry the fraction or volume
+                        // would never move.
+                        swipeVolFrac += frac * max
+                        val step = swipeVolFrac.toInt()
+                        swipeVolFrac -= step
+                        val next = (cur + step).coerceIn(0, max)
+                        if (next != cur) am.setStreamVolume(
+                            android.media.AudioManager.STREAM_MUSIC, next, 0)
+                        showSwipe("Volume ${if (max > 0) next * 100 / max else 0}%")
+                    }
+                    return true
+                }
             })
-        view.setOnTouchListener { _, event -> gestures.onTouchEvent(event) }
+        view.setOnTouchListener { _, event ->
+            if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                swipeMode = 0; swipeAccum = 0f; swipeVolFrac = 0f
+            }
+            gestures.onTouchEvent(event)
+        }
         showUi()
         sleeper.post(overlayTick)
         current = startIndex
@@ -1283,6 +1344,13 @@ class PlayerActivity : Activity() {
     }
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+
+    private fun showSwipe(text: String) {
+        swipeLabel?.text = text
+        swipeLabel?.visibility = View.VISIBLE
+        sleeper.removeCallbacks(hideSwipe)
+        sleeper.postDelayed(hideSwipe, 700L)
+    }
 
     private fun sheet() = GradientDrawable().apply {
         cornerRadius = dp(22).toFloat()

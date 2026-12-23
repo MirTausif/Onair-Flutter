@@ -1103,10 +1103,30 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         setState(() {
           final Set<String> seen =
               _live.map((JavItem i) => i.url).toSet();
-          _live = <JavItem>[
-            ..._live,
-            ...r.items.where((JavItem i) => seen.add(i.url)),
-          ];
+          final List<JavItem> fresh = <JavItem>[];
+          for (final JavItem i in r.items) {
+            if (!seen.add(i.url)) continue;
+            // Catalogue + live merged: a live hit for a catalogue
+            // code folds its source into that card (source count
+            // grows, detail Where gains the site) instead of a
+            // second 1-source duplicate card below it. A live-only
+            // poster still shows when the catalogue card has none.
+            final JavItem? cat =
+                i.code.isEmpty ? null : JavCatalogue.instance.exact(i.code);
+            if (cat != null && cat.poster.isNotEmpty) {
+              final Set<String> have =
+                  cat.sources.map((JavSource s) => s.url).toSet();
+              for (final JavSource s in i.sources) {
+                if (have.add(s.url) && cat.sources.length < 40) {
+                  cat.sources.add(s);
+                }
+              }
+              _visCache = null; // source counts changed
+              continue;
+            }
+            fresh.add(i);
+          }
+          _live = <JavItem>[..._live, ...fresh];
           if (r.verify &&
               !_verify.any((AdultSite s) => s.id == r.site.id)) {
             _verify = <AdultSite>[..._verify, r.site];
@@ -3022,7 +3042,12 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   // Busy from frame one: resolve starts in gateLoad, and the old
   // false flashed "No server extracted yet" before it even ran.
   bool _busy = true;
-  bool _resolveAgain = false;
+  // _busy starts true for the first frame, so it cannot also be the
+  // "resolve already running" guard: _resolveAll saw _busy, queued
+  // _resolveAgain and returned — the initial resolve NEVER ran and
+  // Refresh stayed disabled forever. _resolving is that guard.
+  bool _resolving = false;
+  List<JavSource> _pendingSources = <JavSource>[];
   Future<void>? _resolveFuture;
   final Set<String> _verifyOpened = <String>{};
   String _note = '';
@@ -3030,7 +3055,11 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   @override
   void initState() {
     super.initState();
-    _sources = List<JavSource>.from(widget.item.sources);
+    // Site ON/OFF applies to catalogue sources too: an OFF site must
+    // not appear in Where or be resolved in Source.
+    _sources = widget.item.sources
+        .where((JavSource s) => AdultGate.siteOn(s.site))
+        .toList();
     gateLoad(() {
       _resolveAll();
       if (widget.item.code.isNotEmpty) _liveMerge();
@@ -3060,40 +3089,63 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       _sources = <JavSource>[..._sources, ...added];
       _verify = verify;
     });
-    if (added.isNotEmpty) _resolveAll();
+    // Incremental: only the new live sources resolve; re-resolving
+    // everything cleared proven green rows and re-probed the lot.
+    if (added.isNotEmpty) _resolveSources(added);
   }
 
-  Future<void> _resolveAll() {
+  Future<void> _resolveAll() => _resolveSources(_sources, replace: true);
+
+  Future<void> _resolveSources(List<JavSource> sources,
+      {bool replace = false}) {
     if (!AdultGate.open) return Future<void>.value();
-    if (_busy) {
-      // Live-merged sources arriving mid-resolve were dropped: the
-      // busy guard returned and their servers never appeared.
-      _resolveAgain = true;
+    if (_resolving) {
+      // Live-merged sources arriving mid-resolve queue behind it
+      // instead of being dropped by the busy guard.
+      _pendingSources = <JavSource>[..._pendingSources, ...sources];
       return _resolveFuture ?? Future<void>.value();
     }
-    _resolveFuture = _resolveInner();
+    _resolveFuture = _resolveInner(sources, replace: replace);
     return _resolveFuture!;
   }
 
-  Future<void> _resolveInner() async {
-    setState(() {
-      _busy = true;
-      _servers = <AdultServer>[];
-    });
+  Future<void> _resolveInner(List<JavSource> sources,
+      {bool replace = false}) async {
+    _resolving = true;
+    if (mounted) {
+      setState(() {
+        _busy = true;
+        if (replace) _servers = <AdultServer>[];
+      });
+    }
     try {
-      final List<AdultServer> servers = await raceResolve(_sources,
+      final List<AdultServer> servers = await raceResolve(sources,
           onServer: (AdultServer s) {
         if (!mounted) return;
         setState(() {
-          if (!_servers.contains(s)) {
+          if (!_servers.contains(s) &&
+              !_servers.any((AdultServer e) =>
+                  e.playUrl.isNotEmpty && e.playUrl == s.playUrl)) {
             _servers = <AdultServer>[..._servers, s];
           }
         });
       });
       if (!mounted) return;
       setState(() {
-        _servers = servers;
-        _note = servers.any((AdultServer s) => s.status == 2)
+        final Set<String> seen = <String>{};
+        _servers = <AdultServer>[
+          ...(replace ? const <AdultServer>[] : _servers),
+          ...servers,
+        ].where((AdultServer s) =>
+            s.playUrl.isEmpty || seen.add(s.playUrl)).toList()
+          ..sort((AdultServer a, AdultServer b) {
+            if (a.status != b.status) return b.status.compareTo(a.status);
+            final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
+            final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
+            if (sa != sb) return sb.compareTo(sa);
+            return b.quality.compareTo(a.quality);
+          });
+        _note = _servers.any((AdultServer s) => s.status == 2)
             ? ''
             : 'No stream proven yet — yellow may still play, Verify blocked sites.';
       });
@@ -3101,12 +3153,14 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       debugPrint('detail resolve failed: $e');
       if (mounted) setState(() => _note = 'Server check failed — Refresh চাপুন');
     } finally {
-      if (mounted) setState(() => _busy = false);
-      _busy = false;
+      _resolving = false;
+      if (mounted) setState(() => _busy = _pendingSources.isNotEmpty);
+      _busy = _pendingSources.isNotEmpty;
     }
-    if (_resolveAgain && mounted) {
-      _resolveAgain = false;
-      await _resolveAll();
+    if (_pendingSources.isNotEmpty && mounted) {
+      final List<JavSource> next = _pendingSources;
+      _pendingSources = <JavSource>[];
+      await _resolveSources(next);
     }
   }
 
@@ -3177,9 +3231,19 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     if (!AdultGate.open) return;
     // Green/yellow click plays THAT server first; a red (proven dead)
     // click queues it last behind usable servers instead of first.
+    // Rest of queue best-first (green > yellow, stream > embed,
+    // quality): mid-resolve _servers is append order, so auto-next
+    // could land on a yellow embed while a green stream sat below.
     final List<AdultServer> usable = _servers
         .where((AdultServer s) => s != server && s.status != 0)
-        .toList();
+        .toList()
+      ..sort((AdultServer a, AdultServer b) {
+        if (a.status != b.status) return b.status.compareTo(a.status);
+        final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
+        final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
+        if (sa != sb) return sb.compareTo(sa);
+        return b.quality.compareTo(a.quality);
+      });
     final List<AdultServer> ordered = server.status == 0
         ? <AdultServer>[...usable, server]
         : <AdultServer>[server, ...usable];
@@ -3253,6 +3317,13 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       if (!mounted || !AdultGate.open) return;
       usable = _servers.where((AdultServer s) => s.status != 0).toList();
     }
+    usable.sort((AdultServer a, AdultServer b) {
+      if (a.status != b.status) return b.status.compareTo(a.status);
+      final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
+      final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
+      if (sa != sb) return sb.compareTo(sa);
+      return b.quality.compareTo(a.quality);
+    });
     if (usable.isNotEmpty) {
       await _playServer(usable.first);
     } else if (_servers.any((AdultServer s) => s.playUrl.isNotEmpty)) {
@@ -6223,6 +6294,8 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
   int _maxMin = 0;
   String _sort = 'relevance'; // relevance | longest | shortest | sources
   int _searchGen = 0;
+  List<AdultSite> _verify = <AdultSite>[];
+  final Set<String> _verifyOpened = <String>{};
 
   @override
   void initState() {
@@ -6399,10 +6472,18 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
     setState(() {
       _busy = true;
       _searched = false;
+      _verify = <AdultSite>[];
     });
     try {
       final List<JavItem> r = await westernSearch(q,
-          enabled: AdultGate.enabledSiteIds, keepTrailers: _keepTrailers);
+          enabled: AdultGate.enabledSiteIds,
+          keepTrailers: _keepTrailers,
+          onVerify: (AdultSite s) {
+        if (!mounted || gen != _searchGen) return;
+        if (!_verify.any((AdultSite e) => e.id == s.id)) {
+          setState(() => _verify = <AdultSite>[..._verify, s]);
+        }
+      });
       if (!mounted || gen != _searchGen) return;
       setState(() {
         _items = r;
@@ -6486,6 +6567,29 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
               if (_box.text.trim().isNotEmpty) _search();
             },
           ),
+          if (_verify.isNotEmpty)
+            Wrap(
+              spacing: 8,
+              children: _verify.map((AdultSite s) {
+                final bool opened = _verifyOpened.contains(s.id);
+                return ActionChip(
+                  avatar: const Icon(Icons.verified_user, size: 16),
+                  label: Text(opened
+                      ? 'Verify done? Recheck ${s.name}'
+                      : 'Verify ${s.name}'),
+                  onPressed: () async {
+                    if (!AdultGate.open) return;
+                    if (opened) {
+                      _verifyOpened.remove(s.id);
+                      await _search();
+                    } else {
+                      setState(() => _verifyOpened.add(s.id));
+                      await browse(s.searchUrl(_box.text.trim()));
+                    }
+                  },
+                );
+              }).toList(),
+            ),
           if (_busy) const LinearProgressIndicator(),
           Expanded(
             child: _shown.isEmpty
@@ -6531,6 +6635,8 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   bool _busy = true; // load starts in gateLoad: no not-found flash
   int _loadGen = 0;
   String _onlySite = ''; // '' = all sites, else one site id
+  List<AdultSite> _verify = <AdultSite>[];
+  final Set<String> _verifyOpened = <String>{};
 
   @override
   void initState() {
@@ -6541,7 +6647,10 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   Future<void> _load(String q) async {
     if (!AdultGate.open) return;
     final int gen = ++_loadGen;
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _verify = <AdultSite>[];
+    });
     final List<AdultSite> sites = widget.sites
         .where((AdultSite s) =>
             AdultGate.siteOn(s.id) &&
@@ -6551,8 +6660,13 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
       // Per-site catch: one throwing site used to lose every list and
       // leave _busy spinning forever.
       final List<List<JavItem>> all = await Future.wait(sites.map(
-          (AdultSite s) => genericAdultList(s, q).catchError(
-              (Object e) => <JavItem>[])));
+          (AdultSite s) => genericAdultList(s, q,
+                  onVerify: (AdultSite v) {
+                if (!mounted || gen != _loadGen) return;
+                if (!_verify.any((AdultSite e) => e.id == v.id)) {
+                  setState(() => _verify = <AdultSite>[..._verify, v]);
+                }
+              }).catchError((Object e) => <JavItem>[])));
       if (!mounted || gen != _loadGen) return;
       final Set<String> seen = <String>{};
       setState(() {
@@ -6643,6 +6757,29 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
               onSubmitted: _load,
             ),
           ),
+          if (_verify.isNotEmpty)
+            Wrap(
+              spacing: 8,
+              children: _verify.map((AdultSite s) {
+                final bool opened = _verifyOpened.contains(s.id);
+                return ActionChip(
+                  avatar: const Icon(Icons.verified_user, size: 16),
+                  label: Text(opened
+                      ? 'Verify done? Recheck ${s.name}'
+                      : 'Verify ${s.name}'),
+                  onPressed: () async {
+                    if (!AdultGate.open) return;
+                    if (opened) {
+                      _verifyOpened.remove(s.id);
+                      await _load(_box.text.trim());
+                    } else {
+                      setState(() => _verifyOpened.add(s.id));
+                      await browse(s.searchUrl(_box.text.trim()));
+                    }
+                  },
+                );
+              }).toList(),
+            ),
           if (_busy) const LinearProgressIndicator(),
           Expanded(
             child: _items.isEmpty && !_busy

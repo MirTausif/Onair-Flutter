@@ -1739,23 +1739,49 @@ class _ShowDetailState extends State<ShowDetail> {
         if (next.length >= 3) break;
       }
       if (next.isNotEmpty) {
-        final tries = await Future.wait([
-          for (final n in next)
-            resolveSourceDetailed(n,
-                episode: ep,
-                season: widget.item.season,
-                allowSearchFallback: false)
-                .catchError((Object e) =>
-                    const ResolveOutcome([], note: ''))
-        ]);
+        // Priority race, not Future.wait: waiting for the slowest
+        // of 3 backups delayed Play even when the best backup had
+        // already resolved. Complete as soon as the highest-
+        // priority success is known (every source ahead of it has
+        // finished without a stream), or when all have finished.
+        final tries = List<ResolveOutcome?>.filled(next.length, null);
+        final raceDone = Completer<void>();
+        var finished = 0;
+        void checkRace() {
+          if (raceDone.isCompleted) return;
+          for (var i = 0; i < tries.length; i++) {
+            final t = tries[i];
+            if (t == null) return; // higher priority still running
+            if (t.hasStream) {
+              raceDone.complete();
+              return;
+            }
+          }
+          if (finished >= next.length) raceDone.complete();
+        }
+
+        for (var i = 0; i < next.length; i++) {
+          final idx = i;
+          resolveSourceDetailed(next[idx],
+                  episode: ep,
+                  season: widget.item.season,
+                  allowSearchFallback: false)
+              .catchError((Object e) => const ResolveOutcome([], note: ''))
+              .then((o) {
+            tries[idx] = o;
+            finished++;
+            checkRace();
+          });
+        }
+        await raceDone.future;
         if (!mounted || gen != _resolveGen || selected != s) return;
         for (var i = 0; i < next.length; i++) {
-          if (tries[i].hasStream) {
+          if (tries[i]?.hasStream ?? false) {
             chosen = next[i];
-            outcome = ResolveOutcome(tries[i].options,
+            outcome = ResolveOutcome(tries[i]!.options,
                 note: '${s.siteName}-এ সরাসরি stream পাওয়া যায়নি, '
                     '${chosen.siteName} থেকে চলবে।',
-                episodeTotal: tries[i].episodeTotal);
+                episodeTotal: tries[i]!.episodeTotal);
             break;
           }
         }
@@ -2134,9 +2160,12 @@ class _ShowDetailState extends State<ShowDetail> {
                     ? (sources[si].hasVideo
                         ? '${sources[si].title} · Deepto Play-তেই চলবে (VIP সহ)'
                         : '${sources[si].title} · Deepto Play search page (exact page catalogue-এ নেই)')
-                    : (sources[si].hasVideo
-                        ? sources[si].title
-                        : '${sources[si].title} · no video proof'),
+                    : (sources[si].site == 'mlsbd' &&
+                            !sources[si].hasVideo
+                        ? '${sources[si].title} · MLSBD search page (backup, exact page catalogue-এ নেই)'
+                        : (sources[si].hasVideo
+                            ? sources[si].title
+                            : '${sources[si].title} · no video proof')),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis),
             trailing: Text(

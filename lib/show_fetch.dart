@@ -1678,6 +1678,35 @@ class ShowCatalogue {
             .toList();
         if (m.any((s) => s.site != 'deeptoplay')) hits = m;
       }
+      // MLSBD has zero rows in mlcat/sitecat/newcat/newcat2
+      // (harness-counted), so the part-14 backup "MLBD + MLSBD"
+      // was unreachable: MLSBD never appeared in Where/Source and
+      // auto-next never tried it. Seat it as an honest search-only
+      // backup (hasVideo false, no poster claimed): resolving it
+      // fetches the MLSBD search page and follows only an
+      // exact-title link (old TB_SITES pattern /?s=), never a
+      // fuzzy first result. Deepto branch only — movie/series
+      // Source otherwise stays catalogue-only.
+      if (!hits.any((s) => s.site == 'mlsbd')) {
+        hits = [
+          ...hits,
+          ShowSource(
+            site: 'mlsbd',
+            title: title,
+            year: year,
+            type: type == 'movie' ? 'movie' : 'tv',
+            hasVideo: false,
+            pageUrl:
+                '${showSites['mlsbd']!.origin}/?s=${Uri.encodeQueryComponent(title)}',
+            poster: '',
+            dub: false,
+            season: season,
+            spec: '',
+            meta: '',
+            langs: '',
+          ),
+        ];
+      }
       return sortSources(hits, preferredSite: 'deeptoplay');
     }
     final y = int.tryParse(year) ?? 0;
@@ -3682,7 +3711,16 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
   var usedSearchFallback = false;
   List<StreamOption> found = const [];
   var discovered = 0;
-  if (outcome.ok) {
+  // A search-only source (Deepto static row / MLSBD backup) carries
+  // the site search URL as its pageUrl. Extracting servers from
+  // that page could surface a DIFFERENT title's embed; a search
+  // page may only yield an exact-title link (fallback below reuses
+  // this fetch instead of refetching the same search).
+  final searchPath = _siteSearchPath[s.site];
+  final isSearchPage = searchPath != null &&
+      s.origin.isNotEmpty &&
+      pageUrl.startsWith('${s.origin}$searchPath');
+  if (outcome.ok && !isSearchPage) {
     discovered = discoveredEpisodeTotal(outcome.text!, s, season: effSeason);
     found =
         extractOptions(outcome.text!, s, episode: episode, season: effSeason);
@@ -3726,7 +3764,11 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
     }
   }
   if (found.isEmpty &&
-      allowSearchFallback &&
+      // A search-only source's exact-title follow is the source
+      // itself, not an optional detour: auto-next passes
+      // allowSearchFallback:false and must still reach MLSBD/Deepto
+      // search rows, or that backup could never play.
+      (allowSearchFallback || isSearchPage) &&
       (spec.isEmpty || droppedLanding) &&
       !spec.any((o) => !o.isDownload)) {
     // Title page gone/blocked/empty, or every catalogue embed failed
@@ -3738,7 +3780,25 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
     if (path != null && s.origin.isNotEmpty) {
       final searchUrl =
           '${s.origin}$path${Uri.encodeQueryComponent(s.title)}';
-      if (searchUrl != pageUrl) {
+      // Search-only source: pageUrl IS the search page and outcome
+      // already holds it; follow its exact-title link directly.
+      if (isSearchPage && outcome.ok) {
+        final link = exactTitleLink(outcome.text!, s);
+        if (link != null) {
+          final retry = await _fetchPage(link, pageUrl, attempts: 1);
+          if (retry.ok) {
+            final retryFound = extractOptions(retry.text!, s,
+                episode: episode, season: effSeason);
+            if (retryFound.isNotEmpty) {
+              found = retryFound;
+              pageUrl = link;
+              usedSearchFallback = true;
+              discovered =
+                  discoveredEpisodeTotal(retry.text!, s, season: effSeason);
+            }
+          }
+        }
+      } else if (searchUrl != pageUrl) {
         final searchOutcome =
             await _fetchPage(searchUrl, '${s.origin}/', attempts: 1);
         if (searchOutcome.ok) {

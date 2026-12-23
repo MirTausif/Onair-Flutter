@@ -162,6 +162,15 @@ const String _blockedNote =
     'এই source এখন উত্তর দিচ্ছে না (block/verification)। '
     'Website খোলা হবে না — অন্য source chip বেছে নিন বা আবার চেষ্টা করুন।';
 
+// MangaDex API bot-challenges browser user-agents ("if this isn't a
+// browser, don't send a browser UA", verified 2026-12-23: browser UA
+// -> challenge page, app UA -> JSON). adultGet's default UA is a
+// browser UA for the HTML sources, so every MangaDex API call must
+// override it or search/chapters/pages all read as blocked.
+const Map<String, String> _mangaDexHeaders = <String, String>{
+  'user-agent': 'Onair/1.0 (Android)',
+};
+
 Future<List<MangaItem>> mangaDexSearch(String query,
     {bool adult = false}) async {
   final String ratings = adult && mangaAdultAllowed()
@@ -170,7 +179,7 @@ Future<List<MangaItem>> mangaDexSearch(String query,
   final String url = 'https://api.mangadex.org/manga?limit=24'
       '&includes[]=cover_art&$ratings'
       '${query.trim().isEmpty ? '&order[followedCount]=desc' : '&title=${Uri.encodeComponent(query.trim())}'}';
-  final AdultFetchResult r = await adultGet(url, timeoutSec: 15);
+  final AdultFetchResult r = await adultGet(url, timeoutSec: 15, headers: _mangaDexHeaders);
   // API-only: a challenge/blocked answer is a note, never the
   // mangadex.org verification page.
   if (!r.ok || _isChallenge(r.body) || !r.body.trimLeft().startsWith('{')) {
@@ -245,7 +254,7 @@ Future<List<MangaChapter>> mangaDexChapters(String mangaId,
         'https://api.mangadex.org/manga/${Uri.encodeComponent(mangaId)}/feed'
         '?limit=100&offset=$offset&translatedLanguage[]=en'
         '&order[chapter]=asc&$ratings';
-    final AdultFetchResult r = await adultGet(url, timeoutSec: 15);
+    final AdultFetchResult r = await adultGet(url, timeoutSec: 15, headers: _mangaDexHeaders);
     // A later page failing keeps what already arrived instead of
     // emptying the whole list; first page failing = empty (as before).
     if (!r.ok) break;
@@ -288,7 +297,7 @@ Future<List<MangaChapter>> mangaDexChapters(String mangaId,
 Future<List<String>> mangaDexPages(String chapterId) async {
   final AdultFetchResult r = await adultGet(
       'https://api.mangadex.org/at-home/server/${Uri.encodeComponent(chapterId)}',
-      timeoutSec: 15);
+      timeoutSec: 15, headers: _mangaDexHeaders);
   if (!r.ok) return <String>[];
   try {
     final dynamic j = jsonDecode(r.body);

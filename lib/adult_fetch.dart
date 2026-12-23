@@ -1132,11 +1132,32 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
     if (href.isEmpty || !seen.add(href)) continue;
     final String inner = m.group(2) ?? '';
     String poster = '';
-    final RegExpMatch? img = RegExp(
-            r'''<img\b[^>]*(?:data-src|data-original|data-lazy-src|src)=["']([^"']+)["']''',
-            caseSensitive: false)
-        .firstMatch(inner);
-    if (img != null) poster = _abs(pageUrl, img.group(1) ?? '');
+    final RegExpMatch? imgTag =
+        RegExp(r'<img\b[^>]*>', caseSensitive: false).firstMatch(inner);
+    if (imgTag != null) {
+      // Lazy-load sites put a data:/blank placeholder in src and the
+      // real poster in data-src/srcset: attribute ORDER in the tag
+      // must not decide. Prefer lazy attrs, then srcset, then src;
+      // data: placeholders are never a poster.
+      final String tag = imgTag.group(0) ?? '';
+      String attr(String name) {
+        final RegExpMatch? m = RegExp(
+                '$name\\s*=\\s*["\']([^"\']+)["\']',
+                caseSensitive: false)
+            .firstMatch(tag);
+        return m?.group(1)?.trim() ?? '';
+      }
+
+      String cand = attr('data-src');
+      if (cand.isEmpty) cand = attr('data-original');
+      if (cand.isEmpty) cand = attr('data-lazy-src');
+      if (cand.isEmpty) {
+        final String ss = attr('srcset');
+        if (ss.isNotEmpty) cand = ss.split(',').first.trim().split(' ').first;
+      }
+      if (cand.isEmpty || cand.startsWith('data:')) cand = attr('src');
+      if (!cand.startsWith('data:')) poster = _abs(pageUrl, cand);
+    }
     String title = _stripTags(inner);
     if (title.isEmpty) {
       final RegExpMatch? t =
@@ -1230,8 +1251,10 @@ Future<LiveSiteResult> liveSearchSite(AdultSite site, String query) async {
       }
     }
   }
-  return LiveSiteResult(
-      site, items, items.isEmpty && !reachable && r.blocked, backup);
+  // No ON site silently dropped: blocked, timed out, or every
+  // domain unreachable with no items all surface Verify (timeout
+  // status 0 is not r.blocked, so it used to vanish with no chip).
+  return LiveSiteResult(site, items, items.isEmpty && !reachable, backup);
 }
 
 /// All enabled JAV sites in parallel. onSite fires as each site lands so
@@ -1253,13 +1276,17 @@ Future<List<LiveSiteResult>> liveSearchJav(String query,
 /// Western search with the trailer filter: 0-3 min items are dropped,
 /// EXCEPT PissVids/AnalVids where everything is kept.
 Future<List<JavItem>> westernSearch(String query,
-    {Set<String>? enabled, bool keepTrailers = false}) async {
+    {Set<String>? enabled,
+    bool keepTrailers = false,
+    void Function(AdultSite)? onVerify}) async {
   final List<AdultSite> sites = westernSites
       .where((AdultSite s) => enabled == null || enabled.contains(s.id))
       .toList();
   final List<List<JavItem>> all = await Future.wait(
       sites.map((AdultSite s) async {
     final LiveSiteResult r = await liveSearchSite(s, query);
+    // Blocked western sites surface Verify like JAV, never vanish.
+    if (r.verify && onVerify != null) onVerify(s);
     return r.items;
   }));
   final List<JavItem> out = <JavItem>[];
@@ -1310,13 +1337,15 @@ Future<List<JavItem>> studioSearch(String studio,
 }
 
 /// Exclusive / Wetreel / Reddit / hentai browse-or-search list.
-Future<List<JavItem>> genericAdultList(AdultSite site, String query) async {
+Future<List<JavItem>> genericAdultList(AdultSite site, String query,
+    {void Function(AdultSite)? onVerify}) async {
   final String url = query.trim().isEmpty
       ? site.browseUrl()
       : site.searchUrl(query);
   AdultFetchResult r = await adultGet(url);
   List<JavItem> items =
       r.ok ? parseListing(r.body, site, r.url, limit: 80) : <JavItem>[];
+  bool reachable = r.ok && !r.blocked;
   if (items.isEmpty) {
     for (final List<String> b in site.backups) {
       if (b.length < 2) continue;
@@ -1324,11 +1353,13 @@ Future<List<JavItem>> genericAdultList(AdultSite site, String query) async {
           ? b[0] + site.browsePath
           : b[0] + fillPath(b[1], query);
       r = await adultGet(bu);
+      if (r.ok && !r.blocked) reachable = true;
       if (!r.ok) continue;
       items = parseListing(r.body, site, r.url, limit: 80);
       if (items.isNotEmpty) break;
     }
   }
+  if (items.isEmpty && !reachable && onVerify != null) onVerify(site);
   return items;
 }
 
@@ -1362,8 +1393,35 @@ String _serverLabel(String url, int index) {
 
 /// Extract every server from a title page: direct m3u8/mp4 streams first
 /// (highest quality first — PissVids/AnalVids primary rule), then embeds.
-/// Landing HTML is never returned as a stream.
+/// Landing HTML is never returned as a stream. A blocked/dead main
+/// domain falls back to the site's backup domains (same title path)
+/// only when the main page yielded no server at all.
 Future<List<AdultServer>> resolveServers(JavSource source) async {
+  final List<AdultServer> main = await _resolveServersPage(source, source.url);
+  if (main.isNotEmpty) return main;
+  AdultSite? site;
+  for (final AdultSite s in allAdultSites) {
+    if (s.id == source.site) site = s;
+  }
+  if (site == null || site.backups.isEmpty) return main;
+  final Uri? uri = Uri.tryParse(source.url);
+  if (uri == null) return main;
+  for (final List<String> b in site.backups) {
+    if (b.isEmpty) continue;
+    final String url = '${b[0]}${uri.path}'
+        '${uri.hasQuery ? '?${uri.query}' : ''}';
+    if (url == source.url) continue;
+    final List<AdultServer> got = await _resolveServersPage(
+        JavSource(source.site, url, source.tier,
+            proven: source.uncensored),
+        url);
+    if (got.isNotEmpty) return got;
+  }
+  return main;
+}
+
+Future<List<AdultServer>> _resolveServersPage(
+    JavSource source, String pageUrl) async {
   final List<AdultServer> out = <AdultServer>[];
   if (_streamRe.hasMatch(source.url) &&
       (source.url.contains('.m3u8') || source.url.contains('.mp4'))) {
@@ -1377,7 +1435,7 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
     return out;
   }
   final AdultFetchResult r =
-      await adultGet(source.url, timeoutSec: 14, referer: source.url);
+      await adultGet(pageUrl, timeoutSec: 14, referer: pageUrl);
   if (!r.ok) return out;
   final String html = _unescape(r.body);
   final Set<String> seen = <String>{};
@@ -1428,6 +1486,27 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
         pageUrl: source.url,
         name: _serverLabel(u, out.length),
         embedUrl: u,
+        quality: _qualityOf(u),
+        uncensored: source.uncensored));
+  }
+  // <video src> / <source src> players (western/hentai pages): the
+  // stream regex only catches .m3u8/.mp4, tokenised CDN URLs with
+  // no extension were missed entirely.
+  for (final RegExpMatch m in RegExp(
+          r'''(?:video|source)[^>]*(?:src|data-src)=["']([^"']+)["']''',
+          caseSensitive: false)
+      .allMatches(html)) {
+    final String u = _abs(source.url, m.group(1) ?? '');
+    if (u.isEmpty || !seen.add(u)) continue;
+    final String low = u.toLowerCase();
+    if (low.contains('preview') || low.contains('trailer')) continue;
+    final bool stream = _streamRe.hasMatch(u);
+    out.add(AdultServer(
+        site: source.site,
+        pageUrl: source.url,
+        name: _serverLabel(u, out.length),
+        streamUrl: stream ? u : '',
+        embedUrl: stream ? '' : u,
         quality: _qualityOf(u),
         uncensored: source.uncensored));
   }
@@ -1531,40 +1610,66 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
     {void Function(AdultServer)? onServer}) async {
   final List<AdultServer> all = <AdultServer>[];
   final Set<String> seenSource = <String>{};
-  final List<JavSource> jobs = sources
+  final List<JavSource> unique = sources
       .where((JavSource s) => s.url.startsWith('http') && seenSource.add(s.url))
-      .take(24)
       .toList();
+  // Site-first within the 24 cap: catalogue rows can carry many
+  // same-site sources, and plain take(24) pushed live-merged sites
+  // (SupJav/MissAV, absent from the catalogue) out of Source while
+  // Where still listed them. Every site gets its first source in,
+  // then the rest fill the cap.
+  final Set<String> seenSite = <String>{};
+  final List<JavSource> jobs = <JavSource>[
+    for (final JavSource s in unique)
+      if (seenSite.add(s.site)) s,
+    for (final JavSource s in unique) s,
+  ].where((JavSource s) => seenSource.remove(s.url)).take(24).toList();
   final Set<String> seenPlay = <String>{};
-  // Bounded concurrency: 24 sources x up to 24 servers used to probe
-  // ~576 streams at once (socket/memory storm, dots never settled).
-  // Sources resolve 6 at a time in priority order; each batch's
-  // servers probe 12 at a time; total rows capped at 64, same
-  // stream/embed URL from several sites shown once.
-  for (int i = 0; i < jobs.length; i += 6) {
-    final List<JavSource> batch = jobs.skip(i).take(6).toList();
-    final List<List<AdultServer>> resolved = await Future.wait(
-        batch.map((JavSource src) => resolveServers(src)));
-    final List<AdultServer> fresh = <AdultServer>[];
-    for (final List<AdultServer> servers in resolved) {
-      for (final AdultServer s in servers) {
-        if (all.length + fresh.length >= 64) break;
-        if (s.playUrl.isNotEmpty && !seenPlay.add(s.playUrl)) continue;
-        fresh.add(s);
-        if (onServer != null) onServer(s);
+  // True parallel race (superfast rule): all 24 sources resolve at
+  // once and each server probes the moment its page lands — the old
+  // 6-at-a-time batches made a green server in batch 4 wait behind
+  // three dead batches. Probes share a 24-wide semaphore so 24
+  // sources x 24 servers cannot storm sockets; rows capped at 64,
+  // same stream/embed URL from several sites shown once.
+  int probeSlots = 24;
+  final List<Completer<void>> probeWaiters = <Completer<void>>[];
+  Future<void> probeGated(AdultServer s) async {
+    if (probeSlots <= 0) {
+      final Completer<void> c = Completer<void>();
+      probeWaiters.add(c);
+      await c.future;
+    } else {
+      probeSlots--;
+    }
+    try {
+      await probeStream(s);
+      if (onServer != null) onServer(s);
+    } finally {
+      if (probeWaiters.isNotEmpty) {
+        probeWaiters.removeAt(0).complete();
+      } else {
+        probeSlots++;
       }
     }
-    for (int j = 0; j < fresh.length; j += 12) {
-      await Future.wait(fresh.skip(j).take(12).map((AdultServer s) async {
-        await probeStream(s);
-        if (onServer != null) onServer(s);
-      }));
+  }
+
+  await Future.wait(jobs.map((JavSource src) async {
+    final List<AdultServer> servers = await resolveServers(src);
+    final List<AdultServer> fresh = <AdultServer>[];
+    for (final AdultServer s in servers) {
+      if (all.length + fresh.length >= 64) break;
+      if (s.playUrl.isNotEmpty && !seenPlay.add(s.playUrl)) continue;
+      fresh.add(s);
+      if (onServer != null) onServer(s);
     }
     all.addAll(fresh);
-    if (all.length >= 64) break;
-  }
+    await Future.wait(fresh.map(probeGated));
+  }));
   all.sort((AdultServer a, AdultServer b) {
     if (a.status != b.status) return b.status.compareTo(a.status);
+    final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
+    final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
+    if (sa != sb) return sb.compareTo(sa);
     return b.quality.compareTo(a.quality);
   });
   return all;

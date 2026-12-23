@@ -103,6 +103,14 @@ bool _isAdultChannel(Channel c) => _adultCache[c] ??=
 
 String _lowerName(Channel c) => _lowerCache[c] ??= c.name.toLowerCase();
 
+/// OnairTV's own virtual channels (old app onair:// pools). One
+/// list for the header count and the OnairTV page, so the count
+/// can never drift from the rows actually shown.
+const _onairVirtualNames = [
+  'GaanBangla', 'Pabna', 'Mastiii', 'MTunes', 'ChillPill Japan',
+  'editv', 'Phonk Hub'
+];
+
 class LiveScreen extends StatefulWidget {
   const LiveScreen({super.key});
   @override
@@ -421,9 +429,9 @@ class _LiveScreenState extends State<LiveScreen> {
                 child: Text(showCategories
                     ? '${lib.categories.length} categories'
                     : javAir
-                        ? 'JAVair · 4 channels'
+                        ? 'JAVair · ${javAirChannels.length} channels'
                         : onairTv
-                            ? 'OnairTV · 7 channels'
+                            ? 'OnairTV · ${_onairVirtualNames.length} channels'
                             : '${country == null ? '' : '${countryName(country!)} · '}${fmtCount(list.length)} channels'),
               ),
               Expanded(
@@ -569,10 +577,7 @@ class _LiveScreenState extends State<LiveScreen> {
     // chip was open.
     if (!identical(_onairLib, lib)) {
       _onairLib = lib;
-      const names = [
-        'GaanBangla', 'Pabna', 'Mastiii', 'MTunes', 'ChillPill Japan',
-        'editv', 'Phonk Hub'
-      ];
+      const names = _onairVirtualNames;
       final found = <Channel>[];
       for (final n in names) {
         final needle = n.toLowerCase();
@@ -594,10 +599,7 @@ class _LiveScreenState extends State<LiveScreen> {
     // All 7 names, Mastiii included: if it ever leaves the
     // playlist it shows as coming-soon instead of vanishing, so
     // the category card's '7 channels' stays true.
-    const virtual = [
-      'GaanBangla', 'Pabna', 'Mastiii', 'MTunes', 'ChillPill Japan',
-      'editv', 'Phonk Hub'
-    ];
+    const virtual = _onairVirtualNames;
     final missing = [
       for (final n in virtual)
         if (!found.any((c) => _lowerName(c).contains(n.toLowerCase()))) n
