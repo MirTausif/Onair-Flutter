@@ -1946,9 +1946,12 @@ class LiveSiteResult {
 /// A timed-out site surfaces Verify, never silently vanishes.
 Future<LiveSiteResult> liveSearchSite(AdultSite site, String query,
     {int page = 1}) {
+  // Timeout is NOT a block: a slow site used to surface a Verify
+  // chip in every row and the chip never cleared on recheck.
+  // Verify only when the site truly answered with a block wall.
   return _liveSearchSiteInner(site, query, page: page).timeout(
       const Duration(seconds: 18),
-      onTimeout: () => LiveSiteResult(site, <JavItem>[], true, false));
+      onTimeout: () => LiveSiteResult(site, <JavItem>[], false, false));
 }
 
 Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
@@ -1978,6 +1981,7 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
   // Verify only when NO domain was reachable: main blocked + backup
   // reachable-but-empty used to keep showing Verify forever.
   bool reachable = r.ok && !r.blocked;
+  bool blocked = r.blocked;
   // Backup domains are page-1 only (old FB block: listing/page>1
   // patterns were never verified on the fallback domains).
   if (items.isEmpty && page <= 1) {
@@ -1985,6 +1989,7 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
       if (b.length < 2) continue;
       final String url = b[0] + fillPath(b[1], query);
       final AdultFetchResult br = await adultGet(url);
+      if (br.blocked) blocked = true;
       if (br.ok && !br.blocked) reachable = true;
       if (!br.ok) continue;
       final List<JavItem> bi = landedHome(br.url)
@@ -1998,10 +2003,13 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
       }
     }
   }
-  // No ON site silently dropped: blocked, timed out, or every
-  // domain unreachable with no items all surface Verify (timeout
-  // status 0 is not r.blocked, so it used to vanish with no chip).
-  return LiveSiteResult(site, items, items.isEmpty && !reachable, backup);
+  // Verify ONLY on a proven block wall (403/503/challenge body on
+  // main or a backup, nothing reachable, no items). Slow, timed
+  // out or unreachable sites are not "blocked" — chipping them put
+  // Verify HQPorner/Trexporn in every category row forever, and a
+  // successful Verify could never clear a timeout chip.
+  return LiveSiteResult(
+      site, items, items.isEmpty && !reachable && blocked, backup);
 }
 
 /// All enabled JAV sites in parallel. onSite fires as each site lands so
@@ -2343,6 +2351,7 @@ Future<List<JavItem>> genericAdultList(AdultSite site, String query,
   List<JavItem> items =
       r.ok ? parseListing(r.body, site, r.url, limit: 80) : <JavItem>[];
   bool reachable = r.ok && !r.blocked;
+  bool blocked = r.blocked;
   if (items.isEmpty && page <= 1) {
     for (final List<String> b in site.backups) {
       if (b.length < 2) continue;
@@ -2350,13 +2359,18 @@ Future<List<JavItem>> genericAdultList(AdultSite site, String query,
           ? b[0] + site.browsePath
           : b[0] + fillPath(b[1], query);
       r = await adultGet(bu);
+      if (r.blocked) blocked = true;
       if (r.ok && !r.blocked) reachable = true;
       if (!r.ok) continue;
       items = parseListing(r.body, site, r.url, limit: 80);
       if (items.isNotEmpty) break;
     }
   }
-  if (items.isEmpty && !reachable && onVerify != null && page <= 1) {
+  if (items.isEmpty &&
+      !reachable &&
+      blocked &&
+      onVerify != null &&
+      page <= 1) {
     onVerify(site);
   }
   return items;
@@ -3748,18 +3762,38 @@ Future<List<StarItem>> _fetchStarsWorker() async {
 /// refresh then merges over it in the background for the next
 /// open. No seed seated -> Worker only. Session-cached; a failed
 /// or empty load is NOT cached, so the next open / Retry refetches.
-/// Star profile photos, old phxStarLoad way: western stars from
-/// PornPics /pornstars/<slug>/, JAV stars from JavPics /porn/<slug>
-/// (reversed name retried), plus Mitaku search and EroPuru search
-/// in parallel; name + aliases (max 4) tried per source, first
-/// hit wins that source. Gallery thumbs are the photos (the
-/// profile grid/viewer), deduped, junk (logo/avatar/800x445 video
-/// covers) dropped. onPhotos fires per source as it lands; the
-/// profile used to show only the seed photo (1 photo) because no
-/// photo fetch existed at all in Flutter.
+/// Star profile photos, old phxStarLoad + PHX sources: five
+/// separate photo websites per star, all asked in parallel and
+/// merged progressively as each lands (never wait for all):
+///   1. PornPics /pornstars/<slug>/ (western) or
+///      JavPics /porn/<slug> (JAV, reversed name retried)
+///      — old phxFindPp / phxFindJp
+///   2. Babepedia /babe/<Name_Name> (+ reversed) — phxRoot 'b',
+///      galleries phxBbList, pics phxBbPics
+///   3. Freeones /?s=<name> — phxRoot 'f', phxFoList/phxFoPics
+///   4. Mitaku (kiutaku) /?search=<name> — phxFindMk/phxMkList
+///   5. EroPuru /search/?q=<name> — phxFindEr/phxErList
+/// Old app showed gallery cards and opened the gallery's real
+/// photos; flattening only the gallery cover thumbs made the
+/// Photos tab "only thumbnails". So per source the first few
+/// galleries are opened (phx*Pics way) and their real photos
+/// stream in per gallery; the cover is only a fallback when a
+/// gallery page yields nothing. Video posters are never used.
+/// Name + aliases (max 4) tried per source, first hit wins that
+/// source. Results cached in memory per star for instant reopen.
+final Map<String, List<String>> _starPhotosCache =
+    <String, List<String>>{};
+
 Future<List<String>> fetchStarPhotos(String name, List<String> aliases,
     {required bool jav,
     void Function(List<String>)? onPhotos}) async {
+  final String cacheKey =
+      '${jav ? 'jv' : 'ws'}|${name.trim().toLowerCase()}';
+  final List<String>? hit = _starPhotosCache[cacheKey];
+  if (hit != null && hit.isNotEmpty) {
+    if (onPhotos != null) onPhotos(hit);
+    return hit;
+  }
   final List<String> names = <String>[];
   final Set<String> seenName = <String>{};
   for (final String n in <String>[name, ...aliases]) {
@@ -3771,102 +3805,253 @@ Future<List<String>> fetchStarPhotos(String name, List<String> aliases,
       .toLowerCase()
       .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
       .replaceAll(RegExp(r'^-+|-+$'), '');
-  List<String> imgsOf(String html, String base,
+  String flat(String q) =>
+      q.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '');
+  final Set<String> wantFlat = names.map(flat).toSet();
+  bool nameHit(String label) {
+    final String f = flat(label);
+    return f.isNotEmpty &&
+        wantFlat.any((String w) => w.length >= 5 && f.contains(w));
+  }
+
+  String abs(String u, String base) {
+    String v = u.replaceAll('&amp;', '&').trim();
+    if (v.startsWith('//')) v = 'https:$v';
+    if (v.startsWith('/')) v = '$base$v';
+    return v;
+  }
+
+  bool junk(String u) {
+    final String low = u.toLowerCase();
+    return !u.startsWith('http') ||
+        low.contains('logo') ||
+        low.contains('avatar') ||
+        low.contains('icon') ||
+        low.contains('1px') ||
+        low.contains('-800x445') ||
+        low.startsWith('data:') ||
+        !isRealPosterUrl(u);
+  }
+
+  /// Real photos inside one gallery page (old phx*Pics): full-size
+  /// image hrefs first, then img srcs, deduped, junk dropped.
+  List<String> picsOf(String html, String base,
       {bool Function(String)? keep}) {
     final List<String> out = <String>[];
     final Set<String> seen = <String>{};
+    void add(String raw) {
+      final String u = abs(raw, base);
+      if (junk(u) || !seen.add(u)) return;
+      if (keep != null && !keep(u)) return;
+      out.add(u);
+    }
+
+    for (final RegExpMatch m in RegExp(
+            r'''href=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      add(m.group(1) ?? '');
+      if (out.length >= 80) return out;
+    }
     for (final RegExpMatch m in RegExp(
             r'''(?:data-src|data-lazy-src|data-original|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
             caseSensitive: false)
         .allMatches(html)) {
-      String u = m.group(1) ?? '';
-      if (u.startsWith('//')) u = 'https:$u';
-      if (u.startsWith('/')) u = '$base$u';
-      final String low = u.toLowerCase();
-      if (!u.startsWith('http') ||
-          low.contains('logo') ||
-          low.contains('avatar') ||
-          low.contains('icon') ||
-          low.contains('1px') ||
-          low.contains('-800x445') ||
-          !isRealPosterUrl(u) ||
-          !seen.add(u)) {
-        continue;
-      }
-      if (keep != null && !keep(u)) continue;
-      out.add(u);
-      if (out.length >= 60) break;
+      add(m.group(1) ?? '');
+      if (out.length >= 80) break;
     }
     return out;
   }
 
-  Future<List<String>> fromUrls(
-      List<String> urls, List<String> Function(String, String) parse) async {
+  /// Gallery links (url, cover, label) whose href matches [hrefRe]
+  /// (old phx*List parsers, one regex per source).
+  List<(String, String, String)> galleriesOf(
+      String html, String base, RegExp hrefRe) {
+    final List<(String, String, String)> out =
+        <(String, String, String)>[];
+    final Set<String> seen = <String>{};
+    for (final RegExpMatch m in RegExp(
+            r'''<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]{0,1200}?)</a>''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      final String href = abs(m.group(1) ?? '', base);
+      if (!hrefRe.hasMatch(href) || !seen.add(href)) continue;
+      final String inner = m.group(2) ?? '';
+      final RegExpMatch? im = RegExp(
+              r'''(?:data-src|data-lazy-src|src)=["']([^"']+)["']''',
+              caseSensitive: false)
+          .firstMatch(inner);
+      final String cover = im == null ? '' : abs(im.group(1) ?? '', base);
+      final String label =
+          '${Uri.decodeComponent(href)} ${inner.replaceAll(RegExp(r'<[^>]+>'), ' ')}';
+      out.add((href, junk(cover) ? '' : cover, label));
+      if (out.length >= 24) break;
+    }
+    return out;
+  }
+
+  final List<String> all = <String>[];
+  final Set<String> seenAll = <String>{};
+  void emit(List<String> fresh) {
+    final List<String> f =
+        fresh.where((String u) => !junk(u) && seenAll.add(u)).toList();
+    if (f.isEmpty) return;
+    all.addAll(f);
+    if (onPhotos != null) onPhotos(f);
+  }
+
+  /// One source: try candidate listing urls in name order; first
+  /// listing with galleries wins, then open up to 5 galleries in
+  /// parallel, emitting each gallery's real photos as it lands.
+  Future<void> source(
+      List<String> urls,
+      String base,
+      RegExp hrefRe,
+      {bool Function(String)? keepPic,
+      bool filterByName = false}) async {
     for (final String url in urls) {
       try {
-        final AdultFetchResult r =
-            await adultGet(url, timeoutSec: 12, referer: url);
+        final AdultFetchResult r = await adultGet(url,
+            timeoutSec: 10, referer: '$base/')
+            .timeout(const Duration(seconds: 12),
+                onTimeout: () => AdultFetchResult(0, '', url));
         if (!r.ok) continue;
-        final List<String> got = parse(r.body, r.url);
-        if (got.isNotEmpty) return got;
+        List<(String, String, String)> gals =
+            galleriesOf(r.body, base, hrefRe);
+        if (filterByName) {
+          final List<(String, String, String)> matched = gals
+              .where(((String, String, String) g) => nameHit(g.$3))
+              .toList();
+          if (matched.isNotEmpty) gals = matched;
+        }
+        if (gals.isEmpty) {
+          // Listing itself may already carry real photos (some
+          // PornPics/JavPics star pages inline the gallery pics).
+          final List<String> inline =
+              picsOf(r.body, base, keep: keepPic);
+          if (inline.length >= 4) {
+            emit(inline);
+            return;
+          }
+          continue;
+        }
+        await Future.wait(gals.take(5).map(
+            ((String, String, String) g) async {
+          try {
+            final AdultFetchResult gr = await adultGet(g.$1,
+                    timeoutSec: 10, referer: url)
+                .timeout(const Duration(seconds: 12),
+                    onTimeout: () => AdultFetchResult(0, '', g.$1));
+            final List<String> pics = gr.ok
+                ? picsOf(gr.body, base, keep: keepPic)
+                : <String>[];
+            // Real gallery photos; cover only if the gallery
+            // page itself gave nothing (never a video thumb).
+            emit(pics.isNotEmpty
+                ? pics
+                : <String>[if (g.$2.isNotEmpty) g.$2]);
+          } catch (e) {
+            debugPrint('star gallery ${g.$1} failed: $e');
+            if (g.$2.isNotEmpty) emit(<String>[g.$2]);
+          }
+        }));
+        return;
       } catch (e) {
         debugPrint('star photos $url failed: $e');
       }
     }
-    return <String>[];
   }
 
-  final List<Future<List<String>>> jobs = <Future<List<String>>>[
-    // PornPics (western) / JavPics (JAV, reversed-name retry).
-    fromUrls(
-      <String>[
-        for (final String n in names)
-          if (jav) ...<String>[
+  String babeName(String n, {bool reversed = false}) {
+    List<String> parts =
+        n.trim().split(RegExp(r'\s+')).where((String e) => e.isNotEmpty).toList();
+    if (reversed) parts = parts.reversed.toList();
+    return parts
+        .map((String e) =>
+            e[0].toUpperCase() + e.substring(1).toLowerCase())
+        .join('_');
+  }
+
+  await Future.wait(<Future<void>>[
+    // 1. PornPics (western) / JavPics (JAV, reversed retry).
+    if (jav)
+      source(
+        <String>[
+          for (final String n in names) ...<String>[
             'https://javpics.com/porn/${slug(n)}',
             if (n.split(RegExp(r'\s+')).length > 1)
               'https://javpics.com/porn/${slug(n.split(RegExp(r'\s+')).reversed.join(' '))}',
-          ] else
+          ],
+        ],
+        'https://javpics.com',
+        RegExp(r'javpics\.com/porn/[^/]+/?$', caseSensitive: false),
+        keepPic: (String u) => u.contains('javpics'),
+        filterByName: true,
+      )
+    else
+      source(
+        <String>[
+          for (final String n in names)
             'https://www.pornpics.com/pornstars/${slug(n)}/',
+        ],
+        'https://www.pornpics.com',
+        RegExp(r'pornpics\.com/galleries/', caseSensitive: false),
+        keepPic: (String u) =>
+            u.contains('cdni.pornpics.com') &&
+            !u.contains('/models/') &&
+            !u.contains('/av/'),
+      ),
+    // 2. Babepedia (old phxRoot 'b': /babe/Name_Name, reversed too).
+    source(
+      <String>[
+        for (final String n in names) ...<String>[
+          'https://www.babepedia.com/babe/${Uri.encodeComponent(babeName(n))}',
+          if (n.split(RegExp(r'\s+')).length > 1)
+            'https://www.babepedia.com/babe/${Uri.encodeComponent(babeName(n, reversed: true))}',
+        ],
       ],
-      (String html, String url) => imgsOf(
-          html, jav ? 'https://javpics.com' : 'https://www.pornpics.com',
-          keep: (String u) => jav
-              ? u.contains('javpics') || u.contains('cdn')
-              : u.contains('cdni.pornpics.com') &&
-                  !u.contains('/models/') &&
-                  !u.contains('/av/')),
+      'https://www.babepedia.com',
+      RegExp(r'babepedia\.com/gallery/[^/]+/\d+', caseSensitive: false),
+      filterByName: true,
     ),
-    // Mitaku search covers (old phxFindMk).
-    fromUrls(
+    // 3. Freeones (old phxRoot 'f': /?s=name -> /photos/<slug>/).
+    source(
+      <String>[
+        for (final String n in names)
+          'https://www.freeones.com/?s=${Uri.encodeQueryComponent(n)}',
+      ],
+      'https://www.freeones.com',
+      RegExp(r'freeones\.com/photos/[a-z0-9-]+/', caseSensitive: false),
+      filterByName: true,
+    ),
+    // 4. Mitaku / kiutaku (old phxFindMk; video posts excluded by
+    //    the -800x445 cover rule in junk()).
+    source(
       <String>[
         for (final String n in names)
           'https://kiutaku.com/?search=${Uri.encodeQueryComponent(n)}',
       ],
-      (String html, String url) =>
-          imgsOf(html, 'https://kiutaku.com'),
+      'https://kiutaku.com',
+      RegExp(r'(kiutaku\.com|mitaku\.net)/\d+/?$', caseSensitive: false),
+      filterByName: true,
     ),
-    // EroPuru search covers (old phxFindEr).
-    fromUrls(
+    // 5. EroPuru (old phxFindEr).
+    source(
       <String>[
         for (final String n in names)
           'https://www.eropuru.com/search/?q=${Uri.encodeQueryComponent(n)}',
       ],
-      (String html, String url) => imgsOf(html, 'https://www.eropuru.com',
-          keep: (String u) => u.contains('eropuru.com')),
+      'https://www.eropuru.com',
+      RegExp(r'eropuru\.com/(okini|zyoyu|sirizu|tag|ymd|kantoku|janru|maker|package)/',
+          caseSensitive: false),
     ),
-  ];
-  final List<String> all = <String>[];
-  final Set<String> seenAll = <String>{};
-  await Future.wait(jobs.map((Future<List<String>> j) async {
-    final List<String> got = await j;
-    final List<String> fresh =
-        got.where((String u) => seenAll.add(u)).toList();
-    if (fresh.isNotEmpty) {
-      all.addAll(fresh);
-      if (onPhotos != null) onPhotos(fresh);
-    }
-  }));
-  return all.take(160).toList();
+  ]);
+  final List<String> out = all.take(240).toList();
+  if (out.isNotEmpty) {
+    if (_starPhotosCache.length > 40) _starPhotosCache.clear();
+    _starPhotosCache[cacheKey] = out;
+  }
+  return out;
 }
 
 Future<List<StarItem>> fetchStars() {

@@ -36,6 +36,10 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.speech.RecognizerIntent
+import android.webkit.WebResourceError
+import android.webkit.WebSettings
 
 class BrowserActivity : Activity() {
     private lateinit var web: WebView
@@ -61,6 +65,10 @@ class BrowserActivity : Activity() {
     private val ucHosts = java.util.Collections.synchronizedSet(HashSet<String>())
     private var adsOn = true
     private var darkOn = false
+    private var loading = false
+    private var reloadBtn: Button? = null
+    private var loadBar: ProgressBar? = null
+    private var errorUrl: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,7 +84,7 @@ class BrowserActivity : Activity() {
         }
         val address = EditText(this).apply {
             setSingleLine()
-            hint = "Search or type address"
+            hint = "Search or enter address"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
             imeOptions = EditorInfo.IME_ACTION_GO
@@ -84,6 +92,7 @@ class BrowserActivity : Activity() {
         }
         // Fullscreen embed mode (Kick / player pages): no URL bar, no chrome.
         val rawUrl = intent.getStringExtra("url") ?: "https://www.google.com"
+        val voiceStart = rawUrl == "onair://voice"
         val startUrl = if (rawUrl.startsWith("http://") ||
             rawUrl.startsWith("https://")) rawUrl else "https://www.google.com"
         val host = try { Uri.parse(startUrl).host ?: "" } catch (e: Exception) { "" }
@@ -132,12 +141,56 @@ class BrowserActivity : Activity() {
             finish()
             return
         }
+        // BrowsOn home (Dart) cannot reach the "browser" prefs or
+        // cookies: it leaves flags in "onair" prefs, applied here
+        // before the first page loads. Clear = history+cookies+
+        // storage (old clearData); sync = home edited the mirrored
+        // bookmarks/history list, take it as the native list.
+        try {
+            val home = getSharedPreferences("onair", MODE_PRIVATE)
+            if (home.getString("browserClearPending", null) == "1") {
+                home.edit().putString("browserClearPending", "0")
+                    .remove("browserHistory").apply()
+                prefs.edit().remove("history").apply()
+                CookieManager.getInstance().removeAllCookies(null)
+                CookieManager.getInstance().flush()
+                WebStorage.getInstance().deleteAllData()
+            }
+            for ((flag, key, mirror) in listOf(
+                Triple("browserBmSync", "bookmarks", "browserBookmarks"),
+                Triple("browserHistSync", "history", "browserHistory"))) {
+                if (home.getString(flag, null) == "1") {
+                    val v = home.getString(mirror, null) ?: "[]"
+                    try { JSONArray(v) } catch (e: Exception) { null }
+                        ?.let { prefs.edit().putString(key, v).apply() }
+                    home.edit().putString(flag, "0").apply()
+                }
+            }
+        } catch (e: Exception) { }
+        // Mirror once at open too: lists saved before the home
+        // menu existed would otherwise stay invisible there until
+        // the next page visit.
+        mirror("history", items("history"))
+        mirror("bookmarks", items("bookmarks"))
         web.settings.javaScriptEnabled = true
+        // Old setupWeb settings, exactly: mixed content allowed
+        // (http video embeds on https pages), wide viewport +
+        // overview always, pinch zoom without on-screen buttons,
+        // third-party cookies (embeds/logins).
+        web.settings.mixedContentMode =
+            WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        web.settings.useWideViewPort = true
+        web.settings.loadWithOverviewMode = true
+        web.settings.setSupportZoom(true)
+        web.settings.builtInZoomControls = true
+        web.settings.displayZoomControls = false
+        try {
+            CookieManager.getInstance()
+                .setAcceptThirdPartyCookies(web, true)
+        } catch (e: Exception) { }
         if (desktop) {
             web.settings.userAgentString =
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
-            web.settings.useWideViewPort = true
-            web.settings.loadWithOverviewMode = true
         }
         if (hideBar) web.settings.mediaPlaybackRequiresUserGesture = false
         web.settings.domStorageEnabled = true
@@ -178,7 +231,12 @@ class BrowserActivity : Activity() {
                 // stopped, and a known ad host is stopped even when
                 // the overlay tap carried a gesture. A real tapped
                 // link (hit-test target == destination) still goes.
+                // Old rule: a server redirect is only stopped when
+                // it lands on an ad host; other redirects (login,
+                // short links) must go through.
                 if (adsOn && request.isForMainFrame &&
+                    (!request.isRedirect ||
+                        isAdHost(request.url.host ?: "")) &&
                     request.url.scheme in listOf("http", "https")) {
                     val th = request.url.host ?: ""
                     val ch = try { Uri.parse(view.url ?: "").host ?: "" }
@@ -193,11 +251,41 @@ class BrowserActivity : Activity() {
                                 !request.hasGesture()))) return true
                     }
                 }
-                // Only web pages: links that try to open other apps are ignored.
-                return request.url.scheme !in listOf("http", "https")
+                // Old rule: a real tap on an app link (mail, phone,
+                // Play Store...) goes out to that app; chat-app
+                // links only when the tapped link really is that
+                // link (a transparent ad overlay tap must not throw
+                // the user into Telegram/WhatsApp). Never load
+                // these schemes inside the page.
+                val scheme = request.url.scheme ?: ""
+                if (scheme !in listOf("http", "https")) {
+                    val tapped = try { view.hitTestResult.extra ?: "" }
+                        catch (e: Exception) { "" }
+                    val chatApp = scheme in listOf("tg", "whatsapp")
+                    if (request.hasGesture() &&
+                        scheme in listOf("tg", "whatsapp", "mailto",
+                            "tel", "sms", "market", "intent") &&
+                        (!chatApp || !adsOn ||
+                            tapped == request.url.toString())) {
+                        try {
+                            val it = if (scheme == "intent")
+                                Intent.parseUri(request.url.toString(),
+                                    Intent.URI_INTENT_SCHEME)
+                            else Intent(Intent.ACTION_VIEW, request.url)
+                            it.addCategory(Intent.CATEGORY_BROWSABLE)
+                            it.component = null
+                            it.selector = null
+                            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(it)
+                        } catch (e: Exception) { }
+                    }
+                    return true
+                }
+                return false
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                if (url != errorUrl) errorUrl = null
                 // Do not overwrite an address the user is typing
                 // while the previous page is still loading.
                 if (!address.hasFocus()) address.setText(url)
@@ -208,14 +296,82 @@ class BrowserActivity : Activity() {
             }
 
             override fun onPageFinished(view: WebView, url: String) {
-                // Undercover never writes history (old rule).
-                if (!undercover && url.startsWith("http"))
+                // Undercover never writes history (old rule); the
+                // error page is not a visited page either.
+                if (!undercover && url.startsWith("http") &&
+                    url != errorUrl)
                     save("history", view.title ?: url, url)
                 if (darkOn) applyDark()
                 if (adsOn) applyAdCss()
+                if (desktop) applyDesktopJs()
+            }
+
+            // Sites that change the address without loading a new
+            // page (old doUpdateVisitedHistory): address bar,
+            // history and the cosmetic layers follow.
+            override fun doUpdateVisitedHistory(
+                view: WebView, url: String?, isReload: Boolean
+            ) {
+                val u = url ?: return
+                if (!u.startsWith("http")) return
+                if (!address.hasFocus()) address.setText(u)
+                if (undercover) {
+                    try { Uri.parse(u).host?.let { ucHosts.add(it) } }
+                    catch (e: Exception) { }
+                }
+                // No history write here (old rule): SPA address
+                // changes would flood history; onPageFinished
+                // records the page.
+                if (darkOn) applyDark()
+                if (adsOn) applyAdCss()
+            }
+
+            // Old error page: a failed main frame shows what failed
+            // with a retry link, not the raw WebView error. -1
+            // (aborted, e.g. a link that became a download) and
+            // ERROR_UNKNOWN are not real errors (old rule).
+            override fun onReceivedError(
+                view: WebView, request: WebResourceRequest,
+                error: WebResourceError
+            ) {
+                if (!request.isForMainFrame ||
+                    error.errorCode == WebViewClient.ERROR_UNKNOWN)
+                    return
+                val failed = request.url.toString()
+                if (!failed.startsWith("http") || failed == errorUrl)
+                    return
+                errorUrl = failed
+                val esc = failed.replace("&", "&amp;")
+                    .replace("<", "&lt;").replace(">", "&gt;")
+                    .replace("\"", "&quot;")
+                view.loadDataWithBaseURL(failed,
+                    "<html><body style='background:#080808;color:#fff;" +
+                    "font-family:sans-serif;padding:32px'>" +
+                    "<h2>পেজটা খোলা যায়নি</h2>" +
+                    "<p style='color:#aaa;word-break:break-all'>" +
+                    esc + "</p>" +
+                    "<p><a style='color:#fff;font-size:18px' href='" +
+                    esc + "'>আবার চেষ্টা করুন</a></p></body></html>",
+                    "text/html", "utf-8", failed)
             }
         }
         web.webChromeClient = object : WebChromeClient() {
+            // Old load bar: progress under the address bar, and
+            // the reload button becomes stop while loading.
+            override fun onProgressChanged(
+                view: WebView, newProgress: Int
+            ) {
+                loadBar?.progress = newProgress
+                loadBar?.visibility =
+                    if (newProgress in 1..99) View.VISIBLE
+                    else View.GONE
+                val now = newProgress < 100
+                if (now != loading) {
+                    loading = now
+                    reloadBtn?.text = if (now) "✕" else "↻"
+                }
+            }
+
             // New-window requests: ad/popunder windows are dropped
             // (the video page stays), a real tapped target=_blank
             // link loads here instead of vanishing.
@@ -223,7 +379,9 @@ class BrowserActivity : Activity() {
                 view: WebView, isDialog: Boolean,
                 isUserGesture: Boolean, resultMsg: Message
             ): Boolean {
-                if (!isUserGesture && adsOn) return false
+                // Old rule, always (ads on or off): a pop-up nobody
+                // tapped is dropped.
+                if (!isUserGesture) return false
                 val tmp = WebView(this@BrowserActivity)
                 tmp.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
@@ -295,25 +453,49 @@ class BrowserActivity : Activity() {
             true
         }
         val bar = LinearLayout(this)
-        fun button(text: String, action: () -> Unit) {
-            bar.addView(Button(this).apply {
+        fun button(text: String, action: () -> Unit): Button {
+            val b = Button(this).apply {
                 this.text = text
                 minWidth = 0
                 minimumWidth = 0
                 setOnClickListener { action() }
-            }, LinearLayout.LayoutParams((44 * resources.displayMetrics.density).toInt(), -2))
+            }
+            bar.addView(b, LinearLayout.LayoutParams(
+                (44 * resources.displayMetrics.density).toInt(), -2))
+            return b
         }
         button("✕") { finish() }
         button("‹") { if (web.canGoBack()) web.goBack() }
         button("›") { if (web.canGoForward()) web.goForward() }
         bar.addView(address, LinearLayout.LayoutParams(0, -2, 1f))
-        button("↻") { web.reload() }
+        // New tab pill (screenshot): a fresh BrowsOn tab stacked
+        // on this one; Back returns here. Undercover stays
+        // undercover in its new tab.
+        button("+") {
+            try {
+                startActivity(Intent(this, BrowserActivity::class.java)
+                    .putExtra("url", "https://duckduckgo.com")
+                    .putExtra("undercover", undercover))
+            } catch (e: Exception) { toast("নতুন tab খোলা যায়নি") }
+        }
+        reloadBtn = button("↻") {
+            if (loading) web.stopLoading() else web.reload()
+        }
         button("⋮") { menu(bar.getChildAt(bar.childCount - 1)) }
+        loadBar = ProgressBar(this, null,
+            android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+        }
         page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             fitsSystemWindows = !hideBar
             setBackgroundColor(Color.rgb(8, 8, 8))
-            if (!hideBar) addView(bar)
+            if (!hideBar) {
+                addView(bar)
+                addView(loadBar, LinearLayout.LayoutParams(-1,
+                    (3 * resources.displayMetrics.density).toInt()))
+            }
             addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
         }
         embedFull = hideBar
@@ -347,6 +529,7 @@ class BrowserActivity : Activity() {
             catch (e: Exception) { false }
         } else false
         if (!restored) web.loadUrl(startUrl)
+        if (voiceStart) startVoice()
         if (undercover && !(try { prefs.getBoolean("uc_warn_off", false) }
                 catch (e: Exception) { false }) &&
             !isFinishing && !isDestroyed) {
@@ -381,6 +564,34 @@ class BrowserActivity : Activity() {
             if (item.optString("u") != url && next.length() < 100) next.put(item)
         }
         getSharedPreferences("browser", MODE_PRIVATE).edit().putString(key, next.toString()).apply()
+        mirror(key, next)
+    }
+
+    // BrowsOn home reads bookmarks/history from "onair" prefs (the
+    // only prefs Dart can reach); keep that copy in step.
+    private fun mirror(key: String, list: JSONArray) {
+        val mk = when (key) {
+            "history" -> "browserHistory"
+            "bookmarks" -> "browserBookmarks"
+            else -> return
+        }
+        try {
+            getSharedPreferences("onair", MODE_PRIVATE).edit()
+                .putString(mk, list.toString()).apply()
+        } catch (e: Exception) { }
+    }
+
+    private fun removeSaved(key: String, url: String?) {
+        val old = items(key)
+        val next = JSONArray()
+        for (i in 0 until old.length()) {
+            val item = old.optJSONObject(i) ?: continue
+            if (url == null || item.optString("u") != url)
+                next.put(item)
+        }
+        getSharedPreferences("browser", MODE_PRIVATE).edit()
+            .putString(key, next.toString()).apply()
+        mirror(key, next)
     }
 
     private fun showList(key: String, title: String) {
@@ -388,13 +599,22 @@ class BrowserActivity : Activity() {
         if (list.length() == 0) return toast("$title খালি")
         val shown = minOf(list.length(), 100)
         val names = Array(shown) {
-            (list.optJSONObject(it)?.optString("t") ?: "").take(200) }
+            val o = list.optJSONObject(it)
+            val t = (o?.optString("t") ?: "").take(200)
+            val u = o?.optString("u") ?: ""
+            if (t.isBlank() || t == u) u.take(200)
+            else t + "\n" + u.take(120)
+        }
         if (isFinishing || isDestroyed) return
         try { AlertDialog.Builder(this)
             .setTitle(title)
             .setItems(names) { _, i ->
                 val u = list.optJSONObject(i)?.optString("u") ?: ""
                 if (u.startsWith("http")) web.loadUrl(u)
+            }
+            // Old sheet "Clear list" action.
+            .setNeutralButton("Clear all") { _, _ ->
+                removeSaved(key, null); toast("$title মুছে গেছে")
             }
             .setNegativeButton("Close", null)
             .show() } catch (e: Exception) { /* finishing race */ }
@@ -404,24 +624,75 @@ class BrowserActivity : Activity() {
 
     private fun find() {
         val input = EditText(this)
+        val count = android.widget.TextView(this).apply {
+            setPadding(48, 8, 48, 0)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(input)
+            addView(count)
+        }
         val dialog = AlertDialog.Builder(this)
             .setTitle("Find in page")
-            .setView(input)
-            .setPositiveButton("Find / Next", null)
+            .setView(box)
+            .setPositiveButton("Next", null)
+            .setNeutralButton("Previous", null)
             .setNegativeButton("Close", null)
             .create()
+        // Old find bar showed "3 / 12"; the listener is the count.
+        web.setFindListener { active, total, _ ->
+            count.text = if (total == 0) "পাওয়া যায়নি"
+                else "${active + 1} / $total"
+        }
         dialog.setOnDismissListener {
-            try { if (::web.isInitialized) web.clearMatches() }
-            catch (e: Exception) { } }
+            try {
+                if (::web.isInitialized) {
+                    web.clearMatches()
+                    web.setFindListener(null)
+                }
+            } catch (e: Exception) { } }
         if (isFinishing || isDestroyed) return
         try { dialog.show() } catch (e: Exception) { return }
         var last = ""
-        // Set after show() so the dialog stays open between matches.
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        fun go(forward: Boolean) {
             val word = input.text.toString()
-            if (word == last) web.findNext(true) else web.findAllAsync(word)
+            if (word.isEmpty()) { count.text = ""; return }
+            if (word == last) web.findNext(forward)
+            else web.findAllAsync(word)
             last = word
         }
+        // Set after show() so the dialog stays open between matches.
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            .setOnClickListener { go(true) }
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            .setOnClickListener { go(false) }
+    }
+
+    // Voice search (old startVoice): the phone's own speech screen,
+    // what was said is searched/opened like typed text.
+    private fun startVoice() {
+        try {
+            startActivityForResult(
+                Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM),
+                7101)
+        } catch (e: Exception) {
+            toast("Voice search is not available on this device")
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(
+        requestCode: Int, resultCode: Int, data: Intent?
+    ) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 7101 || resultCode != RESULT_OK) return
+        val said = data?.getStringArrayListExtra(
+            RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
+            ?: return
+        if (said.isNotEmpty() && ::web.isInitialized)
+            web.loadUrl(toUrl(said))
     }
 
     private var desktop = false
@@ -431,6 +702,13 @@ class BrowserActivity : Activity() {
         // Screenshot 47-50 menu order; ✓ shows Block ads / Dark mode /
         // Desktop state. Undercover hides Bookmark-this + History (old).
         val rows = mutableListOf<Pair<String, () -> Unit>>()
+        rows.add("New tab" to {
+            try {
+                startActivity(Intent(this, BrowserActivity::class.java)
+                    .putExtra("url", "https://duckduckgo.com")
+                    .putExtra("undercover", undercover))
+            } catch (e: Exception) { toast("নতুন tab খোলা যায়নি") }
+        })
         rows.add("New undercover tab" to {
             // Explicit start throws if the built manifest lost
             // BrowserActivity (workflow sed drift).
@@ -440,12 +718,29 @@ class BrowserActivity : Activity() {
                     .putExtra("undercover", true))
             } catch (e: Exception) { toast("নতুন tab খোলা যায়নি") }
         })
-        if (!undercover) rows.add("Bookmark this page" to {
-            val url = web.url ?: ""
-            if (url.startsWith("http")) {
-                save("bookmarks", web.title ?: url, url); toast("Bookmark হয়েছে")
-            }
-        })
+        if (!undercover) {
+            // Old toggle: ✓ when this page is bookmarked, tapping
+            // again removes it.
+            val cur = web.url ?: ""
+            val bm = items("bookmarks")
+            val marked = cur.startsWith("http") &&
+                (0 until bm.length()).any {
+                    bm.optJSONObject(it)?.optString("u") == cur
+                }
+            rows.add((if (marked) "✓ Bookmark this page"
+                      else "Bookmark this page") to {
+                val url = web.url ?: ""
+                if (url.startsWith("http")) {
+                    if (marked) {
+                        removeSaved("bookmarks", url)
+                        toast("Bookmark সরানো হয়েছে")
+                    } else {
+                        save("bookmarks", web.title ?: url, url)
+                        toast("Bookmark হয়েছে")
+                    }
+                }
+            })
+        }
         rows.add("Bookmarks" to { showList("bookmarks", "Bookmarks") })
         if (!undercover) rows.add("History" to { showList("history", "History") })
         rows.add("Downloads" to {
@@ -456,6 +751,17 @@ class BrowserActivity : Activity() {
             } catch (e: Exception) { toast("Downloads app পাওয়া যায়নি") }
         })
         rows.add("Find in page" to { find() })
+        // Old menu Share row (between Find and Block ads).
+        rows.add("Share page link" to {
+            val url = web.url ?: ""
+            if (url.startsWith("http")) try {
+                startActivity(Intent.createChooser(
+                    Intent(Intent.ACTION_SEND)
+                        .setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, url.take(8192)),
+                    null))
+            } catch (e: Exception) { toast("Share করা যায়নি") }
+        })
         rows.add((if (adsOn) "✓ Block ads" else "Block ads") to {
             adsOn = !adsOn
             getSharedPreferences("browser", MODE_PRIVATE)
@@ -464,7 +770,7 @@ class BrowserActivity : Activity() {
             toast(if (adsOn) "Block ads ON" else "Block ads OFF")
             web.reload()
         })
-        rows.add((if (darkOn) "✓ Dark mode" else "Dark mode") to {
+        rows.add((if (darkOn) "✓ Dark mode for websites" else "Dark mode for websites") to {
             darkOn = !darkOn
             getSharedPreferences("browser", MODE_PRIVATE)
                 .edit().putBoolean("dark", darkOn).apply()
@@ -478,8 +784,9 @@ class BrowserActivity : Activity() {
             web.settings.userAgentString =
                 if (desktop) "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
                 else null
-            web.settings.useWideViewPort = desktop
-            web.settings.loadWithOverviewMode = desktop
+            // Wide viewport/overview stay on either way (old
+            // setupWeb); desktop adds the old width=1024 viewport
+            // fix on page finish.
             web.reload()
         })
         rows.add("Copy page link" to {
@@ -498,10 +805,14 @@ class BrowserActivity : Activity() {
                     .setNegativeButton("Cancel", null)
                     .setPositiveButton("Clear") { _, _ ->
                         getSharedPreferences("browser", MODE_PRIVATE).edit().remove("history").apply()
+                        getSharedPreferences("onair", MODE_PRIVATE)
+                            .edit().remove("browserHistory").apply()
                         CookieManager.getInstance().removeAllCookies(null)
+                        CookieManager.getInstance().flush()
                         WebStorage.getInstance().deleteAllData()
                         web.clearHistory()
                         web.clearCache(true)
+                        toast("History ও cookies মুছে গেছে")
                     }
                     .show() } catch (e: Exception) { /* finishing race */ }
         })
@@ -531,7 +842,7 @@ class BrowserActivity : Activity() {
             "iframe[src*=trafficjunky],iframe[src*=adsterra],iframe[src*=hilltopads]," +
             "iframe[src*=clickadu],iframe[src*=propellerads],iframe[src*=monetag]," +
             "iframe[src*=popads],iframe[src*=popcash],iframe[src*=magsrv]," +
-            "iframe[src*=tsyndicate],[id*=popunder],[class*=popunder]" +
+            "iframe[src*=tsyndicate],[id*=popunder],[class*=popunder],"[class*=pop-under],[id*=pop-under],a[href*=popads],"a[href*=popcash],a[href*=onclickads],a[href*=hilltopads]" +
             "{display:none!important;visibility:hidden!important}';" +
             "}catch(e){}})()", null) } catch (e: Exception) { }
     }
@@ -553,6 +864,20 @@ class BrowserActivity : Activity() {
             "s.textContent='html{filter:invert(1) hue-rotate(180deg);background:#111}" +
             "img,video,canvas,iframe{filter:invert(1) hue-rotate(180deg)}';" +
             "}catch(e){}})()", null) } catch (e: Exception) { }
+    }
+
+    // Old DESKTOP_JS: desktop UA alone still got the phone layout
+    // on many sites; force a 1024 viewport, kept against the
+    // site's own viewport rewrites.
+    private fun applyDesktopJs() {
+        if (!::web.isInitialized || isDestroyed) return
+        try { web.evaluateJavascript(
+            "(function(){try{if(navigator.userAgent.indexOf('X11; Linux x86_64')<0)return;" +
+            "function fix(){var m=document.querySelector('meta[name=viewport]');" +
+            "if(!m){m=document.createElement('meta');m.name='viewport';(document.head||document.documentElement).appendChild(m);}" +
+            "if(m.content!=='width=1024')m.content='width=1024';}" +
+            "fix();new MutationObserver(fix).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['content']});}catch(e){}})()",
+            null) } catch (e: Exception) { }
     }
 
     private fun removeDark() {

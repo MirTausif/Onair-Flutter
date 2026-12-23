@@ -37,8 +37,11 @@ class BrowserHome extends StatefulWidget {
   State<BrowserHome> createState() => _BrowserHomeState();
 }
 
-class _BrowserHomeState extends State<BrowserHome> {
+class _BrowserHomeState extends State<BrowserHome>
+    with WidgetsBindingObserver {
   List<List<String>> mine = [];
+  // Fixed shortcuts the user removed (old hidden list "qh").
+  List<String> hidden = [];
   final bottom = TextEditingController(), smart = TextEditingController();
   // Adblocker ON by default (old BrowsOn); dark/desktop off.
   bool ads = true, dark = false, desktop = false;
@@ -50,6 +53,7 @@ class _BrowserHomeState extends State<BrowserHome> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _ch.invokeMethod<String>('get', {'key': 'links'}).then((s) {
       if (s == null || !mounted) return;
       try {
@@ -62,14 +66,38 @@ class _BrowserHomeState extends State<BrowserHome> {
         debugPrint('Shortcuts load failed: $e');
       }
     }).catchError((Object e) => debugPrint('Shortcuts failed: $e'));
+    _ch.invokeMethod<String>('get', {'key': 'linksHidden'}).then((s) {
+      if (s == null || !mounted) return;
+      try {
+        setState(() => hidden = [
+              for (final l in jsonDecode(s) as List) '$l'
+            ]);
+      } catch (e) {
+        debugPrint('Hidden shortcuts load failed: $e');
+      }
+    }).catchError((Object e) => debugPrint('Hidden shortcuts: $e'));
+    _loadToggles();
+  }
+
+  // Coming back from a BrowsOn tab: its menu may have flipped
+  // Block ads / Dark / Desktop, so re-read instead of showing the
+  // stale switch state.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _touched.clear();
+      _loadToggles();
+    }
+  }
+
+  void _loadToggles() {
     for (final k in ['browserAds', 'browserDark', 'browserDesktop']) {
       _ch.invokeMethod<String>('get', {'key': k}).then((v) {
         if (!mounted || _touched.contains(k)) return;
         if (v == null) {
-          // First run: persist the adblocker default so the
-          // native browser (which reads this pref at open and
-          // defaults OFF itself) blocks ads from the first page,
-          // even if the user never opens this menu.
+          // First run: persist the adblocker default ON (Ruposh:
+          // always on unless the user turns it off; the native
+          // browser also defaults ON, this keeps both in step).
           if (k == 'browserAds') _setPref(k, true);
           return;
         }
@@ -128,6 +156,20 @@ class _BrowserHomeState extends State<BrowserHome> {
                     decoration: BoxDecoration(
                         color: Colors.white24,
                         borderRadius: BorderRadius.circular(3))),
+                row(Icons.visibility_off, 'New Undercover tab', () {
+                  Navigator.pop(sheet);
+                  browse('https://duckduckgo.com', undercover: true);
+                }),
+                row(Icons.star_border, 'Bookmarks', () {
+                  Navigator.pop(sheet);
+                  _savedList('browserBookmarks', 'Bookmarks',
+                      'browserBmSync');
+                }),
+                row(Icons.history, 'History', () {
+                  Navigator.pop(sheet);
+                  _savedList('browserHistory', 'History',
+                      'browserHistSync');
+                }),
                 row(Icons.download, 'Downloads', () {
                   Navigator.pop(sheet);
                   _ch.invokeMethod('downloads').catchError(
@@ -142,7 +184,7 @@ class _BrowserHomeState extends State<BrowserHome> {
                   setSheet(() {});
                   _setPref('browserAds', v);
                 }),
-                toggle(Icons.dark_mode, 'Dark mode', dark, (v) {
+                toggle(Icons.dark_mode, 'Dark mode for websites', dark, (v) {
                   setState(() => dark = v);
                   setSheet(() {});
                   _setPref('browserDark', v);
@@ -164,6 +206,11 @@ class _BrowserHomeState extends State<BrowserHome> {
                       ClipboardData(text: _toUrl(text)));
                   if (mounted) _snack('Link copied');
                 }),
+                row(Icons.delete_outline,
+                    'Clear history and cookies', () {
+                  Navigator.pop(sheet);
+                  _clearData();
+                }),
                 const SizedBox(height: 10),
               ]),
             ),
@@ -171,6 +218,145 @@ class _BrowserHomeState extends State<BrowserHome> {
         },
       ),
     );
+  }
+
+  /// Bookmarks / History mirrored by BrowserActivity into "onair"
+  /// prefs (the only prefs Dart can reach). Tap opens the page;
+  /// the bin removes one row and flags the native list to sync
+  /// on next browser open, so a removed row cannot come back.
+  Future<void> _savedList(
+      String key, String title, String syncKey) async {
+    String? raw;
+    try {
+      raw = await _ch.invokeMethod<String>('get', {'key': key});
+    } catch (e) {
+      debugPrint('$title load: $e');
+    }
+    if (!mounted) return;
+    var items = <List<String>>[];
+    try {
+      items = [
+        for (final l in jsonDecode(raw ?? '[]') as List)
+          if (l is Map)
+            ['${l['t'] ?? ''}', '${l['u'] ?? ''}']
+      ].where((l) => l[1].startsWith('http')).toList();
+    } catch (e) {
+      debugPrint('$title parse: $e');
+    }
+    if (items.isEmpty) {
+      _snack('$title is empty');
+      return;
+    }
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF141414),
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+      builder: (sheet) => StatefulBuilder(
+        builder: (sheet, setSheet) => SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const SizedBox(height: 10),
+            ListTile(
+              title: Text(title,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w800)),
+              trailing: TextButton(
+                onPressed: () {
+                  items = [];
+                  _writeSaved(key, syncKey, items);
+                  Navigator.pop(sheet);
+                  _snack('$title cleared');
+                },
+                child: const Text('Clear all'),
+              ),
+            ),
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: items.length,
+                itemBuilder: (_, i) {
+                  final l = items[i];
+                  return ListTile(
+                    leading: _favicon(
+                        l[0].isEmpty
+                            ? (Uri.tryParse(l[1])?.host ?? l[1])
+                            : l[0],
+                        l[1]),
+                    title: Text(l[0].isEmpty ? l[1] : l[0],
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white)),
+                    subtitle: Text(l[1],
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style:
+                            const TextStyle(color: Colors.white54)),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.delete_outline,
+                          color: Colors.white54),
+                      tooltip: 'Remove',
+                      onPressed: () {
+                        items.removeAt(i);
+                        _writeSaved(key, syncKey, items);
+                        setSheet(() {});
+                        if (items.isEmpty) Navigator.pop(sheet);
+                      },
+                    ),
+                    onTap: () {
+                      Navigator.pop(sheet);
+                      browse(l[1]);
+                    },
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 10),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  void _writeSaved(
+      String key, String syncKey, List<List<String>> items) {
+    _ch.invokeMethod('set', {
+      'key': key,
+      'value': jsonEncode([
+        for (final l in items) {'t': l[0], 'u': l[1]}
+      ])
+    }).catchError((Object e) => debugPrint('Saved write: $e'));
+    _ch.invokeMethod('set', {'key': syncKey, 'value': '1'})
+        .catchError((Object e) => debugPrint('Saved sync: $e'));
+  }
+
+  /// Old clearData from the home menu: history goes now, cookies
+  /// + site storage are wiped by BrowserActivity before its next
+  /// page load (Dart cannot reach them) — said plainly, not faked.
+  Future<void> _clearData() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('Clear history and cookies?'),
+        content: const Text(
+            'You will be signed out of websites inside the app.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(d, false),
+              child: const Text('Cancel')),
+          TextButton(
+              onPressed: () => Navigator.pop(d, true),
+              child: const Text('Clear')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    _writeSaved('browserHistory', 'browserHistSync', []);
+    _ch.invokeMethod(
+            'set', {'key': 'browserClearPending', 'value': '1'})
+        .catchError((Object e) => debugPrint('Clear flag: $e'));
+    _snack(
+        'History cleared — cookies clear when the browser next opens');
   }
 
   Future<void> _findInPage() async {
@@ -260,6 +446,7 @@ class _BrowserHomeState extends State<BrowserHome> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     bottom.dispose();
     smart.dispose();
     super.dispose();
@@ -287,15 +474,24 @@ class _BrowserHomeState extends State<BrowserHome> {
 
   Future<void> _add(BuildContext context) async {
     var text = '';
+    var name = '';
     final ok = await showDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
         title: const Text('Add shortcut'),
-        content: TextField(
-            autofocus: true,
-            keyboardType: TextInputType.url,
-            onChanged: (v) => text = v,
-            decoration: const InputDecoration(hintText: 'example.com')),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(
+              autofocus: true,
+              keyboardType: TextInputType.url,
+              onChanged: (v) => text = v,
+              decoration:
+                  const InputDecoration(hintText: 'example.com')),
+          TextField(
+              textCapitalization: TextCapitalization.words,
+              onChanged: (v) => name = v,
+              decoration: const InputDecoration(
+                  hintText: 'Name (optional)')),
+        ]),
         actions: [
           TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('Cancel')),
           TextButton(onPressed: () => Navigator.pop(d, true), child: const Text('Add')),
@@ -319,10 +515,20 @@ class _BrowserHomeState extends State<BrowserHome> {
       _snack('Already added');
       return;
     }
-    _save([...mine, [host.replaceFirst('www.', ''), url]]);
+    _save([
+      ...mine,
+      [
+        name.trim().isEmpty
+            ? host.replaceFirst('www.', '')
+            : name.trim(),
+        url
+      ]
+    ]);
   }
 
-  Widget _field(TextEditingController c, String hint) => Glass(
+  Widget _field(TextEditingController c, String hint,
+          {bool mic = false}) =>
+      Glass(
         radius: 30,
         padding: const EdgeInsets.symmetric(horizontal: 16),
         child: TextField(
@@ -333,6 +539,15 @@ class _BrowserHomeState extends State<BrowserHome> {
           decoration: InputDecoration(
               hintText: hint,
               icon: const Icon(Icons.search, size: 20),
+              // Voice search (old mic): BrowserActivity opens the
+              // phone's speech screen and searches what was said.
+              suffixIcon: mic
+                  ? IconButton(
+                      icon: const Icon(Icons.mic, size: 20),
+                      tooltip: 'Voice search',
+                      onPressed: () => browse('onair://voice'),
+                    )
+                  : null,
               border: InputBorder.none),
         ),
       );
@@ -397,7 +612,11 @@ class _BrowserHomeState extends State<BrowserHome> {
         data: _theme,
         child: Builder(builder: (context) {
           final all = [
-            for (final l in [..._fixed, ...mine])
+            for (final l in [
+              for (final f in _fixed)
+                if (!hidden.contains(f[1])) f,
+              ...mine
+            ])
               if (findQuery.isEmpty ||
                   l[0].toLowerCase().contains(findQuery))
                 l
@@ -445,8 +664,25 @@ class _BrowserHomeState extends State<BrowserHome> {
                 child: ListView(padding: const EdgeInsets.all(16), children: [
                   Row(children: [
                     _round(const Icon(Icons.close), () => Navigator.pop(context), 'Close'),
+                    const Spacer(),
+                    // New tab pill: fresh BrowsOn home (fields and
+                    // find cleared), like the old new-tab button.
+                    _round(const Icon(Icons.add), () {
+                      setState(() {
+                        bottom.clear();
+                        smart.clear();
+                        findQuery = '';
+                      });
+                      _snack('New tab');
+                    }, 'New tab'),
                   ]),
                   const SizedBox(height: 26),
+                  const Text('Onair',
+                      style: TextStyle(
+                          fontSize: 13,
+                          letterSpacing: 4,
+                          color: Colors.white54,
+                          fontWeight: FontWeight.w700)),
                   const Text('BrowsOn', style: TextStyle(fontSize: 40, fontWeight: FontWeight.w800)),
                   const Text('Browse. Discover. Play.',
                       style: TextStyle(letterSpacing: 1.5, color: Colors.white54)),
@@ -462,10 +698,11 @@ class _BrowserHomeState extends State<BrowserHome> {
                         _rail(Icons.speed, 'Speed test', _speedTest),
                         const SizedBox(height: 20),
                         _rail(Icons.settings, 'Settings', () {
-                          // No settings route wired: say so instead
-                          // of popping to nothing (dead button).
+                          // Old start page: Settings opened the
+                          // browser menu sheet. Keep that when no
+                          // app-settings route is wired.
                           if (widget.onSettings == null) {
-                            _snack('Settings is not available here');
+                            _menu();
                             return;
                           }
                           Navigator.pop(context);
@@ -477,7 +714,7 @@ class _BrowserHomeState extends State<BrowserHome> {
                     Expanded(
                       child: Column(children: [
                         SizedBox(height: 220, width: double.infinity, child: CustomPaint(painter: _Orb())),
-                        _field(smart, 'Smart search'),
+                        _field(smart, 'Smart search', mic: true),
                       ]),
                     ),
                   ]),
@@ -511,9 +748,23 @@ class _BrowserHomeState extends State<BrowserHome> {
                             l[0],
                             _favicon(l[0], l[1]),
                             () => _open(l[1]),
+                            // Long-press removes a shortcut: own
+                            // ones are deleted, fixed ones hidden
+                            // (old removeSite / hidden list).
                             mine.contains(l)
                                 ? () => _save([...mine]..remove(l))
-                                : null);
+                                : () {
+                                    final next = [...hidden, l[1]];
+                                    setState(() => hidden = next);
+                                    _ch.invokeMethod('set', {
+                                      'key': 'linksHidden',
+                                      'value': jsonEncode(next)
+                                    }).catchError((Object e) =>
+                                        debugPrint(
+                                            'Hide shortcut: $e'));
+                                    _snack(
+                                        '${l[0]} removed from shortcuts');
+                                  });
                       },
                     ),
                   ),

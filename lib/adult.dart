@@ -1237,17 +1237,12 @@ Widget _grid(BuildContext context, List<JavItem> items,
     shrinkWrap: shrink,
     physics: shrink ? const NeverScrollableScrollPhysics() : null,
     padding: const EdgeInsets.all(10),
-    gridDelegate: wide
-        ? _wideDelegate(context)
-        : SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: gridCols(context, target: 170),
-            crossAxisSpacing: 10,
-            mainAxisSpacing: 12,
-            childAspectRatio: 0.62,
-          ),
+    // Every adult video grid: 2 per row, thumbnail exactly 16:9
+    // (the portrait 3-col grid is gone; [wide] kept for callers).
+    gridDelegate: _wideDelegate(context),
     itemCount: shown.length,
     itemBuilder: (BuildContext context, int i) =>
-        RepaintBoundary(child: JavCard(item: shown[i], wide: wide)),
+        RepaintBoundary(child: JavCard(item: shown[i], wide: true)),
   );
 }
 
@@ -1263,17 +1258,10 @@ Widget _gridSliver(BuildContext context, List<JavItem> items,
   return SliverPadding(
     padding: const EdgeInsets.all(10),
     sliver: SliverGrid.builder(
-      gridDelegate: wide
-          ? _wideDelegate(context)
-          : SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: gridCols(context, target: 170),
-              crossAxisSpacing: 10,
-              mainAxisSpacing: 12,
-              childAspectRatio: 0.62,
-            ),
+      gridDelegate: _wideDelegate(context),
       itemCount: shown.length,
       itemBuilder: (BuildContext context, int i) =>
-          RepaintBoundary(child: JavCard(item: shown[i], wide: wide)),
+          RepaintBoundary(child: JavCard(item: shown[i], wide: true)),
     ),
   );
 }
@@ -2124,42 +2112,16 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               subtitle: const Text('Studio'),
               onTap: () => _push(StudioVideosScreen(prefix: studioHit)),
             ),
-          if (_verify.isNotEmpty)
-            Wrap(
-              spacing: 8,
-              children: _verify.map((AdultSite s) {
-                final bool opened = _verifyOpened.contains(s.id);
-                return ActionChip(
-                  avatar: const Icon(Icons.verified_user, size: 16),
-                  // browse() returns on launch, not on return: first
-                  // tap opens Verify, second tap (after coming back)
-                  // rechecks. Auto-recheck on launch always re-blocked.
-                  label: Text(opened
-                      ? 'Verify done? Recheck ${s.name}'
-                      : 'Verify ${s.name}'),
-                  onPressed: () async {
-                    if (!AdultGate.open) return;
-                    if (opened) {
-                      _verifyOpened.remove(s.id);
-                      if (_query.isNotEmpty) {
-                        await _runLive();
-                      } else {
-                        // Browse Verify: refetch page 1 merged.
-                        _browseStarted = false;
-                        _browseEnd = false;
-                        _browseStale = 0;
-                        await _runBrowseLive();
-                      }
-                    } else {
-                      setState(() => _verifyOpened.add(s.id));
-                      await browse(_query.isEmpty
-                          ? s.browseUrl()
-                          : s.searchUrl(_query));
-                    }
-                  },
-                );
-              }).toList(),
-            ),
+          _verifyChips(_verify, _verifyOpened, _query, () async {
+            if (_query.isNotEmpty) {
+              await _runLive();
+            } else {
+              _browseStarted = false;
+              _browseEnd = false;
+              _browseStale = 0;
+              await _runBrowseLive();
+            }
+          }),
             ])),
           if (!cat.loaded && cat.error.isEmpty)
             const SliverFillRemaining(
@@ -2606,35 +2568,242 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
 
 }
 
-/// Verify chips for blocked live sites (never silently dropped):
-/// tap opens the site search in the browser, tap again rechecks.
-Widget _verifyChips(List<AdultSite> sites, Set<String> opened,
-    String query, Future<void> Function() recheck) {
-  if (sites.isEmpty) return const SizedBox.shrink();
-  return Padding(
-    padding: const EdgeInsets.fromLTRB(14, 4, 14, 4),
-    child: Wrap(
-      spacing: 8,
-      runSpacing: 4,
-      children: sites.map((AdultSite s) {
-        final bool wasOpened = opened.contains(s.id);
-        return ActionChip(
-          avatar: const Icon(Icons.verified_user, size: 16),
-          label: Text(
-              wasOpened ? 'Verify done? Recheck ${s.name}' : 'Verify ${s.name}'),
-          onPressed: () async {
-            if (!AdultGate.open) return;
-            if (wasOpened) {
-              opened.remove(s.id);
-              await recheck();
-            } else {
-              opened.add(s.id);
-              await browse(s.searchUrl(query));
+/// Global Verify state (one registry for every Adult page):
+/// a site chips ONLY when it truly answered with a block wall
+/// (adult_fetch proves that) and is not already verified.
+/// Verified sites persist (6 h, the clearance-cookie lifetime
+/// scale) and their chip disappears everywhere at once; the
+/// Adult hub category rows no longer repeat the same chip in
+/// every row — they register here and the hub shows it once.
+class _VerifyState {
+  static final ValueNotifier<int> rev = ValueNotifier<int>(0);
+  static final Map<String, AdultSite> blocked =
+      <String, AdultSite>{};
+  static final Map<String, String> blockedQuery =
+      <String, String>{};
+  static final Set<String> opened = <String>{};
+  static final Map<String, int> _okUntil = <String, int>{};
+  static bool _loaded = false;
+
+  static bool isOk(String id) =>
+      (_okUntil[id] ?? 0) > DateTime.now().millisecondsSinceEpoch;
+
+  static bool _bumpQueued = false;
+  static void _bump() {
+    // Deferred: markBlocked can run inside a widget initState
+    // during the hub build; notifying then would markNeedsBuild
+    // during build. One frame later is invisible.
+    if (_bumpQueued) return;
+    _bumpQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _bumpQueued = false;
+      rev.value++;
+    });
+  }
+
+  static Future<void> load() async {
+    if (_loaded) return;
+    _loaded = true;
+    try {
+      final String? raw = await getPref('onair_verify_ok_v1');
+      if (raw != null && raw.isNotEmpty) {
+        final dynamic j = jsonDecode(raw);
+        if (j is Map) {
+          j.forEach((dynamic k, dynamic v) {
+            final int until = int.tryParse('$v') ?? 0;
+            if (until > DateTime.now().millisecondsSinceEpoch) {
+              _okUntil['$k'] = until;
             }
-          },
+          });
+        }
+      }
+    } catch (e) {
+      debugPrint('verify state load failed: $e');
+    }
+    // Anything verified in a past session never chips again
+    // until its clearance window expires.
+    blocked.removeWhere((String id, AdultSite s) => isOk(id));
+    _bump();
+  }
+
+  static void markBlocked(AdultSite s, String query) {
+    load();
+    if (isOk(s.id)) return;
+    final bool fresh = !blocked.containsKey(s.id);
+    blocked[s.id] = s;
+    if (query.isNotEmpty) blockedQuery[s.id] = query;
+    if (fresh) _bump();
+  }
+
+  static void markOk(String id) {
+    blocked.remove(id);
+    blockedQuery.remove(id);
+    opened.remove(id);
+    _okUntil[id] = DateTime.now().millisecondsSinceEpoch +
+        const Duration(hours: 6).inMilliseconds;
+    setPref('onair_verify_ok_v1', jsonEncode(_okUntil));
+    _bump();
+  }
+
+  /// Recheck one site after Verify: reachable (items or a plain
+  /// non-blocked answer) clears the chip everywhere and persists;
+  /// still blocked keeps exactly one chip.
+  static Future<bool> recheck(AdultSite s, String query) async {
+    final LiveSiteResult r = await liveSearchSite(
+        s, query.isEmpty ? 'a' : query);
+    if (!r.verify) {
+      markOk(s.id);
+      return true;
+    }
+    opened.add(s.id);
+    _bump();
+    return false;
+  }
+}
+
+/// Verify chips for blocked live sites (never silently dropped):
+/// tap opens the site in the browser; on return (app resumed) or
+/// second tap the site is rechecked and, once reachable, the
+/// chip is removed everywhere (persisted via [_VerifyState]).
+class _VerifyChips extends StatefulWidget {
+  const _VerifyChips(this.sites, this.opened, this.query, this.recheck);
+  final List<AdultSite> sites;
+  final Set<String> opened;
+  final String query;
+  final Future<void> Function() recheck;
+  @override
+  State<_VerifyChips> createState() => _VerifyChipsState();
+}
+
+class _VerifyChipsState extends State<_VerifyChips>
+    with WidgetsBindingObserver {
+  bool _rechecking = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _VerifyState.load();
+    for (final AdultSite s in widget.sites) {
+      _VerifyState.markBlocked(s, widget.query);
+    }
+  }
+
+  @override
+  void didUpdateWidget(_VerifyChips old) {
+    super.didUpdateWidget(old);
+    for (final AdultSite s in widget.sites) {
+      _VerifyState.markBlocked(s, widget.query);
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// Back from the Verify browser: recheck opened sites without
+  /// waiting for another tap; success clears every chip.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || _rechecking) return;
+    final List<AdultSite> pending = widget.sites
+        .where((AdultSite s) =>
+            widget.opened.contains(s.id) ||
+            _VerifyState.opened.contains(s.id))
+        .toList();
+    if (pending.isEmpty) return;
+    _rechecking = true;
+    () async {
+      bool anyOk = false;
+      for (final AdultSite s in pending) {
+        if (await _VerifyState.recheck(
+            s,
+            widget.query.isEmpty
+                ? (_VerifyState.blockedQuery[s.id] ?? '')
+                : widget.query)) {
+          anyOk = true;
+          widget.opened.remove(s.id);
+        }
+      }
+      _rechecking = false;
+      if (anyOk && mounted) await widget.recheck();
+    }();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: _VerifyState.rev,
+      builder: (BuildContext c, int rev, Widget? w) {
+        final List<AdultSite> shown = widget.sites
+            .where((AdultSite s) => !_VerifyState.isOk(s.id))
+            .toList();
+        if (shown.isEmpty) return const SizedBox.shrink();
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(14, 4, 14, 4),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: shown.map((AdultSite s) {
+              final bool wasOpened = widget.opened.contains(s.id) ||
+                  _VerifyState.opened.contains(s.id);
+              return ActionChip(
+                avatar: const Icon(Icons.verified_user, size: 16),
+                label: Text(wasOpened
+                    ? 'Verify done? Recheck ${s.name}'
+                    : 'Verify ${s.name}'),
+                onPressed: () async {
+                  if (!AdultGate.open) return;
+                  if (wasOpened) {
+                    final bool ok = await _VerifyState.recheck(
+                        s,
+                        widget.query.isEmpty
+                            ? (_VerifyState.blockedQuery[s.id] ?? '')
+                            : widget.query);
+                    if (ok) {
+                      widget.opened.remove(s.id);
+                      await widget.recheck();
+                    }
+                  } else {
+                    widget.opened.add(s.id);
+                    _VerifyState.opened.add(s.id);
+                    _VerifyState._bump();
+                    final String q = widget.query.isEmpty
+                        ? (_VerifyState.blockedQuery[s.id] ?? '')
+                        : widget.query;
+                    await browse(
+                        q.isEmpty ? s.browseUrl() : s.searchUrl(q));
+                  }
+                },
+              );
+            }).toList(),
+          ),
         );
-      }).toList(),
-    ),
+      },
+    );
+  }
+}
+
+Widget _verifyChips(List<AdultSite> sites, Set<String> opened,
+        String query, Future<void> Function() recheck) =>
+    _VerifyChips(sites, opened, query, recheck);
+
+/// Hub-level chips, shown ONCE under the Adult tiles: category
+/// rows register blocked sites here instead of repeating the
+/// same Verify chip in every row.
+Widget _hubVerifyChips() {
+  return ValueListenableBuilder<int>(
+    valueListenable: _VerifyState.rev,
+    builder: (BuildContext c, int rev, Widget? w) {
+      final List<AdultSite> sites = _VerifyState.blocked.values
+          .where((AdultSite s) => !_VerifyState.isOk(s.id))
+          .toList();
+      if (sites.isEmpty) return const SizedBox.shrink();
+      return _VerifyChips(
+          sites, _VerifyState.opened, '', () async {});
+    },
   );
 }
 
@@ -2838,6 +3007,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                 ],
               ),
             ),
+              _hubVerifyChips(),
               ],
             );
           }
@@ -2948,8 +3118,6 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
   List<JavItem> _items = <JavItem>[];
   bool _busy = true;
   bool _started = false;
-  List<AdultSite> _verify = <AdultSite>[];
-  final Set<String> _verifyOpened = <String>{};
 
   @override
   void initState() {
@@ -2978,10 +3146,13 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
           widget.name == 'Anime' ? 'hentai' : widget.name.toLowerCase(),
           enabled: AdultGate.enabledSiteIds,
           onVerify: (AdultSite s) {
-        if (!mounted) return;
-        if (!_verify.any((AdultSite e) => e.id == s.id)) {
-          setState(() => _verify = <AdultSite>[..._verify, s]);
-        }
+        // No chip in every category row: register once, the hub
+        // shows a single chip per blocked site at the top.
+        _VerifyState.markBlocked(
+            s,
+            widget.name == 'Anime'
+                ? 'hentai'
+                : widget.name.toLowerCase());
       }).timeout(const Duration(seconds: 30),
           onTimeout: () => <JavItem>[]);
       if (mounted) {
@@ -3040,13 +3211,6 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
             ),
           ),
         ),
-        _verifyChips(
-            _verify,
-            _verifyOpened,
-            widget.name == 'Anime'
-                ? 'hentai'
-                : widget.name.toLowerCase(),
-            _load),
         SizedBox(
           height: 128,
           child: _busy
@@ -5169,34 +5333,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                   ),
                   const SizedBox(height: 8),
                 ],
-                if (_verify.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 4),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: _verify.map((AdultSite s) {
-                      final bool opened = _verifyOpened.contains(s.id);
-                      return ActionChip(
-                        avatar: const Icon(Icons.verified_user, size: 16),
-                        label: Text(opened
-                            ? tr('Verify done? Recheck {name}')
-                                .replaceAll('{name}', s.name)
-                            : tr('Verify {name}')
-                                .replaceAll('{name}', s.name)),
-                        onPressed: () async {
-                          if (!AdultGate.open) return;
-                          if (opened) {
-                            _verifyOpened.remove(s.id);
-                            await _liveMerge();
-                          } else {
-                            setState(() => _verifyOpened.add(s.id));
-                            await browse(s.searchUrl(item.code));
-                          }
-                        },
-                      );
-                    }).toList(),
-                  ),
-                ],
+                _verifyChips(
+                    _verify, _verifyOpened, item.code, _liveMerge),
                 const SizedBox(height: 16),
                 Text(tr('Source'),
                     style: const TextStyle(
@@ -6451,6 +6589,241 @@ class _StarPhotoState extends State<_StarPhoto> {
 
 Widget _starPhoto(StarItem st) => _StarPhoto(st);
 
+/// Old SO_SVG / SO_NAME / SO_ORDER / SO_ALIAS (build-91 index),
+/// verbatim: 58 real brand icons, not generic camera/@/music.
+/// TXT icons (Wikipedia/Fansly/SHOWROOM/FANZA) expanded the old
+/// SO_TXT way; pixiv/reddit/twitcasting use their later real
+/// SVG overwrite, exactly as the old Object.assign did.
+const Map<String, String> _soSvg = <String, String>{
+  'instagram': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.2" cy="6.8" r="1" fill="currentColor" stroke="none"/></svg>',
+  'x': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4.5 4.5l15 15M19.5 4.5l-15 15" stroke-width="0"/><path d="M5 4.5h3.6l10.4 15h-3.6z" stroke-linejoin="round"/><path d="M18.6 4.5l-5.7 6.5M5.4 19.5l5.7-6.5"/></svg>',
+  'facebook': '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13.6 21v-7.6h2.6l.4-3h-3V8.5c0-.9.3-1.5 1.5-1.5h1.6V4.3c-.3 0-1.2-.1-2.3-.1-2.3 0-3.8 1.4-3.8 3.9v2.3H8V13.4h2.6V21z"/></svg>',
+  'tiktok': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4v10.3a3.3 3.3 0 1 1-3.3-3.3"/><path d="M14 4c.3 2.3 1.9 3.9 4.5 4.1"/></svg>',
+  'youtube': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><rect x="2.8" y="5.8" width="18.4" height="12.4" rx="3.6"/><path d="M10.2 9.4v5.2l4.6-2.6z" fill="currentColor"/></svg>',
+  'onlyfans': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="9.5" cy="12" r="4.8"/><path d="M14.3 12h2.700M14.300 9.200c3.500-1.200 6 .5 6 2.800s-2.500 4-6 2.800"/></svg>',
+  'fansly': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="2.5" y="5.5" width="19" height="13" rx="4"/><text x="12" y="14.6" text-anchor="middle" font-size="6.2" font-weight="800" font-family="Arial,sans-serif" fill="currentColor" stroke="none">fans</text></svg>',
+  'snapchat': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5c-2.8 0-4.4 2.1-4.4 4.6v2.2c-.8.2-1.8.4-2.6.7.7 1 1.5 1.3 2.4 1.5-.4 1.3-1.4 2.3-2.8 2.9.9.6 2 .6 2.8.8.3.5.4 1.3 1 1.3.9 0 1.6-.8 3.6-.8s2.7.8 3.6.8c.6 0 .7-.8 1-1.3.8-.2 1.9-.2 2.8-.8-1.4-.6-2.4-1.6-2.8-2.9.9-.2 1.7-.5 2.4-1.5-.8-.3-1.8-.5-2.6-.7V8.1c0-2.500-1.600-4.600-4.400-4.600z"/></svg>',
+  'telegram': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M20.5 4.2L3.4 10.8l5.3 2 1.9 5.9 3-3.6 4.6 3.4z"/><path d="M8.7 12.8l8.6-5.4"/></svg>',
+  'threads': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M17.500 9.200c-.6-3-2.400-4.600-5.400-4.600-3.600 0-5.600 2.700-5.600 7.400s2 7.400 5.600 7.400c2.800 0 4.600-1.400 4.600-3.500 0-2.200-1.900-3.100-4.400-3.100-1.800 0-2.900.8-2.900 2 0 1.100.9 1.800 2.200 1.800 2.100 0 3.300-1.500 3.300-4.300 0-1.100-.1-1.700-.4-2.300"/></svg>',
+  'line': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><path d="M12 4C7.300 4 3.500 7 3.500 10.700c0 3.300 3 6 7 6.600.3.100.6.300.5.800l-.2 1.300c0 .4-.2 1.200 1 .6 1.200-.6 6.400-3.800 8.700-6.500 1.100-1.200 1.500-2.400 1.500-3.800C21.500 7 17.700 4 12 4z"/></svg>',
+  'blog': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l1-4.200L16.200 4.600a2 2 0 0 1 2.800 0l.4.4a2 2 0 0 1 0 2.800L8.200 19z"/><path d="M14.500 6.300l3.200 3.200"/></svg>',
+  'linktree': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.500v17M7 8.500l5 3.500 5-3.500M7 14l5 3.500 5-3.500M12 3.500L8.500 7M12 3.500L15.500 7"/></svg>',
+  'twitcasting': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/><path d="M7.500 7.500a6.400 6.400 0 0 0 0 9M16.500 7.500a6.400 6.400 0 0 1 0 9M4.800 4.800a10.200 10.200 0 0 0 0 14.400M19.200 4.800a10.200 10.200 0 0 1 0 14.400"/></svg>',
+  'showroom': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="2.5" y="5.5" width="19" height="13" rx="4"/><text x="12" y="14.6" text-anchor="middle" font-size="8" font-weight="800" font-family="Arial,sans-serif" fill="currentColor" stroke="none">SR</text></svg>',
+  'fanza': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="2.5" y="5.5" width="19" height="13" rx="4"/><text x="12" y="14.6" text-anchor="middle" font-size="8" font-weight="800" font-family="Arial,sans-serif" fill="currentColor" stroke="none">DMM</text></svg>',
+  'pixiv': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="3.500" width="17" height="17" rx="4.500"/><path d="M9 18V7.500h3.300a2.800 2.800 0 0 1 0 5.600H9"/></svg>',
+  'reddit': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="14" rx="7.500" ry="5"/><circle cx="19.300" cy="11.300" r="1.500"/><circle cx="4.700" cy="11.300" r="1.500"/><path d="M12 9l1-4.500 3.500.8"/><circle cx="16.800" cy="5.400" r="1.200"/><circle cx="9.300" cy="13.500" r="1" fill="currentColor" stroke="none"/><circle cx="14.700" cy="13.500" r="1" fill="currentColor" stroke="none"/><path d="M9.500 16.300c1.400 1 3.600 1 5 0"/></svg>',
+  'wikipedia': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="2.5" y="5.5" width="19" height="13" rx="4"/><text x="12" y="14.6" text-anchor="middle" font-size="8" font-weight="800" font-family="Arial,sans-serif" fill="currentColor" stroke="none">W</text></svg>',
+  'imdb': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2.6"/><text x="12" y="14.9" text-anchor="middle" font-size="7.4" font-weight="800" font-family="Arial,sans-serif" fill="currentColor" stroke="none">IMDb</text></svg>',
+  'myspace': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="8.5" r="2"/><circle cx="12" cy="7.2" r="2.3"/><circle cx="17" cy="8.5" r="2"/><path d="M3.5 18c0-3 1.7-4.6 3.5-4.6S10.5 15 10.5 18M8.5 18c0-3.6 1.4-5.6 3.5-5.6s3.5 2 3.5 5.6M13.5 18c0-3 1.7-4.6 3.5-4.6s3.5 1.6 3.5 4.6"/></svg>',
+  'web': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 2.6 14.6 0 17M12 3.5c-2.6 2.4-2.6 14.6 0 17"/></svg>',
+  'whatsapp': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5a8.5 8.5 0 0 0-7.3 12.8L3.5 20.5l4.300-1.100A8.500 8.500 0 1 0 12 3.500z"/><path d="M9.300 8.800c.3 2.600 3.100 5.400 5.800 5.800l1.100-1.300-2-1-.9.7c-.8-.4-1.700-1.300-2.100-2.100l.7-.9-1-2z"</svg>',
+  'wechat': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.500 4C5.900 4 3 6.400 3 9.400c0 1.700.9 3.200 2.400 4.200L4.900 16l2.400-1.200c.7.2 1.400.3 2.200.3"/><path d="M15.800 10.300c3 .1 5.200 2 5.200 4.300 0 1.300-.7 2.400-1.800 3.200l.4 1.900-2-1c-.5.1-1.100.2-1.600.2-2.900 0-5.200-1.900-5.200-4.200s2.300-4.400 5-4.400z"/><path d="M7.300 8.200v.1M11.700 8.200v.1M14.400 14.100v.1M18 14.100v.1"/></svg>',
+  'messenger': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3C7 3 3.200 6.700 3.200 11.400c0 2.500 1.100 4.700 2.900 6.200V21l3.100-1.700c.9.300 1.800.4 2.800.4 5 0 8.800-3.700 8.800-8.400S17 3 12 3z"/><path d="M6.800 13.600l3.400-3.600 2.200 2 3.700-2.900-3.400 3.600-2.200-2z"</svg>',
+  'linkedin': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="3.500" width="17" height="17" rx="4"/><path d="M8 10.500v6M8 7.600v.1M11.500 16.500v-6M11.500 13c0-1.600 1-2.600 2.400-2.600s2.100 1 2.100 2.600v3.500"/></svg>',
+  'pinterest': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.800"/><path d="M10.800 18.500l1.400-6.200M9.400 12.300c-.9-2.600.8-5 3.400-5 2.200 0 3.500 1.500 3.300 3.400-.2 2-1.400 3.400-2.800 3.400-.8 0-1.400-.5-1.600-1.100"/></svg>',
+  'quora': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11.500" cy="11.200" r="6.700"/><path d="M13.600 14.300l3.800 3.800"/></svg>',
+  'discord': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7.500c1.600-.8 3.300-1.200 5-1.200s3.400.4 5 1.200c1.500 2.400 2.300 5 2.500 8-1.300 1-2.600 1.600-4 1.900l-.9-1.500c.5-.2 1-.4 1.400-.7-2.500 1-5.500 1-8 0 .4.300.9.500 1.400.700l-.9 1.500c-1.400-.3-2.700-.9-4-1.900.2-3 1-5.600 2.500-8z"/><circle cx="9.400" cy="12.200" r="1"  fill="currentColor" stroke="none"/><circle cx="14.600" cy="12.200" r="1" </svg>',
+  'twitch': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3.500h14.500v10l-4 4h-3.200l-2.600 2.500v-2.500H5z"/><path d="M12 7.500v4M16 7.500v4"/></svg>',
+  'signal': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="1.300 2.600"/><path d="M12 6.500a5.500 5.500 0 0 0-4.700 8.300l-.6 2.600 2.600-.6A5.500 5.500 0 1 0 12 6.500z"/></svg>',
+  'tumblr': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.500c-.3 2.200-1.400 3.700-3.500 4v2.700h2.200v4.600c0 2.400 1.500 3.700 3.800 3.700 1 0 2-.3 2.700-.7v-2.600c-.5.300-1.100.5-1.600.5-.9 0-1.300-.5-1.300-1.400v-4.100h3V7.500h-3v-4z"</svg>',
+  'bluesky': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 11c-1.200-2.400-3.600-5-6-5.700-1.600-.5-2.300.5-2.300 2.400 0 1.900.7 5 1.600 5.600 1.200.8 3.200.6 4.400.2-2 .4-3.500 1.100-1.800 3 1.800 1.800 3.200.3 4.100-1.700.9 2 2.300 3.500 4.100 1.700 1.700-1.900.2-2.600-1.800-3 1.200.4 3.200.6 4.400-.2.9-.6 1.600-3.700 1.600-5.600 0-1.900-.7-2.900-2.300-2.400-2.400.7-4.800 3.300-6 5.700z"</svg>',
+  'nextdoor': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.500L12 4l8 7.500V20H4z"/><path d="M9.500 16.500v-5l5 5v-5"/></svg>',
+  'ameba': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.800c3.500-.5 7.800 1.800 8 6.200.2 3.800-2.600 6.200-4.500 6.800-1.400.4-2 1.800-3.500 3.200-2.200 1.600-5.600-.3-5.800-3.300-.1-1.600.6-2.400.1-3.500C5.200 7.700 7.800 4.400 12 3.800z"/><path d="M9.500 15l2.500-6.500 2.500 6.500M10.400 12.800h3.200"/></svg>',
+  'note': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="3.500" width="17" height="17" rx="4.500"/><path d="M8.500 16.500v-6M8.500 12.600c0-1.400 1-2.200 2.300-2.200 1.400 0 2.200.9 2.200 2.300v3.800"/><path d="M16 10.400v6"/></svg>',
+  'bereal': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="3.500" width="17" height="17" rx="5"/><path d="M8 8.500v7M8 8.500h2.300a1.700 1.700 0 0 1 0 3.400H8m2.300 0a1.800 1.800 0 0 1 0 3.600H8"/><path d="M14.200 8.500v7M14.200 12.200c1.500-1.200 3-.8 3.300 0"/></svg>',
+  'niconico': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="7.500" width="17" height="11" rx="3.500"/><path d="M8.500 7.500L7 4.500M15.500 7.500l1.500-3M8 18.500v1.700M16 18.500v1.700"/><path d="M8.800 11.800v1.300M15.200 11.800v1.300M10.300 15.200c1 .6 2.400.6 3.400 0"/></svg>',
+  'mixi2': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.500l8.500 8.500-8.500 8.500L3.500 12z"/><path d="M9.500 9.500l5 5M14.500 9.500l-5 5"/></svg>',
+  'bilibili': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="7" width="17" height="12" rx="3.500"/><path d="M8 4l2.500 3M16 4l-2.500 3"/><path d="M8.300 11.300l1.800 1.100M15.700 11.300l-1.800 1.100M10.500 15.500c.9.500 2.100.5 3 0"/></svg>',
+  'xiaohongshu': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4.500h11a1.500 1.500 0 0 1 1.500 1.500v13.500H7.500A1.500 1.500 0 0 1 6 18z"/><path d="M12 14.600l-2.400-2.300a1.600 1.600 0 0 1 2.400-2 1.600 1.600 0 0 1 2.400 2z"/><path d="M6 18a1.500 1.500 0 0 1 1.500-1.500h11"/></svg>',
+  'tieba': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.800" cy="10.500" r="1.700" fill="currentColor" stroke="none"/><circle cx="10.300" cy="6.600" r="1.700" fill="currentColor" stroke="none"/><circle cx="14.700" cy="6.600" r="1.700" fill="currentColor" stroke="none"/><circle cx="18.200" cy="10.500" r="1.700" fill="currentColor" stroke="none"/><path d="M12.500 11.300c3 0 5 3 5 5.500 0 1.800-1.500 2.500-3 2-1-.4-1.500-.5-2-.5s-1 .1-2 .5c-1.500.5-3-.2-3-2 0-2.500 2-5.500 5-5.500z"</svg>',
+  'toutiao': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="3.500" width="17" height="17" rx="4"/><path d="M8 9h8M12 9v7.500"/></svg>',
+  'zhihu': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="3.500" width="17" height="17" rx="4"/><path d="M8.500 9h7l-7 6h7"/></svg>',
+  'douban': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="3.500" width="17" height="17" rx="4"/><path d="M8 8h8M9 11.500h6M8 15h8M12 15v2.500"/></svg>',
+  'dianping': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-6-5.600-6-10.500a6 6 0 0 1 12 0C18 15.400 12 21 12 21z"/><circle cx="12" cy="10.500" r="2.300"/></svg>',
+  'youku': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.800"/><path d="M8.500 8l3.500 4.500L15.500 8M12 12.500V17"/></svg>',
+  'tencentvideo': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="5" width="17" height="14" rx="5"/><path d="M10 8.800v6.400l5.500-3.200z"</svg>',
+  'iqiyi': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="5" width="17" height="14" rx="5"/><path d="M8 11.500v5M8 8.700v.1"/><circle cx="13.300" cy="12.800" r="3.200"/><path d="M15.500 15l2 2"/></svg>',
+  'huya': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="3.500" width="17" height="17" rx="5"/><path d="M8.500 8v8M15.500 8v8M8.500 12h7"/></svg>',
+  'douyu': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.500 12c3-4.500 8-5 11-2l4.500-2.500v9L14.500 14c-3 3-8 2.500-11-2z"/><circle cx="8" cy="11.300" r=".9"</svg>',
+  'momo': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.800"/><path d="M9 10v.1M15 10v.1M8.500 14c1 1.500 2.200 2.200 3.500 2.200s2.500-.7 3.500-2.200"/></svg>',
+  'tantan': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20s-7-4.400-7-9.700A4.100 4.100 0 0 1 12 8a4.100 4.100 0 0 1 7 2.300C19 15.600 12 20 12 20z"/></svg>',
+  'douyin': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 4v10.300a3.300 3.300 0 1 1-3.300-3.300" opacity=".45" transform="translate(-1.200 .9)"/><path d="M14 4v10.300a3.300 3.300 0 1 1-3.300-3.300"/><path d="M14 4c.3 2.300 1.900 3.900 4.500 4.100"/></svg>',
+  'kuaishou': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.500" y="6.500" width="12" height="11" rx="3"/><path d="M15.500 11l5-3v8l-5-3z"/></svg>',
+  'weibo': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="10.500" cy="14" rx="6.500" ry="4.500"/><circle cx="9.500" cy="14.500" r="1.800" fill="currentColor" stroke="none"/><path d="M16 5.500a6 6 0 0 1 4.500 4.500M15 8.500a3.200 3.200 0 0 1 2.500 2.500"/></svg>',
+  'qq': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.500c-3 0-4.800 2.400-4.800 5.200 0 1.400-.7 2.200-1.800 3.600-1.500 1.900-2.200 3.600-1.500 4.700.5.800 1.500.5 2.300-.3.3 1.600 1.400 2.800 2.800 3.300h6c1.400-.5 2.500-1.700 2.800-3.300.8.800 1.800 1.100 2.300.3.7-1.100 0-2.800-1.500-4.700-1.100-1.400-1.800-2.200-1.800-3.600 0-2.800-1.800-5.200-4.800-5.200z"/><path d="M10.300 8v1.400M13.700 8v1.400"/></svg>',
+  'qzone': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4l2.300 5 5.200.6-3.900 3.600 1.100 5.300-4.700-2.700-4.700 2.700 1.100-5.300L4.500 9.600l5.200-.6z"/></svg>',
+};
+const Map<String, String> _soName = <String, String>{
+  'instagram': 'Instagram',
+  'x': 'X (Twitter)',
+  'facebook': 'Facebook',
+  'tiktok': 'TikTok',
+  'youtube': 'YouTube',
+  'onlyfans': 'OnlyFans',
+  'fansly': 'Fansly',
+  'snapchat': 'Snapchat',
+  'telegram': 'Telegram',
+  'threads': 'Threads',
+  'line': 'LINE',
+  'blog': 'Blog',
+  'linktree': 'Links',
+  'twitcasting': 'TwitCasting',
+  'showroom': 'SHOWROOM',
+  'fanza': 'FANZA',
+  'pixiv': 'pixiv',
+  'reddit': 'Reddit',
+  'wikipedia': 'Wikipedia',
+  'imdb': 'IMDb',
+  'myspace': 'MySpace',
+  'web': 'Website',
+  'whatsapp': 'WhatsApp',
+  'wechat': 'WeChat',
+  'messenger': 'Messenger',
+  'linkedin': 'LinkedIn',
+  'pinterest': 'Pinterest',
+  'discord': 'Discord',
+  'twitch': 'Twitch',
+  'signal': 'Signal',
+  'tumblr': 'Tumblr',
+  'bluesky': 'Bluesky',
+  'nextdoor': 'Nextdoor',
+  'ameba': 'Ameba',
+  'note': 'note',
+  'bereal': 'BeReal',
+  'niconico': 'Niconico',
+  'mixi2': 'mixi2',
+  'bilibili': 'Bilibili',
+  'xiaohongshu': 'Xiaohongshu',
+  'tieba': 'Baidu Tieba',
+  'toutiao': 'Toutiao',
+  'zhihu': 'Zhihu',
+  'douban': 'Douban',
+  'dianping': 'Dianping',
+  'youku': 'Youku',
+  'tencentvideo': 'Tencent Video',
+  'iqiyi': 'iQIYI',
+  'huya': 'Huya',
+  'douyu': 'Douyu',
+  'momo': 'Momo',
+  'tantan': 'Tantan',
+  'douyin': 'Douyin',
+  'kuaishou': 'Kuaishou',
+  'weibo': 'Weibo',
+  'qq': 'QQ',
+  'qzone': 'Qzone',
+  'quora': 'Quora',
+};
+const List<String> _soOrder = <String>['instagram', 'x', 'facebook', 'tiktok', 'youtube', 'onlyfans', 'fansly', 'snapchat', 'telegram', 'threads', 'line', 'blog', 'linktree', 'twitcasting', 'showroom', 'fanza', 'pixiv', 'reddit', 'wikipedia', 'imdb', 'myspace', 'web', 'whatsapp', 'wechat', 'messenger', 'linkedin', 'pinterest', 'quora', 'discord', 'twitch', 'signal', 'tumblr', 'bluesky', 'nextdoor', 'ameba', 'note', 'bereal', 'niconico', 'mixi2', 'bilibili', 'xiaohongshu', 'tieba', 'toutiao', 'zhihu', 'douban', 'dianping', 'youku', 'tencentvideo', 'iqiyi', 'huya', 'douyu', 'momo', 'tantan', 'douyin', 'kuaishou', 'weibo', 'qq', 'qzone'];
+const Map<String, String> _soAlias = <String, String>{
+  'facebook messenger': 'messenger',
+  'fb messenger': 'messenger',
+  'note.com': 'note',
+  'be real': 'bereal',
+  'nico nico': 'niconico',
+  'nico nico douga': 'niconico',
+  'baidu tieba': 'tieba',
+  'tencent video': 'tencentvideo',
+  'little red book': 'xiaohongshu',
+  'sina weibo': 'weibo',
+  'tik tok': 'tiktok',
+  'twitter': 'x',
+  'weixin': 'wechat',
+  'bsky': 'bluesky',
+  'ameblo': 'ameba',
+  'nicovideo': 'niconico',
+  'rednote': 'xiaohongshu',
+  'xhs': 'xiaohongshu',
+  'kwai': 'kuaishou',
+  'tencent': 'tencentvideo',
+};
+
+/// Old soHostKey: brand from a link's host when the key is
+/// unknown or plain "web".
+String _soHostKey(String url) {
+  final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+  if (host.isEmpty) return '';
+  const List<(String, String)> rules = <(String, String)>[
+    (r'(^|\.)wa\.me$|whatsapp\.', 'whatsapp'),
+    (r'weixin|wechat', 'wechat'),
+    (r'(^|\.)m\.me$|messenger\.com', 'messenger'),
+    (r'linkedin\.', 'linkedin'),
+    (r'douyin\.', 'douyin'),
+    (r'kuaishou|kwai', 'kuaishou'),
+    (r'weibo\.', 'weibo'),
+    (r'pinterest\.|(^|\.)pin\.it$', 'pinterest'),
+    (r'qzone\.', 'qzone'),
+    (r'(^|\.)qq\.com$', 'qq'),
+    (r'quora\.', 'quora'),
+    (r'discord\.|discordapp', 'discord'),
+    (r'twitch\.tv', 'twitch'),
+    (r'signal\.(me|org)', 'signal'),
+    (r'tumblr\.', 'tumblr'),
+    (r'bsky\.', 'bluesky'),
+    (r'nextdoor\.', 'nextdoor'),
+    (r'ameblo\.jp|ameba\.jp', 'ameba'),
+    (r'(^|\.)note\.com$', 'note'),
+    (r'bereal\.', 'bereal'),
+    (r'nicovideo|nico\.ms', 'niconico'),
+    (r'mixi\.', 'mixi2'),
+    (r'bilibili|b23\.tv', 'bilibili'),
+    (r'xiaohongshu|xhslink', 'xiaohongshu'),
+    (r'tieba\.baidu', 'tieba'),
+    (r'toutiao\.', 'toutiao'),
+    (r'zhihu\.', 'zhihu'),
+    (r'douban\.', 'douban'),
+    (r'dianping\.', 'dianping'),
+    (r'youku\.', 'youku'),
+    (r'v\.qq\.com', 'tencentvideo'),
+    (r'iqiyi\.', 'iqiyi'),
+    (r'huya\.', 'huya'),
+    (r'douyu\.', 'douyu'),
+    (r'immomo|(^|\.)momo\.', 'momo'),
+    (r'tantanapp', 'tantan'),
+    (r'pixiv\.', 'pixiv'),
+    (r'twitcasting\.', 'twitcasting'),
+    (r'reddit\.', 'reddit'),
+    (r'instagram\.', 'instagram'),
+    (r'(^|\.)x\.com$|twitter\.', 'x'),
+    (r'facebook\.', 'facebook'),
+    (r'tiktok\.', 'tiktok'),
+    (r'youtube\.|youtu\.be', 'youtube'),
+    (r'onlyfans\.', 'onlyfans'),
+    (r'fansly\.', 'fansly'),
+    (r'snapchat\.', 'snapchat'),
+    (r't\.me$|telegram\.', 'telegram'),
+    (r'threads\.', 'threads'),
+    (r'line\.me|lin\.ee', 'line'),
+    (r'linktr\.ee', 'linktree'),
+    (r'wikipedia\.', 'wikipedia'),
+    (r'imdb\.', 'imdb'),
+    (r'myspace\.', 'myspace'),
+    (r'showroom-live\.com', 'showroom'),
+    (r'dmm\.co\.jp|fanza', 'fanza'),
+  ];
+  for (final (String, String) r in rules) {
+    if (RegExp(r.$1).hasMatch(host)) return r.$2;
+  }
+  return '';
+}
+
+/// Old soUrl: bare handle -> profile url for the main brands.
+String _soUrl(String key, String handle) {
+  final String t = handle.trim();
+  if (t.isEmpty || !RegExp(r'^[\w@./-]+$').hasMatch(t)) return '';
+  final String h = t.replaceFirst(RegExp(r'^@'), '');
+  return switch (key) {
+    'instagram' => 'https://www.instagram.com/$h',
+    'facebook' => 'https://www.facebook.com/$t',
+    'x' => 'https://x.com/$h',
+    'tiktok' => 'https://www.tiktok.com/@$h',
+    'youtube' =>
+      'https://www.youtube.com/${t.startsWith('@') || t.startsWith('/') ? t : '@$t'}',
+    'imdb' => 'https://www.imdb.com/name/$t/',
+    _ => '',
+  };
+}
+
 class ActressProfileScreen extends StatefulWidget {
   const ActressProfileScreen({super.key, required this.name, this.star});
   final String name;
@@ -6460,6 +6833,10 @@ class ActressProfileScreen extends StatefulWidget {
 }
 
 class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
+  // Session cache: reopening a star shows her videos instantly
+  // while live refresh merges behind them.
+  static final Map<String, List<JavItem>> _vidsCache =
+      <String, List<JavItem>>{};
   List<JavItem> _vids = <JavItem>[];
   bool _busy = true;
   bool _liveBusy = false;
@@ -6473,6 +6850,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
   // Live gallery photos (old phxStarLoad sources), merged as each
   // source lands; seed photo alone showed "1 photo".
   List<String> _livePhotos = <String>[];
+  bool _photosBusy = false;
 
   @override
   void initState() {
@@ -6483,23 +6861,41 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
 
   Future<void> _load() async {
     if (!AdultGate.open) return;
+    final List<JavItem>? cached =
+        _vidsCache[widget.name.toLowerCase()];
     if (mounted) {
       setState(() {
-        _busy = true;
+        _busy = cached == null || cached.isEmpty;
         _liveBusy = true;
+        _photosBusy = true;
+        if (cached != null && cached.isNotEmpty) _vids = cached;
       });
     }
-    await JavCatalogue.instance.load();
-    final JavCatalogue cat0 = JavCatalogue.instance;
-    _catTotal = cat0.actressCount(widget.name);
-    final List<JavItem> cat = cat0.byActress(widget.name, limit: 300);
-    _catShown = cat.length;
-    if (mounted) {
+    // Catalogue, live sites and photos all start together: the
+    // old code awaited the 85k catalogue load before even
+    // contacting a website, so Videos arrived very late.
+    // Catalogue rows merge in front when they land, live cards
+    // merge per site as each answers (fastest first).
+    JavCatalogue.instance.load().then((_) {
+      if (!mounted || !AdultGate.open) return;
+      final JavCatalogue cat0 = JavCatalogue.instance;
+      _catTotal = cat0.actressCount(widget.name);
+      final List<JavItem> cat =
+          cat0.byActress(widget.name, limit: 300);
+      _catShown = cat.length;
+      final Set<String> catUrls =
+          cat.map((JavItem i) => i.url).toSet();
       setState(() {
-        _vids = cat;
+        _vids = <JavItem>[
+          ...cat,
+          ..._vids.where((JavItem i) => !catUrls.contains(i.url)),
+        ];
         _busy = false;
       });
-    }
+      _vidsCache[widget.name.toLowerCase()] = _vids;
+    }).catchError((Object e) {
+      debugPrint('star catalogue failed: $e');
+    });
     // Live merge, old spLoad way: JAV stars search JAV sites,
     // western/web-series stars search adult-tag sites, cards land
     // per site as each answers (never all-or-nothing), then
@@ -6515,9 +6911,11 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
             ..._livePhotos,
             ...fresh.where(seen.add),
           ]);
+    }).then((_) {
+      if (mounted) setState(() => _photosBusy = false);
     }).catchError((Object e) {
       debugPrint('star photos failed: $e');
-      return <String>[];
+      if (mounted) setState(() => _photosBusy = false);
     });
     void mergeLive(List<JavItem> items) {
       if (!mounted || !AdultGate.open || items.isEmpty) return;
@@ -6525,7 +6923,12 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
       final List<JavItem> fresh =
           items.where((JavItem i) => seen.add(i.url)).toList();
       if (fresh.isEmpty) return;
-      setState(() => _vids = <JavItem>[..._vids, ...fresh]);
+      setState(() {
+        _vids = <JavItem>[..._vids, ...fresh];
+        _busy = false;
+      });
+      if (_vidsCache.length > 30) _vidsCache.clear();
+      _vidsCache[widget.name.toLowerCase()] = _vids;
     }
 
     void addVerify(AdultSite s) {
@@ -6592,9 +6995,10 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     });
   }
 
-  /// Photos: live gallery photos first (old phxStarLoad sources),
-  /// then Worker gallery, star photo/fallback, deduped video
-  /// posters. Empty posters never shown.
+  /// Photos: real gallery photos only (old phxStarLoad 5 photo
+  /// websites + Worker gallery). Video posters / the seed
+  /// profile pic are NOT photos-tab content (old renderPhotos
+  /// disabled that fallback: "real photos only").
   List<String> get _photos {
     // Cached by _vids identity + live-photo count.
     if (identical(_photosSrc, _vids) &&
@@ -6610,14 +7014,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     }
 
     _livePhotos.forEach(add);
-    if (st != null) {
-      st.gallery.forEach(add);
-      add(st.photo);
-      add(st.photoFallback);
-    }
-    for (final JavItem v in _vids) {
-      add(v.poster);
-    }
+    if (st != null) st.gallery.forEach(add);
     _photosSrc = _vids;
     _photosLiveLen = _livePhotos.length;
     return _photosCache = out;
@@ -6710,88 +7107,160 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     return out;
   }
 
-  /// Social buttons (old sp-so): real links from the star row when
-  /// present, else dashed search buttons for the name.
+  /// Social buttons (old sp-so / soPaint / slLinks): every real
+  /// link the star row carries (sl map, links/socials map, or
+  /// top-level brand keys/handles) with its exact old brand icon
+  /// in SO_ORDER; sn-only brands become dashed search buttons
+  /// (old .sch); no data at all keeps the five main search
+  /// buttons, now with real icons. Tap opens the phone's own
+  /// app directly (openSocialApp), browser only as fallback.
   List<Widget> _socialButtons() {
     final StarItem? st = widget.star;
     final String name = widget.name;
-    String link(List<String> keys) {
-      if (st == null) return '';
-      for (final String k in keys) {
-        final String v = '${st.raw[k] ?? ''}'.trim();
-        if (v.startsWith('http')) return v;
+    // (brand, url, isSearch)
+    final List<(String, String, bool)> out =
+        <(String, String, bool)>[];
+    final Set<String> have = <String>{};
+    void add(String rawKey, String rawVal) {
+      String key = rawKey.trim().toLowerCase();
+      key = _soAlias[key] ?? key;
+      if (key == 'website' || key == 'homepage' || key == 'url') {
+        key = 'web';
       }
-      final dynamic links = st.raw['links'] ?? st.raw['socials'];
-      if (links is Map) {
-        for (final String k in keys) {
-          final String v = '${links[k] ?? ''}'.trim();
-          if (v.startsWith('http')) return v;
-        }
+      String url = rawVal.trim();
+      if (!url.startsWith('http')) {
+        url = _soUrl(key, url);
+        if (url.isEmpty) return;
       }
-      return '';
+      if (!_soSvg.containsKey(key) || key == 'web') {
+        final String hk = _soHostKey(url);
+        if (hk.isNotEmpty) key = hk;
+      }
+      if (!_soSvg.containsKey(key) || !have.add(key)) return;
+      out.add((key, url, false));
     }
 
-    final List<List<Object>> defs = <List<Object>>[
-      <Object>[
-        Icons.camera_alt,
-        'Instagram',
-        link(<String>['instagram', 'ig_url', 'insta']),
-        'https://www.instagram.com/explore/search/keyword/?q=${Uri.encodeQueryComponent(name)}',
-      ],
-      <Object>[
-        Icons.alternate_email,
-        'X',
-        link(<String>['twitter', 'x', 'tw']),
-        'https://x.com/search?q=${Uri.encodeQueryComponent(name)}',
-      ],
-      <Object>[
-        Icons.music_note,
-        'TikTok',
-        link(<String>['tiktok', 'tt']),
-        'https://www.tiktok.com/search?q=${Uri.encodeQueryComponent(name)}',
-      ],
-      <Object>[
-        Icons.play_circle_outline,
-        'YouTube',
-        link(<String>['youtube', 'yt']),
-        'https://www.youtube.com/results?search_query=${Uri.encodeQueryComponent(name)}',
-      ],
-      <Object>[
-        Icons.language,
-        'Web',
-        link(<String>['web', 'website', 'url']),
-        'https://www.google.com/search?q=${Uri.encodeQueryComponent(name)}',
-      ],
-    ];
+    if (st != null) {
+      for (final String mapKey in <String>['sl', 'links', 'socials']) {
+        final dynamic m = st.raw[mapKey];
+        if (m is Map) {
+          m.forEach((dynamic k, dynamic v) => add('$k', '$v'));
+        }
+      }
+      // Top-level brand keys / handles on the star row.
+      for (final String k in <String>[
+        // 'x' excluded: on the star row it is the piercings flag.
+        ..._soOrder.where((String e) => e != 'x'),
+        'twitter',
+        'ig_url',
+        'insta',
+        'tw',
+        'tt',
+        'yt',
+        'website',
+        'homepage',
+      ]) {
+        final dynamic v = st.raw[k];
+        if (v != null && '$v'.trim().isNotEmpty) {
+          add(k == 'ig_url' || k == 'insta'
+              ? 'instagram'
+              : k == 'tw'
+                  ? 'x'
+                  : k == 'tt'
+                      ? 'tiktok'
+                      : k == 'yt'
+                          ? 'youtube'
+                          : k, '$v');
+        }
+      }
+      // Old sn: brands she is known on, no direct link -> search.
+      final dynamic sn = st.raw['sn'];
+      if (sn is List) {
+        for (final dynamic e in sn) {
+          String key = '$e'.trim().toLowerCase();
+          key = _soAlias[key] ?? key;
+          if (_soSvg.containsKey(key) && have.add(key)) {
+            out.add((
+              key,
+              'https://www.google.com/search?q='
+                  '${Uri.encodeQueryComponent('$name ${_soName[key] ?? key}')}',
+              true,
+            ));
+          }
+        }
+      }
+    }
+    if (out.isEmpty) {
+      for (final (String, String) d in <(String, String)>[
+        (
+          'instagram',
+          'https://www.instagram.com/explore/search/keyword/?q=${Uri.encodeQueryComponent(name)}'
+        ),
+        ('x', 'https://x.com/search?q=${Uri.encodeQueryComponent(name)}'),
+        (
+          'tiktok',
+          'https://www.tiktok.com/search?q=${Uri.encodeQueryComponent(name)}'
+        ),
+        (
+          'youtube',
+          'https://www.youtube.com/results?search_query=${Uri.encodeQueryComponent(name)}'
+        ),
+        (
+          'web',
+          'https://www.google.com/search?q=${Uri.encodeQueryComponent(name)}'
+        ),
+      ]) {
+        out.add((d.$1, d.$2, true));
+      }
+    }
+    out.sort(((String, String, bool) a, (String, String, bool) b) =>
+        _soOrder.indexOf(a.$1).compareTo(_soOrder.indexOf(b.$1)));
+    final Color ink = Theme.of(context).colorScheme.onSurface;
     return <Widget>[
-      for (final List<Object> d in defs)
+      for (final (String, String, bool) d in out)
         Padding(
           padding: const EdgeInsets.only(right: 10, bottom: 10),
-          child: InkWell(
-            onTap: () {
-              if (!AdultGate.open) return;
-              final String real = d[2] as String;
-              browse(real.isNotEmpty ? real : d[3] as String);
-            },
-            borderRadius: BorderRadius.circular(14),
-            child: Container(
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: (d[2] as String).isNotEmpty
-                      ? Theme.of(context).colorScheme.outline
-                      : Theme.of(context)
-                          .colorScheme
-                          .outline
-                          .withValues(alpha: 0.45),
+          child: Tooltip(
+            message:
+                '${_soName[d.$1] ?? d.$1}${d.$3 ? ' (Search)' : ''}',
+            child: InkWell(
+              onTap: () async {
+                if (!AdultGate.open) return;
+                // Direct native app open (Instagram/X/TikTok/...
+                // package-pinned native-side); in-app browser
+                // only when no app claimed the link.
+                if (!await openSocialApp(d.$2)) {
+                  await browse(d.$2);
+                }
+              },
+              borderRadius: BorderRadius.circular(14),
+              child: Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: d.$3
+                        ? Theme.of(context)
+                            .colorScheme
+                            .outline
+                            .withValues(alpha: 0.45)
+                        : Theme.of(context).colorScheme.outline,
+                  ),
+                  color: Theme.of(context)
+                      .colorScheme
+                      .surfaceContainerHighest,
                 ),
-                color: Theme.of(context)
-                    .colorScheme
-                    .surfaceContainerHighest,
+                child: Center(
+                  child: SvgPicture.string(
+                    _soSvg[d.$1]!,
+                    width: 24,
+                    height: 24,
+                    colorFilter:
+                        ColorFilter.mode(ink, BlendMode.srcIn),
+                  ),
+                ),
               ),
-              child: Icon(d[0] as IconData, size: 22),
             ),
           ),
         ),
@@ -7093,23 +7562,19 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                 : SliverPadding(
                     padding: const EdgeInsets.all(10),
                     sliver: SliverGrid.builder(
-                      gridDelegate:
-                          SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: gridCols(context, target: 115),
-                        crossAxisSpacing: 10,
-                        mainAxisSpacing: 12,
-                        childAspectRatio: 0.62,
-                      ),
+                      // Stars Videos: 2 per row, thumbnail 16:9.
+                      gridDelegate: _wideDelegate(context),
                       itemCount: _vids.length,
                       itemBuilder: (BuildContext c, int i) =>
-                          RepaintBoundary(child: JavCard(item: _vids[i])),
+                          RepaintBoundary(
+                              child: JavCard(item: _vids[i], wide: true)),
                     ),
                   )
           else
             photos.isEmpty
                 ? SliverFillRemaining(
                     child: Center(
-                        child: Text(_busy || _liveBusy
+                        child: Text(_photosBusy
                             ? tr('Loading photos…')
                             : 'No photos yet')),
                   )
@@ -8800,29 +9265,10 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
               if (_box.text.trim().isNotEmpty) _search();
             },
           ),
-          if (_verify.isNotEmpty)
-            Wrap(
-              spacing: 8,
-              children: _verify.map((AdultSite s) {
-                final bool opened = _verifyOpened.contains(s.id);
-                return ActionChip(
-                  avatar: const Icon(Icons.verified_user, size: 16),
-                  label: Text(opened
-                      ? 'Verify done? Recheck ${s.name}'
-                      : 'Verify ${s.name}'),
-                  onPressed: () async {
-                    if (!AdultGate.open) return;
-                    if (opened) {
-                      _verifyOpened.remove(s.id);
-                      await _search();
-                    } else {
-                      setState(() => _verifyOpened.add(s.id));
-                      await browse(s.searchUrl(_box.text.trim()));
-                    }
-                  },
-                );
-              }).toList(),
-            ),
+          _verifyChips(_verify, _verifyOpened, _box.text.trim(),
+              () async {
+            await _search();
+          }),
           if (_busy) const LinearProgressIndicator(),
           Expanded(
             child: _shown.isEmpty
@@ -9039,29 +9485,10 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
               onSubmitted: _load,
             ),
           ),
-          if (_verify.isNotEmpty)
-            Wrap(
-              spacing: 8,
-              children: _verify.map((AdultSite s) {
-                final bool opened = _verifyOpened.contains(s.id);
-                return ActionChip(
-                  avatar: const Icon(Icons.verified_user, size: 16),
-                  label: Text(opened
-                      ? 'Verify done? Recheck ${s.name}'
-                      : 'Verify ${s.name}'),
-                  onPressed: () async {
-                    if (!AdultGate.open) return;
-                    if (opened) {
-                      _verifyOpened.remove(s.id);
-                      await _load(_box.text.trim());
-                    } else {
-                      setState(() => _verifyOpened.add(s.id));
-                      await browse(s.searchUrl(_box.text.trim()));
-                    }
-                  },
-                );
-              }).toList(),
-            ),
+          _verifyChips(_verify, _verifyOpened, _box.text.trim(),
+              () async {
+            await _load(_box.text.trim());
+          }),
           if (_busy) const LinearProgressIndicator(),
           Expanded(
             child: _items.isEmpty && !_busy

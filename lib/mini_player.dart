@@ -37,8 +37,13 @@ class MiniVariant {
   final Map<String, String> headers;
 }
 
-/// Old watch page: small player on top, detail/about and the
-/// Source / Audio / Quality / server switching below it. Play Now
+/// Old watch page: small player on top; below it ONLY the old
+/// pp-body — Refresh / Download row, title + Info, meta line,
+/// description/storyline, and the verified-admin Remove row.
+/// No Servers / Quality / Source / Audio list below the player
+/// (Ruposh 2026-12-24): source/audio/quality switching lives
+/// inside the player gear menu only (native fullscreen queue
+/// metas), never as rows under the mini player. Play Now
 /// opens this page immediately — [loadVariants] resolves in the
 /// background and the player area shows the loading state, so a
 /// slow website can never strand the detail button on "Finding…".
@@ -246,7 +251,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
           _error = widget.emptyNote.isNotEmpty
               ? widget.emptyNote
               : tr(
-                  'No direct stream found. Change the source, or open the website from Where to watch below.');
+                  'No direct stream found. Tap Refresh to try again.');
         }
       });
     }
@@ -266,17 +271,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
       _wantPlay = true;
     });
     _showControls();
-  }
-
-  /// Chip switch (Source/Audio/Quality): first queue entry that
-  /// matches — the queue is best-first, so that is the best server
-  /// for the picked value. Already on a match = no restart.
-  void _switchMatching(bool Function(MiniVariant) test) {
-    final cur = _current;
-    if (cur != null && test(cur)) return;
-    var i = _variants.indexWhere((v) => test(v) && !_failed.contains(v.url));
-    if (i < 0) i = _variants.indexWhere(test);
-    if (i >= 0) _switchTo(i);
   }
 
   /// Old pp-rf: find the video again. With a loader the queue is
@@ -302,7 +296,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// the playing file in Downloads with its referer.
   Future<void> _download(MiniVariant cur) async {
     await addDownload(DownloadEntry(
-      title: widget.title,
+      title: _decodeHtml(widget.title),
       label: cur.label,
       url: cur.url,
       site: cur.siteName,
@@ -491,7 +485,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
         _error = widget.emptyNote.isNotEmpty
             ? widget.emptyNote
             : tr(
-                'No direct stream found. Change the source, or open the website from Where to watch below.');
+                'No direct stream found. Tap Refresh to try again.');
       });
     }
   }
@@ -549,7 +543,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       [for (final v in queue) v.url],
       [
         for (final v in queue)
-          '${widget.title} · ${v.siteName} · ${v.label}'
+          '${_decodeHtml(widget.title)} · ${v.siteName} · ${v.label}'
       ],
       0,
       referer: _current?.referer.isNotEmpty ?? false ? _current!.referer : null,
@@ -693,7 +687,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
             onPressed: () => Navigator.of(context).maybePop(),
           ),
           Expanded(
-            child: Text(widget.title,
+            child: Text(_decodeHtml(widget.title),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
@@ -780,25 +774,17 @@ class _MiniWatchState extends State<MiniWatchScreen>
       );
 
   Widget _below(MiniVariant? cur, ColorScheme c) {
-    final sites = <String>{
-      for (final v in _variants)
-        if (v.siteName.isNotEmpty) v.siteName,
-    }.toList();
-    final audios = <String>{
-      for (final v in _variants)
-        if (v.audio.isNotEmpty) v.audio,
-    }.toList();
-    final qualities = <int>{
-      for (final v in _variants)
-        if (v.quality > 0) v.quality,
-    }.toList()
-      ..sort((a, b) => b.compareTo(a));
+    // Old pp-body, exactly: Refresh / Download action row, title
+    // with Info toggle, meta line, description/storyline, then
+    // the verified-admin Remove row. Nothing else — no Servers /
+    // Quality / Source / Audio rows below the player for either
+    // the Show or the Adult/JAV path (same widget); switching
+    // stays inside the player gear menu only.
+    final about = _decodeHtml(widget.about).trim();
+    final meta = _decodeHtml(widget.meta).trim();
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
       children: [
-        // Old watch page order (ppRender): Refresh / Download
-        // action row, title with Info toggle, meta, storyline,
-        // then Source / Audio / Quality / servers below.
         Row(children: [
           Expanded(
               child: _actBtn(Icons.refresh, tr('Refresh'),
@@ -811,12 +797,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
         ]),
         const Divider(height: 25),
         InkWell(
-          onTap: widget.about.isEmpty
+          onTap: about.isEmpty
               ? null
               : () => setState(() => _info = !_info),
           child: Row(children: [
             Expanded(
-              child: Text(widget.title,
+              child: Text(_decodeHtml(widget.title),
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -824,7 +810,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       height: 1.25,
                       fontWeight: FontWeight.w800)),
             ),
-            if (widget.about.isNotEmpty) ...[
+            if (about.isNotEmpty) ...[
               const SizedBox(width: 10),
               Text('${tr('Info')} ${_info ? '▴' : '▾'}',
                   style:
@@ -832,28 +818,16 @@ class _MiniWatchState extends State<MiniWatchScreen>
             ],
           ]),
         ),
-        if (widget.meta.isNotEmpty) ...[
+        if (meta.isNotEmpty) ...[
           const SizedBox(height: 6),
-          Text(widget.meta,
+          Text(meta,
               style: TextStyle(fontSize: 13, color: c.onSurfaceVariant)),
         ],
-        if (cur != null) ...[
-          const SizedBox(height: 4),
-          Text(
-            [
-              cur.siteName,
-              cur.label,
-              if (cur.quality > 0) '${cur.quality}p',
-              if (cur.audio.isNotEmpty) cur.audio,
-            ].where((e) => e.isNotEmpty).join(' · '),
-            style: TextStyle(fontSize: 12.5, color: c.onSurfaceVariant),
-          ),
-        ],
-        if (widget.about.isNotEmpty) ...[
+        if (about.isNotEmpty) ...[
           const SizedBox(height: 10),
           InkWell(
             onTap: () => setState(() => _info = !_info),
-            child: Text(widget.about,
+            child: Text(about,
                 maxLines: _info ? null : 3,
                 overflow:
                     _info ? TextOverflow.visible : TextOverflow.ellipsis,
@@ -863,100 +837,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
                     color: c.onSurface.withValues(alpha: .82))),
           ),
         ],
-        if (_loading && _variants.isNotEmpty) ...[
-          const SizedBox(height: 10),
-          const LinearProgressIndicator(),
-        ],
-        if (sites.length > 1) ...[
-          const SizedBox(height: 18),
-          Text(tr('Source'),
-              style:
-                  const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 8),
-          Wrap(spacing: 8, runSpacing: 8, children: [
-            for (final s in sites)
-              ChoiceChip(
-                label: Text(s),
-                selected: cur?.siteName == s,
-                onSelected: (_) => _switchMatching((v) => v.siteName == s),
-              ),
-          ]),
-        ],
-        if (audios.length > 1) ...[
-          const SizedBox(height: 18),
-          Text(tr('Audio'),
-              style:
-                  const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 8),
-          Wrap(spacing: 8, runSpacing: 8, children: [
-            for (final a in audios)
-              ChoiceChip(
-                label: Text(a),
-                selected: cur?.audio == a,
-                onSelected: (_) => _switchMatching((v) => v.audio == a),
-              ),
-          ]),
-        ],
-        if (qualities.length > 1) ...[
-          const SizedBox(height: 18),
-          Text(tr('Quality'),
-              style:
-                  const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 8),
-          Wrap(spacing: 8, runSpacing: 8, children: [
-            for (final q in qualities)
-              ChoiceChip(
-                label: Text('${q}p'),
-                selected: cur?.quality == q,
-                onSelected: (_) => _switchMatching((v) => v.quality == q),
-              ),
-          ]),
-        ],
-        const SizedBox(height: 18),
-        Text(tr('Servers / Quality'),
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-        if (_variants.isEmpty && _loading)
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(strokeWidth: 2)),
-            title: Text(tr('Checking servers…')),
-          ),
-        if (_variants.isEmpty && !_loading)
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            title: Text(_error.isNotEmpty
-                ? _error
-                : tr(
-                    'No direct stream found. Change the source, or open the website from Where to watch below.')),
-          ),
-        for (var i = 0; i < _variants.length; i++)
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            dense: true,
-            leading: _dot(_variants[i].status),
-            title: Row(children: [
-              if (_variants[i].uncensored) ...[
-                _uBadge(),
-                const SizedBox(width: 6),
-              ],
-              Expanded(
-                child: Text(_variants[i].label,
-                    maxLines: 1, overflow: TextOverflow.ellipsis),
-              ),
-            ]),
-            subtitle: Text([
-              _variants[i].siteName,
-              if (_variants[i].quality > 0) '${_variants[i].quality}p',
-              if (_variants[i].audio.isNotEmpty) _variants[i].audio,
-            ].where((e) => e.isNotEmpty).join(' · ')),
-            trailing: i == _index
-                ? Icon(Icons.check_circle, color: c.primary)
-                : const Icon(Icons.play_circle_outline),
-            onTap: () => _switchTo(i),
-          ),
         // Old admin bar at the foot of the watch page; guests
         // never see it (adminVerified is the verified-admin gate).
         if (widget.onRemoveAdmin != null)
@@ -976,6 +856,84 @@ class _MiniWatchState extends State<MiniWatchScreen>
       ],
     );
   }
+
+  /// Catalogue/website text arrives HTML-escaped and showed raw
+  /// under the player (&comma; &amp; &excl; in Ruposh's
+  /// screenshot). Decode named + numeric entities; loop (max 3)
+  /// so double-escaped text (&amp;comma;) also lands clean.
+  /// Unknown entities are left untouched, never dropped.
+  static String _decodeHtml(String input) {
+    if (!input.contains('&')) return input;
+    var out = input;
+    for (var pass = 0; pass < 3; pass++) {
+      final next = out.replaceAllMapped(
+        RegExp(r'&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z][a-zA-Z0-9]+);'),
+        (m) {
+          final body = m.group(1)!;
+          if (body.startsWith('#')) {
+            final code = body.length > 1 && (body[1] == 'x' || body[1] == 'X')
+                ? int.tryParse(body.substring(2), radix: 16)
+                : int.tryParse(body.substring(1));
+            if (code == null ||
+                code <= 0 ||
+                code > 0x10FFFF ||
+                (code >= 0xD800 && code <= 0xDFFF)) {
+              return m.group(0)!;
+            }
+            return String.fromCharCode(code);
+          }
+          return _htmlEntities[body] ?? m.group(0)!;
+        },
+      );
+      if (next == out) break;
+      out = next;
+    }
+    return out;
+  }
+
+  static const Map<String, String> _htmlEntities = <String, String>{
+    'amp': '&', 'lt': '<', 'gt': '>', 'quot': '"', 'apos': "'",
+    'nbsp': ' ', 'comma': ',', 'excl': '!', 'period': '.',
+    'colon': ':', 'semi': ';', 'quest': '?', 'lpar': '(',
+    'rpar': ')', 'lsqb': '[', 'rsqb': ']', 'lcub': '{', 'rcub': '}',
+    'sol': '/', 'bsol': '\\', 'hyphen': '-', 'ndash': '–',
+    'mdash': '—', 'hellip': '…', 'lsquo': '‘', 'rsquo': '’',
+    'ldquo': '“', 'rdquo': '”', 'laquo': '«', 'raquo': '»',
+    'sbquo': '‚', 'bdquo': '„', 'prime': '′', 'Prime': '″',
+    'copy': '©', 'reg': '®', 'trade': '™', 'deg': '°',
+    'middot': '·', 'bull': '•', 'dagger': '†', 'Dagger': '‡',
+    'permil': '‰', 'lsaquo': '‹', 'rsaquo': '›', 'euro': '€',
+    'pound': '£', 'yen': '¥', 'cent': '¢', 'curren': '¤',
+    'sect': '§', 'para': '¶', 'micro': 'µ', 'plusmn': '±',
+    'times': '×', 'divide': '÷', 'frac12': '½', 'frac14': '¼',
+    'frac34': '¾', 'sup1': '¹', 'sup2': '²', 'sup3': '³',
+    'iexcl': '¡', 'iquest': '¿', 'szlig': 'ß', 'agrave': 'à',
+    'aacute': 'á', 'acirc': 'â', 'atilde': 'ã', 'auml': 'ä',
+    'aring': 'å', 'aelig': 'æ', 'ccedil': 'ç', 'egrave': 'è',
+    'eacute': 'é', 'ecirc': 'ê', 'euml': 'ë', 'igrave': 'ì',
+    'iacute': 'í', 'icirc': 'î', 'iuml': 'ï', 'ntilde': 'ñ',
+    'ograve': 'ò', 'oacute': 'ó', 'ocirc': 'ô', 'otilde': 'õ',
+    'ouml': 'ö', 'oslash': 'ø', 'ugrave': 'ù', 'uacute': 'ú',
+    'ucirc': 'û', 'uuml': 'ü', 'yacute': 'ý', 'yuml': 'ÿ',
+    'Agrave': 'À', 'Aacute': 'Á', 'Acirc': 'Â', 'Atilde': 'Ã',
+    'Auml': 'Ä', 'Aring': 'Å', 'AElig': 'Æ', 'Ccedil': 'Ç',
+    'Egrave': 'È', 'Eacute': 'É', 'Ecirc': 'Ê', 'Euml': 'Ë',
+    'Igrave': 'Ì', 'Iacute': 'Í', 'Icirc': 'Î', 'Iuml': 'Ï',
+    'Ntilde': 'Ñ', 'Ograve': 'Ò', 'Oacute': 'Ó', 'Ocirc': 'Ô',
+    'Otilde': 'Õ', 'Ouml': 'Ö', 'Oslash': 'Ø', 'Ugrave': 'Ù',
+    'Uacute': 'Ú', 'Ucirc': 'Û', 'Uuml': 'Ü', 'Yacute': 'Ý',
+    'alpha': 'α', 'beta': 'β', 'gamma': 'γ', 'delta': 'δ',
+    'pi': 'π', 'sigma': 'σ', 'omega': 'ω', 'infin': '∞',
+    'ne': '≠', 'le': '≤', 'ge': '≥', 'larr': '←', 'rarr': '→',
+    'uarr': '↑', 'darr': '↓', 'harr': '↔', 'minus': '−',
+    'lowast': '∗', 'radic': '√', 'prop': '∝', 'part': '∂',
+    'exist': '∃', 'empty': '∅', 'nabla': '∇', 'isin': '∈',
+    'notin': '∉', 'prod': '∏', 'sum': '∑', 'asymp': '≈',
+    'equiv': '≡', 'oplus': '⊕', 'otimes': '⊗', 'perp': '⊥',
+    'sdot': '⋅', 'spades': '♠', 'clubs': '♣', 'hearts': '♥',
+    'diams': '♦', 'check': '✓', 'cross': '✗', 'star': '★',
+    'Tab': '\t', 'NewLine': '\n',
+  };
 
   /// Old pp-act button: icon over label, disabled at 35% (the
   /// Download button before a stream exists).
@@ -999,49 +957,4 @@ class _MiniWatchState extends State<MiniWatchScreen>
       ),
     );
   }
-
-  /// Same 8px dot language as the adult detail (green only when
-  /// stream-proven); Show variants carry no status and no dot.
-  Widget _dot(int? status) {
-    if (status == null) return const Icon(Icons.play_circle_outline);
-    if (status < 0) {
-      return const SizedBox(
-          width: 8,
-          height: 8,
-          child: CircularProgressIndicator(strokeWidth: 1.4));
-    }
-    final color = status == 2
-        ? const Color(0xFF35D461)
-        : status == 0
-            ? const Color(0xFFE5484D)
-            : const Color(0xFFF5C518);
-    return Semantics(
-      label: status == 2
-          ? 'Verified playable'
-          : status == 0
-              ? 'Not playable'
-              : 'Not verified yet',
-      child: Container(
-          width: 8,
-          height: 8,
-          decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
-    );
-  }
-
-  Widget _uBadge() => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-        decoration: BoxDecoration(
-            color: const Color(0xFF9BE15D),
-            borderRadius: BorderRadius.circular(4)),
-        child: Semantics(
-          label: 'Uncensored',
-          child: const ExcludeSemantics(
-            child: Text('U',
-                style: TextStyle(
-                    fontSize: 9,
-                    fontWeight: FontWeight.w900,
-                    color: Color(0xFF10240A))),
-          ),
-        ),
-      );
 }
