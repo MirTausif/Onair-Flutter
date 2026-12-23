@@ -402,7 +402,12 @@ class SpeedTestView(
 
     private fun loadLogo(name: String): Bitmap? = try {
         val o = BitmapFactory.Options().apply { inSampleSize = 2 }
-        context.assets.open(name).use { BitmapFactory.decodeStream(it, null, o) }
+        val raw = context.assets.open(name).use { it.readBytes() }
+        // Logo assets are seated as base64 text (binary push unavailable);
+        // decode either a real PNG or its base64 form.
+        val bytes = if (raw.size > 4 && raw[0] == 0x89.toByte()) raw
+            else android.util.Base64.decode(String(raw).trim(), android.util.Base64.DEFAULT)
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
     } catch (_: Throwable) { null }
 
     // ----- paints
