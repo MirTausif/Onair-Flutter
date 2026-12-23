@@ -1404,6 +1404,49 @@ List<ShowSource> dedupeSources(List<ShowSource> list) {
   return byPage.values.toList();
 }
 
+/// Audio language of one playable variant, evidence only: catalogue
+/// langs codes, meta, title, page slug or the server label itself.
+/// Unknown stays empty — a language is never invented for the menu.
+String showAudioLabel(ShowSource s, StreamOption o) {
+  const names = <String, String>{
+    'hi': 'Hindi', 'bn': 'Bangla', 'en': 'English', 'ta': 'Tamil',
+    'te': 'Telugu', 'ml': 'Malayalam', 'kn': 'Kannada', 'ko': 'Korean',
+    'ja': 'Japanese', 'zh': 'Chinese', 'th': 'Thai', 'ur': 'Urdu',
+    'mr': 'Marathi', 'pa': 'Punjabi', 'tr': 'Turkish',
+  };
+  final codes = s.langs
+      .toLowerCase()
+      .split(RegExp(r'[,+/ ]+'))
+      .where((c) => names.containsKey(c))
+      .toList();
+  if (codes.isNotEmpty) {
+    return codes.map((c) => names[c]!).toSet().join(' + ');
+  }
+  final hay =
+      '${o.label} ${o.server} ${s.meta} ${s.title} ${s.pageUrl}'
+          .toLowerCase();
+  final found = <String>[
+    for (final n in const [
+      'Hindi', 'Bangla', 'Bengali', 'English', 'Tamil', 'Telugu',
+      'Malayalam', 'Kannada', 'Korean', 'Japanese', 'Chinese',
+      'Thai', 'Urdu', 'Marathi', 'Punjabi', 'Turkish',
+    ])
+      if (hay.contains(n.toLowerCase()))
+        n == 'Bengali' ? 'Bangla' : n,
+  ].toSet().toList();
+  if (found.isNotEmpty) {
+    if (found.length == 1 &&
+        (hay.contains('dual') || hay.contains('multi audio'))) {
+      return '${found.first} (Dual Audio)';
+    }
+    return found.join(' + ');
+  }
+  if (hay.contains('dual') || hay.contains('multi audio')) {
+    return 'Dual Audio';
+  }
+  return s.dub ? 'Dubbed' : '';
+}
+
 List<ShowSource> sortSources(List<ShowSource> list,
     {bool anime = false, String preferredSite = ''}) {
   final out = dedupeSources(list);
@@ -2011,6 +2054,65 @@ class ShowCatalogue {
       out.add(_item(group.isEmpty ? [s] : group,
           anime: group.any((x) => x.isAnime)));
       if (out.length >= limit) break;
+    }
+    _browseCache[cacheKey] = out;
+    return out;
+  }
+
+  /// Anime rows from EVERY anime site in the catalogue, round-robin
+  /// in old priority order (Anix, Aniwatch, AnimeSuge lead), not
+  /// Anix alone: AnimeSuge 10,345 + AnimeLok 8,836 + AnimeDekho
+  /// 1,250 + ToonWorld 769 + Aniwatch 509 rows were seated but no
+  /// Anime row ever surfaced them. Cards still merge all sources.
+  List<ShowItem> browseAnime(
+      {String type = '', int skip = 0, int limit = 24}) {
+    if (limit <= 0) return const [];
+    if (skip < 0) skip = 0;
+    final cacheKey = 'anime|$type|$skip|$limit';
+    final cached = _browseCache[cacheKey];
+    if (cached != null) return cached;
+    const order = [
+      'anix', 'aniwatch', 'animesuge', 'animelok', 'animedekho',
+      'toonworld', 'movielinkbd',
+    ];
+    final perSite = <String, List<ShowSource>>{
+      for (final site in order) site: <ShowSource>[],
+    };
+    for (final s in sources) {
+      if (badPoster(s.poster) || !s.hasVideo) continue;
+      if (!s.isAnime) continue;
+      if (type.isNotEmpty && s.type != type) continue;
+      perSite[s.site]?.add(s);
+    }
+    final seen = <String>{};
+    final out = <ShowItem>[];
+    final at = <String, int>{for (final site in order) site: 0};
+    var skipped = 0;
+    var progressed = true;
+    while (out.length < limit && progressed) {
+      progressed = false;
+      for (final site in order) {
+        final list = perSite[site]!;
+        while (at[site]! < list.length) {
+          final s = list[at[site]!];
+          at[site] = at[site]! + 1;
+          progressed = true;
+          final gk = '${s.key}|${s.type}|${s.season}';
+          if (!seen.add(gk)) continue;
+          if (skipped < skip) {
+            skipped++;
+            break;
+          }
+          final group = sourcesFor(s.title,
+              year: s.year,
+              type: s.type,
+              season: s.season,
+              preferredSite: s.site);
+          out.add(_item(group.isEmpty ? [s] : group, anime: true));
+          break;
+        }
+        if (out.length >= limit) break;
+      }
     }
     _browseCache[cacheKey] = out;
     return out;

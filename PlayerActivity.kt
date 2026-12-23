@@ -262,6 +262,14 @@ class PlayerActivity : Activity() {
         val perItemReferer = referers.any {
             ScopedHttpDataSourceFactory.cleanReferer(it) != null
         }
+        // Show cross-source queue meta (bridge `metas`):
+        // "site|audio|quality|label" per item, same landing filter
+        // alignment as names/referers. Drives the old watch page's
+        // Source / Audio / Quality menus; empty on live/YouTube/JAV
+        // queues, whose menus stay track-only.
+        val rawMetas = intent.getStringArrayListExtra("metas") ?: arrayListOf()
+        val metas = keptIndices.map { rawMetas.getOrNull(it) ?: "" }
+        val hasMetas = metas.any { it.contains('|') }
         val playHeaders = mutableMapOf<String, String>()
         ScopedHttpDataSourceFactory.cleanReferer(
             prefStr(settings, "referer"))
@@ -425,8 +433,112 @@ class PlayerActivity : Activity() {
         var subSel = 0
         var sleepMin = 0
         var mirrored = false
-        actions["qual"] = { pick(C.TRACK_TYPE_VIDEO, "Quality", "Auto") }
-        actions["aud"] = { pick(C.TRACK_TYPE_AUDIO, "Audio track", "Auto") }
+        // Old watch-page menus over the cross-source queue:
+        // Source grouped by website, Audio by language + website,
+        // Quality by file quality + website. Switching keeps the
+        // exact position and play state. Track pickers stay one
+        // row below for dual-audio files / HLS variants.
+        fun metaParts(i: Int): List<String> =
+            (metas.getOrNull(i) ?: "").split('|')
+        fun switchVariant(idx: Int) {
+            if (idx !in urls.indices) return
+            if (idx == p.currentMediaItemIndex) return
+            val pos = if (p.isCurrentMediaItemLive) 0L
+                else p.currentPosition.coerceAtLeast(0L)
+            val wasPlaying = p.playWhenReady
+            p.seekTo(idx, pos)
+            p.playWhenReady = wasPlaying
+            showUi()
+        }
+        fun variantMenu(kind: String) {
+            val cur = p.currentMediaItemIndex
+            val entries = mutableListOf<Pair<Int, String>>()
+            when (kind) {
+                "src" -> {
+                    for (i in urls.indices) {
+                        val m = metaParts(i)
+                        if (m.getOrNull(0).isNullOrEmpty()) continue
+                        val extra = listOfNotNull(
+                            m.getOrNull(1)?.takeIf { it.isNotEmpty() },
+                            m.getOrNull(2)?.toIntOrNull()
+                                ?.takeIf { it > 0 }?.let { "${it}p" },
+                            m.getOrNull(3)?.takeIf { it.isNotEmpty() })
+                            .joinToString(" · ")
+                        entries.add(i to
+                            if (extra.isEmpty()) m[0]
+                            else "${m[0]} — $extra")
+                    }
+                }
+                "aud" -> {
+                    val seen = mutableSetOf<String>()
+                    for (i in urls.indices) {
+                        val m = metaParts(i)
+                        val audio = m.getOrNull(1) ?: ""
+                        if (audio.isEmpty()) continue
+                        if (!seen.add("$audio|${m.getOrNull(0) ?: ""}")) {
+                            continue
+                        }
+                        entries.add(i to "$audio — ${m.getOrNull(0) ?: ""}")
+                    }
+                }
+                else -> {
+                    val seen = mutableSetOf<String>()
+                    for (i in urls.indices) {
+                        val m = metaParts(i)
+                        val q = m.getOrNull(2)?.toIntOrNull() ?: 0
+                        if (q <= 0) continue
+                        if (!seen.add("$q|${m.getOrNull(0) ?: ""}|" +
+                                (m.getOrNull(3) ?: ""))) continue
+                        entries.add(i to
+                            "${q}p · ${m.getOrNull(0) ?: ""}" +
+                                (m.getOrNull(3)?.takeIf { it.isNotEmpty() }
+                                    ?.let { " · $it" } ?: ""))
+                    }
+                    entries.sortByDescending {
+                        metaParts(it.first).getOrNull(2)?.toIntOrNull() ?: 0
+                    }
+                }
+            }
+            if (entries.isEmpty()) {
+                when (kind) {
+                    "aud" -> pick(C.TRACK_TYPE_AUDIO, "Audio track", "Auto")
+                    "qual" -> pick(C.TRACK_TYPE_VIDEO, "Quality", "Auto")
+                    else -> toast("অন্য কোনো source নেই")
+                }
+                return
+            }
+            val labels = entries.map { it.second }.toMutableList()
+            if (kind == "aud") labels.add("Audio tracks in this stream…")
+            if (kind == "qual") labels.add("Quality in this stream (Auto)…")
+            val selectedAt = entries.indexOfFirst { it.first == cur }
+                .takeIf { it >= 0 } ?: entries.indexOfFirst {
+                    metaParts(it.first).getOrNull(0) ==
+                        metaParts(cur).getOrNull(0)
+                }
+            val title = when (kind) {
+                "src" -> "Source"
+                "aud" -> "Audio"
+                else -> "Quality"
+            }
+            choose(title, labels, selectedAt, leftAlign = true) { picked ->
+                if (picked < entries.size) {
+                    switchVariant(entries[picked].first)
+                } else if (kind == "aud") {
+                    pick(C.TRACK_TYPE_AUDIO, "Audio track", "Auto")
+                } else {
+                    pick(C.TRACK_TYPE_VIDEO, "Quality", "Auto")
+                }
+            }
+        }
+        actions["src"] = { variantMenu("src") }
+        actions["qual"] = {
+            if (hasMetas) variantMenu("qual")
+            else pick(C.TRACK_TYPE_VIDEO, "Quality", "Auto")
+        }
+        actions["aud"] = {
+            if (hasMetas) variantMenu("aud")
+            else pick(C.TRACK_TYPE_AUDIO, "Audio track", "Auto")
+        }
         actions["cc"] = {
             choose("Subtitles", listOf("Off", "Translate to Bangla", "Translate to Japanese",
                 "Search subtitles", "Load from device…", "Tracks in this stream",
@@ -514,8 +626,11 @@ class PlayerActivity : Activity() {
             }
         }
         actions["last"] = {
-            if (last >= 0 && last < p.mediaItemCount) p.seekToDefaultPosition(last)
-            else toast("আগের কোনো channel নেই")
+            if (last >= 0 && last < p.mediaItemCount) {
+                if (hasMetas) {
+                    p.seekTo(last, p.currentPosition.coerceAtLeast(0L))
+                } else p.seekToDefaultPosition(last)
+            } else toast("আগের কোনো channel নেই")
         }
         actions["opt"] = { speedPanel() }
         actions["slp"] = {
@@ -581,14 +696,25 @@ class PlayerActivity : Activity() {
                 LinearLayout.LayoutParams(dp(size), dp(size)).apply {
                     setMargins(dp(8), 0, dp(8), 0)
                 })
-            prevButton = glassIcon("prev", 60, 26, "Previous channel") {
-                if (p.hasPreviousMediaItem()) { p.seekToPreviousMediaItem(); p.play() }
+            prevButton = glassIcon("prev", 60, 26, "Previous") {
+                if (hasMetas && p.currentMediaItemIndex > 0) {
+                    val pos = p.currentPosition.coerceAtLeast(0L)
+                    p.seekTo(p.currentMediaItemIndex - 1, pos); p.play()
+                } else if (p.hasPreviousMediaItem()) {
+                    p.seekToPreviousMediaItem(); p.play()
+                }
                 showUi()
             }.also { add(it, 60) }
             playButton = glassIcon("pause", 76, 34, "Play or pause") { togglePlay() }
                 .also { add(it, 76) }
-            nextButton = glassIcon("next", 60, 26, "Next channel") {
-                if (p.hasNextMediaItem()) { p.seekToNextMediaItem(); p.play() }
+            nextButton = glassIcon("next", 60, 26, "Next") {
+                if (hasMetas &&
+                    p.currentMediaItemIndex + 1 < p.mediaItemCount) {
+                    val pos = p.currentPosition.coerceAtLeast(0L)
+                    p.seekTo(p.currentMediaItemIndex + 1, pos); p.play()
+                } else if (p.hasNextMediaItem()) {
+                    p.seekToNextMediaItem(); p.play()
+                }
                 showUi()
             }.also { add(it, 60) }
         }
@@ -696,7 +822,8 @@ class PlayerActivity : Activity() {
 
         val muteB = ib("vol", "Mute", "mute"); muteBtn = muteB
         val lastB = ib("last", "Last channel"); lastBtn = lastB
-        val audB = ib("aud", "Audio track")
+        val audB = ib("aud", "Audio")
+        val srcB = ib("src", "Source")
         val ccB = ib("cc", "Subtitles")
         val slpB = ib("slp", "Sleep timer").apply {
             // Night dimmer (new-app extra) stays reachable: long-press Sleep.
@@ -711,7 +838,7 @@ class PlayerActivity : Activity() {
         val loopB = ib("loop", "Loop video"); loopBtn = loopB
         val fsB = ib("fs", "Fill screen")
         val lockB = ib("lock", "Lock screen")
-        val rowBItems = mutableListOf<View>(muteB, lastB, audB, ccB, slpB, enhB, mirB, loopB)
+        val rowBItems = mutableListOf<View>(muteB, lastB, srcB, audB, ccB, slpB, enhB, mirB, loopB)
         if (Build.VERSION.SDK_INT >= 26) rowBItems.add(ib("pip", "Picture in picture"))
         rowBItems.add(fsB); rowBItems.add(lockB)
         rowBItems.addAll(trio())
@@ -1003,6 +1130,13 @@ class PlayerActivity : Activity() {
                 // seek it to near its end (46 seek leak).
                 pendingStartMs = 0L
                 val failedAt = p.currentMediaItemIndex
+                // Cross-source VOD queue: the next website resumes
+                // at the same position, never from 0 (old Source
+                // switch rule). Live/shorts keep starting fresh.
+                val failedPosMs = if (hasMetas &&
+                    !p.isCurrentMediaItemLive) {
+                    p.currentPosition.coerceAtLeast(0L)
+                } else 0L
                 val cap = minOf(6, urls.size - 1 - failedAt + failures)
                 // Shorts loops the queue (REPEAT_MODE_ALL): a failure
                 // on the last reel wraps to the first instead of
@@ -1029,7 +1163,8 @@ class PlayerActivity : Activity() {
                         if (player != null && !isDestroyed &&
                             gen == fallbackGen &&
                             p.currentMediaItemIndex == failedAt) {
-                            p.seekTo(next, 0L)
+                            pendingStartMs = failedPosMs
+                            p.seekTo(next, failedPosMs)
                             p.prepare()
                             p.play()
                         }
@@ -1049,11 +1184,19 @@ class PlayerActivity : Activity() {
                 // still cannot loop. Before, 6 failures on earlier
                 // sources left every later manual pick with no
                 // auto-next at all.
-                if (p.currentMediaItemIndex != fallbackTarget) failures = 0
+                val wasFallback =
+                    p.currentMediaItemIndex == fallbackTarget
+                if (!wasFallback) failures = 0
                 fallbackTarget = -1
                 // Any real transition ends the first-item JAVair
                 // offset's life (see onPlayerError).
-                if (p.currentMediaItemIndex != startIndex) pendingStartMs = 0L
+                // Fallback resume position survives its own
+                // transition so READY can clamp it near the end
+                // when the next source is a shorter cut.
+                if (p.currentMediaItemIndex != startIndex &&
+                    !wasFallback) {
+                    pendingStartMs = 0L
+                }
                 subs.clear()
                 errorBox?.visibility = View.GONE
                 refreshOverlay()
@@ -2696,6 +2839,7 @@ private val OLD_ICONS: Map<String, List<Pair<String, Int>>> = mapOf(
         "vol" to listOf("M4 9.5v5h3.5L12 19V5L7.5 9.5z" to 0, "M15.5 9a4 4 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11" to 0),
         "mute" to listOf("M4 9.5v5h3.5L12 19V5L7.5 9.5z" to 0, "M16 9.5l5 5M21 9.5l-5 5" to 0),
         "last" to listOf("M3 12a9 9 0 1 0 3-6.7" to 0, "M3 4v5h5" to 0, "M12 8v4l3 2" to 0),
+        "src" to listOf("M4 6h16M4 12h16M4 18h10" to 0),
         "aud" to listOf("m5 8 6 6" to 0, "m4 14 6-6 2-3" to 0, "M2 5h12" to 0, "M7 2h1" to 0, "m22 22-5-10-5 10" to 0, "M14 18h6" to 0),
         "cc" to listOf("M6 5H18A3 3 0 0 1 21 8V16A3 3 0 0 1 18 19H6A3 3 0 0 1 3 16V8A3 3 0 0 1 6 5z" to 0, "M10 10.5a2.5 2.5 0 1 0 0 3M17 10.5a2.5 2.5 0 1 0 0 3" to 0),
         "slp" to listOf("M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" to 0),

@@ -16,6 +16,8 @@ const _words = <String, List<String>>{
   'Storyline': ['কাহিনি', 'あらすじ'],
   'No storyline available yet.': ['এখনো কাহিনি পাওয়া যায়নি।', 'あらすじはまだありません。'],
   'Where to watch': ['কোথায় দেখবেন', '視聴先'],
+  'websites': ['website', 'サイト'],
+  'Dual Audio': ['Dual Audio', 'デュアル音声'],
   'Source': ['Source', 'ソース'],
   'Finding…': ['খোঁজা হচ্ছে…', '検索中…'],
   'Play Now': ['এখনই চালান', '今すぐ再生'],

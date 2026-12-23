@@ -272,6 +272,9 @@ class _ShowScreenState extends State<ShowScreen> {
       cat?.browse(type: type, site: site, word: word, skip: skip, limit: 24) ??
       const [];
 
+  List<ShowItem> _ba({String type = '', int skip = 0}) =>
+      cat?.browseAnime(type: type, skip: skip, limit: 24) ?? const [];
+
   /// Rows under the selected chip, old headings in old order.
   /// Empty rows are hidden instead of old empty placeholder boxes.
   List<(String, List<ShowItem>)> get _sections {
@@ -288,13 +291,16 @@ class _ShowScreenState extends State<ShowScreen> {
           ('Popular Series', _b(type: 'tv')),
           ('Top Rated Series', _b(type: 'tv', skip: 24)),
         ],
+      // Every anime site seated (Anix, Aniwatch, AnimeSuge,
+      // AnimeLok, AnimeDekho, ToonWorld, MLBD anime), round-robin —
+      // not Anix alone.
       'Anime' => [
-          ('Trending', _b(site: 'anix')),
-          ('This Season', _b(site: 'anix', skip: 24)),
-          ('Popular', _b(site: 'anix', skip: 48)),
-          ('Top Rated', _b(site: 'anix', skip: 72)),
-          ('Upcoming', _b(site: 'anix', skip: 96)),
-          ('Movies', _b(site: 'anix', type: 'movie')),
+          ('Trending', _ba()),
+          ('This Season', _ba(skip: 24)),
+          ('Popular', _ba(skip: 48)),
+          ('Top Rated', _ba(skip: 72)),
+          ('Upcoming', _ba(skip: 96)),
+          ('Movies', _ba(type: 'movie')),
         ],
       'Asian' => [
           ('K-Drama', _b(word: 'korean')),
@@ -1712,6 +1718,22 @@ class _ShowDetailState extends State<ShowDetail> {
   List<String> _genres = [];
   List<Map> _cast = [];
   List<ShowItem> _similar = [];
+  String _releaseDate = '';
+  String _country = '';
+  // Cross-source playable variants, resolved in the background while
+  // the user reads the detail: Play then hands the player every
+  // website's servers (old Source/Audio/Quality menus), not only
+  // the selected site's. Key: site|pageUrl|episode.
+  final Map<String, List<StreamOption>> _optsCache = {};
+  Future<void>? _preResolve;
+  int _preGen = 0;
+  final Set<int> _mlsbdMissEps = {};
+  List<ShowSource>? _qualitySrc;
+  int _qualityEp = -1;
+  int _qualityOptLen = -1;
+  List<int> _qualityCache = const [];
+
+  String _optKey(ShowSource s) => '${s.site}|${s.pageUrl}|$episode';
   int _epRangeStart = 1;
 
   @override
@@ -1962,12 +1984,103 @@ class _ShowDetailState extends State<ShowDetail> {
       _tagline = '${detail['tagline'] ?? ''}'.trim();
       _runtimeMin = runtime;
       _rating = (detail['vote_average'] as num?)?.toDouble() ?? 0;
+      _releaseDate =
+          '${detail['release_date'] ?? detail['first_air_date'] ?? ''}';
+      final countries = detail['production_countries'];
+      final origin = detail['origin_country'];
+      _country = countries is List && countries.isNotEmpty
+          ? '${(countries.first as Map)['name'] ?? ''}'
+          : origin is List && origin.isNotEmpty
+              ? '${origin.first}'
+              : '';
       _cast = cast;
       _similar = similar;
       if (overview.isEmpty && '${detail['overview'] ?? ''}'.isNotEmpty) {
         overview = '${detail['overview']}';
       }
     });
+  }
+
+  /// Background-resolve the other catalogue websites (bounded:
+  /// first 6 distinct sites, 2 rows each) so the player queue,
+  /// Source, Audio and Quality menus hold every website like the
+  /// old watch page. MLSBD has no catalogue rows at all, so it is
+  /// checked live here and only joins Where/Source when the exact
+  /// title really resolves to a stream — never a fake Found row.
+  void _preResolveOthers() {
+    final gen = ++_preGen;
+    final ep = episode;
+    final jobs = <Future<void>>[];
+    final perSite = <String, int>{};
+    for (final src in sources) {
+      if ((perSite[src.site] ?? 0) >= 2) continue;
+      if (perSite.length >= 6 && !perSite.containsKey(src.site)) continue;
+      perSite[src.site] = (perSite[src.site] ?? 0) + 1;
+      if (_optsCache.containsKey(_optKey(src))) continue;
+      jobs.add(resolveSourceDetailed(src,
+              episode: ep,
+              season: widget.item.season,
+              allowSearchFallback: false)
+          .then((o) {
+        if (gen == _preGen && o.options.isNotEmpty) {
+          _optsCache[_optKey(src)] = o.options;
+        }
+      }).catchError((Object e) {
+        debugPrint('Pre-resolve ${src.site} failed: $e');
+      }));
+    }
+    final adultTitle = sources.any((x) => x.adult);
+    if (!widget.deeptoPlay &&
+        !adultTitle &&
+        widget.item.type != 'anime' &&
+        !_mlsbdMissEps.contains(ep) &&
+        !sources.any((x) => x.site == 'mlsbd')) {
+      final mlsbd = ShowSource(
+          site: 'mlsbd',
+          title: widget.item.title,
+          year: widget.item.year,
+          type: widget.item.type,
+          hasVideo: false,
+          pageUrl:
+              'https://mlsbd.co/?s=${Uri.encodeQueryComponent(widget.item.title)}',
+          poster: widget.item.poster,
+          dub: widget.item.dub,
+          season: widget.item.season,
+          spec: '',
+          meta: '',
+          langs: '');
+      jobs.add(resolveSourceDetailed(mlsbd,
+              episode: ep, season: widget.item.season)
+          .then((o) {
+        if (!o.hasStream) _mlsbdMissEps.add(ep);
+        if (!mounted || gen != _preGen || !o.hasStream) return;
+        final found = ShowSource(
+            site: 'mlsbd',
+            title: widget.item.title,
+            year: widget.item.year,
+            type: widget.item.type,
+            hasVideo: true,
+            pageUrl: mlsbd.pageUrl,
+            poster: widget.item.poster,
+            dub: widget.item.dub,
+            season: widget.item.season,
+            spec: '',
+            meta: '',
+            langs: '');
+        _optsCache[_optKey(found)] = o.options;
+        setState(() {
+          final at = sources.lastIndexWhere((x) => x.site == 'movielinkbd');
+          sources = [
+            ...sources.sublist(0, at + 1),
+            found,
+            ...sources.sublist(at + 1),
+          ];
+        });
+      }).catchError((Object e) {
+        debugPrint('MLSBD live check failed: $e');
+      }));
+    }
+    _preResolve = jobs.isEmpty ? null : Future.wait(jobs).then((_) {});
   }
 
   Future<void> _resolve() async {
@@ -1977,6 +2090,7 @@ class _ShowDetailState extends State<ShowDetail> {
     // the older fetch overwrite the newer episode's servers (part 20).
     final gen = ++_resolveGen;
     final ep = episode;
+    _preResolveOthers();
     setState(() {
       resolving = true;
       resolveNote = '';
@@ -2065,6 +2179,9 @@ class _ShowDetailState extends State<ShowDetail> {
       }
     }
     if (!mounted || gen != _resolveGen) return;
+    if (outcome.options.isNotEmpty) {
+      _optsCache[_optKey(chosen)] = outcome.options;
+    }
     setState(() {
       selected = chosen;
       options = outcome.options;
@@ -2139,18 +2256,37 @@ class _ShowDetailState extends State<ShowDetail> {
       }
       return;
     }
-    final streams = options.where((x) => !x.isDownload).toList();
-    // Chosen server first, then the rest in order (like Adult):
-    // the player fallback only moves forward, so a manually picked
-    // later server that failed never tried the earlier ones.
-    // Duplicate URLs dropped: fallback wasted its cap retrying
-    // the same dead link under another quality label.
-    final ordered = [o, ...streams.where((x) => x != o)];
+    // Cross-source queue (old watch page): chosen server first,
+    // then the selected site's other servers, then every other
+    // catalogue website's resolved servers in priority order.
+    // Source / Audio / Quality in the player switch inside this
+    // queue with the position preserved; a dead server auto-nexts
+    // to the next website instead of stranding the player.
+    // Background pre-resolve gets a short grace window only, so
+    // Play never waits on the slowest site.
+    final pre = _preResolve;
+    if (pre != null) {
+      await pre.timeout(const Duration(seconds: 2), onTimeout: () {});
+      if (!mounted) return;
+    }
+    final variants = <(ShowSource, StreamOption)>[];
     final seenUrl = <String>{};
-    final deduped = [
-      for (final x in ordered)
-        if (seenUrl.add(x.url)) x
-    ];
+    void addVariant(ShowSource src, StreamOption x) {
+      if (x.isDownload || variants.length >= 60) return;
+      if (!seenUrl.add(x.url)) return;
+      variants.add((src, x));
+    }
+
+    addVariant(s, o);
+    for (final x in options) {
+      addVariant(s, x);
+    }
+    for (final src in sources) {
+      if (identical(src, s)) continue;
+      for (final x in _optsCache[_optKey(src)] ?? const <StreamOption>[]) {
+        addVariant(src, x);
+      }
+    }
     // Never hand landing HTML to the player: while _resolve() is
     // still running, options are raw catalogue spec rows (Rtally
     // Vidara/LuluVid/FileMoon embed pages), and Play Now / a server
@@ -2158,8 +2294,24 @@ class _ShowDetailState extends State<ShowDetail> {
     // (ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED). Resolve each
     // embed to its actual file here too; one that will not resolve
     // drops out and the next server in the queue plays instead.
-    final ready = await resolveLandingOptions(deduped);
+    var landingSeen = 0;
+    final readyLists = await Future.wait([
+      for (final v in variants)
+        if (v.$2.isLanding && ++landingSeen <= 12)
+          resolveLandingOptions([v.$2])
+        else if (v.$2.isLanding)
+          Future<List<StreamOption>>.value(const [])
+        else
+          Future<List<StreamOption>>.value([v.$2]),
+    ]);
     if (!mounted) return;
+    final ready = <(ShowSource, StreamOption)>[];
+    final readyUrls = <String>{};
+    for (var i = 0; i < variants.length; i++) {
+      for (final x in readyLists[i]) {
+        if (readyUrls.add(x.url)) ready.add((variants[i].$1, x));
+      }
+    }
     if (ready.isEmpty) {
       // No server resolved to a file: no player, no error dialog —
       // re-resolve, which auto-nexts to the next working source.
@@ -2171,16 +2323,30 @@ class _ShowDetailState extends State<ShowDetail> {
       await _resolve();
       return;
     }
+    String cleanMeta(String v) => v.replaceAll('|', '/');
     // Per-server referers: a resolved embed's CDN checks its own
     // embed origin, and auto-next must not carry the previous
     // server's page URL to a different host.
-    await play([for (final x in ready) x.url],
-        [for (final x in ready) '${widget.item.title} · ${x.label}'], 0,
-        referer: ready.first.referer.isNotEmpty
-            ? ready.first.referer
-            : s.pageUrl,
+    await play(
+        [for (final v in ready) v.$2.url],
+        [
+          for (final v in ready)
+            '${widget.item.title} · ${v.$1.siteName} · ${v.$2.label}'
+        ],
+        0,
+        referer: ready.first.$2.referer.isNotEmpty
+            ? ready.first.$2.referer
+            : ready.first.$1.pageUrl,
         referers: [
-          for (final x in ready) x.referer.isNotEmpty ? x.referer : s.pageUrl
+          for (final v in ready)
+            v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl
+        ],
+        metas: [
+          for (final v in ready)
+            '${cleanMeta(v.$1.siteName)}|'
+                '${cleanMeta(showAudioLabel(v.$1, v.$2))}|'
+                '${v.$2.quality}|'
+                '${cleanMeta(v.$2.label)}'
         ]);
   }
 
@@ -2214,17 +2380,29 @@ class _ShowDetailState extends State<ShowDetail> {
         constraints:
             BoxConstraints(maxHeight: MediaQuery.sizeOf(sheet).height * .7),
         child: ListView(shrinkWrap: true, children: [
-        const ListTile(title: Text('Source')),
-        for (final s in sources)
+        ListTile(title: Text(tr('Source'))),
+        for (var i = 0; i < sources.length; i++) ...[
+          // Old Source menu: website heading, title rows under it.
+          if (i == 0 || sources[i].site != sources[i - 1].site)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 2),
+              child: Text(sources[i].siteName,
+                  style: const TextStyle(
+                      fontSize: 13, fontWeight: FontWeight.w800)),
+            ),
           ListTile(
-            leading: Icon(s == selected
+            leading: Icon(sources[i] == selected
                 ? Icons.radio_button_checked
                 : Icons.radio_button_unchecked),
-            title: Text(s.siteName),
+            title: Text(sources[i].title),
             subtitle: Text(
-                '${s.title}${s.dub ? ' · DUB' : ''}${s.hasVideo ? '' : ' · no video proof'}'),
-            onTap: () => Navigator.pop(sheet, s),
+                '${sources[i].dub ? 'DUB · ' : ''}${i == 0 ? tr('Best match') : tr('Found')}${sources[i].hasVideo ? '' : ' · ${tr('no video proof')}'}'),
+            trailing: sources[i] == selected
+                ? const Icon(Icons.check)
+                : null,
+            onTap: () => Navigator.pop(sheet, sources[i]),
           ),
+        ],
         ]),
       ),
     );
@@ -2316,15 +2494,59 @@ class _ShowDetailState extends State<ShowDetail> {
     final c = Theme.of(context).colorScheme;
     final width = MediaQuery.sizeOf(context).width;
     final heroH = width * 11 / 16;
+    // Old meta line: Movie · DUB · Dual Audio · 1080p | 720p |
+    // 480p · 25 Apr 2012 (United States of America). Every part
+    // evidence only: dual from catalogue langs/meta, qualities
+    // from resolved/spec servers, date/country from TMDB.
+    final dualAudio = sources.any((x) =>
+        x.langs.split(',').where((e) => e.trim().isNotEmpty).length > 1 ||
+        x.meta.toLowerCase().contains('dual') ||
+        x.title.toLowerCase().contains('dual audio'));
+    if (!identical(_qualitySrc, sources) ||
+        _qualityEp != episode ||
+        _qualityOptLen != options.length) {
+      _qualitySrc = sources;
+      _qualityEp = episode;
+      _qualityOptLen = options.length;
+      _qualityCache = <int>{
+        for (final o in options)
+          if (o.quality > 0) o.quality,
+        for (final src in sources)
+          for (final o in specOptions(src,
+              episode: episode, season: item.season))
+            if (o.quality > 0) o.quality,
+      }.toList()
+        ..sort((a, b) => b.compareTo(a));
+    }
+    final qualities = _qualityCache;
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    var dateLabel = item.year;
+    final dateParts = _releaseDate.split('-');
+    if (dateParts.length == 3) {
+      final m = int.tryParse(dateParts[1]) ?? 0;
+      final d = int.tryParse(dateParts[2]) ?? 0;
+      if (m >= 1 && m <= 12 && d > 0) {
+        dateLabel = '$d ${months[m - 1]} ${dateParts[0]}';
+      }
+    }
+    if (_country.isNotEmpty && dateLabel.isNotEmpty) {
+      dateLabel = '$dateLabel ($_country)';
+    }
+    final websiteCount = sources.map((x) => x.site).toSet().length;
     final meta = <String>[
-      tr(item.type == 'movie' ? 'Movie' : 'Series').toUpperCase(),
-      if (item.year.isNotEmpty) item.year,
+      tr(item.type == 'movie' ? 'Movie' : 'Series'),
+      if (item.dub || sources.any((x) => x.dub)) 'DUB',
+      if (dualAudio) tr('Dual Audio'),
       if (_runtimeMin > 0) _runtimeLabel(_runtimeMin),
       if (_rating > 0) '★ ${_rating.toStringAsFixed(1)}',
+      if (qualities.isNotEmpty)
+        qualities.map((q) => '${q}p').join(' | '),
       if (item.season > 0)
         tr('Season {n}').replaceAll('{n}', '${item.season}'),
-      if (item.dub) 'DUB',
-      tr('{n} sources').replaceAll('{n}', '${sources.length}'),
+      if (dateLabel.isNotEmpty) dateLabel,
     ].join(' · ');
     return Scaffold(
       body: ListView(padding: EdgeInsets.zero, children: [
@@ -2431,6 +2653,65 @@ class _ShowDetailState extends State<ShowDetail> {
                           color: c.onSurfaceVariant)),
                   const SizedBox(height: 10),
                 ],
+                if (_cast.isNotEmpty) ...[
+                  const SizedBox(height: 18),
+                  Text(tr('Cast'),
+                      style: const TextStyle(
+                          fontSize: 17, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    height: 140 * fontGrow(context),
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: _cast.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 12),
+                      itemBuilder: (_, i) {
+                        final p = _cast[i];
+                        final name = '${p['name'] ?? ''}';
+                        final photo = p['profile_path'];
+                        final character = '${p['character'] ?? ''}';
+                        return GestureDetector(
+                          onTap: () => openCastPerson(context, p),
+                          child: SizedBox(
+                            width: 76,
+                            child: Column(children: [
+                              ClipOval(
+                                child: photo is String && photo.isNotEmpty
+                                    ? Image.network(
+                                        'https://image.tmdb.org/t/p/w185$photo',
+                                        width: 68,
+                                        height: 68,
+                                        cacheWidth: 185,
+                                        fit: BoxFit.cover,
+                                        errorBuilder: (_, __, ___) =>
+                                            _castInitial(name, c),
+                                      )
+                                    : _castInitial(name, c),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(name,
+                                  maxLines: 2,
+                                  textAlign: TextAlign.center,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600)),
+                              if (character.isNotEmpty)
+                                Text(character,
+                                    maxLines: 1,
+                                    textAlign: TextAlign.center,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                        fontSize: 11,
+                                        color: c.onSurfaceVariant)),
+                            ]),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                ],
                 Text(tr('Storyline'),
                     style: const TextStyle(
                         fontSize: 17, fontWeight: FontWeight.w700)),
@@ -2441,11 +2722,28 @@ class _ShowDetailState extends State<ShowDetail> {
                     ? overview
                     : tr('No storyline available yet.')),
                 const SizedBox(height: 20),
-                // Where header row: title + season selector + Play Now.
+                // Old Play Now pill under Storyline, before Where.
+                SizedBox(
+                  width: double.infinity,
+                  height: 50,
+                  child: FilledButton.icon(
+                    onPressed: resolving ? null : _playNow,
+                    style: FilledButton.styleFrom(
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(999))),
+                    icon: const Icon(Icons.play_arrow),
+                    label:
+                        Text(resolving ? tr('Finding…') : tr('Play Now')),
+                  ),
+                ),
+                const SizedBox(height: 22),
+                // Where header: distinct websites count (old
+                // "Where to watch · 5 websites"), season selector,
+                // Source sheet. Rows grouped by website below.
                 Row(children: [
                   Expanded(
                     child: Text(
-                        '${tr('Where to watch')} · ${sources.length}',
+                        '${tr('Where to watch')} · $websiteCount ${tr('websites')}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -2482,70 +2780,100 @@ class _ShowDetailState extends State<ShowDetail> {
                     icon: const Icon(Icons.layers_outlined),
                     onPressed: sources.isEmpty ? null : _pickSource,
                   ),
-                  FilledButton.icon(
-                    onPressed: resolving ? null : _playNow,
-                    icon: const Icon(Icons.play_arrow),
-                    label: Text(resolving ? tr('Finding…') : tr('Play Now')),
-                  ),
                 ]),
                 const SizedBox(height: 10),
-                for (var si = 0; si < sources.length; si++) ...[
-                  Glass(
-                    radius: 18,
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 12, vertical: 10),
-                    onTap: sources[si].pageUrl.isEmpty
-                        ? null
-                        : () => browse(sources[si].pageUrl),
-                    child: Row(children: [
-                      _siteIcon(sources[si]),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(sources[si].siteName,
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.w700)),
+                // Grouped by website like old: site card, title
+                // rows inside, Best match on the first website,
+                // Found on the rest. Row tap opens that website's
+                // title page (Where rule); Play/Source stay in-app.
+                for (var si = 0; si < sources.length; si++)
+                  if (si == 0 || sources[si].site != sources[si - 1].site) ...[
+                    Glass(
+                      radius: 18,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 10),
+                      child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(children: [
+                              _siteIcon(sources[si]),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(sources[si].siteName,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.w700)),
+                              ),
                               Text(
-                                  sources[si].site == 'deeptoplay'
-                                      ? (sources[si].hasVideo
-                                          ? tr('{t} · will play on Deepto Play itself (incl. VIP)')
-                                              .replaceAll(
-                                                  '{t}', sources[si].title)
-                                          : tr('{t} · Deepto Play search page (exact page not in catalogue)')
-                                              .replaceAll(
-                                                  '{t}', sources[si].title))
-                                      : (sources[si].site == 'mlsbd' &&
-                                              !sources[si].hasVideo
-                                          ? tr('{t} · MLSBD search page (backup, exact page not in catalogue)')
-                                              .replaceAll(
-                                                  '{t}', sources[si].title)
-                                          : (sources[si].hasVideo
-                                              ? sources[si].title
-                                              : '${sources[si].title} · ${tr('no video proof')}')),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                      fontSize: 12,
-                                      color: c.onSurfaceVariant)),
+                                  si == 0
+                                      ? tr('Best match')
+                                      : tr('Found'),
+                                  style: const TextStyle(fontSize: 11)),
                             ]),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                          '${sources[si].dub ? 'DUB · ' : ''}'
-                          '${si == 0 ? tr('Best match') : tr('Found')}',
-                          style: const TextStyle(fontSize: 11)),
-                      if (sources[si] == selected) ...[
-                        const SizedBox(width: 6),
-                        Icon(Icons.check_circle, size: 18, color: c.primary),
-                      ],
-                      const SizedBox(width: 4),
-                      const Icon(Icons.open_in_browser, size: 18),
-                    ]),
-                  ),
-                  const SizedBox(height: 8),
-                ],
+                            for (var sj = si;
+                                sj < sources.length &&
+                                    sources[sj].site == sources[si].site;
+                                sj++)
+                              InkWell(
+                                onTap: sources[sj].pageUrl.isEmpty
+                                    ? null
+                                    : () => browse(sources[sj].pageUrl),
+                                child: Padding(
+                                  padding: const EdgeInsets.only(
+                                      left: 50, top: 8, bottom: 2),
+                                  child: Row(children: [
+                                    Expanded(
+                                      child: Text(
+                                          sources[sj].site ==
+                                                  'deeptoplay'
+                                              ? (sources[sj].hasVideo
+                                                  ? tr('{t} · will play on Deepto Play itself (incl. VIP)')
+                                                      .replaceAll('{t}',
+                                                          sources[sj].title)
+                                                  : tr('{t} · Deepto Play search page (exact page not in catalogue)')
+                                                      .replaceAll('{t}',
+                                                          sources[sj].title))
+                                              : (sources[sj].site ==
+                                                          'mlsbd' &&
+                                                      !sources[sj]
+                                                          .hasVideo
+                                                  ? tr('{t} · MLSBD search page (backup, exact page not in catalogue)')
+                                                      .replaceAll(
+                                                          '{t}',
+                                                          sources[sj]
+                                                              .title)
+                                                  : (sources[sj]
+                                                          .hasVideo
+                                                      ? sources[sj].title
+                                                      : '${sources[sj].title} · ${tr('no video proof')}')),
+                                          maxLines: 1,
+                                          overflow:
+                                              TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                              fontSize: 12.5,
+                                              color:
+                                                  c.onSurfaceVariant)),
+                                    ),
+                                    if (sources[sj].dub)
+                                      const Text('DUB',
+                                          style: TextStyle(
+                                              fontSize: 11,
+                                              fontWeight:
+                                                  FontWeight.w700)),
+                                    if (sources[sj] == selected) ...[
+                                      const SizedBox(width: 6),
+                                      Icon(Icons.check_circle,
+                                          size: 18, color: c.primary),
+                                    ],
+                                    const SizedBox(width: 4),
+                                    const Icon(Icons.open_in_browser,
+                                        size: 18),
+                                  ]),
+                                ),
+                              ),
+                          ]),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
                 if (item.type != 'movie' && eps > 1) ...[
                   const SizedBox(height: 12),
                   Row(children: [
@@ -2685,64 +3013,6 @@ class _ShowDetailState extends State<ShowDetail> {
                     ]),
                     onTap: () => _playOption(o),
                   ),
-                if (_cast.isNotEmpty) ...[
-                  const SizedBox(height: 18),
-                  Text(tr('Cast'),
-                      style: const TextStyle(
-                          fontSize: 17, fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    height: 140 * fontGrow(context),
-                    child: ListView.separated(
-                      scrollDirection: Axis.horizontal,
-                      itemCount: _cast.length,
-                      separatorBuilder: (_, __) => const SizedBox(width: 12),
-                      itemBuilder: (_, i) {
-                        final p = _cast[i];
-                        final name = '${p['name'] ?? ''}';
-                        final photo = p['profile_path'];
-                        final character = '${p['character'] ?? ''}';
-                        return GestureDetector(
-                          onTap: () => openCastPerson(context, p),
-                          child: SizedBox(
-                            width: 76,
-                            child: Column(children: [
-                              ClipOval(
-                                child: photo is String && photo.isNotEmpty
-                                    ? Image.network(
-                                        'https://image.tmdb.org/t/p/w185$photo',
-                                        width: 68,
-                                        height: 68,
-                                        cacheWidth: 185,
-                                        fit: BoxFit.cover,
-                                        errorBuilder: (_, __, ___) =>
-                                            _castInitial(name, c),
-                                      )
-                                    : _castInitial(name, c),
-                              ),
-                              const SizedBox(height: 6),
-                              Text(name,
-                                  maxLines: 2,
-                                  textAlign: TextAlign.center,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w600)),
-                              if (character.isNotEmpty)
-                                Text(character,
-                                    maxLines: 1,
-                                    textAlign: TextAlign.center,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                        fontSize: 11,
-                                        color: c.onSurfaceVariant)),
-                            ]),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ],
                 if (_similar.isNotEmpty) ...[
                   const SizedBox(height: 18),
                   Text(tr('More like this'),

@@ -346,6 +346,9 @@ class MainActivity : FlutterActivity() {
                             .putStringArrayListExtra("referers",
                                 ArrayList(call.argument<List<String>>("referers")
                                     ?: emptyList()))
+                            .putStringArrayListExtra("metas",
+                                ArrayList(call.argument<List<String>>("metas")
+                                    ?: emptyList()))
                         call.argument<Map<String, String>>("headers")?.let {
                             intent.putExtra("headers", HashMap(it))
                         }

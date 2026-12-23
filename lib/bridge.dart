@@ -263,10 +263,15 @@ Future<bool> openSocialApp(String url) async {
 /// [shorts] = vertical reel queue: portrait, fill-crop, loop the queue.
 /// [startSec] = native start position inside urls[index] (JAVair
 /// live-sync offset, part 46); 0 = from the beginning.
+/// [metas] = one "site|audio|quality|label" string per queue item
+/// (Show cross-source queue): the player's Source / Audio / Quality
+/// menus group by it, like the old watch page. Empty for live /
+/// YouTube / JAV queues, whose menus stay track-only.
 Future<void> play(List<String> urls, List<String> names, int index,
         {Map<String, String>? headers,
         String? referer,
         List<String>? referers,
+        List<String>? metas,
         bool shorts = false,
         int startSec = 0}) async {
   // Drop dead/malformed queue entries (spec links with no host,
@@ -277,6 +282,7 @@ Future<void> play(List<String> urls, List<String> names, int index,
   final List<String> keptUrls = <String>[];
   final List<String> keptNames = <String>[];
   final List<String> keptReferers = <String>[];
+  final List<String> keptMetas = <String>[];
   int keptIndex = -1;
   // Window around the chosen index: a catalogue-sized queue blew
   // the intent transaction and the duplicate-launch signature.
@@ -305,6 +311,9 @@ Future<void> play(List<String> urls, List<String> names, int index,
         .add(_cleanReferer(referers != null && i < referers.length
             ? referers[i]
             : null));
+    keptMetas.add(metas != null && i < metas.length
+        ? (metas[i].length > 200 ? metas[i].substring(0, 200) : metas[i])
+        : '');
   }
   if (keptUrls.isEmpty) return;
   if (keptIndex < 0) keptIndex = keptUrls.length - 1;
@@ -323,6 +332,7 @@ Future<void> play(List<String> urls, List<String> names, int index,
       if (cleanReferer.isNotEmpty) 'referer': cleanReferer,
       if (keptReferers.any((String r) => r.isNotEmpty))
         'referers': keptReferers,
+      if (keptMetas.any((String m) => m.isNotEmpty)) 'metas': keptMetas,
       if (shorts) 'shorts': true,
       if (startSec > 0) 'startSec': startSec,
     });
