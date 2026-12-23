@@ -8,6 +8,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show Priority, SchedulerBinding;
 
 import 'adult.dart';
+import 'adult_fetch.dart'
+    show JavCatalogue, JavItem, liveSearchJav, westernSearch;
 import 'ai.dart';
 import 'cast.dart';
 import 'drama_rush.dart' show DramaRushSection;
@@ -226,6 +228,67 @@ class _ShowScreenState extends State<ShowScreen> {
   final Map<String, List<(String, List<ShowItem>)>> _sectionsCache = {};
   String _searchKey = '';
   List<ShowItem> _searchCache = const [];
+  // Inline JAV / Adult Content results: the kind dropdown only
+  // sets the scope and the search stays on this Show page (it
+  // used to push the JAV hub / Western page the moment a kind
+  // was picked, even with an empty query).
+  List<JavItem> _adultResults = const [];
+  bool _adultBusy = false;
+  String _adultKey = '';
+  int _adultGen = 0;
+
+  void _runAdultSearch(String kind, String q) {
+    final key = '$kind|${q.trim().toLowerCase()}';
+    if (_adultKey == key) return;
+    _adultKey = key;
+    final gen = ++_adultGen;
+    _adultResults = const [];
+    _adultBusy = true;
+    Future<void>(() async {
+      try {
+        if (kind == 'JAV') {
+          await JavCatalogue.instance.load();
+          if (!mounted || gen != _adultGen) return;
+          final seen = <String>{};
+          final merged = <JavItem>[];
+          void addAll(List<JavItem> items) {
+            for (final it in items) {
+              final k = it.code.isNotEmpty
+                  ? it.code.toUpperCase()
+                  : it.url;
+              if (seen.add(k)) merged.add(it);
+            }
+          }
+          addAll(JavCatalogue.instance.search(q));
+          if (mounted && gen == _adultGen) {
+            setState(() => _adultResults = List.of(merged));
+          }
+          await liveSearchJav(q, onSite: (r) {
+            if (!mounted || gen != _adultGen) return;
+            addAll(r.items);
+            setState(() => _adultResults = List.of(merged));
+          });
+        } else {
+          final seen = <String>{};
+          final merged = <JavItem>[];
+          await westernSearch(q, onItems: (items) {
+            if (!mounted || gen != _adultGen) return;
+            for (final it in items) {
+              if (seen.add(it.url)) merged.add(it);
+            }
+            setState(() => _adultResults = List.of(merged));
+          });
+        }
+      } catch (_) {
+        // Results already shown stay; empty + not busy reads as
+        // nothing found, never a stuck spinner.
+      } finally {
+        if (mounted && gen == _adultGen) {
+          setState(() => _adultBusy = false);
+        }
+      }
+    });
+  }
   final Map<String, ShowItem?> _contCache = {};
 
   @override
@@ -980,15 +1043,10 @@ class _ShowScreenState extends State<ShowScreen> {
                 autofocus: searchOpen,
                 textInputAction: TextInputAction.search,
                 onSubmitted: (v) {
-                  final q = v.trim();
-                  if (q.isEmpty || !AdultGate.open) return;
-                  if (searchKind == 'JAV') {
-                    pushOnce(context, MaterialPageRoute<void>(
-                        builder: (_) => JavHubScreen(initialQuery: q)));
-                  } else if (searchKind == 'Adult Content') {
-                    pushOnce(context, MaterialPageRoute<void>(
-                        builder: (_) => WesternScreen(initialQuery: q)));
-                  }
+                  // Stay on Show: the scope search runs inline
+                  // below, for every kind.
+                  _searchDebounce?.cancel();
+                  setState(() => query = v.trim());
                 },
                 // Debounced: cat.search scans every catalogue source
                 // synchronously in build, so each keystroke paid a full
@@ -1036,32 +1094,22 @@ class _ShowScreenState extends State<ShowScreen> {
             PopupMenuButton<String>(
               initialValue: searchKind,
               onSelected: (kind) {
-                if (kind == 'Movie / Series' || kind == 'Anime') {
-                  setState(() => searchKind = kind);
-                  return;
-                }
-                if (!AdultGate.open) {
+                // Picking a kind only sets the scope; it never
+                // leaves the Show page. Adult kinds still need
+                // the gate open before their results can show.
+                if ((kind == 'JAV' ||
+                        kind == 'Adult Content' ||
+                        kind == 'Adult Web Series') &&
+                    !AdultGate.open) {
                   _note(AdultGate.enabled.value
                       ? tr('Enter the PIN in the Adult tab')
                       : tr('Turn on Adult 18+ in Settings'));
                   return;
                 }
-                // JAV / Adult scopes search the typed query itself,
-                // not just open a bare hub to retype into.
-                final q = searchBox.text.trim();
                 setState(() {
                   searchKind = kind;
-                  query = q;
+                  query = searchBox.text.trim();
                 });
-                if (kind == 'JAV') {
-                  pushOnce(context, MaterialPageRoute<void>(
-                      builder: (_) => JavHubScreen(initialQuery: q)));
-                } else if (kind == 'Adult Content') {
-                  pushOnce(context, MaterialPageRoute<void>(
-                      builder: (_) => WesternScreen(initialQuery: q)));
-                }
-                // Adult Web Series stays here: the grid below is
-                // the catalogue filtered to adult platforms.
               },
               itemBuilder: (_) => [
                 for (final k in const [
@@ -1085,30 +1133,85 @@ class _ShowScreenState extends State<ShowScreen> {
             sliver: SliverToBoxAdapter(
                 child: _heading('Results: ${query.trim()}')),
           ),
-          if (results.isEmpty)
+          if ((searchKind == 'JAV' || searchKind == 'Adult Content') &&
+              AdultGate.open) ...[
+            // Kick the inline search once per kind+query; results
+            // land here on Show, 2 per row, 16:9 like the hub.
+            if (_adultKey !=
+                '$searchKind|${query.trim().toLowerCase()}')
+              SliverToBoxAdapter(
+                  child: Builder(builder: (_) {
+                WidgetsBinding.instance.addPostFrameCallback(
+                    (_) => _runAdultSearch(searchKind, query.trim()));
+                return const SizedBox.shrink();
+              })),
+            if (_adultResults.isEmpty)
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
+                sliver: SliverToBoxAdapter(
+                    child: _adultBusy
+                        ? const Center(
+                            child: Padding(
+                                padding: EdgeInsets.all(24),
+                                child: CircularProgressIndicator()))
+                        : Text(tr('Nothing found'))),
+              )
+            else
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
+                sliver: SliverGrid(
+                  gridDelegate:
+                      const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 2,
+                          mainAxisSpacing: 12,
+                          crossAxisSpacing: 10,
+                          childAspectRatio: 1.18),
+                  delegate: SliverChildBuilderDelegate(
+                    (_, i) {
+                      final it = _adultResults[i];
+                      return GestureDetector(
+                        onTap: () => pushOnce(
+                            context,
+                            MaterialPageRoute<void>(
+                                builder: (_) =>
+                                    JavDetailScreen(item: it))),
+                        child: Column(
+                            crossAxisAlignment:
+                                CrossAxisAlignment.start,
+                            children: [
+                              AspectRatio(
+                                aspectRatio: 16 / 9,
+                                child: ClipRRect(
+                                  borderRadius:
+                                      BorderRadius.circular(12),
+                                  child: _posterImage(context, it.poster,
+                                      fallbacks: [
+                                        if (it.posterAlt.isNotEmpty)
+                                          it.posterAlt
+                                      ]),
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                  it.code.isNotEmpty
+                                      ? '${it.code} · ${it.title}'
+                                      : it.title,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600)),
+                            ]),
+                      );
+                    },
+                    childCount: _adultResults.length,
+                  ),
+                ),
+              ),
+          ] else if (results.isEmpty)
             SliverPadding(
               padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
-              sliver: SliverToBoxAdapter(
-                  child: (searchKind == 'JAV' ||
-                          searchKind == 'Adult Content')
-                      ? FilledButton.icon(
-                          onPressed: () {
-                            if (!AdultGate.open) return;
-                            final q = query.trim();
-                            pushOnce(
-                                context,
-                                MaterialPageRoute<void>(
-                                    builder: (_) => searchKind == 'JAV'
-                                        ? JavHubScreen(initialQuery: q)
-                                        : WesternScreen(
-                                            initialQuery: q)));
-                          },
-                          icon: const Icon(Icons.search),
-                          label: Text(tr('Search "{q}" in {kind}')
-                              .replaceAll('{q}', query.trim())
-                              .replaceAll('{kind}', searchKind)),
-                        )
-                      : Text(tr('Nothing found'))),
+              sliver: SliverToBoxAdapter(child: Text(tr('Nothing found'))),
             )
           else
             SliverPadding(
@@ -2412,52 +2515,6 @@ class _ShowDetailState extends State<ShowDetail> {
     return _epTotalCache = best;
   }
 
-  /// Server-row tap: downloads queue as before; a stream opens
-  /// the mini-player/watch page with that server first, never
-  /// fullscreen direct (old watch page).
-  Future<void> _playOption(StreamOption o) async {
-    final s = selected;
-    if (s == null || _playing) return;
-    // A download row whose URL is itself a playable file (MLBD FSL
-    // CDN, pixeldrain api, direct mp4/mkv) plays in the mini
-    // player; only pack/host pages queue as downloads.
-    if (!o.isDownload || o.isDirect) {
-      _openMini(first: o);
-      return;
-    }
-    _playing = true;
-    try {
-      await saveContinue(ContinueEntry(
-          title: widget.item.title,
-          year: widget.item.year,
-          type: widget.item.type,
-          poster: poster,
-          site: s.site,
-          pageUrl: s.pageUrl,
-          episode: episode,
-          season: widget.item.season,
-          updated: DateTime.now().millisecondsSinceEpoch));
-      await addDownload(DownloadEntry(
-          title: widget.item.title,
-          label: o.label,
-          url: o.url,
-          site: s.siteName,
-          ref: s.pageUrl,
-          added: DateTime.now().millisecondsSinceEpoch));
-      // Native only: a download tap queues in Downloads, it never
-      // opens the website (browse is Where to watch only).
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(SnackBar(
-              content: Text(tr('Saved to Downloads — start it from Downloads.')),
-              behavior: SnackBarBehavior.floating));
-      }
-    } finally {
-      _playing = false;
-    }
-  }
-
   /// Play Now: always opens the mini-player/watch page at once,
   /// even while the background resolve is still running — the
   /// page shows its loading state and starts when a server is
@@ -3390,59 +3447,6 @@ class _ShowDetailState extends State<ShowDetail> {
                     },
                   ),
                 ],
-                const SizedBox(height: 18),
-                Text(tr('Servers / Quality'),
-                    style: const TextStyle(
-                        fontSize: 17, fontWeight: FontWeight.w700)),
-                if (resolving) ...[
-                  const LinearProgressIndicator(),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Text(tr('Checking servers…')),
-                  ),
-                ],
-                if (resolveNote.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Text(resolveNote),
-                  ),
-                if (!resolving && options.isEmpty && resolveNote.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Text(tr(
-                        'No direct server on this source. Open the website from Where to watch below, or change the source.')),
-                  ),
-                for (final o in options)
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: o.isDownload && !o.isDirect
-                        ? const Icon(Icons.download_outlined)
-                        : ServerDot(status: o.status),
-                    title: Text(o.label),
-                    subtitle: Text(o.server),
-                    trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                      if (o.quality > 0) Text('${o.quality}p'),
-                      IconButton(
-                        tooltip: tr('Save to Downloads'),
-                        icon: const Icon(Icons.download_outlined),
-                        onPressed: () async {
-                          await addDownload(DownloadEntry(
-                              title: widget.item.title,
-                              label: o.label,
-                              url: o.url,
-                              site: selected?.siteName ?? o.server,
-                              ref: selected?.pageUrl ?? '',
-                              added: DateTime.now().millisecondsSinceEpoch));
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                    content: Text(tr('Saved to Downloads'))));
-                          }
-                        },
-                      ),
-                    ]),
-                    onTap: () => _playOption(o),
-                  ),
                 if (_similar.isNotEmpty) ...[
                   const SizedBox(height: 18),
                   Text(tr('More like this'),

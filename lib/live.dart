@@ -12,7 +12,7 @@ import 'playlists.dart';
 import 'channel.dart' show ChannelLogo;
 import 'theme.dart';
 import 'scanner.dart';
-import 'adult.dart' show AdultGate;
+import 'adult.dart' show AdultGate, askAdultPin;
 import 'i18n.dart' show tr;
 import 'onair_tv_pools.dart';
 import 'youtube.dart' show fetchYouTubePlaylist, playYouTubePool;
@@ -157,7 +157,7 @@ Library? _adultLib;
 List<Channel> _adultLive = const [];
 
 List<Channel> _adultChannels(Library lib) {
-  if (!AdultGate.open) return const [];
+  if (!AdultGate.enabled.value) return const [];
   if (identical(_adultLib, lib)) return _adultLive;
   _adultLib = lib;
   try {
@@ -560,7 +560,7 @@ class _LiveScreenState extends State<LiveScreen> {
                                   // Visible categories only: adult-only ones are
                                   // hidden from the grid while the gate is OFF,
                                   // so the raw map length overstated the count.
-                                  ? '${lib.categories.values.where((v) => ok18 || v.any((c) => !_isAdultChannel(c))).length + (ok18 && _adultChannels(lib).isNotEmpty ? 1 : 0)} categories'
+                                  ? '${lib.categories.values.where((v) => ok18 || v.any((c) => !_isAdultChannel(c))).length + (AdultGate.enabled.value && _adultChannels(lib).isNotEmpty ? 1 : 0)} categories'
                                   : javAir
                                       ? 'JAVair · ${javAirChannels.length} channels'
                                       : onairTv
@@ -1056,21 +1056,23 @@ class _LiveScreenState extends State<LiveScreen> {
   }
 
   List<(String, int)>? _catEntries;
-  (Library, bool)? _catEntriesKey;
+  (Library, bool, bool)? _catEntriesKey;
 
   /// Sliver for the Live CustomScrollView (header scrolls too).
   Widget _categories(Library lib) {
     // Visible count only: the tile showed the full count including
     // adult channels while the gate was OFF. Cached by library+gate:
     // counting scanned every channel on every Live rebuild.
-    final key = (lib, ok18);
+    final key = (lib, ok18, AdultGate.enabled.value);
     if (_catEntriesKey != key || _catEntries == null) {
       _catEntriesKey = key;
       const order = ['General','Sports','News','Music','Movies','Anime','Kids','Information','Food','Religion','Travel','International','Entertainment','Documentary','Education','Lifestyle','Culture','Uncategorized'];
       final sorted = lib.categories.entries.toList()
         ..sort((a,b){ final ia=order.indexOf(a.key), ib=order.indexOf(b.key);
           return (ia<0?99:ia).compareTo(ib<0?99:ib); });
-      final adult = ok18 ? _adultChannels(lib) : const <Channel>[];
+      final adult = AdultGate.enabled.value
+          ? _adultChannels(lib)
+          : const <Channel>[];
       _catEntries = <(String, int)>[
         for (final e in sorted)
           if (ok18 || e.value.any((c) => !_isAdultChannel(c)))
@@ -1108,10 +1110,20 @@ class _LiveScreenState extends State<LiveScreen> {
           return
             _Card(
               onLongPress: () => _renameCategory(key),
-              onTap: () => setState(() {
-                category = key;
-                showCategories = false;
-              }),
+              onTap: () async {
+                // 18+ ON shows the Adult tile even before the PIN
+                // is entered this session; tapping asks the PIN,
+                // then the 107 channels open (never before).
+                if (key == 'Adult' && !AdultGate.open) {
+                  if (!await askAdultPin(context, tr('Adult PIN'))) return;
+                  if (!mounted) return;
+                }
+                setState(() {
+                  ok18 = AdultGate.open;
+                  category = key;
+                  showCategories = false;
+                });
+              },
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisAlignment: MainAxisAlignment.center,
