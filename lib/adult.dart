@@ -20,6 +20,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'adult_fetch.dart';
+import 'show.dart' show ShowDetail;
+import 'show_fetch.dart'
+    show ShowCatalogue, ShowItem, badPoster;
 import 'jav_hub_assets.dart';
 import 'i18n.dart' show tr;
 import 'bridge.dart';
@@ -1063,6 +1066,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   bool _liveBusy = false;
   bool _liveDone = false;
   bool _liveRunning = false;
+  int _livePage = 1;
+  bool _liveMoreEnd = false;
   List<JavItem> _live = <JavItem>[];
   List<AdultSite> _verify = <AdultSite>[];
   Timer? _debounce;
@@ -1194,24 +1199,32 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     return _visCache = out;
   }
 
-  Future<void> _runLive() async {
+  Future<void> _runLive({bool more = false}) async {
     if (!AdultGate.open) return;
     // Submit before the debounce fires must search the typed text, not
     // the previous query still sitting in _query.
     final String q = _search.text.trim();
     if (q.isEmpty || _liveRunning) return;
+    if (more && _liveMoreEnd) return;
     _liveRunning = true;
     _query = q;
-    final int gen = ++_liveGen;
+    final int gen = more ? _liveGen : ++_liveGen;
+    final int page = more ? _livePage + 1 : 1;
+    int freshCount = 0;
     setState(() {
       _liveBusy = true;
       _liveDone = false;
-      _live = <JavItem>[];
-      _verify = <AdultSite>[];
+      if (!more) {
+        _live = <JavItem>[];
+        _verify = <AdultSite>[];
+        _livePage = 1;
+        _liveMoreEnd = false;
+      }
     });
     try {
       await liveSearchJav(q,
           enabled: AdultGate.enabledSiteIds,
+          page: page,
           onSite: (LiveSiteResult r) {
         // Stale query results must not append under a newer query.
         if (!mounted || gen != _liveGen) return;
@@ -1241,8 +1254,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             }
             fresh.add(i);
           }
+          freshCount += fresh.length;
           _live = <JavItem>[..._live, ...fresh];
-          if (r.verify &&
+          if (!more &&
+              r.verify &&
               !_verify.any((AdultSite s) => s.id == r.site.id)) {
             _verify = <AdultSite>[..._verify, r.site];
           }
@@ -1254,6 +1269,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         setState(() {
           _liveBusy = false;
           _liveDone = true;
+          if (more) {
+            _livePage = page;
+            if (freshCount == 0) _liveMoreEnd = true;
+          }
         });
       }
     }
@@ -1559,8 +1578,24 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                               )
                             : Text(tr('Not found') + ': "$_query"'))
                     : _query.isNotEmpty
-                        ? _grid(context,
-                            _live.isEmpty ? items : <JavItem>[...items, ..._live])
+                        ? Column(
+                            children: <Widget>[
+                              Expanded(
+                                  child: _grid(
+                                      context,
+                                      _live.isEmpty
+                                          ? items
+                                          : <JavItem>[
+                                              ...items,
+                                              ..._live
+                                            ])),
+                              if (!_liveMoreEnd && !_liveBusy)
+                                TextButton(
+                                    onPressed: () =>
+                                        _runLive(more: true),
+                                    child: const Text('Load more')),
+                            ],
+                          )
                         : ListView(children: <Widget>[
                             _hubRow(context, tr('Studios'), tr('See All'),
                                 () => _push(const JavStudiosScreen()),
@@ -1983,6 +2018,38 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
 
 }
 
+/// Verify chips for blocked live sites (never silently dropped):
+/// tap opens the site search in the browser, tap again rechecks.
+Widget _verifyChips(List<AdultSite> sites, Set<String> opened,
+    String query, Future<void> Function() recheck) {
+  if (sites.isEmpty) return const SizedBox.shrink();
+  return Padding(
+    padding: const EdgeInsets.fromLTRB(14, 4, 14, 4),
+    child: Wrap(
+      spacing: 8,
+      runSpacing: 4,
+      children: sites.map((AdultSite s) {
+        final bool wasOpened = opened.contains(s.id);
+        return ActionChip(
+          avatar: const Icon(Icons.verified_user, size: 16),
+          label: Text(
+              wasOpened ? 'Verify done? Recheck ${s.name}' : 'Verify ${s.name}'),
+          onPressed: () async {
+            if (!AdultGate.open) return;
+            if (wasOpened) {
+              opened.remove(s.id);
+              await recheck();
+            } else {
+              opened.add(s.id);
+              await browse(s.searchUrl(query));
+            }
+          },
+        );
+      }).toList(),
+    ),
+  );
+}
+
 // ------------------------------------------------------- Adult 18+ hub
 // Old hub (video v4 63s / v5 92s): back + "Adult 18+", 3-col tiles
 // Stars / Jerk Frames / Wetreel, Exclusive Sluts / JAV / Cum Vault,
@@ -2108,7 +2175,10 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
         itemCount: 2 + _adultCategories.length,
         itemBuilder: (BuildContext context, int i) {
           if (i == 0) {
-            return Padding(
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+            Padding(
               padding: const EdgeInsets.fromLTRB(14, 12, 14, 0),
               child: GridView.count(
                 crossAxisCount: 3,
@@ -2138,6 +2208,43 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                       () => _push(const CumVaultScreen())),
                 ],
               ),
+            ),
+            // Reachable section entries (were built but unlinked):
+            // Hentai / Indian Platforms / Adult Web Series / Western.
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  ActionChip(
+                    avatar: const Icon(Icons.animation, size: 16),
+                    label: const Text('Hentai'),
+                    onPressed: () => _push(const GenericAdultScreen(
+                        title: 'Hentai', sites: hentaiSites)),
+                  ),
+                  ActionChip(
+                    avatar: const Icon(Icons.live_tv, size: 16),
+                    label: const Text('Indian Platforms'),
+                    onPressed: () =>
+                        _push(const IndianPlatformsScreen()),
+                  ),
+                  ActionChip(
+                    avatar: const Icon(Icons.movie, size: 16),
+                    label: const Text('Adult Web Series'),
+                    onPressed: () => _push(const GenericAdultScreen(
+                        title: 'Adult Web Series',
+                        sites: webSeriesSites)),
+                  ),
+                  ActionChip(
+                    avatar: const Icon(Icons.public, size: 16),
+                    label: const Text('Western'),
+                    onPressed: () => _push(const WesternScreen()),
+                  ),
+                ],
+              ),
+            ),
+              ],
             );
           }
           if (i == 1) {
@@ -2239,6 +2346,8 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
   List<JavItem> _items = <JavItem>[];
   bool _busy = true;
   bool _started = false;
+  List<AdultSite> _verify = <AdultSite>[];
+  final Set<String> _verifyOpened = <String>{};
 
   @override
   void initState() {
@@ -2254,7 +2363,13 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
     try {
       final List<JavItem> r = await westernSearch(
           widget.name == 'Anime' ? 'hentai' : widget.name.toLowerCase(),
-          enabled: AdultGate.enabledSiteIds);
+          enabled: AdultGate.enabledSiteIds,
+          onVerify: (AdultSite s) {
+        if (!mounted) return;
+        if (!_verify.any((AdultSite e) => e.id == s.id)) {
+          setState(() => _verify = <AdultSite>[..._verify, s]);
+        }
+      });
       if (mounted) {
         setState(() {
           _items = r.take(24).toList();
@@ -2279,10 +2394,18 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         InkWell(
+          // Old hub: Anime header opens Hentai (htOpen), Indian
+          // header opens Indian Platforms; other rows open the
+          // full category search.
           onTap: () => pushOnce(
               context,
               MaterialPageRoute<void>(
-                  builder: (_) => _AdultCategoryScreen(name: widget.name))),
+                  builder: (_) => widget.name == 'Anime'
+                      ? const GenericAdultScreen(
+                          title: 'Hentai', sites: hentaiSites)
+                      : widget.name == 'Indian'
+                          ? const IndianPlatformsScreen()
+                          : _AdultCategoryScreen(name: widget.name))),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(14, 16, 14, 8),
             child: Row(
@@ -2295,6 +2418,13 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
             ),
           ),
         ),
+        _verifyChips(
+            _verify,
+            _verifyOpened,
+            widget.name == 'Anime'
+                ? 'hentai'
+                : widget.name.toLowerCase(),
+            _load),
         SizedBox(
           height: 118,
           child: _busy
@@ -2403,6 +2533,13 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
     with _GateLoad {
   List<JavItem> _items = <JavItem>[];
   bool _busy = true;
+  int _page = 1;
+  bool _moreBusy = false;
+  bool _moreEnd = false;
+  List<AdultSite> _verify = <AdultSite>[];
+  final Set<String> _verifyOpened = <String>{};
+  String get _q =>
+      widget.name == 'Anime' ? 'hentai' : widget.name.toLowerCase();
 
   @override
   void initState() {
@@ -2412,16 +2549,48 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
 
   Future<void> _load() async {
     if (!AdultGate.open) return;
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _page = 1;
+      _moreEnd = false;
+      _verify = <AdultSite>[];
+    });
     try {
-      final List<JavItem> r = await westernSearch(
-          widget.name == 'Anime' ? 'hentai' : widget.name.toLowerCase(),
-          enabled: AdultGate.enabledSiteIds);
+      final List<JavItem> r = await westernSearch(_q,
+          enabled: AdultGate.enabledSiteIds,
+          onVerify: (AdultSite s) {
+        if (!mounted) return;
+        if (!_verify.any((AdultSite e) => e.id == s.id)) {
+          setState(() => _verify = <AdultSite>[..._verify, s]);
+        }
+      });
       if (mounted) setState(() => _items = r);
     } catch (e) {
       debugPrint('adult category ${widget.name} failed: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _more() async {
+    if (_moreBusy || _moreEnd || !AdultGate.open) return;
+    setState(() => _moreBusy = true);
+    try {
+      final List<JavItem> r = await westernSearch(_q,
+          enabled: AdultGate.enabledSiteIds, page: _page + 1);
+      if (!mounted) return;
+      final Set<String> seen = _items.map((JavItem i) => i.url).toSet();
+      final List<JavItem> fresh =
+          r.where((JavItem i) => seen.add(i.url)).toList();
+      setState(() {
+        _page++;
+        _items = <JavItem>[..._items, ...fresh];
+        if (fresh.isEmpty) _moreEnd = true;
+      });
+    } catch (e) {
+      debugPrint('adult category more failed: $e');
+    } finally {
+      if (mounted) setState(() => _moreBusy = false);
     }
   }
 
@@ -2432,20 +2601,33 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: Text(widget.name)),
-      body: _busy && _items.isEmpty
-          ? const Center(child: CircularProgressIndicator())
-          : _items.isEmpty
-              ? Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      const Text('No videos found'),
-                      TextButton(
-                          onPressed: _load, child: const Text('Retry')),
-                    ],
-                  ),
-                )
-              : _grid(context, _items),
+      body: Column(
+        children: <Widget>[
+          _verifyChips(_verify, _verifyOpened, _q, _load),
+          if (_busy) const LinearProgressIndicator(),
+          Expanded(
+            child: _busy && _items.isEmpty
+                ? const Center(child: CircularProgressIndicator())
+                : _items.isEmpty
+                    ? Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            const Text('No videos found'),
+                            TextButton(
+                                onPressed: _load,
+                                child: const Text('Retry')),
+                          ],
+                        ),
+                      )
+                    : _grid(context, _items),
+          ),
+          if (_items.isNotEmpty && !_moreEnd)
+            TextButton(
+                onPressed: _moreBusy ? null : _more,
+                child: Text(_moreBusy ? 'Loading…' : 'Load more')),
+        ],
+      ),
     );
   }
 }
@@ -3732,6 +3914,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
             final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
             if (sa != sb) return sb.compareTo(sa);
+            if (a.rank != b.rank) return a.rank.compareTo(b.rank);
             return b.quality.compareTo(a.quality);
           });
         _note = _servers.any((AdultServer s) => s.status == 2)
@@ -3768,6 +3951,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
         final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
         final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
         if (sa != sb) return sb.compareTo(sa);
+        if (a.rank != b.rank) return a.rank.compareTo(b.rank);
         return b.quality.compareTo(a.quality);
       });
     final List<AdultServer> ordered = server.status == 0
@@ -3802,7 +3986,10 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 .map((AdultServer s) => '${s.name} · ${widget.item.code}')
                 .toList(),
             0,
-            referers: usableFresh.map((AdultServer s) => s.pageUrl).toList(),
+            referers: usableFresh
+              .map((AdultServer s) =>
+                  s.referer.isNotEmpty ? s.referer : s.pageUrl)
+              .toList(),
           );
           return;
         }
@@ -3822,7 +4009,10 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           .map((AdultServer s) => '${s.name} · ${widget.item.code}')
           .toList(),
       0,
-      referers: ready.map((AdultServer s) => s.pageUrl).toList(),
+      referers: ready
+          .map((AdultServer s) =>
+              s.referer.isNotEmpty ? s.referer : s.pageUrl)
+          .toList(),
     );
   }
 
@@ -3848,6 +4038,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
       final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
       if (sa != sb) return sb.compareTo(sa);
+      if (a.rank != b.rank) return a.rank.compareTo(b.rank);
       return b.quality.compareTo(a.quality);
     });
     if (usable.isNotEmpty) {
@@ -5465,6 +5656,8 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
   List<JavItem> _vids = <JavItem>[];
   bool _busy = true;
   bool _liveBusy = false;
+  List<AdultSite> _verify = <AdultSite>[];
+  final Set<String> _verifyOpened = <String>{};
   int _catShown = 0; // catalogue rows paged in so far
   int _catTotal = 0;
   List<String>? _photosCache;
@@ -5506,10 +5699,21 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
             enabled: AdultGate.enabledSiteIds);
         for (final LiveSiteResult e in r) {
           live.addAll(e.items);
+          if (e.verify &&
+              mounted &&
+              !_verify.any((AdultSite x) => x.id == e.site.id)) {
+            setState(() => _verify = <AdultSite>[..._verify, e.site]);
+          }
         }
       } else {
         live.addAll(await westernSearch(widget.name,
-            enabled: AdultGate.enabledSiteIds));
+            enabled: AdultGate.enabledSiteIds,
+            onVerify: (AdultSite s) {
+          if (!mounted) return;
+          if (!_verify.any((AdultSite e) => e.id == s.id)) {
+            setState(() => _verify = <AdultSite>[..._verify, s]);
+          }
+        }));
       }
       if (!mounted || !AdultGate.open) return;
       final Set<String> seen = _vids.map((JavItem i) => i.url).toSet();
@@ -6076,6 +6280,10 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                       ),
                     ),
                   ),
+          if (_verify.isNotEmpty)
+            SliverToBoxAdapter(
+                child:
+                    _verifyChips(_verify, _verifyOpened, widget.name, _load)),
           if (!_photosTab && _catShown < _catTotal)
             SliverToBoxAdapter(
               child: TextButton(
@@ -7369,6 +7577,9 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
   int _maxMin = 0;
   String _sort = 'relevance'; // relevance | longest | shortest | sources
   int _searchGen = 0;
+  int _page = 1;
+  bool _moreBusy = false;
+  bool _moreEnd = false;
   List<AdultSite> _verify = <AdultSite>[];
   final Set<String> _verifyOpened = <String>{};
 
@@ -7547,6 +7758,8 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
     setState(() {
       _busy = true;
       _searched = false;
+      _page = 1;
+      _moreEnd = false;
       _verify = <AdultSite>[];
     });
     try {
@@ -7573,6 +7786,32 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
           _searched = true;
         });
       }
+    }
+  }
+
+  Future<void> _more() async {
+    final String q = _box.text.trim();
+    if (q.isEmpty || _moreBusy || _moreEnd || !AdultGate.open) return;
+    final int gen = _searchGen;
+    setState(() => _moreBusy = true);
+    try {
+      final List<JavItem> r = await westernSearch(q,
+          enabled: AdultGate.enabledSiteIds,
+          keepTrailers: _keepTrailers,
+          page: _page + 1);
+      if (!mounted || gen != _searchGen) return;
+      final Set<String> seen = _items.map((JavItem i) => i.url).toSet();
+      final List<JavItem> fresh =
+          r.where((JavItem i) => seen.add(i.url)).toList();
+      setState(() {
+        _page++;
+        _items = <JavItem>[..._items, ...fresh];
+        if (fresh.isEmpty) _moreEnd = true;
+      });
+    } catch (e) {
+      debugPrint('western more failed: $e');
+    } finally {
+      if (mounted) setState(() => _moreBusy = false);
     }
   }
 
@@ -7685,6 +7924,10 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
                             : 'Search to load videos'))
                 : _grid(context, _shown),
           ),
+          if (_items.isNotEmpty && !_moreEnd && !_busy)
+            TextButton(
+                onPressed: _moreBusy ? null : _more,
+                child: Text(_moreBusy ? 'Loading…' : 'Load more')),
         ],
       ),
     );
@@ -7710,6 +7953,10 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   bool _busy = true; // load starts in gateLoad: no not-found flash
   int _loadGen = 0;
   String _onlySite = ''; // '' = all sites, else one site id
+  int _page = 1;
+  bool _moreBusy = false;
+  bool _moreEnd = false;
+  String _query = '';
   List<AdultSite> _verify = <AdultSite>[];
   final Set<String> _verifyOpened = <String>{};
 
@@ -7719,39 +7966,80 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
     gateLoad(() => _load(''));
   }
 
-  Future<void> _load(String q) async {
-    if (!AdultGate.open) return;
-    final int gen = ++_loadGen;
-    setState(() {
-      _busy = true;
-      _verify = <AdultSite>[];
-    });
+  Future<List<JavItem>> _fetchPage(String q, int page, int gen) async {
     final List<AdultSite> sites = widget.sites
         .where((AdultSite s) =>
             AdultGate.siteOn(s.id) &&
             (_onlySite.isEmpty || s.id == _onlySite))
         .toList();
-    try {
-      // Per-site catch: one throwing site used to lose every list and
-      // leave _busy spinning forever.
-      final List<List<JavItem>> all = await Future.wait(sites.map(
-          (AdultSite s) => genericAdultList(s, q,
-                  onVerify: (AdultSite v) {
-                if (!mounted || gen != _loadGen) return;
-                if (!_verify.any((AdultSite e) => e.id == v.id)) {
-                  setState(() => _verify = <AdultSite>[..._verify, v]);
-                }
-              }).catchError((Object e) => <JavItem>[])));
-      if (!mounted || gen != _loadGen) return;
-      final Set<String> seen = <String>{};
-      setState(() {
-        _items = all
-            .expand((List<JavItem> l) => l)
-            .where((JavItem i) => seen.add(i.url))
-            .toList();
+    // Adult Web Series search/browse fetches ZMaal/Aagmaal/IsitMaal
+    // through webSeriesSearch (all-sites mode); a single-site chip
+    // still goes through genericAdultList for that site only.
+    if (widget.title == 'Adult Web Series' && _onlySite.isEmpty) {
+      return webSeriesSearch(q,
+          enabled: AdultGate.enabledSiteIds,
+          page: page,
+          onVerify: (AdultSite v) {
+        if (!mounted || gen != _loadGen) return;
+        if (!_verify.any((AdultSite e) => e.id == v.id)) {
+          setState(() => _verify = <AdultSite>[..._verify, v]);
+        }
       });
+    }
+    // Per-site catch: one throwing site used to lose every list and
+    // leave _busy spinning forever.
+    final List<List<JavItem>> all = await Future.wait(sites.map(
+        (AdultSite s) => genericAdultList(s, q,
+                page: page,
+                onVerify: (AdultSite v) {
+              if (!mounted || gen != _loadGen) return;
+              if (!_verify.any((AdultSite e) => e.id == v.id)) {
+                setState(() => _verify = <AdultSite>[..._verify, v]);
+              }
+            }).catchError((Object e) => <JavItem>[])));
+    final Set<String> seen = <String>{};
+    return all
+        .expand((List<JavItem> l) => l)
+        .where((JavItem i) => seen.add(i.url))
+        .toList();
+  }
+
+  Future<void> _load(String q) async {
+    if (!AdultGate.open) return;
+    final int gen = ++_loadGen;
+    setState(() {
+      _busy = true;
+      _query = q;
+      _page = 1;
+      _moreEnd = false;
+      _verify = <AdultSite>[];
+    });
+    try {
+      final List<JavItem> r = await _fetchPage(q, 1, gen);
+      if (!mounted || gen != _loadGen) return;
+      setState(() => _items = r);
     } finally {
       if (mounted && gen == _loadGen) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _more() async {
+    if (_moreBusy || _moreEnd || !AdultGate.open) return;
+    final int gen = _loadGen;
+    setState(() => _moreBusy = true);
+    try {
+      final List<JavItem> r = await _fetchPage(_query, _page + 1, gen);
+      if (!mounted || gen != _loadGen) return;
+      final Set<String> seen = _items.map((JavItem i) => i.url).toSet();
+      final List<JavItem> fresh =
+          r.where((JavItem i) => seen.add(i.url)).toList();
+      setState(() {
+        _page++;
+        _items = <JavItem>[..._items, ...fresh];
+        if (fresh.isEmpty) _moreEnd = true;
+      });
+    } finally {
+      if (mounted) setState(() => _moreBusy = false);
     }
   }
 
@@ -7863,14 +8151,53 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                         tr('No list loaded — try a site chip / search again')))
                 : _grid(context, _items),
           ),
+          if (_items.isNotEmpty && !_moreEnd && !_busy)
+            TextButton(
+                onPressed: _moreBusy ? null : _more,
+                child: Text(_moreBusy ? 'Loading…' : 'Load more')),
         ],
       ),
     );
   }
 }
 
-/// Indian platforms (Ullu etc.) with the exact logos from
-/// indian-logos.js (data URIs). Tap = search that platform's series.
+/// Old OTT_AG adult Indian platforms (113, exact build-91 order).
+const List<String> _ottAgNames = <String>[
+  "Uncut", "NueFliks", "Neonx.Vip", "Moodx.tv",
+  "VivaMax.net", "BindasTime", "IndianXWorld", "Niksindian.com",
+  "Navarasa.App", "Atrangii.in", "GoddesMahi", "IBAMOVIES.COM",
+  "HotX.Vip", "XPrime", "Feneo", "Moovi.app",
+  "HabbitMovies", "OnlyFans", "Gupchup", "MeetX.Live",
+  "FlizMovies", "11UpMovies", "primeplay.co.in", "SexFantasy",
+  "Boomex.App", "Hotshots", "Nalla", "Fugi.App",
+  "HotHits", "TriFlicks", "Sigmaseries.com", "TBONX",
+  "Hunters.App", "Yessma.App", "DigiMoviePlex", "Showx.App",
+  "Hulchul.App", "Xtreme", "CliffMovies", "Faphouse",
+  "UncutAdda.App", "Bull.App", "LeoApp", "LookEntertainment.app",
+  "ShowHit.App", "WoowChannel", "Halkut.com", "HuntCinema",
+  "Besharams.App", "woworiginals.com", "Rassi.tv", "nmxseries.com",
+  "HotFM.app", "Kangan.App", "msspicy.com", "AahaFlix.com",
+  "HitPrime.App", "Jalva.App", "FENISERIES.COM", "Fukrey.App",
+  "DreamsFilms", "Kahaniplay.app", "GoldFlix App", "Cineprime",
+  "Rioplus.App", "Makhan.App", "Dzyreplay", "Kaama.App",
+  "8Flix", "CineOn", "BIGShots", "9RedMovies.App",
+  "HotMX.app", "Desiflix.App", "MPrime.app", "Bumbam.App",
+  "Crabflix.App", "ChikooFlix.App", "BigMovieZoo", "TeFlix.in",
+  "Nazar.Co.In", "Akku OTT", "MauziFilms", "Rangeen.app",
+  "Battameez.App", "bablutv.com", "Dunki.Net", "PulsePrime.App",
+  "Uncut Short Films", "CRF Studioz", "desiprime.vip", "Hottynaughty.app",
+  "Tygon.App", "HotSite.App", "Chuskitv.com", "fridayseries.in",
+  "Khufiya.com", "LustFlix.App", "HotMirchi", "Chillx.in",
+  "cukkuboo.com", "SundayHoliday.app", "LootLo.App", "BiJli.App",
+  "Chillapp.in", "Kaddu.App", "MangoTV.App", "HottyNotty",
+  "Rangmanch", "HotVolt.App", "Besharams", "Exoticindiax",
+  "tikutv.com",
+];
+
+/// Indian platforms: OTT_AG 113 + indian-logos.js names (exact
+/// logos where known, letter placeholder otherwise — never a
+/// poster as logo). Tap = that platform's catalogue titles
+/// (ShowCatalogue.platformItems adult lane), not western search.
 class IndianPlatformsScreen extends StatefulWidget {
   const IndianPlatformsScreen({super.key});
   @override
@@ -7901,14 +8228,18 @@ class _IndianPlatformsState extends State<IndianPlatformsScreen>
     final Map<String, String> logos = JavCatalogue.instance.indianLogos;
     if (_namesCache == null || !identical(_namesSrc, logos)) {
       _namesSrc = logos;
-      _namesCache = logos.keys.toList()..sort();
+      final Set<String> seen = <String>{};
+      _namesCache = <String>[
+        for (final String n in _ottAgNames)
+          if (seen.add(n.toLowerCase())) n,
+        for (final String n in logos.keys)
+          if (seen.add(n.toLowerCase())) n,
+      ];
     }
     final List<String> names = _namesCache!;
     return Scaffold(
-      appBar: AppBar(title: const Text('Indian Platforms')),
-      body: names.isEmpty
-          ? const Center(child: Text('Logos loading with catalogue…'))
-          : GridView.builder(
+      appBar: AppBar(title: Text('Indian Platforms (${names.length})')),
+      body: GridView.builder(
               padding: const EdgeInsets.all(10),
               gridDelegate:
                   SliverGridDelegateWithFixedCrossAxisCount(
@@ -7920,7 +8251,13 @@ class _IndianPlatformsState extends State<IndianPlatformsScreen>
               itemCount: names.length,
               itemBuilder: (BuildContext context, int i) {
                 final String name = names[i];
-                final String data = logos[name] ?? '';
+                final String data = logos[name] ??
+                    logos.entries
+                        .where((MapEntry<String, String> e) =>
+                            e.key.toLowerCase() == name.toLowerCase())
+                        .map((MapEntry<String, String> e) => e.value)
+                        .firstOrNull ??
+                    '';
                 final Uint8List? bytes =
                     data.isEmpty ? null : _logoBytes(data);
                 final Widget logo = bytes == null
@@ -7940,7 +8277,7 @@ class _IndianPlatformsState extends State<IndianPlatformsScreen>
                       context,
                       MaterialPageRoute<void>(
                           builder: (_) =>
-                              _PlatformSearchScreen(name: name))),
+                              _IndianPlatformTitlesScreen(name: name))),
                   child: Card(
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
@@ -7958,6 +8295,120 @@ class _IndianPlatformsState extends State<IndianPlatformsScreen>
                 );
               },
             ),
+    );
+  }
+}
+
+/// Catalogue titles tagged with one Indian platform (adult lane,
+/// 18+ gate checked by caller + _gateGuard here). Card tap opens
+/// the normal Show detail (catalogue sources, own poster).
+class _IndianPlatformTitlesScreen extends StatefulWidget {
+  const _IndianPlatformTitlesScreen({required this.name});
+  final String name;
+  @override
+  State<_IndianPlatformTitlesScreen> createState() =>
+      _IndianPlatformTitlesState();
+}
+
+class _IndianPlatformTitlesState extends State<_IndianPlatformTitlesScreen>
+    with _GateLoad {
+  List<ShowItem> _items = <ShowItem>[];
+  bool _busy = true;
+
+  @override
+  void initState() {
+    super.initState();
+    gateLoad(_load);
+  }
+
+  Future<void> _load() async {
+    if (!AdultGate.open) return;
+    try {
+      final ShowCatalogue cat = await ShowCatalogue.load();
+      if (!mounted || !AdultGate.open) return;
+      setState(() {
+        _items = cat.platformItems(widget.name, adult: true);
+        _busy = false;
+      });
+    } catch (e) {
+      debugPrint('indian platform titles failed: $e');
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _gateGuard(() => _buildOpen(context));
+
+  Widget _buildOpen(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+          title: Text(widget.name,
+              maxLines: 1, overflow: TextOverflow.ellipsis)),
+      body: _busy
+          ? const Center(child: CircularProgressIndicator())
+          : _items.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                        'No catalogue titles tagged ${widget.name} yet',
+                        textAlign: TextAlign.center),
+                  ),
+                )
+              : GridView.builder(
+                  padding: const EdgeInsets.all(10),
+                  gridDelegate:
+                      SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: gridCols(context, target: 115),
+                    crossAxisSpacing: 10,
+                    mainAxisSpacing: 10,
+                    childAspectRatio: 0.62,
+                  ),
+                  itemCount: _items.length,
+                  itemBuilder: (BuildContext context, int i) {
+                    final ShowItem it = _items[i];
+                    return InkWell(
+                      onTap: () => pushOnce(
+                          context,
+                          MaterialPageRoute<void>(
+                              builder: (_) =>
+                                  ShowDetail(it, ownPoster: true))),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Expanded(
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(12),
+                              child: badPoster(it.poster)
+                                  ? _posterPlaceholder(
+                                      context, widget.name)
+                                  : Image.network(it.poster,
+                                      fit: BoxFit.cover,
+                                      width: double.infinity,
+                                      cacheWidth: 360,
+                                      errorBuilder: (BuildContext c,
+                                              Object e,
+                                              StackTrace? st) =>
+                                          _posterPlaceholder(
+                                              c, widget.name)),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(it.title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11)),
+                          if (it.year.isNotEmpty)
+                            Text(it.year,
+                                style: const TextStyle(
+                                    fontSize: 10,
+                                    color: Colors.grey)),
+                        ],
+                      ),
+                    );
+                  },
+                ),
     );
   }
 }
@@ -8996,7 +9447,21 @@ class WetreelScreen extends StatefulWidget {
 class _WetreelState extends State<WetreelScreen> with _GateLoad {
   List<ReelItem> _reels = <ReelItem>[];
   bool _busy = true;
-  String _source = 'Wetreel'; // Wetreel | Reddit | Saved
+  String _source =
+      'Wetreel'; // Wetreel | TikPorn | Shorties | Reddit | Saved
+
+  Future<List<ReelItem>> _fetchSource(String source, int page) {
+    switch (source) {
+      case 'Reddit':
+        return fetchRedditReels(page: page);
+      case 'TikPorn':
+        return fetchTikPornReels(page: page);
+      case 'Shorties':
+        return fetchShortiesReels(page: page);
+      default:
+        return fetchWetreelReels(page: page);
+    }
+  }
   String _reelsSource = ''; // which source _reels actually holds
   int _page = 0;
   int _fetchPage = 1;
@@ -9151,17 +9616,13 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
     _moreExhausted = false;
     _emptyStreak = 0;
     try {
-      List<ReelItem> r = source == 'Reddit'
-          ? await fetchRedditReels()
-          : await fetchWetreelReels();
+      List<ReelItem> r = await _fetchSource(source, 1);
       // A page of non-video posts is not "no reels": walk a few
       // pages before giving up (cursor already advanced).
       var page = 1;
       while (r.isEmpty && page < 3 && gen == _loadGen && source == _source) {
         page++;
-        r = source == 'Reddit'
-            ? await fetchRedditReels(page: page)
-            : await fetchWetreelReels(page: page);
+        r = await _fetchSource(source, page);
       }
       if (!mounted || gen != _loadGen || source != _source) return;
       _fetchPage = page;
@@ -9192,9 +9653,7 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
       // _loadingMore while a recursive _more was still running.
       while (true) {
       final int next = _fetchPage + 1;
-      final List<ReelItem> r = source == 'Reddit'
-          ? await fetchRedditReels(page: next)
-          : await fetchWetreelReels(page: next);
+      final List<ReelItem> r = await _fetchSource(source, next);
       // A reload (Retry/source switch) during this page fetch reset
       // _reels/_fetchPage: appending the stale page and jumping
       // _fetchPage skipped pages of the fresh list.
@@ -9278,7 +9737,13 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
         title: const Text('Wetreel',
             maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: <Widget>[
-          for (final String n in <String>['Wetreel', 'Reddit', 'Saved'])
+          for (final String n in <String>[
+            if (AdultGate.siteOn('wetreel')) 'Wetreel',
+            if (AdultGate.siteOn('tikporn')) 'TikPorn',
+            if (AdultGate.siteOn('shorties')) 'Shorties',
+            if (AdultGate.siteOn('reddit')) 'Reddit',
+            'Saved',
+          ])
             TextButton(
               style: TextButton.styleFrom(
                 padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -9333,7 +9798,11 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
                               if (!AdultGate.open) return;
                               browse(_source == 'Reddit'
                                   ? 'https://www.reddit.com/r/nsfw/'
-                                  : 'https://www.redgifs.com/');
+                                  : _source == 'TikPorn'
+                                      ? 'https://tik.porn/'
+                                      : _source == 'Shorties'
+                                          ? 'https://www.pornhub.com/shorties/'
+                                          : 'https://www.redgifs.com/');
                             },
                             child: const Text('Open site (Verify)')),
                       ],
@@ -9386,7 +9855,11 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
                               // not inline.
                               referer: r.source == 'RedGIF'
                                   ? 'https://www.redgifs.com/'
-                                  : r.pageUrl),
+                                  : r.source == 'TikPorn'
+                                      ? 'https://tik.porn/'
+                                      : r.source == 'Shorties'
+                                          ? 'https://www.pornhub.com/'
+                                          : r.pageUrl),
                         Positioned(
                           left: 14,
                           right: 14,

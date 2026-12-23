@@ -118,6 +118,8 @@ class AdultServer {
     this.embedUrl = '',
     this.quality = 0,
     this.uncensored = false,
+    this.rank = 50,
+    this.referer = '',
   });
   final String site;
   final String pageUrl;
@@ -126,6 +128,12 @@ class AdultServer {
   String embedUrl;
   final int quality; // 2160/1080/720... 0 = unknown
   final bool uncensored; // marker-proven only, never proof tier
+  // Old JAV_DR / xm rank: lower plays first among embeds (SupJav
+  // EVS 0 < VAS 1 < LUC 2 < ST 3 < VOE 4 < FST 5 < TV 6).
+  final int rank;
+  // Referer the stream/embed host demands (javhdz.today needs the
+  // JavHD/JavSeen title page); '' = use pageUrl.
+  final String referer;
   // -1 unknown/checking, 0 proven dead (red), 1 unknown/slow (yellow),
   // 2 stream-proven playable (green). Green is ONLY set by probeStream().
   int status = -1;
@@ -134,7 +142,10 @@ class AdultServer {
 
 class AdultSite {
   const AdultSite(this.id, this.name, this.base, this.searchPath, this.tag,
-      {this.backups = const <List<String>>[], this.browsePath = '/'});
+      {this.backups = const <List<String>>[],
+      this.browsePath = '/',
+      this.pagePath = '',
+      this.browsePagePath = ''});
   final String id;
   final String name;
   final String base;
@@ -143,12 +154,23 @@ class AdultSite {
   final String tag; // jav | adult | western | exclusive | hentai | indian
   final List<List<String>> backups; // [base, searchPath] fallback only
   final String browsePath;
+  // Old TB_SITES pg: search page 2+ template ({n}=page, {n0}=page-1);
+  // '' = old app had no pg for this site, page 2+ is never invented.
+  final String pagePath;
+  // Browse page 2+ template (old jls/htUrl), same placeholders.
+  final String browsePagePath;
 
-  String searchUrl(String q) => base + fillPath(searchPath, q);
-  String browseUrl() => base + browsePath;
+  String searchUrl(String q, {int page = 1}) => base +
+      fillPath(page > 1 && pagePath.isNotEmpty ? pagePath : searchPath, q,
+          page: page);
+  String browseUrl({int page = 1}) => base +
+      fillPath(
+          page > 1 && browsePagePath.isNotEmpty ? browsePagePath : browsePath,
+          '',
+          page: page);
 }
 
-String fillPath(String path, String q) {
+String fillPath(String path, String q, {int page = 1}) {
   final String pct = Uri.encodeComponent(q.trim());
   final String plus = pct.replaceAll('%20', '+');
   final String dash = q
@@ -159,27 +181,41 @@ String fillPath(String path, String q) {
   // Non-Latin queries (actress/studio names) dash to '' and would
   // search '/search//' — fall back to the percent form there.
   final String und = dash.replaceAll('-', '_');
+  // JavGG backup (old FB): /search/CODE--NUM/ — upper prefix, double
+  // dash; a non-code query keeps the plain dash form.
+  final RegExpMatch? gm =
+      RegExp(r'^([a-z]{2,8})-(\d{2,7})$').firstMatch(dash) ??
+          RegExp(r'^([a-z]{2,8})(\d{2,7})$').firstMatch(dash);
+  final String gg = gm == null
+      ? dash
+      : '${gm.group(1)!.toUpperCase()}--${gm.group(2)}';
   return path
       .replaceAll('{q}', pct)
       .replaceAll('{p}', plus)
       .replaceAll('{u}', und.isEmpty ? pct : und)
-      .replaceAll('{d}', dash.isEmpty ? pct : dash);
+      .replaceAll('{g}', gg.isEmpty ? pct : gg)
+      .replaceAll('{d}', dash.isEmpty ? pct : dash)
+      .replaceAll('{n0}', '${page - 1}')
+      .replaceAll('{n}', '$page');
 }
 
 /// The 12 JAV live-search sites, search paths copied from old TB_SITES,
 /// backup domains from the old FB fallback block (main fail only).
 const List<AdultSite> javSites = <AdultSite>[
-  AdultSite('supjav', 'SupJav', 'https://supjav.com', '/?s={p}', 'jav'),
+  AdultSite('supjav', 'SupJav', 'https://supjav.com', '/?s={p}', 'jav',
+      pagePath: '/page/{n}/?s={p}', browsePagePath: '/page/{n}/'),
   AdultSite('missav', 'MissAV', 'https://missav.ws', '/en/search/{q}', 'jav',
       backups: <List<String>>[
         <String>['https://missav.ai', '/en/search/{q}'],
         <String>['https://missav.live', '/en/search/{q}'],
       ],
-      browsePath: '/en/new'),
+      browsePath: '/en/new', browsePagePath: '/en/new?page={n}'),
   AdultSite('javgg', 'JavGG', 'https://javgg.net', '/?s={p}', 'jav',
       backups: <List<String>>[
-        <String>['https://javgg.com', '/search/{d}/'],
-      ]),
+        <String>['https://javgg.com', '/search/{g}/'],
+      ],
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/page/{n}/'),
   AdultSite(
       'bestjavporn', 'BestJavPorn', 'https://www.bestjavporn.com',
       '/search/{q}/', 'jav',
@@ -192,12 +228,18 @@ const List<AdultSite> javSites = <AdultSite>[
   AdultSite('javgiga', 'JAV GIGA', 'https://javgiga.icu', '/?s={p}', 'jav',
       backups: <List<String>>[
         <String>['https://javgiga.com', '/?s={p}'],
-      ]),
-  AdultSite('javguru', 'Jav Guru', 'https://jav.guru', '/?s={p}', 'jav'),
+      ],
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/page/{n}/'),
+  AdultSite('javguru', 'Jav Guru', 'https://jav.guru', '/?s={p}', 'jav',
+      pagePath: '/page/{n}/?s={p}', browsePagePath: '/page/{n}/'),
   AdultSite('javmost', 'JavMost', 'https://www.javmost.ws', '/search/{q}/',
-      'jav'),
+      'jav',
+      browsePath: '/category/all/page/1/',
+      browsePagePath: '/category/all/page/{n}/'),
   AdultSite('kissjav', 'KissJav', 'https://kissjav.li', '/search/{d}/', 'jav',
-      browsePath: '/categories/jav/'),
+      browsePath: '/categories/jav/',
+      browsePagePath: '/categories/jav/{n}/'),
   AdultSite('javhd', 'JavHD', 'https://javhd.today', '/search/video/?s={p}',
       'jav',
       backups: <List<String>>[
@@ -205,9 +247,12 @@ const List<AdultSite> javSites = <AdultSite>[
       ]),
   AdultSite('javseen', 'JavSeen', 'https://javseen.tv',
       '/search/video/?s={p}', 'jav',
-      browsePath: '/recent/'),
+      browsePath: '/recent/',
+      pagePath: '/search/video/?s={p}&page={n}',
+      browsePagePath: '/recent/{n}/'),
   AdultSite('njav', 'nJAV', 'https://123av.com', '/en/search?keyword={p}',
-      'jav'),
+      'jav',
+      pagePath: '/en/search?keyword={p}&page={n}'),
 ];
 
 /// Old TB_SITES western tube sites (build-91) + FullPorn/xMovies/
@@ -216,31 +261,34 @@ const List<AdultSite> javSites = <AdultSite>[
 /// list, so these never enter Studio search ahead of FullPorn.
 const List<AdultSite> westernSites = <AdultSite>[
   AdultSite('xvideos', 'XVideos', 'https://www.xvideos.com',
-      '/?k={p}', 'adult'),
+      '/?k={p}', 'adult', pagePath: '/?k={p}&p={n0}'),
   AdultSite('xnxx', 'XNXX', 'https://www.xnxx.com', '/search/{u}',
-      'adult'),
+      'adult', pagePath: '/search/{u}/{n0}'),
   AdultSite('pornhub', 'Pornhub', 'https://www.pornhub.com',
-      '/video/search?search={p}', 'adult'),
+      '/video/search?search={p}', 'adult',
+      pagePath: '/video/search?search={p}&page={n}'),
   AdultSite('eporner', 'Eporner', 'https://www.eporner.com',
-      '/search/{d}/', 'adult'),
+      '/search/{d}/', 'adult', pagePath: '/search/{d}/{n}/'),
   AdultSite('porntrex', 'Porntrex', 'https://porntrex.porn',
       '/searchgate.php?q={p}', 'adult'),
   AdultSite('noodlemagazine', 'Noodlemagazine',
-      'https://noodlemagazine.com', '/video/{q}', 'adult'),
+      'https://noodlemagazine.com', '/video/{q}', 'adult',
+      pagePath: '/video/{q}?p={n0}'),
   AdultSite('sxyprn', 'Sxyprn', 'https://sxyprn.com', '/{d}.html',
       'adult'),
   AdultSite('xhamster', 'xHamster', 'https://xhamster.com',
-      '/search?q={p}', 'adult'),
+      '/search?q={p}', 'adult',
+      pagePath: '/search?q={p}&page={n}'),
   AdultSite('fullporn', 'FullPorn', 'https://www.fullporn.to',
-      '/search/{d}/', 'adult'),
-  AdultSite('xmovies', 'xMovies', 'https://xmovies.site', '/search/{d}',
-      'adult'),
+      '/search/{d}/', 'adult', pagePath: '/search/{d}/{n}/'),
+  AdultSite('xmovies', 'xMovies', 'https://xmovies.site', '/search/{d}/',
+      'adult', pagePath: '/search/{d}/{n}/'),
   AdultSite('pissvids', 'PissVids', 'https://pissvids.com', '/search/{q}',
-      'adult'),
+      'adult', pagePath: '/search/{q}/{n}?size=99'),
   AdultSite('analvids', 'AnalVids', 'https://www.analvids.com',
-      '/search/{q}', 'adult'),
+      '/search/{q}', 'adult', pagePath: '/search/{q}/{n}?size=99'),
   AdultSite('hqporner', 'HQPorner', 'https://hqporner.com', '/?q={p}',
-      'adult'),
+      'adult', pagePath: '/?q={p}&p={n}'),
   AdultSite('trexporn', 'Trexporn', 'https://www.trexporn.net',
       '/search/{d}', 'adult'),
 ];
@@ -253,12 +301,18 @@ const List<AdultSite> westernSites = <AdultSite>[
 /// generic anchor parser showed blank posters / nav links.
 const List<AdultSite> webSeriesSites = <AdultSite>[
   AdultSite('zmaal', 'ZMaal', 'https://zmaal.net', '/?s={p}', 'webseries',
-      browsePath: '/latest'),
+      browsePath: '/latest',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/latest/page/{n}/'),
   AdultSite('aagmaal', 'Aagmaal', 'https://aagmaal.com', '/search/{p}/',
-      'webseries'),
+      'webseries',
+      pagePath: '/search/{p}/page/{n}/',
+      browsePagePath: '/page/{n}/'),
   AdultSite('isitmaal', 'IsitMaal', 'https://isitmaal.com', '/?s={p}',
       'webseries',
-      browsePath: '/category/uncut-web-series/'),
+      browsePath: '/category/uncut-web-series/',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/category/uncut-web-series/page/{n}/'),
 ];
 
 /// Exclusive top-4 (old ES_DATA order: LeakGallery, PimpBunny,
@@ -279,6 +333,11 @@ const List<AdultSite> exclusiveSites = <AdultSite>[
 const List<AdultSite> wetreelSites = <AdultSite>[
   AdultSite('wetreel', 'Wetreel', 'https://www.redgifs.com', '/gifs/{q}',
       'exclusive'),
+  AdultSite('tikporn', 'TikPorn', 'https://tik.porn', '/?s={q}',
+      'exclusive'),
+  AdultSite('shorties', 'Pornhub Shorties', 'https://www.pornhub.com',
+      '/shorties/', 'exclusive',
+      browsePath: '/shorties/'),
   AdultSite('reddit', 'Reddit', 'https://www.reddit.com',
       '/search/?q={q}&type=link', 'exclusive',
       browsePath: '/r/nsfw/'),
@@ -288,11 +347,15 @@ const List<AdultSite> wetreelSites = <AdultSite>[
 /// surface hidden, code kept in old app) so it is not listed here.
 const List<AdultSite> hentaiSites = <AdultSite>[
   AdultSite('hanime', 'Hanime', 'https://hanime.tv',
-      '/search?query={q}&order=created_at_desc', 'hentai',
-      browsePath: '/search?order=created_at_desc'),
+      '/search?q={q}&order=created_at_desc', 'hentai',
+      browsePath: '/search?order=created_at_desc',
+      pagePath: '/search?q={q}&order=created_at_desc&page={n}',
+      browsePagePath: '/search?order=created_at_desc&page={n}'),
   AdultSite('hentaihaven', 'HentaiHaven', 'https://hentaihaven.xxx',
       '/search/?q={q}', 'hentai',
-      browsePath: '/watch/'),
+      browsePath: '/watch/',
+      pagePath: '/search/?q={q}&page={n}',
+      browsePagePath: '/watch/page/{n}/'),
 ];
 
 List<AdultSite> get allAdultSites => <AdultSite>[
@@ -1738,9 +1801,15 @@ class LiveSiteResult {
 }
 
 /// One site: main domain first; backup domains ONLY on fail/blocked/empty.
-Future<LiveSiteResult> liveSearchSite(AdultSite site, String query) async {
+Future<LiveSiteResult> liveSearchSite(AdultSite site, String query,
+    {int page = 1}) async {
   final String code = normalizeCode(query);
-  AdultFetchResult r = await adultGet(site.searchUrl(query));
+  // Page 2+ only where old TB_SITES had a pg pattern; a site without
+  // one returns empty (never refetch page 1 as fake page 2).
+  if (page > 1 && site.pagePath.isEmpty) {
+    return LiveSiteResult(site, <JavItem>[], false, false);
+  }
+  AdultFetchResult r = await adultGet(site.searchUrl(query, page: page));
   // A search that redirected to the site/language home did not
   // search: its homepage cards are not results for this query.
   bool landedHome(String url) {
@@ -1759,7 +1828,9 @@ Future<LiveSiteResult> liveSearchSite(AdultSite site, String query) async {
   // Verify only when NO domain was reachable: main blocked + backup
   // reachable-but-empty used to keep showing Verify forever.
   bool reachable = r.ok && !r.blocked;
-  if (items.isEmpty) {
+  // Backup domains are page-1 only (old FB block: listing/page>1
+  // patterns were never verified on the fallback domains).
+  if (items.isEmpty && page <= 1) {
     for (final List<String> b in site.backups) {
       if (b.length < 2) continue;
       final String url = b[0] + fillPath(b[1], query);
@@ -1787,12 +1858,13 @@ Future<LiveSiteResult> liveSearchSite(AdultSite site, String query) async {
 /// Where/Source can grow progressively. Returns every site result.
 Future<List<LiveSiteResult>> liveSearchJav(String query,
     {Set<String>? enabled,
+    int page = 1,
     void Function(LiveSiteResult)? onSite}) async {
   final List<AdultSite> sites = javSites
       .where((AdultSite s) => enabled == null || enabled.contains(s.id))
       .toList();
   final List<Future<LiveSiteResult>> jobs = sites.map((AdultSite s) async {
-    final LiveSiteResult r = await liveSearchSite(s, query);
+    final LiveSiteResult r = await liveSearchSite(s, query, page: page);
     if (onSite != null) onSite(r);
     return r;
   }).toList();
@@ -1804,16 +1876,23 @@ Future<List<LiveSiteResult>> liveSearchJav(String query,
 Future<List<JavItem>> westernSearch(String query,
     {Set<String>? enabled,
     bool keepTrailers = false,
+    int page = 1,
     void Function(AdultSite)? onVerify}) async {
   final List<AdultSite> sites = westernSites
       .where((AdultSite s) => enabled == null || enabled.contains(s.id))
       .toList();
+  final bool xmOn = enabled == null || enabled.contains('xmovies');
   final List<List<JavItem>> all = await Future.wait(
       sites.map((AdultSite s) async {
-    final LiveSiteResult r = await liveSearchSite(s, query);
+    // xMovies catalogue rows (3677, proven embeds) ride in the
+    // xMovies slot ahead of its live cards; live dup urls dedupe out.
+    final Future<List<JavItem>> xm = s.id == 'xmovies' && xmOn
+        ? xmSearch(query, page: page)
+        : Future<List<JavItem>>.value(<JavItem>[]);
+    final LiveSiteResult r = await liveSearchSite(s, query, page: page);
     // Blocked western sites surface Verify like JAV, never vanish.
-    if (r.verify && onVerify != null) onVerify(s);
-    return r.items;
+    if (r.verify && onVerify != null && page <= 1) onVerify(s);
+    return <JavItem>[...await xm, ...r.items];
   }));
   final List<JavItem> out = <JavItem>[];
   final Set<String> seenUrl = <String>{};
@@ -1836,7 +1915,9 @@ Future<List<JavItem>> westernSearch(String query,
 /// Studio search rule: adult-tag sites only (FullPorn > xMovies > other
 /// adult), JAV-tag sites excluded. Source thumbnail only (parseListing).
 Future<List<JavItem>> studioSearch(String studio,
-    {Set<String>? enabled}) async {
+    {Set<String>? enabled,
+    int page = 1,
+    void Function(AdultSite)? onVerify}) async {
   const List<String> order = <String>[
     'fullporn',
     'xmovies',
@@ -1853,11 +1934,24 @@ Future<List<JavItem>> studioSearch(String studio,
         westernSites.firstWhere((AdultSite s) => s.id == id)
   ];
   final List<LiveSiteResult> results = await Future.wait(
-      sites.map((AdultSite s) => liveSearchSite(s, studio)));
+      sites.map((AdultSite s) => liveSearchSite(s, studio, page: page)));
+  for (final LiveSiteResult r in results) {
+    if (r.verify && onVerify != null && page <= 1) onVerify(r.site);
+  }
+  // xMovies catalogue in its rule slot (FullPorn > xMovies > others):
+  // studio-exact rows first inside xmSearch, proven embed servers.
+  final List<JavItem> xm = (enabled == null || enabled.contains('xmovies'))
+      ? await xmSearch(studio, page: page)
+      : <JavItem>[];
   final Set<String> seenUrl = <String>{};
   final List<JavItem> all = <JavItem>[
-    for (final LiveSiteResult r in results)
-      for (final JavItem it in r.items)
+    for (int i = 0; i < results.length; i++) ...<JavItem>[
+      if (results[i].site.id == 'xmovies') ...xm,
+      ...results[i].items,
+    ],
+  ];
+  final List<JavItem> filtered = <JavItem>[
+    for (final JavItem it in all)
         if (seenUrl.add(it.url) &&
             cleanListingTitle(it.title, siteName: it.siteName)
                 .isNotEmpty &&
@@ -1879,21 +1973,187 @@ Future<List<JavItem>> studioSearch(String studio,
     return hit * 2 >= tokens.length;
   }
 
-  final List<JavItem> matched = all.where(matches).toList();
-  return matched.isNotEmpty ? matched : all;
+  final List<JavItem> matched = filtered.where(matches).toList();
+  return matched.isNotEmpty ? matched : filtered;
+}
+
+/// Adult Web Series search: ZMaal / Aagmaal / IsitMaal actually
+/// fetched (old TB_SITES ow:1), parallel, Verify surfaced, page 2+
+/// via each site's old pg pattern. Browse goes through
+/// genericAdultList with webSeriesSites (GenericAdultScreen).
+Future<List<JavItem>> webSeriesSearch(String query,
+    {Set<String>? enabled,
+    int page = 1,
+    void Function(AdultSite)? onVerify}) async {
+  final List<AdultSite> sites = webSeriesSites
+      .where((AdultSite s) => enabled == null || enabled.contains(s.id))
+      .toList();
+  final List<List<JavItem>> all = await Future.wait(
+      sites.map((AdultSite s) async {
+    if (query.trim().isEmpty) {
+      return genericAdultList(s, '',
+          page: page, onVerify: page <= 1 ? onVerify : null);
+    }
+    final LiveSiteResult r = await liveSearchSite(s, query, page: page);
+    if (r.verify && onVerify != null && page <= 1) onVerify(s);
+    return r.items;
+  }));
+  final Set<String> seen = <String>{};
+  return <JavItem>[
+    for (final List<JavItem> l in all)
+      for (final JavItem it in l)
+        if (seen.add(it.url)) it,
+  ];
+}
+
+// ----------------------------------------------------- xMovies catalogue
+// Old xmLoad/xmCard/xmSearch: sitecat.js window.XMOVIES_B85 =
+// B85+gzip JSON {v:[[slug,title,studio,cat,posterPath,embeds,date]],
+// l:{studio logos}} — 3677 rows verified by decoding the asset.
+// Embeds are proven servers (dood/mixdrop/... ranked old xm order);
+// the title page stays the card url for Where-to-watch.
+const Map<String, List<String>> _xmEmbed = <String, List<String>>{
+  'turbo': <String>['https://turbovidhls.com/t/', 'TurboVid'],
+  'vidhide': <String>['https://morencius.com/v/', 'VidHide'],
+  'filemoon': <String>['https://filemoon.sx/e/', 'FileMoon'],
+  'streamup': <String>['https://strmup.cc/', 'StreamUp'],
+  'vidara': <String>['https://vidara.to/e/', 'Vidara'],
+  'luluvid': <String>['https://luluvid.com/e/', 'LuluVid'],
+  'firestream': <String>['https://firestream.to/e/', 'FireStream'],
+  'vidstream': <String>['https://listeamed.net/e/', 'Vidstream'],
+  'mixdrop': <String>['https://m1xdrop.bz/e/', 'Mixdrop'],
+  'streamtape': <String>['https://streamtape.com/e/', 'Streamtape'],
+  'dood': <String>['https://myvidplay.com/e/', 'Doodstream'],
+};
+const Map<String, int> _xmRank = <String, int>{
+  'dood': 0, 'mixdrop': 1, 'streamtape': 2, 'filemoon': 3,
+  'vidhide': 4, 'vidara': 5, 'luluvid': 6, 'firestream': 7,
+  'vidstream': 8, 'streamup': 9, 'turbo': 10,
+};
+
+List<dynamic> _parseXmAsset(String js) {
+  try {
+    final String enc = _extractB85(js, 'XMOVIES_B85');
+    if (enc.isEmpty) return <dynamic>[];
+    final List<int> raw = GZipCodec().decode(b85Decode(enc));
+    final dynamic data = jsonDecode(utf8.decode(raw));
+    if (data is Map && data['v'] is List) return data['v'] as List<dynamic>;
+  } catch (e) {
+    debugPrint('xmovies catalogue parse failed: $e');
+  }
+  return <dynamic>[];
+}
+
+class XmCatalogue {
+  XmCatalogue._();
+  static final XmCatalogue instance = XmCatalogue._();
+  List<List<dynamic>> rows = <List<dynamic>>[];
+  bool loaded = false;
+  Future<void>? _future;
+
+  Future<void> load() {
+    if (loaded) return Future<void>.value();
+    return _future ??= () async {
+      try {
+        final String js = await rootBundle.loadString('sitecat.js');
+        final List<dynamic> parsed = await compute(_parseXmAsset, js);
+        rows = parsed.whereType<List<dynamic>>().toList();
+        loaded = rows.isNotEmpty;
+      } catch (e) {
+        debugPrint('xmovies catalogue load failed: $e');
+      } finally {
+        _future = null;
+      }
+    }();
+  }
+}
+
+String _xmNorm(String v) =>
+    v.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
+
+/// Old xmSearch: every query word must hit title+studio+slug+cat;
+/// studio-exact first, then title-contains, then date desc; 30/page.
+Future<List<JavItem>> xmSearch(String query, {int page = 1}) async {
+  final List<String> words =
+      _xmNorm(query).split(' ').where((String w) => w.isNotEmpty).toList();
+  if (words.isEmpty || page < 1) return <JavItem>[];
+  await XmCatalogue.instance.load();
+  final String want = _xmNorm(query);
+  final List<(int, List<dynamic>)> hits = <(int, List<dynamic>)>[];
+  for (final List<dynamic> r in XmCatalogue.instance.rows) {
+    if (r.length < 6) continue;
+    final String hay = _xmNorm(
+        '${_str(r[1])} ${_str(r[2])} ${_str(r[0]).replaceAll('-', ' ')} '
+        '${_str(r[3])}');
+    if (!words.every(hay.contains)) continue;
+    final int rank = _xmNorm(_str(r[2])) == want
+        ? 0
+        : _xmNorm(_str(r[1])).contains(want)
+            ? 1
+            : 2;
+    hits.add((rank, r));
+  }
+  hits.sort(((int, List<dynamic>) a, (int, List<dynamic>) b) {
+    final int c = a.$1.compareTo(b.$1);
+    if (c != 0) return c;
+    final String da = a.$2.length > 6 ? _str(a.$2[6]) : '';
+    final String db = b.$2.length > 6 ? _str(b.$2[6]) : '';
+    return db.compareTo(da);
+  });
+  final List<JavItem> out = <JavItem>[];
+  for (final (int, List<dynamic>) h
+      in hits.skip(30 * (page - 1)).take(30)) {
+    final List<dynamic> r = h.$2;
+    final String slug = _str(r[0]).trim();
+    if (slug.isEmpty) continue;
+    final String title =
+        _str(r[1]).replaceFirst(RegExp(r'^\[[^\]]*\]\s*'), '').trim();
+    final List<(int, JavSource)> srcs = <(int, JavSource)>[];
+    for (final String part in _str(r[5]).split(';')) {
+      final int i = part.indexOf(':');
+      if (i <= 0) continue;
+      final List<String>? emb = _xmEmbed[part.substring(0, i)];
+      if (emb == null) continue;
+      srcs.add((_xmRank[part.substring(0, i)] ?? 7,
+          JavSource('xmovies', emb[0] + part.substring(i + 1), 2)));
+    }
+    srcs.sort(((int, JavSource) a, (int, JavSource) b) =>
+        a.$1.compareTo(b.$1));
+    out.add(JavItem(
+      code: '',
+      site: 'xmovies',
+      title: title.isEmpty ? _str(r[1]) : title,
+      poster: _str(r[4]).isEmpty
+          ? ''
+          : 'https://cdn.sanity.io/images/otsg02vl/xporn/${_str(r[4])}',
+      url: 'https://xmovies.site/$slug',
+      siteName: 'xMovies',
+      sources: srcs.isEmpty
+          ? <JavSource>[JavSource('xmovies', 'https://xmovies.site/$slug', 0)]
+          : srcs.map(((int, JavSource) e) => e.$2).toList(),
+    ));
+  }
+  return out;
 }
 
 /// Exclusive / Wetreel / Reddit / hentai browse-or-search list.
 Future<List<JavItem>> genericAdultList(AdultSite site, String query,
-    {void Function(AdultSite)? onVerify}) async {
+    {void Function(AdultSite)? onVerify, int page = 1}) async {
+  // Page 2+ only with an old pg/jls pattern for that mode.
+  if (page > 1 &&
+      (query.trim().isEmpty
+          ? site.browsePagePath.isEmpty
+          : site.pagePath.isEmpty)) {
+    return <JavItem>[];
+  }
   final String url = query.trim().isEmpty
-      ? site.browseUrl()
-      : site.searchUrl(query);
+      ? site.browseUrl(page: page)
+      : site.searchUrl(query, page: page);
   AdultFetchResult r = await adultGet(url);
   List<JavItem> items =
       r.ok ? parseListing(r.body, site, r.url, limit: 80) : <JavItem>[];
   bool reachable = r.ok && !r.blocked;
-  if (items.isEmpty) {
+  if (items.isEmpty && page <= 1) {
     for (final List<String> b in site.backups) {
       if (b.length < 2) continue;
       final String bu = query.trim().isEmpty
@@ -1906,7 +2166,9 @@ Future<List<JavItem>> genericAdultList(AdultSite site, String query,
       if (items.isNotEmpty) break;
     }
   }
-  if (items.isEmpty && !reachable && onVerify != null) onVerify(site);
+  if (items.isEmpty && !reachable && onVerify != null && page <= 1) {
+    onVerify(site);
+  }
   return items;
 }
 
@@ -1986,6 +2248,13 @@ Future<List<AdultServer>> _resolveServersPage(
   if (!r.ok) return out;
   final String html = _unescape(r.body);
   final Set<String> seen = <String>{};
+
+  // Site server parsers first (old jvmParse/javServers): these rows
+  // are the site's own named servers, ranked old order, ahead of the
+  // generic stream/embed scrape below.
+  if (javSites.any((AdultSite s) => s.id == source.site)) {
+    _siteServers(source, html, seen, out);
+  }
 
   // JSON quality ladders first: {"quality":"1080p","url":"..."} etc.
   final RegExp ladder = RegExp(
@@ -2083,9 +2352,256 @@ Future<List<AdultServer>> _resolveServersPage(
     final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
     final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
     if (sa != sb) return sb.compareTo(sa);
+    if (a.rank != b.rank) return a.rank.compareTo(b.rank);
     return b.quality.compareTo(a.quality);
   });
   return out.take(24).toList();
+}
+
+/// Old JVM_HOST_RX: known server/embed hosts only — a base64 blob or
+/// button pointing anywhere else is not seated as a server row.
+final RegExp _serverHostRe = RegExp(
+    r'(^|\.)(javhdz\.today|sexjavhd\.online|cloudwish\.[a-z]+|mycloudz\.cc|'
+    r'playmogo\.com|streamtape\.[a-z]+|streambeast\.upn\.one|'
+    r'lulustream\.[a-z]+|videplay\.us|api\.videplay\.us|supremejav\.com|'
+    r'evsishere\.xyz|vidhide[a-z]*\.[a-z]+|earnvid[a-z]*\.[a-z]+|'
+    r'morencius\.com|streamwish\.[a-z]+|dood[a-z]*\.[a-z]+|dooood\.[a-z]+|'
+    r'myvidplay\.com|ds2play\.[a-z]+|voe\.[a-z]+|f4s[a-z0-9-]*\.[a-z]+|'
+    r'f4jav\.xyz|vidara\.to|playmate\.to|mxdrop\.to|streamhgjav\.xyz|'
+    r'turbocloud\.[a-z]+|surrit\.[a-z]+|mostplayer\.com|dooplayer\.com|'
+    r'javplayers\.com|filemoon\.[a-z]+|mixdrop\.[a-z]+|m1xdrop\.bz|'
+    r'mixdroop\.[a-z]+|listeamed\.net|strmup\.cc|turbovidhls\.com|'
+    r'emturbovid\.[a-z]+|emturbovip\.com|fc2stream\.tv|savedvids\.com|'
+    r'vide0\.net|streamhihi\.com|javclan\.com|javship\.tv|maxstream\.org|'
+    r'vidcloudz\.[a-z]+|vsembed\.[a-z]+|findjav\.com|missav\.guide|'
+    r'javside\.[a-z]+|vidmoly\.[a-z]+|abyss\.[a-z]+|zumivids\.com)$',
+    caseSensitive: false);
+
+String _hostOf(String url) {
+  try {
+    return Uri.parse(url).host.toLowerCase().replaceFirst('www.', '');
+  } catch (e) {
+    return '';
+  }
+}
+
+/// Old jvmLabel: named server from element text, else host mapping.
+String _jvmLabel(String url, String text) {
+  final String up = _stripTags(text).toUpperCase();
+  const List<String> known = <String>[
+    'MYFAST', 'DDSERVER', 'STSERVER', 'SLSERVER', 'MAXSERVER', 'VIDHIDE',
+    'STREAMWISH', 'STREAMBEAST', 'STREAMTAPE', 'PLAYMOGO', 'MYSERVER',
+    'TOPSERVER', 'BPSERVER', 'LIMECLOUD', 'MANGOCLOUD', 'MYCLOUDZ',
+    'LULUSTREAM', 'CLOUDWISH', 'DOOD', 'F4SCOM', 'VIDARA', 'FILEMOON',
+    'MIXDROP', 'MAXSTREAM', 'EVS', 'VAS', 'VOE', 'LUC', 'FST', 'TV', 'ST',
+  ];
+  for (final String k in known) {
+    if (RegExp('(^|[^A-Z])$k([^A-Z]|\$)').hasMatch(up)) return k;
+  }
+  final String h = _hostOf(url);
+  if (h.contains('javhdz')) {
+    final RegExpMatch? m =
+        RegExp(r'embed_server(\d+)\.php', caseSensitive: false)
+            .firstMatch(url);
+    return m == null ? 'MYFAST' : 'SERVER ${m.group(1)}';
+  }
+  if (h.contains('cloudwish') || h.contains('streamwish')) {
+    return 'STREAMWISH';
+  }
+  if (h.contains('mycloudz') || h.contains('vidhide') ||
+      h.contains('earnvid') || h.contains('morencius')) {
+    return 'VIDHIDE';
+  }
+  if (h.contains('playmogo')) return 'PLAYMOGO';
+  if (h.contains('streamtape')) return 'STREAMTAPE';
+  if (h.contains('streambeast')) return 'STREAMBEAST';
+  if (h.contains('lulustream')) return 'LULUSTREAM';
+  if (h.contains('f4s') || h.contains('f4jav')) return 'F4SCOM';
+  if (h.contains('vidara')) return 'VIDARA';
+  if (h.contains('dood') || h.contains('myvidplay') ||
+      h.contains('ds2play')) {
+    return 'DOOD';
+  }
+  if (h.contains('filemoon')) return 'FILEMOON';
+  if (h.contains('mixdrop') || h.contains('m1xdrop') ||
+      h.contains('mxdrop')) {
+    return 'MIXDROP';
+  }
+  if (h.contains('maxstream')) return 'MAXSTREAM';
+  if (h.contains('turbovid') || h.contains('emturbo')) return 'TV';
+  if (h.contains('fc2stream')) return 'FST';
+  if (h.contains('evsishere')) return 'EVS';
+  if (h.contains('supremejav')) return 'SUPJAV';
+  if (h.startsWith('voe.')) return 'VOE';
+  final String t = _stripTags(text).trim();
+  return t.isNotEmpty && t.length <= 24 ? t.toUpperCase() : 'SERVER';
+}
+
+int _jvmRank(String label) {
+  const Map<String, int> dr = <String, int>{
+    'EVS': 0, 'VAS': 1, 'LUC': 2, 'ST': 3, 'STREAMTAPE': 3, 'VOE': 4,
+    'FST': 5, 'TV': 6, 'MYFAST': 7, 'VIDHIDE': 8, 'STREAMWISH': 9,
+    'DOOD': 10, 'FILEMOON': 11, 'MIXDROP': 12, 'VIDARA': 13,
+  };
+  return dr[label] ?? 20;
+}
+
+/// Old jvmParse + javServers, ported: SupJav btn-server data-link
+/// (hex reversed into lk1.supremejav.com/supjav.php?c=), JavSeen/
+/// JavHD/BestJavPorn button_choice_server data-embeds/data-embed
+/// base64, generic data-embeds anywhere, known-host button/iframe
+/// links. javhdz.today rows carry the title page as Referer (old
+/// rule: javhdz links need site Referer/iframe).
+void _siteServers(JavSource source, String html, Set<String> seen,
+    List<AdultServer> out) {
+  void add(String raw, String text) {
+    String u = raw.replaceAll('&amp;', '&').trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    if (u.startsWith('/')) u = _abs(source.url, u);
+    if (!u.startsWith('http://') && !u.startsWith('https://')) return;
+    if (!_serverHostRe.hasMatch(_hostOf(u))) return;
+    if (!seen.add(u)) return;
+    final String label = _jvmLabel(u, text);
+    final bool stream = u.contains('.m3u8') || u.contains('.mp4');
+    out.add(AdultServer(
+      site: source.site,
+      pageUrl: source.url,
+      name: label,
+      streamUrl: stream ? u : '',
+      embedUrl: stream ? '' : u,
+      quality: _qualityOf(u),
+      uncensored: source.uncensored,
+      rank: _jvmRank(label),
+      // javhdz.today refuses without the JavHD/JavSeen page Referer.
+      referer: _hostOf(u).contains('javhdz') ? source.url : '',
+    ));
+  }
+
+  // SupJav: btn-server data-link hex, reversed (old javServers).
+  if (source.site == 'supjav' || _hostOf(source.url).contains('supjav')) {
+    final RegExp btn = RegExp(
+        r'''<[^>]*class=["'][^"']*btn-server[^"']*["'][^>]*>''',
+        caseSensitive: false);
+    for (final RegExpMatch m in btn.allMatches(html)) {
+      final String tag = m.group(0) ?? '';
+      final String? dl =
+          RegExp(r'''data-link=["']([0-9a-fA-F]{16,})["']''')
+              .firstMatch(tag)
+              ?.group(1);
+      if (dl == null) continue;
+      String tail = html.substring(
+          m.end, (m.end + 300).clamp(0, html.length));
+      final int cut = tail.indexOf(RegExp(r'btn-server|</a>|</button>',
+          caseSensitive: false));
+      if (cut >= 0) tail = tail.substring(0, cut);
+      final String labelText =
+          '${RegExp(r'''(?:title|aria-label)=["']([^"']*)["']''', caseSensitive: false).firstMatch(tag)?.group(1) ?? ''} $tail';
+      final List<String> words = labelText
+          .toUpperCase()
+          .split(RegExp(r'[^A-Z]+'))
+          .where((String w) => w.isNotEmpty)
+          .toList();
+      if (words.isEmpty) continue;
+      const Map<String, int> dr = <String, int>{
+        'EVS': 0, 'VAS': 1, 'LUC': 2, 'ST': 3, 'VOE': 4, 'FST': 5, 'TV': 6,
+      };
+      String lab = words.firstWhere(
+          (String w) =>
+              dr.containsKey(w) ||
+              w == 'RG' ||
+              w == 'SUBY' ||
+              w == 'KS' ||
+              w.startsWith('DOWNLOAD') ||
+              w.startsWith('STREAMTAPE') ||
+              w.startsWith('KEEP'),
+          orElse: () => words.first);
+      if (lab == 'RG' || lab == 'SUBY' || lab == 'KS' ||
+          lab.startsWith('DOWNLOAD') || lab.startsWith('KEEP')) {
+        continue;
+      }
+      if (lab.startsWith('STREAMTAPE') || lab == 'STAPE') lab = 'ST';
+      final String rev = dl.split('').reversed.join();
+      add('https://lk1.supremejav.com/supjav.php?c=$rev', lab);
+    }
+  }
+
+  // button_choice_server data-embeds (base64 JSON) / data-embed
+  // (base64 url): JavSeen / JavHD / BestJavPorn.
+  void addB64(String b64, String text) {
+    try {
+      final String dec = utf8.decode(base64Decode(b64));
+      if (dec.trimLeft().startsWith('[')) {
+        final dynamic arr = jsonDecode(dec);
+        if (arr is List) {
+          for (final dynamic e in arr) {
+            add(e is Map ? '${e['url'] ?? ''}' : '$e', text);
+          }
+          return;
+        }
+      }
+      add(dec.trim(), text);
+    } catch (e) {
+      // Not valid base64/JSON: no row, never a guessed server.
+    }
+  }
+
+  for (final RegExpMatch m in RegExp(
+          r'<button[^>]*button_choice_server[^>]*>[\s\S]*?</button>',
+          caseSensitive: false)
+      .allMatches(html)) {
+    final String tag = m.group(0) ?? '';
+    final String name =
+        RegExp(r'''data-name=["']([^"']+)["']''', caseSensitive: false)
+                .firstMatch(tag)
+                ?.group(1) ??
+            '';
+    final String text = '$name $tag';
+    final String? de =
+        RegExp(r'''data-embeds\s*=\s*["']([A-Za-z0-9+/=]{20,})["']''',
+                caseSensitive: false)
+            .firstMatch(tag)
+            ?.group(1);
+    final String? d1 =
+        RegExp(r'''data-embed\s*=\s*["']([A-Za-z0-9+/=]{20,})["']''',
+                caseSensitive: false)
+            .firstMatch(tag)
+            ?.group(1);
+    if (de != null) {
+      addB64(de, text);
+    } else if (d1 != null) {
+      addB64(d1, text);
+    }
+    for (final RegExpMatch u
+        in RegExp(r'''https?://[^"'\s<>]+''').allMatches(tag)) {
+      add(u.group(0) ?? '', text);
+    }
+  }
+  // Generic data-embeds/data-embed anywhere (BestJavPorn etc.).
+  for (final RegExpMatch m in RegExp(
+          r'''data-embeds\s*=\s*["']([A-Za-z0-9+/=]{20,})["']''',
+          caseSensitive: false)
+      .allMatches(html)) {
+    addB64(m.group(1) ?? '', '');
+  }
+  for (final RegExpMatch m in RegExp(
+          r'''data-embed\s*=\s*["']([A-Za-z0-9+/=]{20,})["']''',
+          caseSensitive: false)
+      .allMatches(html)) {
+    addB64(m.group(1) ?? '', '');
+  }
+  // Known-host anchors/buttons/iframes with element text as label.
+  for (final RegExpMatch m in RegExp(
+          r'''<(?:a|button|div|span|li)[^>]*(?:href|data-src|data-url|data-link-url|data-video|data-server|data-link|data-embed-url|data-player|data-fl-source|data-id-url)\s*=\s*["']([^"']+)["'][^>]*>([\s\S]{0,300}?)</(?:a|button|div|span|li)>''',
+          caseSensitive: false)
+      .allMatches(html)) {
+    add(m.group(1) ?? '', m.group(2) ?? '');
+  }
+  for (final RegExpMatch m in RegExp(
+          r'''<iframe[^>]+(?:src|data-src|data-lazy-src)\s*=\s*["']([^"'\s<>]+)["'][^>]*>''',
+          caseSensitive: false)
+      .allMatches(html)) {
+    add(m.group(1) ?? '', '');
+  }
 }
 
 /// Probe a stream URL. Green (2) ONLY when the stream itself answers:
@@ -2107,7 +2623,8 @@ Future<int> probeStream(AdultServer server) async {
               const Duration(seconds: 8),
             );
     req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-2047');
-    req.headers.set(HttpHeaders.refererHeader, server.pageUrl);
+    req.headers.set(HttpHeaders.refererHeader,
+        server.referer.isNotEmpty ? server.referer : server.pageUrl);
     final HttpClientResponse res =
         await req.close().timeout(const Duration(seconds: 8));
     final int code = res.statusCode;
@@ -2223,6 +2740,7 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
     final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
     final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
     if (sa != sb) return sb.compareTo(sa);
+    if (a.rank != b.rank) return a.rank.compareTo(b.rank);
     return b.quality.compareTo(a.quality);
   });
   return all;
@@ -2967,7 +3485,7 @@ class ReelItem {
   final String poster;
   final String streamUrl;
   final String pageUrl;
-  final String source; // RedGIF | Reddit
+  final String source; // RedGIF | Reddit | TikPorn | Shorties
   final String creator;
 }
 
@@ -3132,6 +3650,267 @@ Future<List<ReelItem>> fetchRedditReels(
     lastReelFetchError = tr('Could not read Reddit reply');
     return <ReelItem>[];
   }
+}
+
+// ------------------------------------------------- TikPorn / Shorties
+// Old wrTik*/wrShorties*: TikPorn home __NEXT_DATA__
+// props.pageProps.videos.data (+initialRelatedVideos), titles from
+// anchor title= / ld+json VideoObject; page 2+ walks seed video
+// pages collected from home hrefs (old WR.tkSeeds). Pornhub
+// Shorties: JSON_SHORTIES balanced array, hls mediaDefinitions,
+// seed vkeys + queue of seen vkeys for page 2+ (old WR.shQ).
+final List<String> _tikSeeds = <String>[];
+final Set<String> _tikSeedSeen = <String>{};
+final List<String> _shQueue = <String>[];
+final Set<String> _shFetched = <String>{};
+const List<String> _shSeeds = <String>['6a00b5fb227ce', '6a63cf69e8cd1'];
+
+String _tikPoster(String id) {
+  final String d = id.replaceAll(RegExp(r'\D'), '');
+  return d.length <= 3
+      ? ''
+      : 'https://image-cdn.tik.porn/video/${d.substring(0, d.length - 3)}/$d/poster.jpg';
+}
+
+Map<String, String> _tikCaps(String html) {
+  final Map<String, String> caps = <String, String>{};
+  for (final RegExpMatch m in RegExp(
+          r'<a[^>]+href="/video/(\d+)"[^>]+title="([^"]*)"')
+      .allMatches(html)) {
+    caps[m.group(1)!] = _unescape(m.group(2) ?? '');
+  }
+  return caps;
+}
+
+ReelItem? _tikReel(dynamic e, Map<String, String> caps) {
+  if (e is! Map) return null;
+  final dynamic src = e['source'];
+  if (src is! Map || '${src['src'] ?? ''}'.isEmpty) return null;
+  final String id = '${e['id'] ?? ''}';
+  if (id.isEmpty) return null;
+  final String stream = '${src['src']}';
+  if (!stream.startsWith('https://')) return null;
+  dynamic creator;
+  if (e['creator'] is List && (e['creator'] as List).isNotEmpty) {
+    creator = (e['creator'] as List).first;
+  } else if (e['pornstars'] is List &&
+      (e['pornstars'] as List).isNotEmpty) {
+    creator = (e['pornstars'] as List).first;
+  } else {
+    creator = e['user'];
+  }
+  final String poster = '${e['poster'] ?? ''}';
+  return ReelItem(
+    id: 'tk:$id',
+    title: caps[id] ?? '',
+    poster: poster.startsWith('https://') ? poster : _tikPoster(id),
+    streamUrl: stream,
+    pageUrl: 'https://tik.porn/video/$id',
+    source: 'TikPorn',
+    creator: creator is Map ? '${creator['name'] ?? ''}' : '',
+  );
+}
+
+List<ReelItem> _tikParse(String html) {
+  final RegExpMatch? m = RegExp(
+          r'<script id="__NEXT_DATA__" type="application/json">([\s\S]*?)</script>')
+      .firstMatch(html);
+  if (m == null) return <ReelItem>[];
+  try {
+    final dynamic j = jsonDecode(m.group(1)!);
+    final dynamic pp =
+        j is Map && j['props'] is Map ? j['props']['pageProps'] : null;
+    if (pp is! Map) return <ReelItem>[];
+    final Map<String, String> caps = _tikCaps(html);
+    final Set<String> seen = <String>{};
+    final List<ReelItem> out = <ReelItem>[];
+    for (final String key in <String>['videos', 'initialRelatedVideos']) {
+      final dynamic holder = pp[key];
+      final List<dynamic> data =
+          holder is Map && holder['data'] is List
+              ? holder['data'] as List<dynamic>
+              : <dynamic>[];
+      for (final dynamic e in data) {
+        final ReelItem? r = _tikReel(e, caps);
+        if (r != null && seen.add(r.id)) out.add(r);
+      }
+    }
+    // Seed ids for page 2+ (old tkSeeds, cap 40).
+    for (final RegExpMatch a
+        in RegExp(r'href="/video/(\d+)"').allMatches(html)) {
+      final String id = a.group(1)!;
+      if (_tikSeedSeen.add(id) && _tikSeeds.length < 40) {
+        _tikSeeds.add(id);
+      }
+    }
+    return out;
+  } catch (e) {
+    debugPrint('tikporn parse failed: $e');
+    return <ReelItem>[];
+  }
+}
+
+Future<List<ReelItem>> fetchTikPornReels(
+    {String query = '', int page = 1}) async {
+  if (query.trim().isNotEmpty) {
+    final AdultFetchResult r = await adultGet(
+        'https://tik.porn/?s=${Uri.encodeComponent(query.trim())}',
+        timeoutSec: 15,
+        referer: 'https://tik.porn/');
+    if (!r.ok) {
+      lastReelFetchError = 'TikPorn HTTP ${r.status}';
+      return <ReelItem>[];
+    }
+    final List<ReelItem> out = _tikParse(r.body);
+    lastReelFetchError = out.isEmpty ? 'TikPorn: no playable reels' : '';
+    return out;
+  }
+  if (page <= 1) {
+    final AdultFetchResult r = await adultGet('https://tik.porn/',
+        timeoutSec: 15, referer: 'https://tik.porn/');
+    if (!r.ok) {
+      lastReelFetchError = 'TikPorn HTTP ${r.status}';
+      return <ReelItem>[];
+    }
+    final List<ReelItem> out = _tikParse(r.body);
+    lastReelFetchError = out.isEmpty ? 'TikPorn: no playable reels' : '';
+    return out;
+  }
+  // Page 2+: seed video pages (related reels ride along in parse).
+  final List<String> seeds = <String>[];
+  while (seeds.length < 4 && _tikSeeds.isNotEmpty) {
+    seeds.add(_tikSeeds.removeAt(0));
+  }
+  if (seeds.isEmpty) return <ReelItem>[];
+  final List<List<ReelItem>> all = await Future.wait(seeds.map(
+      (String id) async {
+    final AdultFetchResult r = await adultGet('https://tik.porn/video/$id',
+        timeoutSec: 15, referer: 'https://tik.porn/');
+    return r.ok ? _tikParse(r.body) : <ReelItem>[];
+  }));
+  final Set<String> seen = <String>{};
+  return <ReelItem>[
+    for (final List<ReelItem> l in all)
+      for (final ReelItem r in l)
+        if (seen.add(r.id)) r,
+  ];
+}
+
+String? _balancedJsonArray(String html, String marker) {
+  final int at = html.indexOf(marker);
+  if (at < 0) return null;
+  final int start = html.indexOf('[', at);
+  if (start < 0) return null;
+  int depth = 0;
+  bool inStr = false;
+  bool esc = false;
+  for (int i = start; i < html.length; i++) {
+    final String c = html[i];
+    if (inStr) {
+      if (esc) {
+        esc = false;
+      } else if (c == '\\') {
+        esc = true;
+      } else if (c == '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (c == '"') inStr = true;
+    if (c == '[') depth++;
+    if (c == ']' && --depth == 0) return html.substring(start, i + 1);
+  }
+  return null;
+}
+
+List<ReelItem> _shortiesParse(String html, Set<String> seen) {
+  final String? raw =
+      _balancedJsonArray(html, 'JSON_SHORTIES = insertAfterNthPosition([');
+  if (raw == null) return <ReelItem>[];
+  final List<ReelItem> out = <ReelItem>[];
+  try {
+    final dynamic arr = jsonDecode(raw);
+    if (arr is! List) return out;
+    for (final dynamic e in arr) {
+      if (e is! Map) continue;
+      final String vkey = '${e['vkey'] ?? ''}';
+      if (vkey.isEmpty || !seen.add(vkey)) continue;
+      if (!_shFetched.contains(vkey) &&
+          !_shQueue.contains(vkey) &&
+          _shQueue.length < 60) {
+        _shQueue.add(vkey);
+      }
+      final List<dynamic> defs = e['mediaDefinitions'] is List
+          ? (e['mediaDefinitions'] as List<dynamic>)
+              .where((dynamic d) =>
+                  d is Map &&
+                  d['format'] == 'hls' &&
+                  '${d['videoUrl'] ?? ''}'.startsWith('https://'))
+              .toList()
+          : <dynamic>[];
+      if (defs.isEmpty) continue;
+      dynamic pick = defs.firstWhere(
+          (dynamic d) => '${d['quality']}' == '720',
+          orElse: () => defs.firstWhere(
+              (dynamic d) => d['defaultQuality'] == true,
+              orElse: () => defs.first));
+      final String poster = '${e['imageUrl'] ?? ''}';
+      out.add(ReelItem(
+        id: 'sh:$vkey',
+        title: '${e['videoTitle'] ?? ''}',
+        poster: poster.startsWith('https://') ? poster : '',
+        streamUrl: '${pick['videoUrl']}',
+        pageUrl: '${e['shortieUrl'] ?? ''}'.startsWith('https://')
+            ? '${e['shortieUrl']}'
+            : 'https://www.pornhub.com/shorties/$vkey',
+        source: 'Shorties',
+        creator: '${e['name'] ?? ''}',
+      ));
+    }
+  } catch (e) {
+    debugPrint('shorties parse failed: $e');
+  }
+  return out;
+}
+
+Future<List<ReelItem>> fetchShortiesReels({int page = 1}) async {
+  final Set<String> seen = <String>{};
+  Future<List<ReelItem>> one(String url) async {
+    final AdultFetchResult r = await adultGet(url,
+        timeoutSec: 15, referer: 'https://www.pornhub.com/');
+    return r.ok ? _shortiesParse(r.body, seen) : <ReelItem>[];
+  }
+
+  List<String> urls;
+  if (page <= 1) {
+    urls = <String>[
+      'https://www.pornhub.com/shorties/',
+      for (final String v in _shSeeds)
+        'https://www.pornhub.com/shorties/$v',
+    ];
+    _shFetched.addAll(_shSeeds);
+  } else {
+    if (_shQueue.isEmpty) {
+      await one('https://www.pornhub.com/shorties/');
+    }
+    urls = <String>[];
+    while (urls.length < 2 && _shQueue.isNotEmpty) {
+      final String v = _shQueue.removeAt(0);
+      if (_shFetched.add(v)) {
+        urls.add('https://www.pornhub.com/shorties/$v');
+      }
+    }
+    if (urls.isEmpty) return <ReelItem>[];
+  }
+  final List<List<ReelItem>> all =
+      await Future.wait(urls.map(one));
+  final List<ReelItem> out = <ReelItem>[
+    for (final List<ReelItem> l in all) ...l,
+  ];
+  if (page <= 1) {
+    lastReelFetchError = out.isEmpty ? 'Shorties: no playable reels' : '';
+  }
+  return out;
 }
 
 // ------------------------------------------------------------ manga 95
