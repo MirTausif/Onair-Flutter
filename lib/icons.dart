@@ -666,3 +666,12 @@ class _IconPainter extends CustomPainter {
   bool shouldRepaint(_IconPainter old) =>
       old.color != color || old.filled != filled || old.path != path;
 }
+
+Path castIcon() => Path()
+  ..addOval(Rect.fromCircle(center: const Offset(9, 8), radius: 3.2))
+  ..moveTo(3.5, 19)
+  ..cubicTo(4.1, 15.7, 6.3, 14, 9, 14)
+  ..cubicTo(11.7, 14, 13.9, 15.7, 14.5, 19)
+  ..addOval(Rect.fromCircle(center: const Offset(17, 9), radius: 2.4))
+  ..moveTo(16, 14.2)
+  ..cubicTo(18.6, 14, 20.2, 15.3, 20.7, 18.5);

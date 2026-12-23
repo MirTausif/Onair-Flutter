@@ -6,6 +6,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'adult.dart' show AdultGate;
 import 'bridge.dart';
+import 'cast.dart';
 import 'community.dart';
 import 'gaming.dart';
 import 'home.dart';
@@ -15,7 +16,6 @@ import 'playlists.dart' show chooseGuest, onairAccentGradient, onairAccentInk;
 import 'settings.dart';
 import 'show.dart';
 import 'sports.dart';
-import 'youtube.dart';
 import 'theme.dart';
 
 /// First-launch login, like the old app: big Onair, Continue with
@@ -204,10 +204,12 @@ class Shell extends StatefulWidget {
   State<Shell> createState() => _ShellState();
 }
 
-/// Tab order (home.dart relies on these), matching the screenshots:
-/// 0 Home, 1 Live TV, 2 Show, 3 Sports, 4 Gaming Arena, 5 Settings
-/// (the 6 visible), then scroll for 6 YouTube, 7 Community,
-/// 8 Categories, 9 Adult, 10 Manga.
+/// Tab order (home.dart relies on these). Old app nav was Home,
+/// Live TV, Show, Sports, Gaming Arena, Settings — YouTube was
+/// never in the nav (Ruposh 2026-12-23, it opens from Home/
+/// Categories). 5 visible, then scroll: 0 Home, 1 Live TV, 2 Show,
+/// 3 Sports, 4 Gaming Arena, then 5 Settings, 6 Community,
+/// 7 Categories, 8 Cast, 9 Adult, 10 Manga.
 class _ShellState extends State<Shell> {
   int tab = 0;
   final visited = <int>{0};
@@ -224,7 +226,7 @@ class _ShellState extends State<Shell> {
     getPref('shellTab').then((v) {
       final int? saved = int.tryParse(v ?? '');
       if (!mounted || _userMoved || saved == null) return;
-      if (saved < 0 || saved > 8 || saved == tab) return;
+      if (saved < 0 || saved > 8 || saved == tab) return; // 9/10 gated, never restored
       setState(() {
         tab = saved;
         visited.add(saved);
@@ -262,9 +264,9 @@ class _ShellState extends State<Shell> {
     2: const ShowScreen(),
     3: const SportsScreen(),
     4: const GamingScreen(),
-    6: const YouTubeScreen(),
-    7: const CommunityScreen(),
-    8: CategoriesScreen(onOpenTab: _go),
+    6: const CommunityScreen(),
+    7: CategoriesScreen(onOpenTab: _go),
+    8: const CastScreen(),
     9: _GatedPage(
         title: 'Adult', icon: adultIcon(), page: widget.adultPage),
     10: _GatedPage(
@@ -452,9 +454,9 @@ const _labels = [
   'Sports',
   'Gaming Arena',
   'Settings',
-  'YouTube',
   'Community',
   'Categories',
+  'Cast',
   'Adult',
   'Manga',
 ];
@@ -465,9 +467,9 @@ final _paths = [
   sportIcon(),
   gameIcon(),
   settingsIcon(),
-  youtubeIcon(),
   chatIcon(),
   categoriesIcon(),
+  castIcon(),
   adultIcon(),
   mangaIcon(),
 ];
@@ -686,7 +688,7 @@ class _FpsMeterState extends State<_FpsMeter> {
       );
 }
 
-/// Floating liquid glass bar: scrolls sideways, exactly 6 tabs visible
+/// Floating liquid glass bar: scrolls sideways, exactly 5 tabs visible
 /// capsule slides to the active tab and the bar auto-scrolls to reveal it.
 class _NavBar extends StatefulWidget {
   const _NavBar({required this.index, required this.onTap});
@@ -715,7 +717,7 @@ class _NavBarState extends State<_NavBar> {
 
   void _reveal() {
     if (!_scroll.hasClients || _itemW <= 0) return;
-    final target = (widget.index - 2.5) * _itemW;
+    final target = (widget.index - 2) * _itemW;
     final clamped = target.clamp(0.0, _scroll.position.maxScrollExtent);
     if (gfxOf(context) == 'lite') {
       _scroll.jumpTo(clamped); // zero-duration animateTo is not a jump
@@ -733,8 +735,8 @@ class _NavBarState extends State<_NavBar> {
     final r = BorderRadius.circular(31);
     final gfx = gfxOf(context);
     final Widget items = LayoutBuilder(builder: (context, box) {
-      // 6 visible (Home..Settings, as in the screenshots); the rest scroll.
-      final w = box.maxWidth / 6;
+      // 5 visible (Ruposh 2026-12-23); the rest scroll sideways.
+      final w = box.maxWidth / 5;
       // Rotation/resize: the px scroll offset now points at other
       // tabs and the active one could sit off-screen until the
       // next tap. Re-reveal once after this layout lands.
@@ -753,8 +755,18 @@ class _NavBarState extends State<_NavBar> {
         itemCount: _labels.length,
         itemExtent: w,
         itemBuilder: (_, i) => Stack(children: [
+          // Selected circle/pill is a FIXED size, centered exactly
+          // in the item (Center), never stretched to the item width
+          // or offset by the press point — it used to drift left/
+          // right of the icon (Ruposh 2026-12-23).
           if (i == widget.index)
-            Positioned.fill(child: _Capsule(dark: dark)),
+            Center(
+              child: SizedBox(
+                width: w - 10 > 68 ? 68 : w - 10,
+                height: 52,
+                child: _Capsule(dark: dark),
+              ),
+            ),
           _NavButton(
             label: tr(_labels[i]),
             path: _paths[i],
@@ -920,16 +932,12 @@ class _NavButton extends StatefulWidget {
 
 class _NavButtonState extends State<_NavButton> {
   bool _down = false;
-  Alignment _at = Alignment.center;
+  
 
   void _press(TapDownDetails d) {
     final s = context.size;
     if (s == null || s.isEmpty) return;
-    setState(() {
-      _down = true;
-      _at = Alignment(d.localPosition.dx / s.width * 2 - 1,
-          d.localPosition.dy / s.height * 2 - 1);
-    });
+    setState(() => _down = true);
   }
 
   void _release() {
@@ -964,7 +972,7 @@ class _NavButtonState extends State<_NavButton> {
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(26),
               // Light starts at the touched point.
-              gradient: RadialGradient(center: _at, radius: .9, colors: [
+              gradient: RadialGradient(center: Alignment.center, radius: .9, colors: [
                 c.primary.withValues(alpha: _down ? .30 : 0),
                 c.primary.withValues(alpha: 0),
               ]),
@@ -974,7 +982,7 @@ class _NavButtonState extends State<_NavButton> {
               children: [
                 NavIcon(widget.path, color: color, filled: widget.filled),
                 const SizedBox(height: 2),
-                // 6 tabs visible: each item is ~54dp on a 360dp
+                // 5 tabs visible: each item is ~65dp on a 360dp
                 // phone, so 'Categories'/'Community' (and 'Gaming
                 // Arena') ellipsized to 'Categori…'/'Communit…'.
                 // Fit the WHOLE label instead: FittedBox scales the

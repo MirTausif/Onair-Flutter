@@ -4,8 +4,6 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'adult.dart' show AdultGate;
 import 'bridge.dart';
-import 'community.dart';
-import 'search.dart';
 import 'browser_home.dart';
 import 'channel.dart' show ChannelLogo;
 import 'data.dart';
@@ -250,32 +248,13 @@ class HomeScreen extends StatelessWidget {
                 painter: _Brand(onairAccentGradient(context))),
           ),
           const Spacer(),
-          // Global search (parts 6-7) had no entry point anywhere.
-          Semantics(
-            button: true,
-            label: 'Search',
-            onTap: () => pushOnce(context,
-                MaterialPageRoute(builder: (_) => const SearchScreen())),
-            child: Glass(
-              onTap: () => pushOnce(context, 
-                  MaterialPageRoute(builder: (_) => const SearchScreen())),
-              radius: 22,
-              padding: const EdgeInsets.all(12.5), // 23+25 = 48dp
-              child: Icon(Icons.search,
-                  size: 23, color: c.onSurface),
-            ),
-          ),
-          SizedBox(width: narrow ? 6 : 10),
+          // Ruposh 2026-12-23: no search bar/button and no Community
+          // button on Home top — Community lives in the bottom nav.
           _RoundButton(globeIcon(),
               label: 'Web',
               onTap: () => pushOnce(context, MaterialPageRoute(
                   builder: (_) =>
                       BrowserHome(onSettings: () => onOpenTab(5))))),
-          SizedBox(width: narrow ? 6 : 10),
-          _RoundButton(chatIcon(),
-              label: 'Community chat',
-              onTap: () => pushOnce(context, MaterialPageRoute(
-                  builder: (_) => const CommunityScreen()))),
         ]),
         const SizedBox(height: 20),
         RepaintBoundary(
@@ -459,8 +438,9 @@ final _categoryTiles = <(String, String, Path, int)>[
   ('Show', 'Movies & series', showIcon(), 2),
   ('Sports', 'Live sports', sportIcon(), 3),
   ('Gaming Arena', 'Streams & clips', gameIcon(), 4),
-  ('YouTube', 'YouTube Enhanced', youtubeIcon(), 6),
-  ('Community', 'Onair community', chatIcon(), 7),
+  ('YouTube', 'YouTube Enhanced', youtubeIcon(), -1),
+  ('Community', 'Onair community', chatIcon(), 6),
+  ('Cast', 'Actors & people', castIcon(), 8),
   ('Adult', '18+ only', adultIcon(), 9),
   ('Manga', '18+ only', mangaIcon(), 10),
   ('Settings', 'App settings', settingsIcon(), 5),
@@ -511,7 +491,11 @@ class CategoriesScreen extends StatelessWidget {
             final (name, sub, icon, tab) = tiles[i];
             return RepaintBoundary(
               child: Glass(
-                onTap: () => onOpenTab(tab),
+                onTap: () => tab < 0
+                    ? pushOnce(context,
+                        MaterialPageRoute(
+                            builder: (_) => const YouTubeScreen()))
+                    : onOpenTab(tab),
                 radius: 24,
                 padding: const EdgeInsets.all(18),
                 child: Column(
