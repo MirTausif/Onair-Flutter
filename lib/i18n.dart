@@ -6,6 +6,9 @@ final language = ValueNotifier('en');
 const languageNames = {'en': 'English', 'bn': 'বাংলা', 'ja': '日本語'};
 
 const _words = <String, List<String>>{
+  'Details': ['বিস্তারিত', '詳細'],
+  'Platforms': ['প্ল্যাটফর্ম', 'プラットフォーム'],
+  'Adult platforms': ['অ্যাডাল্ট প্ল্যাটফর্ম', 'アダルトプラットフォーム'],
   'Season {n}': ['সিজন {n}', 'シーズン{n}'],
   '{n} sources': ['{n}টি source', '{n}件のソース'],
   '{h}h {m}m': ['{h}ঘণ্টা {m}মি', '{h}時間{m}分'],

@@ -189,6 +189,13 @@ class _ShowScreenState extends State<ShowScreen> {
   List<ContinueEntry> cont = [];
   final searchBox = TextEditingController();
   Timer? _searchDebounce;
+  // Old hero slider (nfHeroSet/nfSliderStart): up to 10 slides,
+  // auto-advance every 4s, dots, pause 5s after a touch.
+  final PageController _heroPage = PageController();
+  Timer? _heroTimer;
+  int _heroIndex = 0;
+  int _heroCount = 0;
+  DateTime _heroTouched = DateTime.fromMillisecondsSinceEpoch(0);
   // build() caches: search() scans every catalogue source and the
   // continue row searched per entry — both reran on every rebuild
   // (chip tap, gate toggle, each keystroke's setState).
@@ -200,12 +207,23 @@ class _ShowScreenState extends State<ShowScreen> {
   void initState() {
     super.initState();
     loadPlatformLogos().then((_) { if (mounted) setState(() {}); });
+    _heroTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (!mounted || _heroCount < 2 || !_heroPage.hasClients) return;
+      if (ModalRoute.of(context)?.isCurrent != true) return;
+      if (DateTime.now().difference(_heroTouched).inSeconds < 5) return;
+      final next = (_heroIndex + 1) % _heroCount;
+      _heroPage.animateToPage(next,
+          duration: const Duration(milliseconds: 650),
+          curve: Curves.easeInOutCubic);
+    });
     _load();
   }
 
   @override
   void dispose() {
     _searchDebounce?.cancel();
+    _heroTimer?.cancel();
+    _heroPage.dispose();
     searchBox.dispose();
     super.dispose();
   }
@@ -450,64 +468,134 @@ class _ShowScreenState extends State<ShowScreen> {
   }
 
   Widget _hero() {
-    final items = _b();
+    // Old nfHeroSet: first 10 trending with a poster, rotating
+    // slider with dots (was: one static card, no animation).
+    final items = [
+      for (final m in _b())
+        if (!badPoster(m.poster)) m,
+    ].take(10).toList();
+    _heroCount = items.length;
     if (items.isEmpty) return const SizedBox(height: 8);
-    final m = items.first;
-    // excludeChild:false — the inner Details button stays reachable.
-    return PosterSemantics(
-      label: m.title,
-      onTap: () => _open(m),
-      excludeChild: false,
-      child: GestureDetector(
-      onTap: () => _open(m),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(22),
-        child: SizedBox(
-          // Landscape: 220 hero + header left almost no row visible.
-          height: MediaQuery.sizeOf(context).width > 600 ? 180 : 220,
-          child: Stack(fit: StackFit.expand, children: [
-            _posterImage(context, m.poster,
-                cacheWidth: 780,
-                fallbacks: [for (final s in m.sources) s.poster]),
-            const DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                    begin: Alignment.center,
-                    end: Alignment.bottomCenter,
-                    colors: [Colors.transparent, Colors.black87]),
-              ),
+    if (_heroIndex >= items.length) _heroIndex = 0;
+    final width = MediaQuery.sizeOf(context).width;
+    // Old .nf-hero aspect-ratio 16/10, radius 24; cap on wide screens.
+    final height = width > 600 ? 220.0 : (width - 28) * 10 / 16;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(24),
+      child: SizedBox(
+        height: height,
+        child: Stack(fit: StackFit.expand, children: [
+          Listener(
+            onPointerDown: (_) => _heroTouched = DateTime.now(),
+            child: PageView.builder(
+              controller: _heroPage,
+              itemCount: items.length,
+              onPageChanged: (i) => setState(() => _heroIndex = i),
+              itemBuilder: (_, i) {
+                final m = items[i];
+                return PosterSemantics(
+                  label: m.title,
+                  onTap: () => _open(m),
+                  excludeChild: false,
+                  child: GestureDetector(
+                    onTap: () => _open(m),
+                    child: Stack(fit: StackFit.expand, children: [
+                      // Slow Ken Burns zoom on the visible slide,
+                      // like the old hero animation.
+                      TweenAnimationBuilder<double>(
+                        key: ValueKey('hero-zoom-$i-$_heroIndex'),
+                        tween: Tween(
+                            begin: 1.0, end: i == _heroIndex ? 1.08 : 1.0),
+                        duration: const Duration(seconds: 4),
+                        curve: Curves.easeOut,
+                        builder: (_, scale, child) =>
+                            Transform.scale(scale: scale, child: child),
+                        child: _posterImage(context, m.poster,
+                            cacheWidth: 780,
+                            fallbacks: [
+                              for (final src in m.sources) src.poster
+                            ]),
+                      ),
+                      const DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              stops: [0.42, 1.0],
+                              colors: [Colors.transparent, Color(0xE608090C)]),
+                        ),
+                      ),
+                      Positioned(
+                        left: 16,
+                        right: 16,
+                        bottom: 22,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            // Old nfSlide small line: MOVIE · year.
+                            // Poster source name stays admin-only.
+                            Text(
+                                '${m.type == 'tv' ? 'SERIES' : 'MOVIE'}'
+                                '${m.year.isEmpty ? '' : ' · ${m.year}'}'
+                                '${adminVerified.value && m.primarySite.isNotEmpty ? ' · ${m.primarySite}' : ''}',
+                                style: const TextStyle(
+                                    color: Colors.white70, fontSize: 12)),
+                            const SizedBox(height: 4),
+                            Text(m.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 22,
+                                    height: 1.15,
+                                    fontWeight: FontWeight.w800,
+                                    shadows: [
+                                      Shadow(
+                                          color: Colors.black54,
+                                          blurRadius: 8,
+                                          offset: Offset(0, 2))
+                                    ])),
+                            const SizedBox(height: 8),
+                            FilledButton(
+                                style: FilledButton.styleFrom(
+                                    backgroundColor: Colors.white,
+                                    foregroundColor: Colors.black),
+                                onPressed: () => _open(m),
+                                child: Text(tr('Details'))),
+                          ],
+                        ),
+                      ),
+                    ]),
+                  ),
+                );
+              },
             ),
+          ),
+          if (items.length > 1)
             Positioned(
-              left: 16,
-              right: 16,
-              bottom: 14,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              left: 0,
+              right: 0,
+              bottom: 8,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  if (m.primarySite.isNotEmpty)
-                    Text(m.primarySite,
-                        style: const TextStyle(
-                            color: Colors.white70, fontSize: 12)),
-                  Text(m.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 22,
-                          fontWeight: FontWeight.w800)),
-                  const SizedBox(height: 8),
-                  FilledButton(
-                      style: FilledButton.styleFrom(
-                          backgroundColor: Colors.white,
-                          foregroundColor: Colors.black),
-                      onPressed: () => _open(m),
-                      child: const Text('Details')),
+                  for (var i = 0; i < items.length; i++)
+                    AnimatedContainer(
+                      duration: const Duration(milliseconds: 300),
+                      margin: const EdgeInsets.symmetric(horizontal: 3),
+                      width: i == _heroIndex ? 18 : 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: i == _heroIndex
+                            ? Colors.white
+                            : Colors.white38,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                    ),
                 ],
               ),
             ),
-          ]),
-        ),
-      ),
+        ]),
       ),
     );
   }
@@ -584,28 +672,48 @@ class _ShowScreenState extends State<ShowScreen> {
       );
 
   void _openPlatformsPage() {
-    final names = <String>{
-      ...platformNames,
-      ...indianPlatformNames,
-    }.toList();
+    // Old otGridOpen: one Platforms grid; Indian platforms
+    // (ZEE5/SonyLIV/Ullu/ALTT...) are inside it, never a separate
+    // section. Adult platforms appear inside only with 18+ open.
+    final adult = AdultGate.open;
+    final main = [
+      for (final n in platformNames)
+        if (!adultPlatforms.contains(n)) n,
+    ];
+    final adultNames = [
+      for (final n in platformNames)
+        if (adultPlatforms.contains(n)) n,
+    ];
+    Widget grid(List<String> names) => GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          padding: const EdgeInsets.all(14),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 3,
+            mainAxisSpacing: 14,
+            crossAxisSpacing: 14,
+            childAspectRatio: 0.92,
+          ),
+          itemCount: names.length,
+          itemBuilder: (_, i) => Align(child: _platformChip(names[i])),
+        );
     pushOnce(
         context,
         MaterialPageRoute<void>(
             builder: (_) => Scaffold(
-                  appBar: AppBar(title: const Text('Platforms')),
-                  body: GridView.builder(
-                    padding: const EdgeInsets.all(14),
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
-                      mainAxisSpacing: 14,
-                      crossAxisSpacing: 14,
-                      childAspectRatio: 0.92,
-                    ),
-                    itemCount: names.length,
-                    itemBuilder: (_, i) =>
-                        Align(child: _platformChip(names[i])),
-                  ),
+                  appBar: AppBar(title: Text(tr('Platforms'))),
+                  body: ListView(children: [
+                    grid(main),
+                    if (adult && adultNames.isNotEmpty) ...[
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                        child: Text(tr('Adult platforms'),
+                            style: const TextStyle(
+                                fontSize: 18, fontWeight: FontWeight.w700)),
+                      ),
+                      grid(adultNames),
+                    ],
+                  ]),
                 )));
   }
 
@@ -957,33 +1065,36 @@ class _ShowScreenState extends State<ShowScreen> {
             ),
           ],
           _heading('Platforms', onTap: _openPlatformsPage),
-          SizedBox(
-            height: 176,
-            // Builder, not GridView.count(children:): all 49 Glass
-            // platform chips were built on every Show build even
-            // though ~8 are visible in the horizontal rail.
-            child: GridView.builder(
-              scrollDirection: Axis.horizontal,
-              gridDelegate:
-                  const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 2,
-                mainAxisSpacing: 8,
-                crossAxisSpacing: 8,
-                childAspectRatio: 84 / 84,
-              ),
-              padding: EdgeInsets.zero,
-              itemCount: platformNames.length,
-              itemBuilder: (_, i) => _platformChip(platformNames[i]),
-            ),
-          ),
-          _heading('Indian Platforms', onTap: _openPlatformsPage),
-          SizedBox(
-            height: 88,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: indianPlatformNames.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 8),
-              itemBuilder: (_, i) => _platformChip(indianPlatformNames[i]),
+          // One Platforms strip like old otSection: 2 rows, Indian
+          // platforms inside it (no separate Indian Platforms row).
+          // Adult platforms (Ullu/ALTT/Kooku/PrimeShots) join only
+          // when the 18+ gate is truly open, and re-gate live.
+          ValueListenableBuilder<int>(
+            valueListenable: AdultGate.unlockTick,
+            builder: (_, __, ___) => ValueListenableBuilder<bool>(
+              valueListenable: AdultGate.enabled,
+              builder: (_, __, ___) {
+                final names = [
+                  for (final n in platformNames)
+                    if (AdultGate.open || !adultPlatforms.contains(n)) n,
+                ];
+                return SizedBox(
+                  height: 176,
+                  child: GridView.builder(
+                    scrollDirection: Axis.horizontal,
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 2,
+                      mainAxisSpacing: 8,
+                      crossAxisSpacing: 8,
+                      childAspectRatio: 84 / 84,
+                    ),
+                    padding: EdgeInsets.zero,
+                    itemCount: names.length,
+                    itemBuilder: (_, i) => _platformChip(names[i]),
+                  ),
+                );
+              },
             ),
           ),
           const SizedBox(height: 14),
