@@ -20,6 +20,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'adult_fetch.dart';
+import 'i18n.dart' show tr;
 import 'bridge.dart';
 import 'manga.dart';
 import 'theme.dart'
@@ -306,7 +307,7 @@ Widget _gateGuard(Widget Function() builder) {
         appBar: AppBar(title: const Text('18+')),
         body: Center(
           child: Text(AdultGate.enabled.value
-              ? 'Adult PIN locked — Adult tab থেকে PIN দিন'
+              ? tr('Adult PIN locked — enter the PIN from the Adult tab')
               : '18+ is OFF'),
         ),
       );
@@ -693,103 +694,9 @@ class AdultEntryTile extends StatelessWidget {
   }
 }
 
-/// Settings block: PIN set/change/remove + per-site ON/OFF.
-/// Render only when 18+ is ON (coordinator may wrap it either way).
-class AdultSettingsSection extends StatefulWidget {
-  const AdultSettingsSection({super.key});
-  @override
-  State<AdultSettingsSection> createState() => _AdultSettingsState();
-}
-
-class _AdultSettingsState extends State<AdultSettingsSection> {
-  Future<void> _editPin() async {
-    // Changing/removing the PIN while it is locked must ask for it
-    // first — Settings showed this tile whenever 18+ was ON, so anyone
-    // could delete the PIN without knowing it.
-    if (AdultGate.hasPin && !AdultGate.unlocked) {
-      if (!await _askPin(context, 'Enter current PIN')) return;
-      if (!mounted) return;
-    }
-    final TextEditingController c = TextEditingController();
-    final String? pin = await showDialog<String>(
-      context: context,
-      builder: (BuildContext ctx) => AlertDialog(
-        title: const Text('Adult PIN'),
-        content: TextField(
-          controller: c,
-          obscureText: true,
-          keyboardType: TextInputType.number,
-          maxLength: 8,
-          decoration: const InputDecoration(
-              labelText: 'New PIN (empty = remove)'),
-        ),
-        actions: <Widget>[
-          TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(ctx, c.text.trim()),
-              child: const Text('Save')),
-        ],
-      ),
-    );
-    Future<void>.delayed(const Duration(milliseconds: 400), c.dispose);
-    if (pin == null) return;
-    await AdultGate.setPin(pin);
-    if (mounted) setState(() {});
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    // Self-guarding: only while the gate is truly open. Rendered
-    // while PIN-locked, this section let anyone change/remove the
-    // PIN and flip adult sites without entering it.
-    return ListenableBuilder(
-      listenable:
-          Listenable.merge(<Listenable>[AdultGate.enabled, AdultGate.unlockTick]),
-      builder: (BuildContext context, Widget? child) {
-        if (!AdultGate.open) return const SizedBox.shrink();
-        return Glass(
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            ListTile(
-              leading: const Icon(Icons.pin),
-              title: Text(AdultGate.hasPin
-                  ? 'Change / remove Adult PIN'
-                  : 'Set Adult PIN'),
-              subtitle: const Text('Asked before Adult opens'),
-              onTap: _editPin,
-            ),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: Text('Adult websites ON/OFF',
-                  style: TextStyle(fontWeight: FontWeight.w700)),
-            ),
-            ValueListenableBuilder<Set<String>>(
-              valueListenable: AdultGate.sitesOff,
-              builder: (BuildContext context, Set<String> off, Widget? ch) {
-                return Column(
-                  children: allAdultSites.map((AdultSite s) {
-                    return SwitchListTile(
-                      dense: true,
-                      title: Text(s.name),
-                      subtitle: Text(s.tag.toUpperCase()),
-                      value: !off.contains(s.id),
-                      onChanged: (bool v) => AdultGate.setSiteOn(s.id, v),
-                    );
-                  }).toList(),
-                );
-              },
-            ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-}
+/// Settings PIN + per-site ON/OFF lives in settings.dart
+/// (_adultSitesSection, compact rows). The old duplicate here
+/// rendered giant SwitchListTiles; removed so it cannot return.
 
 // -------------------------------------------------------------- widgets
 
@@ -1479,7 +1386,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                                   Text('Checking…'),
                                 ],
                               )
-                            : Text('"$_query" পাওয়া যায়নি'))
+                            : Text(tr('Not found') + ': "$_query"'))
                     // No spread copy of up to 300 items per build when
                     // there are no live results to append.
                     : _grid(
@@ -2395,7 +2302,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     if (photos.isEmpty) {
       // Card tap stays in-app: website only if the user taps Verify.
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: const Text('Gallery photos load হয়নি'),
+        content: Text(tr('Gallery photos could not be loaded')),
         action: SnackBarAction(
             label: 'Verify',
             onPressed: () {
@@ -2536,7 +2443,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                   for (final String s in failed)
                     ActionChip(
                       avatar: const Icon(Icons.verified_user, size: 16),
-                      label: Text('$s load হয়নি — Verify'),
+                      label: Text('$s ' + tr('could not be loaded') + ' — Verify'),
                       onPressed: () {
                         if (AdultGate.open) browse(_urlFor(s));
                       },
@@ -2890,7 +2797,7 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
     Navigator.of(context).pop();
     if (photos.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: const Text('Gallery photos load হয়নি'),
+        content: Text(tr('Gallery photos could not be loaded')),
         action: SnackBarAction(
             label: 'Verify',
             onPressed: () {
@@ -2958,8 +2865,8 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
     }
     if (!mounted || !AdultGate.open) return;
     if (urls.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('Reel stream পাওয়া যায়নি — আবার চেষ্টা করুন')));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(tr('Reel stream not found — try again'))));
       return;
     }
     await play(urls, names, 0, shorts: true, referers: referers);
@@ -2973,7 +2880,7 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
         builder: (BuildContext c, Widget? child) {
           final List<Map<String, dynamic>> pics = VaultMeta.sortedPics();
           if (pics.isEmpty) {
-            return _empty('No pictures yet — photo viewer-এ heart চাপুন');
+            return _empty(tr('No pictures yet — tap the heart in the photo viewer'));
           }
           final List<String> urls = <String>[
             for (final Map<String, dynamic> e in pics) '${e['k'] ?? ''}',
@@ -3018,7 +2925,7 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
           final List<Map<String, dynamic>> gals =
               VaultMeta.sortedGalleries();
           if (gals.isEmpty) {
-            return _empty('No photos yet — gallery-তে heart চাপুন');
+            return _empty(tr('No photos yet — tap the heart in a gallery'));
           }
           return GridView.builder(
             padding: const EdgeInsets.all(8),
@@ -3049,7 +2956,7 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
       );
     }
     if (_reels.isEmpty) {
-      return _empty('No saved reels yet — Wetreel-এ bookmark চাপুন');
+      return _empty(tr('No saved reels yet — tap bookmark in Wetreel'));
     }
     return GridView.builder(
       padding: const EdgeInsets.all(8),
@@ -3241,7 +3148,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       });
     } catch (e) {
       debugPrint('detail resolve failed: $e');
-      if (mounted) setState(() => _note = 'Server check failed — Refresh চাপুন');
+      if (mounted) setState(() => _note = tr('Server check failed — tap Refresh'));
     } finally {
       _resolving = false;
       if (mounted) setState(() => _busy = _pendingSources.isNotEmpty);
@@ -3373,7 +3280,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       }
       if (mounted) {
         setState(() => _note =
-            'এই server-এর stream পাওয়া যায়নি — অন্য server / Verify চেষ্টা করুন');
+            tr('Stream not found on this server — try another server / Verify'));
       }
       return;
     }
@@ -3423,7 +3330,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           _servers.firstWhere((AdultServer s) => s.playUrl.isNotEmpty));
     } else if (mounted) {
       setState(() => _note =
-          'Stream পাওয়া যায়নি — Refresh / Verify চেষ্টা করুন');
+          tr('Stream not found — try Refresh / Verify'));
     }
   }
 
@@ -3737,7 +3644,7 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
                     child: Text(!cat.loaded && _q.trim().isEmpty
                         ? 'Studio logos loading…'
                         : _searched || _q.trim().isNotEmpty
-                            ? '"${_q.trim()}" studio পাওয়া যায়নি'
+                            ? tr('Studio not found') + ': "${_q.trim()}"'
                             : 'Studio logos loading…')))
           else
             Expanded(
@@ -4945,7 +4852,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                               padding: const EdgeInsets.only(top: 4),
                               child: Text(
                                   '${_vids.length} videos · ${photos.length} photos'
-                                  '${_liveBusy ? ' · live খোঁজা হচ্ছে…' : ''}',
+                                  '${_liveBusy ? ' · ' + tr('searching live…') : ''}',
                                   style: const TextStyle(fontSize: 12)),
                             ),
                           ],
@@ -5128,7 +5035,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                 ? SliverFillRemaining(
                     child: Center(
                         child: Text(_busy || _liveBusy
-                            ? 'Photos লোড হচ্ছে…'
+                            ? tr('Loading photos…')
                             : 'No photos yet')),
                   )
                 : SliverPadding(
@@ -5876,8 +5783,8 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     }
     if (srv == null || srv.playUrl.isEmpty) {
       if (manual && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text('Short stream পাওয়া যায়নি — আবার চেষ্টা করুন')));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(tr('Short stream not found — try again'))));
       }
       return;
     }
@@ -6704,8 +6611,8 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
                           )
                         : Text(_searched
                             ? (_items.isEmpty
-                                ? 'কিছু পাওয়া যায়নি'
-                                : 'Filter-এ কিছু নেই — duration বাড়ান')
+                                ? tr('Nothing found')
+                                : tr('Nothing matches the filter — widen the duration'))
                             : 'Search to load videos'))
                 : _grid(context, _shown),
           ),
@@ -6882,9 +6789,9 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
           if (_busy) const LinearProgressIndicator(),
           Expanded(
             child: _items.isEmpty && !_busy
-                ? const Center(
+                ? Center(
                     child: Text(
-                        'No list loaded — site chip / search আবার চেষ্টা করুন'))
+                        tr('No list loaded — try a site chip / search again')))
                 : _grid(context, _items),
           ),
         ],
@@ -7331,7 +7238,7 @@ class _JavAirState extends State<JavAirScreen> with _GateLoad {
       debugPrint('JAVair play failed: $e');
       if (mounted) {
         setState(() {
-          _note = '${ch.name} stream এখন পাওয়া গেল না, আবার চেষ্টা করুন।';
+          _note = '${ch.name} ' + tr('stream is not available right now, try again.');
         });
       }
     } finally {
@@ -7344,7 +7251,7 @@ class _JavAirState extends State<JavAirScreen> with _GateLoad {
   Future<void> _playChannelInner(JavAirChannel ch) async {
     setState(() {
       _busyId = ch.id;
-      _note = '${ch.name} queue তৈরি হচ্ছে…';
+      _note = '${ch.name} ' + tr('queue is being prepared…');
     });
     await JavCatalogue.instance.load();
     setLearnedDurationsJson(await getPref('learnedDurations'));
@@ -7385,8 +7292,8 @@ class _JavAirState extends State<JavAirScreen> with _GateLoad {
     if (!mounted) return;
     if (urls.isEmpty) {
       setState(() => _note = blocked
-          ? 'SupJav Verify লাগবে — নিচের Verify চাপুন, তারপর আবার channel চাপুন।'
-          : '${ch.name} stream এখন পাওয়া গেল না, আবার চেষ্টা করুন।');
+          ? tr('SupJav needs Verify — tap Verify below, then tap the channel again.')
+          : '${ch.name} ' + tr('stream is not available right now, try again.'));
       return;
     }
     // Gate closed during the (long) resolve: do not persist adult
@@ -7501,7 +7408,7 @@ class _JavAirState extends State<JavAirScreen> with _GateLoad {
                   } else {
                     // Was a dead tap when SupJav site toggle is OFF.
                     setState(() => _note =
-                        'SupJav site OFF আছে — Adult sites থেকে ON করুন, তারপর Verify করুন।');
+                        tr('SupJav is OFF — turn it ON in Adult sites, then Verify.'));
                   }
                 },
               ),
@@ -7704,8 +7611,8 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
             child: shown.isEmpty && !_busy
                 ? Center(
                     child: Text(_source == 'Saved' || _source == 'Liked'
-                        ? 'এখনো কিছু $_source করা হয়নি'
-                        : 'Creators load হয়নি — site খুলে Verify করে আবার আসুন'))
+                        ? tr('Nothing saved from this source yet')
+                        : tr('Creators could not be loaded — open the site, Verify, then come back')))
                 : GridView.builder(
                     padding: const EdgeInsets.all(10),
                     gridDelegate:
@@ -7966,9 +7873,9 @@ class _CreatorScreen extends StatelessWidget {
                                 .toList();
                             if (usable.isEmpty) {
                               ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
+                                  SnackBar(
                                       content: Text(
-                                          'Video stream পাওয়া যায়নি — আবার চেষ্টা করুন')));
+                                          tr('Video stream not found — try again'))));
                               return;
                             }
                             await play(
@@ -8339,10 +8246,10 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
                     children: <Widget>[
                       Text(
                           _source == 'Saved'
-                              ? 'Saved reel নেই — bookmark চাপুন'
+                              ? tr('No saved reels — tap bookmark')
                               : lastReelFetchError.isEmpty
-                                  ? 'Reel load হয়নি'
-                                  : 'Reel load হয়নি ($lastReelFetchError)',
+                                  ? tr('Reel could not be loaded')
+                                  : tr('Reel could not be loaded') + ' ($lastReelFetchError)',
                           style: const TextStyle(color: Colors.white)),
                       if (_source != 'Saved') ...<Widget>[
                         TextButton(

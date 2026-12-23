@@ -611,11 +611,21 @@ class PlayerActivity : Activity() {
                 setColor(color)
                 setSize(0, dp(3))
             }
+            // Layer ids are mandatory: without android.R.id.background
+            // / progress the SeekBar never clips by progress and the
+            // white track stretched over the whole view height (the
+            // thick white slab in Ruposh's screenshot). Insets keep
+            // the 3dp track centred in the taller touch area.
             progressDrawable = android.graphics.drawable.LayerDrawable(arrayOf(
-                track(Color.argb(70, 255, 255, 255)),
+track(Color.argb(70, 255, 255, 255)),
                 android.graphics.drawable.ClipDrawable(
                     track(Color.WHITE), Gravity.START,
-                    android.graphics.drawable.ClipDrawable.HORIZONTAL)))
+                    android.graphics.drawable.ClipDrawable.HORIZONTAL))).apply {
+                setId(0, android.R.id.background)
+                setId(1, android.R.id.progress)
+                setLayerInset(0, 0, dp(5), 0, dp(5))
+                setLayerInset(1, 0, dp(5), 0, dp(5))
+            }
             thumb = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setSize(dp(13), dp(13))
@@ -1203,7 +1213,7 @@ class PlayerActivity : Activity() {
             // Translucent dark glass (old frames): video shows
             // through the circle, bright rim keeps it readable
             // over bright scenes. 150 alpha read as solid black.
-            setColor(Color.argb(64, 12, 12, 18))
+            setColor(Color.argb(115, 12, 12, 18))
             setStroke(dp(1), Color.argb(150, 255, 255, 255))
         }
         setOnClickListener { action() }

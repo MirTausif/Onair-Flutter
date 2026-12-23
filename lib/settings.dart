@@ -1328,7 +1328,8 @@ class _SettingsState extends State<SettingsScreen> {
             _head(tr('About')),
             Glass(
                 child: Text(tr(
-                    'Onair\nThe first app of Mir Tausif\nGuest mode: Firebase is not configured, data stays on this phone.'))),
+                        'Onair\nThe first app of Mir Tausif\nGuest mode: Firebase is not configured, data stays on this phone.') +
+                    '\nBuild stamp: 2026-12-23 screenshot-fix-2 (beta-55+)')),
             const SizedBox(height: 10),
             Glass(
               onTap: _reportProblem,
