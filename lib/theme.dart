@@ -46,9 +46,9 @@ class OnairGlass {
   // (solid scaffoldBackgroundColor) sits invisibly on the same
   // navy as a page showing the full gradient. Light mode is the
   // same navy washed pale, never a different hue.
-  static const navyTop = Color(0xFF0E1D42);
-  static const deepBase = Color(0xFF070D1F);
-  static const navyBottom = Color(0xFF040812);
+  static const navyTop = Color(0xFF09122A);
+  static const deepBase = Color(0xFF050A16);
+  static const navyBottom = Color(0xFF02050B);
   static const deepSolid = Color(0xFF0B1428);
   static const paleTop = Color(0xFFF5F8FE);
   static const paleBase = Color(0xFFE9EEF8);
@@ -228,11 +228,11 @@ class _AppBackgroundPainter extends CustomPainter {
     final glows = <(Alignment, Color)>[
       (
         const Alignment(-.8, -1),
-        const Color(0xFF6C96FF).withValues(alpha: dark ? .18 : .12)
+        const Color(0xFF6C96FF).withValues(alpha: dark ? .09 : .12)
       ),
       (
         const Alignment(.85, -.75),
-        const Color(0xFFB884FF).withValues(alpha: dark ? .11 : .07)
+        const Color(0xFFB884FF).withValues(alpha: dark ? .05 : .07)
       ),
       (
         const Alignment(1, 1),

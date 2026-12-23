@@ -4,7 +4,6 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'adult.dart' show AdultGate;
 import 'bridge.dart';
-import 'browser_home.dart';
 import 'channel.dart' show ChannelLogo;
 import 'data.dart';
 import 'icons.dart';
@@ -224,9 +223,7 @@ class HomeScreen extends StatelessWidget {
           // button on Home top — Community lives in the bottom nav.
           _RoundButton(globeIcon(),
               label: 'Web',
-              onTap: () => pushOnce(context, MaterialPageRoute(
-                  builder: (_) =>
-                      BrowserHome(onSettings: () => onOpenTab(5))))),
+              onTap: () => openBrowser()),
           const SizedBox(width: 10),
           _RoundButton(_refreshIcon(),
               label: 'Refresh playlist',

@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'bridge.dart' show adminVerified, play;
+import 'bridge.dart' show adminVerified;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart' show DownloadEntry, addDownload;
 
@@ -189,6 +189,14 @@ class _MiniWatchState extends State<MiniWatchScreen>
   bool _muted = false; // old pp-mu
   double _speed = 1; // old gear Play Speed (pp-sv)
   int _videoH = 0; // decoded height for the pp-ql label
+  int _videoW = 0;
+  bool _full = false; // same player, only bigger: no reload
+  bool _menu = false;
+  String _tab = '';
+  bool _mirror = false;
+  String _sub = 'Off';
+  Map<dynamic, dynamic> _tracks = const {};
+  List<String> _found = const <String>[];
 
   MiniVariant? get _current =>
       _index >= 0 && _index < _variants.length ? _variants[_index] : null;
@@ -212,6 +220,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    if (_full) _restoreSystem();
     _poll?.cancel();
     _hideTimer?.cancel();
     _viewCh = null; // native side releases in PlatformView.dispose()
@@ -632,6 +641,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       final videoW = st['videoWidth'];
       final videoH = st['videoHeight'];
       if (videoH is num && videoH.toInt() > 0) _videoH = videoH.toInt();
+      if (videoW is num && videoW.toInt() > 0) _videoW = videoW.toInt();
       if (err.isEmpty &&
           _playing &&
           !_buffering &&
@@ -686,7 +696,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   void _armHide() {
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(milliseconds: 3200), () {
-      if (mounted && _playing) setState(() => _controls = false);
+      if (mounted && _playing && !_menu) setState(() => _controls = false);
     });
   }
 
@@ -748,206 +758,384 @@ class _MiniWatchState extends State<MiniWatchScreen>
     return fallback;
   }
 
-  /// Old gear (pp-st / ppSetFill): Play Speed, Audio, Quality,
-  /// Source — inside the player only, never rows below it
-  /// (Ruposh 2026-12-24). Audio/Quality/Source switch to the
-  /// matching queue variant at the same position; Speed drives
-  /// the inline player. (Old Subtitles/Mirror rows need native
-  /// track/mirror support the inline view does not expose, so
-  /// they are not faked here; fullscreen keeps its own menus.)
-  Future<void> _gearMenu() async {
-    if (_variants.isEmpty) return;
-    _hideTimer?.cancel();
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (sheet) => StatefulBuilder(
-        builder: (sheet, setSheet) {
-          final cur = _current;
-          final audios = <String>{
-            for (final v in _variants)
-              if (v.audio.trim().isNotEmpty) v.audio.trim(),
-          }.toList()
-            ..sort();
-          final qualities = <int>{
-            for (final v in _variants)
-              if (v.quality > 0) v.quality,
-          }.toList()
-            ..sort((a, b) => b.compareTo(a));
-          Widget head(String t) => Padding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
-                child: Text(t,
-                    style: const TextStyle(
-                        fontSize: 13, fontWeight: FontWeight.w700)),
-              );
-          Widget row(String label,
-              {String sub = '',
-              bool selected = false,
-              VoidCallback? onTap}) {
-            return ListTile(
-              dense: true,
-              title: Text(label,
-                  maxLines: 1, overflow: TextOverflow.ellipsis),
-              subtitle: sub.isEmpty
-                  ? null
-                  : Text(sub, maxLines: 1, overflow: TextOverflow.ellipsis),
-              trailing: selected ? const Icon(Icons.check, size: 18) : null,
-              onTap: onTap,
-            );
-          }
+  static const _green = Color(0xFF7ED6A0);
 
-          final children = <Widget>[
-            head(tr('Play Speed')),
-            Wrap(spacing: 6, children: [
-              for (final sp in const [.5, .75, 1.0, 1.25, 1.5, 2.0])
-                ChoiceChip(
-                  label: Text(sp == 1 ? tr('Normal') : '${sp}x'),
-                  selected: _speed == sp,
-                  onSelected: (_) => setSheet(() => _setSpeed(sp)),
-                ),
-            ]),
-            head(tr('Audio')),
-            if (audios.isEmpty)
-              row(tr('No other audio'))
-            else
-              for (final a in audios)
-                row(a, selected: cur?.audio.trim() == a, onTap: () {
-                  final i = _bestMatch((v) => v.audio.trim() == a);
-                  Navigator.pop(sheet);
-                  if (i >= 0) _switchTo(i);
-                }),
-            head(tr('Quality')),
-            if (qualities.isEmpty)
-              row(_videoH > 0 ? _qLabel(_videoH) : tr('Auto'),
-                  selected: true)
-            else
-              for (final q in qualities)
-                row('${q}P', selected: cur?.quality == q, onTap: () {
-                  final i = _bestMatch((v) => v.quality == q);
-                  Navigator.pop(sheet);
-                  if (i >= 0) _switchTo(i);
-                }),
-            head(tr('Source')),
-            if (_loading && _variants.isEmpty)
-              row(tr('Searching…'))
-            else if (_variants.isEmpty)
-              row(tr('No source found yet')),
-          ];
-          String? lastSite;
-          for (var i = 0; i < _variants.length; i++) {
-            final v = _variants[i];
-            if (v.siteName != lastSite) {
-              lastSite = v.siteName;
-              children.add(Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
-                child: Text(v.siteName,
-                    style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: Theme.of(sheet).colorScheme.onSurfaceVariant)),
-              ));
-            }
-            final dot = switch (v.status) {
-              2 => const Color(0xFF2ECC71),
-              0 => const Color(0xFFE5484D),
-              1 => const Color(0xFFF5C518),
-              _ => null,
-            };
-            children.add(ListTile(
-              dense: true,
-              leading: v.uncensored
-                  ? const CircleAvatar(
-                      radius: 8,
-                      backgroundColor: Color(0xFF1DB866),
-                      child: Text('U',
-                          style: TextStyle(
-                              fontSize: 9,
-                              fontWeight: FontWeight.w900,
-                              color: Colors.white)))
-                  : null,
-              title: Text(
-                  _decodeHtml(v.label.trim().isEmpty ? v.siteName : v.label),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis),
-              subtitle: Text(
-                  <String>[
-                    if (v.quality > 0) '${v.quality}P',
-                    if (v.audio.trim().isNotEmpty) v.audio.trim(),
-                    if (_failed.contains(v.url)) tr('Not found'),
-                  ].join(' · '),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis),
-              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                if (dot != null)
-                  Container(
-                      width: 8,
-                      height: 8,
-                      decoration:
-                          BoxDecoration(color: dot, shape: BoxShape.circle)),
-                if (i == _index) const Icon(Icons.check, size: 18),
-              ]),
-              onTap: () {
-                Navigator.pop(sheet);
-                if (i == _index) {
-                  _refresh();
-                } else {
-                  _failed.remove(v.url);
-                  _switchTo(i);
-                }
-              },
-            ));
-          }
-          return SafeArea(
-            child: ListView(
-              shrinkWrap: true,
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-              children: children,
+  Future<void> _loadTracks() async {
+    try {
+      final t = await _viewCh?.invokeMethod<Map<dynamic, dynamic>>('tracks');
+      if (mounted && t != null) setState(() => _tracks = t);
+    } catch (_) {}
+  }
+
+  List<Map<dynamic, dynamic>> _trackList(String key) => [
+        for (final t in (_tracks[key] as List<dynamic>? ?? const []))
+          t as Map<dynamic, dynamic>
+      ];
+
+  void _gearMenu() {
+    setState(() {
+      _menu = !_menu;
+      _tab = '';
+      _controls = true;
+    });
+    if (_menu) {
+      _hideTimer?.cancel();
+      _loadTracks();
+    } else {
+      _armHide();
+    }
+  }
+
+  void _closeMenu() {
+    setState(() => _menu = false);
+    _armHide();
+  }
+
+  Future<void> _selectTrack(int type, [Map<dynamic, dynamic>? t]) async {
+    _closeMenu();
+    await _send('selectTrack', {
+      'type': type,
+      'group': t?['group'] ?? -1,
+      'track': t?['track'] ?? -1,
+    });
+  }
+
+  Future<void> _searchSubs() async {
+    _closeMenu();
+    final resume = _wantPlay;
+    final input = TextEditingController(text: _decodeHtml(widget.title));
+    var lang = 'en';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => StatefulBuilder(
+        builder: (d, set) => AlertDialog(
+          title: Text(tr('Search subtitles')),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(controller: input),
+            DropdownButton<String>(
+              value: lang,
+              isExpanded: true,
+              items: const [
+                DropdownMenuItem(value: 'en', child: Text('English')),
+                DropdownMenuItem(value: 'bn', child: Text('Bangla')),
+                DropdownMenuItem(value: 'ja', child: Text('Japanese')),
+                DropdownMenuItem(value: 'hi', child: Text('Hindi')),
+                DropdownMenuItem(value: 'ar', child: Text('Arabic')),
+              ],
+              onChanged: (v) => set(() => lang = v ?? 'en'),
             ),
-          );
-        },
+          ]),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(d, false),
+                child: Text(tr('Cancel'))),
+            TextButton(
+                onPressed: () => Navigator.pop(d, true),
+                child: Text(tr('Search'))),
+          ],
+        ),
       ),
     );
+    if (!mounted) return;
+    if (resume) await _send('play');
+    final query = input.text.trim();
+    if (ok != true || query.isEmpty) return;
+    setState(() {
+      _menu = true;
+      _tab = 'found';
+      _found = <String>[tr('Searching…')];
+    });
+    List<String>? list;
+    try {
+      list = await _viewCh?.invokeListMethod<String>(
+          'subSearch', {'query': query, 'lang': lang});
+    } catch (_) {}
+    if (mounted) setState(() => _found = list ?? const <String>[]);
+  }
+
+  Widget _mRow(String label,
+      {IconData? icon,
+      String value = '',
+      bool selected = false,
+      bool chevron = false,
+      Widget? mark,
+      VoidCallback? onTap}) {
+    final color = selected ? _green : Colors.white;
+    return InkWell(
+      onTap: onTap,
+      child: SizedBox(
+        height: 32,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          child: Row(children: [
+            if (icon != null) ...[
+              Icon(icon, size: 15, color: Colors.white),
+              const SizedBox(width: 9),
+            ],
+            Expanded(
+                child: Text(label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: color, fontSize: 12.5))),
+            if (mark != null) mark,
+            if (value.isNotEmpty)
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 90),
+                child: Text(value,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        color: selected ? _green : Colors.white60,
+                        fontSize: 12)),
+              ),
+            if (chevron)
+              const Icon(Icons.chevron_right, size: 16, color: Colors.white70),
+            if (selected) ...[
+              const SizedBox(width: 6),
+              const Icon(Icons.check, size: 15, color: _green),
+            ],
+          ]),
+        ),
+      ),
+    );
+  }
+
+  /// Old gear (pp-st): Play Speed, Audio, Subtitles, Quality,
+  /// Mirror, Source in a small box above the settings button.
+  Widget _menuBox() {
+    final cur = _current;
+    final audios = <String>{
+      for (final v in _variants)
+        if (v.audio.trim().isNotEmpty) v.audio.trim(),
+    }.toList()
+      ..sort();
+    final qualities = <int>{
+      for (final v in _variants)
+        if (v.quality > 0) v.quality,
+    }.toList()
+      ..sort((a, b) => b.compareTo(a));
+    final audioTracks = _trackList('audio');
+    final videoTracks = _trackList('video')
+      ..removeWhere((t) => (t['height'] as int) <= 0)
+      ..sort((a, b) => (b['height'] as int).compareTo(a['height'] as int));
+    final textTracks = _trackList('text');
+    final auto = _tracks['videoAuto'] != false;
+    final quality = (cur?.quality ?? 0) > 0 && qualities.length > 1
+        ? '${cur!.quality}P'
+        : '${auto ? '${tr('Auto')} ' : ''}${_qLabel(_videoH)}';
+    String audioNow = cur?.audio.trim() ?? '';
+    for (final t in audioTracks) {
+      if (audioNow.isEmpty && t['selected'] == true) audioNow = '${t['label']}';
+    }
+
+    final rows = <Widget>[];
+    switch (_tab) {
+      case 'Play Speed':
+        for (final sp in const [.5, .75, 1.0, 1.25, 1.5, 2.0]) {
+          rows.add(_mRow(sp == 1 ? tr('Normal') : '${sp}x',
+              selected: _speed == sp, onTap: () {
+            _setSpeed(sp);
+            _closeMenu();
+          }));
+        }
+      case 'Audio':
+        for (final a in audios) {
+          final i = _bestMatch((v) => v.audio.trim() == a);
+          rows.add(_mRow(a,
+              value: i >= 0 ? _variants[i].siteName : '',
+              selected: cur?.audio.trim() == a, onTap: () {
+            _closeMenu();
+            if (i >= 0) _switchTo(i);
+          }));
+        }
+        if (audioTracks.length > 1) {
+          for (final t in audioTracks) {
+            rows.add(_mRow('${t['label']}',
+                selected: t['selected'] == true,
+                onTap: () => _selectTrack(1, t)));
+          }
+        }
+        if (rows.isEmpty) rows.add(_mRow(tr('No other audio')));
+      case 'Subtitles':
+        rows.add(_mRow(tr('Off'), selected: _sub == 'Off', onTap: () {
+          setState(() => _sub = 'Off');
+          _closeMenu();
+          _send('subOff');
+        }));
+        for (final e in const {'bn': 'Bangla', 'ja': 'Japanese'}.entries) {
+          rows.add(_mRow(tr('Translate to ${e.value}'),
+              selected: _sub == e.value, onTap: () {
+            setState(() => _sub = e.value);
+            _closeMenu();
+            _send('subTranslate', {'target': e.key});
+          }));
+        }
+        rows.add(_mRow(tr('Search subtitles'), onTap: _searchSubs));
+        for (final t in textTracks) {
+          rows.add(_mRow('${t['label']}', selected: t['selected'] == true,
+              onTap: () {
+            setState(() => _sub = '${t['label']}');
+            _selectTrack(3, t);
+          }));
+        }
+      case 'found':
+        for (var i = 0; i < _found.length; i++) {
+          rows.add(_mRow(_found[i], onTap: () {
+            setState(() => _sub = 'On');
+            _closeMenu();
+            _send('subPick', {'index': i});
+          }));
+        }
+        if (_found.isEmpty) rows.add(_mRow(tr('Nothing found.')));
+      case 'Quality':
+        if (qualities.length > 1) {
+          for (final q in qualities) {
+            rows.add(_mRow('${q}P', selected: cur?.quality == q, onTap: () {
+              _closeMenu();
+              final i = _bestMatch((v) => v.quality == q);
+              if (i >= 0) _switchTo(i);
+            }));
+          }
+        } else {
+          rows.add(_mRow(tr('Auto'),
+              selected: auto, onTap: () => _selectTrack(2)));
+          for (final t in videoTracks) {
+            rows.add(_mRow('${t['height']}P',
+                selected: !auto && t['selected'] == true,
+                onTap: () => _selectTrack(2, t)));
+          }
+        }
+      case 'Source':
+        String? site;
+        for (var i = 0; i < _variants.length; i++) {
+          final v = _variants[i];
+          if (v.siteName != site) {
+            site = v.siteName;
+            rows.add(Padding(
+              padding: const EdgeInsets.fromLTRB(10, 7, 10, 2),
+              child: Text(v.siteName,
+                  style: const TextStyle(
+                      color: Colors.white54,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700)),
+            ));
+          }
+          final dot = switch (v.status) {
+            2 => const Color(0xFF2ECC71),
+            0 => const Color(0xFFE5484D),
+            1 => const Color(0xFFF5C518),
+            _ => null,
+          };
+          rows.add(_mRow(
+              _decodeHtml(v.label.trim().isEmpty ? v.siteName : v.label),
+              value: _failed.contains(v.url)
+                  ? tr('Not found')
+                  : [
+                      if (v.uncensored) 'U',
+                      if (v.quality > 0) '${v.quality}P',
+                      if (i == 0) tr('Best match'),
+                    ].join(' · '),
+              selected: i == _index,
+              mark: dot == null
+                  ? null
+                  : Padding(
+                      padding: const EdgeInsets.only(right: 5),
+                      child: Icon(Icons.circle, size: 8, color: dot)), onTap: () {
+            _closeMenu();
+            if (i == _index) {
+              _refresh();
+            } else {
+              _failed.remove(v.url);
+              _switchTo(i);
+            }
+          }));
+        }
+      default:
+        void open(String t) => setState(() => _tab = t);
+        rows.addAll([
+          for (final item in <(String, IconData, String)>[
+            (
+              'Play Speed',
+              Icons.play_circle_outline,
+              _speed == 1 ? tr('Normal') : '${_speed}x'
+            ),
+            ('Audio', Icons.volume_up_outlined, audioNow),
+            ('Subtitles', Icons.subtitles_outlined, tr(_sub)),
+            ('Quality', Icons.image_outlined, quality),
+            ('Mirror', Icons.flip, tr(_mirror ? 'On' : 'Off')),
+            ('Source', Icons.list, cur?.siteName ?? ''),
+          ])
+            _mRow(tr(item.$1),
+                icon: item.$2, value: item.$3, chevron: true, onTap: () {
+              if (item.$1 == 'Mirror') {
+                setState(() => _mirror = !_mirror);
+                _send('setMirror', {'on': _mirror});
+              } else {
+                open(item.$1);
+              }
+            }),
+        ]);
+    }
+    return Material(
+      color: const Color(0xEB1F1B16),
+      shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: const BorderSide(color: Colors.white12)),
+      clipBehavior: Clip.antiAlias,
+      child: SizedBox(
+        width: 220,
+        child: SingleChildScrollView(
+          key: ValueKey('menu-$_tab'),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            if (_tab.isNotEmpty) ...[
+              InkWell(
+                onTap: () => setState(() => _tab = ''),
+                child: SizedBox(
+                  height: 32,
+                  child: Row(children: [
+                    const Icon(Icons.chevron_left, size: 18, color: Colors.white),
+                    Text(tr(_tab == 'found' ? 'Subtitles' : _tab),
+                        style: const TextStyle(
+                            color: _green,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700)),
+                  ]),
+                ),
+              ),
+              const Divider(height: 1, color: Colors.white12),
+            ],
+            ...rows,
+          ]),
+        ),
+      ),
+    );
+  }
+
+  /// Fullscreen = this same player made bigger. The native view
+  /// stays alive, so nothing reloads or rebuffers.
+  void _fullscreen() {
+    final full = !_full;
+    setState(() {
+      _full = full;
+      _menu = false;
+    });
+    if (full) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      SystemChrome.setPreferredOrientations(_videoH > _videoW && _videoW > 0
+          ? [DeviceOrientation.portraitUp]
+          : [
+              DeviceOrientation.landscapeLeft,
+              DeviceOrientation.landscapeRight
+            ]);
+    } else {
+      _restoreSystem();
+    }
     _showControls();
   }
 
-  /// Expand: the same queue in the native fullscreen player,
-  /// starting at the mini player's position. Source/Audio/Quality
-  /// menus there group by the metas, like the old watch page.
-  Future<void> _fullscreen() async {
-    if (_variants.isEmpty || _index < 0) return;
-    // Stay paused on return: the native player has no position
-    // hand-back, and the lifecycle-resume path must not restart
-    // the mini player under / after the fullscreen one.
-    _wantPlay = false;
-    await _send('pause');
-    String clean(String v) => v.replaceAll('|', '/');
-    // Current first, then unfailed, proven-failed last: native
-    // auto-next must not retry a server the mini player already
-    // watched die before trying the rest.
-    final queue = <MiniVariant>[
-      _variants[_index],
-      for (var i = 0; i < _variants.length; i++)
-        if (i != _index && !_failed.contains(_variants[i].url))
-          _variants[i],
-      for (var i = 0; i < _variants.length; i++)
-        if (i != _index && _failed.contains(_variants[i].url))
-          _variants[i],
-    ];
-    await play(
-      [for (final v in queue) v.url],
-      [
-        for (final v in queue)
-          '${_decodeHtml(widget.title)} · ${v.siteName} · ${v.label}'
-      ],
-      0,
-      referer: _current?.referer.isNotEmpty ?? false ? _current!.referer : null,
-      referers: [for (final v in queue) v.referer],
-      metas: [
-        for (final v in queue)
-          '${clean(v.siteName)}|${clean(v.audio)}|${v.quality}|${clean(v.label)}'
-      ],
-      startSec: _posMs ~/ 1000,
-    );
+  void _restoreSystem() {
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setPreferredOrientations(const <DeviceOrientation>[]);
   }
 
   String _clock(int ms) {
@@ -963,11 +1151,27 @@ class _MiniWatchState extends State<MiniWatchScreen>
   Widget build(BuildContext context) {
     final cur = _current;
     final c = Theme.of(context).colorScheme;
-    return Scaffold(
+    return PopScope(
+      canPop: !_full && !_menu,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_menu) {
+          _closeMenu();
+        } else if (_full) {
+          _fullscreen();
+        }
+      },
+      child: Scaffold(
+      backgroundColor: _full ? Colors.black : null,
       body: SafeArea(
-        child: Column(children: [
-          AspectRatio(
-            aspectRatio: 16 / 9,
+        top: !_full,
+        bottom: !_full,
+        left: !_full,
+        right: !_full,
+        child: LayoutBuilder(builder: (_, box) => Column(children: [
+          SizedBox(
+            width: box.maxWidth,
+            height: _full ? box.maxHeight : box.maxWidth * 9 / 16,
             child: ColoredBox(
               color: Colors.black,
               child: Stack(fit: StackFit.expand, children: [
@@ -993,6 +1197,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
                         _send('setSpeed', {'speed': _speed});
                       }
                       if (!_wantPlay) _send('pause');
+                      if (_mirror) _send('setMirror', {'on': true});
+                      _sub = 'Off';
+                      _tracks = const {};
                       _tick();
                     },
                   )
@@ -1008,7 +1215,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: () {
-                      if (_controls && _playing) {
+                      if (_menu) {
+                        _closeMenu();
+                      } else if (_controls && _playing) {
                         setState(() => _controls = false);
                       } else {
                         _showControls();
@@ -1059,131 +1268,108 @@ class _MiniWatchState extends State<MiniWatchScreen>
                   ),
                 if (_controls || _error.isNotEmpty || cur == null)
                   _overlay(cur),
+                if (_menu && _variants.isNotEmpty)
+                  Positioned(
+                    top: 6,
+                    right: 8,
+                    bottom: 66,
+                    child: Align(
+                        alignment: Alignment.bottomRight, child: _menuBox()),
+                  ),
               ]),
             ),
           ),
           Expanded(child: _below(cur, c)),
-        ]),
+        ])),
       ),
+    ),
     );
   }
 
   Widget _overlay(MiniVariant? cur) {
+    const white = Colors.white;
+    Widget btn(IconData icon, String tip, VoidCallback? onTap) => IconButton(
+          tooltip: tr(tip),
+          visualDensity: VisualDensity.compact,
+          icon: Icon(icon, color: white, size: 22),
+          onPressed: onTap,
+        );
+    final q = (cur?.quality ?? 0) > 0 ? '${cur!.quality}P' : _qLabel(_videoH);
     return Positioned.fill(
       child: Column(children: [
-        Row(children: [
-          IconButton(
-            tooltip: tr('Close'),
-            icon: const Icon(Icons.chevron_left, color: Colors.white),
-            onPressed: () => Navigator.of(context).maybePop(),
-          ),
-          Expanded(
-            child: Text(_decodeHtml(widget.title),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                    color: Colors.white, fontWeight: FontWeight.w700)),
-          ),
-          if (cur != null)
-            IconButton(
-              tooltip: tr('Fullscreen'),
-              icon: const Icon(Icons.fullscreen, color: Colors.white),
-              onPressed: _fullscreen,
+        Align(
+          alignment: Alignment.topLeft,
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Material(
+              color: Colors.black45,
+              shape: const CircleBorder(
+                  side: BorderSide(color: Colors.white24)),
+              child: btn(Icons.chevron_left, 'Close',
+                  () => Navigator.of(context).maybePop()),
             ),
-        ]),
-        const Spacer(),
-        if (cur != null && _error.isEmpty)
-          Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-            _roundBtn(Icons.replay_10, () => _seekBy(-10000)),
-            const SizedBox(width: 24),
-            _roundBtn(_playing ? Icons.pause : Icons.play_arrow, _togglePlay,
-                big: true),
-            const SizedBox(width: 24),
-            _roundBtn(Icons.forward_10, () => _seekBy(10000)),
-          ]),
-        const Spacer(),
-        if (cur != null || _variants.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 4, 2),
-            child: Row(children: [
-              IconButton(
-                tooltip: tr(_muted ? 'Unmute' : 'Mute'),
-                icon: Icon(_muted ? Icons.volume_off : Icons.volume_up,
-                    color: Colors.white, size: 20),
-                onPressed: cur == null ? null : _toggleMute,
-              ),
-              Text(_clock(_posMs),
-                  style: const TextStyle(color: Colors.white70, fontSize: 11)),
-              Expanded(
-                child: SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    trackHeight: 2.5,
-                    activeTrackColor: Colors.white,
-                    thumbColor: Colors.white,
-                    inactiveTrackColor: Colors.white24,
-                    thumbShape:
-                        const RoundSliderThumbShape(enabledThumbRadius: 6),
-                    overlayShape:
-                        const RoundSliderOverlayShape(overlayRadius: 12),
-                  ),
-                  child: Slider(
-                    value: _durMs > 0 ? _posMs.clamp(0, _durMs).toDouble() : 0,
-                    max: _durMs > 0 ? _durMs.toDouble() : 1,
-                    onChangeStart: (_) {
-                      _dragging = true;
-                      _hideTimer?.cancel();
-                    },
-                    onChanged: (v) => setState(() => _posMs = v.toInt()),
-                    onChangeEnd: (v) {
-                      _dragging = false;
-                      _send('seekTo', {'positionMs': v.toInt()});
-                      _armHide();
-                    },
-                  ),
-                ),
-              ),
-              Text(_clock(_durMs),
-                  style: const TextStyle(color: Colors.white70, fontSize: 11)),
-              if (cur != null &&
-                  (cur.quality > 0 || _videoH > 0)) ...[
-                const SizedBox(width: 6),
-                Text(
-                    cur.quality > 0
-                        ? '${cur.quality}P'
-                        : _qLabel(_videoH),
-                    style:
-                        const TextStyle(color: Colors.white70, fontSize: 11)),
-              ],
-              IconButton(
-                tooltip: tr('Settings'),
-                icon: const Icon(Icons.settings, color: Colors.white),
-                onPressed: _variants.isEmpty ? null : _gearMenu,
-              ),
-              IconButton(
-                tooltip: tr('Fullscreen'),
-                icon: const Icon(Icons.fullscreen, color: Colors.white),
-                onPressed: _fullscreen,
-              ),
-            ]),
           ),
+        ),
+        const Spacer(),
+        if (cur != null || _variants.isNotEmpty) ...[
+          SizedBox(
+            height: 24,
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 2.5,
+                activeTrackColor: white,
+                thumbColor: white,
+                inactiveTrackColor: Colors.white24,
+                thumbShape:
+                    const RoundSliderThumbShape(enabledThumbRadius: 6),
+                overlayShape:
+                    const RoundSliderOverlayShape(overlayRadius: 12),
+              ),
+              child: Slider(
+                value: _durMs > 0 ? _posMs.clamp(0, _durMs).toDouble() : 0,
+                max: _durMs > 0 ? _durMs.toDouble() : 1,
+                onChangeStart: (_) {
+                  _dragging = true;
+                  _hideTimer?.cancel();
+                },
+                onChanged: (v) => setState(() => _posMs = v.toInt()),
+                onChangeEnd: (v) {
+                  _dragging = false;
+                  _send('seekTo', {'positionMs': v.toInt()});
+                  _armHide();
+                },
+              ),
+            ),
+          ),
+          Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                btn(_playing ? Icons.pause : Icons.play_arrow,
+                    _playing ? 'Pause' : 'Play',
+                    cur == null ? null : _togglePlay),
+                btn(_muted ? Icons.volume_off : Icons.volume_up,
+                    _muted ? 'Unmute' : 'Mute',
+                    cur == null ? null : _toggleMute),
+                Flexible(
+                  child: Text('${_clock(_posMs)} / ${_clock(_durMs)}',
+                      maxLines: 1,
+                      style: const TextStyle(
+                          color: Colors.white70, fontSize: 12)),
+                ),
+                Text(q,
+                    style: const TextStyle(
+                        color: white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700)),
+                btn(Icons.tune, 'Settings',
+                    _variants.isEmpty ? null : _gearMenu),
+                btn(_full ? Icons.fullscreen_exit : Icons.fullscreen,
+                    'Fullscreen', cur == null ? null : _fullscreen),
+              ]),
+        ],
       ]),
     );
   }
-
-  Widget _roundBtn(IconData icon, VoidCallback onTap, {bool big = false}) =>
-      GestureDetector(
-        onTap: onTap,
-        child: Container(
-          width: big ? 62 : 48,
-          height: big ? 62 : 48,
-          decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: .35),
-            shape: BoxShape.circle,
-            border: Border.all(color: Colors.white24),
-          ),
-          child: Icon(icon, color: Colors.white, size: big ? 34 : 26),
-        ),
-      );
 
   Widget _below(MiniVariant? cur, ColorScheme c) {
     // Old pp-body, exactly: Refresh / Download action row, title

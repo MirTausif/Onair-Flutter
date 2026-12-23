@@ -102,6 +102,10 @@ class JavItem {
   // phone); the card tries primary -> Worker proxy -> this alt
   // before any placeholder. Mutable: live merge fills it later.
   String posterAlt = '';
+  // Javtiful Shorts API only: direct HLS stream of the short (m3u8)
+  // and the actress slug, '' for every other item.
+  String shortMedia = '';
+  String actSlug = '';
   void addPosterAlt(String url) {
     final String u = url.trim();
     if (u.isEmpty || u == poster || u == posterAlt) return;
@@ -4272,41 +4276,198 @@ Future<Uint8List?> fetchLogoBytes(String url, {String referer = ''}) {
 // Javtiful reel: browse/search listing, stream via old ticket POST
 // (javtiful.com/video/<id>/playback), fallback = generic raceResolve.
 
-/// Javtiful shorts, page by page (infinite reel / profile grid).
-/// Page 2+ appends Javtiful's page query; callers dedupe by URL,
-/// so a site that ignores the query yields zero new rows and the
-/// caller marks the list exhausted instead of looping forever.
-/// Page 2+ never falls back to catalogue posters (that would fake
-/// more shorts); it returns [] on failure/empty.
+/// Javtiful Shorts from the site's own Shorts JSON API (same as the
+/// old Onair 2.0 hub): /shorts/feed (shuffled feed, cursor paging) and
+/// /shorts/api/actresses/<slug>?page=N (actress profile). The old
+/// version scraped the normal video listing, so full-length videos
+/// showed up as "shorts". Failure returns [] (honest Retry), never
+/// catalogue posters.
+String _shCursor = '';
+String _shFeed = '';
+
+Future<Map<String, dynamic>?> _shortsJson(String url, int sec) async {
+  try {
+    final AdultFetchResult r = await adultGet(url,
+        timeoutSec: sec,
+        referer: 'https://javtiful.com/shorts',
+        headers: const <String, String>{
+          'Accept': 'application/json, text/plain, */*',
+          'X-Requested-With': 'XMLHttpRequest',
+        });
+    if (!r.ok) return null;
+    String t = r.body.trim();
+    final int a = t.indexOf('{');
+    final int b = t.lastIndexOf('}');
+    if (a < 0 || b <= a) return null;
+    t = t.substring(a, b + 1);
+    final dynamic d = jsonDecode(t);
+    return d is Map<String, dynamic> ? d : null;
+  } catch (e) {
+    debugPrint('shorts json failed: $e');
+    return null;
+  }
+}
+
+String _shAbs(dynamic v) => _abs('https://javtiful.com/', '${v ?? ''}');
+
+int _shInt(dynamic v) {
+  if (v == null) return 0;
+  if (v is num) return v.round();
+  final RegExpMatch? m =
+      RegExp(r'([\d.,]+)\s*([KMB])?', caseSensitive: false)
+          .firstMatch('$v');
+  if (m == null) return 0;
+  final double n = double.tryParse(m.group(1)!.replaceAll(',', '')) ?? 0;
+  final String u = (m.group(2) ?? '').toUpperCase();
+  final double mul = u == 'K' ? 1e3 : u == 'M' ? 1e6 : u == 'B' ? 1e9 : 1;
+  return (n * mul).round();
+}
+
+String _shSlugName(String slug) => Uri.decodeComponent(slug)
+    .replaceAll(RegExp(r'[-_]+'), ' ')
+    .trim()
+    .split(' ')
+    .map((String w) =>
+        w.isEmpty ? w : w[0].toUpperCase() + w.substring(1))
+    .join(' ');
+
+JavItem? _shortFromApi(dynamic raw, String actressSlug) {
+  if (raw is! Map) return null;
+  final Map<dynamic, dynamic> it = raw;
+  final String uid = '${it['uid'] ?? it['id'] ?? ''}';
+  String media = _shAbs(it['media']);
+  if (media.isEmpty && RegExp(r'^[0-9a-f]{32}$').hasMatch(uid)) {
+    media = 'https://shorts.avtik.com/shorts/playback/$uid/v1/v720.m3u8';
+  }
+  String slug = actressSlug;
+  String name = '';
+  String avatar = '';
+  final dynamic act = it['actress'];
+  if (act is Map) {
+    final RegExpMatch? m = RegExp(r'actress/(?:shorts/)?([^/?#]+)')
+        .firstMatch('${act['url'] ?? ''}');
+    final String fromUrl = m == null ? '' : m.group(1)!;
+    final String handle = '${act['handle'] ?? ''}'.replaceFirst('@', '');
+    if (fromUrl.isNotEmpty) {
+      slug = Uri.decodeComponent(fromUrl);
+    } else if (handle.isNotEmpty) {
+      slug = handle;
+    }
+    name = '${act['name'] ?? ''}'.trim();
+    avatar = _shAbs(act['avatar'] ?? act['avatar_url'] ?? act['image']);
+  }
+  if (name.isEmpty && slug.isNotEmpty) name = _shSlugName(slug);
+  String poster =
+      _shAbs(it['poster'] ?? it['thumbnail'] ?? it['thumb']);
+  if (poster.isEmpty) poster = avatar;
+  if (media.isEmpty || poster.isEmpty) return null;
+  final String cap = '${it['caption'] ?? it['title'] ?? 'Short'}';
+  String code = '${it['code'] ?? it['product_code'] ?? it['productCode'] ?? ''}'
+      .toUpperCase();
+  if (code.isEmpty) {
+    code = RegExp(r'\b[A-Z]{2,8}-\d{2,5}\b').firstMatch(cap)?.group(0) ?? '';
+  }
+  int part = _shInt(it['part'] ?? it['part_number'] ?? it['partNumber']);
+  if (part == 0) {
+    final RegExpMatch? pm =
+        RegExp(r'\bPart\s*#?\s*(\d{1,3})\b', caseSensitive: false)
+            .firstMatch(cap);
+    if (pm != null) part = int.tryParse(pm.group(1)!) ?? 0;
+  }
+  // One label everywhere: "CODE Name Part N" (old hub). Ends with a
+  // two-word name when there is no part, so actressOfTitle() finds it.
+  final String label = <String>[
+    if (code.isNotEmpty) code,
+    if (name.isNotEmpty) name,
+    if (part > 0) 'Part $part',
+  ].join(' ');
+  final String title = label.isNotEmpty
+      ? label
+      : cap.replaceAll(RegExp(r'#\S+'), '').replaceAll(RegExp(r'\s+'), ' ').trim();
+  final String key = uid.isNotEmpty ? uid : media;
+  final String url = 'https://javtiful.com/shorts/$key';
+  final JavItem out = JavItem(
+    code: code,
+    site: 'javtiful',
+    title: title.isEmpty ? 'Short' : title,
+    poster: poster,
+    url: url,
+    siteName: 'Javtiful',
+    sources: <JavSource>[JavSource('javtiful', url, 1)],
+    durationSec:
+        _shInt(it['duration'] ?? it['duration_seconds']),
+    views: _shInt(it['views'] ?? it['view_count'] ?? it['views_count']),
+  );
+  out.shortMedia = media;
+  out.actSlug = slug;
+  return out;
+}
+
+String _shActressSlug(String name) => name
+    .trim()
+    .toLowerCase()
+    .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+    .replaceAll(RegExp(r'^-+|-+$'), '');
+
 Future<List<JavItem>> fetchJavShorts(
     {String actress = '', int page = 1}) async {
-  final AdultSite site =
-      javSites.firstWhere((AdultSite s) => s.id == 'javtiful');
-  String url =
-      actress.isEmpty ? site.browseUrl() : site.searchUrl(actress);
-  if (page > 1) {
-    url += (url.contains('?') ? '&' : '?') + 'page=$page';
+  final List<dynamic> raw = <dynamic>[];
+  String slug = '';
+  if (actress.trim().isNotEmpty) {
+    slug = _shActressSlug(actress);
+    if (slug.isEmpty) return <JavItem>[];
+    final Map<String, dynamic>? d = await _shortsJson(
+        'https://javtiful.com/shorts/api/actresses/'
+        '${Uri.encodeComponent(slug)}?page=$page&sort=latest',
+        page == 1 ? 25 : 18);
+    final dynamic data = d == null ? null : d['data'];
+    final dynamic listing = data is Map ? data['listing'] : null;
+    final dynamic items = listing is Map ? listing['items'] : null;
+    if (items is List) raw.addAll(items);
+  } else {
+    Map<String, dynamic>? f;
+    if (page > 1 && _shCursor.isNotEmpty) {
+      f = await _shortsJson(
+          'https://javtiful.com/shorts/feed?cursor='
+          '${Uri.encodeComponent(_shCursor)}&feed='
+          '${Uri.encodeComponent(_shFeed)}',
+          9);
+    }
+    bool ok(Map<String, dynamic>? m) =>
+        m != null && m['items'] is List && (m['items'] as List).isNotEmpty;
+    // The cursor is cookie-bound and often answers 409 in the app:
+    // restart the shuffled feed instead (callers dedupe by URL).
+    if (!ok(f)) f = await _shortsJson('https://javtiful.com/shorts/feed', 25);
+    if (!ok(f)) f = await _shortsJson('https://javtiful.com/shorts/feed/', 20);
+    if (ok(f)) {
+      _shCursor = '${f!['cursor'] ?? ''}';
+      _shFeed = '${f['feed'] ?? ''}';
+      raw.addAll(f['items'] as List);
+    }
   }
-  final AdultFetchResult r = await adultGet(url, timeoutSec: 15);
-  if (r.ok) {
-    final Set<String> seenShort = <String>{};
-    final List<JavItem> items = parseListing(r.body, site, r.url, limit: 80)
-        .where((JavItem i) =>
-            i.url.contains('/video/') && seenShort.add(i.url))
-        .toList();
-    if (items.isNotEmpty) return items;
+  final Set<String> seen = <String>{};
+  final List<JavItem> out = <JavItem>[];
+  for (final dynamic r in raw) {
+    final JavItem? it = _shortFromApi(r, slug);
+    if (it != null && seen.add(it.url)) out.add(it);
   }
-  if (page > 1) return <JavItem>[];
-  // Catalogue fallback so the reel is never a dead screen. Await the
-  // load: opening Shorts before the hub left items empty here.
-  await JavCatalogue.instance.load();
-  final JavCatalogue cat = JavCatalogue.instance;
-  return actress.isEmpty
-      ? cat.items.where((JavItem i) => i.poster.isNotEmpty).take(80).toList()
-      : cat.byActress(actress, limit: 80);
+  return out;
 }
 
 Future<AdultServer?> resolveShortStream(JavItem item) async {
+  // Real short (Shorts API): the stream is already known, no page
+  // scraping and no full-length video fallback.
+  if (item.shortMedia.isNotEmpty) {
+    return AdultServer(
+      site: 'javtiful',
+      pageUrl: 'https://javtiful.com/shorts',
+      name: 'Javtiful Short',
+      streamUrl: item.shortMedia,
+      quality: 720,
+      referer: 'https://javtiful.com/shorts',
+    );
+  }
+  if (!item.url.contains('/video/')) return null;
   if (item.site == 'javtiful' || item.url.contains('javtiful.com')) {
     final AdultServer? s = await _javtifulStream(item);
     if (s != null) return s;

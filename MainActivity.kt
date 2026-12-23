@@ -107,7 +107,7 @@ class MainActivity : FlutterActivity() {
         // .kt file, so the existing workflow cp list already covers it.
         flutterEngine.platformViewsController.registry.registerViewFactory(
             "onair/inline",
-            InlineVideoFactory(flutterEngine.dartExecutor.binaryMessenger))
+            InlineVideoFactory(flutterEngine.dartExecutor.binaryMessenger, this))
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "onair")
         // Engine recreated: the old Chat's Firestore listener would
         // otherwise keep invoking the dead channel forever.
@@ -734,18 +734,21 @@ class MainActivity : FlutterActivity() {
  * "onair/inline_<id>": play / pause / setMuted / seekTo / state
  * (positionMs, durationMs, playing, buffering, error).
  */
-class InlineVideoFactory(private val messenger: BinaryMessenger) :
+class InlineVideoFactory(
+    private val messenger: BinaryMessenger,
+    private val screen: android.app.Activity) :
     PlatformViewFactory(StandardMessageCodec.INSTANCE) {
     override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
         @Suppress("UNCHECKED_CAST")
         val params = args as? Map<String, Any?> ?: emptyMap()
-        return InlineVideoView(context, messenger, viewId, params)
+        return InlineVideoView(context, screen, messenger, viewId, params)
     }
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class InlineVideoView(
     context: Context,
+    private val screen: android.app.Activity,
     messenger: BinaryMessenger,
     viewId: Int,
     params: Map<String, Any?>,
@@ -754,6 +757,10 @@ class InlineVideoView(
     private val texture = TextureView(context)
     private var player: ExoPlayer? = null
     private var error = ""
+    // Main mini player: subtitles (stream tracks, search, AI translate).
+    private val subView = androidx.media3.ui.SubtitleView(context)
+    private val subs = ExternalSubs(screen, { player }, { subView })
+    private var subPicker: ((Int) -> Unit)? = null
     // Drama Rush portrait player modes; default "fill" keeps the
     // existing reel crop for every current inline caller.
     private var aspectMode = "fill"
@@ -762,6 +769,7 @@ class InlineVideoView(
 
     init {
         root.addView(texture, FrameLayout.LayoutParams(-1, -1))
+        root.addView(subView, FrameLayout.LayoutParams(-1, -1))
         val url = params["url"] as? String ?: ""
         val referer = params["referer"] as? String ?: ""
         // Per-stream headers from the resolver (UA/Cookie): the
@@ -804,12 +812,20 @@ class InlineVideoView(
                     DefaultMediaSourceFactory(DefaultDataSource.Factory(context, http)))
                 .build()
             player = p
+            // Subtitles start Off, like the old player.
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
             p.setVideoTextureView(texture)
             p.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             p.volume = if (muted) 0f else 1f
             p.addListener(object : Player.Listener {
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
                     applyCrop(videoSize)
+                }
+                override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
+                    if (C.TRACK_TYPE_TEXT !in p.trackSelectionParameters.disabledTrackTypes) {
+                        subView.setCues(cueGroup.cues)
+                    }
                 }
                 override fun onPlayerError(e: PlaybackException) {
                     error = e.errorCodeName
@@ -870,6 +886,61 @@ class InlineVideoView(
                     p?.setPlaybackSpeed(speed.coerceIn(0.25f, 3f))
                     result.success(null)
                 }
+                "tracks" -> result.success(mapOf(
+                    "audio" to trackList(C.TRACK_TYPE_AUDIO),
+                    "video" to trackList(C.TRACK_TYPE_VIDEO),
+                    "text" to trackList(C.TRACK_TYPE_TEXT),
+                    "videoAuto" to (p?.trackSelectionParameters?.overrides?.values
+                        ?.none { it.type == C.TRACK_TYPE_VIDEO } ?: true)))
+                "selectTrack" -> {
+                    selectTrack(call.argument<Int>("type") ?: 0,
+                        call.argument<Int>("group") ?: -1,
+                        call.argument<Int>("track") ?: -1)
+                    result.success(null)
+                }
+                "setMirror" -> {
+                    texture.scaleX = if (call.argument<Boolean>("on") == true) -1f else 1f
+                    result.success(null)
+                }
+                "subOff" -> {
+                    subs.clear()
+                    selectTrack(C.TRACK_TYPE_TEXT, -1, -1)
+                    subView.setCues(emptyList())
+                    result.success(null)
+                }
+                "subTranslate" -> {
+                    subs.translate(call.argument<String>("target") ?: "bn")
+                    result.success(null)
+                }
+                "subSearch" -> {
+                    val query = (call.argument<String>("query") ?: "").take(200)
+                    val lang = call.argument<String>("lang") ?: "en"
+                    kotlin.concurrent.thread {
+                        val titles = try {
+                            val list = SubSearch.find(query, lang)
+                            screen.runOnUiThread {
+                                subPicker = { i ->
+                                    list.getOrNull(i)?.let { pick ->
+                                        kotlin.concurrent.thread {
+                                            try {
+                                                val text = SubSearch.download(pick)
+                                                screen.runOnUiThread { if (!disposed) subs.load(text) }
+                                            } catch (_: Exception) { }
+                                        }
+                                    }
+                                }
+                            }
+                            list.map { it.title }
+                        } catch (_: Exception) { emptyList<String>() }
+                        screen.runOnUiThread {
+                            try { result.success(titles) } catch (_: Exception) { }
+                        }
+                    }
+                }
+                "subPick" -> {
+                    subPicker?.invoke(call.argument<Int>("index") ?: -1)
+                    result.success(null)
+                }
                 "setEnhance" -> {
                     // Same matrix as PlayerActivity.enhance:
                     // contrast 1+.06/level, saturation 1+.12/level.
@@ -928,6 +999,40 @@ class InlineVideoView(
         }
     }
 
+    private fun trackList(type: Int): List<Map<String, Any>> {
+        val out = ArrayList<Map<String, Any>>()
+        val p = player ?: return out
+        p.currentTracks.groups.forEachIndexed { g, group ->
+            if (group.type != type) return@forEachIndexed
+            for (t in 0 until group.length) {
+                if (!group.isTrackSupported(t)) continue
+                val f = group.getTrackFormat(t)
+                val language = f.language?.takeIf { it != "und" }
+                    ?.let { java.util.Locale.forLanguageTag(it).displayLanguage }
+                out.add(mapOf("group" to g, "track" to t,
+                    "label" to (f.label ?: language ?: "Track ${out.size + 1}"),
+                    "height" to f.height.coerceAtLeast(0),
+                    "selected" to group.isTrackSelected(t)))
+            }
+        }
+        return out
+    }
+
+    /** track < 0: video/audio back to Auto, subtitles Off. */
+    private fun selectTrack(type: Int, group: Int, track: Int) {
+        val p = player ?: return
+        val b = p.trackSelectionParameters.buildUpon().clearOverridesOfType(type)
+        val g = p.currentTracks.groups.getOrNull(group)
+        if (g != null && g.type == type && track in 0 until g.length) {
+            b.setTrackTypeDisabled(type, false).addOverride(
+                androidx.media3.common.TrackSelectionOverride(g.mediaTrackGroup, track))
+            if (type == C.TRACK_TYPE_TEXT) subs.clear()
+        } else if (type == C.TRACK_TYPE_TEXT) {
+            b.setTrackTypeDisabled(type, true)
+        }
+        p.trackSelectionParameters = b.build()
+    }
+
     /** Center-crop (fill) the TextureView, vertical-reel style. */
     private fun applyCrop(size: VideoSize) {
         if (disposed || size.width <= 0 || size.height <= 0) return
@@ -963,6 +1068,7 @@ class InlineVideoView(
     override fun dispose() {
         if (disposed) return
         disposed = true
+        subs.clear()
         channel.setMethodCallHandler(null)
         player?.let {
             // A throw here (codec already gone) crashed the swipe

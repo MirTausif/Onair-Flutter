@@ -1021,6 +1021,16 @@ bool _duplicateLaunch(String sig) {
   return false;
 }
 
+/// Opens the browser on its own start page.
+Future<void> openBrowser() async {
+  if (_duplicateLaunch('browser-home')) return;
+  try {
+    await _ch.invokeMethod('browse', <String, dynamic>{});
+  } catch (e) {
+    debugPrint('browse failed: $e');
+  }
+}
+
 /// Opens the in-app browser. [hideBar] = fullscreen, no URL bar (Kick/embeds).
 /// [undercover] = BrowsOn private tab: no history, wiped on close.
 Future<void> browse(String url,

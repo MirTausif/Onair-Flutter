@@ -5731,41 +5731,6 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 _verifyChips(
                     _verify, _verifyOpened, item.code, _liveMerge),
                 const SizedBox(height: 16),
-                Text(tr('Source'),
-                    style: const TextStyle(
-                        fontSize: 16, fontWeight: FontWeight.w800)),
-                if (_servers.isEmpty && _busy)
-                  ListTile(
-                    leading: const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2)),
-                    title: Text(tr('Checking servers…')),
-                  ),
-                if (_servers.isEmpty && !_busy)
-                  ListTile(title: Text(tr('No server extracted yet'))),
-                ..._servers.map((AdultServer s) {
-                  return ListTile(
-                    dense: true,
-                    leading: ServerDot(status: s.status),
-                    title: Row(
-                      children: <Widget>[
-                        if (s.uncensored) ...<Widget>[
-                          const UBadge(),
-                          const SizedBox(width: 6),
-                        ],
-                        Expanded(child: Text(s.name)),
-                      ],
-                    ),
-                    subtitle: Text(
-                      s.quality > 0
-                          ? '${s.quality}p · ${adultSiteName(s.site)}'
-                          : adultSiteName(s.site),
-                    ),
-                    trailing: const Icon(Icons.play_circle_outline),
-                    onTap: () => _playServer(s),
-                  );
-                }),
                 if (actress.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 18),
                   Text(tr('Performers'),

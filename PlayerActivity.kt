@@ -83,7 +83,7 @@ class PlayerActivity : Activity() {
     private val sleeper = Handler(Looper.getMainLooper())
     private val sleep = Runnable { panel?.dismiss(); finish() }
     private var panel: android.app.Dialog? = null
-    private val subs = ExternalSubs(this, { player }, { playerView })
+    private val subs = ExternalSubs(this, { player }, { playerView?.subtitleView })
     private var errorBox: android.widget.LinearLayout? = null
     private var shortsMode = false
     private var resumeAfterPick = false
@@ -106,7 +106,7 @@ class PlayerActivity : Activity() {
     private var seekBar: android.widget.SeekBar? = null
     private var timeLabel: TextView? = null
     private var liveBadge: TextView? = null
-    private var spinner: android.widget.ProgressBar? = null
+    private var spinner: View? = null
     private var swipeLabel: TextView? = null // brightness/volume %
     private var swipeMode = 0 // 0 undecided, 1 brightness, 2 volume
     private var swipeAccum = 0f
@@ -825,9 +825,9 @@ class PlayerActivity : Activity() {
             // Thin old-player track. Layer ids are mandatory or the
             // track never clips by progress (thick white slab bug).
             fun track(color: Int) = GradientDrawable().apply {
-                cornerRadius = dp(2).toFloat()
+                cornerRadius = dp(1).toFloat()
                 setColor(color)
-                setSize(0, dp(3))
+                setSize(0, dp(2))
             }
             progressDrawable = android.graphics.drawable.LayerDrawable(arrayOf(
                 track(Color.argb(60, 255, 255, 255)),
@@ -836,17 +836,19 @@ class PlayerActivity : Activity() {
                     android.graphics.drawable.ClipDrawable.HORIZONTAL))).apply {
                 setId(0, android.R.id.background)
                 setId(1, android.R.id.progress)
-                setLayerInset(0, 0, dp(5), 0, dp(5))
-                setLayerInset(1, 0, dp(5), 0, dp(5))
+                for (i in 0..1) {
+                    setLayerHeight(i, dp(2))
+                    setLayerGravity(i, Gravity.CENTER_VERTICAL or Gravity.FILL_HORIZONTAL)
+                }
             }
             thumb = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setSize(dp(10), dp(10))
+                setSize(dp(12), dp(12))
                 setColor(Color.WHITE)
             }
-            thumbOffset = dp(5)
+            thumbOffset = dp(6)
             splitTrack = false
-            setPadding(dp(5), dp(10), dp(5), dp(10))
+            setPadding(dp(6), dp(10), dp(6), dp(10))
             setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: android.widget.SeekBar, v: Int, user: Boolean) {
                     if (user && p.duration > 0) {
@@ -1026,14 +1028,9 @@ class PlayerActivity : Activity() {
         }
         errorBox = box
         errorText = message
-        spinner = android.widget.ProgressBar(this).apply {
-            visibility = View.GONE
-            if (Build.VERSION.SDK_INT >= 21)
-                indeterminateTintList =
-                    android.content.res.ColorStateList.valueOf(Color.WHITE)
-        }
+        spinner = BufferRing(this).apply { visibility = View.GONE }
         // Old frames: a spinning ring around the play button.
-        root.addView(spinner, FrameLayout.LayoutParams(dp(84), dp(84), Gravity.CENTER))
+        root.addView(spinner, FrameLayout.LayoutParams(dp(76), dp(76), Gravity.CENTER))
         root.addView(box, FrameLayout.LayoutParams(dp(360), -2, Gravity.CENTER))
         // Old-player swipe indicator (gShow): centre pill with %.
         swipeLabel = TextView(this).apply {
@@ -1306,9 +1303,6 @@ class PlayerActivity : Activity() {
                     if (perItemReferer) {
                         http.setItemReferer(referers.getOrNull(now))
                     }
-                }
-                item?.mediaMetadata?.title?.takeIf { it.isNotEmpty() }?.let {
-                    Toast.makeText(this@PlayerActivity, it, Toast.LENGTH_SHORT).show()
                 }
                 // A track chosen for one channel does not apply to the next.
                 // No prepare() here: ExoPlayer prepares the new item itself,
@@ -1652,6 +1646,37 @@ class PlayerActivity : Activity() {
             else String.format(java.util.Locale.US, "%d:%02d", m, sec)
     }
 
+    /** Puts the buffer ring exactly on the edge of the play button. */
+    private fun alignRing() {
+        val ring = spinner ?: return
+        val btn = playButton ?: return
+        ring.post {
+            if (btn.width == 0 || ring.width == 0) return@post
+            val a = IntArray(2); val b = IntArray(2)
+            btn.getLocationInWindow(a); ring.getLocationInWindow(b)
+            ring.translationX += (a[0] + btn.width / 2f) - (b[0] + ring.width / 2f)
+            ring.translationY += (a[1] + btn.height / 2f) - (b[1] + ring.height / 2f)
+        }
+    }
+
+    /** Thin spinning arc drawn on its own bounds edge. */
+    private class BufferRing(c: android.content.Context) : View(c) {
+        private val w = 2.5f * resources.displayMetrics.density
+        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = w
+            strokeCap = android.graphics.Paint.Cap.ROUND
+            color = Color.WHITE
+        }
+        private val box = android.graphics.RectF()
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            box.set(w / 2, w / 2, width - w / 2, height - w / 2)
+            val turn = (android.os.SystemClock.uptimeMillis() % 1000L) * 0.36f
+            canvas.drawArc(box, turn - 90f, 100f, false, paint)
+            postInvalidateOnAnimation()
+        }
+    }
+
     /** Keeps centre cluster, bottom panel and spinner truthful. */
     private fun refreshOverlay() {
         val p = player ?: return
@@ -1670,7 +1695,7 @@ class PlayerActivity : Activity() {
         nextButton?.alpha = if (p.hasNextMediaItem()) 1f else 0.35f
         val buffering = p.playbackState == Player.STATE_BUFFERING
         spinner?.visibility = if (buffering) View.VISIBLE else View.GONE
-        centreCluster?.alpha = if (buffering) 0.45f else 1f
+        if (buffering) alignRing()
         val live = p.isCurrentMediaItemLive
         liveBadge?.visibility = if (live) View.VISIBLE else View.GONE
         // Old live player has no -10/+10 (nothing to seek in a
@@ -2670,7 +2695,7 @@ private fun http(url: String, headers: Map<String, String> = emptyMap(), body: S
  *       -> {"results":[{"title":"...","fileId":123,"zip":"https://..."}]}
  *  GET  /subs/download?fileId=<id> -> .srt/.vtt text, or {"link":"https://..."}
  */
-private object SubSearch {
+internal object SubSearch {
     class Result(val title: String, val fileId: Int = 0, val zip: String = "")
     private const val WORKER = "https://onair-ai.tausif01729.workers.dev"
 
@@ -2715,7 +2740,7 @@ private object SubSearch {
 
 /** Draws a loaded subtitle file over the video, so the stream never restarts. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, val view: () -> PlayerView?) {
+internal class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, val view: () -> androidx.media3.ui.SubtitleView?) {
     private class Line(val from: Long, val to: Long, var text: String)
     private var lines = listOf<Line>()
     private var offset = 0L
@@ -2751,7 +2776,7 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
                 .map { it.text }.distinct().joinToString("\n")
             if (text != shown) {
                 shown = text
-                view()?.subtitleView?.setCues(
+                view()?.setCues(
                     if (text.isEmpty()) emptyList() else listOf(androidx.media3.common.text.Cue.Builder().setText(text).build()))
             }
         }
@@ -2793,7 +2818,7 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
         translating = false
         handler.removeCallbacks(tick)
         if (lines.isNotEmpty()) try {
-            view()?.subtitleView?.setCues(emptyList())
+            view()?.setCues(emptyList())
         } catch (e: Exception) { }
         lines = emptyList()
         translated = false

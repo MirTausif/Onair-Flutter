@@ -621,9 +621,17 @@ class _FadeMarqueeState extends State<_FadeMarquee>
   Widget build(BuildContext context) {
     if (widget.itemCount == 0) return const SizedBox(height: _height);
     final width = MediaQuery.sizeOf(context).width;
-    return OverflowBox(
-      maxWidth: width,
-      child: SizedBox(
+    // Fixed height + tight width: a bare OverflowBox collapsed to 0
+    // height inside the page Column, so both rows drew on top of
+    // each other and the page below went blank.
+    return SizedBox(
+      height: _height,
+      child: OverflowBox(
+        minWidth: width,
+        maxWidth: width,
+        minHeight: _height,
+        maxHeight: _height,
+        child: SizedBox(
         width: width,
         height: _height,
         child: ShaderMask(
@@ -667,6 +675,7 @@ class _FadeMarqueeState extends State<_FadeMarquee>
             ),
           ),
         ),
+      ),
       ),
     );
   }

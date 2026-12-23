@@ -254,18 +254,23 @@ class ChannelLogo extends StatelessWidget {
       child: SizedBox(
         width: size,
         height: size,
-        child: Stack(fit: StackFit.expand, children: [
-          placeholder,
-          Image.network(
-            url,
-            fit: BoxFit.contain,
-            // Decode near display size: full-size logos in a long
-            // list were memory + scroll cost for no visual gain.
-            cacheWidth: (size * 3).round(),
-            gaplessPlayback: true,
-            errorBuilder: (_, __, ___) => placeholder,
-          ),
-        ]),
+        child: Image.network(
+          url,
+          fit: BoxFit.contain,
+          // Decode near display size: full-size logos in a long
+          // list were memory + scroll cost for no visual gain.
+          cacheWidth: (size * 3).round(),
+          gaplessPlayback: true,
+          // Initials only while loading; a loaded logo sits on a plain
+          // tile so no letters show through transparent parts.
+          frameBuilder: (_, child, frame, sync) => !sync && frame == null
+              ? placeholder
+              : Container(
+                  padding: EdgeInsets.all(size * .08),
+                  decoration: placeholder.decoration,
+                  child: child),
+          errorBuilder: (_, __, ___) => placeholder,
+        ),
       ),
     );
   }
