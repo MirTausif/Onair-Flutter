@@ -24,7 +24,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'adult_fetch.dart';
 import 'show.dart' show ShowDetail;
 import 'show_fetch.dart'
-    show ShowCatalogue, ShowItem, badPoster;
+    show ShowCatalogue, ShowItem, badPoster, showNorm, tmdbViaWorker;
 import 'jav_hub_assets.dart';
 import 'i18n.dart' show tr;
 import 'bridge.dart';
@@ -1191,7 +1191,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     fetchStars().then((List<StarItem> r) {
       if (mounted) {
         setState(() => _hubStars =
-            r.where((StarItem st) => st.cat == 'jv' && st.photo.isNotEmpty).take(18).toList());
+            r.where((StarItem st) => st.cat == 'jv' && (st.photo.isNotEmpty || st.photoFallback.isNotEmpty)).take(18).toList());
       }
     }).catchError((Object e) => debugPrint('hub stars failed: $e'));
     _aiTimer = Timer.periodic(const Duration(seconds: 4), (_) {
@@ -1888,7 +1888,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // (letter avatar, never a video poster as photo) fill the row
     // so it is never an empty "…" like the phone screenshot.
     final List<List<String>> tiles = <List<String>>[
-      for (final StarItem st in _hubStars) <String>[st.name, st.photo],
+      for (final StarItem st in _hubStars)
+        <String>[st.name, st.photo.isEmpty ? st.photoFallback : st.photo],
     ];
     if (tiles.length < 18) {
       for (final MapEntry<String, int> e
@@ -5735,26 +5736,124 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
   }
 }
 
-Widget _starPhoto(StarItem st) {
-  // Real photo or letter placeholder; broken/wrong images never show.
-  return Builder(builder: (BuildContext context) {
-    Widget fallback() => st.photoFallback.isEmpty
-        ? _letterPlaceholder(context, st.name)
-        : Image.network(st.photoFallback,
-            fit: BoxFit.cover,
-            width: double.infinity,
-            cacheWidth: 300,
-            errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
-                _letterPlaceholder(c, st.name));
-    if (st.photo.isEmpty) return fallback();
-    return Image.network(st.photo,
+// Old srPhoto/srTmdbPic, restored exactly: seed photo (i) first,
+// fi on error; no i -> TMDB search/person include_adult, exact
+// normalized-name match only, w342 profile, result (even empty)
+// cached on the phone (old onair_star_img), max 6 lookups at
+// once with the old 120 ms pump. No PornDude API in the old app:
+// seed i/fi hosts are babepedia/javdatabase/etc. from Worker
+// /stars, TMDB through the Worker (no key in app).
+final Map<String, String> _starImgCache = <String, String>{};
+bool _starImgLoaded = false;
+final List<Future<void> Function()> _starImgQueue =
+    <Future<void> Function()>[];
+int _starImgRunning = 0;
+
+Future<void> _starImgLoad() async {
+  if (_starImgLoaded) return;
+  _starImgLoaded = true;
+  try {
+    final String? raw = await getPref('onair_star_img');
+    if (raw != null && raw.isNotEmpty) {
+      final dynamic j = jsonDecode(raw);
+      if (j is Map) {
+        j.forEach((dynamic k, dynamic v) =>
+            _starImgCache['$k'] = '${v ?? ''}');
+      }
+    }
+  } catch (_) {}
+}
+
+Timer? _starImgSaveTimer;
+void _starImgSave() {
+  _starImgSaveTimer?.cancel();
+  _starImgSaveTimer = Timer(const Duration(milliseconds: 500), () {
+    setPref('onair_star_img', jsonEncode(_starImgCache));
+  });
+}
+
+void _starImgPump() {
+  while (_starImgRunning < 6 && _starImgQueue.isNotEmpty) {
+    final Future<void> Function() job = _starImgQueue.removeAt(0);
+    _starImgRunning++;
+    job().catchError((Object _) {}).whenComplete(() {
+      _starImgRunning--;
+      Timer(const Duration(milliseconds: 120), _starImgPump);
+    });
+  }
+}
+
+Future<String> _starTmdbPic(StarItem st) async {
+  await _starImgLoad();
+  if (_starImgCache.containsKey(st.id)) return _starImgCache[st.id]!;
+  String found = '';
+  try {
+    final dynamic data = await tmdbViaWorker('search/person', {
+      'include_adult': 'true',
+      'language': 'en-US',
+      'page': '1',
+      'query': st.name,
+    }).timeout(const Duration(seconds: 6),
+        onTimeout: () => null);
+    final List<dynamic> results =
+        (data is Map ? data['results'] as List<dynamic>? : null) ??
+            <dynamic>[];
+    for (final dynamic r in results) {
+      if (r is Map &&
+          '${r['profile_path'] ?? ''}'.isNotEmpty &&
+          showNorm('${r['name'] ?? ''}') == showNorm(st.name)) {
+        found = 'https://image.tmdb.org/t/p/w342${r['profile_path']}';
+        break;
+      }
+    }
+    _starImgCache[st.id] = found;
+    _starImgSave();
+  } catch (_) {}
+  return found;
+}
+
+class _StarPhoto extends StatefulWidget {
+  const _StarPhoto(this.st);
+  final StarItem st;
+  @override
+  State<_StarPhoto> createState() => _StarPhotoState();
+}
+
+class _StarPhotoState extends State<_StarPhoto> {
+  String _tmdb = '';
+
+  @override
+  void initState() {
+    super.initState();
+    final StarItem st = widget.st;
+    if (st.photo.isEmpty && st.id.isNotEmpty) {
+      _starImgQueue.add(() async {
+        final String u = await _starTmdbPic(st);
+        if (mounted && u.isNotEmpty) setState(() => _tmdb = u);
+      });
+      _starImgPump();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final StarItem st = widget.st;
+    Widget img(String u, Widget Function() onErr) => Image.network(u,
         fit: BoxFit.cover,
         width: double.infinity,
         cacheWidth: 300,
         errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
-            fallback());
-  });
+            onErr());
+    Widget letter() => _letterPlaceholder(context, st.name);
+    Widget fallback() =>
+        st.photoFallback.isEmpty ? letter() : img(st.photoFallback, letter);
+    if (st.photo.isNotEmpty) return img(st.photo, fallback);
+    if (_tmdb.isNotEmpty) return img(_tmdb, fallback);
+    return fallback();
+  }
 }
+
+Widget _starPhoto(StarItem st) => _StarPhoto(st);
 
 class ActressProfileScreen extends StatefulWidget {
   const ActressProfileScreen({super.key, required this.name, this.star});
