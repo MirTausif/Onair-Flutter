@@ -23,25 +23,25 @@ jobs:
       - name: Create Android folder
         run: |
           flutter create --platforms=android --org com.onair --project-name tv .
+          cp AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           sed -i -E 's/(applicationId *= *)"com\.onair\.tv"/\1"com.onair.tv.beta"/' android/app/build.gradle.kts
           grep -q 'com.onair.tv.beta' android/app/build.gradle.kts
-          sed -i 's/android:label="tv"/android:label="Onair Beta"/' android/app/src/main/AndroidManifest.xml
           for d in android/app/src/main/res/mipmap-*; do cp ic_launcher.png "$d/ic_launcher.png"; done
           M=android/app/src/main/AndroidManifest.xml
-          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    <application android:usesCleartextTraffic="true"|' "$M"
           grep -q 'android.permission.INTERNET' "$M"
           # Native player.
-          sed -i 's|</application>|<activity android:name=".PlayerActivity" android:exported="false" android:supportsPictureInPicture="true" android:screenOrientation="sensorLandscape" android:configChanges="orientation\|screenSize\|screenLayout\|smallestScreenSize" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"/></application>|' "$M"
           grep -q 'PlayerActivity' "$M"
-          sed -i 's|</application>|<activity android:name=".BrowserActivity" android:exported="false" android:configChanges="orientation\|screenSize\|screenLayout\|smallestScreenSize\|keyboardHidden" android:windowSoftInputMode="adjustResize" android:theme="@android:style/Theme.Black.NoTitleBar"/></application>|' "$M"
           grep -q 'BrowserActivity' "$M"
           cp BrowserActivity.kt android/app/src/main/kotlin/com/onair/tv/
           printf '\ndependencies {\n' >> android/app/build.gradle.kts
           for m in exoplayer exoplayer-hls exoplayer-dash exoplayer-rtsp ui; do echo "    implementation(\"androidx.media3:media3-$m:1.5.0\")" >> android/app/build.gradle.kts; done
-          for d in com.google.firebase:firebase-auth:23.1.0 com.google.firebase:firebase-firestore:25.1.1 com.google.android.gms:play-services-auth:21.2.0; do echo "    implementation(\"$d\")" >> android/app/build.gradle.kts; done
+          for d in androidx.core:core:1.13.1 com.google.firebase:firebase-auth:23.1.0 com.google.firebase:firebase-firestore:25.1.1 com.google.android.gms:play-services-auth:21.2.0; do echo "    implementation(\"$d\")" >> android/app/build.gradle.kts; done
           echo '}' >> android/app/build.gradle.kts
           sed -i -E 's/minSdk *= *flutter\.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts
           cp Chat.kt android/app/src/main/kotlin/com/onair/tv/
+          # Downloads engine + foreground service (old app, verbatim).
+          grep -q 'DownloadService' "$M"
+          cp Downloads.kt DownloadService.kt android/app/src/main/kotlin/com/onair/tv/
           # Player layout: TextureView is needed for mirror and enhancer.
           mkdir -p android/app/src/main/res/layout
           printf '%s\n' '<androidx.media3.ui.PlayerView xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto" android:layout_width="match_parent" android:layout_height="match_parent" app:surface_type="texture_view"/>' > android/app/src/main/res/layout/player_view.xml
