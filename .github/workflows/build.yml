@@ -33,9 +33,13 @@ jobs:
           grep -q 'PlayerActivity' "$M"
           grep -q 'BrowserActivity' "$M"
           cp BrowserActivity.kt android/app/src/main/kotlin/com/onair/tv/
+          # Old Onair 2.0 browser.
+          cp BrowserOverlay.kt SiteSearcher.kt DirectVideo.kt TubeDirect.kt SpeedTestView.kt android/app/src/main/kotlin/com/onair/tv/
+          mkdir -p android/app/src/main/assets
+          cp logo_onair.png logo_orbit.png android/app/src/main/assets/
           printf '\ndependencies {\n' >> android/app/build.gradle.kts
           for m in exoplayer exoplayer-hls exoplayer-dash exoplayer-rtsp ui; do echo "    implementation(\"androidx.media3:media3-$m:1.5.0\")" >> android/app/build.gradle.kts; done
-          for d in androidx.core:core:1.13.1 com.google.firebase:firebase-auth:23.1.0 com.google.firebase:firebase-firestore:25.1.1 com.google.android.gms:play-services-auth:21.2.0; do echo "    implementation(\"$d\")" >> android/app/build.gradle.kts; done
+          for d in androidx.activity:activity-ktx:1.9.2 androidx.webkit:webkit:1.12.1 androidx.core:core:1.13.1 com.google.firebase:firebase-auth:23.1.0 com.google.firebase:firebase-firestore:25.1.1 com.google.android.gms:play-services-auth:21.2.0; do echo "    implementation(\"$d\")" >> android/app/build.gradle.kts; done
           echo '}' >> android/app/build.gradle.kts
           sed -i -E 's/minSdk *= *flutter\.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts
           cp Chat.kt android/app/src/main/kotlin/com/onair/tv/
@@ -44,6 +48,10 @@ jobs:
           cp Downloads.kt DownloadService.kt android/app/src/main/kotlin/com/onair/tv/
           # Player layout: TextureView is needed for mirror and enhancer.
           mkdir -p android/app/src/main/res/layout
+          # Keep Firebase login strings: the release resource shrinker removes
+          # default_web_client_id because the app only looks it up by name.
+          mkdir -p android/app/src/main/res/raw
+          printf '%s\n' '<?xml version="1.0" encoding="utf-8"?>' '<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@string/default_web_client_id,@string/google_app_id" />' > android/app/src/main/res/raw/keep.xml
           printf '%s\n' '<androidx.media3.ui.PlayerView xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto" android:layout_width="match_parent" android:layout_height="match_parent" app:surface_type="texture_view"/>' > android/app/src/main/res/layout/player_view.xml
           cp PlayerActivity.kt android/app/src/main/kotlin/com/onair/tv/
           # Kotlin bridge.
