@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 /// Dart side of the Kotlin bridge (MainActivity.kt).
@@ -7,33 +9,552 @@ const _ch = MethodChannel('onair');
 
 final favorites = ValueNotifier<Set<String>>({});
 
-Future<void> loadFavorites() async {
-  try {
-    final s = await _ch.invokeMethod<String>('get', {'key': 'fav'});
-    if (s != null) favorites.value = Set<String>.from(jsonDecode(s) as List);
-  } catch (e) {
-    debugPrint('Favorites load failed: $e');
-  }
+Future<void>? _favoritesLoading;
+
+Future<void> loadFavorites() {
+  // Cache the future: a toggle before the first load landed ran on
+  // an empty set, overwrote the pref with that one entry, then the
+  // load resurrected the old set in memory (all favourites lost on
+  // the next toggle). Same guard LocalMarks already has.
+  return _favoritesLoading ??= () async {
+    try {
+      final s = await _ch.invokeMethod<String>('get', {'key': 'fav'});
+      final dynamic decoded = s == null ? null : jsonDecode(s);
+      if (decoded is List) {
+        // Filter, don't cast: one non-string entry threw and emptied
+        // the whole set, and the next toggle clobbered the pref.
+        // Cap count/length: a corrupt pref with 100k entries was
+        // held in memory and re-encoded whole on every toggle.
+        favorites.value = {
+          for (final e in decoded.take(5000))
+            if (e is String && e.length <= 2048) e
+        };
+      } else if (s != null) {
+        // Corrupt/non-list pref: do not cache the empty set as if it
+        // were the truth -- the next toggle would overwrite the pref
+        // and lose every favourite. A later call retries the load.
+        _favoritesLoading = null;
+      }
+    } catch (e) {
+      // Same: a transient channel failure must not pin an empty set
+      // for the whole session (toggle would clobber the real pref).
+      _favoritesLoading = null;
+      debugPrint('Favorites load failed: $e');
+    }
+  }();
 }
 
 Future<void> toggleFavorite(String url) async {
+  if (url.isEmpty || url.length > 2048) return;
+  await loadFavorites();
   final next = {...favorites.value};
   if (!next.remove(url)) next.add(url);
   favorites.value = next;
-  await _ch.invokeMethod('set', {'key': 'fav', 'value': jsonEncode(next.toList())});
+  await setPref('fav', jsonEncode(next.toList()));
 }
 
-Future<String> netType() async =>
-    await _ch.invokeMethod<String>('netType') ?? 'Offline';
+Future<String> netType() async {
+  try {
+    return await _ch.invokeMethod<String>('netType') ?? 'Offline';
+  } catch (_) {
+    return 'Offline';
+  }
+}
 
-/// Opens the in-app browser.
-Future<void> browse(String url) => _ch.invokeMethod('browse', {'url': url});
+bool _isWebUrl(String url) {
+  final Uri? uri = Uri.tryParse(url.trim());
+  return uri != null &&
+      (uri.scheme == 'http' || uri.scheme == 'https') &&
+      uri.host.isNotEmpty;
+}
+
+/// A referer is only ever a real web page URL: no CRLF/header
+/// injection, no `httpfoo` prefix tricks, no bare host-less text.
+String _cleanReferer(String? referer) {
+  final String value = (referer ?? '').trim();
+  if (value.isEmpty ||
+      value.length > 4096 ||
+      value.contains(RegExp(r'[\s\x00-\x1f\x7f]'))) {
+    return '';
+  }
+  return _isWebUrl(value) ? value : '';
+}
+
+/// Headers the player must never be handed: hop-by-hop/framing
+/// headers are owned by the HTTP stack, and Range is owned by
+/// ExoPlayer's seek logic. Cookie/Authorization pass through here
+/// but are host-scoped natively (PlayerActivity) so they cannot
+/// leak to a different source on auto-next.
+const Set<String> _blockedHeaders = <String>{
+  'host',
+  'content-length',
+  'connection',
+  'transfer-encoding',
+  'range',
+  'te',
+  'trailer',
+  'upgrade',
+  'proxy-connection',
+};
+
+Map<String, String> _cleanHeaders(Map<String, String>? headers) {
+  final Map<String, String> out = <String, String>{};
+  if (headers == null) return out;
+  for (final MapEntry<String, String> e in headers.entries) {
+    final String name = e.key.trim();
+    // RFC token only; a name with ':'/CRLF could smuggle a header.
+    if (!RegExp(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$").hasMatch(name)) continue;
+    if (_blockedHeaders.contains(name.toLowerCase())) continue;
+    final String value =
+        e.value.replaceAll(RegExp(r'[\r\n\x00-\x1f\x7f]'), ' ').trim();
+    if (value.isEmpty || value.length > 4096) continue;
+    if (name.toLowerCase() == 'referer' && _cleanReferer(value).isEmpty) {
+      continue;
+    }
+    out[name] = value;
+    if (out.length >= 16) break;
+  }
+  return out;
+}
+
+// Player/Browser activities are standard launchMode: a double-tap
+// stacked two of them, and Back from the top one revealed the second
+// still playing. Drop an identical launch repeated within 1.2 s;
+// a deliberate re-open after returning takes longer than that.
+String _lastLaunch = '';
+int _lastLaunchMs = 0;
+bool _duplicateLaunch(String sig) {
+  final int now = DateTime.now().millisecondsSinceEpoch;
+  if (sig == _lastLaunch && now - _lastLaunchMs < 1200) return true;
+  _lastLaunch = sig;
+  _lastLaunchMs = now;
+  return false;
+}
+
+/// Opens the in-app browser. [hideBar] = fullscreen, no URL bar (Kick/embeds).
+/// [undercover] = BrowsOn private tab: no history, wiped on close.
+Future<void> browse(String url,
+    {bool hideBar = false, bool undercover = false}) async {
+  // Never hand javascript:/file:/intent: URLs to the WebView.
+  if (url.length > 8192 || !_isWebUrl(url)) return;
+  if (_duplicateLaunch('browse|$url|$hideBar|$undercover')) return;
+  try {
+    await _ch.invokeMethod(
+        'browse', {'url': url, 'hideBar': hideBar, 'undercover': undercover});
+  } catch (e) {
+    debugPrint('browse failed: $e');
+  }
+}
 
 /// Opens the native player; next/previous move through this list.
-Future<void> play(List<String> urls, List<String> names, int index) =>
-    _ch.invokeMethod('play', {'urls': urls, 'names': names, 'index': index});
+/// [referer] is the page the chosen stream came from (referer-gated
+/// HLS/CDN checks need it on the stream host, which is usually a
+/// different host than the page). Prefer [referers] — one page URL
+/// per queue item — when the queue mixes sources, so auto-next to
+/// another site does not carry the previous site's page URL; the
+/// single [referer] remains the fallback for same-source queues
+/// (Show servers, YouTube qualities). Cookie/Authorization in
+/// [headers] are host-scoped natively and stripped on source
+/// switch to a different host.
+/// [shorts] = vertical reel queue: portrait, fill-crop, loop the queue.
+/// [startSec] = native start position inside urls[index] (JAVair
+/// live-sync offset, part 46); 0 = from the beginning.
+Future<void> play(List<String> urls, List<String> names, int index,
+        {Map<String, String>? headers,
+        String? referer,
+        List<String>? referers,
+        bool shorts = false,
+        int startSec = 0}) async {
+  // Drop dead/malformed queue entries (spec links with no host,
+  // javascript:/intent: junk) before they reach the player, keeping
+  // names/referers aligned and the chosen index pointing at the
+  // same item (or the next surviving one). Downloaded files play
+  // from content://, file:// or an absolute path — those stay.
+  final List<String> keptUrls = <String>[];
+  final List<String> keptNames = <String>[];
+  final List<String> keptReferers = <String>[];
+  int keptIndex = -1;
+  // Window around the chosen index: a catalogue-sized queue blew
+  // the intent transaction and the duplicate-launch signature.
+  final int from = index > 250
+      ? (index - 250 > urls.length ? urls.length : index - 250)
+      : 0;
+  final int to = urls.length > from + 500 ? from + 500 : urls.length;
+  for (int i = from; i < to; i++) {
+    final String url = urls[i].trim();
+    if (url.length > 8192) continue;
+    final Uri? uri = Uri.tryParse(url);
+    final bool playable = _isWebUrl(url) ||
+        uri?.scheme == 'content' ||
+        uri?.scheme == 'file' ||
+        url.startsWith('/');
+    if (!playable) continue;
+    if (keptIndex < 0 && i >= index) keptIndex = keptUrls.length;
+    keptUrls.add(url);
+    keptNames.add(i < names.length
+        ? (names[i].length > 300 ? names[i].substring(0, 300) : names[i])
+        : '');
+    keptReferers
+        .add(_cleanReferer(referers != null && i < referers.length
+            ? referers[i]
+            : null));
+  }
+  if (keptUrls.isEmpty) return;
+  if (keptIndex < 0) keptIndex = keptUrls.length - 1;
+  if (_duplicateLaunch(
+      'play|${keptUrls.join('\n')}|$keptIndex|$shorts|$startSec')) {
+    return;
+  }
+  final Map<String, String> cleanHeaders = _cleanHeaders(headers);
+  final String cleanReferer = _cleanReferer(referer);
+  try {
+    await _ch.invokeMethod('play', {
+      'urls': keptUrls,
+      'names': keptNames,
+      'index': keptIndex.clamp(0, keptUrls.length - 1),
+      if (cleanHeaders.isNotEmpty) 'headers': cleanHeaders,
+      if (cleanReferer.isNotEmpty) 'referer': cleanReferer,
+      if (keptReferers.any((String r) => r.isNotEmpty))
+        'referers': keptReferers,
+      if (shorts) 'shorts': true,
+      if (startSec > 0) 'startSec': startSec,
+    });
+  } catch (e) {
+    debugPrint('play failed: $e');
+  }
+}
 
-Future<String?> getPref(String key) =>
-    _ch.invokeMethod<String>('get', {'key': key});
-Future<void> setPref(String key, String value) =>
-    _ch.invokeMethod('set', {'key': key, 'value': value});
+/// Inline reel video (86 Shorts / 92 Wetreel-Reddit): native ExoPlayer
+/// platform view ('onair/inline', MainActivity.kt) inside the PageView.
+/// Autoplays muted + loops; tap toggles sound; thin seek slider +
+/// position/duration come from the player controller state poll.
+/// Only the settled page should mount one (one ExoPlayer at a time);
+/// swipe disposes it, which releases the native player. On error the
+/// poster underneath stays visible with an honest chip — no silent
+/// jump to the browser/native player.
+class InlineReelVideo extends StatefulWidget {
+  const InlineReelVideo({super.key, required this.url, this.referer = ''});
+  final String url;
+  final String referer;
+  @override
+  State<InlineReelVideo> createState() => _InlineReelVideoState();
+}
+
+class _InlineReelVideoState extends State<InlineReelVideo>
+    with WidgetsBindingObserver {
+  MethodChannel? _viewCh;
+  Timer? _poll;
+  bool _muted = true;
+  bool _playing = false;
+  bool _failed = false;
+  bool _dragging = false;
+  bool _pausedAway = false; // route covered / app backgrounded
+  int _posMs = 0;
+  int _durMs = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _poll = Timer.periodic(const Duration(milliseconds: 500), (_) => _tick());
+  }
+
+  Future<void> _send(String method, [Map<String, dynamic>? args]) async {
+    try {
+      await _viewCh?.invokeMethod<void>(method, args);
+    } catch (_) {
+      // View disposed mid-call (swipe): nothing to command any more.
+    }
+  }
+
+  @override
+  void didUpdateWidget(InlineReelVideo old) {
+    super.didUpdateWidget(old);
+    // Same slot, new reel: AndroidView creationParams do not
+    // re-run, so without the ValueKey below + this reset the old
+    // video (or its failed chip) stayed on the new page.
+    if (old.url != widget.url) {
+      _viewCh = null;
+      _failed = false;
+      _playing = false;
+      _posMs = 0;
+      _durMs = 0;
+      _pausedAway = false;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      // Resume only if this route is actually on top: a covered reel
+      // (profile pushed over it) must stay paused until _tick sees it
+      // current again, or its audio plays under the covering page.
+      final bool current = ModalRoute.of(context)?.isCurrent ?? true;
+      if (_pausedAway && current) {
+        _pausedAway = false;
+        _send('play');
+      }
+    } else if (!_pausedAway) {
+      _pausedAway = true;
+      _send('pause');
+    }
+  }
+
+  bool _ticking = false;
+
+  Future<void> _tick() async {
+    // A slow native reply must not stack overlapping polls whose
+    // setState calls land out of order (position jumping backwards).
+    if (_ticking) return;
+    _ticking = true;
+    try {
+      await _tickInner();
+    } finally {
+      _ticking = false;
+    }
+  }
+
+  Future<void> _tickInner() async {
+    if (!mounted) return;
+    final MethodChannel? ch = _viewCh;
+    if (ch == null || _failed) return;
+    // Covered by another route (e.g. actress profile): pause, resume
+    // on return. Poll-driven, no RouteObserver wiring needed.
+    final bool current = ModalRoute.of(context)?.isCurrent ?? true;
+    if (!current && !_pausedAway) {
+      _pausedAway = true;
+      await _send('pause');
+      return;
+    }
+    if (current && _pausedAway) {
+      _pausedAway = false;
+      await _send('play');
+    }
+    if (!mounted) return;
+    try {
+      final Map<dynamic, dynamic>? st =
+          await ch.invokeMethod<Map<dynamic, dynamic>>('state');
+      if (!mounted || st == null) return;
+      final String err = '${st['error'] ?? ''}';
+      setState(() {
+        // Wrong-typed/negative native values must not throw here
+        // or break the Slider (value outside 0..max asserts).
+        final Object? pos = st['positionMs'];
+        final Object? dur = st['durationMs'];
+        if (!_dragging) {
+          _posMs = pos is num ? pos.toInt().clamp(0, 86400000) : 0;
+        }
+        _durMs = dur is num ? dur.toInt().clamp(0, 86400000) : 0;
+        if (_posMs > _durMs && _durMs > 0) _posMs = _durMs;
+        _playing = st['playing'] == true;
+        if (err.isNotEmpty) _failed = true;
+      });
+    } catch (_) {
+      // View disposed mid-poll (swipe): next tick has no channel use.
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _poll?.cancel();
+    _viewCh = null; // native side releases in PlatformView.dispose()
+    super.dispose();
+  }
+
+  String _fmt(int ms) {
+    final int sec = ms ~/ 1000;
+    final int m = sec ~/ 60;
+    final int r = sec % 60;
+    return '$m:${r.toString().padLeft(2, '0')}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_failed) {
+      return const Align(
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: EdgeInsets.only(top: 54),
+          child: Chip(
+            avatar: Icon(Icons.error_outline, size: 16),
+            label: Text('Inline চলল না — Play চাপুন'),
+          ),
+        ),
+      );
+    }
+    return Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        AndroidView(
+          key: ValueKey<String>(widget.url),
+          viewType: 'onair/inline',
+          creationParams: <String, dynamic>{
+            'url': widget.url,
+            'referer': _cleanReferer(widget.referer),
+            'muted': true,
+            'loop': true,
+          },
+          creationParamsCodec: const StandardMessageCodec(),
+          onPlatformViewCreated: (int id) {
+            _viewCh = MethodChannel('onair/inline_$id');
+            _tick();
+          },
+        ),
+        // Tap = sound on/off. Tap-only recognizer, so vertical
+        // PageView swipe still wins the gesture arena.
+        Positioned.fill(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              setState(() => _muted = !_muted);
+              _send('setMuted', {'muted': _muted});
+            },
+            child: const SizedBox.expand(),
+          ),
+        ),
+        Positioned(
+          right: 12,
+          top: 44,
+          child: Icon(_muted ? Icons.volume_off : Icons.volume_up,
+              color: Colors.white, size: 26),
+        ),
+        if (!_playing)
+          const Center(
+            child: SizedBox(
+              width: 34,
+              height: 34,
+              child: CircularProgressIndicator(
+                  strokeWidth: 3, color: Colors.white),
+            ),
+          ),
+        if (_durMs > 0)
+          Positioned(
+            left: 10,
+            right: 10,
+            bottom: 0,
+            child: Row(
+              children: <Widget>[
+                Text(_fmt(_posMs),
+                    style:
+                        const TextStyle(color: Colors.white70, fontSize: 11)),
+                Expanded(
+                  child: SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 2.5,
+                      thumbShape:
+                          const RoundSliderThumbShape(enabledThumbRadius: 6),
+                      overlayShape:
+                          const RoundSliderOverlayShape(overlayRadius: 12),
+                    ),
+                    child: Slider(
+                      value: _posMs.clamp(0, _durMs).toDouble(),
+                      max: _durMs.toDouble(),
+                      onChangeStart: (_) => _dragging = true,
+                      onChanged: (double v) =>
+                          setState(() => _posMs = v.toInt()),
+                      onChangeEnd: (double v) {
+                        _dragging = false;
+                        _send('seekTo', {'positionMs': v.toInt()});
+                      },
+                    ),
+                  ),
+                ),
+                Text(_fmt(_durMs),
+                    style:
+                        const TextStyle(color: Colors.white70, fontSize: 11)),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// Firebase ID token for community upload; null when signed out.
+Future<String?> chatToken() async {
+  try {
+    return await _ch.invokeMethod<String>('chatToken');
+  } catch (_) {
+    return null;
+  }
+}
+
+// --- Downloads (native engine: Downloads.kt + DownloadService.kt) ---
+// Every call is guarded: on a build without the engine the list is
+// empty and starting a download reports honestly instead of crashing.
+
+/// Native download rows: id,url,name,ext,state,total,done,speed,
+/// error,out,progress (0..1, -1 unknown). Newest first.
+Future<List<Map>> dlList() async {
+  try {
+    final r = await _ch.invokeMethod<List>('dlList');
+    return [for (final e in r ?? const []) if (e is Map) e];
+  } catch (_) {
+    return [];
+  }
+}
+
+/// Probe + start a direct-file/HLS download. Returns {ok,error?,id?};
+/// landing pages (HTML) are refused — open those in the browser.
+Future<Map> dlAdd(String url, String name, String ext,
+    {String referer = ''}) async {
+  final String cleanUrl = url.trim();
+  if (cleanUrl.length > 8192 || !_isWebUrl(cleanUrl)) {
+    return {'ok': false, 'error': 'সরাসরি download link নয়'};
+  }
+  try {
+    final r = await _ch.invokeMethod<Map>('dlAdd', {
+      'url': cleanUrl,
+      'name': name.length > 300 ? name.substring(0, 300) : name,
+      'ext': ext.length > 10 ? ext.substring(0, 10) : ext,
+      'referer': _cleanReferer(referer)
+    });
+    return r ?? {'ok': false, 'error': 'Download চালু হলো না'};
+  } catch (_) {
+    return {'ok': false, 'error': 'Download engine এই build-এ নেই'};
+  }
+}
+
+/// action: pause | resume | remove | clearFinished | pauseAll | startAll
+Future<void> dlAction(String action, [int id = 0]) async {
+  const Set<String> allowed = <String>{
+    'pause', 'resume', 'remove', 'clearFinished', 'pauseAll', 'startAll'
+  };
+  if (!allowed.contains(action)) return;
+  try {
+    await _ch.invokeMethod('dlAction', {'action': action, 'id': id});
+  } catch (_) {}
+}
+
+/// Wipes every pref file natively, including dynamic keys the Dart
+/// key list cannot enumerate (mangaPage:*, mangaOcr:*, chat name_*)
+/// and the browser history/bookmarks file. Clear-all used to leave
+/// those behind while claiming everything was deleted.
+Future<void> clearAllPrefs() async {
+  try {
+    await _ch.invokeMethod('clearPrefs');
+  } catch (e) {
+    debugPrint('clearPrefs failed: $e');
+  }
+}
+
+Future<String?> getPref(String key) async {
+  if (key.isEmpty || key.length > 256) return null;
+  try {
+    return await _ch.invokeMethod<String>('get', {'key': key});
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Fire-and-forget from many onChanged handlers: a channel failure
+/// must not surface as an unhandled async error.
+Future<void> setPref(String key, String value) async {
+  if (key.isEmpty || key.length > 256) return;
+  try {
+    await _ch.invokeMethod('set', {'key': key, 'value': value});
+  } catch (e) {
+    debugPrint('setPref $key failed: $e');
+  }
+}

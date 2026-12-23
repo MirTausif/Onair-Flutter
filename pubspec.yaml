@@ -9,8 +9,15 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  flutter_localizations:
+    sdk: flutter
 
 flutter:
   uses-material-design: true
   assets:
     - playlist.gz
+    - mlcat.js
+    - sitecat.js
+    - newcat.js
+    - newcat2.js
+    - indian-logos.js

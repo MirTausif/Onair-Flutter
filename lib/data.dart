@@ -4,6 +4,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'bridge.dart';
+import 'show_fetch.dart';
+
+/// Show catalogue (mlcat/sitecat/newcat/newcat2) loads lazily on first
+/// Show/search use, decoded in isolates; see show_fetch.dart.
+Future<ShowCatalogue> showCatalogue() => ShowCatalogue.load();
 
 class Channel {
   const Channel(this.name, this.url, this.group, this.category, this.logo,
@@ -12,7 +17,10 @@ class Channel {
 }
 
 class Library {
-  Library(this.channels) {
+  // Unmodifiable: channel search caches normalised names by list
+  // identity, so in-place mutation would serve stale names.
+  Library(List<Channel> channels)
+      : channels = List<Channel>.unmodifiable(channels) {
     for (final c in channels) {
       (categories[c.category] ??= []).add(c);
     }
@@ -30,19 +38,63 @@ final recent = ValueNotifier<List<Channel>>([]);
 
 AppLifecycleListener? _resume;
 
+int _recentGen = 0;
+
 Future<void> loadRecent() async {
   // Reload after the player closes: it also writes the history.
   _resume ??= AppLifecycleListener(onResume: loadRecent);
+  // Overlapping reloads (startup + resume): only the newest read may
+  // publish, or a slower older one resurrects cleared history.
+  final gen = ++_recentGen;
   try {
     final s = await getPref('recent');
-    if (s == null) return;
-    final known = {
-      for (final c in library.value?.channels ?? <Channel>[]) c.url: c
-    };
-    recent.value = [
+    if (s == null || gen != _recentGen) return;
+    final seenUrls = <String>{};
+    final saved = <Map>[
       for (final m in jsonDecode(s) as List)
-        known[m['u']] ?? Channel(m['n'], m['u'], m['g'], m['c'], m['l'])
+        if (m is Map &&
+            m['u'] is String &&
+            m['n'] is String &&
+            // A saved adult channel (older build / imported list)
+            // must not resurface through Recent: parseM3u blocks it
+            // at import, Recent bypassed that guard.
+            !_blocked.hasMatch('${m['n']} ${m['g'] ?? ''} ${m['u']}') &&
+            seenUrls.add(m['u'] as String))
+          m
+    ].take(20).toList();
+    // Only the <=20 saved urls are looked up: building a url->channel
+    // map of the whole ~16k library on every app resume (player
+    // return) was pure allocation. One scan, stop when all found.
+    final wanted = {for (final m in saved) m['u'] as String};
+    final known = <String, Channel>{};
+    for (final c in wanted.isEmpty
+        ? const <Channel>[]
+        : library.value?.channels ?? <Channel>[]) {
+      if (wanted.contains(c.url)) {
+        known[c.url] = c;
+        if (known.length == wanted.length) break;
+      }
+    }
+    final next = [
+      for (final m in saved)
+        known[m['u']] ??
+            Channel(m['n'] as String, m['u'] as String,
+                '${m['g'] ?? ''}', '${m['c'] ?? ''}', '${m['l'] ?? ''}')
     ];
+    // Identical history must not notify: every resume rebuilt
+    // Home's hero/recent/favourites listeners for no change.
+    final prev = recent.value;
+    var same = prev.length == next.length;
+    for (var i = 0; same && i < next.length; i++) {
+      final a = prev[i], b = next[i];
+      same = a.url == b.url &&
+          a.name == b.name &&
+          a.group == b.group &&
+          a.category == b.category &&
+          a.logo == b.logo &&
+          a.country == b.country;
+    }
+    if (!same) recent.value = next;
   } catch (e) {
     debugPrint('History load failed: $e');
   }
@@ -50,6 +102,7 @@ Future<void> loadRecent() async {
 
 /// Opens the player and remembers the channel. Returns false when offline.
 Future<bool> playChannel(List<Channel> list, int i) async {
+  if (i < 0 || i >= list.length) return false;
   if (await netType() == 'Offline') return false;
   // Only nearby channels are sent: Android limits the message size.
   final from = i < 50 ? 0 : i - 50;
@@ -77,16 +130,25 @@ Future<List<Channel>> _builtInChannels() async {
   return compute(_decode, bytes);
 }
 
+int _libraryGen = 0;
+
 Future<void> loadLibrary() async {
+  // Overlapping reloads (playlist tick + scanner remove): only the
+  // newest may publish, a slower older load must not overwrite it.
+  final gen = ++_libraryGen;
   loadRecent();
   libraryError.value = false;
   library.value = null;
   try {
     // One entry per line; several playlists are merged.
-    final active = (await getPref('playlist') ?? '')
-        .split('\n')
-        .where((e) => e.isNotEmpty)
-        .toList();
+    // Trim + dedupe: a pasted link with a trailing space fetched a
+    // %20 URL and failed, and the same playlist ticked twice was
+    // downloaded twice for one merged list.
+    final active = <String>[];
+    for (final e in (await getPref('playlist') ?? '').split('\n')) {
+      final link = e.trim();
+      if (link.isNotEmpty && !active.contains(link)) active.add(link);
+    }
     final merged = <Channel>[];
     final seen = <String>{};
     void add(List<Channel> list) =>
@@ -106,10 +168,10 @@ Future<void> loadLibrary() async {
     if (merged.isEmpty) add(await _builtInChannels());
     final gone = await removedChannels();
     merged.removeWhere((c) => gone.contains(c.url));
-    library.value = Library(merged);
+    if (gen == _libraryGen) library.value = Library(merged);
   } catch (e) {
     debugPrint('Playlist load failed: $e');
-    libraryError.value = true;
+    if (gen == _libraryGen) libraryError.value = true;
   }
 }
 
@@ -121,10 +183,17 @@ Future<Set<String>> removedChannels() async {
   }
 }
 
+// Imported playlists are untrusted input: cap the body so a huge or
+// endless response cannot OOM the phone (16k channels is a few MB).
+const _maxPlaylistBytes = 32 << 20;
+
 Future<List<Channel>> fetchPlaylist(String url) async {
   if (url.startsWith('file:')) {
-    final text = utf8.decode(await File(url.substring(5)).readAsBytes(),
-        allowMalformed: true);
+    final file = File(url.substring(5));
+    if (await file.length() > _maxPlaylistBytes) {
+      throw const FormatException('Playlist too large');
+    }
+    final text = utf8.decode(await file.readAsBytes(), allowMalformed: true);
     final list = await compute(parseM3u, text);
     if (list.isEmpty) throw const FormatException('No channels');
     return list;
@@ -133,8 +202,17 @@ Future<List<Channel>> fetchPlaylist(String url) async {
   try {
     final res = await (await client.getUrl(Uri.parse(url))).close();
     if (res.statusCode != 200) throw HttpException('HTTP ${res.statusCode}');
-    final text =
-        await res.transform(const Utf8Decoder(allowMalformed: true)).join();
+    // connectionTimeout only covers connecting; a stalled body would
+    // otherwise leave the library spinner up forever.
+    final bytes = <int>[];
+    await for (final chunk
+        in res.timeout(const Duration(seconds: 30))) {
+      bytes.addAll(chunk);
+      if (bytes.length > _maxPlaylistBytes) {
+        throw const FormatException('Playlist too large');
+      }
+    }
+    final text = utf8.decode(bytes, allowMalformed: true);
     final list = await compute(parseM3u, text);
     if (list.isEmpty) throw const FormatException('No channels');
     return list;
@@ -148,7 +226,8 @@ List<Channel> _decode(Uint8List bytes) =>
 
 // Adult entries are never loaded, including from imported playlists.
 final _blocked = RegExp(
-    r'xxx|mycam|\bmilf|porn|\badult|18\s*\+|\+\s*18|hentai|erotic|\bsex|\bjav|playboy|brazzers|redlight',
+    // sex\b / adult-swim guard: "Sexton" and "Adult Swim" are not adult.
+    r'xxx|mycam|\bmilf|porn|\badult(?!\s*swim)|18\s*\+|\+\s*18|hentai|erotic|\bsex\b|\bjav|playboy|brazzers|redlight',
     caseSensitive: false);
 
 // tvg-id looks like "Name.bd@SD": the two letters are the country.
@@ -192,6 +271,9 @@ String categoryOf(String group) {
 }
 
 List<Channel> parseM3u(String text) {
+  // BOM before the first #EXTINF (no #EXTM3U header) dropped the
+  // first channel: the line no longer started with '#EXTINF'.
+  if (text.startsWith('\uFEFF')) text = text.substring(1);
   final out = <Channel>[];
   final seen = <String>{};
   String? info;
@@ -200,7 +282,8 @@ List<Channel> parseM3u(String text) {
     final line = raw.trim();
     if (line.startsWith('#EXTINF')) {
       info = line;
-      extGroup = '';
+      // Keep extGroup: #EXTGRP may come before #EXTINF (group block)
+      // or after it; resetting here dropped the before-form entirely.
     } else if (line.startsWith('#EXTGRP:')) {
       extGroup = line.substring(8).trim();
     } else if (line.isNotEmpty && !line.startsWith('#') && info != null) {

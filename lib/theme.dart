@@ -1,4 +1,3 @@
-import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 
 /// Old app accent colors: [dark mode, light mode]
@@ -26,6 +25,99 @@ const styles = <String, String>{
 
 /// 'high', 'balanced' or 'lite'.
 final graphics = ValueNotifier<String>('high');
+
+/// Settings "FPS meter" toggle; the shell shows the overlay when on.
+/// (It previously only wrote a pref nothing read: a dead control.)
+final fpsMeterOn = ValueNotifier<bool>(false);
+
+/// How much fixed-height rows must grow for the user's font size,
+/// clamped to the same 1.3 cap main.dart applies to text scaling.
+/// 1.0 at normal size, so layouts are unchanged there.
+double fontGrow(BuildContext context) =>
+    MediaQuery.textScalerOf(context).scale(1).clamp(1.0, 1.3);
+
+/// Column count for poster/category grids from the actual width.
+/// Fixed 3-col (poster) / 2-col (category) delegates matched the
+/// portrait screenshots but made landscape cells ~250dp wide
+/// (one giant row per screen, posters decoded far larger than
+/// needed). target = the portrait cell width from the screenshots,
+/// so 320-390dp portrait is unchanged (3 poster / 2 category cols)
+/// while 800dp landscape gets 7 / 5.
+int gridCols(BuildContext context,
+    {required double target, int min = 2, int max = 8}) {
+  final w = MediaQuery.sizeOf(context).width;
+  return (w / target).round().clamp(min, max);
+}
+
+/// Double-push guard: a fast double-tap on a card used to push the
+/// same detail page twice (back landed on the same page again).
+/// Every page push goes through [pushOnce]/[replaceOnce]: a second
+/// push from the SAME context (same card/screen element) within
+/// 800ms is dropped. Pushes from a different context are never
+/// blocked, so actress->actress, detail->detail with a different
+/// title and fast season-chip switches (new screen, new context)
+/// all work; popping the guarded route also clears the window at
+/// once, so back-then-tap-the-same-card-again always works.
+/// Dialogs and sheets (showDialog/showModalBottomSheet) do not use
+/// this and are never blocked; they also do not reset the window.
+DateTime? _lastPushAt;
+Object? _lastPushContext;
+Route<dynamic>? _lastPushRoute;
+
+bool _pushAllowed(BuildContext context, Route<dynamic> route) {
+  final now = DateTime.now();
+  final last = _lastPushAt;
+  if (last != null &&
+      identical(context, _lastPushContext) &&
+      now.difference(last).inMilliseconds < 800) {
+    return false;
+  }
+  _lastPushAt = now;
+  _lastPushContext = context;
+  _lastPushRoute = route;
+  return true;
+}
+
+Future<T?> pushOnce<T>(BuildContext context, Route<T> route) {
+  // Async tap handlers can land here after their card was torn
+  // down: Navigator.of on a dead context throws, and recording
+  // the window first would also eat the retry for 800ms.
+  if (!context.mounted) return Future<T?>.value(null);
+  if (!_pushAllowed(context, route)) return Future<T?>.value(null);
+  return Navigator.of(context).push<T>(route);
+}
+
+Future<T?> replaceOnce<T, TO>(BuildContext context, Route<T> route) {
+  if (!context.mounted) return Future<T?>.value(null);
+  if (!_pushAllowed(context, route)) return Future<T?>.value(null);
+  return Navigator.of(context).pushReplacement<T, TO>(route);
+}
+
+/// Registered in main.dart. Clears the double-push window as soon as
+/// the guarded route leaves the stack (pop, replacement, removal),
+/// so a deliberate re-tap right after going back is never eaten.
+class PushOnceObserver extends NavigatorObserver {
+  void _clear(Route<dynamic> route) {
+    if (identical(route, _lastPushRoute)) {
+      _lastPushAt = null;
+      _lastPushContext = null;
+      _lastPushRoute = null;
+    }
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      _clear(route);
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      _clear(route);
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
+    if (oldRoute != null) _clear(oldRoute);
+  }
+}
 
 class StyleX extends ThemeExtension<StyleX> {
   const StyleX(this.id, [this.gfx = 'high']);
@@ -55,12 +147,19 @@ BoxDecoration styleBox(BuildContext context, double radius) {
   Color line(double a) => mono
       ? (dark ? w(a) : k(a))
       : c.primary.withValues(alpha: a + .12);
+  // Graphics setting must actually cut paint cost in every style:
+  // Lite drops blurred shadows entirely (hard offset shadows with
+  // blur 0 are cheap and stay), Balanced halves the blur. Before,
+  // styleBox ignored gfx, so Lite still paid 28-30px shadow blurs
+  // on every scrolling card in glass/spat/clay/neo.
+  final gfx = gfxOf(context);
   BoxShadow sh(Color color, double x, double y, double blur,
           [double spread = 0]) =>
       BoxShadow(
-          color: color,
+          color: blur > 0 && gfx == 'lite' ? Colors.transparent : color,
           offset: Offset(x, y),
-          blurRadius: blur,
+          blurRadius:
+              gfx == 'lite' ? 0 : (gfx == 'balanced' ? blur / 2 : blur),
           spreadRadius: spread);
   LinearGradient grad(List<Color> colors) => LinearGradient(
       begin: Alignment.topCenter,
@@ -135,14 +234,41 @@ BoxDecoration styleBox(BuildContext context, double radius) {
   }
 }
 
+/// Memoized: main.dart builds BOTH light+dark ThemeData on every
+/// rebuild (language/graphics toggle, accent tap), and a fresh
+/// ThemeData instance notifies every Theme dependent even when
+/// nothing visual changed. ThemeData is immutable, so returning
+/// the identical instance for the same inputs is safe and lets
+/// dependents skip. Key includes graphics (read below for StyleX).
+/// Last-4 only: cycling every accent/style must not retain 378 themes.
+final _themeCache = <String, ThemeData>{};
+
 ThemeData onairTheme(Brightness b, String accent, String style) {
+  final key = '${b.name}|$accent|$style|${graphics.value}';
+  final hit = _themeCache.remove(key);
+  if (hit != null) {
+    _themeCache[key] = hit; // LRU touch
+    return hit;
+  }
+  final built = _buildOnairTheme(b, accent, style);
+  _themeCache[key] = built;
+  if (_themeCache.length > 4) _themeCache.remove(_themeCache.keys.first);
+  return built;
+}
+
+ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
   final dark = b == Brightness.dark;
   final tx = dark ? const Color(0xFFF3F1EA) : const Color(0xFF131313);
   final bg = dark ? const Color(0xFF080808) : const Color(0xFFF2F0EB);
-  final ac = accents[accent]![dark ? 0 : 1];
+  final ac = (accents[accent] ?? accents['mono']!)[dark ? 0 : 1];
   final ink = tx.withValues(alpha: dark ? .07 : .05);
   final rim = tx.withValues(alpha: .18);
-  final on = dark ? const Color(0xFF111111) : Colors.white;
+  // White on light amber (#C26F00) is only 3.77:1 — button/chip
+  // labels failed AA. Luminance crossover (~0.19) picks #111 there
+  // (5.0:1) and keeps white on every other light accent (>=4.65:1).
+  final on = dark || ac.computeLuminance() > .19
+      ? const Color(0xFF111111)
+      : Colors.white;
   final solid = dark ? const Color(0xFF17171A) : const Color(0xFFFAF9F6);
   // Every container colour is set here, so no olive seed tint is left.
   final scheme = ColorScheme.fromSeed(seedColor: ac, brightness: b).copyWith(
@@ -205,12 +331,50 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
     scaffoldBackgroundColor: bg,
     extensions: [StyleX(style, graphics.value)],
     colorScheme: scheme,
+    // Explicit text colours everywhere: dialogs/search must never render
+    // white-on-white (or black-on-black) from an inherited default.
+    textTheme: TextTheme(
+      bodyLarge: TextStyle(color: tx),
+      bodyMedium: TextStyle(color: tx),
+      bodySmall: TextStyle(color: tx),
+      titleLarge: TextStyle(color: tx, fontWeight: FontWeight.w700),
+      titleMedium: TextStyle(color: tx, fontWeight: FontWeight.w600),
+      titleSmall: TextStyle(color: tx),
+      labelLarge: TextStyle(color: tx),
+      labelMedium: TextStyle(color: tx),
+      labelSmall: TextStyle(color: tx),
+    ),
+    iconTheme: IconThemeData(color: tx),
+    listTileTheme: ListTileThemeData(
+        textColor: tx, iconColor: tx, tileColor: Colors.transparent),
+    popupMenuTheme: PopupMenuThemeData(
+        color: solid, textStyle: TextStyle(color: tx)),
+    dropdownMenuTheme: DropdownMenuThemeData(
+        textStyle: TextStyle(color: tx),
+        menuStyle: MenuStyle(
+            backgroundColor: WidgetStatePropertyAll(solid))),
+    searchBarTheme: SearchBarThemeData(
+        backgroundColor: WidgetStatePropertyAll(solid),
+        textStyle: WidgetStatePropertyAll(TextStyle(color: tx)),
+        hintStyle: WidgetStatePropertyAll(
+            TextStyle(color: tx.withValues(alpha: .65)))),
+    searchViewTheme: SearchViewThemeData(
+        backgroundColor: solid,
+        headerTextStyle: TextStyle(color: tx, fontSize: 17),
+        headerHintStyle:
+            TextStyle(color: tx.withValues(alpha: .65), fontSize: 17)),
     dialogTheme: DialogThemeData(
         backgroundColor: solid,
+        titleTextStyle:
+            TextStyle(color: tx, fontSize: 20, fontWeight: FontWeight.w700),
+        contentTextStyle: TextStyle(color: tx, fontSize: 15),
         shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(radius),
             side: BorderSide(color: edge, width: width))),
     appBarTheme: AppBarTheme(
+        foregroundColor: tx,
+        titleTextStyle:
+            TextStyle(color: tx, fontSize: 20, fontWeight: FontWeight.w700),
         backgroundColor: bg,
         surfaceTintColor: Colors.transparent,
         scrolledUnderElevation: 0),
@@ -239,6 +403,9 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: ink,
+      hintStyle: TextStyle(color: tx.withValues(alpha: .65)),
+      labelStyle: TextStyle(color: tx),
+      floatingLabelStyle: TextStyle(color: tx),
       contentPadding:
           const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
       border: field(edge),
@@ -264,7 +431,7 @@ ThemeData onairTheme(Brightness b, String accent, String style) {
 }
 
 /// Pill button that opens a menu from the bottom, like the old app.
-class Pick<T> extends StatelessWidget {
+class Pick<T> extends StatefulWidget {
   const Pick(
       {super.key,
       required this.value,
@@ -276,22 +443,55 @@ class Pick<T> extends StatelessWidget {
   final ValueChanged<T> onChanged;
   final String title;
 
+  @override
+  State<Pick<T>> createState() => _PickState<T>();
+}
+
+class _PickState<T> extends State<Pick<T>> {
+  bool _opening = false;
+
   Future<void> _open(BuildContext context) async {
+    if (_opening) return; // double tap stacked two sheets
+    _opening = true;
+    try {
+      await _openOnce(context);
+    } finally {
+      _opening = false;
+    }
+  }
+
+  Future<void> _openOnce(BuildContext context) async {
+    final value = widget.value;
+    final items = widget.items;
+    final title = widget.title;
     final picked = await showModalBottomSheet<T>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (sheet) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.all(14),
-          children: [
-            if (title.isNotEmpty)
-              Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-                  child: Text(title)),
-            for (final e in items.entries)
-              ListTile(
+      builder: (sheet) {
+        final entries = items.entries.toList(growable: false);
+        return SafeArea(
+          // Cap the sheet: shrinkWrap alone overflowed short/landscape
+          // screens with the 9-item Style list.
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(sheet).height * .7),
+            child: ListView.builder(
+            shrinkWrap: true,
+            physics: const BouncingScrollPhysics(),
+            padding: const EdgeInsets.all(14),
+            itemCount: entries.length + (title.isEmpty ? 0 : 1),
+            itemBuilder: (_, i) {
+              if (title.isNotEmpty && i == 0) {
+                return Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                    child: Text(title,
+                        style: TextStyle(
+                            color: Theme.of(sheet).colorScheme.onSurface,
+                            fontWeight: FontWeight.w700)));
+              }
+              final e = entries[i - (title.isEmpty ? 0 : 1)];
+              return ListTile(
                 shape: const StadiumBorder(),
                 selected: e.key == value,
                 selectedTileColor: Theme.of(sheet)
@@ -301,25 +501,70 @@ class Pick<T> extends StatelessWidget {
                 title: Text(e.value),
                 trailing: e.key == value ? const Icon(Icons.check) : null,
                 onTap: () => Navigator.pop(sheet, e.key),
-              ),
-          ],
-        ),
-      ),
+              );
+            },
+            ),
+          ),
+        );
+      },
     );
-    if (picked != null && picked != value) onChanged(picked);
+    // Sheet can outlive this Pick (route/tab torn down under it):
+    // onChanged into a disposed parent setStates a dead State.
+    if (mounted && picked != null && picked != value) {
+      widget.onChanged(picked);
+    }
   }
 
   @override
   Widget build(BuildContext context) => Padding(
         padding: const EdgeInsets.symmetric(vertical: 4),
         child: OutlinedButton(
-          onPressed: () => _open(context),
+          // No items = no sheet: an empty Pick opened a dead
+          // title-only sheet that looked tappable.
+          onPressed: widget.items.isEmpty ? null : () => _open(context),
           child: Row(mainAxisSize: MainAxisSize.min, children: [
-            Text(items[value] ?? '$value'),
+            Flexible(
+                child: Text(widget.items[widget.value] ?? '${widget.value}',
+                    maxLines: 1, overflow: TextOverflow.ellipsis)),
             const SizedBox(width: 6),
             const Icon(Icons.expand_more, size: 18),
           ]),
         ),
+      );
+}
+
+/// One clean TalkBack node for a tappable poster/card: button role,
+/// explicit title label, and a semantics onTap (a bare
+/// GestureDetector creates none, so double-tap did nothing).
+/// Child semantics are excluded so the title is announced once;
+/// pass excludeChild:false only when the card contains a real
+/// inner button that must stay reachable (Show hero Details).
+class PosterSemantics extends StatelessWidget {
+  const PosterSemantics({
+    super.key,
+    required this.label,
+    required this.onTap,
+    this.onLongPress,
+    this.selected,
+    this.excludeChild = true,
+    required this.child,
+  });
+  final String label;
+  final VoidCallback onTap;
+  final VoidCallback? onLongPress;
+  final bool? selected;
+  final bool excludeChild;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+        container: true,
+        button: true,
+        label: label.trim().isEmpty ? 'Open' : label,
+        selected: selected,
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: excludeChild ? ExcludeSemantics(child: child) : child,
       );
 }
 
@@ -332,9 +577,16 @@ class Glass extends StatefulWidget {
     this.onTap,
     this.radius = 24,
     this.padding = const EdgeInsets.all(18),
+    this.semanticLabel,
   });
   final Widget child;
   final VoidCallback? onTap;
+
+  /// Explicit TalkBack label for tappable cards whose title would
+  /// otherwise merge with badges/meta text. When set, child
+  /// semantics are excluded so it is announced once — do not set
+  /// it on cards containing real inner buttons.
+  final String? semanticLabel;
   final double radius;
   final EdgeInsetsGeometry padding;
 
@@ -347,7 +599,8 @@ class _GlassState extends State<Glass> {
   Alignment _at = Alignment.center;
 
   void _press(TapDownDetails d) {
-    final s = context.size!;
+    final s = context.size;
+    if (s == null || s.isEmpty) return;
     setState(() {
       _down = true;
       _at = Alignment(d.localPosition.dx / s.width * 2 - 1,
@@ -355,7 +608,9 @@ class _GlassState extends State<Glass> {
     });
   }
 
-  void _release() => setState(() => _down = false);
+  void _release() {
+    if (_down) setState(() => _down = false);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -363,41 +618,55 @@ class _GlassState extends State<Glass> {
     final dark = c.brightness == Brightness.dark;
     final r = BorderRadius.circular(widget.radius);
     final tappable = widget.onTap != null;
-    if (styleOf(context) != 'liquid') {
-      return GestureDetector(
-        onTapDown: tappable ? _press : null,
-        onTapUp: tappable ? (_) => _release() : null,
-        onTapCancel: tappable ? _release : null,
-        onTap: widget.onTap,
-        child: AnimatedScale(
-          scale: _down ? 0.97 : 1,
-          duration: const Duration(milliseconds: 140),
-          child: _frost(
-              Container(
-                decoration: styleBox(context, widget.radius),
-                padding: widget.padding,
-                child: widget.child,
-              ),
-              BorderRadius.circular(
-                  styleOf(context) == 'spat' ? 24 : widget.radius),
-              dark,
-              on: const ['glass', 'spat'].contains(styleOf(context))),
-        ),
-      );
+    // One style lookup per build (was up to 4 Theme.of walks).
+    final style = styleOf(context);
+    if (style != 'liquid') {
+      final card = _frost(
+          Container(
+            decoration: styleBox(context, widget.radius),
+            padding: widget.padding,
+            child: widget.child,
+          ),
+          BorderRadius.circular(style == 'spat' ? 24 : widget.radius),
+          dark,
+          on: const ['glass', 'spat'].contains(style));
+      // Static card: no gesture arena, no AnimatedScale ticker.
+      if (!tappable) return card;
+      return _button(card);
     }
-    return GestureDetector(
-      onTapDown: tappable ? _press : null,
-      onTapUp: tappable ? (_) => _release() : null,
-      onTapCancel: tappable ? _release : null,
-      onTap: widget.onTap,
-      child: AnimatedScale(
-        scale: _down ? 0.97 : 1,
-        duration: const Duration(milliseconds: 140),
-        curve: Curves.easeOut,
-        child: _frost(CustomPaint(
-          // Lite draws no rim or shine.
-          foregroundPainter:
-              gfxOf(context) == 'lite' ? null : GlassEdge(widget.radius),
+    final gfx = gfxOf(context);
+    // Static liquid card (most settings/home cards): gradient + rim
+    // only. The AnimatedContainer touch-glow and AnimatedScale were
+    // built for every card even when nothing could ever press it.
+    if (!tappable) {
+      return _frost(
+          CustomPaint(
+            foregroundPainter: gfx == 'lite'
+                ? null
+                : GlassEdge(widget.radius, simple: gfx == 'balanced'),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: r,
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    Colors.white.withValues(alpha: dark ? .07 : .75),
+                    Colors.white.withValues(alpha: dark ? .025 : .45),
+                  ],
+                ),
+              ),
+              child: Padding(padding: widget.padding, child: widget.child),
+            ),
+          ),
+          r,
+          dark);
+    }
+    return _button(_frost(CustomPaint(
+          // Lite draws no rim or shine; Balanced keeps the rim only.
+          foregroundPainter: gfx == 'lite'
+              ? null
+              : GlassEdge(widget.radius, simple: gfx == 'balanced'),
           child: DecoratedBox(
             decoration: BoxDecoration(
               borderRadius: r,
@@ -423,41 +692,74 @@ class _GlassState extends State<Glass> {
               child: widget.child,
             ),
           ),
-        ), r, dark),
+        ), r, dark));
+  }
+
+  /// Central TalkBack fix: every tappable Glass is a real button
+  /// semantics node. Without semanticLabel the label merges from
+  /// the card's text; with one, child semantics are excluded so
+  /// the title is announced exactly once.
+  Widget _button(Widget child) {
+    final Widget gesture = GestureDetector(
+      onTapDown: _press,
+      onTapUp: (_) => _release(),
+      onTapCancel: _release,
+      onTap: widget.onTap,
+      child: AnimatedScale(
+        scale: _down ? 0.97 : 1,
+        duration: const Duration(milliseconds: 140),
+        curve: Curves.easeOut,
+        // Raster-cache the card: the press scale then transforms a
+        // cached layer instead of repainting gradient+rim+child
+        // (incl. poster) on every animation frame.
+        child: RepaintBoundary(child: child),
       ),
+    );
+    // An empty label must not exclude the child text and announce
+    // nothing: treat it like no label (merge from the card).
+    final String? label =
+        (widget.semanticLabel?.trim().isEmpty ?? true)
+            ? null
+            : widget.semanticLabel;
+    return Semantics(
+      button: true,
+      label: label,
+      onTap: widget.onTap,
+      child: label == null ? gesture : ExcludeSemantics(child: gesture),
     );
   }
 
-  /// Real blur behind the card (High only, it costs the most).
+  /// No BackdropFilter per card: dozens of live blurs while scrolling was
+  /// the lag. The gradient + GlassEdge rim already read as liquid glass on
+  /// the smooth background. Only the floating nav bar keeps a real blur,
+  /// and only on High graphics. Balanced/Lite get a flat card.
   Widget _frost(Widget body, BorderRadius r, bool dark, {bool on = true}) {
     if (!on || gfxOf(context) != 'high') return body;
     return DecoratedBox(
       decoration: BoxDecoration(borderRadius: r, boxShadow: [
         BoxShadow(
-            color: Colors.black.withValues(alpha: dark ? .45 : .18),
-            blurRadius: 22,
-            offset: const Offset(0, 10),
+            color: Colors.black.withValues(alpha: dark ? .35 : .14),
+            blurRadius: 16,
+            offset: const Offset(0, 8),
             blurStyle: BlurStyle.outer),
       ]),
-      child: ClipRRect(
-        borderRadius: r,
-        child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16), child: body),
-      ),
+      child: body,
     );
   }
 }
 
 /// Bright rainbow-tinted rim and a soft diagonal shine, like the old app.
 class GlassEdge extends CustomPainter {
-  const GlassEdge(this.radius);
+  const GlassEdge(this.radius, {this.simple = false});
   final double radius;
+  final bool simple; // Balanced: main rim only, no shine/inner stroke
 
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
     final r = Radius.circular(radius);
-    canvas.drawRRect(
+    if (!simple) {
+      canvas.drawRRect(
         RRect.fromRectAndRadius(rect, r),
         Paint()
           ..shader = const LinearGradient(
@@ -471,6 +773,7 @@ class GlassEdge extends CustomPainter {
             ],
             stops: [0, .45, .58, .72],
           ).createShader(rect));
+    }
     canvas.drawRRect(
         RRect.fromRectAndRadius(rect.deflate(.7), r),
         Paint()
@@ -481,6 +784,7 @@ class GlassEdge extends CustomPainter {
             end: Alignment.bottomCenter,
             colors: [Color(0x99E8ECFF), Color(0x2E8A8F99), Color(0x665E86B8)],
           ).createShader(rect));
+    if (simple) return;
     canvas.drawRRect(
         RRect.fromRectAndRadius(rect.deflate(1.6), r),
         Paint()
@@ -494,5 +798,6 @@ class GlassEdge extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(GlassEdge old) => old.radius != radius;
+  bool shouldRepaint(GlassEdge old) =>
+      old.radius != radius || old.simple != simple;
 }

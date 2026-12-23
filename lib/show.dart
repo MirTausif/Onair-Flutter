@@ -1,79 +1,169 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+
+import 'adult.dart';
+import 'ai.dart';
+import 'bridge.dart';
+import 'show_fetch.dart';
 import 'theme.dart';
 
-const _ch = MethodChannel('onair');
-
-Future<dynamic> getJson(Uri url, {String? token}) async {
+/// Plain JSON GET (sports.dart uses this). No token parameter: none
+/// was ever attached, and API keys live in the Worker, not in the
+/// app (part 97) — a dead auth-looking parameter only misleads.
+Future<dynamic> getJson(Uri url) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
   try {
     final req = await client.getUrl(url);
-    if (token != null) req.headers.set('authorization', 'Bearer $token');
     final res = await req.close().timeout(const Duration(seconds: 15));
     if (res.statusCode != 200) throw HttpException('${res.statusCode}');
-    return jsonDecode(await res.transform(utf8.decoder).join());
+    // Bounded body (youtube.dart pattern): 4 MB cap + whole-body
+    // deadline, so a hostile/slow-drip reply cannot OOM or hang.
+    final buf = StringBuffer();
+    var bytes = 0;
+    final watch = Stopwatch()..start();
+    await for (final chunk
+        in res.transform(utf8.decoder).timeout(const Duration(seconds: 15))) {
+      bytes += chunk.length;
+      if (bytes > 4 * 1024 * 1024) throw const HttpException('too large');
+      if (watch.elapsed > const Duration(seconds: 30)) {
+        throw const HttpException('too slow');
+      }
+      buf.write(chunk);
+    }
+    return jsonDecode(buf.toString());
   } finally {
-    client.close();
+    client.close(force: true);
   }
 }
 
-/// TMDB token. It will come from the server later: change only this function.
-Future<String?> fetchShowToken() => _ch.invokeMethod<String>('get', {'key': 'tmdb'});
+// Platforms (part 26, old OTT_LIST) and Indian platforms (part 27)
+// live in show_fetch.dart: platformNames / indianPlatformNames.
 
-typedef _Row = (String, String, Map<String, String>);
-
-_Row _lang(String title, String kind, String lang) =>
-    (title, 'discover/$kind', {'with_original_language': lang});
-
-/// Chip name -> rows under it. '' is the default page.
-final _pages = <String, List<_Row>>{
-  '': [
-    ('Trending Now', 'trending/all/week', {}),
-    ('Now Playing', 'movie/now_playing', {}),
-    ('Airing Now', 'tv/on_the_air', {}),
-    ('Upcoming Movies', 'movie/upcoming', {}),
-    ('Popular Movies', 'movie/popular', {}),
-  ],
-  'Series': [
-    ('Popular Series', 'tv/popular', {}),
-    ('Top Rated Series', 'tv/top_rated', {}),
-  ],
-  'Anime': [
-    ('Anime', 'discover/tv',
-        {'with_genres': '16', 'with_original_language': 'ja'}),
-  ],
-  'Asian': [
-    _lang('Korean Series', 'tv', 'ko'),
-    _lang('Japanese Series', 'tv', 'ja'),
-    _lang('Chinese Series', 'tv', 'zh'),
-  ],
-  'Drama': [
-    ('Drama Series', 'discover/tv', {'with_genres': '18'}),
-    ('Drama Movies', 'discover/movie', {'with_genres': '18'}),
-  ],
-  'Deshi': [
-    _lang('Bangla Movies', 'movie', 'bn'),
-    _lang('Bangla Series', 'tv', 'bn'),
-  ],
-};
-
-const _genres = {
-  'Action': '28',
-  'Comedy': '35',
-  'Crime': '80',
-  'Horror': '27',
-  'Romance': '10749',
-  'Sci-Fi': '878',
-  'Thriller': '53',
-};
-
-const _platforms = [
-  'Netflix', 'Prime Video', 'Disney+', 'Apple TV+', 'Hulu', 'JioHotstar',
-  'Youku', 'Mango TV', 'Bilibili', 'Hoichoi', 'Chorki', 'Bioscope',
-  'Deepto Play', 'Klikk', 'iScreen', 'Amazon MX Player',
+const _chips = [
+  'Series', 'Anime', 'Asian', 'Drama', 'Deshi', 'Genres', 'Adult 18+', 'Cast',
 ];
+
+/// Poster with guard (parts 9/25): a bad/empty poster URL never goes
+/// to Image.network (it throws on ''), the card shows a plain box.
+/// A poster that 404s at load time falls through to the next source's
+/// poster ([fallbacks]) instead of a dead box while another catalogue
+/// site has a working one; only when every candidate fails is the
+/// plain box shown, never a broken image.
+Widget _posterImage(BuildContext context, String url,
+    {double? width,
+    double? height,
+    int cacheWidth = 342,
+    List<String> fallbacks = const []}) {
+  return _PosterWithFallback(url,
+      width: width, height: height, cacheWidth: cacheWidth,
+      fallbacks: fallbacks);
+}
+
+/// Same guarded poster for other screens (global search showed a
+/// dead icon when the card poster 404'd even though a source
+/// poster worked — never blindly drop a poster).
+Widget showPosterImage(BuildContext context, String url,
+        {double? width,
+        double? height,
+        int cacheWidth = 342,
+        List<String> fallbacks = const []}) =>
+    _posterImage(context, url,
+        width: width, height: height, cacheWidth: cacheWidth,
+        fallbacks: fallbacks);
+
+class _PosterWithFallback extends StatefulWidget {
+  const _PosterWithFallback(this.url,
+      {this.width, this.height, this.cacheWidth = 342,
+      this.fallbacks = const []});
+  final String url;
+  final double? width;
+  final double? height;
+  final int cacheWidth;
+  final List<String> fallbacks;
+  @override
+  State<_PosterWithFallback> createState() => _PosterWithFallbackState();
+}
+
+class _PosterWithFallbackState extends State<_PosterWithFallback> {
+  int _index = 0;
+  bool _advancing = false;
+  // Cached: the getter rebuilt a Set+list on every build of every
+  // poster card (scroll rebuilds included).
+  late List<String> _candidates = _compute();
+
+  List<String> _compute() {
+    final seen = <String>{};
+    return [
+      for (final u in [widget.url, ...widget.fallbacks])
+        if (!badPoster(u) && seen.add(u)) u,
+    ];
+  }
+
+  @override
+  void didUpdateWidget(_PosterWithFallback old) {
+    super.didUpdateWidget(old);
+    // New fallbacks (detail sources arriving) also reset: a state
+    // that had exhausted the old candidate list stayed a dead box
+    // even though a working poster had just been supplied.
+    // Full compare: same length + same first but a changed later
+    // fallback kept the stale candidate list (dead box while a
+    // working poster had been supplied).
+    var sameFallbacks = old.fallbacks.length == widget.fallbacks.length;
+    if (sameFallbacks) {
+      for (var i = 0; i < old.fallbacks.length; i++) {
+        if (old.fallbacks[i] != widget.fallbacks[i]) {
+          sameFallbacks = false;
+          break;
+        }
+      }
+    }
+    if (old.url != widget.url || !sameFallbacks) {
+      _index = 0;
+      _candidates = _compute();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final candidates = _candidates; // cached, see field
+    Widget box() => Container(
+          width: widget.width,
+          height: widget.height,
+          alignment: Alignment.center,
+          color:
+              Theme.of(context).colorScheme.onSurface.withValues(alpha: .07),
+          child: const Icon(Icons.movie_outlined, size: 36),
+        );
+    if (_index >= candidates.length) return box();
+    return Image.network(candidates[_index],
+        width: widget.width,
+        height: widget.height,
+        cacheWidth: widget.cacheWidth,
+        fit: BoxFit.cover,
+        // Keep the last good frame while the next candidate loads
+        // (fallback advance / TMDB swap flashed a blank box), and
+        // show the plain box instead of empty space while the
+        // first poster is still downloading on a recycled card.
+        gaplessPlayback: true,
+        frameBuilder: (_, child, frame, __) =>
+            frame == null ? box() : child,
+        errorBuilder: (_, __, ___) {
+          // Advance after this frame: setState inside errorBuilder
+          // (called during build) would throw.
+          if (!_advancing) {
+            _advancing = true;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              _advancing = false;
+              if (mounted) setState(() => _index++);
+            });
+          }
+          return box();
+        });
+  }
+}
 
 class ShowScreen extends StatefulWidget {
   const ShowScreen({super.key});
@@ -82,91 +172,102 @@ class ShowScreen extends StatefulWidget {
 }
 
 class _ShowScreenState extends State<ShowScreen> {
-  String? token;
-  String page = '';
+  ShowCatalogue? cat;
+  String? error;
+  String chip = '';
   String query = '';
-  bool searching = false;
-  final cache = <String, Future<List<Map>>>{};
+  List<ContinueEntry> cont = [];
+  final searchBox = TextEditingController();
+  Timer? _searchDebounce;
+  // build() caches: search() scans every catalogue source and the
+  // continue row searched per entry — both reran on every rebuild
+  // (chip tap, gate toggle, each keystroke's setState).
+  String _searchKey = '';
+  List<ShowItem> _searchCache = const [];
+  final Map<String, ShowItem?> _contCache = {};
 
   @override
   void initState() {
     super.initState();
-    _loadToken();
+    _load();
   }
 
-  Future<void> _loadToken() async {
-    String? t;
+  @override
+  void dispose() {
+    _searchDebounce?.cancel();
+    searchBox.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    setState(() => error = null);
     try {
-      t = await fetchShowToken();
-    } catch (_) {}
-    if (!mounted) return;
-    setState(() {
-      cache.clear();
-      token = (t == null || t.isEmpty) ? null : t;
-    });
+      final c = await ShowCatalogue.load();
+      final cw = await loadContinue();
+      if (mounted) {
+        setState(() {
+          cat = c;
+          cont = cw;
+        });
+      }
+    } catch (e) {
+      debugPrint('Show catalogue failed: $e');
+      if (mounted) setState(() => error = 'Catalogue লোড হয়নি');
+    }
   }
-
-  Future<List<Map>> _list(String path, Map<String, String> query) async {
-    final data = await getJson(
-        Uri.https('api.themoviedb.org', '/3/$path',
-            {'include_adult': 'false', ...query}),
-        token: token);
-    return [
-      for (final m in data['results'] as List)
-        if (m['adult'] != true && m['poster_path'] != null)
-          {
-            ...m as Map,
-            'kind': m['media_type'] ?? (path.contains('tv') ? 'tv' : 'movie'),
-          }
-    ];
-  }
-
-  Future<List<Map>> _get(_Row r) =>
-      cache.putIfAbsent('${r.$2}${r.$3}', () => _list(r.$2, r.$3));
 
   void _note(String text) => ScaffoldMessenger.of(context)
     ..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(
-        content: Text(text), behavior: SnackBarBehavior.floating));
+    ..showSnackBar(
+        SnackBar(content: Text(text), behavior: SnackBarBehavior.floating));
 
-  void _open(Map m) {
-    Navigator.of(context).push(
-        MaterialPageRoute<void>(builder: (_) => _Details(m, token!)));
+  void _open(ShowItem item,
+      {String preferredSite = '', bool deepto = false, int episode = 1}) {
+    // Deepto exception however opened: a Deepto source in the card means
+    // Deepto-first + MLBD/MLSBD backup only (part 14).
+    final isDeepto =
+        deepto || item.sources.any((s) => s.site == 'deeptoplay');
+    Navigator.of(context)
+        .push(MaterialPageRoute<void>(
+            builder: (_) => ShowDetail(item,
+                preferredSite: preferredSite,
+                deeptoPlay: isDeepto,
+                initialEpisode: episode)))
+        .then((_) => loadContinue().then((cw) {
+              if (mounted) setState(() => cont = cw);
+            }));
   }
 
-  Future<void> _pickGenre() async {
-    final name = await showModalBottomSheet<String>(
-      context: context,
-      builder: (sheet) => ListView(shrinkWrap: true, children: [
-        for (final g in _genres.keys)
-          ListTile(title: Text(g), onTap: () => Navigator.pop(sheet, g)),
-      ]),
-    );
-    if (name != null && mounted) setState(() => page = name);
+  List<ShowItem> _row(String name) {
+    final c = cat;
+    if (c == null) return const [];
+    switch (name) {
+      case 'Trending Now':
+        return c.browse(limit: 24);
+      case 'Now Playing':
+        return c.browse(type: 'movie', skip: 24, limit: 24);
+      case 'Airing Now':
+        return c.browse(type: 'tv', limit: 24);
+      case 'Popular Series':
+        return c.browse(type: 'tv', skip: 24, limit: 24);
+      case 'Series':
+        return c.browse(type: 'tv', limit: 24);
+      case 'Anime':
+        return c.browse(site: 'anix', limit: 24);
+      case 'Asian':
+        return c.browse(site: 'katdrama', limit: 24);
+      case 'Drama':
+        return c.browse(word: 'drama', limit: 24);
+      case 'Deshi':
+        return c.browse(word: 'bangla', limit: 24);
+      default:
+        return c.browse(word: name.toLowerCase(), limit: 24);
+    }
   }
 
-  List<_Row> get _rows {
-    final genre = _genres[page];
-    return [
-      if (searching && query.isNotEmpty)
-        ('Results: $query', 'search/multi', {'query': query}),
-      ...?_pages[page],
-      if (genre != null) ...[
-        ('$page Movies', 'discover/movie', {'with_genres': genre}),
-      ],
-    ];
-  }
-
-  Widget _box(double? width, double height, {Widget? child}) => Container(
-        width: width,
-        height: height,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(16),
-          color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .07),
-        ),
-        child: child,
-      );
+  List<String> get _rows => chip.isEmpty
+      ? const ['Trending Now', 'Now Playing', 'Airing Now', 'Popular Series']
+      : [chip];
 
   Widget _heading(String text) => Padding(
         padding: const EdgeInsets.fromLTRB(0, 22, 0, 10),
@@ -174,114 +275,200 @@ class _ShowScreenState extends State<ShowScreen> {
             style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
       );
 
-  Widget _hero() {
-    final empty = _box(null, 220,
-        child: Icon(Icons.movie_outlined,
-            size: 44,
-            color: Theme.of(context).colorScheme.onSurfaceVariant));
-    if (token == null) return empty;
-    return FutureBuilder<List<Map>>(
-      future: _get(_pages['']!.first),
-      builder: (_, s) {
-        final found = (s.data ?? const <Map>[])
-            .where((m) => m['backdrop_path'] != null);
-        if (found.isEmpty) return empty;
-        final m = found.first;
-        return GestureDetector(
-          onTap: () => _open(m),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(22),
-            child: SizedBox(
-              height: 220,
-              child: Stack(fit: StackFit.expand, children: [
-                Image.network(
-                    'https://image.tmdb.org/t/p/w780${m['backdrop_path']}',
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => empty),
-                const DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                        begin: Alignment.center,
-                        end: Alignment.bottomCenter,
-                        colors: [Colors.transparent, Colors.black87]),
-                  ),
-                ),
+  Widget _posterCard(ShowItem item,
+      {double width = 120, VoidCallback? onTap}) {
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    final VoidCallback tap = onTap ??
+        () => _open(item,
+            preferredSite:
+                item.sources.isEmpty ? '' : item.sources.first.site);
+    return PosterSemantics(
+      label: '${item.title}'
+          '${item.year.isEmpty ? '' : ', ${item.year}'}'
+          '${item.season > 0 ? ', Season ${item.season}' : ''}',
+      onTap: tap,
+      child: GestureDetector(
+      onTap: tap,
+      child: SizedBox(
+        width: width,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(16),
+            child: Stack(children: [
+              _posterImage(context, item.poster,
+                  width: width,
+                  height: width * 1.5,
+                  fallbacks: [for (final s in item.sources) s.poster]),
+              if (item.dub)
                 Positioned(
-                  left: 16,
-                  right: 16,
-                  bottom: 14,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('${m['title'] ?? m['name'] ?? ''}',
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 22,
-                              fontWeight: FontWeight.w800)),
-                      const SizedBox(height: 8),
-                      FilledButton(
-                          onPressed: () => _open(m),
-                          child: const Text('Details')),
-                    ],
+                  left: 6,
+                  top: 6,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                        color: Colors.black87,
+                        borderRadius: BorderRadius.circular(6)),
+                    child: const Text('DUB',
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800)),
                   ),
                 ),
-              ]),
-            ),
+              Positioned(
+                left: 6,
+                bottom: 6,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(6)),
+                  child: Text(item.primarySite,
+                      style:
+                          const TextStyle(color: Colors.white, fontSize: 10)),
+                ),
+              ),
+            ]),
           ),
-        );
-      },
+          const SizedBox(height: 6),
+          Text(item.title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style:
+                  const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+          Text(
+              '${item.year}${item.season > 0 ? ' · Season ${item.season}' : ''} · ${item.sources.length} sources',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11, color: muted)),
+        ]),
+      ),
+      ),
     );
   }
 
-  Widget _posters(_Row r) {
-    Widget blank() => ListView.separated(
-          scrollDirection: Axis.horizontal,
-          itemCount: 4,
-          separatorBuilder: (_, __) => const SizedBox(width: 10),
-          itemBuilder: (_, __) => _box(120, 180),
-        );
-    if (token == null) return blank();
-    return FutureBuilder<List<Map>>(
-      future: _get(r),
-      builder: (_, s) {
-        if (s.hasError) {
-          return _box(null, 180,
-              child: TextButton(
-                  onPressed: _loadToken, child: const Text('লোড হয়নি। আবার চাপুন')));
-        }
-        final list = s.data;
-        if (list == null) return blank();
-        if (list.isEmpty) return const Text('কিছু পাওয়া যায়নি');
-        return ListView.separated(
-          scrollDirection: Axis.horizontal,
-          itemCount: list.length,
-          separatorBuilder: (_, __) => const SizedBox(width: 10),
-          itemBuilder: (_, i) => GestureDetector(
-            onTap: () => _open(list[i]),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(16),
-              child: Image.network(
-                  'https://image.tmdb.org/t/p/w342${list[i]['poster_path']}',
-                  width: 120,
-                  cacheWidth: 342,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) =>
-                      _box(120, 180, child: const Icon(Icons.movie))),
-            ),
-          ),
-        );
-      },
+  /// Row height for a 120dp poster card: 180 poster + 6 gap +
+  /// 2-line title + 1-line meta, text part growing with font size.
+  /// Fixed 232 clipped the meta at textScale 1.3 (needs ~243).
+  double _rowHeight(BuildContext context) =>
+      186 + 46 * fontGrow(context);
+
+  /// Grid aspect from the real cell width: poster is width*1.5
+  /// tall, so a fixed 0.52 aspect overflowed whenever the cell was
+  /// narrower than the card's fixed 110 width (320/360dp portrait:
+  /// cell ~92-104dp, card needed ~215dp, cell gave ~177-200dp).
+  double _posterAspect(BuildContext context, int cols, double pad) {
+    final cell =
+        (MediaQuery.sizeOf(context).width - pad - (cols - 1) * 10) / cols;
+    return cell / (cell * 1.5 + 6 + 44 * fontGrow(context));
+  }
+
+  double _posterCellWidth(BuildContext context, int cols, double pad) =>
+      (MediaQuery.sizeOf(context).width - pad - (cols - 1) * 10) / cols;
+
+  Widget _posterRow(String name) {
+    final items = _row(name);
+    if (items.isEmpty) return const Text('কিছু পাওয়া যায়নি');
+    return SizedBox(
+      height: _rowHeight(context),
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        cacheExtent: 400,
+        itemCount: items.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 10),
+        itemBuilder: (_, i) =>
+            RepaintBoundary(child: _posterCard(items[i])),
+      ),
     );
   }
 
-  Widget _platform(String name) => SizedBox(
-        width: 78,
+  Widget _hero() {
+    final items = _row('Trending Now');
+    if (items.isEmpty) return const SizedBox(height: 8);
+    final m = items.first;
+    // excludeChild:false — the inner Details button stays reachable.
+    return PosterSemantics(
+      label: m.title,
+      onTap: () => _open(m),
+      excludeChild: false,
+      child: GestureDetector(
+      onTap: () => _open(m),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(22),
+        child: SizedBox(
+          // Landscape: 220 hero + header left almost no row visible.
+          height: MediaQuery.sizeOf(context).width > 600 ? 180 : 220,
+          child: Stack(fit: StackFit.expand, children: [
+            _posterImage(context, m.poster,
+                cacheWidth: 780,
+                fallbacks: [for (final s in m.sources) s.poster]),
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                    begin: Alignment.center,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.transparent, Colors.black87]),
+              ),
+            ),
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: 14,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(m.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 22,
+                          fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 8),
+                  FilledButton(
+                      onPressed: () => _open(m),
+                      child: const Text('Details')),
+                ],
+              ),
+            ),
+          ]),
+        ),
+      ),
+      ),
+    );
+  }
+
+  Widget _platformChip(String name) => SizedBox(
+        width: 84,
         child: Glass(
           radius: 18,
           padding: const EdgeInsets.all(6),
-          onTap: () => _note('$name পরের অংশে চালু হবে'),
+          onTap: () async {
+            final c = cat;
+            if (c == null) return;
+            // Ullu/ALTT/Kooku/PrimeShots: adult platforms, 18+ gate first
+            // (part 27); their titles come from the gated adult lane.
+            // Gate state is read for every platform: with 18+ on,
+            // adult-flagged titles also belong on their own platform
+            // page (Hoichoi/Netflix/Prime), not nowhere.
+            // Gate truly open (18+ ON + PIN entered), not the raw pref:
+            // reading adult18 alone let a PIN-locked user straight into
+            // Ullu/ALTT titles and adult-flagged rows on other platforms.
+            final adult = AdultGate.open;
+            if (adultPlatforms.contains(name) && !adult) {
+              _note(AdultGate.enabled.value
+                  ? '$name 18+ platform — Adult tab-এ PIN দিন'
+                  : '$name 18+ platform — Settings থেকে Adult 18+ চালু করুন');
+              return;
+            }
+            final items = c.platformItems(name, adult: adult);
+            if (!mounted) return;
+            pushOnce(context, MaterialPageRoute<void>(
+                builder: (_) => _PlatformPage(name, items, c,
+                    deepto: name == 'Deepto Play')));
+          },
           child: Center(
             child: Text(name,
                 maxLines: 2,
@@ -292,159 +479,1624 @@ class _ShowScreenState extends State<ShowScreen> {
         ),
       );
 
+  Future<void> _pickGenre() async {
+    const genres = [
+      'Action', 'Comedy', 'Crime', 'Horror', 'Romance', 'Sci-Fi',
+      'Thriller', 'Drama', 'Animation',
+    ];
+    final name = await showModalBottomSheet<String>(
+      context: context,
+      builder: (sheet) => ListView(shrinkWrap: true, children: [
+        for (final g in genres)
+          ListTile(title: Text(g), onTap: () => Navigator.pop(sheet, g)),
+      ]),
+    );
+    if (name != null && mounted) setState(() => chip = name);
+  }
+
   @override
   Widget build(BuildContext context) {
     final pad = MediaQuery.paddingOf(context);
     final muted = Theme.of(context).colorScheme.onSurfaceVariant;
-    return ListView(
-      padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, pad.bottom + 16),
-      children: [
+    if (error != null) {
+      return Center(
+          child: TextButton(onPressed: _load, child: Text('$error\nRetry')));
+    }
+    if (cat == null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    final String sKey = '${identityHashCode(cat)}|${query.trim()}';
+    if (_searchKey != sKey) {
+      _searchKey = sKey;
+      _searchCache =
+          query.trim().isEmpty ? const <ShowItem>[] : cat!.search(query);
+    }
+    final results = _searchCache;
+    // Adult-platform continue entries stay hidden while the gate is
+    // OFF or PIN-locked (title + poster would leak on the Show tab).
+    final visibleCont = AdultGate.open
+        ? cont
+        : [
+            for (final e in cont)
+              if (!adultPlatforms
+                  .any((p) => p.toLowerCase() == e.site.toLowerCase()))
+                e
+          ];
+    // CustomScrollView + SliverGrid: the search GridView was
+    // shrinkWrap inside a ListView, building all 60 poster cards
+    // (and decoding 60 posters) on every keystroke.
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, 0),
+          sliver: SliverList.list(children: [
         Row(children: [
           Expanded(
             child:
                 Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text('ONAIR',
-                  style: TextStyle(
-                      fontSize: 12, letterSpacing: 2, color: muted)),
+                  style:
+                      TextStyle(fontSize: 12, letterSpacing: 2, color: muted)),
               const Text('Show',
                   style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
             ]),
           ),
           IconButton(
-            tooltip: 'Search',
-            icon: Icon(searching ? Icons.close : Icons.search),
-            onPressed: () => setState(() {
-              searching = !searching;
-              query = '';
-            }),
+            tooltip: 'Downloads',
+            icon: const Icon(Icons.download_outlined),
+            onPressed: () => pushOnce(context, 
+                MaterialPageRoute<void>(
+                    builder: (_) => const DownloadsScreen())),
           ),
         ]),
-        if (searching)
-          TextField(
-            autofocus: true,
-            textInputAction: TextInputAction.search,
-            onSubmitted: (v) => setState(() => query = v.trim()),
-            decoration:
-                const InputDecoration(hintText: 'Search movies and series'),
-          ),
-        const SizedBox(height: 12),
-        _hero(),
-        _heading('Platforms'),
-        SizedBox(
-          height: 146,
-          child: GridView.count(
-            scrollDirection: Axis.horizontal,
-            crossAxisCount: 2,
-            mainAxisSpacing: 8,
-            crossAxisSpacing: 8,
-            childAspectRatio: 69 / 78,
-            padding: EdgeInsets.zero,
-            children: [for (final p in _platforms) _platform(p)],
+        const SizedBox(height: 10),
+        TextField(
+          controller: searchBox,
+          textInputAction: TextInputAction.search,
+          // Debounced: cat.search scans every catalogue source
+          // synchronously in build, so each keystroke paid a full
+          // scan for a query the next keystroke replaced (typing
+          // lag). 180 ms still feels instant; clear is immediate.
+          onChanged: (v) {
+            _searchDebounce?.cancel();
+            if (v.trim().isEmpty) {
+              if (query.isNotEmpty || v.isEmpty) {
+                setState(() => query = '');
+              }
+              return;
+            }
+            // First keystroke: rebuild once so the clear button
+            // appears now, not after the debounce fires.
+            if (query.isEmpty && v.length == 1) setState(() {});
+            _searchDebounce =
+                Timer(const Duration(milliseconds: 180), () {
+              if (mounted && query != v) setState(() => query = v);
+            });
+          },
+          decoration: InputDecoration(
+            hintText: 'Search movies, series, anime…',
+            prefixIcon: const Icon(Icons.search),
+            suffixIcon: searchBox.text.isEmpty
+                ? null
+                : IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () {
+                      _searchDebounce?.cancel();
+                      setState(() {
+                        query = '';
+                        searchBox.clear();
+                      });
+                    }),
           ),
         ),
-        const SizedBox(height: 14),
-        Glass(
-          onTap: () => _note('AI suggestion পরের অংশে চালু হবে'),
-          child: const Row(children: [
-            Icon(Icons.auto_awesome),
-            SizedBox(width: 12),
-            Expanded(
-                child:
-                    Text('Not sure which movie, series or anime to watch?')),
-            Icon(Icons.chevron_right),
           ]),
         ),
-        const SizedBox(height: 14),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(children: [
-            for (final name in _pages.keys)
-              if (name.isNotEmpty)
+        if (query.trim().isNotEmpty) ...[
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            sliver: SliverToBoxAdapter(
+                child: _heading('Results: ${query.trim()}')),
+          ),
+          if (results.isEmpty)
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
+              sliver: const SliverToBoxAdapter(
+                  child: Text('কিছু পাওয়া যায়নি')),
+            )
+          else
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
+              sliver: SliverGrid(
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: gridCols(context, target: 115),
+                    mainAxisSpacing: 12,
+                    crossAxisSpacing: 10,
+                    childAspectRatio: _posterAspect(
+                        context, gridCols(context, target: 115), 28)),
+                delegate: SliverChildBuilderDelegate(
+                  (_, i) => RepaintBoundary(
+                      child: _posterCard(results[i],
+                          width: _posterCellWidth(
+                              context, gridCols(context, target: 115), 28))),
+                  childCount: results.length,
+                ),
+              ),
+            ),
+        ] else
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
+            sliver: SliverList.list(children: [
+          const SizedBox(height: 12),
+          _hero(),
+          if (visibleCont.isNotEmpty) ...[
+            _heading('Continue watching'),
+            SizedBox(
+              height: _rowHeight(context),
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                cacheExtent: 400,
+                itemCount: visibleCont.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 10),
+                itemBuilder: (_, i) {
+                  final entry = visibleCont[i];
+                  final String cKey =
+                      '${identityHashCode(cat)}|${entry.title}|'
+                      '${entry.type}|${entry.season}';
+                  if (_contCache.containsKey(cKey)) {
+                    final cached = _contCache[cKey];
+                    if (cached == null) return const SizedBox(width: 10);
+                    return _posterCard(cached,
+                        onTap: () => _open(cached,
+                            preferredSite: entry.site,
+                            episode: entry.episode));
+                  }
+                  final found = cat!.search(entry.title, limit: 12);
+                  // Resume the saved title/season/episode/site, not
+                  // whatever search ranks first at Ep 1: the entry
+                  // stored all four and none of them were used.
+                  ShowItem? match;
+                  for (final f in found) {
+                    if (showCleanKey(f.title) !=
+                        showCleanKey(entry.title)) {
+                      continue;
+                    }
+                    if (f.type == entry.type &&
+                        (entry.season == 0 || f.season == entry.season)) {
+                      match = f;
+                      break;
+                    }
+                    match ??= f;
+                  }
+                  _contCache[cKey] = match;
+                  if (match == null) return const SizedBox(width: 10);
+                  final item = match;
+                  return _posterCard(item,
+                      onTap: () => _open(item,
+                          preferredSite: entry.site,
+                          episode: entry.episode));
+                },
+              ),
+            ),
+          ],
+          _heading('Platforms'),
+          SizedBox(
+            height: 146,
+            // Builder, not GridView.count(children:): all 49 Glass
+            // platform chips were built on every Show build even
+            // though ~8 are visible in the horizontal rail.
+            child: GridView.builder(
+              scrollDirection: Axis.horizontal,
+              gridDelegate:
+                  const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 2,
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 8,
+                childAspectRatio: 69 / 84,
+              ),
+              padding: EdgeInsets.zero,
+              itemCount: platformNames.length,
+              itemBuilder: (_, i) => _platformChip(platformNames[i]),
+            ),
+          ),
+          _heading('Indian Platforms'),
+          SizedBox(
+            height: 72,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: indianPlatformNames.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 8),
+              itemBuilder: (_, i) => _platformChip(indianPlatformNames[i]),
+            ),
+          ),
+          const SizedBox(height: 14),
+          Glass(
+            onTap: () => pushOnce(context, 
+                MaterialPageRoute<void>(builder: (_) => const AiScreen())),
+            child: const Row(children: [
+              Icon(Icons.auto_awesome),
+              SizedBox(width: 12),
+              Expanded(
+                  child:
+                      Text('Not sure which movie, series or anime to watch?')),
+              Icon(Icons.chevron_right),
+            ]),
+          ),
+          const SizedBox(height: 14),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(children: [
+              for (final name in _chips)
                 Padding(
                   padding: const EdgeInsets.only(right: 8),
                   child: ChoiceChip(
                     label: Text(name),
-                    selected: page == name,
-                    // Tapping the selected chip again returns to the main page.
-                    onSelected: (on) => setState(() => page = on ? name : ''),
+                    selected: chip == name,
+                    onSelected: (on) {
+                      if (name == 'Genres') {
+                        _pickGenre();
+                      } else if (name == 'Adult 18+') {
+                        // AdultGate.open, not the adult18 pref: this chip
+                        // pushed the hub directly, bypassing a set PIN.
+                        if (AdultGate.open) {
+                          pushOnce(context, MaterialPageRoute(
+                              builder: (_) => const AdultHubScreen()));
+                        } else {
+                          _note(AdultGate.enabled.value
+                              ? 'Adult tab-এ PIN দিন'
+                              : 'Adult 18+ Settings থেকে চালু করুন');
+                        }
+                      } else if (name == 'Cast') {
+                        _note('Cast খুঁজতে উপরে নাম লিখুন');
+                      } else {
+                        setState(() => chip = on ? name : '');
+                      }
+                    },
                   ),
                 ),
-            ChoiceChip(
-              label: Text(_genres.containsKey(page) ? page : 'Genres'),
-              selected: _genres.containsKey(page),
-              onSelected: (_) => _pickGenre(),
-            ),
-          ]),
-        ),
-        for (final r in _rows) ...[
-          _heading(r.$1),
-          SizedBox(
-              key: ValueKey('${r.$2}${r.$3}'), height: 180, child: _posters(r)),
-        ],
+            ]),
+          ),
+          for (final r in _rows) ...[
+            _heading(r),
+            _posterRow(r),
+          ],
+            ]),
+          ),
       ],
     );
   }
 }
 
-class _Details extends StatefulWidget {
-  const _Details(this.item, this.token);
-  final Map item;
-  final String token;
+/// Platform page (parts 25-27). Catalogue/static items show at once;
+/// Deepto Play then appends its live API catalogue, and a 0-row
+/// platform (Disney+, Max, Hulu, iScreen, ~30 listed) falls back to
+/// the TMDB provider list through the Worker instead of a dead empty
+/// page. Provider-only items carry no source: tapping one searches
+/// the catalogue and says honestly when no source exists. Adult
+/// platforms (Ullu/ALTT/Kooku/PrimeShots) never use the provider
+/// fallback; Kooku has 0 catalogue rows and says so.
+class _PlatformPage extends StatefulWidget {
+  const _PlatformPage(this.name, this.items, this.cat,
+      {this.deepto = false});
+  final String name;
+  final List<ShowItem> items;
+  final ShowCatalogue cat;
+  final bool deepto;
   @override
-  State<_Details> createState() => _DetailsState();
+  State<_PlatformPage> createState() => _PlatformPageState();
 }
 
-class _DetailsState extends State<_Details> {
-  late final Future<dynamic> data = getJson(
-      Uri.https('api.themoviedb.org',
-          '/3/${widget.item['kind']}/${widget.item['id']}',
-          {'append_to_response': 'credits,watch/providers'}),
-      token: widget.token);
+class _PlatformPageState extends State<_PlatformPage> {
+  late List<ShowItem> items;
+  bool loadingMore = false;
+  String note = '';
+  String filter = '';
+
+  @override
+  void initState() {
+    super.initState();
+    items = List.of(widget.items);
+    loadingMore = widget.deepto ||
+        (items.isEmpty && !adultPlatforms.contains(widget.name));
+    _loadMore();
+  }
+
+  Future<void> _loadMore() async {
+    try {
+      await _loadMoreInner();
+    } catch (e) {
+      // A thrown fetch used to leave loadingMore true forever: spinner
+      // stuck, retry button hidden, page dead until re-opened.
+      debugPrint('Platform load failed: $e');
+      if (mounted) {
+        setState(() {
+          loadingMore = false;
+          note = 'আনা গেল না। আবার চেষ্টা করুন।';
+        });
+      }
+    }
+  }
+
+  Future<void> _loadMoreInner() async {
+    if (widget.deepto) {
+      if (!loadingMore) setState(() => loadingMore = true);
+      final live = await fetchDeeptoLiveSources();
+      if (!mounted) return;
+      final have = {
+        for (final i in items) '${showCleanKey(i.title)}|${i.type}|${i.season}',
+      };
+      // Live exact route must also UPGRADE a static card already on
+      // the page (14 static rows are search-page only): skipping
+      // known titles left those cards search-only forever, with no
+      // episode total, even though Deepto's API had the exact page.
+      // First live row wins per key: a map literal kept the LAST
+      // same-key route (remake/duplicate) as the upgrade source.
+      final liveByKey = <String, ShowSource>{};
+      for (final s in live) {
+        liveByKey.putIfAbsent('${s.key}|${s.type}|${s.season}', () => s);
+      }
+      items = [
+        for (final i in items)
+          if (liveByKey['${showCleanKey(i.title)}|${i.type}|${i.season}']
+              case final liveSource?)
+            ShowItem(
+              title: i.title,
+              year: i.year.isNotEmpty ? i.year : liveSource.year,
+              type: i.type,
+              poster: liveSource.poster, // Deepto's own, fresher
+              season: i.season,
+              sources: [
+                liveSource,
+                for (final x in i.sources)
+                  if (x.site == 'movielinkbd' || x.site == 'mlsbd') x,
+              ],
+            )
+          else
+            i,
+      ];
+      final extra = <ShowItem>[];
+      for (final s in live) {
+        final k = '${s.key}|${s.type}|${s.season}';
+        if (!have.add(k)) continue;
+        // Deepto-first + MLBD/MLSBD backup only (part 14).
+        final merged = widget.cat.sourcesFor(s.title,
+            year: s.year, type: s.type, season: s.season, deeptoPlay: true);
+        extra.add(ShowItem(
+          title: s.title,
+          year: s.year,
+          type: s.type,
+          poster: s.poster,
+          season: s.season,
+          // Live exact route replaces any static/search-only Deepto
+          // row for the same title; backup stays MLBD/MLSBD.
+          sources: [
+            s,
+            for (final x in merged)
+              if (x.site != 'deeptoplay') x,
+          ],
+        ));
+      }
+      setState(() {
+        items = [...items, ...extra];
+        loadingMore = false;
+        note = live.isEmpty
+            ? 'Deepto live catalogue আসেনি, static list দেখাচ্ছে।'
+            : '';
+      });
+      return;
+    }
+    if (items.isEmpty && !adultPlatforms.contains(widget.name)) {
+      if (!loadingMore) setState(() => loadingMore = true);
+      final provider = await providerItems(widget.name);
+      if (!mounted) return;
+      setState(() {
+        items = provider;
+        loadingMore = false;
+        note = provider.isEmpty
+            ? ''
+            : 'Catalogue-এ tagged title নেই — TMDB provider list দেখাচ্ছে। '
+                'Title-এ tap করলে catalogue source খোঁজা হবে।';
+      });
+    }
+  }
+
+  List<ShowItem>? _shownCache;
+  String _shownKey = '';
+  List<ShowItem>? _normSrc;
+  List<String> _normTitles = const [];
+  List<ShowItem> get _shown {
+    // Cached: build + every grid row read this, an uncached filter
+    // over 1500 platform titles ran per row.
+    final key = '$filter|${identityHashCode(items)}|${items.length}';
+    if (_shownKey == key && _shownCache != null) return _shownCache!;
+    _shownKey = key;
+    // showNorm both sides: 'amelie' finds Amélie, punctuation and
+    // Bangla titles filter like Show search does. Norm titles are
+    // cached per items list: every keystroke re-normalised all
+    // ~1500 titles (regexes) before filtering.
+    final q = showNorm(filter);
+    if (q.isEmpty) return _shownCache = items;
+    if (!identical(_normSrc, items) || _normTitles.length != items.length) {
+      _normSrc = items;
+      _normTitles = [for (final i in items) showNorm(i.title)];
+    }
+    return _shownCache = [
+      for (var i = 0; i < items.length; i++)
+        if (_normTitles[i].contains(q)) items[i]
+    ];
+  }
+
+  void _openItem(ShowItem item) {
+    var open = item;
+    if (item.sources.isEmpty) {
+      // Provider/static-only title: only a real catalogue source may
+      // open detail; otherwise say so instead of a dead Play button.
+      final found = widget.cat.search(item.title, limit: 12);
+      ShowItem? match;
+      // Exact title alone opened a same-name film for a series card
+      // (or a remake from another year): type must agree (tv/anime
+      // are one family), year must agree within ±1 when both known.
+      bool typeOk(ShowItem f) => item.type == 'movie'
+          ? f.type == 'movie'
+          : f.type != 'movie';
+      bool yearOk(ShowItem f) {
+        final a = int.tryParse(item.year) ?? 0;
+        final b = int.tryParse(f.year) ?? 0;
+        return a == 0 || b == 0 || (a - b).abs() <= 1;
+      }
+
+      // Season must agree too: clean-key strips it, so a static
+      // Season 2 card opened the Season 1 catalogue card.
+      bool seasonOk(ShowItem f) =>
+          item.season == 0 || f.season == 0 || f.season == item.season;
+      bool exactSeason(ShowItem f) =>
+          item.season == 0 || f.season == item.season;
+
+      for (final f in found) {
+        if (showCleanKey(f.title) == showCleanKey(item.title) &&
+            typeOk(f) &&
+            yearOk(f) &&
+            exactSeason(f)) {
+          match = f;
+          break;
+        }
+      }
+      if (match == null) {
+        for (final f in found) {
+          if (showCleanKey(f.title) == showCleanKey(item.title) &&
+              typeOk(f) &&
+              yearOk(f) &&
+              seasonOk(f)) {
+            match = f;
+            break;
+          }
+        }
+      }
+      if (match == null) {
+        for (final f in found) {
+          if (showCleanKey(f.title) == showCleanKey(item.title) &&
+              typeOk(f) &&
+              seasonOk(f)) {
+            // Year disagrees but type/season agree: only accept
+            // when no same-type/season alternative exists at all.
+            if (found
+                    .where((x) =>
+                        showCleanKey(x.title) ==
+                            showCleanKey(item.title) &&
+                        typeOk(x) &&
+                        seasonOk(x))
+                    .length ==
+                1) {
+              match = f;
+            }
+            break;
+          }
+        }
+      }
+      if (match == null) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(
+              content: Text(
+                  '"${item.title}" catalogue-এ এখনো নেই, source পাওয়া যায়নি।'),
+              behavior: SnackBarBehavior.floating));
+        return;
+      }
+      // Keep the platform's own poster (part 25), sources from match.
+      open = ShowItem(
+          title: match.title,
+          year: match.year.isNotEmpty ? match.year : item.year,
+          type: match.type,
+          poster: item.poster,
+          season: match.season,
+          sources: match.sources);
+    }
+    pushOnce(context, MaterialPageRoute<void>(
+        builder: (_) => ShowDetail(open,
+            deeptoPlay: !adultPlatforms.contains(widget.name) &&
+                (widget.deepto ||
+                    open.sources.any((s) => s.site == 'deeptoplay')),
+            ownPoster: bangladeshiPlatforms.contains(widget.name))));
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(
+            title: Text(widget.name,
+                maxLines: 1, overflow: TextOverflow.ellipsis)),
+        body: Column(children: [
+          if (loadingMore) const LinearProgressIndicator(),
+          // Local filter (26/27): a 1000+ title platform page (Ullu,
+          // Deepto live) had no way to find a title inside it.
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+            child: TextField(
+              onChanged: (v) => setState(() => filter = v.trim()),
+              decoration: InputDecoration(
+                hintText: '${widget.name}-এ খুঁজুন (${items.length})',
+                prefixIcon: const Icon(Icons.search),
+                isDense: true,
+              ),
+            ),
+          ),
+          if (note.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+              child: Text(note, style: const TextStyle(fontSize: 12)),
+            ),
+          Expanded(
+            child: _shown.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        Text(
+                            filter.isNotEmpty
+                                ? '"$filter" ${widget.name}-এ পাওয়া যায়নি।'
+                                : widget.deepto
+                                ? 'Deepto Play-এর title পাওয়া যায়নি।'
+                                : adultPlatforms.contains(widget.name)
+                                    ? '${widget.name}-এর title catalogue-এ এখনো নেই।'
+                                    : '${widget.name}-এর tagged title catalogue-এ নেই, '
+                                        'TMDB provider list-ও পাওয়া যায়নি।',
+                            textAlign: TextAlign.center),
+                        if (!loadingMore && filter.isEmpty)
+                          TextButton(
+                              onPressed: _loadMore,
+                              child: const Text('আবার চেষ্টা করুন')),
+                      ]),
+                    ),
+                  )
+                : GridView.builder(
+                    cacheExtent: 600,
+                    padding: const EdgeInsets.all(14),
+                    // Aspect from real cell width (fixed 0.52 +
+                    // 150dp poster overflowed 320dp cells).
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: gridCols(context, target: 115),
+                            mainAxisSpacing: 12,
+                            crossAxisSpacing: 10,
+                            childAspectRatio: () {
+                              final cols = gridCols(context, target: 115);
+                              final cell = (MediaQuery.sizeOf(context).width -
+                                      28 -
+                                      (cols - 1) * 10) /
+                                  cols;
+                              return cell /
+                                  (cell * 1.5 + 6 + 44 * fontGrow(context));
+                            }()),
+                    itemCount: _shown.length,
+                    itemBuilder: (_, i) {
+                      final item = _shown[i];
+                      return RepaintBoundary(
+                          child: PosterSemantics(
+                        label: '${item.title}'
+                            '${item.year.isEmpty ? '' : ', ${item.year}'}',
+                        onTap: () => _openItem(item),
+                        child: GestureDetector(
+                        onTap: () => _openItem(item),
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(14),
+                                child: _posterImage(context, item.poster,
+                                    height: (MediaQuery.sizeOf(context).width -
+                                            28 -
+                                            (gridCols(context, target: 115) -
+                                                    1) *
+                                                10) /
+                                        gridCols(context, target: 115) *
+                                        1.5,
+                                    width: double.infinity,
+                                    fallbacks: [
+                                      for (final s in item.sources) s.poster
+                                    ]),
+                              ),
+                              const SizedBox(height: 6),
+                              // Cell reserves 44*fontGrow under the
+                              // poster: 2 title lines + the source
+                              // hint overflowed provider-only cells.
+                              Text(item.title,
+                                  maxLines: item.sources.isEmpty ? 1 : 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12)),
+                              if (item.sources.isEmpty)
+                                const Text('source খুঁজতে tap করুন',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 10)),
+                            ]),
+                        ),
+                      ));
+                    },
+                  ),
+          ),
+        ]),
+      );
+}
+
+/// Detail: Where to watch (website title pages) + Source (every catalogue
+/// site, priority ordered) + server/quality/episode options (parts 10-23).
+class ShowDetail extends StatefulWidget {
+  const ShowDetail(this.item,
+      {super.key,
+      this.preferredSite = '',
+      this.deeptoPlay = false,
+      this.ownPoster = false,
+      this.initialEpisode = 1});
+  final ShowItem item;
+  final String preferredSite;
+  final bool deeptoPlay;
+  final int initialEpisode;
+
+  /// Bangladeshi-platform own poster (part 25): TMDB must not
+  /// overwrite it even when the playable source is a backup site.
+  final bool ownPoster;
+  @override
+  State<ShowDetail> createState() => _ShowDetailState();
+}
+
+class _ShowDetailState extends State<ShowDetail> {
+  List<ShowSource> sources = [];
+  ShowSource? selected;
+  List<StreamOption> options = [];
+  bool resolving = false;
+  int _resolveGen = 0;
+  int episode = 1;
+  String poster = '';
+  String overview = '';
+  String resolveNote = '';
+  int discoveredEps = 0;
+  bool _manualSource = false;
+  bool _playing = false; // double-tap Play Now queued play() twice
+
+  @override
+  void initState() {
+    super.initState();
+    poster = widget.item.poster;
+    episode = widget.initialEpisode < 1 ? 1 : widget.initialEpisode;
+    _init();
+  }
+
+  Future<void> _init() async {
+    final ShowCatalogue cat;
+    try {
+      cat = await ShowCatalogue.load();
+    } catch (e) {
+      debugPrint('Detail catalogue failed: $e');
+      if (mounted) {
+        setState(() => resolveNote =
+            'Catalogue লোড হয়নি। ফিরে গিয়ে আবার খুলুন।');
+      }
+      return;
+    }
+    if (!mounted) return;
+    var list = cat.sourcesFor(widget.item.title,
+        year: widget.item.year,
+        type: widget.item.type,
+        season: widget.item.season,
+        preferredSite: widget.preferredSite,
+        deeptoPlay: widget.deeptoPlay);
+    if (list.isEmpty) list = widget.item.sources;
+    // Defence in depth: however this detail was opened (search, My
+    // Shows, a stale route), adult-flagged sources never show or play
+    // while the gate is OFF or PIN-locked.
+    if (!AdultGate.open) {
+      list = [for (final s in list) if (!s.adult) s];
+    }
+    // Adult-lane sources (Ullu platform page) are not in the catalogue
+    // index, so sourcesFor cannot return them; keep the card's own.
+    // Prepend as one block in card order: one-by-one prepend
+    // reversed Ullu/ALTT front order, and pageUrl-only identity
+    // dropped an adult source whose pageUrl was empty.
+    final adultFront = [
+      for (final s in widget.item.sources)
+        if (AdultGate.open &&
+            s.adult &&
+            !list.any((x) =>
+                identical(x, s) ||
+                (s.pageUrl.isNotEmpty &&
+                    x.site == s.site &&
+                    x.pageUrl == s.pageUrl)))
+          s,
+    ];
+    if (adultFront.isNotEmpty) list = [...adultFront, ...list];
+    // Adult-platform title (Ullu/ALTT): a same-name DeeptoPlay row in
+    // the catalogue merge must not become a backup/auto-next target
+    // ahead of the platform's own source.
+    if (list.any((s) => s.adult)) {
+      list = [for (final s in list) if (s.site != 'deeptoplay') s];
+    }
+    // Live Deepto exact route (platform page) is not in the static
+    // catalogue index: keep it primary over a search-only static row.
+    if (widget.deeptoPlay) {
+      for (final s in widget.item.sources) {
+        if (s.site == 'deeptoplay' &&
+            s.hasVideo &&
+            !list.any((x) => x.pageUrl == s.pageUrl)) {
+          list = [
+            s,
+            for (final x in list)
+              if (x.site != 'deeptoplay') x,
+          ];
+          break;
+        }
+      }
+    }
+    if (widget.deeptoPlay &&
+        !list.any((s) => s.site == 'deeptoplay')) {
+      list = [
+        ShowSource(
+            site: 'deeptoplay',
+            title: widget.item.title,
+            year: widget.item.year,
+            type: widget.item.type,
+            hasVideo: false, // search page only, no video proof claimed
+            pageUrl:
+                'https://www.deeptoplay.com/search?q=${Uri.encodeQueryComponent(widget.item.title)}',
+            poster: widget.item.poster,
+            dub: false,
+            season: widget.item.season,
+            spec: '',
+            meta: '',
+            langs: ''),
+        ...list,
+      ];
+    }
+    setState(() {
+      sources = list;
+      selected = list.isEmpty ? null : list.first;
+      // Continue entry past the catalogue total (title shrank):
+      // clamp so the selector shows a real selected episode.
+      final total = _episodeTotal;
+      if (total > 0 && episode > total) episode = total;
+      // Deepto own thumbnail + overview, never TMDB/MLBD (parts 14/25).
+      for (final s in list) {
+        if (s.site == 'deeptoplay') {
+          if (!badPoster(s.poster)) poster = s.poster;
+          if (s.meta.isNotEmpty) overview = s.meta;
+          break;
+        }
+      }
+    });
+    _resolve();
+    _tmdbPoster();
+  }
+
+  /// TMDB-first poster via Worker, year-match guard; anime / Deepto Play /
+  /// Bangladeshi-platform titles keep their own poster (parts 24-25).
+  /// Any miss keeps the catalogue poster, never blank.
+  Future<void> _tmdbPoster() async {
+    if (widget.deeptoPlay || widget.ownPoster) return;
+    if (sources.any((s) => s.site == 'deeptoplay' || s.isAnime)) return;
+    if (isBangladeshiPlatformTitle(sources)) return;
+    final hit = await tmdbPosterFor(
+        widget.item.title, widget.item.year, widget.item.type);
+    if (!mounted || hit == null) return;
+    setState(() {
+      poster = hit['poster']!;
+      if ((hit['overview'] ?? '').isNotEmpty) overview = hit['overview']!;
+    });
+  }
+
+  Future<void> _resolve() async {
+    final s = selected;
+    if (s == null) return;
+    // Generation guard: switching episode/source mid-fetch must not let
+    // the older fetch overwrite the newer episode's servers (part 20).
+    final gen = ++_resolveGen;
+    final ep = episode;
+    setState(() {
+      resolving = true;
+      resolveNote = '';
+      options = specOptions(s, episode: ep, season: widget.item.season);
+    });
+    ResolveOutcome outcome;
+    try {
+      outcome = await resolveSourceDetailed(s,
+          episode: ep, season: widget.item.season);
+    } catch (e) {
+      debugPrint('Resolve failed: $e');
+      if (mounted && gen == _resolveGen) {
+        setState(() {
+          resolving = false;
+          resolveNote = 'Stream খোঁজা গেল না। Source বদলে দেখুন।';
+        });
+      }
+      return;
+    }
+    if (!mounted || gen != _resolveGen || selected != s) return;
+    var chosen = s;
+    // Auto-next working source (bounded: next 3 in priority order, in
+    // parallel): a primary with no stream (KatDrama pack-only, Deepto
+    // VIP wall, Ullu page with no link) must not strand Play Now when
+    // a backup source plays. A manual Source pick is never overridden.
+    // Deepto list is already Deepto+MLBD/MLSBD only, so the exception
+    // holds; the note says which site actually plays.
+    if (!outcome.hasStream && !_manualSource) {
+      final idx = sources.indexOf(s);
+      // Next 3 distinct sites: three same-site rows (MLBD variants)
+      // must not crowd MLSBD/the next real backup out of the tries.
+      final next = <ShowSource>[];
+      final triedSites = {s.site};
+      for (final candidate in sources.skip(idx + 1)) {
+        if (triedSites.add(candidate.site)) next.add(candidate);
+        if (next.length >= 3) break;
+      }
+      if (next.isNotEmpty) {
+        final tries = await Future.wait([
+          for (final n in next)
+            resolveSourceDetailed(n,
+                episode: ep,
+                season: widget.item.season,
+                allowSearchFallback: false)
+                .catchError((Object e) =>
+                    const ResolveOutcome([], note: ''))
+        ]);
+        if (!mounted || gen != _resolveGen || selected != s) return;
+        for (var i = 0; i < next.length; i++) {
+          if (tries[i].hasStream) {
+            chosen = next[i];
+            outcome = ResolveOutcome(tries[i].options,
+                note: '${s.siteName}-এ সরাসরি stream পাওয়া যায়নি, '
+                    '${chosen.siteName} থেকে চলবে।',
+                episodeTotal: tries[i].episodeTotal);
+            break;
+          }
+        }
+      }
+    }
+    if (!mounted || gen != _resolveGen) return;
+    setState(() {
+      selected = chosen;
+      options = outcome.options;
+      resolveNote = outcome.note;
+      if (outcome.episodeTotal > discoveredEps) {
+        discoveredEps = outcome.episodeTotal;
+      }
+      resolving = false;
+    });
+  }
+
+  // Cached: build() reads this every frame, and episodeCount
+  // re-parses each source's spec (regexes + episode set) per read.
+  List<ShowSource>? _epTotalSrc;
+  int _epTotalDiscovered = -1;
+  int _epTotalCache = 0;
+
+  int get _episodeTotal {
+    if (identical(_epTotalSrc, sources) &&
+        _epTotalDiscovered == discoveredEps) {
+      return _epTotalCache;
+    }
+    var best = discoveredEps;
+    for (final s in sources) {
+      if (s.type == 'movie') continue; // movie rows carry no episodes
+      final n = episodeCount(s, season: widget.item.season);
+      if (n > best) best = n;
+    }
+    _epTotalSrc = sources;
+    _epTotalDiscovered = discoveredEps;
+    return _epTotalCache = best;
+  }
+
+  Future<void> _playOption(StreamOption o) async {
+    final s = selected;
+    if (s == null || _playing) return;
+    _playing = true;
+    try {
+      await _playOptionInner(o, s);
+    } finally {
+      _playing = false;
+    }
+  }
+
+  Future<void> _playOptionInner(StreamOption o, ShowSource s) async {
+    await saveContinue(ContinueEntry(
+        title: widget.item.title,
+        year: widget.item.year,
+        type: widget.item.type,
+        poster: poster,
+        site: s.site,
+        pageUrl: s.pageUrl,
+        episode: episode,
+        season: widget.item.season,
+        updated: DateTime.now().millisecondsSinceEpoch));
+    if (o.isDownload) {
+      await addDownload(DownloadEntry(
+          title: widget.item.title,
+          label: o.label,
+          url: o.url,
+          site: s.siteName,
+          ref: s.pageUrl,
+          added: DateTime.now().millisecondsSinceEpoch));
+      await browse(o.url);
+      return;
+    }
+    final streams = options.where((x) => !x.isDownload).toList();
+    // Chosen server first, then the rest in order (like Adult):
+    // the player fallback only moves forward, so a manually picked
+    // later server that failed never tried the earlier ones.
+    // Duplicate URLs dropped: fallback wasted its cap retrying
+    // the same dead link under another quality label.
+    final ordered = [o, ...streams.where((x) => x != o)];
+    final seenUrl = <String>{};
+    final ready = [
+      for (final x in ordered)
+        if (seenUrl.add(x.url)) x
+    ];
+    await play([for (final x in ready) x.url],
+        [for (final x in ready) '${widget.item.title} · ${x.label}'], 0,
+        referer: o.referer.isNotEmpty ? o.referer : s.pageUrl);
+  }
+
+  Future<void> _playNow() async {
+    if (_playing) return;
+    // A resolve is already in flight: starting a second one bumped
+    // the generation and threw away the first fetch's servers.
+    if (options.isEmpty && !resolving) await _resolve();
+    if (!mounted) return;
+    final stream = options.where((o) => !o.isDownload).toList();
+    if (stream.isNotEmpty) {
+      await _playOption(stream.first);
+    } else if (options.isNotEmpty) {
+      await _playOption(options.first);
+    } else if (selected != null) {
+      // Honest fallback: no direct stream, website opens instead of
+      // feeding a landing page to the player.
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(
+            content: Text('সরাসরি stream পাওয়া যায়নি, website খুলছে।'),
+            behavior: SnackBarBehavior.floating));
+      if (selected!.pageUrl.isNotEmpty) {
+        await browse(selected!.pageUrl);
+      }
+    }
+  }
+
+  Future<void> _pickSource() async {
+    final picked = await showModalBottomSheet<ShowSource>(
+      context: context,
+      builder: (sheet) => ConstrainedBox(
+        constraints:
+            BoxConstraints(maxHeight: MediaQuery.sizeOf(sheet).height * .7),
+        child: ListView(shrinkWrap: true, children: [
+        const ListTile(title: Text('Source')),
+        for (final s in sources)
+          ListTile(
+            leading: Icon(s == selected
+                ? Icons.radio_button_checked
+                : Icons.radio_button_unchecked),
+            title: Text(s.siteName),
+            subtitle: Text(
+                '${s.title}${s.dub ? ' · DUB' : ''}${s.hasVideo ? '' : ' · no video proof'}'),
+            onTap: () => Navigator.pop(sheet, s),
+          ),
+        ]),
+      ),
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        selected = picked;
+        _manualSource = true; // manual pick is never auto-overridden
+      });
+      _resolve();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final m = widget.item;
-    final title = '${m['title'] ?? m['name'] ?? ''}';
-    final date = '${m['release_date'] ?? m['first_air_date'] ?? ''}';
+    final item = widget.item;
+    final eps = _episodeTotal;
+    final seasons =
+        ShowCatalogue.loaded?.seasonCards(item.title, type: item.type) ??
+        const <ShowItem>[];
     return Scaffold(
-      appBar: AppBar(title: Text(title)),
+      appBar: AppBar(
+          title: Text(item.title,
+              maxLines: 1, overflow: TextOverflow.ellipsis)),
       body: ListView(padding: const EdgeInsets.all(16), children: [
-        if (m['backdrop_path'] != null)
-          Image.network('https://image.tmdb.org/t/p/w780${m['backdrop_path']}',
-              errorBuilder: (_, __, ___) => const SizedBox()),
-        const SizedBox(height: 12),
-        Text(title, style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w800)),
-        Text('${date.split('-').first} · TMDB ${(m['vote_average'] as num? ?? 0).toStringAsFixed(1)}'),
-        const SizedBox(height: 12),
-        Text('${m['overview'] ?? ''}'),
-        FutureBuilder<dynamic>(
-          future: data,
-          builder: (_, s) {
-            if (!s.hasData) return const SizedBox();
-            final cast = (s.data['credits']?['cast'] ?? const []) as List;
-            // Legal streaming platforms in Bangladesh, from TMDB/JustWatch.
-            final here = s.data['watch/providers']?['results']?['BD'];
-            final apps = (here?['flatrate'] ?? const []) as List;
-            return Column(children: [
-              if (apps.isNotEmpty) const Text('Where to watch (JustWatch)'),
-              Wrap(spacing: 8, children: [
-                for (final a in apps)
-                  Image.network('https://image.tmdb.org/t/p/w92${a['logo_path']}',
-                      width: 44,
-                      errorBuilder: (_, __, ___) => Text('${a['provider_name']}')),
-              ]),
-              for (final p in cast.take(10))
-                ListTile(
-                    title: Text('${p['name']}'),
-                    subtitle: Text('${p['character'] ?? ''}')),
-              for (final season in (s.data['seasons'] ?? const []) as List)
-                ListTile(
-                    title: Text('${season['name']}'),
-                    trailing: Text('${season['episode_count']} episodes')),
-            ]);
-          },
-        ),
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(16),
+            child: _posterImage(context, poster,
+                width: 120,
+                height: 180,
+                cacheWidth: 500,
+                // Catalogue poster first among fallbacks: a TMDB
+                // poster that 404s at load must fall back to it,
+                // not straight to another site's poster (part 24).
+                fallbacks: [
+                  item.poster,
+                  for (final s in sources) s.poster
+                ]),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(item.title,
+                      style: const TextStyle(
+                          fontSize: 22, fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 6),
+                  Text('${item.year} · ${item.type == 'movie' ? 'Movie' : 'Series'}'
+                      '${item.season > 0 ? ' · Season ${item.season}' : ''}'
+                      '${item.dub ? ' · DUB' : ''}'),
+                  Text('${sources.length} sources'),
+                  if (overview.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(overview, maxLines: 6, overflow: TextOverflow.ellipsis),
+                  ],
+                ]),
+          ),
+        ]),
+        const SizedBox(height: 16),
+        Row(children: [
+          Expanded(
+            child: FilledButton.icon(
+              onPressed: resolving ? null : _playNow,
+              icon: const Icon(Icons.play_arrow),
+              label: Text(resolving ? 'Finding…' : 'Play Now'),
+            ),
+          ),
+          const SizedBox(width: 10),
+          OutlinedButton.icon(
+            onPressed: sources.isEmpty ? null : _pickSource,
+            icon: const Icon(Icons.layers_outlined),
+            label: Text(selected?.siteName ?? 'Source'),
+          ),
+        ]),
+        if (seasons.length > 1) ...[
+          const SizedBox(height: 18),
+          const Text('Seasons',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+          const SizedBox(height: 8),
+          Wrap(spacing: 8, children: [
+            for (final sn in seasons)
+              ChoiceChip(
+                label: Text('Season ${sn.season}'),
+                selected: sn.season == item.season,
+                onSelected: (_) {
+                  if (sn.season != item.season) {
+                    replaceOnce(context, 
+                        MaterialPageRoute<void>(
+                            builder: (_) => ShowDetail(sn,
+                                preferredSite: widget.preferredSite,
+                                deeptoPlay: widget.deeptoPlay,
+                                ownPoster: widget.ownPoster)));
+                  }
+                },
+              ),
+          ]),
+        ],
+        if (item.type != 'movie' && eps > 1) ...[
+          const SizedBox(height: 18),
+          Row(children: [
+            Expanded(
+              child: Text('Episodes ($eps) · Ep $episode',
+                  style: const TextStyle(
+                      fontSize: 17, fontWeight: FontWeight.w700)),
+            ),
+            IconButton(
+              tooltip: 'আগের episode',
+              icon: const Icon(Icons.skip_previous),
+              onPressed: episode > 1
+                  ? () {
+                      setState(() => episode--);
+                      _resolve();
+                    }
+                  : null,
+            ),
+            IconButton(
+              tooltip: 'পরের episode',
+              icon: const Icon(Icons.skip_next),
+              onPressed: episode < eps
+                  ? () {
+                      setState(() => episode++);
+                      _resolve();
+                    }
+                  : null,
+            ),
+          ]),
+          const SizedBox(height: 8),
+          // All episodes, horizontally scrollable (long anime > 200 eps
+          // must not be truncated, part 20).
+          SizedBox(
+            height: 40 * fontGrow(context),
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: eps,
+              separatorBuilder: (_, __) => const SizedBox(width: 6),
+              itemBuilder: (_, i) {
+                final e = i + 1;
+                return ChoiceChip(
+                  label: Text('$e'),
+                  selected: episode == e,
+                  onSelected: (_) {
+                    setState(() => episode = e);
+                    _resolve();
+                  },
+                );
+              },
+            ),
+          ),
+        ],
+        const SizedBox(height: 18),
+        const Text('Servers / Quality',
+            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+        if (resolving) const LinearProgressIndicator(),
+        if (!resolving && resolveNote.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Text(resolveNote),
+          ),
+        if (!resolving && options.isEmpty && resolveNote.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 8),
+            child: Text('এই source-এ সরাসরি server পাওয়া যায়নি। '
+                'নিচে Where to watch থেকে website খুলুন, বা Source বদলান।'),
+          ),
+        for (final o in options)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(o.isDownload
+                ? Icons.download_outlined
+                : Icons.play_circle_outline),
+            title: Text(o.label),
+            subtitle: Text(o.server),
+            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+              if (o.quality > 0) Text('${o.quality}p'),
+              // Save any direct/download option to Downloads (part 33).
+              IconButton(
+                tooltip: 'Downloads-এ রাখুন',
+                icon: const Icon(Icons.download_outlined),
+                onPressed: () async {
+                  await addDownload(DownloadEntry(
+                      title: widget.item.title,
+                      label: o.label,
+                      url: o.url,
+                      site: selected?.siteName ?? o.server,
+                      ref: selected?.pageUrl ?? '',
+                      added: DateTime.now().millisecondsSinceEpoch));
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Downloads-এ রাখা হলো')));
+                  }
+                },
+              ),
+            ]),
+            onTap: () => _playOption(o),
+          ),
+        const SizedBox(height: 18),
+        const Text('Where to watch',
+            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+        for (final s in sources)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.open_in_browser),
+            title: Text(s.siteName),
+            subtitle: Text(
+                s.site == 'deeptoplay'
+                    ? (s.hasVideo
+                        ? '${s.title} · Deepto Play-তেই চলবে (VIP সহ)'
+                        : '${s.title} · Deepto Play search page (exact page catalogue-এ নেই)')
+                    : (s.hasVideo
+                        ? s.title
+                        : '${s.title} · no video proof'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis),
+            trailing: s.dub ? const Text('DUB') : null,
+            // Empty pageUrl row was a dead tap (browse('')).
+            onTap: s.pageUrl.isEmpty ? null : () => browse(s.pageUrl),
+          ),
       ]),
+    );
+  }
+}
+
+/// Downloads (part 33): native engine rows with live progress first,
+/// then saved links not started yet. Polls dlList once a second while
+/// open (the community screen owns the channel handler, so no push).
+/// Finished files land in Download/Onair; tap one to play it.
+class DownloadsScreen extends StatefulWidget {
+  const DownloadsScreen({super.key});
+  @override
+  State<DownloadsScreen> createState() => _DownloadsState();
+}
+
+class _DownloadsState extends State<DownloadsScreen> {
+  List<DownloadEntry> items = [];
+  List<Map> native = [];
+  bool loading = true;
+  bool _refreshing = false;
+  final Set<String> _starting = {}; // urls with dlAdd in flight
+  final Set<String> _acting = {}; // native ids with an action in flight
+  String _lastSig = '';
+  bool _startingAll = false;
+  Timer? _poll;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+    _ensurePoll();
+  }
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    if (_refreshing) return; // 1 s poll must not stack slow bridge calls
+    _refreshing = true;
+    try {
+      final saved = await loadDownloads();
+      final rows = await dlList();
+      if (!mounted) return;
+      // Identical poll tick (QUEUED/WAITING_WIFI/PAUSED rows do not
+      // change): skip setState so the whole list does not rebuild
+      // every second. Signature covers every rendered field.
+      final sig = [
+        for (final m in rows)
+          '${m['id']}|${m['url']}|${m['name']}.${m['ext']}|${m['state']}|'
+              '${m['done']}|${m['total']}|'
+              '${m['speed']}|${m['progress']}|${m['error']}|${m['out']}',
+        for (final d in saved) 'saved|${d.url}|${d.status}',
+      ].join(';');
+      if (sig != _lastSig || loading) {
+        _lastSig = sig;
+        setState(() {
+          items = saved;
+          native = rows;
+          loading = false;
+        });
+      }
+      // Nothing live: stop the 1 s poll (it rebuilt the whole list
+      // every second forever). Actions below call _refresh directly
+      // and restart it via _ensurePoll when a download goes live.
+      final live = rows.any((m) =>
+          m['state'] == 'RUNNING' ||
+          m['state'] == 'SAVING' ||
+          m['state'] == 'QUEUED' ||
+          m['state'] == 'WAITING_WIFI');
+      if (live) {
+        _ensurePoll();
+      } else {
+        _poll?.cancel();
+        _poll = null;
+      }
+    } catch (e) {
+      // A bridge failure used to leave the spinner up forever.
+      debugPrint('Downloads refresh failed: $e');
+      if (mounted) setState(() => loading = false);
+    } finally {
+      _refreshing = false;
+    }
+  }
+
+  void _ensurePoll() {
+    _poll ??= Timer.periodic(const Duration(seconds: 1), (_) => _refresh());
+  }
+
+  static String _size(num b) {
+    if (b < 0) return '?';
+    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+    var v = b.toDouble();
+    var i = 0;
+    while (v >= 1024 && i < 4) {
+      v /= 1024;
+      i++;
+    }
+    return i == 0 ? '$b B' : '${v.toStringAsFixed(2)}${u[i]}';
+  }
+
+  static String _stateLabel(String s) => switch (s) {
+        'QUEUED' => 'অপেক্ষায়',
+        'RUNNING' => 'Download হচ্ছে',
+        'SAVING' => 'Save হচ্ছে',
+        'WAITING_WIFI' => 'Wi-Fi-এর অপেক্ষায়',
+        'PAUSED' => 'থামানো',
+        'DONE' => 'হয়ে গেছে',
+        'FAILED' => 'হয়নি',
+        _ => s,
+      };
+
+  Future<bool> _start(DownloadEntry d, {bool quiet = false}) async {
+    // Double-tap queued the same file twice in the native engine.
+    if (!_starting.add(d.url)) return false;
+    if (mounted) setState(() {});
+    try {
+      return await _startInner(d, quiet: quiet);
+    } finally {
+      _starting.remove(d.url);
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<bool> _startInner(DownloadEntry d, {bool quiet = false}) async {
+    final fn = d.displayFileName;
+    final dot = fn.lastIndexOf('.');
+    final name = dot > 0 ? fn.substring(0, dot) : fn;
+    final ext = dot > 0 ? fn.substring(dot + 1) : 'mp4';
+    final r = await dlAdd(d.url, name, ext, referer: d.ref);
+    final ok = r['ok'] == true;
+    if (!mounted) return ok;
+    // Queue start-all: one summary at the end, not a snackbar per file.
+    if (!quiet) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(ok
+            ? (r['error'] ?? 'Download শুরু হলো')
+            : '${r['error'] ?? 'Download শুরু হলো না'}')));
+    }
+    await _refresh();
+    return ok;
+  }
+
+  /// Start every saved link in order (queue): each dlAdd probes then
+  /// enqueues natively, so this stays sequential and stoppable by
+  /// leaving the screen between items.
+  Future<void> _startAllSaved(List<DownloadEntry> saved) async {
+    if (_startingAll) return;
+    _startingAll = true;
+    if (mounted) setState(() {});
+    try {
+      var started = 0;
+      for (final d in saved) {
+        if (!mounted) return;
+        if (await _start(d, quiet: true)) started++;
+      }
+      if (mounted) {
+        // Honest count: dlAdd refuses landing pages, so claiming
+        // every saved link queued was false when some were refused.
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(started == saved.length
+                ? '$startedটা download queue-তে দেওয়া হলো'
+                : '$started/${saved.length}টা download queue-তে দেওয়া হলো, '
+                    'বাকিগুলো শুরু হয়নি')));
+      }
+    } finally {
+      _startingAll = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  static String _eta(num total, num done, num speed) {
+    if (total <= 0 || speed <= 0 || done >= total) return '';
+    final sec = ((total - done) / speed).ceil();
+    if (sec < 60) return '~${sec}s বাকি';
+    if (sec < 3600) return '~${(sec / 60).ceil()}m বাকি';
+    return '~${(sec / 3600).toStringAsFixed(1)}h বাকি';
+  }
+
+  Future<void> _nativeAction(String action, Map m) async {
+    // Double-tap pause/resume/remove fired the bridge call twice
+    // (remove-then-remove, resume racing pause).
+    final key = '$action:${m['id']}';
+    if (!_acting.add(key)) return;
+    try {
+      await dlAction(action, (m['id'] as num?)?.toInt() ?? 0);
+      await _refresh();
+    } finally {
+      _acting.remove(key);
+    }
+  }
+
+  Widget _nativeRow(Map m) {
+    final state = '${m['state']}';
+    final total = (m['total'] as num?) ?? -1;
+    final done = (m['done'] as num?) ?? 0;
+    final speed = (m['speed'] as num?) ?? 0;
+    final prog = (m['progress'] as num?)?.toDouble() ?? -1;
+    final live = state == 'RUNNING' || state == 'SAVING' ||
+        state == 'QUEUED' || state == 'WAITING_WIFI';
+    final detail = [
+      _stateLabel(state),
+      if (total > 0) '${_size(done)} / ${_size(total)}' else _size(done),
+      if (state == 'RUNNING' && speed > 0) '${_size(speed)}/s',
+      if (state == 'RUNNING' && _eta(total, done, speed).isNotEmpty)
+        _eta(total, done, speed),
+      if (state == 'FAILED' && m['error'] != null && '${m['error']}'.isNotEmpty)
+        '${m['error']}',
+    ].join(' · ');
+    return ListTile(
+      key: ValueKey('dl:${m['id']}:${m['url']}'),
+      leading: Icon(state == 'DONE'
+          ? Icons.download_done
+          : state == 'FAILED'
+              ? Icons.error_outline
+              : Icons.downloading),
+      title: Text('${m['name']}.${m['ext']}', maxLines: 2),
+      subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(detail),
+        if (live || state == 'PAUSED')
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: LinearProgressIndicator(
+                // Native prog outside 0..1 asserts in debug / misdraws.
+                value: prog >= 0 ? prog.clamp(0.0, 1.0) : (live ? null : 0)),
+          ),
+      ]),
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+        // Pause only where the engine honours it: SAVING is publishing
+        // the finished file, a pause tap there did nothing (part 33).
+        if (state == 'RUNNING' || state == 'QUEUED' ||
+            state == 'WAITING_WIFI')
+          IconButton(
+            tooltip: 'থামান',
+            icon: const Icon(Icons.pause),
+            onPressed: () async {
+              await _nativeAction('pause', m);
+            },
+          )
+        else if (state == 'PAUSED' || state == 'FAILED')
+          IconButton(
+            tooltip: state == 'FAILED' ? 'আবার চেষ্টা' : 'আবার শুরু',
+            icon: const Icon(Icons.play_arrow),
+            onPressed: () async {
+              await _nativeAction('resume', m);
+            },
+          ),
+        // No delete while SAVING: removing mid-publish races the file
+        // landing in Download/Onair with its row already gone.
+        if (state != 'SAVING')
+          IconButton(
+            tooltip: 'মুছুন',
+            icon: const Icon(Icons.delete_outline),
+            onPressed: () async {
+              await _nativeAction('remove', m);
+            },
+          ),
+      ]),
+      onTap: state == 'DONE' && '${m['out']}'.isNotEmpty
+          ? () => play(['${m['out']}'], ['${m['name']}'], 0)
+          : null,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final nativeUrls = {for (final m in native) '${m['url']}'};
+    final saved = items.where((d) => !nativeUrls.contains(d.url)).toList();
+    return Scaffold(
+      appBar: AppBar(title: const Text('Downloads'), actions: [
+        if (native.any((m) =>
+            m['state'] == 'RUNNING' || m['state'] == 'QUEUED'))
+          IconButton(
+            tooltip: 'সব থামান',
+            icon: const Icon(Icons.pause_circle_outline),
+            onPressed: () async {
+              await dlAction('pauseAll');
+              await _refresh();
+            },
+          ),
+        if (native.any(
+            (m) => m['state'] == 'PAUSED' || m['state'] == 'FAILED'))
+          IconButton(
+            tooltip: 'সব আবার শুরু',
+            icon: const Icon(Icons.play_circle_outline),
+            onPressed: () async {
+              await dlAction('startAll');
+              await _refresh();
+            },
+          ),
+        if (native.isNotEmpty || items.isNotEmpty)
+          IconButton(
+            tooltip: 'Finished + saved links মুছুন',
+            icon: const Icon(Icons.delete_sweep_outlined),
+            onPressed: () async {
+              final yes = await showDialog<bool>(
+                context: context,
+                builder: (d) => AlertDialog(
+                  title: const Text('Finished + saved links মুছবেন?'),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(d, false),
+                        child: const Text('না')),
+                    FilledButton(
+                        onPressed: () => Navigator.pop(d, true),
+                        child: const Text('মুছুন')),
+                  ],
+                ),
+              );
+              if (yes != true) return;
+              await dlAction('clearFinished');
+              await clearDownloads();
+              await _refresh();
+            },
+          ),
+      ]),
+      body: loading
+          ? const Center(child: CircularProgressIndicator())
+          : native.isEmpty && saved.isEmpty
+              ? const Center(
+                  child: Text('কোনো download নেই\n'
+                      'Title page-এর server-এর পাশে download বোতামে রাখুন'))
+              // Builder, not children: the 1 s progress poll rebuilt
+              // every native+saved row each tick, however long the list.
+              : ListView.builder(
+                  itemCount: native.length +
+                      (saved.isEmpty ? 0 : saved.length + 1),
+                  itemBuilder: (_, i) {
+                    if (i < native.length) return _nativeRow(native[i]);
+                    final j = i - native.length;
+                    if (j == 0) {
+                      return Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                        child: Row(children: [
+                          Expanded(
+                            child: Text('Saved links (${saved.length})',
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.w700)),
+                          ),
+                          TextButton.icon(
+                            onPressed: _startingAll
+                                ? null
+                                : () => _startAllSaved(saved),
+                            icon: const Icon(Icons.playlist_play),
+                            label: Text(
+                                _startingAll ? 'শুরু হচ্ছে…' : 'সব শুরু করুন'),
+                          ),
+                        ]),
+                      );
+                    }
+                    final d = saved[j - 1];
+                    return ListTile(
+                      key: ValueKey('saved:${d.url}'),
+                      leading: const Icon(Icons.download_outlined),
+                      title: Text(d.title, maxLines: 2),
+                      subtitle: Text('${d.label} · ${d.site}\n'
+                          '${d.displayFileName} · ${d.status}'),
+                      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                        IconButton(
+                          tooltip: 'Download শুরু করুন',
+                          icon: _starting.contains(d.url)
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                      strokeWidth: 2))
+                              : const Icon(Icons.download),
+                          onPressed: _starting.contains(d.url)
+                              ? null
+                              : () => _start(d),
+                        ),
+                        IconButton(
+                          tooltip: 'মুছুন',
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () async {
+                            await removeDownload(d.url);
+                            await _refresh();
+                          },
+                        ),
+                      ]),
+                      onTap: () => browse(d.url),
+                    );
+                  },
+                ),
     );
   }
 }

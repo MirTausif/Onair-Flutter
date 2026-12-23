@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'subtitle_preview.dart';
-import 'theme.dart';
 
 /// PlayerActivity.kt reads the same keys.
 class SubtitleSettings extends StatefulWidget {
@@ -30,9 +29,13 @@ class _SubtitleState extends State<SubtitleSettings> {
   }
 
   Future<void> _load() async {
-    for (final e in options.entries) {
-      final v = await getPref(e.key);
-      values[e.key] = e.value.$2.containsKey(v) ? v! : e.value.$3;
+    final keys = options.keys.toList();
+    final vals = await Future.wait([for (final k in keys) getPref(k)]);
+    for (var i = 0; i < keys.length; i++) {
+      final e = options[keys[i]]!;
+      // Do not overwrite a chip the user already tapped during load.
+      values.putIfAbsent(
+          keys[i], () => e.$2.containsKey(vals[i]) ? vals[i]! : e.$3);
     }
     if (mounted) setState(() {});
   }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'theme.dart';
@@ -21,7 +22,10 @@ class _PlayerSettingsState extends State<PlayerSettings> {
   final agent = TextEditingController();
   final referer = TextEditingController();
   String aspect = '0', quality = '';
-  bool background = false, boost = false;
+  bool background = false, boost = false, pip = true;
+  final _dirty = <String>{}; // keys touched before _load finished
+  final _waits = <String, Timer>{};
+  final _pending = <String, String>{};
 
   @override
   void initState() {
@@ -30,25 +34,45 @@ class _PlayerSettingsState extends State<PlayerSettings> {
   }
 
   Future<void> _load() async {
-    final a = await getPref('aspect');
-    final q = await getPref('quality');
-    final b = await getPref('background');
-    final u = await getPref('userAgent');
-    final r = await getPref('referer');
-    final v = await getPref('boost');
+    final vals = await Future.wait([
+      getPref('aspect'), getPref('quality'), getPref('background'),
+      getPref('userAgent'), getPref('referer'), getPref('boost'),
+      getPref('pip'),
+    ]);
+    final a = vals[0], q = vals[1], b = vals[2], u = vals[3];
+    final r = vals[4], v = vals[5], pipPref = vals[6];
+    // A late load must not overwrite a choice/typing already made,
+    // but discarding the whole load left every untouched control
+    // showing defaults instead of its saved value. Merge per key.
     if (!mounted) return;
     setState(() {
-      aspect = aspects.containsKey(a) ? a! : '0';
-      quality = qualities.containsKey(q) ? q! : '';
-      background = b == '1';
-      boost = v == '1';
-      agent.text = u ?? '';
-      referer.text = r ?? '';
+      if (!_dirty.contains('aspect')) {
+        aspect = aspects.containsKey(a) ? a! : '0';
+      }
+      if (!_dirty.contains('quality')) {
+        quality = qualities.containsKey(q) ? q! : '';
+      }
+      if (!_dirty.contains('background')) background = b == '1';
+      if (!_dirty.contains('boost')) boost = v == '1';
+      if (!_dirty.contains('pip')) pip = pipPref != '0';
+      if (!_dirty.contains('userAgent')) {
+        agent.text = (u ?? '').length > 512 ? u!.substring(0, 512) : (u ?? '');
+      }
+      if (!_dirty.contains('referer')) {
+        referer.text =
+            (r ?? '').length > 4096 ? r!.substring(0, 4096) : (r ?? '');
+      }
     });
   }
 
   @override
   void dispose() {
+    // Flush a pending debounced save instead of losing the last edit.
+    for (final e in _waits.entries) {
+      e.value.cancel();
+      final v = _pending[e.key];
+      if (v != null) setPref(e.key, v);
+    }
     agent.dispose();
     referer.dispose();
     super.dispose();
@@ -61,33 +85,75 @@ class _PlayerSettingsState extends State<PlayerSettings> {
         Pick<String>(title: label, value: value, items: items, onChanged: changed),
       ]);
 
-  Widget _field(String key, String label, TextEditingController c) => TextField(
+  Widget _field(String key, String label, TextEditingController c,
+          {String? helper}) =>
+      TextField(
         controller: c,
         autocorrect: false,
-        decoration: InputDecoration(labelText: label),
-        onChanged: (v) => setPref(key, v.trim()),
+        decoration: InputDecoration(labelText: label, helperText: helper),
+        onChanged: (v) {
+          _dirty.add(key);
+          // A referer with spaces/CRLF or no real host would be sent
+          // as a broken/leaking header to every stream; store only
+          // a valid web URL (empty while typing an invalid one).
+          // User-Agent: strip control chars (header injection).
+          String value = v.replaceAll(RegExp(r'[\r\n\x00-\x1f\x7f]'), ' ').trim();
+          // A pasted megabyte was stored whole as a pref and
+          // reloaded into the field on every settings open.
+          final int cap = key == 'referer' ? 4096 : 512;
+          if (value.length > cap) value = value.substring(0, cap);
+          if (key == 'referer' && value.isNotEmpty) {
+            final Uri? uri = Uri.tryParse(value);
+            final bool ok = uri != null &&
+                (uri.scheme == 'http' || uri.scheme == 'https') &&
+                uri.host.isNotEmpty &&
+                !value.contains(' ');
+            if (!ok) value = '';
+          }
+          _pending[key] = value;
+          _waits[key]?.cancel();
+          _waits[key] = Timer(const Duration(milliseconds: 400), () {
+            _pending.remove(key);
+            setPref(key, value);
+          });
+        },
       );
 
   @override
   Widget build(BuildContext context) => Padding(padding: EdgeInsets.zero, 
         child: Column(children: [
           _pick('Default aspect', aspects, aspect, (v) {
+            _dirty.add('aspect');
             setState(() => aspect = v);
             setPref('aspect', v);
           }),
           _pick('Preferred quality', qualities, quality, (v) {
+            _dirty.add('quality');
             setState(() => quality = v);
             setPref('quality', v);
           }),
           _field('userAgent', 'Stream User-Agent', agent),
-          _field('referer', 'Stream Referer (optional)', referer),
+          _field('referer', 'Stream Referer (optional)', referer,
+              helper:
+                  'খালি রাখুন। দিলে সব stream server-এ এই ঠিকানা যাবে।'),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Keep playing when the screen is off'),
             value: background,
             onChanged: (v) {
+              _dirty.add('background');
               setState(() => background = v);
               setPref('background', v ? '1' : '');
+            },
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Picture-in-picture on Home'),
+            value: pip,
+            onChanged: (v) {
+              _dirty.add('pip');
+              setState(() => pip = v);
+              setPref('pip', v ? '1' : '0');
             },
           ),
           SwitchListTile(
@@ -96,6 +162,7 @@ class _PlayerSettingsState extends State<PlayerSettings> {
             subtitle: const Text('বেশি জোরে শব্দ ফাটতে পারে ও কানের ক্ষতি হতে পারে।'),
             value: boost,
             onChanged: (v) {
+              _dirty.add('boost');
               setState(() => boost = v);
               setPref('boost', v ? '1' : '');
             },

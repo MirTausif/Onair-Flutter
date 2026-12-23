@@ -6,6 +6,7 @@ import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.webkit.WebStorage
 import android.widget.PopupMenu
 import org.json.JSONArray
@@ -23,10 +24,13 @@ import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.text.InputType
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -37,9 +41,38 @@ class BrowserActivity : Activity() {
     private lateinit var page: LinearLayout
     private var fullView: View? = null
     private var fullCallback: WebChromeClient.CustomViewCallback? = null
+    // Fullscreen (hideBar embed or HTML5 custom view) forces sensor
+    // landscape + immersive, like PlayerActivity; the orientation and
+    // system UI from before are restored on exit. embedFull stays
+    // fullscreen for the activity's whole life, so an HTML5 exit
+    // inside it must not drop back to portrait.
+    private var embedFull = false
+    private var fullSaved = false
+    private var prevOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    private var prevSystemUi = 0
+    // BrowsOn (old BrowserOverlay.kt): Undercover = private tab, no
+    // history/bookmarks saved, cookies+storage of visited sites wiped
+    // on close. No androidx.webkit multi-profile in this build, so the
+    // old ucWipe() fallback path is used (shared profile while open).
+    private var undercover = false
+    // Written from shouldInterceptRequest (background threads) and
+    // read on close: synchronized set, snapshot before iterating.
+    private val ucHosts = java.util.Collections.synchronizedSet(HashSet<String>())
+    private var adsOn = false
+    private var darkOn = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Predictive back (API 33+ opt-in / Android 15 target-35
+        // default): onBackPressed is not called there, the default
+        // callback would just finish -- losing fullscreen exit and
+        // WebView history back. Same handler, both paths; on older
+        // Android the callback is never invoked and legacy runs.
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                android.window.OnBackInvokedCallback { handleBack() })
+        }
         val address = EditText(this).apply {
             setSingleLine()
             hint = "Search or type address"
@@ -48,31 +81,111 @@ class BrowserActivity : Activity() {
             imeOptions = EditorInfo.IME_ACTION_GO
             setSelectAllOnFocus(true)
         }
-        web = WebView(this)
+        // Fullscreen embed mode (Kick / player pages): no URL bar, no chrome.
+        val rawUrl = intent.getStringExtra("url") ?: "https://www.google.com"
+        val startUrl = if (rawUrl.startsWith("http://") ||
+            rawUrl.startsWith("https://")) rawUrl else "https://www.google.com"
+        val host = try { Uri.parse(startUrl).host ?: "" } catch (e: Exception) { "" }
+        val hideBar = intent.getBooleanExtra("hideBar", false) ||
+            host == "kick.com" || host.endsWith(".kick.com")
+        // Undercover stays undercover even fullscreen: dropping it for
+        // hideBar silently saved history and never wiped cookies.
+        undercover = intent.getBooleanExtra("undercover", false)
+        val prefs = getSharedPreferences("browser", MODE_PRIVATE)
+        // getBoolean ClassCasts on a wrong-typed stored value.
+        fun prefBool(k: String) = try { prefs.getBoolean(k, false) }
+            catch (e: Exception) { false }
+        adsOn = prefBool("ads")
+        darkOn = prefBool("dark")
+        title = if (undercover) "BrowsOn · Undercover" else "BrowsOn"
+        if (undercover) {
+            address.hint = "Undercover — history save হবে না"
+            address.inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_URI or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            address.imeOptions = address.imeOptions or
+                EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        }
+        web = try {
+            WebView(this)
+        } catch (e: Exception) {
+            // No WebView provider on this phone: say so and leave
+            // instead of crashing onCreate (lifecycle guards below
+            // cover the lateinit fields from here on).
+            Toast.makeText(this, "এই ফোনে browser খোলা যায়নি",
+                Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
         web.settings.javaScriptEnabled = true
+        if (hideBar) web.settings.mediaPlaybackRequiresUserGesture = false
         web.settings.domStorageEnabled = true
         web.settings.allowFileAccess = false
         web.settings.allowContentAccess = false
+        if (undercover) web.settings.saveFormData = false
         web.webViewClient = object : WebViewClient() {
-            // Only web pages: links that try to open other apps are ignored.
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                request.url.scheme !in listOf("http", "https")
+            // Block ads ON: ad/tracker subresources get an empty reply
+            // (old BrowserOverlay shouldInterceptRequest, same host list).
+            override fun shouldInterceptRequest(
+                view: WebView, request: WebResourceRequest
+            ): WebResourceResponse? {
+                // Undercover wipe must cover subresource/iframe hosts
+                // too (trackers, embeds), not just main-frame hosts:
+                // their cookies/storage otherwise survive ucWipe().
+                if (undercover && ucHosts.size < 2048) {
+                    try { request.url.host?.let { ucHosts.add(it) } }
+                    catch (e: Exception) { }
+                }
+                if (adsOn && !request.isForMainFrame &&
+                    isAdHost(request.url.host ?: "")
+                ) return WebResourceResponse(
+                    "text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))
+                )
+                return null
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                // Block ads ON: a page throwing itself to an ad site with
+                // no real tap (popunder/redirect hijack) is stopped; a
+                // tapped link still goes where the user tapped.
+                if (adsOn && request.isForMainFrame && !request.hasGesture() &&
+                    isAdHost(request.url.host ?: "")
+                ) return true
+                // Only web pages: links that try to open other apps are ignored.
+                return request.url.scheme !in listOf("http", "https")
+            }
 
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-                address.setText(url)
+                // Do not overwrite an address the user is typing
+                // while the previous page is still loading.
+                if (!address.hasFocus()) address.setText(url)
+                if (undercover && url.startsWith("http")) {
+                    try { Uri.parse(url).host?.let { ucHosts.add(it) } }
+                    catch (e: Exception) { }
+                }
             }
 
             override fun onPageFinished(view: WebView, url: String) {
-                if (url.startsWith("http")) save("history", view.title ?: url, url)
+                // Undercover never writes history (old rule).
+                if (!undercover && url.startsWith("http"))
+                    save("history", view.title ?: url, url)
+                if (darkOn) applyDark()
             }
         }
         web.webChromeClient = object : WebChromeClient() {
             override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+                // Replacing one custom view with another: stay in
+                // landscape instead of flipping to portrait and back.
+                if (fullView != null) leaveFullScreen(restore = false)
                 fullView = view
                 fullCallback = callback
-                page.visibility = View.GONE
+                if (::page.isInitialized) page.visibility = View.GONE
+                // A re-shown custom view still parented to the page
+                // threw IllegalState in addView.
+                (view.parent as? ViewGroup)?.removeView(view)
                 (window.decorView as ViewGroup).addView(view, FrameLayout.LayoutParams(-1, -1))
                 view.setBackgroundColor(Color.BLACK)
+                enterFullScreen()
             }
 
             override fun onHideCustomView() {
@@ -80,15 +193,19 @@ class BrowserActivity : Activity() {
             }
         }
         web.setDownloadListener { url, agent, disposition, mime, _ ->
-            val name = URLUtil.guessFileName(url, disposition, mime)
+            // A download starting as the tab closes showed a dialog
+            // on a finishing activity (BadToken crash).
+            if (isFinishing || isDestroyed) return@setDownloadListener
+            val name = try { URLUtil.guessFileName(url, disposition, mime) }
+                catch (e: Exception) { "download" }
             if (!url.startsWith("http")) {
                 Toast.makeText(this, "এই ধরনের ফাইল নামানো যায় না", Toast.LENGTH_SHORT).show()
-            } else AlertDialog.Builder(this)
+            } else try { AlertDialog.Builder(this)
                 .setTitle("Download?")
-                .setMessage(name)
+                .setMessage(name.take(200))
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Download") { _, _ -> download(url, agent, mime, name) }
-                .show()
+                .show() } catch (e: Exception) { /* finishing race */ }
         }
         address.setOnEditorActionListener { _, _, _ ->
             web.loadUrl(toUrl(address.text.toString().trim()))
@@ -112,25 +229,74 @@ class BrowserActivity : Activity() {
         button("⋮") { menu(bar.getChildAt(bar.childCount - 1)) }
         page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
+            fitsSystemWindows = !hideBar
             setBackgroundColor(Color.rgb(8, 8, 8))
-            addView(bar)
+            if (!hideBar) addView(bar)
             addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
         }
-        setContentView(page)
-        web.loadUrl(intent.getStringExtra("url") ?: "https://www.google.com")
+        embedFull = hideBar
+        if (hideBar) {
+            // Only a small floating close button stays; Back also leaves.
+            val root = FrameLayout(this)
+            root.addView(page)
+            root.addView(Button(this).apply {
+                text = "✕"
+                setTextColor(Color.WHITE)
+                minWidth = 0
+                minimumWidth = 0
+                alpha = 0.55f
+                setBackgroundColor(Color.argb(90, 0, 0, 0))
+                setOnClickListener { finish() }
+            }, FrameLayout.LayoutParams(-2, -2,
+                android.view.Gravity.TOP or android.view.Gravity.END))
+            setContentView(root)
+            // Kick/player embed: landscape + immersive from the start,
+            // not portrait with hidden bars.
+            enterFullScreen()
+        } else {
+            setContentView(page)
+        }
+        // Process-death / recreation restore: history + current page
+        // come back instead of the original start URL (a Verify/login
+        // page mid-flow survives). Undercover never saves state (see
+        // onSaveInstanceState), so it always starts fresh here.
+        val restored = if (savedInstanceState != null && !undercover) {
+            try { web.restoreState(savedInstanceState) != null }
+            catch (e: Exception) { false }
+        } else false
+        if (!restored) web.loadUrl(startUrl)
+        if (undercover && !(try { prefs.getBoolean("uc_warn_off", false) }
+                catch (e: Exception) { false }) &&
+            !isFinishing && !isDestroyed) {
+          try {
+            AlertDialog.Builder(this)
+                .setTitle("Undercover")
+                .setMessage("Undercover does not save your history, but your internet provider and the websites you visit can still see your activity. When you close it, its cookies and cache are removed. Files you download stay on your phone.")
+                .setPositiveButton("OK", null)
+                .setNegativeButton("আর দেখাবেন না") { _, _ ->
+                    prefs.edit().putBoolean("uc_warn_off", true).apply()
+                }
+                .show()
+          } catch (e: Exception) { /* warning only; tab still opens */ }
+        }
     }
 
-    private fun items(key: String): JSONArray =
+    private fun items(key: String): JSONArray = try {
         JSONArray(getSharedPreferences("browser", MODE_PRIVATE).getString(key, "[]"))
+    } catch (e: Exception) { JSONArray() }
 
     // Newest first, no duplicates, at most 100.
     private fun save(key: String, title: String, url: String) {
+        // A megabyte query URL was stored x100 and re-parsed on
+        // every page finish (title was capped, url was not).
+        if (url.length > 8192) return
         val old = items(key)
-        val next = JSONArray().put(JSONObject().put("t", title).put("u", url))
+        // A page-supplied title can be megabytes; it was stored whole
+        // and re-parsed on every page finish. Cap it like the count.
+        val next = JSONArray().put(JSONObject().put("t", title.take(200)).put("u", url))
         for (i in 0 until old.length()) {
-            val item = old.getJSONObject(i)
-            if (item.getString("u") != url && next.length() < 100) next.put(item)
+            val item = old.optJSONObject(i) ?: continue
+            if (item.optString("u") != url && next.length() < 100) next.put(item)
         }
         getSharedPreferences("browser", MODE_PRIVATE).edit().putString(key, next.toString()).apply()
     }
@@ -138,12 +304,18 @@ class BrowserActivity : Activity() {
     private fun showList(key: String, title: String) {
         val list = items(key)
         if (list.length() == 0) return toast("$title খালি")
-        val names = Array(list.length()) { list.getJSONObject(it).getString("t") }
-        AlertDialog.Builder(this)
+        val shown = minOf(list.length(), 100)
+        val names = Array(shown) {
+            (list.optJSONObject(it)?.optString("t") ?: "").take(200) }
+        if (isFinishing || isDestroyed) return
+        try { AlertDialog.Builder(this)
             .setTitle(title)
-            .setItems(names) { _, i -> web.loadUrl(list.getJSONObject(i).getString("u")) }
+            .setItems(names) { _, i ->
+                val u = list.optJSONObject(i)?.optString("u") ?: ""
+                if (u.startsWith("http")) web.loadUrl(u)
+            }
             .setNegativeButton("Close", null)
-            .show()
+            .show() } catch (e: Exception) { /* finishing race */ }
     }
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
@@ -156,8 +328,11 @@ class BrowserActivity : Activity() {
             .setPositiveButton("Find / Next", null)
             .setNegativeButton("Close", null)
             .create()
-        dialog.setOnDismissListener { web.clearMatches() }
-        dialog.show()
+        dialog.setOnDismissListener {
+            try { if (::web.isInitialized) web.clearMatches() }
+            catch (e: Exception) { } }
+        if (isFinishing || isDestroyed) return
+        try { dialog.show() } catch (e: Exception) { return }
         var last = ""
         // Set after show() so the dialog stays open between matches.
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
@@ -171,34 +346,68 @@ class BrowserActivity : Activity() {
 
     private fun menu(anchor: View) {
         val popup = PopupMenu(this, anchor)
-        listOf(
-            "Bookmark this page", "Bookmarks", "History", "Downloads", "Find in page",
-            if (desktop) "Mobile site" else "Desktop site", "Copy page link",
-            "Clear history and cookies",
-        ).forEachIndexed { i, name -> popup.menu.add(0, i, i, name) }
-        popup.setOnMenuItemClickListener {
+        // Screenshot 47-50 menu order; ✓ shows Block ads / Dark mode /
+        // Desktop state. Undercover hides Bookmark-this + History (old).
+        val rows = mutableListOf<Pair<String, () -> Unit>>()
+        rows.add("New undercover tab" to {
+            // Explicit start throws if the built manifest lost
+            // BrowserActivity (workflow sed drift).
+            try {
+                startActivity(Intent(this, BrowserActivity::class.java)
+                    .putExtra("url", "https://duckduckgo.com")
+                    .putExtra("undercover", true))
+            } catch (e: Exception) { toast("নতুন tab খোলা যায়নি") }
+        })
+        if (!undercover) rows.add("Bookmark this page" to {
             val url = web.url ?: ""
-            when (it.itemId) {
-                0 -> { save("bookmarks", web.title ?: url, url); toast("Bookmark হয়েছে") }
-                1 -> showList("bookmarks", "Bookmarks")
-                2 -> showList("history", "History")
-                3 -> startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
-                4 -> find()
-                5 -> {
-                    desktop = !desktop
-                    web.settings.userAgentString =
-                        if (desktop) "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
-                        else null
-                    web.settings.useWideViewPort = desktop
-                    web.settings.loadWithOverviewMode = desktop
-                    web.reload()
-                }
-                6 -> {
-                    (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                        .setPrimaryClip(ClipData.newPlainText("link", url))
-                    toast("Link copy হয়েছে")
-                }
-                7 -> AlertDialog.Builder(this)
+            if (url.startsWith("http")) {
+                save("bookmarks", web.title ?: url, url); toast("Bookmark হয়েছে")
+            }
+        })
+        rows.add("Bookmarks" to { showList("bookmarks", "Bookmarks") })
+        if (!undercover) rows.add("History" to { showList("history", "History") })
+        rows.add("Downloads" to {
+            // No downloads app on some phones: crash otherwise
+            // (MainActivity's row was guarded, this one was not).
+            try {
+                startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
+            } catch (e: Exception) { toast("Downloads app পাওয়া যায়নি") }
+        })
+        rows.add("Find in page" to { find() })
+        rows.add((if (adsOn) "✓ Block ads" else "Block ads") to {
+            adsOn = !adsOn
+            getSharedPreferences("browser", MODE_PRIVATE)
+                .edit().putBoolean("ads", adsOn).apply()
+            toast(if (adsOn) "Block ads ON" else "Block ads OFF")
+            web.reload()
+        })
+        rows.add((if (darkOn) "✓ Dark mode" else "Dark mode") to {
+            darkOn = !darkOn
+            getSharedPreferences("browser", MODE_PRIVATE)
+                .edit().putBoolean("dark", darkOn).apply()
+            if (darkOn) applyDark() else removeDark()
+            toast(if (darkOn) "Dark mode ON" else "Dark mode OFF")
+        })
+        rows.add((if (desktop) "✓ Desktop site" else "Desktop site") to {
+            desktop = !desktop
+            web.settings.userAgentString =
+                if (desktop) "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+                else null
+            web.settings.useWideViewPort = desktop
+            web.settings.loadWithOverviewMode = desktop
+            web.reload()
+        })
+        rows.add("Copy page link" to {
+            val clip = getSystemService(Context.CLIPBOARD_SERVICE)
+                as? ClipboardManager
+            if (clip == null) toast("Copy করা যায়নি") else try {
+                clip.setPrimaryClip(ClipData.newPlainText("link",
+                    (web.url ?: "").take(8192)))
+                toast("Link copy হয়েছে")
+            } catch (e: Exception) { toast("Copy করা যায়নি") }
+        })
+        rows.add("Clear history and cookies" to {
+            if (!isFinishing && !isDestroyed) try { AlertDialog.Builder(this)
                     .setTitle("History ও cookies মুছবেন?")
                     .setMessage("অ্যাপের ভেতরের ওয়েবসাইটগুলো থেকে sign out হয়ে যাবেন।")
                     .setNegativeButton("Cancel", null)
@@ -209,25 +418,127 @@ class BrowserActivity : Activity() {
                         web.clearHistory()
                         web.clearCache(true)
                     }
-                    .show()
-            }
+                    .show() } catch (e: Exception) { /* finishing race */ }
+        })
+        rows.forEachIndexed { i, row -> popup.menu.add(0, i, i, row.first) }
+        popup.setOnMenuItemClickListener {
+            rows.getOrNull(it.itemId)?.second?.invoke()
             true
         }
-        popup.show()
+        // Anchor can detach (rotation/finish) before show: BadToken.
+        try { popup.show() } catch (e: Exception) { }
+    }
+
+    // Dark mode for websites. Old app used androidx.webkit algorithmic
+    // darkening; that library is not in this build, so a CSS invert is
+    // injected instead — only on pages whose background is light, so an
+    // already-dark site is not flipped to light. Images/video are
+    // inverted back so they look normal.
+    private fun applyDark() {
+        if (!::web.isInitialized || isDestroyed) return
+        try { web.evaluateJavascript(
+            "(function(){try{" +
+            "var bg=getComputedStyle(document.body).backgroundColor;" +
+            "var m=bg.match(/\\d+/g);var lum=m?(+m[0]*299+ +m[1]*587+ +m[2]*114)/1000:255;" +
+            "if(lum<128)return;" +
+            "var s=document.getElementById('onair-dark');" +
+            "if(!s){s=document.createElement('style');s.id='onair-dark';document.documentElement.appendChild(s);}" +
+            "s.textContent='html{filter:invert(1) hue-rotate(180deg);background:#111}" +
+            "img,video,canvas,iframe{filter:invert(1) hue-rotate(180deg)}';" +
+            "}catch(e){}})()", null) } catch (e: Exception) { }
+    }
+
+    private fun removeDark() {
+        if (!::web.isInitialized || isDestroyed) return
+        try { web.evaluateJavascript(
+            "(function(){var s=document.getElementById('onair-dark');" +
+            "if(s)s.remove();})()", null) } catch (e: Exception) { }
+    }
+
+    // Undercover close: remove cookies + storage of every site opened
+    // in it (old ucWipe fallback), then cache/form data. Normal-tab
+    // history/bookmarks prefs are never touched here.
+    private fun ucWipe() {
+        try {
+            val cm = CookieManager.getInstance()
+            for (h in synchronized(ucHosts) { ArrayList(ucHosts) }) {
+                val raw = cm.getCookie("https://$h/") ?: ""
+                val names = raw.split(';')
+                    .map { it.substringBefore('=').trim() }
+                    .filter { it.isNotEmpty() }
+                val parts = h.split('.')
+                val doms = mutableListOf<String?>(null)
+                for (k in 0 until parts.size - 1)
+                    doms.add("." + parts.subList(k, parts.size).joinToString("."))
+                for (n in names) for (d in doms) {
+                    cm.setCookie("https://$h/",
+                        "$n=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/" +
+                            (if (d != null) "; Domain=$d" else ""))
+                }
+                try { WebStorage.getInstance().deleteOrigin("https://$h") } catch (e: Exception) { }
+                try { WebStorage.getInstance().deleteOrigin("http://$h") } catch (e: Exception) { }
+            }
+            cm.flush()
+        } catch (e: Exception) { }
+        ucHosts.clear()
+        try { web.clearCache(true); web.clearFormData(); web.clearHistory() }
+        catch (e: Exception) { }
     }
 
     private fun download(url: String, agent: String, mime: String?, name: String) {
         try {
-            val request = DownloadManager.Request(Uri.parse(url))
+            val uri = Uri.parse(url)
+            if ((uri.scheme != "http" && uri.scheme != "https") ||
+                uri.host.isNullOrEmpty()) {
+                Toast.makeText(this, "Download করা যায়নি", Toast.LENGTH_SHORT).show()
+                return
+            }
+            // A page-supplied name must not traverse out of Download/.
+            val cleaned = name.replace(Regex("[/\\\\\\u0000-\\u001f]"), "_")
+                .trim().trim('.').ifEmpty { "download" }
+            // A page-supplied name past the filesystem limit made
+            // enqueue throw and the download silently never start;
+            // truncate the stem, keep the extension.
+            val truncated = if (cleaned.length <= 120) cleaned else {
+                val dot = cleaned.lastIndexOf('.')
+                if (dot > 0 && cleaned.length - dot <= 10)
+                    cleaned.substring(0, 120 - (cleaned.length - dot)) +
+                        cleaned.substring(dot)
+                else cleaned.substring(0, 120)
+            }
+            // Truncation can split a surrogate pair (emoji name):
+            // a lone surrogate is not a valid file name.
+            val safeName = if (truncated.isNotEmpty() &&
+                truncated.last().isHighSurrogate()) truncated.dropLast(1)
+                else truncated
+            // DownloadManager owns its notification and has no
+            // VISIBILITY_PRIVATE/public-version API, so the title it
+            // shows on the lock screen stays generic; the saved file
+            // still gets safeName as its destination name below.
+            val request = DownloadManager.Request(uri)
                 .setMimeType(mime)
-                .setTitle(name)
-                .addRequestHeader("User-Agent", agent)
+                .setTitle("Onair download")
+                .setDescription("Downloading...")
+                .addRequestHeader("User-Agent",
+                    // Empty UA value can make addRequestHeader throw.
+                    agent.replace(Regex("[\\r\\n\\u0000-\\u001f\\u007f]"), " ").ifBlank { "Mozilla/5.0" })
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            CookieManager.getInstance().getCookie(url)?.let { request.addRequestHeader("Cookie", it) }
+            // CookieManager scopes cookies to this URL's host. Only
+            // attach them over https: DownloadManager may follow a
+            // redirect cross-host and cannot be told to strip the
+            // header, so a cleartext download gets no cookie at all.
+            if (uri.scheme == "https") {
+                CookieManager.getInstance().getCookie(url)
+                    ?.replace(Regex("[\\r\\n\\u0000-\\u001f\\u007f]"), " ")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { request.addRequestHeader("Cookie", it) }
+            }
             // Android 9 and older need a permission for the public folder.
-            if (Build.VERSION.SDK_INT >= 29) request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
-            else request.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, name)
-            (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
+            if (Build.VERSION.SDK_INT >= 29) request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName)
+            else request.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, safeName)
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+                ?: throw IllegalStateException("no DownloadManager")
+            dm.enqueue(request)
             Toast.makeText(this, "Download শুরু হয়েছে", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Toast.makeText(this, "Download করা যায়নি", Toast.LENGTH_SHORT).show()
@@ -240,35 +551,123 @@ class BrowserActivity : Activity() {
         else -> "https://www.google.com/search?q=" + Uri.encode(text)
     }
 
-    private fun leaveFullScreen() {
+    @Suppress("DEPRECATION")
+    private fun enterFullScreen() {
+        if (!fullSaved) {
+            prevOrientation = requestedOrientation
+            prevSystemUi = window.decorView.systemUiVisibility
+            fullSaved = true
+        }
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+    }
+
+    private fun exitFullScreen() {
+        if (!fullSaved) return
+        fullSaved = false
+        requestedOrientation = prevOrientation
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = prevSystemUi
+    }
+
+    private fun leaveFullScreen(restore: Boolean = true) {
         val view = fullView ?: return
         fullView = null
-        (window.decorView as ViewGroup).removeView(view)
-        page.visibility = View.VISIBLE
-        fullCallback?.onCustomViewHidden()
+        try { (window.decorView as ViewGroup).removeView(view) }
+        catch (e: Exception) { }
+        // page is lateinit: an onCreate failure between WebView and
+        // page creation must not make destroy crash a second time.
+        if (::page.isInitialized) page.visibility = View.VISIBLE
+        val cb = fullCallback
+        fullCallback = null
+        try { cb?.onCustomViewHidden() } catch (e: Exception) { }
+        // Back to the embed page: stay landscape/immersive. Back to
+        // the normal browser: restore what was there before.
+        if (!restore) return
+        if (embedFull) enterFullScreen() else exitFullScreen()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Re-hide the bars after a swipe/dialog stole focus, the same
+        // way PlayerActivity re-applies its immersive flags.
+        if (hasFocus && (embedFull || fullView != null)) enterFullScreen()
     }
 
     @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
+    override fun onBackPressed() = handleBack()
+
+    private fun handleBack() {
         when {
             fullView != null -> leaveFullScreen()
-            web.canGoBack() -> web.goBack()
+            ::web.isInitialized && web.canGoBack() -> web.goBack()
             else -> finish()
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // Back/forward history + current page for process-death
+        // restore. Undercover state is never written anywhere, the
+        // system bundle included.
+        if (!undercover && ::web.isInitialized) {
+            try { web.saveState(outState) } catch (e: Exception) { }
+        }
+    }
+
     override fun onPause() {
-        web.onPause()
+        // web is lateinit: a failed onCreate (no WebView provider)
+        // must not turn pause/resume/destroy into a second crash.
+        if (::web.isInitialized) try { web.onPause() } catch (e: Exception) { }
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
-        web.onResume()
+        if (::web.isInitialized) try { web.onResume() } catch (e: Exception) { }
     }
 
     override fun onDestroy() {
-        web.destroy()
+        // Stop first: a still-loading page could set fresh cookies
+        // after the undercover wipe. Detach before destroy (Android
+        // warns/crashes destroying an attached WebView on some OEMs).
+        if (::web.isInitialized) {
+            try { web.stopLoading() } catch (e: Exception) { }
+            // HTML5 fullscreen still up: hand the custom view back
+            // before destroying the WebView that owns it.
+            try { leaveFullScreen(restore = false) } catch (e: Exception) { }
+            if (undercover) try { ucWipe() } catch (e: Exception) { }
+            try { (web.parent as? ViewGroup)?.removeView(web) }
+            catch (e: Exception) { }
+            // A throw here skipped super.onDestroy.
+            try { web.destroy() } catch (e: Exception) { }
+        }
         super.onDestroy()
     }
+}
+
+// Well-known ad/tracking servers, exact list from old BrowserOverlay.kt.
+// Only used when "Block ads" is on; basic list, not every ad is caught.
+private val AD_HOSTS = listOf(
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
+    "google-analytics.com", "googletagmanager.com", "googletagservices.com", "adnxs.com", "adsrvr.org",
+    "taboola.com", "outbrain.com", "criteo.com", "criteo.net", "pubmatic.com", "rubiconproject.com",
+    "openx.net", "casalemedia.com", "amazon-adsystem.com", "moatads.com", "scorecardresearch.com",
+    "popads.net", "popcash.net", "zoologyfibre.com", "javhd-trk.com", "snaptrckr.fun", "mayzaent.com", "whitetrafsa.com", "myavlive.com", "magsrv.com", "tsyndicate.com", "nomandswitch.cc", "propellerads.com", "onclickads.net", "exoclick.com", "exosrv.com",
+    "juicyads.com", "trafficjunky.net", "adsterra.com", "adcash.com", "hilltopads.net", "clickadu.com",
+    "mgid.com", "revcontent.com", "yandex.ru", "an.yandex.ru", "adform.net", "smartadserver.com",
+    "cdn.pornfhd.com", "ad.gt", "serving-sys.com", "advertising.com", "bidswitch.net", "contextweb.com", "lijit.com",
+    "2mdn.net", "zedo.com", "adskeeper.com", "monetag.com", "a-ads.com", "ero-advertising.com",
+    "velvetloom.net", "havenclick.com", "defeated.xxx", "jaya9bangla.com", "turbohost65.online", "luugy.com"
+)
+
+private fun isAdHost(h: String): Boolean {
+    val host = h.lowercase()
+    for (d in AD_HOSTS) if (host == d || host.endsWith(".$d")) return true
+    return false
 }

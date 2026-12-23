@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'adult.dart' show AdultGate;
 import 'bridge.dart';
 import 'data.dart';
 import 'theme.dart';
@@ -25,31 +27,278 @@ const _sources = {
   'UAE and Arabic': '${_base}AE1.xml.gz',
 };
 
-String _key(String name) => name
-    .toLowerCase()
-    .replaceAll(RegExp(r'\(.*?\)|\[.*?\]|\b(hd|fhd|sd|4k)\b'), '')
-    .replaceAll(RegExp(r'[\s\-_.|:]'), '');
+final _keyNoise = RegExp(r'\(.*?\)|\[.*?\]|\b(hd|fhd|sd|4k)\b');
+final _keySep = RegExp(r'[\s\-_.|:]');
+
+final Map<String, String> _keyCache = <String, String>{};
+
+String _key(String name) {
+  // Bounded: playlist reloads with new channel names grew this
+  // for the life of the process.
+  if (_keyCache.length > 40000) _keyCache.clear();
+  return _keyCache.putIfAbsent(
+      name,
+      () => name
+          .toLowerCase()
+          .replaceAll(_keyNoise, '')
+          .replaceAll(_keySep, ''));
+}
+
+final _adultChannel = RegExp(
+    r'xxx|mycam|\bmilf|porn|\badult|18\s*\+|\+\s*18|hentai|erotic|\bsex|\bjav|playboy|brazzers|redlight',
+    caseSensitive: false);
 
 File get _cache => File('${Directory.systemTemp.path}/epg.json');
 
+int _guideGen = 0;
+
 Future<void> loadGuide() async {
+  // A cache read landing after Update/Clear (or clear-all) must
+  // not resurrect the stale/cleared guide over the fresh one.
+  final gen = ++_guideGen;
   try {
     if (await _cache.exists()) {
-      guide.value = Map<String, List>.from(
-          jsonDecode(await _cache.readAsString()) as Map);
+      final dynamic decoded = jsonDecode(await _cache.readAsString());
+      if (decoded is Map && gen == _guideGen) {
+        guide.value = <String, List>{
+          for (final e in decoded.entries)
+            if (e.value is List) '${e.key}': e.value as List
+        };
+      }
     }
   } catch (e) {
     debugPrint('Guide cache failed: $e');
   }
 }
 
+/// Guide + cache file gone (EPG Clear and Settings clear-all:
+/// clear-all left the guide in memory and epg.json on disk).
+Future<void> clearGuide() async {
+  _guideGen++;
+  guide.value = {};
+  try {
+    if (await _cache.exists()) await _cache.delete();
+  } catch (_) {}
+}
+
 /// Title of the programme on air now, or null.
 String? nowTitle(String channel) {
   final now = DateTime.now().millisecondsSinceEpoch;
   for (final p in guide.value[_key(channel)] ?? const []) {
-    if (p[0] <= now && now < p[1]) return p[2] as String;
+    if (p is List && p.length >= 3 && p[0] is num && p[1] is num &&
+        p[0] <= now && now < p[1]) return '${p[2]}';
   }
   return null;
+}
+
+/// Next programme as "HH:MM Title", or null.
+String? nextTitle(String channel) {
+  final now = DateTime.now().millisecondsSinceEpoch;
+  List? best;
+  for (final p in guide.value[_key(channel)] ?? const []) {
+    if (p is List && p.length >= 3 && p[0] is num &&
+        p[0] > now && (best == null || p[0] < best[0])) best = p;
+  }
+  if (best == null) return null;
+  final int startMs = (best[0] as num).toInt();
+  // Corrupt cache value outside DateTime's range threw in build.
+  if (startMs < 0 || startMs > 8640000000000000) return null;
+  final t = DateTime.fromMillisecondsSinceEpoch(startMs).toLocal();
+  final hh = '${t.hour}'.padLeft(2, '0');
+  final mm = '${t.minute}'.padLeft(2, '0');
+  return '$hh:$mm ${best[2]}';
+}
+
+/// All programmes for one channel today, sorted by start.
+List programmesOf(String channel) {
+  final list = [
+    for (final p in guide.value[_key(channel)] ?? const [])
+      if (p is List && p.length >= 3 && p[0] is num) p
+  ];
+  list.sort((a, b) => (a[0] as num).compareTo(b[0] as num));
+  return list;
+}
+
+/// EPG guide: every channel that has guide data, now/next, tap to play.
+/// Lazy list; search filters by channel name.
+class EpgGuideScreen extends StatefulWidget {
+  const EpgGuideScreen({super.key});
+  @override
+  State<EpgGuideScreen> createState() => _EpgGuideState();
+}
+
+class _EpgGuideState extends State<EpgGuideScreen> {
+  String find = '';
+  // Base list (has-guide + gate) cached per library/guide/gate:
+  // every keystroke and every library/guide rebuild re-scanned
+  // ~16k channels with name-key + lowercase + adult regex. The
+  // search filter now runs over the cached base + cached lowers.
+  Object? _baseKey;
+  List<Channel> _base = const [];
+  List<String> _baseLower = const [];
+  Timer? _tick;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleTick();
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  /// Now/Next are computed in build: refresh on the minute so a
+  /// guide left open (or returned to) never shows the last show.
+  void _scheduleTick() {
+    final now = DateTime.now();
+    _tick = Timer(
+        Duration(seconds: 61 - now.second, milliseconds: -now.millisecond),
+        () {
+      if (!mounted) return;
+      if (guide.value.isNotEmpty) setState(() {});
+      _scheduleTick();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('Program guide (EPG)')),
+        body: ListenableBuilder(
+          // Gate too: turning 18+ off must re-filter this already
+          // open guide, not only on the next library/guide change.
+          listenable: Listenable.merge(
+              [library, guide, AdultGate.enabled, AdultGate.unlockTick]),
+          builder: (context, _) {
+            final lib = library.value;
+            if (lib == null) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            // Objects, not identityHashCode (hash reuse after GC
+            // could serve the stale base list); record equality
+            // compares them by identity.
+            final baseKey = (lib, guide.value, AdultGate.open);
+            if (_baseKey != baseKey) {
+              _baseKey = baseKey;
+              _base = [
+                for (final c in lib.channels)
+                  if (guide.value.containsKey(_key(c.name)) &&
+                      (AdultGate.open ||
+                          !_adultChannel
+                              .hasMatch('${c.name} ${c.group} ${c.category}')))
+                    c
+              ];
+              _baseLower = [for (final c in _base) c.name.toLowerCase()];
+            }
+            final withGuide = find.isEmpty
+                ? _base
+                : [
+                    for (var i = 0; i < _base.length; i++)
+                      if (_baseLower[i].contains(find)) _base[i]
+                  ];
+            return Column(children: [
+              Padding(
+                padding: const EdgeInsets.all(14),
+                child: TextField(
+                  decoration: const InputDecoration(
+                    hintText: 'Search channel',
+                    prefixIcon: Icon(Icons.search),
+                    isDense: true,
+                  ),
+                  onChanged: (v) =>
+                      setState(() => find = v.trim().toLowerCase()),
+                ),
+              ),
+              if (guide.value.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 14),
+                  child: Text(
+                      'Guide এখনো আনা হয়নি — Settings → Program guide (EPG) থেকে Update EPG করুন'),
+                )
+              else
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text('${withGuide.length} channels with guide'),
+                  ),
+                ),
+              Expanded(
+                child: ListView.builder(
+                  padding: const EdgeInsets.all(14),
+                  itemCount: withGuide.length,
+                  itemBuilder: (_, i) {
+                    final c = withGuide[i];
+                    final now = nowTitle(c.name);
+                    final next = nextTitle(c.name);
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Glass(
+                        radius: 18,
+                        padding: const EdgeInsets.all(12),
+                        onTap: () async {
+                          // Recheck at tap time (live.dart _open does):
+                          // the row was built under the old gate state.
+                          if (!AdultGate.open &&
+                              _adultChannel.hasMatch(
+                                  '${c.name} ${c.group} ${c.category}')) {
+                            return;
+                          }
+                          final list = lib.channels;
+                          final idx = list.indexOf(c);
+                          if (idx >= 0 &&
+                              !await playChannel(list, idx) &&
+                              context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                    content: Text('ইন্টারনেট সংযোগ নেই')));
+                          }
+                        },
+                        child: Row(children: [
+                          SizedBox(
+                            width: 46,
+                            height: 46,
+                            child: c.logo.startsWith('http')
+                                ? Image.network(c.logo,
+                                    cacheWidth: 140,
+                                    errorBuilder: (_, __, ___) =>
+                                        const Icon(Icons.live_tv))
+                                : const Icon(Icons.live_tv),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(c.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.w700)),
+                                  Text(now == null ? '—' : 'Now: $now',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 12)),
+                                  if (next != null)
+                                    Text('Next: $next',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(fontSize: 12)),
+                                ]),
+                          ),
+                          const Icon(Icons.play_arrow),
+                        ]),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ]);
+          },
+        ),
+      );
 }
 
 int? _time(String s) {
@@ -73,7 +322,9 @@ Future<Map<String, List>> _download((String, Set<String>) job) async {
   final (url, wanted) = job;
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
   try {
-    final res = await (await client.getUrl(Uri.parse(url))).close();
+    final req =
+        await client.getUrl(Uri.parse(url)).timeout(const Duration(seconds: 20));
+    final res = await req.close().timeout(const Duration(seconds: 30));
     if (res.statusCode != 200) throw HttpException('HTTP ${res.statusCode}');
     Stream<List<int>> bytes = res;
     if (url.endsWith('.gz')) bytes = bytes.transform(gzip.decoder);
@@ -85,9 +336,17 @@ Future<Map<String, List>> _download((String, Set<String>) job) async {
     final from = DateTime.now().millisecondsSinceEpoch;
     final to = from + const Duration(hours: 24).inMilliseconds;
     var buffer = '';
-    await for (final part
-        in bytes.transform(const Utf8Decoder(allowMalformed: true))) {
+    var total = 0;
+    await for (final part in bytes
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .timeout(const Duration(seconds: 60))) {
+      total += part.length;
       buffer += part;
+      // Self-closing <channel .../> never matches the block regex and
+      // accumulated in the buffer (rescanned every chunk, whole file
+      // in memory on channel-heavy guides).
+      buffer = buffer.replaceAll(
+          RegExp(r'<(?:channel|programme)\b[^>]*/>'), '');
       var end = 0;
       for (final m in block.allMatches(buffer)) {
         end = m.end;
@@ -106,10 +365,20 @@ Future<Map<String, List>> _download((String, Set<String>) job) async {
         }
       }
       buffer = buffer.substring(end);
+      // Cap an unmatched tail (malformed/huge block): keep only the
+      // last 256KB so memory stays bounded on any guide file.
+      if (buffer.length > 1024 * 1024) {
+        buffer = buffer.substring(buffer.length - 256 * 1024);
+      }
+      // Whole-guide cap: the tail cap above bounds memory, but an
+      // endless/gzip-bomb guide (user-entered URL) would stream and
+      // regex-rescan forever on idle timeouts alone. Past 128M
+      // decoded chars, keep what parsed so far and stop.
+      if (total > 128 * 1024 * 1024) break;
     }
     return out;
   } finally {
-    client.close();
+    client.close(force: true);
   }
 }
 
@@ -143,24 +412,37 @@ class _EpgState extends State<EpgSettings> {
     if (!mounted) return;
     setState(() {
       picked = p.split('\n').where(_sources.containsKey).toSet();
-      link.text = l;
+      if (link.text.isEmpty) link.text = l; // don't clobber typing
     });
   }
 
   Future<void> _update() async {
+    if (busy) return;
     final extra = link.text.trim();
     final urls = [
       for (final n in picked) _sources[n]!,
       if (extra.startsWith('http')) extra,
     ];
     if (urls.isEmpty) return setState(() => status = 'আগে একটা guide বেছে নিন');
-    await setPref('epgSources', picked.join('\n'));
-    await setPref('epgLink', extra);
-    if (!mounted) return;
+    // Busy BEFORE the pref awaits: double-tap ran two downloads that
+    // overwrote each other's guide/cache.
     setState(() {
       busy = true;
       status = 'আনা হচ্ছে…';
     });
+    try {
+      await _updateInner(extra, urls);
+    } catch (e) {
+      debugPrint('Guide update failed: $e');
+      if (mounted) setState(() => status = 'Guide আনা গেল না');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> _updateInner(String extra, List<String> urls) async {
+    await setPref('epgSources', picked.join('\n'));
+    await setPref('epgLink', extra);
     final wanted = {
       for (final c in library.value?.channels ?? <Channel>[]) _key(c.name)
     };
@@ -168,28 +450,59 @@ class _EpgState extends State<EpgSettings> {
     var failed = 0;
     for (final u in urls) {
       try {
-        all.addAll(await compute(_download, (u, wanted)));
+        // Merge, not addAll: same channel in two sources must keep
+        // both programme lists, not lose the first source's.
+        for (final e in (await compute(_download, (u, wanted))).entries) {
+          // Dedupe exact programmes: the same channel in two sources
+          // (or repeated in one XML) listed every programme twice.
+          final List list = all[e.key] ??= [];
+          final Set<String> seen = {
+            for (final p in list) if (p is List) '${p[0]}|${p[1]}|${p[2]}'
+          };
+          for (final p in e.value) {
+            if (p is List && p.length >= 3 &&
+                seen.add('${p[0]}|${p[1]}|${p[2]}')) {
+              list.add(p);
+            }
+          }
+        }
       } catch (e) {
         debugPrint('Guide failed: $e');
         failed++;
       }
     }
     if (all.isNotEmpty) {
+      _guideGen++; // fresh guide wins over any cache read in flight
       guide.value = all;
-      await _cache.writeAsString(jsonEncode(all));
+      try {
+        await _cache.writeAsString(jsonEncode(all));
+      } catch (e) {
+        debugPrint('Guide cache write failed: $e');
+      }
     }
     if (!mounted) return;
     setState(() {
-      busy = false;
-      status = '${all.length} টা channel-এর guide পাওয়া গেছে'
-          '${failed > 0 ? ' · $failed টা source আনা যায়নি' : ''}';
+      status = all.isEmpty
+          ? 'Guide আনা যায়নি — আগের guide-ই রাখা হলো'
+              '${failed > 0 ? ' · $failed টা source আনা যায়নি' : ''}'
+          : '${all.length} টা channel-এর guide পাওয়া গেছে'
+              '${failed > 0 ? ' · $failed টা source আনা যায়নি' : ''}';
     });
   }
 
   Future<void> _clear() async {
-    guide.value = {};
-    if (await _cache.exists()) await _cache.delete();
-    if (mounted) setState(() => status = 'Guide মুছে ফেলা হয়েছে');
+    if (busy) return;
+    // Busy during the delete too: an Update tapped mid-clear wrote
+    // a fresh guide/cache that this delete then removed under it.
+    setState(() => busy = true);
+    try {
+      await clearGuide();
+      if (mounted) setState(() => status = 'Guide মুছে ফেলা হয়েছে');
+    } catch (e) {
+      debugPrint('Guide clear failed: $e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
   }
 
   @override

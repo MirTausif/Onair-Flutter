@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:typed_data' show Uint8List;
+
 import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'data.dart';
@@ -6,6 +9,14 @@ import 'epg.dart';
 import 'playlists.dart';
 import 'theme.dart';
 import 'scanner.dart';
+import 'adult.dart' show AdultGate;
+import 'adult_fetch.dart'
+    show
+        JavCatalogue,
+        JavAirSlot,
+        javAirChannels,
+        javAirNow,
+        setLearnedDurationsJson;
 
 final gridLayout = ValueNotifier(true);
 final dataSaver = ValueNotifier(false);
@@ -30,8 +41,22 @@ const _languageCountries = {
   'Portuguese': ['pt', 'br'],
 };
 
+bool _viewPrefsBusy = false;
+
 /// Reads the saved "Channel layout" and "Data saver" settings.
+/// Live init + Settings init both called this: prefs + EPG guide
+/// loaded twice at startup. In-flight calls now share one run.
 Future<void> loadViewPrefs() async {
+  if (_viewPrefsBusy) return;
+  _viewPrefsBusy = true;
+  try {
+    await _loadViewPrefs();
+  } finally {
+    _viewPrefsBusy = false;
+  }
+}
+
+Future<void> _loadViewPrefs() async {
   gridLayout.value = await getPref('layout') != 'list';
   dataSaver.value = await getPref('dataSaver') == '1';
   try {
@@ -61,6 +86,21 @@ const _icons = {
   'General': Icons.tv,
 };
 
+final _adultChannel = RegExp(
+    r'xxx|mycam|\bmilf|porn|\badult|18\s*\+|\+\s*18|hentai|erotic|\bsex|\bjav|playboy|brazzers|redlight',
+    caseSensitive: false);
+
+// Cached per Channel object: the adult regex + string build ran
+// over the whole playlist (16k) on every Live rebuild — every
+// favorite tap, scan-status tick and search debounce.
+final _adultCache = Expando<bool>('adultChannel');
+final _lowerCache = Expando<String>('lowerName');
+
+bool _isAdultChannel(Channel c) => _adultCache[c] ??=
+    _adultChannel.hasMatch('${c.name} ${c.group} ${c.category}');
+
+String _lowerName(Channel c) => _lowerCache[c] ??= c.name.toLowerCase();
+
 class LiveScreen extends StatefulWidget {
   const LiveScreen({super.key});
   @override
@@ -69,9 +109,18 @@ class LiveScreen extends StatefulWidget {
 
 class _LiveScreenState extends State<LiveScreen> {
   final search = TextEditingController();
+  String _q = '';
   bool showCategories = false, favOnly = false;
+  bool ok18 = false, javAir = false, onairTv = false;
   bool get grid => gridLayout.value;
   String? category, country, language;
+  // Filtered-list cache: the chain below ran up to 6 passes over
+  // ~16k channels on EVERY ListenableBuilder rebuild — guide,
+  // scan-status and favourite ticks included, even when no filter
+  // input had changed. Keyed by every input (favourites/scan maps
+  // are replaced, never mutated, so identity is a valid version).
+  Object? _filterKey;
+  List<Channel>? _filterCache;
 
   Future<void> _renameCategory(String key) async {
     final text = TextEditingController(text: catName(key));
@@ -90,6 +139,7 @@ class _LiveScreenState extends State<LiveScreen> {
         ],
       ),
     );
+    text.dispose();
     if (name == null || name.isEmpty) return;
     final next = {...catNames.value, key: name};
     if (name == key) next.remove(key);
@@ -97,19 +147,112 @@ class _LiveScreenState extends State<LiveScreen> {
     await setPref('catNames', jsonEncode(next));
   }
 
+  Timer? _debounce;
+  Timer? _epgTick;
+
+  /// Chip tap wins over a pending search debounce: typing, then
+  /// tapping Categories within 250ms, flipped back to the channel
+  /// list when the debounce fired after the tap.
+  void _chipTap(void Function() fn) {
+    _debounce?.cancel();
+    setState(fn);
+  }
+
+  /// Now/Next titles are computed in build; without a tick they
+  /// stayed stale past the programme boundary (and after returning
+  /// from the player) until some unrelated rebuild. One rebuild a
+  /// minute, only when a guide exists; the filter cache makes it
+  /// cheap even while the tab is hidden.
+  void _scheduleEpgTick() {
+    final now = DateTime.now();
+    _epgTick = Timer(
+        Duration(seconds: 61 - now.second, milliseconds: -now.millisecond),
+        () {
+      if (!mounted) return;
+      if (guide.value.isNotEmpty) setState(() {});
+      _scheduleEpgTick();
+    });
+  }
+
+  void _gateChanged() {
+    if (!mounted) return;
+    setState(() {
+      ok18 = AdultGate.open;
+      if (!ok18) javAir = false; // turning 18+ off re-gates JAVair now
+    });
+  }
+
+  /// JAVair logos (JAVAIR_LOGOS in indian-logos.js) come from the same
+  /// parsed catalogue the Adult hub uses. Loaded lazily, only after the
+  /// 18+ gate is ON and the JAVair list is opened — never before.
+  void _loadJavAirLogos() {
+    if (!AdultGate.open) return;
+    getPref('learnedDurations').then((String? raw) {
+      setLearnedDurationsJson(raw);
+      if (mounted && ok18) setState(() {});
+    });
+    if (JavCatalogue.instance.javAirLogos.isNotEmpty) return;
+    JavCatalogue.instance.load().then((_) {
+      if (mounted && ok18) setState(() {});
+    });
+  }
+
+  final _logoBytes = <String, Uint8List>{};
+
+  Widget _javAirLogo(String id) {
+    final data = JavCatalogue.instance.javAirLogos[id] ?? '';
+    if (data.isEmpty) return const Icon(Icons.live_tv, size: 40);
+    try {
+      // Cached bytes: fresh base64Decode per build made a new
+      // MemoryImage provider every time, re-decoding the logo.
+      final bytes =
+          _logoBytes[id] ??= base64Decode(data.split(',').last);
+      return Image.memory(bytes,
+          cacheWidth: 192,
+          width: 96,
+          height: 48,
+          fit: BoxFit.contain,
+          errorBuilder: (_, __, ___) =>
+              const Icon(Icons.live_tv, size: 40));
+    } catch (_) {
+      return const Icon(Icons.live_tv, size: 40);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     loadViewPrefs();
+    ok18 = AdultGate.open;
+    AdultGate.enabled.addListener(_gateChanged);
+    AdultGate.unlockTick.addListener(_gateChanged);
+    _scheduleEpgTick();
   }
 
   @override
   void dispose() {
+    AdultGate.enabled.removeListener(_gateChanged);
+    AdultGate.unlockTick.removeListener(_gateChanged);
+    _debounce?.cancel();
+    _epgTick?.cancel();
     search.dispose();
     super.dispose();
   }
 
+  bool _opening = false;
+
   Future<void> _open(List<Channel> list, int i) async {
+    if (_opening || i < 0 || i >= list.length) return;
+    if (_isAdultChannel(list[i]) && !AdultGate.open) return;
+    _opening = true; // double tap launched the player twice
+    try {
+      await _openOnce(list, i);
+    } finally {
+      _opening = false;
+    }
+  }
+
+  Future<void> _openOnce(List<Channel> list, int i) async {
     if (!await playChannel(list, i) && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('ইন্টারনেট সংযোগ নেই')));
@@ -138,23 +281,53 @@ class _LiveScreenState extends State<LiveScreen> {
                         onPressed: loadLibrary, child: Text('Retry'))
                     : const CircularProgressIndicator());
           }
-          final q = search.text.trim().toLowerCase();
-          var list = category == null ? lib.channels : lib.categories[category]!;
-          if (hideDead.value) {
-            list = list.where((c) => scanStatus.value[c.url] != false).toList();
-          }
-          if (favOnly) {
-            list = list.where((c) => favorites.value.contains(c.url)).toList();
-          }
-          if (country != null) {
-            list = list.where((c) => c.country == country).toList();
-          }
-          if (language != null) {
-            final codes = _languageCountries[language]!;
-            list = list.where((c) => codes.contains(c.country)).toList();
-          }
-          if (q.isNotEmpty) {
-            list = list.where((c) => c.name.toLowerCase().contains(q)).toList();
+          final q = _q;
+          // Objects, not identityHashCode: a hash can be reused by
+          // a new library/map after the old one is GC'd, serving
+          // the stale filtered list. Record equality compares
+          // these by identity (no == override on them).
+          final filterKey = (
+            lib,
+            category,
+            ok18,
+            hideDead.value,
+            scanStatus.value,
+            favOnly,
+            favorites.value,
+            country,
+            language,
+            q,
+          );
+          List<Channel> list;
+          if (_filterKey == filterKey && _filterCache != null) {
+            list = _filterCache!;
+          } else {
+            _filterKey = filterKey;
+            list = category == null
+                ? lib.channels
+                : lib.categories[category] ?? lib.channels;
+            if (!ok18) {
+              list = list.where((c) => !_isAdultChannel(c)).toList();
+            }
+            if (hideDead.value) {
+              list =
+                  list.where((c) => scanStatus.value[c.url] != false).toList();
+            }
+            if (favOnly) {
+              list =
+                  list.where((c) => favorites.value.contains(c.url)).toList();
+            }
+            if (country != null) {
+              list = list.where((c) => c.country == country).toList();
+            }
+            if (language != null) {
+              final codes = _languageCountries[language]!;
+              list = list.where((c) => codes.contains(c.country)).toList();
+            }
+            if (q.isNotEmpty) {
+              list = list.where((c) => _lowerName(c).contains(q)).toList();
+            }
+            _filterCache = list;
           }
           final pad = MediaQuery.paddingOf(context);
           return Padding(
@@ -164,7 +337,21 @@ class _LiveScreenState extends State<LiveScreen> {
                 Expanded(
                   child: TextField(
                     controller: search,
-                    onChanged: (_) => setState(() => showCategories = false),
+                    onChanged: (_) {
+                      // Debounced: re-filtering the whole playlist on
+                      // every keystroke was the Live tab's typing lag.
+                      _debounce?.cancel();
+                      _debounce = Timer(const Duration(milliseconds: 250),
+                          () {
+                        final next = search.text.trim().toLowerCase();
+                        if (mounted && next != _q) {
+                          setState(() {
+                            _q = next;
+                            showCategories = false;
+                          });
+                        }
+                      });
+                    },
                     decoration: InputDecoration(
                       hintText: 'Search',
                       prefixIcon: const Icon(Icons.search),
@@ -207,37 +394,86 @@ class _LiveScreenState extends State<LiveScreen> {
                 ChoiceChip(
                   label: const Text('All'),
                   selected: !showCategories && !favOnly && category == null,
-                  onSelected: (_) => setState(() {
+                  onSelected: (_) => _chipTap(() {
                     category = null;
                     showCategories = favOnly = false;
+                    javAir = onairTv = false;
                   }),
                 ),
                 ChoiceChip(
                   label: Text(category == null ? 'Categories' : catName(category!)),
                   selected: showCategories || category != null,
-                  onSelected: (_) => setState(() {
+                  onSelected: (_) => _chipTap(() {
                     showCategories = true;
                     favOnly = false;
+                    javAir = onairTv = false;
                   }),
                 ),
                 ChoiceChip(
                   label: const Text('★ Favorites'),
                   selected: favOnly,
-                  onSelected: (_) => setState(() {
+                  onSelected: (_) => _chipTap(() {
                     category = null;
                     showCategories = false;
                     favOnly = true;
+                    javAir = onairTv = false;
                   }),
+                ),
+                ChoiceChip(
+                  label: const Text('OnairTV'),
+                  selected: onairTv,
+                  onSelected: (_) => _chipTap(() {
+                    // Was: javAir = onairTv = false at the end made
+                    // this chip a dead control.
+                    onairTv = true;
+                    javAir = false;
+                    category = null;
+                    showCategories = favOnly = false;
+                  }),
+                ),
+                if (ok18)
+                  ChoiceChip(
+                    label: const Text('JAVair 18+'),
+                    selected: javAir,
+                    onSelected: (_) {
+                      _loadJavAirLogos();
+                      _chipTap(() {
+                        javAir = true;
+                        onairTv = false;
+                        category = null;
+                        showCategories = favOnly = false;
+                      });
+                    },
+                  ),
+                ActionChip(
+                  label: const Text('EPG'),
+                  onPressed: () {
+                    _debounce?.cancel();
+                    pushOnce(
+                      context,
+                        MaterialPageRoute(
+                            builder: (_) => const EpgGuideScreen()));
+                  },
                 ),
               ]),
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 child: Text(showCategories
                     ? '${lib.categories.length} categories'
-                    : '${country == null ? '' : '${countryName(country!)} · '}${list.length} channels'),
+                    : javAir
+                        ? 'JAVair · 4 channels'
+                        : onairTv
+                            ? 'OnairTV channels'
+                            : '${country == null ? '' : '${countryName(country!)} · '}${list.length} channels'),
               ),
               Expanded(
-                child: showCategories ? _categories(lib, pad) : _list(list, pad),
+                child: javAir && ok18
+                    ? _javAir(pad)
+                    : onairTv
+                        ? _onairTv(lib, pad)
+                        : showCategories
+                            ? _categories(lib, pad)
+                            : _list(list, pad),
               ),
             ]),
           );
@@ -286,7 +522,7 @@ class _LiveScreenState extends State<LiveScreen> {
               OutlinedButton(
                   onPressed: () {
                     language = null;
-                    Navigator.pop(sheet, '');
+                    Navigator.pop(sheet, '\u0000lang');
                   },
                   child: const Text('Clear')),
             ]),
@@ -300,7 +536,7 @@ class _LiveScreenState extends State<LiveScreen> {
               ],
               onChanged: (v) {
                 language = v;
-                Navigator.pop(sheet, '');
+                Navigator.pop(sheet, '\u0000lang');
               },
             ),
             TextField(
@@ -325,50 +561,257 @@ class _LiveScreenState extends State<LiveScreen> {
     );
     if (picked != null && mounted) {
       setState(() {
-        country = picked.isEmpty ? null : picked;
+        if (picked != '\u0000lang') {
+          country = picked.isEmpty ? null : picked;
+        }
         showCategories = false;
       });
     }
   }
 
-  Widget _categories(Library lib, EdgeInsets pad) => GridView.count(
+  // Screenshot 20-21: OnairTV's own channels first (matched by name in
+  // the playlist), JAVair entries only when 18+ is ON.
+  Library? _onairLib;
+  List<Channel> _onairFound = const [];
+
+  Widget _onairTv(Library lib, EdgeInsets pad) {
+    // Cached by library: 7 needles x ~16k channels re-scanned on
+    // every Live rebuild (guide/favourite/scan ticks) while this
+    // chip was open.
+    if (!identical(_onairLib, lib)) {
+      _onairLib = lib;
+      const names = [
+        'GaanBangla', 'Pabna', 'Mastiii', 'MTunes', 'ChillPill Japan',
+        'editv', 'Phonk Hub'
+      ];
+      final found = <Channel>[];
+      for (final n in names) {
+        final needle = n.toLowerCase();
+        for (final c in lib.channels) {
+          if (_lowerName(c).contains(needle) && !found.contains(c)) {
+            found.add(c);
+            break;
+          }
+        }
+      }
+      _onairFound = found;
+    }
+    final found = _onairFound;
+    return Column(children: [
+      Expanded(child: _list(found, pad)),
+      if (ok18)
+        Padding(
+          padding: EdgeInsets.only(bottom: pad.bottom + 12),
+          child: OutlinedButton(
+            onPressed: () {
+              _loadJavAirLogos();
+              setState(() {
+                javAir = true;
+                onairTv = false;
+              });
+            },
+            child: const Text('JAVair 18+ channels'),
+          ),
+        ),
+    ]);
+  }
+
+  // JAVair MISM/MISM+/GTJ/NEOB (old app virtual channels, exact old
+  // logos from JAVAIR_LOGOS + LIVE badge; only reachable with 18+
+  // ON). Playback queue/resume are written by adult.dart as prefs
+  // javQueue_<id> / javAirResume_<id>; now-playing below is the same
+  // deterministic epoch schedule (javAirNow) the Adult hub shows, so
+  // both surfaces agree. Until a queue exists the tap says so.
+  Widget _javAir(EdgeInsets pad) {
+    final chans = [
+      for (final ch in javAirChannels) (ch.id, ch.name, ch.queueKey),
+    ];
+    return ListView.builder(
+      padding: EdgeInsets.only(bottom: pad.bottom + 12),
+      itemCount: chans.length,
+      itemBuilder: (_, i) {
+        final (id, name, queueKey) = chans[i];
+        final JavAirSlot? slot = JavCatalogue.instance.loaded
+            ? javAirNow(queueKey)
+            : null;
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: _Card(
+            onTap: () async {
+              List<String> urls = [];
+              List<String> names = [];
+              List<String> referers = [];
+              int startSec = 0;
+              try {
+                urls = List<String>.from(
+                    jsonDecode(await getPref('javQueue_$id') ?? '[]'));
+                // Resume pref written by adult.dart JAVair (46): seek
+                // into the live slot, aged by wall-clock since saved,
+                // only while it still names the current slot entry.
+                final dynamic resume =
+                    jsonDecode(await getPref('javAirResume_$id') ?? '{}');
+                if (resume is Map) {
+                  names = (resume['names'] as List<dynamic>? ?? <dynamic>[])
+                      .map((dynamic e) => '$e')
+                      .toList();
+                  referers =
+                      (resume['referers'] as List<dynamic>? ?? <dynamic>[])
+                          .map((dynamic e) => '$e')
+                          .toList();
+                  final int savedAt =
+                      (resume['epochSec'] as num?)?.toInt() ?? 0;
+                  final int age = DateTime.now().toUtc()
+                              .millisecondsSinceEpoch ~/
+                          1000 -
+                      savedAt;
+                  if (slot != null &&
+                      '${resume['code'] ?? ''}' == slot.entry.code &&
+                      age >= 0 &&
+                      age < 3600) {
+                    // clamp(0, negative) throws for a <10s entry.
+                    startSec = slot.offsetSec.clamp(
+                        0,
+                        (slot.entry.durationSec - 10)
+                            .clamp(0, 1 << 30));
+                  }
+                }
+              } catch (_) {}
+              if (!mounted) return;
+              if (!AdultGate.open) return;
+              if (urls.isEmpty) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                    content: Text('$name queue এখনো তৈরি হয়নি')));
+              } else {
+                await play(
+                    urls,
+                    names.length == urls.length
+                        ? names
+                        : [for (final _ in urls) name],
+                    0,
+                    startSec: startSec,
+                    referers: referers.length == urls.length
+                        ? referers
+                        : null);
+              }
+            },
+            child: Row(children: [
+              Stack(children: [
+                _javAirLogo(id),
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                        color: Colors.red,
+                        borderRadius: BorderRadius.circular(4)),
+                    child: const Text('LIVE',
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w900)),
+                  ),
+                ),
+              ]),
+              const SizedBox(width: 12),
+              Expanded(
+                  child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(name,
+                      style: const TextStyle(fontWeight: FontWeight.w700)),
+                  if (slot != null)
+                    Text(
+                        'LIVE ${slot.entry.code} · ${slot.offsetLabel} in'
+                        '${slot.next == null ? '' : ' · next ${slot.next!.code}'}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12)),
+                ],
+              )),
+              const Chip(
+                  label: Text('18+', style: TextStyle(fontSize: 11)),
+                  visualDensity: VisualDensity.compact),
+              const Icon(Icons.play_arrow),
+            ]),
+          ),
+        );
+      },
+    );
+  }
+
+  List<(String, int)>? _catEntries;
+  (Library, bool)? _catEntriesKey;
+
+  Widget _categories(Library lib, EdgeInsets pad) {
+    // Visible count only: the tile showed the full count including
+    // adult channels while the gate was OFF. Cached by library+gate:
+    // counting scanned every channel on every Live rebuild.
+    final key = (lib, ok18);
+    if (_catEntriesKey != key || _catEntries == null) {
+      _catEntriesKey = key;
+      _catEntries = <(String, int)>[
+        for (final e in lib.categories.entries)
+          if (ok18 || e.value.any((c) => !_isAdultChannel(c)))
+            (
+              e.key,
+              ok18
+                  ? e.value.length
+                  : e.value.where((c) => !_isAdultChannel(c)).length
+            )
+      ];
+    }
+    final entries = _catEntries!;
+    return GridView.builder(
         padding: EdgeInsets.only(bottom: pad.bottom + 12),
-        crossAxisCount: 2,
-        childAspectRatio: 1.35,
-        mainAxisSpacing: 10,
-        crossAxisSpacing: 10,
-        children: [
-          for (final e in lib.categories.entries)
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: gridCols(context, target: 175),
+          childAspectRatio: 1.35 / fontGrow(context),
+          mainAxisSpacing: 10,
+          crossAxisSpacing: 10,
+        ),
+        itemCount: entries.length,
+        itemBuilder: (_, i) {
+          final (key, count) = entries[i];
+          return
             _Card(
-              onLongPress: () => _renameCategory(e.key),
+              onLongPress: () => _renameCategory(key),
               onTap: () => setState(() {
-                category = e.key;
+                category = key;
                 showCategories = false;
               }),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(_icons[e.key] ?? Icons.more_horiz),
+                  Icon(_icons[key] ?? Icons.more_horiz),
                   const SizedBox(height: 6),
-                  Text(catName(e.key),
+                  Text(catName(key),
                       maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                           fontSize: 17, fontWeight: FontWeight.w700)),
-                  Text('${e.value.length} channels'),
+                  Text('$count channels',
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
                 ],
               ),
-            ),
-        ],
+            );
+        },
       );
+  }
 
   Widget _list(List<Channel> list, EdgeInsets pad) {
     if (list.isEmpty) return const Center(child: Text('কিছু পাওয়া যায়নি'));
     return GridView.builder(
+      cacheExtent: 600,
       padding: EdgeInsets.only(bottom: pad.bottom + 12),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: grid ? 2 : 1,
-        mainAxisExtent: grid ? 150 : 76,
+        crossAxisCount: grid ? gridCols(context, target: 175) : 1,
+        // 150 at normal font; grows so logo+2-line name+meta fit
+        // at textScale 1.3 instead of clipping inside the card.
+        mainAxisExtent: grid ? 132 + 18 * fontGrow(context) : 76,
         mainAxisSpacing: 10,
         crossAxisSpacing: 10,
       ),
@@ -376,6 +819,10 @@ class _LiveScreenState extends State<LiveScreen> {
       itemBuilder: (_, i) {
         final ch = list[i];
         final fav = favorites.value.contains(ch.url);
+        // Once per card: nowTitle/nextTitle scan the programme list
+        // and were called up to 4x per card build.
+        final now = nowTitle(ch.name);
+        final next = nextTitle(ch.name);
         final star = IconButton(
           tooltip: 'Favorite',
           icon: Icon(fav ? Icons.star : Icons.star_border),
@@ -385,7 +832,8 @@ class _LiveScreenState extends State<LiveScreen> {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontWeight: FontWeight.w700));
-        return _Card(
+        return RepaintBoundary(
+            child: _Card(
           ok: scanStatus.value[ch.url],
           onTap: () => _open(list, i),
           child: grid
@@ -393,8 +841,14 @@ class _LiveScreenState extends State<LiveScreen> {
                   Row(children: [_Logo(ch), const Spacer(), star]),
                   const Spacer(),
                   name,
-                  Text(nowTitle(ch.name) ?? catName(ch.category),
-                      maxLines: 1, overflow: TextOverflow.ellipsis),
+                  Text(
+                      now == null
+                          ? catName(ch.category)
+                          : 'Now: $now'
+                              '${next == null ? '' : ' · Next $next'}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12)),
                 ])
               : Row(children: [
                   _Logo(ch),
@@ -402,14 +856,14 @@ class _LiveScreenState extends State<LiveScreen> {
                   Expanded(child: name),
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 80),
-                    child: Text(nowTitle(ch.name) ?? catName(ch.category),
+                    child: Text(now ?? catName(ch.category),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 12)),
                   ),
                   star,
                 ]),
-        );
+        ));
       },
     );
   }
@@ -450,12 +904,17 @@ class _Logo extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final letter = Center(child: Text(ch.name.characters.first));
+    final letter = Center(
+        child: Text(ch.name.isEmpty ? '?' : ch.name.characters.first));
     return SizedBox(
       width: 46,
       height: 46,
       child: !dataSaver.value && ch.logo.startsWith('http')
           ? Image.network(ch.logo,
+              width: 46,
+              height: 46,
+              fit: BoxFit.contain,
+              gaplessPlayback: true,
               cacheWidth: 140, errorBuilder: (_, __, ___) => letter)
           : letter,
     );

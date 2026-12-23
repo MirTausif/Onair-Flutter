@@ -1,11 +1,484 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'theme.dart';
 
-/// Native YouTube home, search, channel and video pages (YouTube Data API).
-/// Videos play on YouTube's own page.
+/// YouTube without any API key in the app.
+///
+/// Data: Onair Worker first (Invidious-shaped JSON), then public Invidious
+/// instances in turn. Playback extracts a direct muxed stream (Worker
+/// `/yt/stream`, else Invidious `formatStreams`) into the native player:
+/// no ads, no web player bar. Browsing the watch page is only the last
+/// fallback when every extractor fails.
+///
+/// Worker contract (Invidious /api/v1 shape):
+///   GET /yt/trending?region=BD   -> [video, ...]
+///   GET /yt/search?q=..&type=all -> [video|channel, ...]
+///   GET /yt/videos/{id}          -> detail + formatStreams
+///   GET /yt/channels/{id}        -> channel + latestVideos
+///   GET /yt/comments/{id}        -> {comments: [...]}
+///   GET /yt/stream?id={id}       -> {streams:[{url,height,bitrate,label,
+///                                     headers?}], live?:bool}
+/// Full Worker spec (part 55): reports/WORKER-SPECS-C.md. No API key,
+/// cookie or token ever ships in the app; extraction secrets, if any,
+/// live only in Worker secrets. Streams must be muxed (audio+video) or
+/// HLS: adaptive video-only formats are useless to the native player.
+const _ytWorker = 'https://onair-sport-live.tausif01729.workers.dev/yt';
+const _instances = [
+  'https://invidious.nerdvpn.de',
+  'https://invidious.jing.rocks',
+  'https://invidious.privacyredirect.com',
+  'https://invidious.perennialte.ch',
+  'https://yt.artemislena.eu',
+  'https://invidious.flokinet.to',
+];
+
+Future<dynamic> _getJson(String url,
+    {Duration limit = const Duration(seconds: 14)}) async {
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+  try {
+    final req = await client.getUrl(Uri.parse(url)).timeout(limit);
+    req.headers.set('accept', 'application/json');
+    req.headers.set('user-agent', 'Onair/1.0 (Android)');
+    final res = await req.close().timeout(limit);
+    // Status first: reading a slow-drip error body to the end
+    // before admitting failure stalled the fallback race.
+    if (res.statusCode != 200) throw HttpException('${res.statusCode}');
+    // Bounded body: a hostile/huge reply must not OOM the screen.
+    final buf = StringBuffer();
+    var bytes = 0;
+    final watch = Stopwatch()..start();
+    await for (final chunk
+        in res.transform(utf8.decoder).timeout(limit)) {
+      bytes += utf8.encode(chunk).length; // bytes, not UTF-16 units
+      if (bytes > 4 * 1024 * 1024) throw const HttpException('too large');
+      // Idle timeout alone let a slow-drip body run forever.
+      if (watch.elapsed > limit * 2) {
+        throw const HttpException('too slow');
+      }
+      buf.write(chunk);
+    }
+    return jsonDecode(buf.toString());
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// First success wins; only fails when every source failed. The old
+/// sequential walk could take 7 x 14 s before admitting defeat.
+Future<dynamic> _firstOk(List<Future<dynamic>> tries,
+    {bool Function(dynamic)? accept}) {
+  final done = Completer<dynamic>();
+  var left = tries.length;
+  Object? last;
+  void fail(Object e) {
+    last = e;
+    if (--left == 0 && !done.isCompleted) {
+      done.completeError(last ?? const HttpException('no source'));
+    }
+  }
+
+  if (tries.isEmpty) {
+    return Future<dynamic>.error(const HttpException('no source'));
+  }
+  for (final t in tries) {
+    t.then((v) {
+      // A fast but useless reply (200 with no streams) must not beat
+      // a slower instance that actually has the video.
+      bool ok;
+      try {
+        ok = accept == null || accept(v);
+      } catch (e) {
+        fail(e);
+        return;
+      }
+      if (!ok) {
+        fail(const HttpException('empty reply'));
+      } else if (!done.isCompleted) {
+        done.complete(v);
+      }
+    }, onError: fail);
+  }
+  return done.future;
+}
+
+bool _ytShapeOk(dynamic j, bool wantList, bool allowEmpty) {
+  if (wantList) {
+    // An empty trending list is a broken Worker, not a result:
+    // accepting it blanked Home instead of racing the instances.
+    // Search may legitimately find nothing (allowEmpty).
+    return j is List && (allowEmpty || j.any((e) => e is Map));
+  }
+  // A 200 error object ({error:...}) is a failure, not an empty
+  // detail/comments screen.
+  return j is Map && j.isNotEmpty && j['error'] == null;
+}
+
+Future<dynamic> _yt(String path,
+    {bool wantList = false, bool allowEmpty = false}) async {
+  // Worker first (fast, ours), but never let a hung Worker stall the
+  // screen: after 6 s the public instances race in parallel. A 200
+  // with the wrong shape (error object) is a failure, not an empty
+  // screen: fall through to the instances.
+  try {
+    final j = await _getJson('$_ytWorker$path',
+        limit: const Duration(seconds: 6));
+    if (_ytShapeOk(j, wantList, allowEmpty)) return j;
+    throw const HttpException('bad shape');
+  } catch (_) {
+    return _firstOk(
+      [
+        for (final i in _instances)
+          _getJson('$i/api/v1$path', limit: const Duration(seconds: 10))
+      ],
+      accept: (v) => _ytShapeOk(v, wantList, allowEmpty),
+    );
+  }
+}
+
+String _s(dynamic v) => v == null ? '' : '$v';
+// A huge/NaN num from a broken instance must not reach toInt()/sort.
+int _n(dynamic v) => v is num
+    ? (v.isFinite ? v.clamp(-9007199254740991, 9007199254740991).toInt() : 0)
+    : int.tryParse(_s(v)) ?? 0;
+
+String _count(int n) {
+  if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1)}M';
+  if (n >= 1000) return '${(n / 1000).toStringAsFixed(1)}K';
+  return '$n';
+}
+
+String _ago(int published) {
+  // A corrupt/huge published (ms/µs from another shape) overflowed
+  // DateTime's range and threw in build; only sane epoch seconds.
+  if (published <= 0 || published > 4102444800) return '';
+  final d = DateTime.now()
+      .difference(DateTime.fromMillisecondsSinceEpoch(published * 1000));
+  if (d.inDays >= 365) return '${d.inDays ~/ 365}y ago';
+  if (d.inDays >= 30) return '${d.inDays ~/ 30}mo ago';
+  if (d.inDays >= 1) return '${d.inDays}d ago';
+  if (d.inHours >= 1) return '${d.inHours}h ago';
+  if (d.inMinutes >= 1) return '${d.inMinutes}m ago';
+  return 'now';
+}
+
+String _dur(int sec) {
+  if (sec <= 0) return '';
+  final h = sec ~/ 3600, m = (sec % 3600) ~/ 60, s = sec % 60;
+  final mm = h > 0 ? '$m'.padLeft(2, '0') : '$m';
+  return '${h > 0 ? '$h:' : ''}$mm:${'$s'.padLeft(2, '0')}';
+}
+
+String _abs(String u) => u.startsWith('//') ? 'https:$u' : u;
+
+String _thumb(Map v, {bool big = false}) {
+  final list = v['videoThumbnails'];
+  if (list is List && list.isNotEmpty) {
+    for (final want in big ? ['maxres', 'high', 'medium'] : ['medium', 'high']) {
+      for (final t in list) {
+        if (t is Map && t['quality'] == want && _s(t['url']).isNotEmpty) {
+          return _abs(_s(t['url']));
+        }
+      }
+    }
+    // First entry with a real URL, not just the first entry: an
+    // empty-url head hid the ytimg fallback and blanked the card.
+    for (final t in list) {
+      if (t is Map && _s(t['url']).isNotEmpty) return _abs(_s(t['url']));
+    }
+  }
+  final id = _s(v['videoId']);
+  return id.isEmpty ? '' : 'https://i.ytimg.com/vi/$id/hqdefault.jpg';
+}
+
+String _avatar(Map v) {
+  final list = v['authorThumbnails'];
+  if (list is List && list.isNotEmpty) {
+    // Largest is last, but an empty-url tail blanked the avatar
+    // while earlier sizes were fine.
+    for (final t in list.reversed) {
+      if (t is Map && _s(t['url']).isNotEmpty) return _abs(_s(t['url']));
+    }
+  }
+  return '';
+}
+
+bool _isShort(Map v) {
+  final len = _n(v['lengthSeconds']);
+  return len > 0 && len <= 60;
+}
+
+String? _videoIdOf(String text) {
+  final m = RegExp(
+          r'(?:v=|youtu\.be/|shorts/|live/|embed/|/v/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])')
+      .firstMatch(text);
+  if (m != null) return m[1];
+  if (RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(text)) return text;
+  return null;
+}
+
+/// One playable ad-free stream. [headers] (when the Worker supplies
+/// them) are forwarded to the native player for referer/UA-gated URLs.
+bool _cleanStreamUrl(String u) {
+  if (!u.startsWith('https://') || u.contains(RegExp(r'[\s\x00-\x1f\x7f]'))) {
+    return false;
+  }
+  final uri = Uri.tryParse(u);
+  return uri != null && uri.host.isNotEmpty && uri.userInfo.isEmpty;
+}
+
+String _cleanHeader(String v) => String.fromCharCodes(
+    v.replaceAll(RegExp(r'[\r\n\x00-\x1f\x7f]'), ' ').trim().runes.take(512));
+
+class YtStream {
+  const YtStream(this.url, this.label, [this.headers]);
+  final String url;
+  final String label;
+  final Map<String, String>? headers;
+}
+
+/// Direct ad-free streams, best first: Worker extractor, then Invidious
+/// muxed formats (video+audio in one file, which the native player
+/// needs). 1080p is the primary quality: higher is kept in the list
+/// for manual choice but never auto-picked over 1080p.
+// Short-lived stream cache (55): reopening the same video (or
+// back from comments) re-ran Worker+Invidious extraction and Watch
+// waited again. URLs expire, so 10 minutes max, 12 videos.
+final Map<String, (DateTime, List<YtStream>)> _ytStreamCache = {};
+final Map<String, Future<List<YtStream>>> _ytExtracting = {};
+
+Future<List<YtStream>> extractYouTubeStreams(String id) async {
+  if (!RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(id)) return const [];
+  final hit = _ytStreamCache[id];
+  if (hit != null &&
+      DateTime.now().difference(hit.$1) < const Duration(minutes: 10)) {
+    return hit.$2;
+  }
+  _ytStreamCache.remove(id); // expired entry must not occupy a slot
+  // Two pages for the same video raced two extractions.
+  final running = _ytExtracting[id];
+  if (running != null) return running;
+  final future = _extractYouTubeStreams(id);
+  _ytExtracting[id] = future;
+  try {
+    final out = await future;
+    if (out.isNotEmpty) {
+      while (_ytStreamCache.length >= 12) {
+        _ytStreamCache.remove(_ytStreamCache.keys.first);
+      }
+      _ytStreamCache[id] = (DateTime.now(), out);
+    }
+    return out;
+  } finally {
+    if (identical(_ytExtracting[id], future)) _ytExtracting.remove(id);
+  }
+}
+
+Future<List<YtStream>> _extractYouTubeStreams(String id) async {
+  List<YtStream> sorted(List<YtStream> list, List<int> heights,
+      [List<int> bitrates = const []]) {
+    // Same height, several containers/bitrates: keep the highest
+    // bitrate, not whichever the instance listed first.
+    if (bitrates.length == list.length) {
+      final order0 = [for (var i = 0; i < list.length; i++) i]
+        ..sort((a, b) => bitrates[b].compareTo(bitrates[a]));
+      list = [for (final i in order0) list[i]];
+      heights = [for (final i in order0) heights[i]];
+    }
+    // One chip per height (instances repeat 720p in several containers).
+    final seenH = <int>{};
+    final keep = <int>[
+      for (var i = 0; i < list.length; i++)
+        if (heights[i] <= 0 || seenH.add(heights[i])) i,
+    ];
+    list = [for (final i in keep) list[i]];
+    heights = [for (final i in keep) heights[i]];
+    final order = [for (var i = 0; i < list.length; i++) i]
+      ..sort((a, b) => heights[b].compareTo(heights[a]));
+    final sortedIdx = order;
+    // Auto-play <=1080p; auto-next then steps DOWN in quality before
+    // ever jumping up to 1440/2160 (data), unknown height last.
+    final primary =
+        sortedIdx.indexWhere((i) => heights[i] > 0 && heights[i] <= 1080);
+    if (primary < 0) return [for (final i in sortedIdx) list[i]];
+    final head = sortedIdx[primary];
+    final rest = [for (final i in sortedIdx) if (i != head) i]
+      ..sort((a, b) {
+        int rank(int h) => h <= 0 ? 2 : (h <= 1080 ? 0 : 1);
+        final r = rank(heights[a]).compareTo(rank(heights[b]));
+        if (r != 0) return r;
+        return rank(heights[a]) == 1
+            ? heights[a].compareTo(heights[b])
+            : heights[b].compareTo(heights[a]);
+      });
+    return [list[head], for (final i in rest) list[i]];
+  }
+
+  try {
+    final j = await _getJson('$_ytWorker/stream?id=$id',
+        limit: const Duration(seconds: 8));
+    if (j is Map) {
+      final streams = <YtStream>[];
+      final heights = <int>[];
+      final bitrates = <int>[];
+      final seenUrls = <String>{};
+      void add(Map st) {
+        if (!_cleanStreamUrl(_s(st['url']))) return;
+        // Audio-only adaptive format: black screen with sound.
+        // Video-only adaptive is the mirror bug: picture, no sound.
+        final mime = _s(st['mimeType'] ?? st['mime']).toLowerCase();
+        final label = _s(st['label']).toLowerCase();
+        if (mime.startsWith('audio/') ||
+            label.contains('audio only') ||
+            label.contains('video only') ||
+            st['hasAudio'] == false ||
+            st['audio'] == false ||
+            st['hasVideo'] == false ||
+            st['video'] == false) {
+          return;
+        }
+        if (!seenUrls.add(_s(st['url']))) return; // duplicate chip
+        var height = _n(st['height']);
+        if (height <= 0) {
+          // Worker may send only label "720p": height 0 sorted last
+          // and 360p could auto-play over it.
+          height = int.tryParse(RegExp(r'(\d{3,4})p')
+                  .firstMatch(_s(st['label']))
+                  ?.group(1) ??
+              '') ??
+              0;
+        }
+        final rawHeaders = st['headers'];
+        streams.add(YtStream(
+          _s(st['url']),
+          _s(st['label']).isNotEmpty
+              ? _s(st['label'])
+              : height > 0
+                  ? '${height}p'
+                  : 'Auto',
+          rawHeaders is Map
+              ? {
+                  // Allowlist + canonical key + clean value: a
+                  // compromised Worker must not inject arbitrary
+                  // headers, duplicates (Referer+referer), or CRLF
+                  // into the player.
+                  for (final e in rawHeaders.entries)
+                    if (const {'referer', 'user-agent', 'origin'}
+                        .contains('${e.key}'.toLowerCase()))
+                      if (_cleanHeader('${e.value}').isNotEmpty)
+                        '${e.key}'.toLowerCase(): _cleanHeader('${e.value}')
+                }
+              : null,
+        ));
+        heights.add(height);
+        bitrates.add(_n(st['bitrate']));
+      }
+
+      if (j['streams'] is List) {
+        for (final st in j['streams'] as List) {
+          if (st is Map) add(st);
+        }
+      } else if (_s(j['url']).startsWith('https://')) {
+        add(j);
+      }
+      if (streams.isNotEmpty) {
+        // Worker live: HLS 'Live' (height 0) is first; sorted()
+        // would bury it last and autoplay the ending muxed snapshot.
+        // Label is not always exactly 'Live' ('Live 720p', HLS mime
+        // with a quality label): an .m3u8 URL is the live route too.
+        final int liveAt = j['live'] == true
+            ? streams.indexWhere((YtStream s) =>
+                s.label.toLowerCase().contains('live') ||
+                s.url.toLowerCase().contains('.m3u8'))
+            : -1;
+        if (liveAt >= 0) {
+          // Live HLS need not be listed first; sorted() would bury
+          // it (height 0) and autoplay the ending muxed snapshot.
+          final List<YtStream> restS = <YtStream>[...streams]
+            ..removeAt(liveAt);
+          final List<int> restH = <int>[...heights]..removeAt(liveAt);
+          final List<int> restB = <int>[...bitrates]..removeAt(liveAt);
+          return [streams[liveAt], ...sorted(restS, restH, restB)];
+        }
+        return sorted(streams, heights, bitrates);
+      }
+    }
+  } catch (_) {}
+  try {
+    final j = await _firstOk(
+      [
+        for (final base in _instances)
+          _getJson('$base/api/v1/videos/$id',
+              limit: const Duration(seconds: 10))
+      ],
+      accept: (v) =>
+          v is Map &&
+          ((v['formatStreams'] is List &&
+                  (v['formatStreams'] as List).isNotEmpty) ||
+              _cleanStreamUrl(_s(v['hlsUrl']))),
+    );
+    if (j is Map) {
+      final streams = <YtStream>[];
+      final heights = <int>[];
+      final bitrates = <int>[];
+      final formats = j['formatStreams'];
+      if (formats is List) {
+        final Set<String> seenUrls = <String>{};
+        for (final f in formats) {
+          if (f is! Map || !_cleanStreamUrl(_s(f['url']))) continue;
+          // Some instances list adaptive audio/video-only rows here
+          // too: black screen or silent picture, same as Worker side.
+          final mime = _s(f['type'] ?? f['mimeType']).toLowerCase();
+          if (mime.startsWith('audio/') ||
+              _s(f['qualityLabel']).toLowerCase().contains('audio only') ||
+              _s(f['qualityLabel']).toLowerCase().contains('video only')) {
+            continue;
+          }
+          // Duplicate URL at unknown height survived the height
+          // dedupe as several identical 'Auto' chips.
+          if (!seenUrls.add(_s(f['url']))) continue;
+          // Invidious formatStreams carries resolution ("1280x720") and
+          // qualityLabel ("720p"), not height: reading height alone
+          // left every stream 0 and 360p could auto-play first.
+          // qualityLabel first: portrait Shorts resolution is
+          // 720x1280, and reading the long side as height ranked a
+          // 720p short above 1080p landscape qualities.
+          var height = _n(f['height']);
+          if (height <= 0) {
+            final q = RegExp(r'(\d{3,4})p').firstMatch(_s(f['qualityLabel']));
+            height = int.tryParse(q?.group(1) ?? '') ?? 0;
+          }
+          if (height <= 0) {
+            final res = RegExp(r'x(\d{3,4})').firstMatch(_s(f['resolution']));
+            height = int.tryParse(res?.group(1) ?? '') ?? 0;
+          }
+          streams.add(YtStream(
+              _s(f['url']),
+              _s(f['qualityLabel']).isNotEmpty
+                  ? _s(f['qualityLabel'])
+                  : height > 0
+                      ? '${height}p'
+                      : 'Auto'));
+          heights.add(height);
+          bitrates.add(_n(f['bitrate']));
+        }
+      }
+      final hls = _s(j['hlsUrl']);
+      // Live: formatStreams is a low muxed snapshot that ends;
+      // HLS is the actual live ad-free route.
+      final live = j['liveNow'] == true || j['isLive'] == true;
+      if (live && _cleanStreamUrl(hls)) {
+        return [YtStream(hls, 'Live'), ...sorted(streams, heights, bitrates)];
+      }
+      if (streams.isNotEmpty) return sorted(streams, heights, bitrates);
+      if (_cleanStreamUrl(hls)) return [YtStream(hls, 'Live')];
+    }
+  } catch (_) {}
+  return const [];
+}
+
 class YouTubeScreen extends StatefulWidget {
   const YouTubeScreen({super.key, this.channelId, this.title = 'YouTube'});
   final String? channelId;
@@ -15,12 +488,20 @@ class YouTubeScreen extends StatefulWidget {
 }
 
 class _YouTubeState extends State<YouTubeScreen> {
-  final keyBox = TextEditingController();
-  String key = '', find = '';
+  // Screenshot 5: chips Home/Subs/Music/Live/More, then
+  // All/Music/Gaming/Live/Shorts; bottom bar Home/Shorts/+/Subs/You.
+  String tab = 'Home';
+  String chip = 'All';
+  String find = '';
   List<Map> videos = [];
+  List<Map> channels = [];
   List<Map<String, dynamic>> subs = [];
-  bool loading = true;
-  String? error;
+  Map? channelInfo;
+  bool loading = true, failed = false, subscribed = false;
+  int request = 0;
+  final searchBox = TextEditingController();
+
+  bool get _isChannel => widget.channelId != null;
 
   @override
   void initState() {
@@ -30,187 +511,918 @@ class _YouTubeState extends State<YouTubeScreen> {
 
   @override
   void dispose() {
-    keyBox.dispose();
+    searchBox.dispose();
     super.dispose();
   }
 
+  Future<void>? _subsLoading;
+
+  Future<void> _loadSubs() {
+    return _subsLoading ??= () async {
+      try {
+        final dynamic decoded = jsonDecode(await getPref('ytSubs') ?? '[]');
+        if (decoded is List) {
+          // Filter, don't cast: one non-Map entry threw, subs read
+          // as empty, and the next toggle clobbered the pref.
+          subs = [
+            for (final e in decoded)
+              if (e is Map) Map<String, dynamic>.from(e)
+          ];
+        }
+      } catch (_) {}
+      subscribed = subs.any((s) => s['id'] == widget.channelId);
+    }();
+  }
+
   Future<void> _start() async {
-    key = await getPref('ytKey') ?? '';
-    try {
-      subs = List<Map<String, dynamic>>.from(
-          jsonDecode(await getPref('ytSubs') ?? '[]'));
-    } catch (_) {}
+    await _loadSubs();
     await _load();
+  }
+
+  String get _query {
+    if (find.isNotEmpty) return find;
+    if (tab == 'Music') return 'music';
+    if (tab == 'Live') return 'live';
+    if (tab == 'Shorts') return '#shorts';
+    if (tab == 'More') return 'trending';
+    if (chip == 'Music') return 'music';
+    if (chip == 'Gaming') return 'gaming';
+    if (chip == 'Live') return 'live stream';
+    if (chip == 'Shorts') return '#shorts';
+    return '';
   }
 
   Future<void> _load() async {
-    if (!mounted) return;
-    setState(() {
-      loading = key.isNotEmpty;
-      error = null;
-    });
-    if (key.isEmpty) return;
-    final search = find.isNotEmpty || widget.channelId != null;
-    final uri = Uri.https(
-        'www.googleapis.com', '/youtube/v3/${search ? 'search' : 'videos'}', {
-      'key': key,
-      'part': 'snippet',
-      'maxResults': '25',
-      if (search) 'type': 'video' else ...{'chart': 'mostPopular', 'regionCode': 'BD'},
-      if (find.isNotEmpty) 'q': find,
-      if (widget.channelId != null) 'channelId': widget.channelId!,
-      if (widget.channelId != null && find.isEmpty) 'order': 'date',
-    });
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
-    try {
-      final res = await (await client.getUrl(uri)).close();
-      final json = jsonDecode(await res.transform(utf8.decoder).join()) as Map;
-      if (res.statusCode != 200) throw HttpException('${res.statusCode}');
-      videos = (json['items'] as List).cast<Map>();
-    } catch (_) {
-      error = 'আনা গেল না। Internet, API key বা আজকের limit দেখুন।';
-    } finally {
-      client.close();
+    final mine = ++request;
+    if (mounted) {
+      setState(() {
+        loading = true;
+        failed = false;
+      });
     }
-    if (mounted) setState(() => loading = false);
+    try {
+      var vids = <Map>[];
+      var chans = <Map>[];
+      if (_isChannel) {
+        final j = await _yt('/channels/${Uri.encodeComponent(widget.channelId!)}');
+        if (j is Map) {
+          channelInfo = j;
+          final latest = j['latestVideos'];
+          if (latest is List) {
+            vids = [for (final v in latest) if (v is Map) v];
+          }
+        }
+        if (find.isNotEmpty) {
+          vids = [
+            for (final v in vids)
+              if (_s(v['title']).toLowerCase().contains(find.toLowerCase())) v
+          ];
+        }
+      } else if (tab == 'Subs') {
+        // Batched 4 at a time: 12 parallel _yt calls each fall back
+        // to racing 6 Invidious instances — up to 72 requests at
+        // once when the Worker is down.
+        final pages = <dynamic>[];
+        final subList = subs.take(12).toList();
+        for (var i = 0; i < subList.length; i += 4) {
+          if (mine != request) return;
+          pages.addAll(await Future.wait([
+            for (final s in subList.skip(i).take(4))
+              _yt('/channels/${Uri.encodeComponent(_s(s['id']))}')
+                  .then<dynamic>((j) => j, onError: (_) => null)
+          ]));
+        }
+        if (mine != request) return;
+        final all = <Map>[];
+        for (final j in pages) {
+          final latest = j is Map ? j['latestVideos'] : null;
+          if (latest is List) {
+            all.addAll([for (final v in latest.take(6)) if (v is Map) v]);
+          }
+        }
+        all.sort((a, b) => _n(b['published']).compareTo(_n(a['published'])));
+        vids = all;
+      } else if (tab == 'You') {
+        vids = [];
+      } else if (_query.isEmpty) {
+        final j = await _yt('/trending?region=BD', wantList: true);
+        if (j is List) vids = [for (final v in j) if (v is Map) v];
+      } else {
+        final extra = (tab == 'Shorts' || chip == 'Shorts')
+            ? '&duration=short'
+            : (tab == 'Live' || chip == 'Live')
+                ? '&features=live'
+                : '';
+        final j = await _yt(
+            '/search?q=${Uri.encodeQueryComponent(_query)}&type=all$extra',
+            wantList: true, allowEmpty: true);
+        if (j is List) {
+          for (final v in j) {
+            if (v is! Map) continue;
+            if (v['type'] == 'channel') {
+              chans.add(v);
+            } else if (_s(v['videoId']).isNotEmpty) {
+              vids.add(v);
+            }
+          }
+        }
+      }
+      if (!mounted || mine != request) return;
+      // Dedup by id: search/subs repeated the same video, and the
+      // list keys below need unique ids.
+      final seenV = <String>{};
+      vids = [
+        for (final v in vids)
+          if (_s(v['videoId']).isEmpty || seenV.add(_s(v['videoId']))) v
+      ];
+      final seenC = <String>{};
+      chans = [
+        for (final c in chans)
+          if (_s(c['authorId']).isEmpty || seenC.add(_s(c['authorId']))) c
+      ];
+      setState(() {
+        videos = vids;
+        channels = chans;
+        loading = false;
+      });
+    } catch (_) {
+      if (!mounted || mine != request) return;
+      setState(() {
+        loading = false;
+        failed = true;
+      });
+    }
   }
 
-  Future<void> _saveKey() async {
-    key = keyBox.text.trim();
-    await setPref('ytKey', key);
-    await _load();
-  }
-
-  Future<void> _subscribe(String id, String name) async {
+  Future<void> _toggleSub(String id, String name) async {
+    // Toggle before the subs load landed wrote a one-entry pref
+    // over every saved subscription.
+    await _loadSubs();
+    if (!mounted) return;
     setState(() {
       if (subs.any((s) => s['id'] == id)) {
         subs.removeWhere((s) => s['id'] == id);
+        subscribed = false;
       } else {
         subs.add({'id': id, 'name': name});
+        subscribed = true;
       }
     });
     await setPref('ytSubs', jsonEncode(subs));
   }
 
-  Future<void> _channel(String id, String name) async {
-    await Navigator.push(
+  void _openChannel(String id, String name) {
+    if (id.isEmpty) return;
+    pushOnce(
         context,
         MaterialPageRoute(
             builder: (_) => YouTubeScreen(channelId: id, title: name)));
-    try {
-      subs = List<Map<String, dynamic>>.from(
-          jsonDecode(await getPref('ytSubs') ?? '[]'));
-    } catch (_) {}
-    if (mounted) setState(() {});
   }
 
-  String _id(Map v) =>
-      v['id'] is String ? v['id'] as String : '${(v['id'] as Map)['videoId']}';
+  void _openVideo(Map v) {
+    if (_s(v['videoId']).isEmpty) return;
+    pushOnce(
+        context,
+        MaterialPageRoute(
+            builder: (_) => _VideoPage(video: v, shorts: _isShort(v))));
+  }
 
-  Widget _thumb(Map s) => ClipRRect(
-        borderRadius: BorderRadius.circular(14),
-        child: AspectRatio(
-          aspectRatio: 16 / 9,
-          child: Image.network('${s['thumbnails']?['medium']?['url']}',
+  Future<void> _pasteLink() async {
+    var text = '';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('Play YouTube link'),
+        content: TextField(
+          autofocus: true,
+          keyboardType: TextInputType.url,
+          style: TextStyle(color: Theme.of(d).colorScheme.onSurface),
+          onChanged: (v) => text = v,
+          decoration: const InputDecoration(
+              hintText: 'youtube.com/watch?v=… or video id'),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(d, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(d, true),
+              child: const Text('Play')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final id = _videoIdOf(text.trim());
+    if (id == null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Link বোঝা গেল না')));
+      return;
+    }
+    _openVideo({'videoId': id, 'title': 'YouTube'});
+  }
+
+  Widget _picture(String url, int cacheWidth, IconData fallback) =>
+      url.startsWith('http')
+          ? Image.network(url,
               fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) => const Icon(Icons.smart_display)),
+              cacheWidth: cacheWidth,
+              errorBuilder: (_, __, ___) => Center(child: Icon(fallback)))
+          : Center(child: Icon(fallback));
+
+  Widget _avatarCircle(Map v, double radius) {
+    final url = _avatar(v);
+    return CircleAvatar(
+      radius: radius,
+      backgroundImage: url.startsWith('http')
+          ? ResizeImage(NetworkImage(url), width: (radius * 4).round())
+          : null,
+      onBackgroundImageError: url.startsWith('http') ? (_, __) {} : null,
+      child: url.startsWith('http')
+          ? null
+          : const Icon(Icons.person, size: 18),
+    );
+  }
+
+  Widget _videoCard(Map v) {
+    final live = v['liveNow'] == true;
+    final len = _dur(_n(v['lengthSeconds']));
+    final ago = _ago(_n(v['published']));
+    return Padding(
+      key: _s(v['videoId']).isEmpty
+          ? null
+          : ValueKey('v:${_s(v['videoId'])}'),
+      padding: const EdgeInsets.only(bottom: 16),
+      // Bare GestureDetector had no TalkBack button/onTap at all.
+      child: PosterSemantics(
+        label: _s(v['title']).isEmpty ? 'YouTube video' : _s(v['title']),
+        onTap: () => _openVideo(v),
+        excludeChild: false,
+        child: GestureDetector(
+        onTap: () => _openVideo(v),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(14),
+            child: AspectRatio(
+              aspectRatio: 16 / 9,
+              child: Stack(fit: StackFit.expand, children: [
+                _picture(_thumb(v), 640, Icons.smart_display),
+                if (live || len.isNotEmpty)
+                  Positioned(
+                    right: 8,
+                    bottom: 8,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: live ? Colors.red : Colors.black87,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(live ? 'LIVE' : len,
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700)),
+                    ),
+                  ),
+              ]),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Semantics(
+              button: true,
+              label: 'Channel ${_s(v['author'])}',
+              onTap: () =>
+                  _openChannel(_s(v['authorId']), _s(v['author'])),
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () =>
+                    _openChannel(_s(v['authorId']), _s(v['author'])),
+                // 36dp avatar + 6+6 padding = 48dp tap target.
+                child: Padding(
+                    padding: const EdgeInsets.all(6),
+                    child: _avatarCircle(v, 18)),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(_s(v['title']),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w700)),
+                    Text(
+                      '${_s(v['author'])} · ${_count(_n(v['viewCount']))} views'
+                      '${ago.isEmpty ? '' : ' · $ago'}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ]),
+            ),
+          ]),
+        ]),
+        ),
+      ),
+    );
+  }
+
+  Widget _shortCard(Map v) => PosterSemantics(
+        label: _s(v['title']).isEmpty ? 'Short' : _s(v['title']),
+        onTap: () => _openVideo(v),
+        child: GestureDetector(
+        key: _s(v['videoId']).isEmpty
+            ? null
+            : ValueKey('s:${_s(v['videoId'])}'),
+        onTap: () => _openVideo(v),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Expanded(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: SizedBox.expand(
+                  child: _picture(_thumb(v), 360, Icons.play_arrow)),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(_s(v['title']),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style:
+                  const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+          Text('${_count(_n(v['viewCount']))} views',
+              style: const TextStyle(fontSize: 11)),
+        ]),
         ),
       );
 
-  /// The video page.
-  void _open(Map v) {
-    final s = v['snippet'] as Map;
-    final channel = '${s['channelId']}', name = '${s['channelTitle']}';
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (sheet) => ListView(padding: const EdgeInsets.all(14), children: [
-        _thumb(s),
-        const SizedBox(height: 10),
-        Text('${s['title']}',
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
-        const SizedBox(height: 10),
-        FilledButton(
-            onPressed: () => browse('https://m.youtube.com/watch?v=${_id(v)}'),
-            child: const Text('▶ Watch')),
-        ListTile(
-          title: Text(name),
-          onTap: () {
-            Navigator.pop(sheet);
-            _channel(channel, name);
+  Widget _channelRow(Map c) => ListTile(
+        key: _s(c['authorId']).isEmpty
+            ? null
+            : ValueKey('c:${_s(c['authorId'])}'),
+        contentPadding: EdgeInsets.zero,
+        leading: _avatarCircle(c, 24),
+        title: Text(_s(c['author']),
+            style: const TextStyle(fontWeight: FontWeight.w700)),
+        subtitle: Text(
+            '${_count(_n(c['subCount']))} subscribers · ${_count(_n(c['videoCount']))} videos'),
+        onTap: () => _openChannel(_s(c['authorId']), _s(c['author'])),
+      );
+
+  Widget _chips(
+          List<String> names, String selected, void Function(String) pick) =>
+      SizedBox(
+        height: 40 * fontGrow(context),
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          itemCount: names.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 8),
+          itemBuilder: (_, i) => ChoiceChip(
+            label: Text(names[i]),
+            selected: selected == names[i],
+            onSelected: (_) => pick(names[i]),
+          ),
+        ),
+      );
+
+  void _resetFind() {
+    find = '';
+    searchBox.clear();
+  }
+
+  Widget _header() {
+    final pad = MediaQuery.paddingOf(context);
+    return Padding(
+      padding: EdgeInsets.fromLTRB(14, pad.top + 10, 14, 0),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          if (_isChannel)
+            IconButton(
+              icon: const Icon(Icons.arrow_back),
+              onPressed: () => Navigator.pop(context),
+            ),
+          const Icon(Icons.smart_display, color: Colors.red, size: 28),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(widget.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 20, fontWeight: FontWeight.w800)),
+          ),
+          IconButton(
+            tooltip: 'Open in browser',
+            icon: const Icon(Icons.open_in_browser),
+            onPressed: () => browse(_isChannel
+                ? 'https://m.youtube.com/channel/${Uri.encodeComponent(widget.channelId!)}'
+                : 'https://m.youtube.com'),
+          ),
+        ]),
+        TextField(
+          controller: searchBox,
+          textInputAction: TextInputAction.search,
+          decoration: const InputDecoration(
+            hintText: 'Search YouTube',
+            prefixIcon: Icon(Icons.search),
+            isDense: true,
+          ),
+          onSubmitted: (v) {
+            find = v.trim();
+            if (find.isNotEmpty && (tab == 'Subs' || tab == 'You')) {
+              tab = 'Home';
+              chip = 'All';
+            }
+            _load();
           },
         ),
-        Text('${s['description']}'),
+        const SizedBox(height: 8),
+        if (!_isChannel) ...[
+          _chips(const ['Home', 'Subs', 'Music', 'Live', 'More'], tab, (t) {
+            setState(() {
+              tab = t;
+              _resetFind();
+            });
+            _load();
+          }),
+          _chips(const ['All', 'Music', 'Gaming', 'Live', 'Shorts'], chip,
+              (c) {
+            setState(() {
+              chip = c;
+              tab = 'Home';
+              _resetFind();
+            });
+            _load();
+          }),
+        ] else if (channelInfo != null) ...[
+          Row(children: [
+            _avatarCircle(channelInfo!, 26),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(_s(channelInfo!['author']),
+                        style: const TextStyle(
+                            fontSize: 17, fontWeight: FontWeight.w800)),
+                    Text('${_count(_n(channelInfo!['subCount']))} subscribers',
+                        style: const TextStyle(fontSize: 12)),
+                  ]),
+            ),
+            FilledButton(
+              onPressed: () => _toggleSub(widget.channelId!, widget.title),
+              child: Text(subscribed ? 'Subscribed' : 'Subscribe'),
+            ),
+          ]),
+          if (_s(channelInfo!['description']).isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(_s(channelInfo!['description']),
+                  maxLines: 2, overflow: TextOverflow.ellipsis),
+            ),
+        ],
+        const SizedBox(height: 6),
       ]),
     );
   }
 
-  @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: Text(widget.title)),
-        body: ListView(padding: const EdgeInsets.all(14), children: [
-          TextField(
-            textInputAction: TextInputAction.search,
-            decoration: const InputDecoration(
-                hintText: 'Search YouTube', prefixIcon: Icon(Icons.search)),
-            onSubmitted: (v) {
-              find = v.trim();
-              _load();
-            },
-          ),
-          const SizedBox(height: 8),
-          if (widget.channelId == null)
-            Wrap(spacing: 8, children: [
-              for (final s in subs)
-                ActionChip(
-                    label: Text('${s['name']}'),
-                    onPressed: () => _channel('${s['id']}', '${s['name']}')),
-            ])
-          else
-            FilledButton(
-                onPressed: () => _subscribe(widget.channelId!, widget.title),
-                child: Text(subs.any((s) => s['id'] == widget.channelId)
-                    ? 'Subscribed'
-                    : 'Subscribe')),
-          if (key.isEmpty && !loading) ...[
-            const Text('YouTube Data API key দিন (একবারই লাগবে)'),
-            TextField(controller: keyBox, obscureText: true),
-            FilledButton(onPressed: _saveKey, child: const Text('Save')),
-          ],
-          if (loading) const Center(child: CircularProgressIndicator()),
-          if (error != null) ...[
-            Text(error!),
-            TextButton(
-                onPressed: () {
-                  setState(() {
-                    key = '';
-                    error = null;
-                  });
-                },
-                child: const Text('API key বদলান')),
-          ],
-          if (!loading && error == null)
-            for (final v in videos)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 12),
-                child: Glass(
-                  radius: 22,
-                  padding: const EdgeInsets.all(10),
-                  onTap: () => _open(v),
-                  child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        _thumb(v['snippet'] as Map),
-                        Text('${v['snippet']['title']}',
-                            maxLines: 2,
-                            style:
-                                const TextStyle(fontWeight: FontWeight.w700)),
-                        Text('${v['snippet']['channelTitle']}',
-                            style: const TextStyle(fontSize: 12)),
-                      ]),
-                ),
-              ),
+  Widget _centered(Widget child) => LayoutBuilder(
+        builder: (_, box) => SingleChildScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          child: SizedBox(
+              height: box.maxHeight, child: Center(child: child)),
+        ),
+      );
+
+  Widget _body() {
+    if (loading) return const Center(child: CircularProgressIndicator());
+    if (failed) {
+      return _centered(
+        Column(mainAxisSize: MainAxisSize.min, children: [
+          const Text('YouTube আনা গেল না।'),
+          TextButton(onPressed: _load, child: const Text('আবার চেষ্টা করুন')),
+          TextButton(
+              onPressed: () => browse('https://m.youtube.com'),
+              child: const Text('Browser-এ খুলুন')),
         ]),
       );
+    }
+    if (!_isChannel && tab == 'You') {
+      return ListView.builder(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(14),
+        itemCount: subs.length + 1,
+        itemBuilder: (_, i) {
+          if (i == 0) {
+            return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Subscriptions',
+                      style:
+                          TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                  if (subs.isEmpty)
+                    const Text('এখনো কোনো channel subscribe করা হয়নি'),
+                ]);
+          }
+          final s = subs[i - 1];
+          return ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const CircleAvatar(child: Icon(Icons.person)),
+            title: Text(_s(s['name'])),
+            trailing: IconButton(
+              icon: const Icon(Icons.close),
+              onPressed: () => _toggleSub(_s(s['id']), _s(s['name'])),
+            ),
+            onTap: () => _openChannel(_s(s['id']), _s(s['name'])),
+          );
+        },
+      );
+    }
+    if (!_isChannel && tab == 'Subs' && subs.isEmpty) {
+      return _centered(const Text('আগে কোনো channel subscribe করুন'));
+    }
+    if (videos.isEmpty && channels.isEmpty) {
+      // Dead-end text before: only pull-to-refresh (undiscoverable
+      // on an empty page) could retry a failed/empty load.
+      return _centered(Column(mainAxisSize: MainAxisSize.min, children: [
+        const Text('কিছু পাওয়া যায়নি'),
+        TextButton(onPressed: _load, child: const Text('আবার চেষ্টা করুন')),
+      ]));
+    }
+    if ((tab == 'Shorts' || chip == 'Shorts') && channels.isEmpty) {
+      return GridView.builder(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(14, 4, 14, 16),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: gridCols(context, target: 115),
+          mainAxisSpacing: 10,
+          crossAxisSpacing: 8,
+          childAspectRatio: 0.52,
+        ),
+        itemCount: videos.length,
+        itemBuilder: (_, i) => _shortCard(videos[i]),
+      );
+    }
+    return ListView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(14, 4, 14, 16),
+      itemCount: channels.length + videos.length,
+      itemBuilder: (_, i) => i < channels.length
+          ? _channelRow(channels[i])
+          : _videoCard(videos[i - channels.length]),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Shelf filter ran on every build even on tabs/chips/search
+    // where the shelf can never show; only compute when eligible.
+    final shelfEligible = !_isChannel &&
+        tab == 'Home' &&
+        chip == 'All' &&
+        find.isEmpty &&
+        !loading;
+    final shelf = shelfEligible
+        ? [
+            for (final v in videos)
+              if (_isShort(v)) v
+          ]
+        : const <Map>[];
+    return Scaffold(
+      body: Column(children: [
+        _header(),
+        if (shelfEligible && shelf.isNotEmpty)
+          SizedBox(
+            height: 190 + 20 * (fontGrow(context) - 1),
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              itemCount: shelf.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 8),
+              itemBuilder: (_, i) =>
+                  SizedBox(width: 104, child: _shortCard(shelf[i])),
+            ),
+          ),
+        Expanded(child: RefreshIndicator(onRefresh: _load, child: _body())),
+      ]),
+      bottomNavigationBar: _isChannel
+          ? null
+          : NavigationBar(
+              selectedIndex:
+                  tab == 'Shorts' ? 1 : tab == 'Subs' ? 3 : tab == 'You' ? 4 : 0,
+              onDestinationSelected: (i) {
+                if (i == 2) {
+                  _pasteLink();
+                  return;
+                }
+                setState(() {
+                  tab = const ['Home', 'Shorts', '', 'Subs', 'You'][i];
+                  chip = 'All';
+                  _resetFind();
+                });
+                _load();
+              },
+              destinations: const [
+                NavigationDestination(icon: Icon(Icons.home), label: 'Home'),
+                NavigationDestination(
+                    icon: Icon(Icons.play_circle_outline), label: 'Shorts'),
+                NavigationDestination(
+                    icon: Icon(Icons.add_circle_outline), label: ''),
+                NavigationDestination(
+                    icon: Icon(Icons.subscriptions_outlined), label: 'Subs'),
+                NavigationDestination(
+                    icon: Icon(Icons.person_outline), label: 'You'),
+              ],
+            ),
+    );
+  }
+}
+
+class _VideoPage extends StatefulWidget {
+  const _VideoPage({required this.video, this.shorts = false});
+  final Map video;
+  final bool shorts;
+  @override
+  State<_VideoPage> createState() => _VideoPageState();
+}
+
+class _VideoPageState extends State<_VideoPage> {
+  Map? detail;
+  List<Map> comments = [], related = [];
+  List<YtStream> streams = [];
+  bool loading = true, playing = false, commentsFailed = false;
+  // Extraction starts with the page, so Watch is instant when tapped
+  // instead of beginning the extractor race at tap time.
+  late final Future<List<YtStream>> _extracting;
+
+  String get _id => _s(widget.video['videoId']);
+
+  @override
+  void initState() {
+    super.initState();
+    _extracting = extractYouTubeStreams(_id);
+    _extracting.then((list) {
+      if (mounted) setState(() => streams = list);
+    });
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final j = await _yt('/videos/${Uri.encodeComponent(_id)}');
+      if (j is Map && mounted) {
+        setState(() {
+          detail = j;
+          final rec = j['recommendedVideos'];
+          if (rec is List) {
+            related = [for (final v in rec) if (v is Map) v];
+          }
+        });
+      }
+    } catch (_) {}
+    if (mounted) setState(() => loading = false);
+    try {
+      final j = await _yt('/comments/${Uri.encodeComponent(_id)}');
+      final list = j is Map ? j['comments'] : null;
+      if (list is List && mounted) {
+        setState(() => comments = [for (final c in list) if (c is Map) c]);
+      }
+    } catch (_) {
+      if (mounted) setState(() => commentsFailed = true);
+    }
+  }
+
+  Future<void> _play([YtStream? chosen]) async {
+    if (playing) return;
+    setState(() => playing = true);
+    try {
+      final list = streams.isNotEmpty ? streams : await _extracting;
+      if (!mounted) return;
+      final stream = chosen ?? (list.isEmpty ? null : list.first);
+      if (stream != null) {
+      // Whole quality list as the player queue: a dead/expired URL
+      // auto-nexts to the next quality instead of failing the tap.
+      final idx = list.indexOf(stream);
+      await play(
+          [for (final s in list) s.url],
+          [
+            for (final s in list)
+              '${_s((detail ?? widget.video)['title'])} · ${s.label}'
+          ],
+          idx < 0 ? 0 : idx,
+          headers: stream.headers,
+          // Auto-next to another quality kept only the chosen
+          // stream's referer; each queue entry carries its own.
+          referers: [
+            for (final s in list)
+              s.headers?.entries
+                      .where((e) => e.key.toLowerCase() == 'referer')
+                      .map((e) => e.value)
+                      .firstOrNull ??
+                  ''
+          ]);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Direct stream পাওয়া গেল না, browser-এ খুলছি')));
+        await browse(
+            'https://m.youtube.com/watch?v=${Uri.encodeQueryComponent(_id)}');
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Stream চালু করা গেল না, আবার চেষ্টা করুন')));
+      }
+    } finally {
+      if (mounted) setState(() => playing = false);
+    }
+  }
+
+  Widget _head(Map v) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          PosterSemantics(
+            label: 'Play ${_s(v['title'])}',
+            onTap: () => _play(),
+            child: GestureDetector(
+            onTap: () => _play(),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: AspectRatio(
+                aspectRatio: widget.shorts ? 9 / 16 : 16 / 9,
+                child: Stack(fit: StackFit.expand, children: [
+                  if (_thumb(v, big: true).startsWith('http'))
+                    Image.network(_thumb(v, big: true),
+                        fit: BoxFit.cover,
+                        cacheWidth: 800,
+                        errorBuilder: (_, __, ___) =>
+                            const Icon(Icons.smart_display, size: 48)),
+                  Center(
+                    child: playing
+                        ? const CircularProgressIndicator()
+                        : const Icon(Icons.play_circle_fill,
+                            size: 64, color: Colors.white),
+                  ),
+                ]),
+              ),
+            ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(_s(v['title']),
+              style:
+                  const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+          Text(
+              '${_count(_n(v['viewCount']))} views · ${_ago(_n(v['published']))}'
+              '${_n(v['likeCount']) > 0 ? ' · ${_count(_n(v['likeCount']))} likes' : ''}',
+              style: const TextStyle(fontSize: 12)),
+          const SizedBox(height: 8),
+          FilledButton.icon(
+            onPressed: playing ? null : () => _play(),
+            icon: const Icon(Icons.play_arrow),
+            label: const Text('Watch ad-free'),
+          ),
+          if (streams.length > 1)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Wrap(spacing: 8, children: [
+                for (final st in streams)
+                  ActionChip(
+                    label: Text(st.label),
+                    onPressed: playing ? null : () => _play(st),
+                  ),
+              ]),
+            ),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: CircleAvatar(
+              backgroundImage: _avatar(v).startsWith('http')
+                  ? ResizeImage(NetworkImage(_avatar(v)), width: 96)
+                  : null,
+              onBackgroundImageError:
+                  _avatar(v).startsWith('http') ? (_, __) {} : null,
+              child: _avatar(v).startsWith('http')
+                  ? null
+                  : const Icon(Icons.person),
+            ),
+            title: Text(_s(v['author']),
+                style: const TextStyle(fontWeight: FontWeight.w700)),
+            subtitle: Text('${_count(_n(v['subCount']))} subscribers'),
+            onTap: () {
+              final id = _s(v['authorId']);
+              if (id.isEmpty) return;
+              pushOnce(
+                  context,
+                  MaterialPageRoute(
+                      builder: (_) =>
+                          YouTubeScreen(channelId: id, title: _s(v['author']))));
+            },
+          ),
+          if (_s(v['description']).isNotEmpty)
+            Glass(
+              radius: 16,
+              padding: const EdgeInsets.all(12),
+              child: Text(_s(v['description']),
+                  maxLines: 6, overflow: TextOverflow.ellipsis),
+            ),
+          if (loading) const LinearProgressIndicator(),
+          if (related.isNotEmpty)
+            const Padding(
+              padding: EdgeInsets.only(top: 14, bottom: 6),
+              child: Text('Up next',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+            ),
+        ],
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final v = detail ?? widget.video;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.shorts ? 'Shorts' : 'YouTube'),
+        actions: [
+          IconButton(
+            tooltip: 'Open in browser',
+            icon: const Icon(Icons.open_in_browser),
+            onPressed: () => browse('https://m.youtube.com/watch?v=${Uri.encodeQueryComponent(_id)}'),
+          ),
+        ],
+      ),
+      body: ListView.builder(
+        padding: const EdgeInsets.all(14),
+        itemCount: 1 + related.length + 1 + comments.length,
+        itemBuilder: (context, i) {
+          if (i == 0) return _head(v);
+          if (i <= related.length) {
+            final r = related[i - 1];
+            return ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: SizedBox(
+                  width: 120,
+                  height: 68,
+                  child: _thumb(r).startsWith('http')
+                      ? Image.network(_thumb(r),
+                          fit: BoxFit.cover,
+                          cacheWidth: 320,
+                          errorBuilder: (_, __, ___) =>
+                              const Icon(Icons.smart_display))
+                      : const Icon(Icons.smart_display),
+                ),
+              ),
+              title: Text(_s(r['title']),
+                  maxLines: 2, overflow: TextOverflow.ellipsis),
+              subtitle: Text(
+                  '${_s(r['author'])} · ${_count(_n(r['viewCount']))} views',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis),
+              onTap: () => pushOnce(
+                  context,
+                  MaterialPageRoute(
+                      builder: (_) =>
+                          _VideoPage(video: r, shorts: _isShort(r)))),
+            );
+          }
+          if (i == related.length + 1) {
+            return Padding(
+              padding: const EdgeInsets.only(top: 14, bottom: 6),
+              child: Text(
+                  commentsFailed
+                      ? 'Comments আনা গেল না'
+                      : 'Comments (${comments.length})',
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.w800)),
+            );
+          }
+          final c = comments[i - related.length - 2];
+          return ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: CircleAvatar(
+              radius: 16,
+              backgroundImage: _avatar(c).startsWith('http')
+                  ? ResizeImage(NetworkImage(_avatar(c)), width: 96)
+                  : null,
+              onBackgroundImageError:
+                  _avatar(c).startsWith('http') ? (_, __) {} : null,
+              child: _avatar(c).startsWith('http')
+                  ? null
+                  : const Icon(Icons.person, size: 16),
+            ),
+            title: Text('${_s(c['author'])} · ${_s(c['publishedText'])}',
+                style:
+                    const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+            subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(_s(c['content'])),
+                  if (_n(c['likeCount']) > 0)
+                    Text('👍 ${_count(_n(c['likeCount']))}',
+                        style: const TextStyle(fontSize: 11)),
+                ]),
+          );
+        },
+      ),
+    );
+  }
 }

@@ -3,8 +3,15 @@ package com.onair.tv
 import android.content.Intent
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.IntentFilter
+import android.graphics.drawable.Icon
+import android.util.Rational
+import kotlin.math.roundToInt
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -35,8 +42,12 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import android.net.Uri
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -53,93 +64,252 @@ class PlayerActivity : Activity() {
     private var heading: TextView? = null
     private var booster: android.media.audiofx.LoudnessEnhancer? = null
     private var stalls = 0 // times this channel stopped to buffer
+    private var failures = 0 // consecutive source failures (auto-next cap)
+    // Delayed auto-next generation: any manual move / retry / item
+    // transition invalidates a pending fallback, so it cannot yank
+    // playback away 700 ms after the user already acted.
+    private var fallbackGen = 0
+    private var fallbackTarget = -1 // item the pending fallback seeks to
     private var wasReady = false
     private val sleeper = Handler(Looper.getMainLooper())
     private val sleep = Runnable { panel?.dismiss(); finish() }
     private var panel: android.app.Dialog? = null
     private val subs = ExternalSubs(this, { player }, { playerView })
     private var errorBox: android.widget.LinearLayout? = null
+    private var shortsMode = false
+    private var resumeAfterPick = false
     private var errorText: TextView? = null
+    private var pipReceiver: BroadcastReceiver? = null
+    // SHA-256 of the queue urls: identifies the queue a saved
+    // index/position belongs to without storing the urls themselves.
+    private var queueKey = ""
+
+    // SharedPreferences getters ClassCast on a wrong-typed stored
+    // value (Dart set() writes strings; native restore writes
+    // Int/Long): one bad key crashed onCreate/onStop/remember.
+    private fun prefStr(p: android.content.SharedPreferences, k: String): String? =
+        try { p.getString(k, null) } catch (e: Exception) { null }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Predictive back (API 33+ opt-in / Android 15 target-35
+        // default): onBackPressed is not called there, so a locked
+        // player would finish on back instead of asking to unlock.
+        // Same handler, both paths (see BrowserActivity).
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                android.window.OnBackInvokedCallback { handleBack() })
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= 28) window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
+        // A null/blank element (bridge list with a hole) NPEd the
+        // queue hash / MediaItem build; blank keeps index alignment
+        // and fails as a source, auto-next moves past it.
         val urls = intent.getStringArrayListExtra("urls")
-        val names = intent.getStringArrayListExtra("names")
-        if (urls.isNullOrEmpty() || names == null) {
+            ?.map { it ?: "" }
+        // Names may be shorter than urls (bridge callers): pad, never crash.
+        val rawNames = intent.getStringArrayListExtra("names") ?: arrayListOf()
+        if (urls.isNullOrEmpty()) {
             finish()
             return
         }
+        // Cap names: a huge title was toasted whole on every
+        // transition and stored whole as a Wrapped-stats key.
+        val names = List(urls.size) { (rawNames.getOrNull(it) ?: "").take(300) }
         val settings = getSharedPreferences("onair", Context.MODE_PRIVATE)
-        val agent = settings.getString("userAgent", null)?.takeIf { it.isNotBlank() }
-            ?: "Mozilla/5.0 (Linux; Android 13) Chrome/120 Mobile Safari/537.36"
-        val http = DefaultHttpDataSource.Factory()
-            .setUserAgent(agent)
-            .setAllowCrossProtocolRedirects(true)
-        val p = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http)))
-            .build()
+        queueKey = try {
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest(urls.joinToString("\n").toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) { "" }
+        // Process-death / recreation relaunch (savedInstanceState set):
+        // prefer the saved index+position over the original intent
+        // extras, which still point at where playback first started.
+        // A fresh play tap has no saved state, so intent always wins
+        // there and a stale pref can never hijack a new queue. The
+        // bundle is this activity's own; the pref fallback must match
+        // this exact queue (queueKey) to be trusted.
+        var startIndex = intent.getIntExtra("index", 0).coerceIn(0, urls.size - 1)
+        var startPosMs = intent.getLongExtra("startMs", 0L).coerceAtLeast(0L)
+        // True only when a saved VOD position was applied (not for a
+        // live index-only restore, where startMs is the intent's
+        // live-sync offset and keeps its original handling below).
+        var restoredPos = false
+        if (savedInstanceState != null) {
+            if (savedInstanceState.containsKey("restoreIndex")) {
+                startIndex = savedInstanceState.getInt("restoreIndex")
+                    .coerceIn(0, urls.size - 1)
+                if (savedInstanceState.containsKey("restorePosMs")) {
+                    startPosMs = savedInstanceState.getLong("restorePosMs")
+                        .coerceAtLeast(0L)
+                    restoredPos = true
+                }
+            } else if (queueKey.isNotEmpty() &&
+                prefStr(settings, "playerRestoreKey") == queueKey) {
+                startIndex = (try { settings.getInt("playerRestoreIndex", startIndex) }
+                    catch (e: Exception) { startIndex })
+                    .coerceIn(0, urls.size - 1)
+                val savedPos = try { settings.getLong("playerRestorePosMs", -1L) }
+                    catch (e: Exception) { -1L }
+                if (savedPos >= 0L) { startPosMs = savedPos; restoredPos = true }
+            }
+        }
+        val agent = ScopedHttpDataSourceFactory.cleanHeaderValue(
+            prefStr(settings, "userAgent"))
+            .ifEmpty { "Mozilla/5.0 (Linux; Android 13) Chrome/120 Mobile Safari/537.36" }
+        // Per-play headers (bridge) win over the global Referer
+        // setting. Per-item referers (bridge `referers`, mixed-source
+        // queues) win over the single queue referer and switch on
+        // media-item transition below. All of it goes through the
+        // scoped factory: credentials never leak cross-host on
+        // auto-next (see ScopedHttpDataSourceFactory).
+        val referers = intent.getStringArrayListExtra("referers") ?: arrayListOf()
+        val perItemReferer = referers.any {
+            ScopedHttpDataSourceFactory.cleanReferer(it) != null
+        }
+        val playHeaders = mutableMapOf<String, String>()
+        ScopedHttpDataSourceFactory.cleanReferer(
+            prefStr(settings, "referer"))
+            ?.let { playHeaders["Referer"] = it }
+        if (!perItemReferer) {
+            ScopedHttpDataSourceFactory.cleanReferer(
+                intent.getStringExtra("referer"))
+                ?.let { playHeaders["Referer"] = it }
+        }
+        @Suppress("UNCHECKED_CAST", "DEPRECATION")
+        (intent.getSerializableExtra("headers") as? Map<*, *>)
+            ?.forEach { (k, v) ->
+                // Unchecked cast: a null/non-String entry NPEd here.
+                val key = k as? String; val value = v as? String
+                if (!key.isNullOrBlank() && !value.isNullOrBlank())
+                    playHeaders[key] = value
+            }
+        val credentialHosts = setOfNotNull(
+            ScopedHttpDataSourceFactory.hostOf(urls[startIndex]),
+            ScopedHttpDataSourceFactory.hostOf(playHeaders["Referer"]),
+            ScopedHttpDataSourceFactory.hostOf(referers.getOrNull(startIndex)))
+        val http = ScopedHttpDataSourceFactory(agent, playHeaders, credentialHosts)
+        if (perItemReferer) {
+            http.setItemReferer(referers.getOrNull(startIndex))
+        }
+        // Build can throw on a phone with no usable codec/provider:
+        // toast + finish instead of crashing onCreate (Kick/YouTube/
+        // Show all land here through the bridge play call).
+        val p = try {
+            ExoPlayer.Builder(this)
+                .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http)))
+                .build()
+        } catch (e: Exception) {
+            toast("এই ফোনে player চালু করা যায়নি")
+            finish()
+            return
+        }
         player = p
-        if (settings.getString("boost", null) == "1") {
+        // Duck/pause for calls and other apps; keep CPU+network awake
+        // for background/screen-off play (WAKE_LOCK is in the manifest).
+        p.setAudioAttributes(
+            androidx.media3.common.AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build(), true)
+        p.setWakeMode(C.WAKE_MODE_NETWORK)
+        if (prefStr(settings, "boost") == "1") {
             try {
                 val audio = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
                 val session = audio.generateAudioSessionId()
-                p.audioSessionId = session
+                // Create the enhancer first: a bad session id (-1)
+                // assigned to the player before the throw could
+                // break audio for the whole queue.
                 booster = android.media.audiofx.LoudnessEnhancer(session).apply {
                     setTargetGain(800) // +8 dB
                     enabled = true
                 }
+                p.audioSessionId = session
             } catch (e: Exception) {
                 Toast.makeText(this, "এই ফোনে volume boost চালু হলো না", Toast.LENGTH_SHORT).show()
             }
         }
-        settings.getString("referer", null)?.takeIf { it.startsWith("http") }?.let {
-            http.setDefaultRequestProperties(mapOf("Referer" to it))
-        }
-        val chosen = settings.getString("quality", null)?.toIntOrNull()
+        val chosen = prefStr(settings, "quality")?.toIntOrNull()
         // Data saver never goes above 480p.
-        val limit = if (settings.getString("dataSaver", null) == "1") minOf(chosen ?: 480, 480) else chosen
-        limit?.let {
+        val limit = if (prefStr(settings, "dataSaver") == "1") minOf(chosen ?: 480, 480) else chosen
+        // A tampered/legacy quality pref of 0 or negative made
+        // setMaxVideoSize throw in onCreate before first frame.
+        limit?.takeIf { it > 0 }?.let {
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                 .setMaxVideoSize(Int.MAX_VALUE, it).build()
         }
-        val view = layoutInflater.inflate(R.layout.player_view, null) as PlayerView
+        // Shorts queue (bridge shorts=true): portrait + fill-crop + loop
+        // the queue, so a vertical reel auto-advances and repeats like
+        // Javtiful. Inline-in-PageView autoplay still needs a platform
+        // view; this is the existing-bridge preparation for it.
+        val shorts = intent.getBooleanExtra("shorts", false)
+        shortsMode = shorts
+        if (shorts) {
+            requestedOrientation =
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            p.repeatMode = Player.REPEAT_MODE_ALL
+        }
+        // Workflow-written layout: a drifted/missing player_view
+        // threw InflateException/ClassCast here, after the player
+        // was built. Release it and leave cleanly.
+        val view = try {
+            layoutInflater.inflate(R.layout.player_view, null) as PlayerView
+        } catch (e: Exception) {
+            try { p.release() } catch (_: Exception) { }
+            player = null
+            toast("এই ফোনে player চালু করা যায়নি")
+            finish()
+            return
+        }
+        if (shorts) view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
         view.setShowNextButton(true)
         view.setShowPreviousButton(true)
+        view.setShowFastForwardButton(false)
+        view.setShowRewindButton(false)
+        view.controllerShowTimeoutMs = 3500
         view.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
         view.player = p
         playerView = view
         view.subtitleView?.apply {
             fun faded(hex: String, alpha: Int): Int {
-                val base = Color.parseColor(hex)
-                return Color.argb(alpha, Color.red(base), Color.green(base), Color.blue(base))
+                val base = try { Color.parseColor(hex) } catch (e: Exception) { Color.WHITE }
+                return Color.argb(alpha.coerceIn(0, 255),
+                    Color.red(base), Color.green(base), Color.blue(base))
             }
-            val color = faded(settings.getString("subColor", null) ?: "#FFFFFF",
-                settings.getString("subAlpha", null)?.toIntOrNull() ?: 255)
-            val window = faded(settings.getString("subWin", null) ?: "#000000",
-                settings.getString("subWinA", null)?.toIntOrNull() ?: 0)
-            val back = Color.argb(settings.getString("subBg", null)?.toIntOrNull() ?: 0, 0, 0, 0)
-            val edge = when (settings.getString("subEdge", null)) {
+            val color = faded(prefStr(settings, "subColor") ?: "#FFFFFF",
+                prefStr(settings, "subAlpha")?.toIntOrNull() ?: 255)
+            val window = faded(prefStr(settings, "subWin") ?: "#000000",
+                prefStr(settings, "subWinA")?.toIntOrNull() ?: 0)
+            val back = Color.argb(
+                (prefStr(settings, "subBg")?.toIntOrNull() ?: 0).coerceIn(0, 255),
+                0, 0, 0)
+            val edge = when (prefStr(settings, "subEdge")) {
                 "0" -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_NONE
                 "1" -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE
                 else -> androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
             }
             setApplyEmbeddedStyles(false)
             setStyle(androidx.media3.ui.CaptionStyleCompat(color, back, window, edge, Color.BLACK,
-                when (settings.getString("subFont", null)) {
+                when (prefStr(settings, "subFont")) {
                     "1" -> android.graphics.Typeface.SANS_SERIF
                     "2" -> android.graphics.Typeface.SERIF
                     "3" -> android.graphics.Typeface.MONOSPACE
                     else -> null
                 }))
             setFractionalTextSize(androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION *
-                (settings.getString("subSize", null)?.toFloatOrNull() ?: 1f))
+                // "NaN" parses as a Float and coerceIn passes it
+                // through; a NaN text size broke subtitle layout.
+                (prefStr(settings, "subSize")?.toFloatOrNull()
+                    ?.takeIf { it.isFinite() } ?: 1f)
+                    .coerceIn(0.25f, 3f))
         }
-        val start = settings.getString("aspect", null)?.toIntOrNull() ?: 0
-        view.resizeMode = when (start) {
+        val start = prefStr(settings, "aspect")?.toIntOrNull() ?: 0
+        // Shorts fill-crop must win over the saved aspect (this used to
+        // overwrite the ZOOM set above, letterboxing vertical reels).
+        view.resizeMode = if (shorts) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else when (start) {
             1, 7 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
             2, 8 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
             else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -152,15 +322,31 @@ class PlayerActivity : Activity() {
                 setMargins(dp(4), dp(4), dp(4), dp(4))
             })
         }
+        // Secondary actions live in one More menu (right glass sheet), so the
+        // bottom bar stays minimal: Quality/Audio/Subtitle/Aspect/PiP/Speed/More.
+        val more = mutableListOf<Pair<String, () -> Unit>>()
+        fun extra(text: String, action: () -> Unit) { more.add(text to action) }
         button("Quality") { pick(C.TRACK_TYPE_VIDEO, "Quality", "Auto") }
         button("Audio") { pick(C.TRACK_TYPE_AUDIO, "Audio", "Auto") }
         button("Subtitle") {
             choose("Subtitles", listOf("Tracks in this stream", "Load .srt / .vtt file", "Search online",
                 "Translate to Bangla", "Show 0.5s earlier", "Show 0.5s later", "Off")) {
                 when (it) {
-                    0 -> { subs.clear(); pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") }
-                    1 -> startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
-                        .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 41)
+                    // Clear external subs only when a track is really
+                    // picked: cancelling the sheet used to lose them.
+                    0 -> pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") { subs.clear() }
+                    1 -> {
+                        resumeAfterPick = p.isPlaying
+                        try {
+                            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
+                                .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 41)
+                        } catch (e: Exception) {
+                            // No documents provider: toast, not crash;
+                            // playback was never paused for the picker.
+                            resumeAfterPick = false
+                            toast("File বাছার app পাওয়া যায়নি")
+                        }
+                    }
                     2 -> searchSubs()
                     3 -> subs.translate()
                     4 -> subs.shift(-500)
@@ -191,22 +377,22 @@ class PlayerActivity : Activity() {
                 if (it == 7) view.postDelayed({ cutBorders() }, 300)
             }
         }
-        button("Mute") {
+        extra("Mute") {
             p.volume = if (p.volume > 0f) 0f else 1f
             toast(if (p.volume > 0f) "Sound on" else "Muted")
         }
-        button("Mirror") {
-            val surface = view.videoSurfaceView ?: return@button
+        extra("Mirror") {
+            val surface = view.videoSurfaceView ?: return@extra
             surface.scaleX = -surface.scaleX
         }
-        button("Enhance") {
+        extra("Enhance") {
             choose("Quality enhancer (colour and contrast)", listOf("Off", "Low", "Medium", "High")) {
                 enhance(it)
             }
         }
         if (Build.VERSION.SDK_INT >= 26) button("PiP") {
             try {
-                enterPictureInPictureMode(PictureInPictureParams.Builder().build())
+                enterPictureInPictureMode(pipParams())
             } catch (e: Exception) {
                 Toast.makeText(this, "এই ফোনে PiP চালু করা যায়নি", Toast.LENGTH_SHORT).show()
             }
@@ -222,7 +408,7 @@ class PlayerActivity : Activity() {
             textSize = 17f
             maxLines = 1
             setPadding(dp(12), 0, dp(12), 0)
-            text = names.getOrNull(intent.getIntExtra("index", 0)) ?: ""
+            text = names.getOrNull(startIndex) ?: ""
         }
         heading = name
         val head = LinearLayout(this).apply {
@@ -250,13 +436,14 @@ class PlayerActivity : Activity() {
             text = "Unlock"
             setOnClickListener {
                 locked = false
+                refreshPipParams()
                 shield.visibility = View.GONE
                 view.useController = true
                 view.showController()
             }
         }, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
 
-        button("Last channel") {
+        extra("Last channel") {
             if (last >= 0 && last < p.mediaItemCount) p.seekToDefaultPosition(last)
             else toast("আগের কোনো channel নেই")
         }
@@ -266,7 +453,7 @@ class PlayerActivity : Activity() {
                 val speeds = floatArrayOf(0.25f, 0.5f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
                 val slider = android.widget.SeekBar(this).apply {
                     max = 15
-                    progress = (p.playbackParameters.speed * 4).toInt() - 1
+                    progress = ((p.playbackParameters.speed * 4).toInt() - 1).coerceIn(0, 15)
                     setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
                         override fun onProgressChanged(bar: android.widget.SeekBar, v: Int, user: Boolean) {
                             if (user) p.setPlaybackSpeed((v + 1) / 4f)
@@ -281,28 +468,32 @@ class PlayerActivity : Activity() {
                     speeds.indexOfFirst { it == p.playbackParameters.speed }, slider) { p.setPlaybackSpeed(speeds[it]) }
             }
         }
-        button("Sleep") {
+        extra("Sleep") {
             val minutes = intArrayOf(0, 15, 30, 45, 60, 90)
             choose("Sleep timer", minutes.map { if (it == 0) "Off" else "$it minutes" }) {
                 sleeper.removeCallbacks(sleep)
                 if (minutes[it] > 0) sleeper.postDelayed(sleep, minutes[it] * 60_000L)
             }
         }
-        button("Night") {
+        extra("Night") {
             night.visibility = if (night.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         }
-        button("Repeat") {
+        extra("Repeat") {
             val on = p.repeatMode != Player.REPEAT_MODE_ONE
-            p.repeatMode = if (on) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+            p.repeatMode = if (on) Player.REPEAT_MODE_ONE
+                else if (shortsMode) Player.REPEAT_MODE_ALL
+                else Player.REPEAT_MODE_OFF
             toast(if (on) "Repeat on" else "Repeat off")
         }
-        button("Lock") {
+        extra("Lock") {
             locked = true
+            refreshPipParams()
             view.useController = false
             top.visibility = View.GONE
             shield.visibility = View.VISIBLE
         }
-        button("Info") { info() }
+        extra("Info") { info() }
+        button("More") { choose("More", more.map { it.first }) { more[it].second() } }
 
         val root = FrameLayout(this)
         root.addView(view)
@@ -322,8 +513,17 @@ class PlayerActivity : Activity() {
             setPadding(dp(20), dp(16), dp(20), dp(16))
             addView(message)
             addView(LinearLayout(this@PlayerActivity).apply {
-                addView(glass("Try again") { errorBox?.visibility = View.GONE; p.prepare(); p.play() })
-                addView(glass("Next channel") { errorBox?.visibility = View.GONE; p.seekToNextMediaItem(); p.prepare(); p.play() })
+                addView(glass("Try again") {
+                    fallbackGen++; failures = 0
+                    errorBox?.visibility = View.GONE; p.prepare(); p.play()
+                })
+                addView(glass("Next channel") {
+                    fallbackGen++; failures = 0
+                    errorBox?.visibility = View.GONE
+                    if (p.hasNextMediaItem()) {
+                        p.seekToNextMediaItem(); p.prepare(); p.play()
+                    } else toast("আর কোনো source নেই")
+                })
             })
         }
         errorBox = box
@@ -334,18 +534,98 @@ class PlayerActivity : Activity() {
         view.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener {
             top.visibility = if (locked) View.GONE else it
         })
-        current = intent.getIntExtra("index", 0)
+        // Single tap toggles the UI; double tap seeks -/+10 s showing no UI.
+        // Controller buttons/seekbar are children and still get their touches.
+        val gestures = android.view.GestureDetector(this,
+            object : android.view.GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: android.view.MotionEvent) = true
+                override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean {
+                    if (locked) return true
+                    if (view.isControllerFullyVisible) view.hideController()
+                    else view.showController()
+                    return true
+                }
+                override fun onDoubleTap(e: android.view.MotionEvent): Boolean {
+                    if (locked || p.isCurrentMediaItemLive) return true
+                    val delta = if (e.x < view.width / 2f) -10_000L else 10_000L
+                    val target = (p.currentPosition + delta).coerceAtLeast(0L)
+                    // Clamp before the exact end: seeking to duration
+                    // ended the item and auto-advanced instead of
+                    // landing near the end the user asked for.
+                    p.seekTo(if (p.duration > 1000L) minOf(target, p.duration - 1000L) else target)
+                    view.hideController()
+                    return true
+                }
+            })
+        view.setOnTouchListener { _, event -> gestures.onTouchEvent(event) }
+        current = startIndex
+        // JAVair live-sync start offset (46): bridge startSec -> startMs.
+        var pendingStartMs = startPosMs
         p.addListener(object : Player.Listener {
             // PlayerView resets the shape for every new video size.
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (ratio > 0f) applyRatio(videoSize)
+                // PiP window shape follows the real video shape
+                // (portrait Shorts no longer get a landscape window).
+                refreshPipParams()
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                // Play/pause icon in PiP + auto-enter eligibility
+                // (auto-enter only while actually playing).
+                refreshPipParams()
+                if (!isPlaying) saveRestoreState()
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_BUFFERING && wasReady) stalls++
                 if (playbackState == Player.STATE_READY) {
                     wasReady = true
+                    failures = 0
                     errorBox?.visibility = View.GONE
+                    // Real duration from the player controller (46):
+                    // the default controller seekbar already shows
+                    // position/duration; persist JAVair code durations
+                    // so the live schedule stops using the 2h estimate
+                    // for entries this phone has actually played.
+                    val durMs = p.duration
+                    if (durMs > 0) {
+                        val title = p.currentMediaItem?.mediaMetadata?.title
+                            ?.toString() ?: ""
+                        val code = Regex("JAVair[^·]*·\\s*([A-Za-z]{2,}-?\\d{2,})")
+                            .find(title)?.groupValues?.getOrNull(1)?.uppercase()
+                        if (code != null) {
+                            try {
+                                val all = JSONObject(
+                                    prefStr(settings, "learnedDurations")
+                                        ?: "{}")
+                                all.put(code, durMs / 1000L)
+                                // Cap growth: one entry per code forever
+                                // otherwise (arbitrary oldest-out is fine,
+                                // a dropped code just re-learns).
+                                while (all.length() > 500) {
+                                    val k = all.keys().asSequence()
+                                        .firstOrNull { it != code } ?: break
+                                    all.remove(k)
+                                }
+                                settings.edit()
+                                    .putString("learnedDurations", all.toString())
+                                    .apply()
+                            } catch (e: Exception) { /* pref only */ }
+                        }
+                        // Offset past the real end (estimate was long):
+                        // land near the end instead of instantly ending.
+                        // Restored position past the real end (shorter
+                        // cut / finished item) also lands near the
+                        // end; a restored near-end position inside
+                        // the duration is the user's and stays.
+                        if (pendingStartMs > 0 &&
+                            ((!restoredPos && pendingStartMs >= durMs - 5000L) ||
+                                pendingStartMs >= durMs)) {
+                            p.seekTo(maxOf(0L, durMs - 60_000L))
+                        }
+                        pendingStartMs = 0L
+                    }
                 }
             }
 
@@ -358,12 +638,61 @@ class PlayerActivity : Activity() {
                     error.errorCode / 1000 == 4 -> "এই ফোন stream-টি decode করতে পারছে না।"
                     else -> "Stream চালানো গেল না।"
                 }
+                // Fallback: silently try the next source, capped so a dead
+                // list cannot loop forever. Only then show the error box.
+                // JAVair offset was for the failed first item only:
+                // without this, READY of the auto-next video could
+                // seek it to near its end (46 seek leak).
+                pendingStartMs = 0L
+                val failedAt = p.currentMediaItemIndex
+                val cap = minOf(6, urls.size - 1 - failedAt + failures)
+                // Shorts loops the queue (REPEAT_MODE_ALL): a failure
+                // on the last reel wraps to the first instead of
+                // sticking on the error box; the failures cap still
+                // stops a dead queue looping forever.
+                val next = when {
+                    failedAt + 1 < urls.size -> failedAt + 1
+                    shortsMode && urls.size > 1 -> 0
+                    else -> -1
+                }
+                if (next >= 0 && failures < 6) {
+                    failures++
+                    fallbackTarget = next
+                    val gen = ++fallbackGen
+                    toast("এই source চলল না, পরেরটা দেখছি ($failures/$cap)")
+                    sleeper.postDelayed({
+                        // Skip if the user already acted (moved away,
+                        // moved back, tapped Try again/Next): the
+                        // generation check catches move-away-and-back,
+                        // which the index check alone missed.
+                        if (player != null && !isDestroyed &&
+                            gen == fallbackGen &&
+                            p.currentMediaItemIndex == failedAt) {
+                            p.seekTo(next, 0L)
+                            p.prepare()
+                            p.play()
+                        }
+                    }, 700L)
+                    return
+                }
                 errorText?.text = "$why\n${error.errorCodeName}"
                 errorBox?.visibility = View.VISIBLE
             }
 
             override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
+                fallbackGen++
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) return
+                // A manual switch (or natural auto-advance) starts a
+                // fresh failure cap for the new item; only the
+                // fallback's own seek keeps counting, so a dead list
+                // still cannot loop. Before, 6 failures on earlier
+                // sources left every later manual pick with no
+                // auto-next at all.
+                if (p.currentMediaItemIndex != fallbackTarget) failures = 0
+                fallbackTarget = -1
+                // Any real transition ends the first-item JAVair
+                // offset's life (see onPlayerError).
+                if (p.currentMediaItemIndex != startIndex) pendingStartMs = 0L
                 subs.clear()
                 errorBox?.visibility = View.GONE
                 stalls = 0
@@ -376,20 +705,36 @@ class PlayerActivity : Activity() {
                 if (now in urls.indices) {
                     remember(urls[now], names[now])
                     heading?.text = names[now]
+                    // Mixed-source queue: this item's own page referer
+                    // from here on, not the previous source's.
+                    if (perItemReferer) {
+                        http.setItemReferer(referers.getOrNull(now))
+                    }
                 }
-                Toast.makeText(this@PlayerActivity, item?.mediaMetadata?.title ?: "", Toast.LENGTH_SHORT).show()
+                item?.mediaMetadata?.title?.takeIf { it.isNotEmpty() }?.let {
+                    Toast.makeText(this@PlayerActivity, it, Toast.LENGTH_SHORT).show()
+                }
                 // A track chosen for one channel does not apply to the next.
-                p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().clearOverrides().build()
-                p.prepare()
+                // No prepare() here: ExoPlayer prepares the new item itself,
+                // and re-preparing restarted buffering on every transition.
+                p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                    .clearOverrides()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .build()
             }
         })
+        // startMs = JAVair live offset inside the first item (46);
+        // ExoPlayer seeks before first frame, seekbar/duration then
+        // come from the real stream, not the schedule estimate.
         p.setMediaItems(urls.mapIndexed { i, u ->
             MediaItem.Builder().setUri(u)
                 .setMediaMetadata(MediaMetadata.Builder().setTitle(names[i]).build())
                 .build()
-        }, intent.getIntExtra("index", 0), 0L)
+        }, startIndex, startPosMs)
         p.prepare()
         p.playWhenReady = true
+        registerPipReceiver()
+        refreshPipParams()
 
         // My TV Wrapped: every 10 s of real playback is saved per day and channel.
         val uid = android.os.Process.myUid()
@@ -401,10 +746,13 @@ class PlayerActivity : Activity() {
                 val used = (total - seen).coerceAtLeast(0L)
                 seen = total
                 if (p.isPlaying) {
+                    // Restore point at most ~10 s stale if the process
+                    // is killed without onPause/onStop running.
+                    saveRestoreState()
                     val name = p.currentMediaItem?.mediaMetadata?.title?.toString() ?: "Unknown"
                     val day = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
                     val all = try {
-                        org.json.JSONObject(settings.getString("wrapped", null) ?: "{}")
+                        org.json.JSONObject(prefStr(settings, "wrapped") ?: "{}")
                     } catch (e: org.json.JSONException) { org.json.JSONObject() }
                     val today = all.optJSONObject(day) ?: org.json.JSONObject()
                     val old = today.optJSONArray(name)
@@ -412,6 +760,12 @@ class PlayerActivity : Activity() {
                         .put((old?.optLong(0) ?: 0L) + 10L)
                         .put((old?.optLong(1) ?: 0L) + used))
                     all.put(day, today)
+                    // Prune past ~90 days (yyyy-MM-dd sorts as text):
+                    // the whole JSON is parsed+rewritten every 10 s.
+                    val cutoff = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                        .format(java.util.Date(System.currentTimeMillis() - 90L * 24 * 60 * 60 * 1000))
+                    val oldDays = all.keys().asSequence().filter { it < cutoff }.toList()
+                    for (d in oldDays) all.remove(d)
                     settings.edit().putString("wrapped", all.toString()).apply()
                 }
                 sleeper.postDelayed(this, 10000L)
@@ -437,6 +791,7 @@ class PlayerActivity : Activity() {
         "Night" to "M12 3 18 5 21 12 18 19 12 21 6 19 3 12 6 5 12 3 12 21",
         "Repeat" to "M4 11 4 7 19 7 M16 4 19 7 16 10 M20 13 20 17 5 17 M8 14 5 17 8 20",
         "Lock" to "M6 11 18 11 18 20 6 20 6 11 M8 11 8 6 10 4 14 4 16 6 16 11",
+        "More" to "M5 12 6 12 M12 12 13 12 M19 12 20 12",
         "Info" to "M12 3 18 5 21 12 18 19 12 21 6 19 3 12 6 5 12 3 M12 11 12 17 M12 7 12 8",
     )
 
@@ -494,12 +849,21 @@ class PlayerActivity : Activity() {
 
     private fun applyRatio(size: VideoSize) {
         val frame = playerView?.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame) ?: return
-        val own = if (size.height > 0) size.width * size.pixelWidthHeightRatio / size.height else 0f
-        frame.setAspectRatio(if (ratio > 0f) ratio else own)
+        // Rotated (portrait phone) video: width/height are the coded
+        // size, the displayed shape swaps them at 90/270 degrees.
+        val rotated = size.unappliedRotationDegrees == 90 ||
+            size.unappliedRotationDegrees == 270
+        val own = if (size.width > 0 && size.height > 0) {
+            if (rotated) size.height * size.pixelWidthHeightRatio / size.width
+            else size.width * size.pixelWidthHeightRatio / size.height
+        } else 0f
+        // NaN own (bad pixel ratio) must not reach the frame layout.
+        frame.setAspectRatio(if (ratio > 0f) ratio else if (own.isFinite()) own else 0f)
     }
 
     private fun enhance(level: Int) {
-        val surface = playerView?.videoSurfaceView as? TextureView ?: return
+        val surface = playerView?.videoSurfaceView as? TextureView
+        if (surface == null) { toast("এই stream-এ enhance চলবে না"); return }
         if (level == 0) {
             surface.setLayerPaint(null)
         } else {
@@ -533,7 +897,7 @@ class PlayerActivity : Activity() {
 
     /** Glass panel on the right side, like the old player. */
     private fun side(title: String, fill: (android.widget.LinearLayout, android.app.Dialog) -> Unit): android.app.Dialog {
-        panel?.dismiss()
+        try { panel?.dismiss() } catch (e: Exception) { }
         val dialog = android.app.Dialog(this)
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val list = LinearLayout(this).apply {
@@ -550,7 +914,11 @@ class PlayerActivity : Activity() {
             attributes = attributes.apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL; x = dp(12) }
         }
         dialog.setCanceledOnTouchOutside(true)
-        dialog.show()
+        // Async callers (subtitle search) can land after Back was
+        // pressed: showing on a finishing activity throws
+        // BadTokenException. Hand back the unshown dialog instead.
+        if (isFinishing || isDestroyed) return dialog
+        try { dialog.show() } catch (e: Exception) { return dialog }
         dialog.window?.setLayout(dp(290), -2)
         dialog.window?.decorView?.systemUiVisibility = window.decorView.systemUiVisibility
         dialog.window?.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
@@ -576,6 +944,9 @@ class PlayerActivity : Activity() {
         val tick = object : Runnable {
             override fun run() {
                 if (!dialog.isShowing || isDestroyed) return
+                try { tickBody() } catch (e: Exception) { }
+            }
+            private fun tickBody() {
                 val v = p.videoFormat
                 val a = p.audioFormat
                 val buffer = p.totalBufferedDuration / 1000
@@ -612,12 +983,18 @@ class PlayerActivity : Activity() {
 
     /** Looks at one frame and scales away black bars that are part of the picture. */
     private fun cutBorders() {
-        val frame = (playerView?.videoSurfaceView as? TextureView)?.getBitmap(160, 90) ?: return
+        val frame = try {
+            (playerView?.videoSurfaceView as? TextureView)?.getBitmap(160, 90)
+        } catch (e: Exception) { null } ?: return
+        // Some OEMs hand back a differently-sized bitmap: getPixel
+        // outside it throws instead of just skipping the crop.
+        if (frame.width < 160 || frame.height < 90) { frame.recycle(); return }
         fun dark(c: Int) = Color.red(c) + Color.green(c) + Color.blue(c) < 48
-        var x = 0
-        while (x < 40 && (0 until 90).all { dark(frame.getPixel(x, it)) && dark(frame.getPixel(159 - x, it)) }) x++
-        var y = 0
-        while (y < 22 && (0 until 160).all { dark(frame.getPixel(it, y)) && dark(frame.getPixel(it, 89 - y)) }) y++
+        var x = 0; var y = 0
+        try {
+            while (x < 40 && (0 until 90).all { dark(frame.getPixel(x, it)) && dark(frame.getPixel(159 - x, it)) }) x++
+            while (y < 22 && (0 until 160).all { dark(frame.getPixel(it, y)) && dark(frame.getPixel(it, 89 - y)) }) y++
+        } catch (e: Exception) { frame.recycle(); return }
         frame.recycle()
         // A fully dark frame says nothing about borders.
         if (x >= 40 || y >= 22) return
@@ -626,15 +1003,20 @@ class PlayerActivity : Activity() {
 
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
         super.onActivityResult(request, result, data)
-        player?.play()
+        if (request != 41) return
+        // Only resume if it was playing before the picker: a paused
+        // video must not start itself after cancelling the picker.
+        if (resumeAfterPick) player?.play()
+        resumeAfterPick = false
         val uri = data?.data ?: return
-        if (request != 41 || result != RESULT_OK) return
-        try {
-            val bytes = contentResolver.openInputStream(uri)!!.use { readLimited(it) }
-            subs.load(String(bytes, Charsets.UTF_8))
-        } catch (e: Exception) {
-            toast("Subtitle file পড়া গেল না")
-        }
+        if (result != RESULT_OK) return
+        // Read off the main thread: a slow provider / 4 MB file
+        // froze the player (ANR) while the stream kept playing.
+        background({
+            val bytes = (contentResolver.openInputStream(uri)
+                ?: throw java.io.IOException("no stream")).use { readLimited(it) }
+            decodeSubs(bytes)
+        }) { subs.load(it) }
     }
 
     private fun searchSubs() {
@@ -647,10 +1029,12 @@ class PlayerActivity : Activity() {
             .setTitle("Movie / series name").setView(input)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Search") { _, _ -> pickLanguage(input.text.toString().trim()) }
-        dialog.show()
+        if (isFinishing || isDestroyed) return
+        try { dialog.show() } catch (e: Exception) { /* finishing race */ }
     }
 
-    private fun pickLanguage(query: String) {
+    private fun pickLanguage(rawQuery: String) {
+        val query = rawQuery.take(200)
         if (query.isEmpty()) return
         val codes = listOf("en", "bn", "ja", "hi", "ar")
         choose("Language", listOf("English", "Bangla", "Japanese", "Hindi", "Arabic")) { n ->
@@ -669,9 +1053,12 @@ class PlayerActivity : Activity() {
         kotlin.concurrent.thread {
             try {
                 val value = work()
-                runOnUiThread { if (!isDestroyed) done(value) }
+                runOnUiThread {
+                    if (!isDestroyed && !isFinishing) try { done(value) }
+                    catch (e: Exception) { toast("হলো না") }
+                }
             } catch (e: Exception) {
-                runOnUiThread { if (!isDestroyed) toast("হলো না: ${e.message}") }
+                runOnUiThread { if (!isDestroyed && !isFinishing) toast("হলো না: ${e.message}") }
             }
         }
     }
@@ -679,50 +1066,108 @@ class PlayerActivity : Activity() {
     /** Keeps "Recently watched" right when the channel is changed inside the player. */
     private fun remember(url: String, name: String) {
         val prefs = getSharedPreferences("onair", Context.MODE_PRIVATE)
+        // Gate OFF: never write recognisable adult playback into Home Recent.
+        if (prefStr(prefs, "adult18") != "1" &&
+            Regex("(?i)JAVair|MissAV|JavGG|Javtiful|SupJav|JavSeen|JavHD|BestJavPorn|123av|nJAV|Fullporn|xMovies|PissVids|AnalVids|\\b[A-Z]{2,6}-\\d{3,4}\\b")
+                .containsMatchIn("$name $url")) return
         val old = try {
-            JSONArray(prefs.getString("recent", null) ?: "[]")
+            JSONArray(prefStr(prefs, "recent") ?: "[]")
         } catch (e: org.json.JSONException) {
             JSONArray()
         }
         var item = JSONObject().put("n", name).put("u", url).put("g", "").put("c", "").put("l", "")
         val rest = mutableListOf<JSONObject>()
         for (i in 0 until old.length()) {
-            val o = old.getJSONObject(i)
+            val o = old.optJSONObject(i) ?: continue
             if (o.optString("u") == url) item = o else rest.add(o)
         }
         prefs.edit().putString("recent", JSONArray(listOf(item) + rest.take(19)).toString()).apply()
     }
 
     @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
+    override fun onBackPressed() = handleBack()
+
+    private fun handleBack() {
         if (locked) toast("আগে Unlock করুন") else finish()
     }
 
     /** Lists only the tracks this stream really has. */
-    private fun pick(type: Int, title: String, first: String) {
+    private fun pick(type: Int, title: String, first: String,
+                     onPicked: (() -> Unit)? = null) {
         val p = player ?: return
+        val atIndex = p.currentMediaItemIndex
         val labels = mutableListOf(first)
         val choices = mutableListOf<TrackSelectionOverride>()
+        val playing = mutableListOf<Boolean>()
+        // One row per height; the highest-bitrate variant of that height
+        // wins (track order is not bitrate order, so compare explicitly).
+        // height+width: same-height different-width variants (e.g.
+        // 1920x1080 vs 1440x1080) are different qualities; height
+        // alone made one of them unreachable.
+        val bestAtHeight = mutableMapOf<Long, Int>() // size -> row index
         for (group in p.currentTracks.groups) {
             if (group.type != type) continue
             for (i in 0 until group.length) {
                 if (!group.isTrackSupported(i)) continue
                 val f = group.getTrackFormat(i)
-                labels.add(
-                    if (type == C.TRACK_TYPE_VIDEO && f.height > 0) "${f.height}p"
-                    else f.label ?: f.language ?: "Track ${choices.size + 1}")
-                choices.add(TrackSelectionOverride(group.mediaTrackGroup, i))
+                val label =
+                    if (type == C.TRACK_TYPE_VIDEO && f.height > 0)
+                        "${f.height}p" + if (f.bitrate > 0) " · ${f.bitrate / 1000} kbps" else ""
+                    else (f.label ?: f.language ?: "Track ${choices.size + 1}") +
+                        if (type == C.TRACK_TYPE_AUDIO && f.bitrate > 0)
+                            " · ${f.bitrate / 1000} kbps" else ""
+                val sizeKey = if (type == C.TRACK_TYPE_VIDEO && f.height > 0)
+                    (f.height.toLong() shl 32) or (f.width.toLong() and 0xffffffffL)
+                    else null
+                val row = if (sizeKey != null) bestAtHeight[sizeKey] else null
+                if (row == null) {
+                    if (sizeKey != null) bestAtHeight[sizeKey] = choices.size
+                    labels.add(label)
+                    choices.add(TrackSelectionOverride(group.mediaTrackGroup, i))
+                    playing.add(group.isTrackSelected(i))
+                } else {
+                    val kept = choices[row]
+                    val keptFormat = p.currentTracks.groups
+                        .firstOrNull { it.mediaTrackGroup == kept.mediaTrackGroup }
+                        ?.getTrackFormat(kept.trackIndices.first())
+                    if (f.bitrate > (keptFormat?.bitrate ?: 0)) {
+                        labels[row + 1] = label
+                        choices[row] = TrackSelectionOverride(group.mediaTrackGroup, i)
+                        playing[row] = group.isTrackSelected(i)
+                    } else if (group.isTrackSelected(i)) {
+                        playing[row] = true
+                    }
+                }
             }
         }
-        val on = p.currentTracks.groups.filter { it.type == type }
+        // Duplicate labels (two "English" subtitle/audio tracks)
+        // were indistinguishable rows; number the repeats.
+        val seenLabels = mutableSetOf<String>()
+        for (i in 1 until labels.size) {
+            if (!seenLabels.add(labels[i])) labels[i] = "${labels[i]} · ${i + 1}"
+        }
         val current = p.trackSelectionParameters.overrides.values
         var selected = choices.indexOfFirst { it in current } + 1
-        if (type == C.TRACK_TYPE_TEXT && on.none { it.isSelected }) selected = 0
+        // No override: Auto for video/audio; for subtitles mark the track
+        // that is really playing, or Off when none is. An override
+        // whose track was deduped away also marks the playing row
+        // instead of falsely showing Auto.
+        if (selected == 0 && (type == C.TRACK_TYPE_TEXT || current.isNotEmpty()))
+            selected = playing.indexOfFirst { it } + 1
         choose(title, labels, selected) { n ->
+            // Sheet left open across an auto-next/manual switch:
+            // the captured track groups belong to the old item;
+            // applying them would clear/override the new item.
+            if (p.currentMediaItemIndex != atIndex) {
+                toast("Source বদলে গেছে, আবার বাছুন")
+                return@choose
+            }
+            onPicked?.invoke()
             val b = p.trackSelectionParameters.buildUpon()
                 .clearOverridesOfType(type)
                 .setTrackTypeDisabled(type, type == C.TRACK_TYPE_TEXT && n == 0)
             if (n > 0) b.setOverrideForType(choices[n - 1])
+            // Track switch only: no seek/prepare, so position is preserved.
             p.trackSelectionParameters = b.build()
         }
     }
@@ -730,7 +1175,8 @@ class PlayerActivity : Activity() {
     override fun onPictureInPictureModeChanged(inPip: Boolean, config: Configuration) {
         super.onPictureInPictureModeChanged(inPip, config)
         playerView?.useController = !inPip
-        if (inPip) bar?.visibility = View.GONE
+        bar?.visibility = if (inPip || locked) View.GONE
+            else if (playerView?.isControllerFullyVisible == true) View.VISIBLE else View.GONE
     }
 
     @Suppress("DEPRECATION")
@@ -745,20 +1191,407 @@ class PlayerActivity : Activity() {
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE
     }
 
+    private fun pipPrefOn() = prefStr(
+        getSharedPreferences("onair", Context.MODE_PRIVATE), "pip") != "0"
+
+    /**
+     * PiP params (API 26+; callers guard): aspect ratio from the real
+     * video size clamped to Android's 1:2.39..2.39:1 bounds, one
+     * play/pause RemoteAction, and auto-enter (API 31+) only when the
+     * pip pref is on, playback is running and the screen is not locked
+     * -- the same conditions onUserLeaveHint always required.
+     */
+    private fun pipParams(): PictureInPictureParams {
+        val b = PictureInPictureParams.Builder()
+        val vs = player?.videoSize
+        if (vs != null && vs.width > 0 && vs.height > 0) {
+            val rotated = vs.unappliedRotationDegrees == 90 ||
+                vs.unappliedRotationDegrees == 270
+            // pixelWidthHeightRatio can be NaN/0 from a broken stream:
+            // coerceIn keeps NaN and roundToInt() then throws.
+            val rawRatio = if (rotated)
+                vs.height * vs.pixelWidthHeightRatio / vs.width
+            else vs.width * vs.pixelWidthHeightRatio / vs.height
+            val ratio = (if (rawRatio.isFinite() && rawRatio > 0f) rawRatio else 16f / 9f)
+                .coerceIn(1f / 2.39f, 2.39f)
+            val rational = if (ratio >= 1f)
+                Rational((ratio * 100).roundToInt().coerceIn(100, 239), 100)
+            else
+                Rational(100, (100f / ratio).roundToInt().coerceIn(100, 239))
+            try { b.setAspectRatio(rational) } catch (e: Exception) { }
+        }
+        try {
+            val playing = player?.isPlaying == true
+            val pi = PendingIntent.getBroadcast(
+                this, 7411,
+                Intent(PIP_TOGGLE).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            b.setActions(listOf(RemoteAction(
+                Icon.createWithResource(this,
+                    if (playing) android.R.drawable.ic_media_pause
+                    else android.R.drawable.ic_media_play),
+                if (playing) "Pause" else "Play",
+                if (playing) "Pause" else "Play", pi)))
+        } catch (e: Exception) { /* action is a bonus; PiP itself must still open */ }
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                b.setAutoEnterEnabled(pipPrefOn() && player?.isPlaying == true && !locked)
+            } catch (e: Exception) { }
+        }
+        return b.build()
+    }
+
+    /** Re-arm PiP params (aspect/icon/auto-enter) after state changes. */
+    private fun refreshPipParams() {
+        if (Build.VERSION.SDK_INT < 26 || isDestroyed) return
+        try { setPictureInPictureParams(pipParams()) } catch (e: Exception) { }
+    }
+
+    private fun registerPipReceiver() {
+        if (Build.VERSION.SDK_INT < 26 || pipReceiver != null) return
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val p = player ?: return
+                if (p.isPlaying) p.pause() else p.play()
+                refreshPipParams()
+                saveRestoreState()
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 33)
+                registerReceiver(r, IntentFilter(PIP_TOGGLE), Context.RECEIVER_NOT_EXPORTED)
+            else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(r, IntentFilter(PIP_TOGGLE))
+            }
+            pipReceiver = r
+        } catch (e: Exception) { /* PiP action just will not toggle */ }
+    }
+
+    /**
+     * Persist queue index+position for process-death restore. Live
+     * items keep only the index (position -1 = none): a stale live
+     * offset is worse than the intent's live-sync startMs, which the
+     * restore path then keeps. Ended items restart their own index
+     * from 0 rather than at the credits.
+     */
+    private fun saveRestoreState() {
+        val p = player ?: return
+        if (queueKey.isEmpty()) return
+        try {
+            val pos = when {
+                p.isCurrentMediaItemLive -> -1L
+                p.playbackState == Player.STATE_ENDED -> 0L
+                else -> p.currentPosition.coerceAtLeast(0L)
+            }
+            getSharedPreferences("onair", Context.MODE_PRIVATE).edit()
+                .putString("playerRestoreKey", queueKey)
+                .putInt("playerRestoreIndex", p.currentMediaItemIndex)
+                .putLong("playerRestorePosMs", pos)
+                .apply()
+        } catch (e: Exception) { /* restore point only */ }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val p = player ?: return
+        outState.putInt("restoreIndex", p.currentMediaItemIndex)
+        // Live: no position key, so restore keeps the intent's
+        // live-sync startMs instead of a stale offset.
+        if (!p.isCurrentMediaItemLive) {
+            outState.putLong("restorePosMs",
+                if (p.playbackState == Player.STATE_ENDED) 0L
+                else p.currentPosition.coerceAtLeast(0L))
+        }
+        saveRestoreState()
+    }
+
+    override fun onPause() {
+        saveRestoreState()
+        super.onPause()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Fallback for API < 31 (no auto-enter) and phones that refuse
+        // auto-enter: same conditions as before.
+        if (pipPrefOn() && Build.VERSION.SDK_INT >= 26 &&
+            player?.isPlaying == true && !locked) {
+            try {
+                enterPictureInPictureMode(pipParams())
+            } catch (e: Exception) { /* phone refused PiP; background rule below */ }
+        }
+    }
+
     override fun onStop() {
+        saveRestoreState()
         super.onStop()
-        val screenOff = !(getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive
-        val keep = getSharedPreferences("onair", Context.MODE_PRIVATE).getString("background", null) == "1"
-        if (!(keep && screenOff)) player?.pause()
+        // Keep playing in PiP, or when background play is on (Home/screen off).
+        val keep = prefStr(getSharedPreferences("onair", Context.MODE_PRIVATE),
+            "background") == "1"
+        val inPip = Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode
+        if (!keep && !inPip) player?.pause()
     }
 
     override fun onDestroy() {
-        sleeper.removeCallbacks(sleep)
-        booster?.release()
+        // ExternalSubs tick re-posts itself every 200 ms forever if
+        // not cleared; the wrapped-stats and fallback runnables ride
+        // the same handler. Panel dialog would leak its window.
+        // Each step guarded: one throw skipped the rest + super.
+        try { subs.clear() } catch (e: Exception) { }
+        pipReceiver?.let { try { unregisterReceiver(it) } catch (e: Exception) { } }
+        pipReceiver = null
+        try { panel?.dismiss() } catch (e: Exception) { }
+        panel = null
+        try { sleeper.removeCallbacksAndMessages(null) } catch (e: Exception) { }
+        try { booster?.release() } catch (e: Exception) { }
         booster = null
-        player?.release()
+        try { playerView?.player = null } catch (e: Exception) { }
+        try { player?.release() } catch (e: Exception) { }
         player = null
         super.onDestroy()
+    }
+
+    companion object {
+        private const val PIP_TOGGLE = "com.onair.tv.PIP_PLAY_PAUSE"
+    }
+}
+
+/**
+ * Header-scoping HTTP factory for the player and inline reels.
+ *
+ * Why: DefaultHttpDataSource default properties are sent with EVERY
+ * request the player makes — every queue item on auto-next, every
+ * HLS segment/key host. A Cookie/Authorization meant for the chosen
+ * source therefore leaked to the next source's host (round-6 #58).
+ *
+ * Rules, applied per request (DataSpec URI) in [filter]:
+ * - Credential headers (Cookie, Authorization, api-key/token
+ *   family) go only to a scope host (the chosen stream host or the
+ *   referer/page host, or a subdomain of either) and only over
+ *   https — never cleartext, never to a different source on
+ *   auto-next. Same-host playback (e.g. a javhdz page + stream)
+ *   keeps its Referer and credentials.
+ * - Referer/Origin are not credentials: referer-gated CDNs check
+ *   the page URL on a different stream host, so they stay for the
+ *   intended queue. On an https page -> http stream downgrade the
+ *   referer is reduced to its origin and Origin is dropped, so the
+ *   exact page path never travels in cleartext.
+ * - Hop-by-hop/framing headers (Host, Content-Length, Range, ...)
+ *   and CRLF-smuggled names/values are dropped outright.
+ * - A per-item referer (bridge `referers`) replaces the queue
+ *   referer on media-item transition via [setItemReferer], so a
+ *   mixed-source queue does not carry site A's page to site B.
+ *   ExoPlayer may preload the next item before the transition
+ *   callback; that preload can still see the previous referer —
+ *   credentials are host-scoped regardless, so only the page URL
+ *   is exposed in that window.
+ * - Redirect hops inside DefaultHttpDataSource are not visible
+ *   here: if a scope host redirects cross-host, the delegate may
+ *   re-send the filtered headers to the redirect target. Closing
+ *   that needs a hand-rolled HttpDataSource; not done surgically
+ *   (playback semantics risk, no Kotlin compile on this box).
+ */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal class ScopedHttpDataSourceFactory(
+    userAgent: String,
+    baseHeaders: Map<String, String>,
+    credentialHosts: Set<String>,
+) : DataSource.Factory {
+    private val agent: String
+    private val base: Map<String, String>
+    @Volatile private var itemReferer: String? = null
+    private val scopeHosts: Set<String>
+
+    init {
+        val clean = LinkedHashMap<String, String>()
+        var ua = cleanHeaderValue(userAgent)
+        for ((k, v) in baseHeaders) {
+            val name = k.trim()
+            val value = cleanHeaderValue(v)
+            if (!isHeaderName(name) || value.isEmpty()) continue
+            if (name.equals("User-Agent", true)) {
+                // Per-play UA (e.g. YouTube Worker headers) wins over
+                // the settings/default agent, like per-play referer.
+                ua = value
+                continue
+            }
+            if (name.equals("Referer", true) && cleanReferer(value) == null) continue
+            clean[name] = value
+        }
+        agent = ua.ifEmpty {
+            "Mozilla/5.0 (Linux; Android 13) Chrome/120 Mobile Safari/537.36"
+        }
+        base = clean
+        scopeHosts = credentialHosts.mapNotNull { it.lowercase().ifEmpty { null } }.toSet()
+    }
+
+    /**
+     * Switch the page referer to a queue item. Credential scope is
+     * NOT widened to the new item's host: the single Cookie/
+     * Authorization in base headers belongs to the chosen source,
+     * so auto-next to a different host must strip it, not adopt it.
+     */
+    fun setItemReferer(referer: String?) {
+        itemReferer = cleanReferer(referer)
+    }
+
+    override fun createDataSource(): DataSource = ScopedDataSource()
+
+    private fun inScope(host: String?): Boolean {
+        if (host.isNullOrEmpty()) return false
+        val h = host.lowercase()
+        return scopeHosts.any { h == it || h.endsWith(".$it") }
+    }
+
+    /** Headers allowed to travel to [uri], from [headers]. */
+    private fun filter(uri: Uri, headers: Map<String, String>): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val https = uri.scheme.equals("https", true)
+        for ((k, v) in headers) {
+            val name = k.trim()
+            val value = cleanHeaderValue(v)
+            if (!isHeaderName(name) || value.isEmpty()) continue
+            val lower = name.lowercase()
+            if (lower in BLOCKED) continue
+            if (isCredential(lower)) {
+                if (!https || !inScope(uri.host)) continue
+                out[name] = value
+                continue
+            }
+            if (lower == "referer") {
+                val ref = cleanReferer(value) ?: continue
+                out[name] = if (!https && ref.startsWith("https://", true)) {
+                    originOf(ref) ?: continue
+                } else ref
+                continue
+            }
+            if (lower == "origin" && !https &&
+                value.startsWith("https://", true)) continue
+            out[name] = value
+        }
+        return out
+    }
+
+    private inner class ScopedDataSource : DataSource {
+        private val listeners = mutableListOf<TransferListener>()
+        private var delegate: DataSource? = null
+
+        override fun addTransferListener(transferListener: TransferListener) {
+            listeners.add(transferListener)
+            delegate?.addTransferListener(transferListener)
+        }
+
+        override fun open(dataSpec: DataSpec): Long {
+            val merged = LinkedHashMap(base)
+            itemReferer?.let { ref ->
+                merged.keys.filter { it.equals("Referer", true) }
+                    .forEach { merged.remove(it) }
+                merged["Referer"] = ref
+            }
+            val d = DefaultHttpDataSource.Factory()
+                .setUserAgent(agent)
+                .setAllowCrossProtocolRedirects(true)
+                .setDefaultRequestProperties(filter(dataSpec.uri, merged))
+                .createDataSource()
+            listeners.forEach { d.addTransferListener(it) }
+            delegate = d
+            // DataSpec headers (media-source supplied) get the same
+            // scoping; they would otherwise bypass the filter.
+            val specHeaders = filter(dataSpec.uri, dataSpec.httpRequestHeaders)
+            val spec = if (specHeaders == dataSpec.httpRequestHeaders) dataSpec
+                else dataSpec.withRequestHeaders(specHeaders)
+            return d.open(spec)
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            delegate?.read(buffer, offset, length)
+                ?: throw java.io.IOException("DataSource not open")
+
+        override fun getUri(): Uri? = delegate?.uri
+
+        override fun getResponseHeaders(): Map<String, List<String>> =
+            delegate?.responseHeaders ?: emptyMap()
+
+        override fun close() {
+            try { delegate?.close() } finally { delegate = null }
+        }
+    }
+
+    companion object {
+        private val BLOCKED = setOf(
+            "host", "content-length", "connection", "transfer-encoding",
+            "range", "te", "trailer", "upgrade", "proxy-connection",
+            "accept-encoding")
+        private val CREDENTIALS = setOf(
+            "cookie", "authorization", "proxy-authorization",
+            "x-api-key", "api-key", "x-auth-token", "auth-token",
+            "x-access-token", "access-token", "x-session-token")
+
+        private fun isCredential(lower: String): Boolean =
+            lower in CREDENTIALS || lower.endsWith("-token") ||
+                lower.contains("api-key") || lower.contains("apikey")
+
+        private fun isHeaderName(name: String): Boolean =
+            name.isNotEmpty() && name.all {
+                it in '!'..'~' && it !in "()<>@,;:\\\"/[]?={}"
+            }
+
+        internal fun cleanHeaderValue(value: String?): String =
+            (value ?: "").replace(Regex("[\\r\\n\\u0000-\\u001f\\u007f]"), " ")
+                .trim().take(4096)
+
+        /** A referer must be a real http(s) URL with a host. */
+        internal fun cleanReferer(value: String?): String? {
+            val v = cleanHeaderValue(value)
+            if (v.isEmpty() || v.any { it.isWhitespace() }) return null
+            val uri = try { Uri.parse(v) } catch (e: Exception) { return null }
+            val scheme = uri.scheme?.lowercase()
+            val host = uri.host
+            if ((scheme != "http" && scheme != "https") ||
+                host.isNullOrEmpty()) return null
+            // Browsers never send userinfo or the fragment in a
+            // Referer: a page URL carrying either leaked credentials
+            // to the stream host. Rebuild without them (path/query,
+            // which referer gates may check, are kept).
+            val hostPart = if (host.contains(':')) "[$host]" else host
+            val port = if (uri.port > 0) ":${uri.port}" else ""
+            val path = uri.encodedPath?.ifEmpty { "/" } ?: "/"
+            val query = uri.encodedQuery?.let { "?$it" } ?: ""
+            return "$scheme://$hostPart$port$path$query"
+        }
+
+        internal fun hostOf(url: String?): String? {
+            if (url.isNullOrBlank()) return null
+            return try {
+                Uri.parse(url.trim()).host?.lowercase()?.ifEmpty { null }
+            } catch (e: Exception) { null }
+        }
+
+        private fun originOf(url: String): String? {
+            val uri = try { Uri.parse(url) } catch (e: Exception) { return null }
+            val scheme = uri.scheme ?: return null
+            val host = uri.host ?: return null
+            val hostPart = if (host.contains(':')) "[$host]" else host
+            val port = if (uri.port > 0) ":${uri.port}" else ""
+            return "$scheme://$hostPart$port/"
+        }
+    }
+}
+
+/** Subtitle files are often UTF-16 or windows-1252, not UTF-8:
+ *  decoding those as UTF-8 showed mojibake cues (39). */
+private fun decodeSubs(bytes: ByteArray): String {
+    if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte())
+        return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+    if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte())
+        return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+    return try {
+        Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+    } catch (e: Exception) {
+        String(bytes, java.nio.charset.Charset.forName("windows-1252"))
     }
 }
 
@@ -774,66 +1607,78 @@ private fun readLimited(input: java.io.InputStream): ByteArray {
 }
 
 private fun http(url: String, headers: Map<String, String> = emptyMap(), body: String? = null): ByteArray {
+    // Subtitle Worker/zip/link only: https or nothing, so a Worker
+    // reply can never bounce the app to a cleartext fetch.
+    require(url.startsWith("https://", true)) { "Subtitle link is not https" }
     val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
     c.connectTimeout = 15000
     c.readTimeout = 60000
-    headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
+    headers.forEach { (k, v) ->
+        val value = ScopedHttpDataSourceFactory.cleanHeaderValue(v)
+        if (k.isNotBlank() && value.isNotEmpty() &&
+            k.none { it == ':' || it.isWhitespace() }) {
+            c.setRequestProperty(k.trim(), value)
+        }
+    }
     if (body != null) {
         c.doOutput = true
         c.setRequestProperty("Content-Type", "application/json")
         c.outputStream.use { it.write(body.toByteArray()) }
     }
     try {
-        require(c.responseCode == 200) { "HTTP ${c.responseCode}" }
+        require(c.responseCode in 200..299) { "HTTP ${c.responseCode}" }
         return c.inputStream.use { readLimited(it) }
     } finally {
         c.disconnect()
     }
 }
 
-/** Online search on the same two services the old app used. */
+/** Online subtitle search via the Worker only — no API keys in the app (97).
+ *  Worker contract (keys stay in Worker secrets):
+ *  GET  /subs?query=<name>&lang=<en|bn|ja|hi|ar>
+ *       -> {"results":[{"title":"...","fileId":123,"zip":"https://..."}]}
+ *  GET  /subs/download?fileId=<id> -> .srt/.vtt text, or {"link":"https://..."}
+ */
 private object SubSearch {
     class Result(val title: String, val fileId: Int = 0, val zip: String = "")
-    private const val OS = "https://api.opensubtitles.com/api/v1"
-    private val headers = mapOf("Api-Key" to "vFZ9RG8wTp9TmYRUehZqQ0ThrlaSU5lJ", "User-Agent" to "Onair v1.0", "Accept" to "application/json")
+    private const val WORKER = "https://onair-ai.tausif01729.workers.dev"
 
     fun find(query: String, language: String): List<Result> {
         val q = java.net.URLEncoder.encode(query.lowercase(), "UTF-8")
+        val data = JSONObject(String(http("$WORKER/subs?query=$q&lang=$language")))
+            .optJSONArray("results") ?: JSONArray()
         val found = mutableListOf<Result>()
-        var failure: Exception? = null
-        try {
-            val data = JSONObject(String(http("$OS/subtitles?languages=$language&query=$q", headers))).getJSONArray("data")
-            for (i in 0 until minOf(data.length(), 25)) {
-                val a = data.getJSONObject(i).getJSONObject("attributes")
-                val file = a.optJSONArray("files")?.optJSONObject(0) ?: continue
-                found.add(Result("OS · " + a.optString("release"), fileId = file.getInt("file_id")))
-            }
-        } catch (e: Exception) { failure = e }
-        try {
-            val url = "https://api.subdl.com/api/v1/subtitles?api_key=subdl_Eb1olQYtZVJF05KiO_px5NXz60jQa3Z8la3Qx8KAV_g&film_name=$q&languages=${language.uppercase()}"
-            val data = JSONObject(String(http(url))).optJSONArray("subtitles") ?: JSONArray()
-            for (i in 0 until minOf(data.length(), 25)) {
-                val a = data.getJSONObject(i)
-                found.add(Result("Subdl · " + a.optString("release_name"), zip = "https://dl.subdl.com" + a.getString("url")))
-            }
-        } catch (e: Exception) { failure = e }
-        if (found.isEmpty()) failure?.let { throw it }
+        for (i in 0 until minOf(data.length(), 25)) {
+            // One non-object row threw and killed the whole search.
+            val a = data.optJSONObject(i) ?: continue
+            found.add(Result(a.optString("title", "Subtitle ${i + 1}").take(160),
+                fileId = a.optInt("fileId", 0), zip = a.optString("zip", "")))
+        }
         return found
     }
 
     fun download(r: Result): String {
-        if (r.zip.isEmpty()) {
-            val link = JSONObject(String(http("$OS/download", headers, JSONObject().put("file_id", r.fileId).toString()))).getString("link")
-            return String(http(link, mapOf("User-Agent" to "Onair v1.0")))
-        }
-        java.util.zip.ZipInputStream(http(r.zip).inputStream()).use { zip ->
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                val name = entry.name.lowercase()
-                if (name.endsWith(".srt") || name.endsWith(".vtt")) return String(readLimited(zip))
+        if (r.zip.isNotEmpty()) {
+            require(r.zip.startsWith("https://", true)) { "Subtitle link is not https" }
+            java.util.zip.ZipInputStream(http(r.zip).inputStream()).use { zip ->
+                var entries = 0
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    // Entry-count cap: a zip of 100k tiny entries
+                    // kept the search spinning decompressing skips.
+                    if (++entries > 50) break
+                    val name = entry.name.lowercase()
+                    if (!entry.isDirectory &&
+                        (name.endsWith(".srt") || name.endsWith(".vtt")))
+                        return decodeSubs(readLimited(zip))
+                }
             }
+            error("No .srt file inside")
         }
-        error("No .srt file inside")
+        require(r.fileId > 0) { "No subtitle file id" }
+        val body = String(http("$WORKER/subs/download?fileId=${r.fileId}"))
+        val link = try { JSONObject(body).optString("link", "") } catch (e: Exception) { "" }
+        return if (link.startsWith("https://", true)) String(http(link)) else body
     }
 }
 
@@ -845,23 +1690,45 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
     private var offset = 0L
     private var shown: String? = null
     @Volatile private var generation = 0
+    @Volatile private var translating = false
+    @Volatile private var translated = false
+    // Indices already Bangla: a mid-film failure then retry must not
+    // re-send (and re-translate) the Bangla lines as if they were source.
+    private val translatedIdx: MutableSet<Int> =
+        java.util.Collections.synchronizedSet(mutableSetOf())
     private val handler = Handler(Looper.getMainLooper())
+    // Async translate/load callbacks can land after Back/destroy:
+    // a Toast on a dead activity window can throw BadToken.
+    private fun toast(text: String, long: Boolean = false) {
+        if (screen.isFinishing || screen.isDestroyed) return
+        try {
+            Toast.makeText(screen, text,
+                if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) { /* window already gone */ }
+    }
     private val tick = object : Runnable {
         override fun run() {
+            try { tickBody() } catch (e: Exception) { }
+            handler.postDelayed(this, 200)
+        }
+        private fun tickBody() {
             val at = (player()?.currentPosition ?: 0) - offset
-            val text = lines.firstOrNull { at >= it.from && at <= it.to }?.text ?: ""
+            // Overlapping cues (two speakers): first-match hid the
+            // second speaker for the whole overlap.
+            val text = lines.filter { at >= it.from && at <= it.to }
+                .map { it.text }.distinct().joinToString("\n")
             if (text != shown) {
                 shown = text
                 view()?.subtitleView?.setCues(
                     if (text.isEmpty()) emptyList() else listOf(androidx.media3.common.text.Cue.Builder().setText(text).build()))
             }
-            handler.postDelayed(this, 200)
         }
     }
 
     fun load(source: String) {
         val time = Regex("(?:(\\d+):)?(\\d\\d):(\\d\\d)[,.](\\d{3})")
-        fun ms(m: MatchResult) = m.groupValues.drop(1).map { it.toLongOrNull() ?: 0L }
+        fun ms(m: MatchResult) = m.groupValues.drop(1)
+            .map { (it.toLongOrNull() ?: 0L).coerceIn(0L, 100_000L) }
             .let { (h, min, s, part) -> ((h * 60 + min) * 60 + s) * 1000 + part }
         val parsed = source.removePrefix("\uFEFF").replace("\r", "").split(Regex("\n\\s*\n")).mapNotNull { block ->
             val rows = block.trim().lines()
@@ -869,38 +1736,65 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
             if (at < 0) return@mapNotNull null
             val times = time.findAll(rows[at]).toList()
             if (times.size < 2) return@mapNotNull null
-            val text = rows.drop(at + 1).joinToString("\n").replace(Regex("<[^>]*>|\\{[^}]*\\}"), "")
-            Line(ms(times[0]), ms(times[1]), text)
-        }
+            val text = rows.drop(at + 1).joinToString("\n")
+                .replace(Regex("<[^>]*>|\\{[^}]*\\}"), "").trim().take(2000)
+            if (text.isEmpty()) null else Line(ms(times[0]), ms(times[1]), text)
+        }.sortedBy { it.from }.take(20_000)
         if (parsed.isEmpty()) {
-            Toast.makeText(screen, "Subtitle পড়া গেল না", Toast.LENGTH_SHORT).show()
+            toast("Subtitle পড়া গেল না")
             return
         }
         clear()
+        translated = false
+        translatedIdx.clear()
         lines = parsed
         player()?.let {
             it.trackSelectionParameters = it.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
         }
         tick.run()
-        Toast.makeText(screen, "Subtitle: ${parsed.size} lines", Toast.LENGTH_SHORT).show()
+        toast("Subtitle: ${parsed.size} lines")
     }
 
     fun shift(ms: Long) { offset += ms }
 
     fun clear() {
         generation++
+        translating = false
         handler.removeCallbacks(tick)
-        if (lines.isNotEmpty()) view()?.subtitleView?.setCues(emptyList())
+        if (lines.isNotEmpty()) try {
+            view()?.subtitleView?.setCues(emptyList())
+        } catch (e: Exception) { }
         lines = emptyList()
+        translatedIdx.clear()
         offset = 0
         shown = null
     }
 
-    /** Sends 40 lines at a time, starting from what is playing now. */
+    /**
+     * AI Bangla subtitle translation (part 39). Worker-only, no key in app.
+     * Worker contract (full spec: reports/WORKER-SPECS-C.md):
+     *   POST /subtr {"lines":[<=40 strings],"target":"bn",
+     *                "style":"spoken-common","glossary":1}
+     *        -> 200 {"lines":[same count, same order, Bangla]}
+     *   Errors: 400 bad shape, 429 rate limited, 502 model failed.
+     * The Worker must preserve count/order and return "" for "" input;
+     * the client rejects a mismatched count instead of shifting lines.
+     * Sends 40 lines at a time, starting from what is playing now, then
+     * wraps to the beginning. Repeated lines come from an in-memory cache.
+     */
     fun translate() {
+        if (translating) {
+            toast("Translation চলছে…")
+            return
+        }
+        if (translated) {
+            // Second tap re-translated the Bangla lines themselves.
+            toast("Bangla subtitle আগেই তৈরি")
+            return
+        }
         if (lines.isEmpty()) {
-            Toast.makeText(screen, "আগে subtitle file নিন বা search করুন", Toast.LENGTH_SHORT).show()
+            toast("আগে subtitle file নিন বা search করুন")
             return
         }
         val all = lines
@@ -908,23 +1802,116 @@ private class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, v
         val now = (player()?.currentPosition ?: 0) - offset
         val start = all.indexOfFirst { it.to >= now }.coerceAtLeast(0)
         val source = all.map { it.text }
-        Toast.makeText(screen, "Translating…", Toast.LENGTH_SHORT).show()
+        translating = true
+        toast("Translating…")
         kotlin.concurrent.thread {
-            for (batch in (all.indices.drop(start) + all.indices.take(start)).chunked(40)) {
-                if (run != generation) return@thread
-                try {
-                    val body = JSONObject().put("lines", JSONArray(batch.map { source[it] }))
-                    val answer = JSONObject(String(http("https://onair-ai.tausif01729.workers.dev/subtr", body = body.toString())))
-                        .getJSONArray("lines")
-                    screen.runOnUiThread {
-                        if (run == generation) batch.forEachIndexed { i, n ->
-                            all[n].text = answer.optString(i, all[n].text)
+            val cache = mutableMapOf<String, String>()
+            var done = translatedIdx.size
+            var quarterShown = 0
+            // Batches respect the Worker contract (<=40 lines AND
+            // ~8 KB): 40 long lines in one body got a 400 and the
+            // whole film stayed untranslated (39).
+            // Worker caps a line at 1000 chars: one merged/oversize
+            // cue 400'd every batch and the whole film stayed
+            // untranslated. Skip only those cues, translate the rest.
+            val skipped = all.indices.count {
+                it !in translatedIdx && source[it].length > 1000
+            }
+            val order = (all.indices.drop(start) + all.indices.take(start))
+                .filter { it !in translatedIdx && source[it].length <= 1000 }
+            val batches = mutableListOf<List<Int>>()
+            var cur = mutableListOf<Int>()
+            var curChars = 0
+            for (i in order) {
+                // Worker cap is bytes: CJK/Bangla chars are 3 bytes
+                // each, char count under-measured the body.
+                val len = source[i].toByteArray(Charsets.UTF_8).size + 8
+                if (cur.isNotEmpty() && (cur.size >= 40 || curChars + len > 7000)) {
+                    batches.add(cur); cur = mutableListOf(); curChars = 0
+                }
+                cur.add(i); curChars += len
+            }
+            if (cur.isNotEmpty()) batches.add(cur)
+            for (batch in batches) {
+                if (run != generation) return@thread // a newer run owns `translating`
+                val todo = batch.filter { source[it] !in cache }
+                var answer: JSONArray? = null
+                var failure: Exception? = null
+                // One retry: a single model/rate-limit hiccup must not
+                // abandon the rest of the film untranslated.
+                for (attempt in 0..1) {
+                    if (todo.isEmpty()) break
+                    try {
+                        val body = JSONObject()
+                            .put("lines", JSONArray(todo.map { source[it] }))
+                            .put("target", "bn")
+                            .put("style", "spoken-common")
+                            .put("glossary", 1)
+                        val got = JSONObject(String(http(
+                            "https://onair-ai.tausif01729.workers.dev/subtr",
+                            body = body.toString()))).getJSONArray("lines")
+                        require(got.length() == todo.size) {
+                            "Worker returned ${got.length()} lines for ${todo.size}"
                         }
+                        answer = got
+                        failure = null
+                        break
+                    } catch (e: Exception) {
+                        failure = e
+                        if (attempt == 0) Thread.sleep(1500)
                     }
-                } catch (e: Exception) {
-                    screen.runOnUiThread { Toast.makeText(screen, "Translation থেমে গেল: ${e.message}", Toast.LENGTH_LONG).show() }
+                }
+                if (todo.isNotEmpty() && answer == null) {
+                    screen.runOnUiThread {
+                        if (run == generation) toast(
+                            if (failure?.message?.contains("HTTP 404") == true)
+                                "Bangla subtitle Worker route এখনো live হয়নি — original subtitle-ই রইল"
+                            else
+                                "Translation থেমে গেল: ${failure?.message}",
+                            long = true)
+                    }
+                    if (run == generation) translating = false
                     return@thread
                 }
+                answer?.let { got ->
+                    todo.forEachIndexed { i, n ->
+                        cache[source[n]] = got.optString(i, source[n])
+                    }
+                }
+                // Mark in this thread: the UI apply below is async, and
+                // the final translated check must see every batch.
+                // A blank answer is NOT done: marking it made retry
+                // skip that cue forever with the original text.
+                for (n in batch) {
+                    if (!cache[source[n]].isNullOrBlank()) translatedIdx.add(n)
+                }
+                done = translatedIdx.size
+                val pct = if (all.isEmpty()) 100 else done * 100 / all.size
+                screen.runOnUiThread {
+                    if (run == generation) {
+                        batch.forEach { n ->
+                            // Blank Bangla for a non-blank line would
+                            // blank the cue; keep the original instead.
+                            cache[source[n]]?.takeIf { it.isNotBlank() }
+                                ?.let { all[n].text = it }
+                        }
+                        if (pct >= (quarterShown + 1) * 25 && pct < 100) {
+                            quarterShown = pct / 25
+                            toast("Bangla subtitle $pct%")
+                        }
+                    }
+                }
+            }
+            if (run == generation) {
+                translating = false
+                translated = translatedIdx.size >= all.size
+            }
+            screen.runOnUiThread {
+                if (run == generation) toast(
+                    if (done >= all.size) "Bangla subtitle তৈরি ($done lines)"
+                    else "Bangla subtitle $done/${all.size} lines" +
+                        if (skipped > 0) " ($skipped বড় line বাদ)" else "",
+                    long = true)
             }
         }
     }

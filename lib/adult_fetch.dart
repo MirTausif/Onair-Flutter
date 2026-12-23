@@ -1,0 +1,2500 @@
+// Adult / JAV / western fetching for Onair Flutter.
+//
+// Self-contained: no API keys, no new packages. Only dart:io HttpClient,
+// rootBundle assets and the existing bridge prefs (via adult.dart).
+//
+// Catalogue assets (coordinator: add to pubspec flutter/assets):
+//   - indian-logos.js  (window.INDIAN_PLATFORM_LOGOS + window.JAVCAT_B85)
+//   - newcat.js        (window.NEWCAT_B85  + window.JAVCAT2_B85)
+//   - newcat2.js       (window.NEWCAT2_B85, Show catalogue, not used here)
+// JAV rows: [code, site, title, poster, url, unc, siteName, sources]
+//   sources: [[site, url, tier], ...] — third field is PROOF TIER
+//   (1/2/3), never an uncensored flag. The U badge comes only from
+//   proven uncensored markers in title/source (see below), never
+//   from tier and never from the row-level unc field.
+// B85 = custom base85 (alphabet below) of gzip(JSON), ported 1:1 from the
+// old index.html mlCatB85() decoder. Verified by decoding both files in
+// Python: JAVCAT 42974 rows, JAVCAT2 42973 rows, Indian logos 94 entries.
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data' show BytesBuilder;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show rootBundle;
+
+/// Existing Onair Worker. Keys live in the Worker, never in the app.
+const String adultWorkerUrl = 'https://onair-ai.tausif01729.workers.dev';
+
+const String _ua =
+    'Mozilla/5.0 (Linux; Android 13; RMX3363) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
+
+// ---------------------------------------------------------------- models
+
+/// Proven uncensored markers only. 'Mosaic' in these listings means
+/// uncensored (old-app rule); -MR is the decensored suffix. A proof
+/// tier, a site category, or a row flag is NOT proof for the badge.
+final RegExp _uncMarkerRe = RegExp(
+    r'uncensored|decensored|mosaic|\bleak(?:ed)?\b|-MR\b',
+    caseSensitive: false);
+
+bool hasUncensoredMarker(String text) => _uncMarkerRe.hasMatch(text);
+
+class JavSource {
+  // [proven] overrides the site/url marker check when the listing
+  // title that produced this exact source carried the marker.
+  JavSource(this.site, this.url, this.tier, {bool? proven})
+      : uncensored = proven ?? hasUncensoredMarker('$site $url');
+  final String site;
+  final String url;
+  final int tier; // catalogue proof tier 1/2/3, -1/0 unknown
+  // Per-source U: marker in THIS source's site/url only. A title
+  // marker must not badge every source row of the card.
+  final bool uncensored;
+  String get name => adultSiteName(site);
+}
+
+class JavItem {
+  JavItem({
+    required this.code,
+    required this.site,
+    required this.title,
+    required this.poster,
+    required this.url,
+    required this.siteName,
+    required this.sources,
+    this.durationSec = 0,
+  });
+  final String code;
+  final String site;
+  final String title;
+  final String poster;
+  final String url;
+  final String siteName;
+  final List<JavSource> sources;
+  final int durationSec;
+
+  bool? _uncCache;
+  int _uncSrcLen = -1;
+
+  /// Card/poster U: marker in code/title, or any source proven.
+  /// Cached (regex per card build was scroll cost); sources length
+  /// in the key because catalogue merge appends sources later.
+  bool get isUncensored {
+    if (_uncCache != null && _uncSrcLen == sources.length) {
+      return _uncCache!;
+    }
+    _uncSrcLen = sources.length;
+    return _uncCache = hasUncensoredMarker('$code $title') ||
+        sources.any((JavSource s) => s.uncensored);
+  }
+  String get prefix {
+    final int i = code.indexOf('-');
+    return i > 0 ? code.substring(0, i).toUpperCase() : code.toUpperCase();
+  }
+}
+
+/// One playable server row under a source page.
+class AdultServer {
+  AdultServer({
+    required this.site,
+    required this.pageUrl,
+    required this.name,
+    this.streamUrl = '',
+    this.embedUrl = '',
+    this.quality = 0,
+    this.uncensored = false,
+  });
+  final String site;
+  final String pageUrl;
+  final String name;
+  String streamUrl;
+  String embedUrl;
+  final int quality; // 2160/1080/720... 0 = unknown
+  final bool uncensored; // marker-proven only, never proof tier
+  // -1 unknown/checking, 0 proven dead (red), 1 unknown/slow (yellow),
+  // 2 stream-proven playable (green). Green is ONLY set by probeStream().
+  int status = -1;
+  String get playUrl => streamUrl.isNotEmpty ? streamUrl : embedUrl;
+}
+
+class AdultSite {
+  const AdultSite(this.id, this.name, this.base, this.searchPath, this.tag,
+      {this.backups = const <List<String>>[], this.browsePath = '/'});
+  final String id;
+  final String name;
+  final String base;
+  // {q}=percent, {p}=plus, {d}=dash-lower
+  final String searchPath;
+  final String tag; // jav | adult | western | exclusive | hentai | indian
+  final List<List<String>> backups; // [base, searchPath] fallback only
+  final String browsePath;
+
+  String searchUrl(String q) => base + fillPath(searchPath, q);
+  String browseUrl() => base + browsePath;
+}
+
+String fillPath(String path, String q) {
+  final String pct = Uri.encodeComponent(q.trim());
+  final String plus = pct.replaceAll('%20', '+');
+  final String dash = q
+      .trim()
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+  // Non-Latin queries (actress/studio names) dash to '' and would
+  // search '/search//' — fall back to the percent form there.
+  return path
+      .replaceAll('{q}', pct)
+      .replaceAll('{p}', plus)
+      .replaceAll('{d}', dash.isEmpty ? pct : dash);
+}
+
+/// The 12 JAV live-search sites, search paths copied from old TB_SITES,
+/// backup domains from the old FB fallback block (main fail only).
+const List<AdultSite> javSites = <AdultSite>[
+  AdultSite('supjav', 'SupJav', 'https://supjav.com', '/?s={p}', 'jav'),
+  AdultSite('missav', 'MissAV', 'https://missav.ws', '/en/search/{q}', 'jav',
+      backups: <List<String>>[
+        <String>['https://missav.ai', '/en/search/{q}'],
+        <String>['https://missav.live', '/en/search/{q}'],
+      ],
+      browsePath: '/en/new'),
+  AdultSite('javgg', 'JavGG', 'https://javgg.net', '/?s={p}', 'jav',
+      backups: <List<String>>[
+        <String>['https://javgg.com', '/search/{d}/'],
+      ]),
+  AdultSite(
+      'bestjavporn', 'BestJavPorn', 'https://www.bestjavporn.com',
+      '/search/{q}/', 'jav',
+      backups: <List<String>>[
+        <String>['https://bestjavporn.me', '/?s={p}'],
+      ]),
+  AdultSite('javtiful', 'Javtiful', 'https://javtiful.com',
+      '/en/search?q={p}', 'jav',
+      browsePath: '/main'),
+  AdultSite('javgiga', 'JAV GIGA', 'https://javgiga.icu', '/?s={p}', 'jav',
+      backups: <List<String>>[
+        <String>['https://javgiga.com', '/?s={p}'],
+      ]),
+  AdultSite('javguru', 'Jav Guru', 'https://jav.guru', '/?s={p}', 'jav'),
+  AdultSite('javmost', 'JavMost', 'https://www.javmost.ws', '/search/{q}/',
+      'jav'),
+  AdultSite('kissjav', 'KissJav', 'https://kissjav.li', '/search/{d}/', 'jav',
+      browsePath: '/categories/jav/'),
+  AdultSite('javhd', 'JavHD', 'https://javhd.today', '/search/video/?s={p}',
+      'jav',
+      backups: <List<String>>[
+        <String>['https://javdoe.sh', '/search/video/?s={p}'],
+      ]),
+  AdultSite('javseen', 'JavSeen', 'https://javseen.tv',
+      '/search/video/?s={p}', 'jav',
+      browsePath: '/recent/'),
+  AdultSite('njav', 'nJAV', 'https://123av.com', '/en/search?keyword={p}',
+      'jav'),
+];
+
+const List<AdultSite> westernSites = <AdultSite>[
+  AdultSite('fullporn', 'FullPorn', 'https://www.fullporn.to',
+      '/search/{d}/', 'adult'),
+  AdultSite('xmovies', 'xMovies', 'https://xmovies.site', '/search/{d}',
+      'adult'),
+  AdultSite('pissvids', 'PissVids', 'https://pissvids.com', '/search/{q}',
+      'adult'),
+  AdultSite('analvids', 'AnalVids', 'https://www.analvids.com',
+      '/search/{q}', 'adult'),
+  AdultSite('hqporner', 'HQPorner', 'https://hqporner.com', '/?q={p}',
+      'adult'),
+  AdultSite('trexporn', 'Trexporn', 'https://www.trexporn.net',
+      '/search/{d}', 'adult'),
+];
+
+/// Exclusive top-4 (old ES_DATA order: LeakGallery, PimpBunny,
+/// EroThots, Fapello via sport Worker /lg /pb /et /fp).
+const List<AdultSite> exclusiveSites = <AdultSite>[
+  AdultSite('leakgallery', 'LeakGallery', 'https://leakgallery.com',
+      '/search/{d}/', 'exclusive'),
+  AdultSite('pimpbunny', 'PimpBunny', 'https://pimpbunny.com',
+      '/search/{d}/', 'exclusive'),
+  AdultSite('erothots', 'EroThots', 'https://erothots.com', '/search/{d}/',
+      'exclusive'),
+  AdultSite('fapello', 'Fapello', 'https://fapello.com', '/search/{d}/',
+      'exclusive'),
+];
+
+/// Wetreel (old wr* reel: RedGIFs / TikPorn / Pornhub Shorties) +
+/// Reddit reel source. Toggles only; feed is fetchWetreelReels().
+const List<AdultSite> wetreelSites = <AdultSite>[
+  AdultSite('wetreel', 'Wetreel', 'https://www.redgifs.com', '/gifs/{q}',
+      'exclusive'),
+  AdultSite('reddit', 'Reddit', 'https://www.reddit.com',
+      '/search/?q={q}&type=link', 'exclusive',
+      browsePath: '/r/nsfw/'),
+];
+
+/// Hentai = old HT_SITES only. Rule34Video stays paused (2026-12-21:
+/// surface hidden, code kept in old app) so it is not listed here.
+const List<AdultSite> hentaiSites = <AdultSite>[
+  AdultSite('hanime', 'Hanime', 'https://hanime.tv',
+      '/search?query={q}&order=created_at_desc', 'hentai',
+      browsePath: '/search?order=created_at_desc'),
+  AdultSite('hentaihaven', 'HentaiHaven', 'https://hentaihaven.xxx',
+      '/search/?q={q}', 'hentai',
+      browsePath: '/watch/'),
+];
+
+List<AdultSite> get allAdultSites =>
+    <AdultSite>[...javSites, ...westernSites, ...exclusiveSites, ...wetreelSites, ...hentaiSites];
+
+String adultSiteName(String id) {
+  for (final AdultSite s in allAdultSites) {
+    if (s.id == id) return s.name;
+  }
+  const Map<String, String> extra = <String, String>{
+    'javguru': 'Jav Guru',
+    'javgiga': 'JAV GIGA',
+    'javmost': 'JavMost',
+    'javseen': 'JavSeen',
+    'njav': 'nJAV',
+    'supjav': 'SupJav',
+    'missav': 'MissAV',
+    'javgg': 'JavGG',
+    'bestjavporn': 'BestJavPorn',
+    'javtiful': 'Javtiful',
+  };
+  return extra[id] ?? id;
+}
+
+// ------------------------------------------------------------- catalogue
+
+const String _b85Alpha =
+    r'0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~';
+
+/// Port of old mlCatB85(): custom base85 -> bytes (gzip payload).
+Uint8List b85Decode(String s) {
+  final List<int> table = List<int>.filled(128, 84);
+  for (int i = 0; i < 85; i++) {
+    table[_b85Alpha.codeUnitAt(i)] = i;
+  }
+  final int n = s.length;
+  final Uint8List out =
+      Uint8List((n ~/ 5) * 4 + (n % 5 != 0 ? n % 5 - 1 : 0));
+  int p = 0;
+  for (int i = 0; i < n; i += 5) {
+    final int r = (n - i) < 5 ? n - i : 5;
+    int v = 0;
+    for (int a = 0; a < 5; a++) {
+      v = 85 * v + (a < r ? table[s.codeUnitAt(i + a) & 127] : 84);
+    }
+    if (r > 1) out[p++] = (v >> 24) & 255;
+    if (r > 2) out[p++] = (v >> 16) & 255;
+    if (r > 3) out[p++] = (v >> 8) & 255;
+    if (r > 4) out[p++] = v & 255;
+  }
+  return out;
+}
+
+String _extractB85(String js, String name) {
+  final String key = 'window.$name="';
+  final int a = js.indexOf(key);
+  if (a < 0) return '';
+  final int start = a + key.length;
+  final int end = js.indexOf('";', start);
+  if (end < 0) return '';
+  return js.substring(start, end);
+}
+
+/// Extract one `window.NAME=<json>;` value (balanced, string-aware).
+dynamic _extractJsonWindow(String js, String name) {
+  final String key = 'window.$name=';
+  final int a = js.indexOf(key);
+  if (a < 0) return null;
+  int i = a + key.length;
+  while (i < js.length && (js[i] == ' ' || js[i] == '\n')) i++;
+  final int start = i;
+  int depth = 0;
+  bool inStr = false;
+  bool esc = false;
+  for (; i < js.length; i++) {
+    final String c = js[i];
+    if (inStr) {
+      if (esc) {
+        esc = false;
+      } else if (c == '\\') {
+        esc = true;
+      } else if (c == '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (c == '"') inStr = true;
+    if (c == '{' || c == '[') depth++;
+    if (c == '}' || c == ']') {
+      depth--;
+      if (depth == 0) {
+        try {
+          return jsonDecode(js.substring(start, i + 1));
+        } catch (e) {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/// Runs in an isolate via compute(). Input: [indianLogosJs, newcatJs].
+/// Output: [rows, indianLogos, javAirLogos, javAirQueues, stList, stLogos].
+List<dynamic> _parseCatalogueAssets(List<String> assets) {
+  final List<dynamic> rows = <dynamic>[];
+  Map<String, dynamic> logos = <String, dynamic>{};
+  try {
+    final String indian = assets[0];
+    final int brace = indian.indexOf('{');
+    final int javAt = indian.indexOf('window.JAVCAT_B85');
+    if (brace >= 0 && javAt > brace) {
+      String seg = indian.substring(brace, javAt).trim();
+      if (seg.endsWith(';')) seg = seg.substring(0, seg.length - 1);
+      final dynamic d = jsonDecode(seg);
+      if (d is Map) logos = Map<String, dynamic>.from(d);
+    }
+  } catch (e) {
+    debugPrint('indian logos parse failed: $e');
+  }
+  final List<String> failures = <String>[];
+  for (final List<String> job in <List<String>>[
+    <String>[assets[0], 'JAVCAT_B85'],
+    <String>[assets[1], 'JAVCAT2_B85'],
+  ]) {
+    try {
+      final String enc = _extractB85(job[0], job[1]);
+      if (enc.isEmpty) {
+        failures.add(job[1]);
+        continue;
+      }
+      final List<int> raw = GZipCodec().decode(b85Decode(enc));
+      final dynamic data = jsonDecode(utf8.decode(raw));
+      if (data is List) {
+        rows.addAll(data);
+      } else {
+        failures.add(job[1]);
+      }
+    } catch (e) {
+      failures.add(job[1]);
+      debugPrint('catalogue ${job[1]} parse failed: $e');
+    }
+  }
+  final String indianJs = assets[0];
+  return <dynamic>[
+    rows,
+    logos,
+    _extractJsonWindow(indianJs, 'JAVAIR_LOGOS') ?? <String, dynamic>{},
+    _extractJsonWindow(indianJs, 'JAVAIR_QUEUES') ?? <String, dynamic>{},
+    _extractJsonWindow(indianJs, 'ST_LIST') ?? <dynamic>[],
+    _extractJsonWindow(indianJs, 'ST_LOGOS') ?? <String, dynamic>{},
+    failures,
+  ];
+}
+
+class JavCatalogue {
+  JavCatalogue._();
+  static final JavCatalogue instance = JavCatalogue._();
+
+  List<JavItem> items = <JavItem>[];
+  Map<String, JavItem> byCode = <String, JavItem>{};
+  Map<String, String> indianLogos = <String, String>{};
+  Map<String, String> javAirLogos = <String, String>{};
+  Map<String, dynamic> javAirQueues = <String, dynamic>{};
+  List<List<String>> studioList = <List<String>>[]; // [name, domain]
+  Map<String, Map<String, String>> studioLogos =
+      <String, Map<String, String>>{}; // name -> {u,bg,ink,pad}
+  bool loaded = false;
+  List<MapEntry<String, int>>? _studiosCache;
+  List<MapEntry<String, int>>? _actressesCache;
+  // Indexes built once at load: byActress/byPrefix used to rescan all
+  // ~86k titles (lowercasing each) per call — the Actresses grid merge
+  // called byActress once per actress (~2,480), freezing the UI.
+  // Null = shed under memory pressure (or not built yet); both are
+  // rebuilt lazily in one pass from items on next use.
+  Map<String, List<JavItem>>? _byPrefix;
+  Map<String, List<JavItem>>? _byActress;
+  List<String>? _hay; // lazy lowercase search text, parallel to items
+
+  void _buildIndexes() {
+    final Map<String, List<JavItem>> byPrefix = <String, List<JavItem>>{};
+    final Map<String, List<JavItem>> byActress = <String, List<JavItem>>{};
+    for (final JavItem it in items) {
+      (byPrefix[it.prefix] ??= <JavItem>[]).add(it);
+      final String name = actressOfTitle(it.title);
+      if (name.isNotEmpty) {
+        (byActress[name.toLowerCase()] ??= <JavItem>[]).add(it);
+      }
+    }
+    _byPrefix = byPrefix;
+    _byActress = byActress;
+  }
+
+  Map<String, List<JavItem>> get _prefixIndex {
+    if (_byPrefix == null) _buildIndexes();
+    return _byPrefix!;
+  }
+
+  Map<String, List<JavItem>> get _actressIndex {
+    if (_byActress == null) _buildIndexes();
+    return _byActress!;
+  }
+
+  /// Memory-pressure eviction: drop every rebuildable index/cache,
+  /// keep items/byCode so exact lookup and open cards keep working.
+  /// Search/studios/actresses lazily rebuild what they need.
+  void shedMemory() {
+    _hay = null;
+    _byPrefix = null;
+    _byActress = null;
+    _studiosCache = null;
+    _actressesCache = null;
+  }
+  bool loading = false;
+  String error = '';
+  Future<void>? _future;
+
+  Future<void> load() {
+    if (loaded) return Future<void>.value();
+    _future ??= _load();
+    return _future!;
+  }
+
+  Future<void> _load() async {
+    loading = true;
+    try {
+      final List<String> assets = await Future.wait(<Future<String>>[
+        rootBundle.loadString('indian-logos.js'),
+        rootBundle.loadString('newcat.js'),
+      ]);
+      final List<dynamic> parsed =
+          await compute(_parseCatalogueAssets, assets);
+      final List<dynamic> rows =
+          parsed[0] is List ? parsed[0] as List<dynamic> : <dynamic>[];
+      final Map<String, dynamic> logos = parsed[1] is Map
+          ? Map<String, dynamic>.from(parsed[1] as Map<dynamic, dynamic>)
+          : <String, dynamic>{};
+      indianLogos = logos.map(
+          (String k, dynamic v) => MapEntry<String, String>(k, _str(v)));
+      Map<String, String> strMap(dynamic v) => v is Map
+          ? v.map((dynamic k, dynamic val) =>
+              MapEntry<String, String>('$k', _str(val)))
+          : <String, String>{};
+      if (parsed.length > 5) {
+        javAirLogos = strMap(parsed[2]);
+        javAirQueues = parsed[3] is Map
+            ? Map<String, dynamic>.from(parsed[3] as Map<dynamic, dynamic>)
+            : <String, dynamic>{};
+        studioList = (parsed[4] is List ? parsed[4] as List<dynamic> : <dynamic>[])
+            .whereType<List<dynamic>>()
+            .where((List<dynamic> e) => e.isNotEmpty)
+            .map((List<dynamic> e) =>
+                <String>[_str(e[0]), e.length > 1 ? _str(e[1]) : ''])
+            .where((List<String> e) => e[0].isNotEmpty)
+            .toList();
+        studioLogos = parsed[5] is Map
+            ? (parsed[5] as Map<dynamic, dynamic>).map(
+                (dynamic k, dynamic v) =>
+                    MapEntry<String, Map<String, String>>('$k', strMap(v)))
+            : <String, Map<String, String>>{};
+      }
+      final List<dynamic> failures =
+          parsed.length > 6 && parsed[6] is List
+              ? parsed[6] as List<dynamic>
+              : <dynamic>[];
+      final Map<String, JavItem> map = <String, JavItem>{};
+      for (final dynamic r in rows) {
+        if (r is! List || r.length < 7) continue;
+        // Catalogue code stored in the same shape exact() looks up:
+        // a row written "START - 255" / "start_255" was unreachable.
+        final String rawCode = _str(r[0]).trim().toUpperCase();
+        final String norm = normalizeCode(rawCode);
+        final String code = norm.isNotEmpty ? norm : rawCode;
+        if (code.isEmpty) continue;
+        final List<JavSource> srcs = <JavSource>[];
+        if (r.length > 7 && r[7] is List) {
+          for (final dynamic s in r[7] as List<dynamic>) {
+            if (s is List && s.length >= 2) {
+              final String u = _str(s[1]).trim();
+              // "httpjunk" is not a URL; require a real scheme.
+              if (!u.toLowerCase().startsWith('http://') &&
+                  !u.toLowerCase().startsWith('https://')) {
+                continue;
+              }
+              srcs.add(JavSource(_str(s[0]), u,
+                  s.length > 2 ? _asInt(s[2]) : -1,
+                  proven: u == _str(r[4])
+                      ? hasUncensoredMarker('$code ${_str(r[2])} $u')
+                      : null));
+            }
+          }
+        }
+        if (srcs.isEmpty &&
+            (_str(r[4]).toLowerCase().startsWith('http://') ||
+                _str(r[4]).toLowerCase().startsWith('https://'))) {
+          // r[5] is the row unc flag, not a tier: tier unknown here.
+          srcs.add(JavSource(_str(r[1]), _str(r[4]), 0,
+              proven:
+                  hasUncensoredMarker('$code ${_str(r[2])} ${_str(r[4])}')));
+        }
+        // One catalogue row carries 612 same-site sources (10MUSUME-10):
+        // keep at most 24, first source per site first, so Where/Source
+        // and the resolver never build hundreds of rows for one card.
+        if (srcs.length > 24) {
+          final Set<String> seenSite = <String>{};
+          final List<JavSource> capped = <JavSource>[
+            for (final JavSource s in srcs)
+              if (seenSite.add(s.site)) s,
+            for (final JavSource s in srcs)
+              s,
+          ];
+          final Set<String> seenUrl = <String>{};
+          srcs
+            ..clear()
+            ..addAll(capped
+                .where((JavSource s) => seenUrl.add(s.url))
+                .take(24));
+        }
+        final String title = r[2] is String || r[2] is num ? _str(r[2]) : '';
+        final String poster =
+            _str(r[3]).toLowerCase().startsWith('http://') ||
+                    _str(r[3]).toLowerCase().startsWith('https://')
+                ? _str(r[3]).trim()
+                : '';
+        final JavItem? old = map[code];
+        if (old != null) {
+          // Same video: keep every valid source, count the video once.
+          final Set<String> seen =
+              old.sources.map((JavSource s) => s.url).toSet();
+          for (final JavSource s in srcs) {
+            if (old.sources.length >= 24) break;
+            if (seen.add(s.url)) old.sources.add(s);
+          }
+          // First copy may be the malformed one (no poster/title/
+          // url); fill its blanks from the duplicate instead of
+          // showing a dead card forever.
+          if (old.poster.isEmpty && poster.isNotEmpty ||
+              old.title.isEmpty && title.isNotEmpty ||
+              old.url.isEmpty && _str(r[4]).isNotEmpty) {
+            map[code] = JavItem(
+              code: code,
+              site: old.site.isNotEmpty ? old.site : _str(r[1]),
+              title: old.title.isNotEmpty ? old.title : title,
+              poster: old.poster.isNotEmpty ? old.poster : poster,
+              url: old.url.isNotEmpty ? old.url : _str(r[4]),
+              siteName:
+                  old.siteName.isNotEmpty ? old.siteName : _str(r[6]),
+              sources: old.sources,
+              durationSec: old.durationSec,
+            );
+          }
+          continue;
+        }
+        map[code] = JavItem(
+          code: code,
+          site: _str(r[1]),
+          title: title,
+          poster: poster,
+          url: _str(r[4]),
+          siteName: _str(r[6]),
+          sources: srcs,
+        );
+      }
+      byCode = map;
+      items = map.values.toList();
+      _buildIndexes();
+      _studiosCache = null;
+      _actressesCache = null;
+      // Search haystack built during load (spinner already showing),
+      // not on the first search tap where 86k lowercased strings
+      // froze the hub for a frame or more.
+      _hay = <String>[
+        for (final JavItem it in items)
+          '${it.code} ${it.title} ${it.siteName}'.toLowerCase()
+      ];
+      loaded = items.isNotEmpty;
+      error = !loaded
+          ? 'Catalogue empty — assets missing in pubspec?'
+          : failures.isNotEmpty
+              ? 'Catalogue partial: ${failures.join(', ')} failed to decode'
+              : '';
+    } catch (e) {
+      error = '$e';
+      debugPrint('JAV catalogue load failed: $e');
+    } finally {
+      loading = false;
+      _future = null;
+    }
+  }
+
+  JavItem? exact(String query) {
+    final String code = normalizeCode(query);
+    if (code.isEmpty) return null;
+    return byCode[code] ??
+        byCode['$code-MR'] ??
+        // No -MR code exists in the catalogue (85,690 audited), but
+        // live listings / AI text write START-255-MR for START-255:
+        // the base code must still match (round11 harness).
+        (code.endsWith('-MR')
+            ? byCode[code.substring(0, code.length - 3)]
+            : null) ??
+        // FC2-PPV-1234567 is how users write catalogue FC2PPV-1234567.
+        byCode[code.replaceFirst('FC2-PPV-', 'FC2PPV-')];
+  }
+
+  bool hasPrefix(String prefix) =>
+      _prefixIndex.containsKey(prefix.toUpperCase());
+
+  /// Text search over code/title/site. Exact code always first.
+  List<JavItem> search(String query, {int limit = 120}) {
+    if (limit <= 0) return const <JavItem>[];
+    // Pasted mega-query: cap before the 86k haystack scan.
+    final String capped = query.runes.length > 240
+        ? String.fromCharCodes(query.runes.take(240))
+        : query;
+    final String q = capped.trim().toLowerCase();
+    if (q.isEmpty) return items.take(limit).toList();
+    final List<JavItem> out = <JavItem>[];
+    final JavItem? hit = exact(capped);
+    if (hit != null) out.add(hit);
+    final List<String> words = <String>[];
+    for (final String w in q.split(RegExp(r'\s+'))) {
+      if (w.length > 1 && !words.contains(w)) words.add(w);
+      if (words.length >= 16) break;
+    }
+    if (words.isEmpty) return out; // 1-char query matched everything before
+    // Code-shaped query: exact + same-code variants only, no 86k scan
+    // and no unrelated titles that merely mention the code. Spaced
+    // form ("START 255") is code-shaped too: the word scan returned
+    // FC2PPV-3206255 under START-255 (round11 harness).
+    if (hit != null && normalizeCode(capped).isNotEmpty) {
+      final String flat = hit.code.replaceAll('-', '');
+      for (final JavItem it in _prefixIndex[hit.prefix] ?? const <JavItem>[]) {
+        if (out.length >= limit) break;
+        if (it.code == hit.code) continue;
+        if (it.code.replaceAll('-', '').startsWith(flat)) out.add(it);
+      }
+      return out;
+    }
+    _hay ??= <String>[
+      for (final JavItem it in items)
+        '${it.code} ${it.title} ${it.siteName}'.toLowerCase()
+    ];
+    final List<String> hay = _hay!;
+    for (int i = 0; i < items.length; i++) {
+      if (out.length >= limit) break;
+      final JavItem it = items[i];
+      if (hit != null && it.code == hit.code) continue;
+      bool ok = true;
+      for (final String w in words) {
+        if (!hay[i].contains(w)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) out.add(it);
+    }
+    return out;
+  }
+
+  /// Studios derived from code prefixes (S1, MOODYZ, IdeaPocket are
+  /// studios/labels by prefix). Sorted by video count.
+  List<MapEntry<String, int>> studios() {
+    if (!loaded) return const <MapEntry<String, int>>[];
+    if (_studiosCache != null) return _studiosCache!;
+    final List<MapEntry<String, int>> list = _prefixIndex.entries
+        .map((MapEntry<String, List<JavItem>> e) =>
+            MapEntry<String, int>(e.key, e.value.length))
+        .toList();
+    // Dart sort is unstable: equal counts swapped between opens.
+    list.sort((MapEntry<String, int> a, MapEntry<String, int> b) {
+      final int c = b.value.compareTo(a.value);
+      return c != 0 ? c : a.key.compareTo(b.key);
+    });
+    _studiosCache = list;
+    return list;
+  }
+
+  List<JavItem> byPrefix(String prefix, {int limit = 200}) => limit <= 0
+      ? const <JavItem>[]
+      : (_prefixIndex[prefix.trim().toUpperCase()] ?? const <JavItem>[])
+          .take(limit)
+          .toList();
+
+  /// Actresses derived from catalogue titles (titles end with the
+  /// actress name). Only names with >=3 videos are listed.
+  List<MapEntry<String, int>> actresses() {
+    if (!loaded) return const <MapEntry<String, int>>[];
+    if (_actressesCache != null) return _actressesCache!;
+    // Display name keeps catalogue capitalisation from the first title.
+    final List<MapEntry<String, int>> list = <MapEntry<String, int>>[
+      for (final MapEntry<String, List<JavItem>> e in _actressIndex.entries)
+        if (e.value.length >= 3)
+          MapEntry<String, int>(
+              actressOfTitle(e.value.first.title), e.value.length)
+    ];
+    list.sort((MapEntry<String, int> a, MapEntry<String, int> b) {
+      final int c = b.value.compareTo(a.value);
+      return c != 0 ? c : a.key.compareTo(b.key);
+    });
+    _actressesCache = list;
+    return list;
+  }
+
+  // Title-substring fallback with hay prefilter: lowercasing 86k
+  // titles per profile open was the actress-page freeze; hay
+  // contains is allocation-free and only hits pay the title check.
+  bool _titleHas(int i, String n) =>
+      (_hay == null || _hay![i].contains(n)) &&
+      items[i].title.toLowerCase().contains(n);
+
+  List<JavItem> byActress(String name, {int limit = 200, int offset = 0}) {
+    // Empty name: title.contains('') matched the whole catalogue.
+    if (name.trim().isEmpty || limit <= 0) return const <JavItem>[];
+    if (offset < 0) offset = 0;
+    final List<JavItem>? indexed = _actressIndex[name.trim().toLowerCase()];
+    if (indexed != null) return indexed.skip(offset).take(limit).toList();
+    final String n = name.trim().toLowerCase();
+    final List<JavItem> out = <JavItem>[];
+    int skipped = 0;
+    for (int i = 0; i < items.length && out.length < limit; i++) {
+      if (!_titleHas(i, n)) continue;
+      if (skipped < offset) {
+        skipped++;
+        continue;
+      }
+      out.add(items[i]);
+    }
+    return out;
+  }
+
+  int actressCount(String name) {
+    if (name.trim().isEmpty) return 0;
+    final List<JavItem>? indexed = _actressIndex[name.trim().toLowerCase()];
+    if (indexed != null) return indexed.length;
+    final String n = name.trim().toLowerCase();
+    int count = 0;
+    for (int i = 0; i < items.length; i++) {
+      if (_titleHas(i, n)) count++;
+    }
+    return count;
+  }
+}
+
+String _str(dynamic v) => v == null ? '' : '$v';
+
+int _asInt(dynamic v) {
+  if (v is int) return v;
+  if (v is num) return v.toInt();
+  return int.tryParse('$v') ?? -1;
+}
+
+/// "SONE620" / "sone 620" -> "SONE-620". '' when not code-shaped.
+/// Catalogue shapes (86k rows audited): 41% are NOT plain LETTERS-DIGITS
+/// — FC2PPV-3988765 (26k), date codes 011021-01, CARIBBEANCOM-010920_001,
+/// PACOPACOMAMA-051725_100, 300MIUM-973 — exact() missed all of them,
+/// so detail live-merge ran unfiltered and JAV AI cards never matched.
+final RegExp _codeFast = RegExp(
+    r'^(?=[A-Z0-9]*[A-Z])[A-Z0-9]{1,15}-(?=[0-9A-Z_-]*\d)[0-9A-Z][0-9A-Z_-]*$');
+final RegExp _codeDate = RegExp(r'^\d{6}-\d{2,3}$');
+
+String normalizeCode(String q) {
+  // Fast path for already-canonical codes: catalogue load now
+  // normalises all 85,690 rows, and the full shape chain builds
+  // several RegExps per call. FC2-PPV- still needs conversion.
+  final String trimmed = q.trim().toUpperCase();
+  if (!trimmed.startsWith('FC2-PPV-') &&
+      (_codeFast.hasMatch(trimmed) || _codeDate.hasMatch(trimmed))) {
+    return trimmed;
+  }
+  // Typed/pasted variants: full-width (Japanese keyboard), brackets
+  // or trailing punctuation from a listing ("[START-255]",
+  // "START-255."), spaces around the hyphen ("START - 255" used to
+  // become START---255 and match nothing), and "_" / "." / "/"
+  // separators ("START_255"). Underscore codes keep their real
+  // underscore: the separator variant only runs when the plain
+  // shape fails, and only the FIRST separator becomes a hyphen
+  // (CARIBBEANCOM_010920_001 -> CARIBBEANCOM-010920_001).
+  var t = trimmed;
+  if (t.codeUnits.any((int c) => c > 127)) {
+    t = t.replaceAllMapped(RegExp(r'[\uFF01-\uFF5E\u3000]'),
+        (Match m) {
+      final int c = m.group(0)!.codeUnitAt(0);
+      return c == 0x3000 ? ' ' : String.fromCharCode(c - 0xFEE0);
+    });
+  }
+  t = t
+      .replaceAll(RegExp(r'^[^A-Z0-9]+'), '')
+      .replaceAll(RegExp(r'[^A-Z0-9]+$'), '')
+      .replaceAll(RegExp(r'\s*-\s*'), '-')
+      .replaceAll(RegExp(r'-{2,}'), '-');
+  final String direct = _normalizeCodeShape(t);
+  if (direct.isNotEmpty) return direct;
+  final String variant = t.replaceFirst(RegExp(r'[_./]'), '-');
+  return variant == t ? '' : _normalizeCodeShape(variant);
+}
+
+String _normalizeCodeShape(String q) {
+  final String s = q.trim().toUpperCase().replaceAll(RegExp(r'\s+'), '-');
+  if (RegExp(r'^FC2-PPV-\d+$').hasMatch(s)) {
+    return 'FC2PPV-${s.substring(8)}';
+  }
+  // Already hyphenated catalogue shape, kept verbatim. Suffix must
+  // carry a digit so "SPIDER-MAN" stays a title, not a code; the
+  // widened shape covers the 5 catalogue codes exact() missed
+  // (C-2832, T-38022, OLM-044N, OLM-175E, 741P068-G03).
+  if (RegExp(r'^[A-Z0-9]{1,15}-(?=[0-9A-Z_-]*\d)[0-9A-Z][0-9A-Z_-]*(-MR)?$')
+          .hasMatch(s) &&
+      RegExp(r'[A-Z]').hasMatch(s.split('-').first)) {
+    return s;
+  }
+  if (RegExp(r'^\d{6}-\d{2,3}(-MR)?$').hasMatch(s)) return s; // date code
+  // Compact date / underscore codes: 01102101, CARIBBEANCOM081025_001
+  // (4,030 + 1,297 catalogue codes; compact form missed all of them).
+  final RegExpMatch? dateCompact =
+      RegExp(r'^(\d{6})(\d{2,3})$').firstMatch(s);
+  if (dateCompact != null) {
+    return '${dateCompact.group(1)}-${dateCompact.group(2)}';
+  }
+  final RegExpMatch? underCompact =
+      RegExp(r'^([A-Z]+)(\d{6}_\d{2,3})$').firstMatch(s);
+  if (underCompact != null) {
+    return '${underCompact.group(1)}-${underCompact.group(2)}';
+  }
+  // Compact plain prefix first (SONE620), or the digit-eating mixed
+  // pattern below would split it as SONE6-20.
+  final RegExpMatch? m =
+      RegExp(r'^([A-Z]{2,10})-?(\d{2,7})(-MR)?$').firstMatch(s);
+  if (m != null) return '${m.group(1)}-${m.group(2)}${m.group(3) ?? ''}';
+  final RegExpMatch? mixed =
+      RegExp(r'^([A-Z]{2,}\d[A-Z]*|\d+[A-Z]+)(\d{2,7})$').firstMatch(s);
+  if (mixed == null) return '';
+  return '${mixed.group(1)}-${mixed.group(2)}';
+}
+
+String codeInText(String text) {
+  final RegExpMatch? m = RegExp(
+          r'\b([A-Za-z][A-Za-z0-9]{0,14}-\d[0-9_-]*[A-Za-z]?|\d{6}-\d{2,3})\b')
+      .firstMatch(text);
+  if (m == null) return '';
+  return normalizeCode(m.group(1) ?? '');
+}
+
+String actressOfTitle(String title) {
+  String t = title
+      .replaceAll(RegExp(r'\(Blu-ray Disc\)', caseSensitive: false), '')
+      .trim();
+  final List<String> words = t.split(RegExp(r'\s+'));
+  if (words.length < 3) return '';
+  final List<String> tail = words.sublist(words.length - 2);
+  final RegExp cap = RegExp(r'^[A-Z][a-z]+$');
+  if (cap.hasMatch(tail[0]) && cap.hasMatch(tail[1])) {
+    return '${tail[0]} ${tail[1]}';
+  }
+  return '';
+}
+
+// ------------------------------------------------------------------ http
+
+class AdultFetchResult {
+  AdultFetchResult(this.status, this.body, this.url);
+  final int status;
+  final String body;
+  final String url;
+  bool get ok => status >= 200 && status < 400 && body.isNotEmpty;
+  bool get blocked =>
+      status == 403 ||
+      status == 503 ||
+      body.contains('Just a moment') ||
+      body.contains('cf-chl') ||
+      body.contains('Attention Required') ||
+      body.contains('Verify you are human');
+}
+
+Future<AdultFetchResult> adultGet(String url,
+    {int timeoutSec = 12,
+    String referer = '',
+    Map<String, String> headers = const <String, String>{}}) async {
+  // No badCertificateCallback: accepting every cert let any network
+  // MITM read/alter adult browsing; a bad-cert site now fails closed
+  // and surfaces Verify instead.
+  final HttpClient client = HttpClient()
+    ..connectionTimeout = Duration(seconds: timeoutSec)
+    ..userAgent = _ua;
+  try {
+    // Manual redirects (max 5): dart:io's automatic following copies
+    // Authorization/Cookie/Referer to the redirect target, so a
+    // cross-host redirect leaked the RedGIFs bearer token and the
+    // source page URL. Sensitive headers are stripped when the host
+    // changes or https downgrades to http.
+    Uri current = Uri.parse(url);
+    int redirectsLeft = 5;
+    String currentReferer = referer;
+    Map<String, String> currentHeaders = headers;
+    HttpClientResponse res;
+    while (true) {
+      if (current.scheme != 'http' && current.scheme != 'https') {
+        return AdultFetchResult(0, '', url);
+      }
+      final HttpClientRequest req = await client
+          .getUrl(current)
+          .timeout(Duration(seconds: timeoutSec));
+      req.followRedirects = false;
+      req.headers.set(HttpHeaders.acceptHeader,
+          'text/html,application/xhtml+xml,application/json,*/*');
+      req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
+      if (currentReferer.isNotEmpty) {
+        req.headers.set(HttpHeaders.refererHeader, currentReferer);
+      }
+      currentHeaders.forEach(req.headers.set);
+      res = await req.close().timeout(Duration(seconds: timeoutSec));
+      final String? location = res.headers.value(HttpHeaders.locationHeader);
+      final bool redirect = res.statusCode == 301 ||
+          res.statusCode == 302 ||
+          res.statusCode == 303 ||
+          res.statusCode == 307 ||
+          res.statusCode == 308;
+      if (!redirect || location == null || location.isEmpty) break;
+      final Uri next = current.resolve(location);
+      // Drain only a little: a huge redirect body must not be
+      // downloaded just to follow the Location header.
+      try {
+        int drained = 0;
+        await for (final List<int> chunk
+            in res.timeout(Duration(seconds: timeoutSec))) {
+          drained += chunk.length;
+          if (drained > 256 * 1024) break;
+        }
+      } catch (_) {
+        // Idle timeout while draining: still follow the redirect.
+      }
+      if (next == current || --redirectsLeft < 0) {
+        return AdultFetchResult(0, '', url);
+      }
+      if (next.host != current.host ||
+          (current.scheme == 'https' && next.scheme == 'http')) {
+        currentReferer = '';
+        currentHeaders = <String, String>{
+          for (final MapEntry<String, String> e in currentHeaders.entries)
+            if (!const <String>{'authorization', 'cookie', 'referer'}
+                .contains(e.key.toLowerCase()))
+              e.key: e.value
+        };
+      }
+      current = next;
+    }
+    // Capped body + whole-body deadline: the idle timeout alone let
+    // a slow-drip body run forever under the cap, and List.addAll
+    // copied every chunk. Partial body still parses as a listing.
+    final BytesBuilder bytes = BytesBuilder(copy: false);
+    final Stopwatch watch = Stopwatch()..start();
+    await for (final List<int> chunk
+        in res.timeout(Duration(seconds: timeoutSec))) {
+      bytes.add(chunk);
+      if (bytes.length > 6 * 1024 * 1024 ||
+          watch.elapsed.inSeconds > timeoutSec * 2) {
+        break;
+      }
+    }
+    final String body =
+        const Utf8Decoder(allowMalformed: true).convert(bytes.takeBytes());
+    // Final URL after redirects: relative links in the body belong
+    // to this host, not necessarily the original one.
+    return AdultFetchResult(res.statusCode, body, current.toString());
+  } catch (e) {
+    return AdultFetchResult(0, '', url);
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// POST JSON with the same body cap; returns (status, body), (0,'') on
+/// any failure. Worker routes only — no key ever leaves the Worker.
+Future<(int, String)> _postJson(String url, Object payload,
+    {int timeoutSec = 45}) async {
+  final HttpClient client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 15)
+    ..userAgent = _ua;
+  try {
+    final HttpClientRequest req = await client
+        .postUrl(Uri.parse(url))
+        .timeout(const Duration(seconds: 15));
+    // Worker JSON payload must never be re-sent to a redirect target.
+    req.followRedirects = false;
+    req.headers.contentType = ContentType.json;
+    req.add(utf8.encode(jsonEncode(payload)));
+    final HttpClientResponse res =
+        await req.close().timeout(Duration(seconds: timeoutSec));
+    final BytesBuilder bytes = BytesBuilder(copy: false);
+    await for (final List<int> chunk
+        in res.timeout(const Duration(seconds: 15))) {
+      bytes.add(chunk);
+      if (bytes.length > 2 * 1024 * 1024) break;
+    }
+    return (
+      res.statusCode,
+      utf8.decode(bytes.takeBytes(), allowMalformed: true)
+    );
+  } catch (e) {
+    debugPrint('POST $url failed: $e');
+    return (0, '');
+  } finally {
+    client.close(force: true);
+  }
+}
+
+String _unescape(String s) => s
+    .replaceAll(r'\/', '/')
+    .replaceAll('&amp;', '&')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>');
+
+String _stripTags(String s) =>
+    _unescape(s.replaceAll(RegExp(r'<[^>]*>'), ' '))
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+
+String _abs(String base, String href) {
+  if (href.isEmpty) return '';
+  try {
+    final Uri u = Uri.parse(base).resolve(_unescape(href.trim()));
+    // javascript:/data:/file: hrefs from listing HTML must never reach
+    // browse(), the player, or Image.network.
+    if (u.scheme != 'http' && u.scheme != 'https') return '';
+    return u.toString();
+  } catch (e) {
+    return '';
+  }
+}
+
+int _durationOf(String text) {
+  final RegExpMatch? m =
+      RegExp(r'\b(?:(\d{1,2}):)?([0-5]?\d):([0-5]\d)\b').firstMatch(text);
+  if (m == null) return 0;
+  return (int.tryParse(m.group(1) ?? '0') ?? 0) * 3600 +
+      (int.tryParse(m.group(2) ?? '0') ?? 0) * 60 +
+      (int.tryParse(m.group(3) ?? '0') ?? 0);
+}
+
+/// Generic listing parser: anchors with an image and/or a title.
+/// Works across the WordPress/KVS-style adult sites in the site lists.
+List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
+    {String exactCode = '', int limit = 60}) {
+  final List<JavItem> out = <JavItem>[];
+  final Set<String> seen = <String>{};
+  final RegExp anchor = RegExp(
+      r'''<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>''',
+      caseSensitive: false,
+      dotAll: true);
+  for (final RegExpMatch m in anchor.allMatches(html)) {
+    if (out.length >= limit) break;
+    final String href = _abs(pageUrl, m.group(1) ?? '');
+    if (href.isEmpty || !seen.add(href)) continue;
+    final String inner = m.group(2) ?? '';
+    String poster = '';
+    final RegExpMatch? img = RegExp(
+            r'''<img\b[^>]*(?:data-src|data-original|data-lazy-src|src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .firstMatch(inner);
+    if (img != null) poster = _abs(pageUrl, img.group(1) ?? '');
+    String title = _stripTags(inner);
+    if (title.isEmpty) {
+      final RegExpMatch? t =
+          RegExp(r'''title=["']([^"']+)["']''', caseSensitive: false)
+              .firstMatch(m.group(0) ?? '');
+      if (t != null) title = _unescape(t.group(1) ?? '');
+    }
+    // Skip nav/category/tag links: need a poster or a long title.
+    if (poster.isEmpty && title.length < 12) continue;
+    if (RegExp(r'/(category|categories|tag|tags|genre|page|login|signup)/',
+            caseSensitive: false)
+        .hasMatch(href)) {
+      continue;
+    }
+    final String code = codeInText('$title $href');
+    if (exactCode.isNotEmpty) {
+      // Exact means exact: flat.contains() let SONE-620 match
+      // SONE-6200 (and any longer code with the wanted prefix).
+      final String want = exactCode.replaceAll('-MR', '');
+      final String flatWant = want.replaceAll(RegExp(r'[^A-Z0-9]'), '');
+      // Match in the original text (separators optional) so word
+      // boundaries are real: SONE-620 must not match SONE-6200.
+      final String upper = '$title $href'.toUpperCase();
+      final RegExp codeRe =
+          RegExp('${flatWant.split('').join(r'[-_ ]?')}(?![0-9])');
+      bool flatHit = false;
+      for (final RegExpMatch m in codeRe.allMatches(upper)) {
+        if (m.start == 0 ||
+            !RegExp(r'[A-Z0-9]').hasMatch(upper[m.start - 1])) {
+          flatHit = true;
+          break;
+        }
+      }
+      final bool exactHit =
+          code.replaceAll('-MR', '') == want || flatHit;
+      if (!exactHit) continue;
+    }
+    out.add(JavItem(
+      code: code,
+      site: site.id,
+      title: title.isEmpty ? href : title,
+      poster: poster,
+      url: href,
+      siteName: site.name,
+      // Live listing: no proof tier; U from title/source markers.
+      sources: <JavSource>[
+        JavSource(site.id, href, 0,
+            proven: hasUncensoredMarker('$code $title $href'))
+      ],
+      durationSec: _durationOf(inner),
+    ));
+  }
+  return out;
+}
+
+// ------------------------------------------------------------ live search
+
+class LiveSiteResult {
+  LiveSiteResult(this.site, this.items, this.verify, this.usedBackup);
+  final AdultSite site;
+  final List<JavItem> items;
+  final bool verify; // blocked -> surface Verify, never silently drop
+  final bool usedBackup;
+}
+
+/// One site: main domain first; backup domains ONLY on fail/blocked/empty.
+Future<LiveSiteResult> liveSearchSite(AdultSite site, String query) async {
+  final String code = normalizeCode(query);
+  AdultFetchResult r = await adultGet(site.searchUrl(query));
+  List<JavItem> items = r.ok
+      ? parseListing(r.body, site, r.url, exactCode: code)
+      : <JavItem>[];
+  bool backup = false;
+  // Verify only when NO domain was reachable: main blocked + backup
+  // reachable-but-empty used to keep showing Verify forever.
+  bool reachable = r.ok && !r.blocked;
+  if (items.isEmpty) {
+    for (final List<String> b in site.backups) {
+      if (b.length < 2) continue;
+      final String url = b[0] + fillPath(b[1], query);
+      final AdultFetchResult br = await adultGet(url);
+      if (br.ok && !br.blocked) reachable = true;
+      if (!br.ok) continue;
+      final List<JavItem> bi =
+          parseListing(br.body, site, br.url, exactCode: code);
+      if (bi.isNotEmpty) {
+        items = bi;
+        r = br;
+        backup = true;
+        break;
+      }
+    }
+  }
+  return LiveSiteResult(
+      site, items, items.isEmpty && !reachable && r.blocked, backup);
+}
+
+/// All enabled JAV sites in parallel. onSite fires as each site lands so
+/// Where/Source can grow progressively. Returns every site result.
+Future<List<LiveSiteResult>> liveSearchJav(String query,
+    {Set<String>? enabled,
+    void Function(LiveSiteResult)? onSite}) async {
+  final List<AdultSite> sites = javSites
+      .where((AdultSite s) => enabled == null || enabled.contains(s.id))
+      .toList();
+  final List<Future<LiveSiteResult>> jobs = sites.map((AdultSite s) async {
+    final LiveSiteResult r = await liveSearchSite(s, query);
+    if (onSite != null) onSite(r);
+    return r;
+  }).toList();
+  return Future.wait(jobs);
+}
+
+/// Western search with the trailer filter: 0-3 min items are dropped,
+/// EXCEPT PissVids/AnalVids where everything is kept.
+Future<List<JavItem>> westernSearch(String query,
+    {Set<String>? enabled, bool keepTrailers = false}) async {
+  final List<AdultSite> sites = westernSites
+      .where((AdultSite s) => enabled == null || enabled.contains(s.id))
+      .toList();
+  final List<List<JavItem>> all = await Future.wait(
+      sites.map((AdultSite s) async {
+    final LiveSiteResult r = await liveSearchSite(s, query);
+    return r.items;
+  }));
+  final List<JavItem> out = <JavItem>[];
+  final Set<String> seenUrl = <String>{};
+  for (final List<JavItem> list in all) {
+    for (final JavItem it in list) {
+      if (!seenUrl.add(it.url)) continue;
+      final bool exempt = it.site == 'pissvids' || it.site == 'analvids';
+      if (!keepTrailers &&
+          !exempt &&
+          it.durationSec > 0 &&
+          it.durationSec <= 180) {
+        continue; // trailer
+      }
+      out.add(it);
+    }
+  }
+  return out;
+}
+
+/// Studio search rule: adult-tag sites only (FullPorn > xMovies > other
+/// adult), JAV-tag sites excluded. Source thumbnail only (parseListing).
+Future<List<JavItem>> studioSearch(String studio,
+    {Set<String>? enabled}) async {
+  const List<String> order = <String>[
+    'fullporn',
+    'xmovies',
+    'pissvids',
+    'analvids',
+    'hqporner',
+    'trexporn',
+  ];
+  // Parallel, results kept in rule order (FullPorn > xMovies > others):
+  // sequential was up to 6 sites x backup domains of waiting.
+  final List<AdultSite> sites = <AdultSite>[
+    for (final String id in order)
+      if (enabled == null || enabled.contains(id))
+        westernSites.firstWhere((AdultSite s) => s.id == id)
+  ];
+  final List<LiveSiteResult> results = await Future.wait(
+      sites.map((AdultSite s) => liveSearchSite(s, studio)));
+  final Set<String> seenUrl = <String>{};
+  return <JavItem>[
+    for (final LiveSiteResult r in results)
+      for (final JavItem it in r.items)
+        if (seenUrl.add(it.url)) it
+  ];
+}
+
+/// Exclusive / Wetreel / Reddit / hentai browse-or-search list.
+Future<List<JavItem>> genericAdultList(AdultSite site, String query) async {
+  final String url = query.trim().isEmpty
+      ? site.browseUrl()
+      : site.searchUrl(query);
+  AdultFetchResult r = await adultGet(url);
+  List<JavItem> items =
+      r.ok ? parseListing(r.body, site, r.url, limit: 80) : <JavItem>[];
+  if (items.isEmpty) {
+    for (final List<String> b in site.backups) {
+      if (b.length < 2) continue;
+      final String bu = query.trim().isEmpty
+          ? b[0] + site.browsePath
+          : b[0] + fillPath(b[1], query);
+      r = await adultGet(bu);
+      if (!r.ok) continue;
+      items = parseListing(r.body, site, r.url, limit: 80);
+      if (items.isNotEmpty) break;
+    }
+  }
+  return items;
+}
+
+// ------------------------------------------------------- server resolving
+
+final RegExp _streamRe = RegExp(
+    r'''https?://[^\s"'<>\\]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?''',
+    caseSensitive: false);
+final RegExp _embedRe = RegExp(
+    r'''(?:iframe|embed)[^>]*(?:src|data-src)=["']([^"']+)["']''',
+    caseSensitive: false);
+
+int _qualityOf(String s) {
+  final RegExpMatch? m = RegExp(r'(2160|1440|1080|720|540|480|360|240)p?\b')
+      .firstMatch(s.toLowerCase());
+  return m == null ? 0 : int.parse(m.group(1)!);
+}
+
+String _serverLabel(String url, int index) {
+  try {
+    final String host = Uri.parse(url).host.replaceAll('www.', '');
+    final String first = host.split('.').first;
+    if (first.isNotEmpty) {
+      return first[0].toUpperCase() + first.substring(1);
+    }
+  } catch (e) {
+    // fall through
+  }
+  return 'Server ${index + 1}';
+}
+
+/// Extract every server from a title page: direct m3u8/mp4 streams first
+/// (highest quality first — PissVids/AnalVids primary rule), then embeds.
+/// Landing HTML is never returned as a stream.
+Future<List<AdultServer>> resolveServers(JavSource source) async {
+  final List<AdultServer> out = <AdultServer>[];
+  if (_streamRe.hasMatch(source.url) &&
+      (source.url.contains('.m3u8') || source.url.contains('.mp4'))) {
+    out.add(AdultServer(
+        site: source.site,
+        pageUrl: source.url,
+        name: source.name,
+        streamUrl: source.url,
+        quality: _qualityOf(source.url),
+        uncensored: source.uncensored));
+    return out;
+  }
+  final AdultFetchResult r =
+      await adultGet(source.url, timeoutSec: 14, referer: source.url);
+  if (!r.ok) return out;
+  final String html = _unescape(r.body);
+  final Set<String> seen = <String>{};
+
+  // JSON quality ladders first: {"quality":"1080p","url":"..."} etc.
+  final RegExp ladder = RegExp(
+      r'"(?:quality|label|res)"\s*:\s*"?(\d{3,4})p?"?[^}]{0,200}?"(?:url|file|src)"\s*:\s*"([^"]+)"',
+      caseSensitive: false);
+  for (final RegExpMatch m in ladder.allMatches(html)) {
+    final String u = _abs(source.url, m.group(2) ?? '');
+    if (u.isEmpty || !seen.add(u)) continue;
+    // A ladder entry pointing at an embed page is not a stream: feeding
+    // it to the player as streamUrl was a dead green/yellow row.
+    final bool stream = _streamRe.hasMatch(u);
+    out.add(AdultServer(
+        site: source.site,
+        pageUrl: source.url,
+        name: '${source.name} ${m.group(1)}p',
+        streamUrl: stream ? u : '',
+        embedUrl: stream ? '' : u,
+        quality: int.tryParse(m.group(1) ?? '0') ?? 0,
+        uncensored: source.uncensored));
+  }
+  for (final RegExpMatch m in _streamRe.allMatches(html)) {
+    final String u = m.group(0) ?? '';
+    if (u.isEmpty) continue;
+    final String low = u.toLowerCase();
+    if (low.contains('preview') || low.contains('trailer')) continue;
+    if (!seen.add(u)) continue;
+    out.add(AdultServer(
+        site: source.site,
+        pageUrl: source.url,
+        name: _serverLabel(u, out.length),
+        streamUrl: u,
+        quality: _qualityOf(u),
+        uncensored: source.uncensored));
+  }
+  for (final RegExpMatch m in _embedRe.allMatches(html)) {
+    final String u = _abs(source.url, m.group(1) ?? '');
+    if (u.isEmpty || !seen.add(u)) continue;
+    if (RegExp(r'ads|doubleclick|googlesyndication|facebook|twitter',
+            caseSensitive: false)
+        .hasMatch(u)) {
+      continue;
+    }
+    out.add(AdultServer(
+        site: source.site,
+        pageUrl: source.url,
+        name: _serverLabel(u, out.length),
+        embedUrl: u,
+        quality: _qualityOf(u),
+        uncensored: source.uncensored));
+  }
+  // data-server / server button links (SupJav EVS/VAS/ST..., JavGG hosts)
+  final RegExp btn = RegExp(
+      r'''data-(?:server|embed|link|src)=["']([^"']+)["'][^>]*>([^<]{0,40})''',
+      caseSensitive: false);
+  for (final RegExpMatch m in btn.allMatches(html)) {
+    final String rawBtn = (m.group(1) ?? '').trim();
+    // data-server="1" is a server id, not a URL: resolving it against
+    // the page invented a bogus embed row that could never play.
+    if (!rawBtn.contains('/') && !rawBtn.contains('.')) continue;
+    final String u = _abs(source.url, rawBtn);
+    if (u.isEmpty || !seen.add(u)) continue;
+    final String label = _stripTags(m.group(2) ?? '');
+    final bool stream = u.contains('.m3u8') || u.contains('.mp4');
+    out.add(AdultServer(
+        site: source.site,
+        pageUrl: source.url,
+        name: label.isEmpty ? _serverLabel(u, out.length) : label,
+        streamUrl: stream ? u : '',
+        embedUrl: stream ? '' : u,
+        quality: _qualityOf(u),
+        uncensored: source.uncensored));
+  }
+  out.sort((AdultServer a, AdultServer b) {
+    final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
+    final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
+    if (sa != sb) return sb.compareTo(sa);
+    return b.quality.compareTo(a.quality);
+  });
+  return out.take(24).toList();
+}
+
+/// Probe a stream URL. Green (2) ONLY when the stream itself answers:
+/// HEAD or Range GET with 200/206 and a video/playlist content type, an
+/// #EXTM3U body, or an mp4 ftyp box. 404/410 = red (0). Anything else
+/// (timeout, embed-only, unknown type) = yellow (1), never green.
+Future<int> probeStream(AdultServer server) async {
+  final String url = server.streamUrl;
+  if (url.isEmpty) {
+    server.status = 1;
+    return 1;
+  }
+  final HttpClient client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 8)
+    ..userAgent = _ua;
+  try {
+    final HttpClientRequest req =
+        await client.getUrl(Uri.parse(url)).timeout(
+              const Duration(seconds: 8),
+            );
+    req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-2047');
+    req.headers.set(HttpHeaders.refererHeader, server.pageUrl);
+    final HttpClientResponse res =
+        await req.close().timeout(const Duration(seconds: 8));
+    final int code = res.statusCode;
+    final String type =
+        (res.headers.contentType?.mimeType ?? '').toLowerCase();
+    final List<int> head = <int>[];
+    await for (final List<int> chunk
+        in res.timeout(const Duration(seconds: 8))) {
+      // Cap the chunk too: a server ignoring Range can send MBs in one
+      // chunk before the length check runs.
+      head.addAll(chunk.take(2048 - head.length));
+      if (head.length >= 2048) break;
+    }
+    if (code == 404 || code == 410) {
+      server.status = 0;
+      return 0;
+    }
+    final String text = String.fromCharCodes(head.take(64));
+    final bool playlist = text.contains('#EXTM3U');
+    final bool mp4 = head.length > 8 &&
+        String.fromCharCodes(head.sublist(4, 8)) == 'ftyp';
+    // octet-stream alone is NOT proof: a 200 HTML error page served
+    // as octet-stream painted green (round11 harness). Real streams
+    // behind that type still prove via #EXTM3U / ftyp above.
+    final bool videoType = type.contains('video') ||
+        type.contains('mpegurl') ||
+        type.contains('mp2t');
+    if ((code == 200 || code == 206) && (playlist || mp4 || videoType)) {
+      server.status = 2;
+      return 2;
+    }
+    server.status = 1;
+    return 1;
+  } catch (e) {
+    server.status = 1; // timeout != dead
+    return 1;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Parallel race: resolve+probe up to 24 sources at once, first
+/// stream-proven (green) server wins. onServer reports every server as
+/// it is found/probed so dots can paint spinner -> green/yellow/red.
+/// Returns servers best-first (green, then yellow; red last).
+Future<List<AdultServer>> raceResolve(List<JavSource> sources,
+    {void Function(AdultServer)? onServer}) async {
+  final List<AdultServer> all = <AdultServer>[];
+  final Set<String> seenSource = <String>{};
+  final List<JavSource> jobs = sources
+      .where((JavSource s) => s.url.startsWith('http') && seenSource.add(s.url))
+      .take(24)
+      .toList();
+  final Set<String> seenPlay = <String>{};
+  // Bounded concurrency: 24 sources x up to 24 servers used to probe
+  // ~576 streams at once (socket/memory storm, dots never settled).
+  // Sources resolve 6 at a time in priority order; each batch's
+  // servers probe 12 at a time; total rows capped at 64, same
+  // stream/embed URL from several sites shown once.
+  for (int i = 0; i < jobs.length; i += 6) {
+    final List<JavSource> batch = jobs.skip(i).take(6).toList();
+    final List<List<AdultServer>> resolved = await Future.wait(
+        batch.map((JavSource src) => resolveServers(src)));
+    final List<AdultServer> fresh = <AdultServer>[];
+    for (final List<AdultServer> servers in resolved) {
+      for (final AdultServer s in servers) {
+        if (all.length + fresh.length >= 64) break;
+        if (s.playUrl.isNotEmpty && !seenPlay.add(s.playUrl)) continue;
+        fresh.add(s);
+        if (onServer != null) onServer(s);
+      }
+    }
+    for (int j = 0; j < fresh.length; j += 12) {
+      await Future.wait(fresh.skip(j).take(12).map((AdultServer s) async {
+        await probeStream(s);
+        if (onServer != null) onServer(s);
+      }));
+    }
+    all.addAll(fresh);
+    if (all.length >= 64) break;
+  }
+  all.sort((AdultServer a, AdultServer b) {
+    if (a.status != b.status) return b.status.compareTo(a.status);
+    return b.quality.compareTo(a.quality);
+  });
+  return all;
+}
+
+// ---------------------------------------------------------------- JAV AI
+
+/// JAV AI through the Worker (no key in app). Returns reply text or ''.
+/// History entries: {'r':'u'|'m','t':text} like the old app.
+Future<String> javAiReply(String question, List<Map<String, String>> history,
+    {String evidence = ''}) async {
+  final (int status, String body) = await _postJson(adultWorkerUrl,
+      <String, dynamic>{
+        'route': 'jav-ai-v1',
+        'q': question,
+        'sys':
+            'তুমি Onair JAV AI। শুধু বাংলা হরফে, informal uncensored Bangla-তে '
+                'উত্তর দাও। Greeting হলে শুধু greeting+invite, suggestion শুধু '
+                'চাইলে। Catalogue evidence ছাড়া code/actress/story বানাবে না। '
+                'Code suggest করলে সর্বোচ্চ ৬টা, evidence-এর code-ই শুধু।',
+        'mode': 'jav',
+        'lang': 'bn',
+        'h': history.length > 6
+            ? history.sublist(history.length - 6)
+            : history,
+        'stream': false,
+        'max_tokens': 720,
+        'evidence': evidence,
+      });
+  if (status != 200) return '';
+  try {
+    final dynamic j = jsonDecode(body);
+    if (j is Map && j['reply'] is String) {
+      return (j['reply'] as String).trim();
+    }
+  } catch (e) {
+    return body.trim();
+  }
+  return '';
+}
+
+/// Worker Gemini translation (manga bubble/page text -> Bangla).
+/// Uses the /subtr endpoint shape from the old app: {lines,before,after}.
+Future<List<String>> workerTranslateBangla(List<String> lines) async {
+  if (lines.isEmpty) return <String>[];
+  // Worker caps: <=80 lines, each <=1000 chars, joined <=12000
+  // chars. Batching 60 raw lines 400'd a long paste (60x300 chars
+  // or one >1000-char line) and lost the whole translation.
+  // Split long lines at spaces, batch chunks under every cap,
+  // then reassemble so the result count matches the input.
+  final List<List<String>> chunksOf = <List<String>>[];
+  final List<String> flat = <String>[];
+  for (final String line in lines) {
+    final List<String> chunks = <String>[];
+    var rest = line.trim();
+    while (rest.length > 900) {
+      var cut = rest.lastIndexOf(' ', 900);
+      if (cut < 200) cut = 900;
+      chunks.add(rest.substring(0, cut).trim());
+      rest = rest.substring(cut).trim();
+    }
+    if (rest.isNotEmpty || chunks.isEmpty) chunks.add(rest);
+    chunksOf.add(chunks);
+    flat.addAll(chunks);
+  }
+  final List<String> flatOut = <String>[];
+  var i = 0;
+  while (i < flat.length) {
+    final List<String> batch = <String>[];
+    var chars = 0;
+    while (i < flat.length &&
+        batch.length < 60 &&
+        chars + flat[i].length <= 11000) {
+      batch.add(flat[i]);
+      chars += flat[i].length;
+      i++;
+    }
+    final List<String> part = await _subtrBatch(batch);
+    if (part.isEmpty) return <String>[];
+    flatOut.addAll(part);
+  }
+  final List<String> out = <String>[];
+  var k = 0;
+  for (final List<String> chunks in chunksOf) {
+    out.add(flatOut.skip(k).take(chunks.length).join(' ').trim());
+    k += chunks.length;
+  }
+  return out;
+}
+
+Future<List<String>> _subtrBatch(List<String> capped) async {
+  final (int status, String body) = await _postJson(
+      '$adultWorkerUrl/subtr',
+      <String, dynamic>{
+        'lines': capped,
+        'target': 'bn',
+        'style': 'spoken-common',
+        'glossary': 1,
+        'before': '',
+        'after': '',
+      },
+      timeoutSec: 60);
+  if (status != 200) return <String>[];
+  try {
+    final dynamic j = jsonDecode(body);
+    if (j is Map && j['lines'] is List) {
+      final List<dynamic> got = j['lines'] as List<dynamic>;
+      // Count mismatch = shifted lines: reject whole batch, caller
+      // shows the honest fallback instead of wrong Bangla.
+      if (got.length != capped.length ||
+          got.any((dynamic e) => e is! String)) {
+        return <String>[];
+      }
+      return got.cast<String>();
+    }
+  } catch (e) {
+    debugPrint('Worker translate failed: $e');
+  }
+  return <String>[];
+}
+
+// ---------------------------------------------------------------- collect
+
+/// Collect-mode export text (admin). adult.dart stores entries in a pref
+/// and copies this to the clipboard; no file plugin needed.
+String collectExport(List<Map<String, String>> entries) {
+  final StringBuffer b = StringBuffer();
+  b.writeln('# Onair collect export ${DateTime.now().toIso8601String()}');
+  b.writeln('# ${entries.length} entries');
+  for (final Map<String, String> e in entries) {
+    b.writeln(jsonEncode(e));
+  }
+  return b.toString();
+}
+
+// ------------------------------------------------------------- JAVair 46
+// Old virtual channels: queue lists extracted to indian-logos.js
+// (JAVAIR_QUEUES: mism 403 / gtj 51 / neob 27 [code, supjavId, tier],
+// plus = 20 MISM codes). Playback page = supjav.com/<id>.html.
+
+class JavAirChannel {
+  const JavAirChannel(this.id, this.name, this.queueKey);
+  final String id; // jav-mism | jav-mism-plus | jav-gtj | jav-neob
+  final String name;
+  final String queueKey; // mism | plus | gtj | neob
+}
+
+const List<JavAirChannel> javAirChannels = <JavAirChannel>[
+  JavAirChannel('jav-mism', 'JAVair MISM', 'mism'),
+  JavAirChannel('jav-mism-plus', 'JAVair MISM+', 'plus'),
+  JavAirChannel('jav-gtj', 'JAVair GTJ', 'gtj'),
+  JavAirChannel('jav-neob', 'JAVair NEOB', 'neob'),
+];
+
+class JavAirEntry {
+  JavAirEntry(this.code, this.supjavId, this.tier);
+  final String code;
+  final String supjavId;
+  final String tier; // A | B | C
+  String get pageUrl => 'https://supjav.com/$supjavId.html';
+
+  /// Slot length for the live schedule: real duration learned by
+  /// PlayerActivity from the stream itself (pref learnedDurations,
+  /// part 46) wins, then catalogue duration, else a fixed 2h JAV
+  /// slot estimate. Learned values are per-phone, so two phones can
+  /// drift apart until both have played an entry — honest PARTIAL.
+  int get durationSec {
+    final int learned = _learnedDurations[code.toUpperCase()] ?? 0;
+    if (learned > 300 && learned <= 43200) return learned;
+    final int d = JavCatalogue.instance.exact(code)?.durationSec ?? 0;
+    return d > 300 ? d : 7200;
+  }
+
+  bool get durationIsReal =>
+      ((_learnedDurations[code.toUpperCase()] ?? 0) > 300 &&
+          (_learnedDurations[code.toUpperCase()] ?? 0) <= 43200) ||
+      (JavCatalogue.instance.exact(code)?.durationSec ?? 0) > 300;
+}
+
+/// Real stream durations (seconds by code) persisted by
+/// PlayerActivity; loaded from pref by the UI layer (no bridge
+/// import here, keeps this file self-contained).
+final Map<String, int> _learnedDurations = <String, int>{};
+
+void setLearnedDurationsJson(String? raw) {
+  _learnedDurations.clear();
+  if (raw == null || raw.isEmpty) return;
+  try {
+    final dynamic j = jsonDecode(raw);
+    if (j is Map) {
+      j.forEach((dynamic k, dynamic v) {
+        final int sec = v is num ? v.toInt() : int.tryParse('$v') ?? 0;
+        // Cap: a corrupt huge duration owned the schedule forever.
+        if (sec > 300 && sec <= 43200) {
+          _learnedDurations['$k'.toUpperCase()] = sec;
+        }
+      });
+    }
+  } catch (e) {
+    debugPrint('learnedDurations parse failed: $e');
+  }
+  _javAirSlotCache.clear(); // schedule lengths may have changed
+}
+
+/// Where a JAVair channel is "on air" right now (46 live-sync).
+class JavAirSlot {
+  JavAirSlot(this.index, this.entry, this.offsetSec, this.next);
+  final int index; // index into the deterministic queue
+  final JavAirEntry entry;
+  final int offsetSec; // seconds into [entry] at schedule time
+  final JavAirEntry? next;
+  String get offsetLabel {
+    final int h = offsetSec ~/ 3600;
+    final int m = (offsetSec % 3600) ~/ 60;
+    final int sec = offsetSec % 60;
+    String two(int v) => v.toString().padLeft(2, '0');
+    return h > 0 ? '$h:${two(m)}:${two(sec)}' : '${two(m)}:${two(sec)}';
+  }
+}
+
+int _javAirSeed(String queueKey, DateTime dayUtc) {
+  // FNV-1a over queueKey + UTC day: same seed on every device that
+  // day, so every viewer walks the same queue (live-sync), and the
+  // order reshuffles at UTC midnight like a broadcast day.
+  int h = 0x811c9dc5;
+  final String k =
+      '$queueKey|${dayUtc.year}-${dayUtc.month}-${dayUtc.day}';
+  for (final int c in k.codeUnits) {
+    h = ((h ^ c) * 0x01000193) & 0x7fffffff;
+  }
+  return h;
+}
+
+/// Deterministic "now playing" for a channel: epoch seconds modulo
+/// the total queue duration, walked entry by entry. Pure function of
+/// (queueKey, now) — no server, no key, same result everywhere.
+final Map<String, (JavAirSlot?, int)> _javAirSlotCache =
+    <String, (JavAirSlot?, int)>{};
+
+JavAirSlot? javAirNow(String queueKey, {DateTime? now}) {
+  // Cache the slot, not a frozen offset: per-minute caching left
+  // the LIVE offset (and the seek start) up to 59 s behind real
+  // time. Advance the cached offset by elapsed seconds; recompute
+  // only when it would cross into the next entry.
+  if (now == null) {
+    final int epochSec =
+        DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+    final (JavAirSlot?, int)? hit = _javAirSlotCache[queueKey];
+    if (hit != null) {
+      final JavAirSlot? slot = hit.$1;
+      final int elapsed = epochSec - hit.$2;
+      if (slot == null && elapsed < 60) return null;
+      if (slot != null &&
+          elapsed >= 0 &&
+          slot.offsetSec + elapsed < slot.entry.durationSec) {
+        return JavAirSlot(slot.index, slot.entry,
+            slot.offsetSec + elapsed, slot.next);
+      }
+    }
+    final JavAirSlot? slot = _javAirNow(queueKey);
+    if (_javAirSlotCache.length > 16) _javAirSlotCache.clear();
+    _javAirSlotCache[queueKey] = (slot, epochSec);
+    return slot;
+  }
+  return _javAirNow(queueKey, now: now);
+}
+
+JavAirSlot? _javAirNow(String queueKey, {DateTime? now}) {
+  final List<JavAirEntry> queue = buildJavAirQueue(queueKey, now: now);
+  if (queue.isEmpty) return null;
+  final int total =
+      queue.fold<int>(0, (int a, JavAirEntry e) => a + e.durationSec);
+  if (total <= 0) return null;
+  final int epochSec =
+      (now ?? DateTime.now()).toUtc().millisecondsSinceEpoch ~/ 1000;
+  int pos = epochSec % total;
+  for (int i = 0; i < queue.length; i++) {
+    final int d = queue[i].durationSec;
+    if (pos < d) {
+      return JavAirSlot(
+          i, queue[i], pos, queue[(i + 1) % queue.length]);
+    }
+    pos -= d;
+  }
+  return JavAirSlot(0, queue.first, 0, queue.length > 1 ? queue[1] : null);
+}
+
+/// Queue rotated so the live slot is first, then the rest of the
+/// broadcast day in schedule order (wraps). Playback starts here.
+List<JavAirEntry> javAirQueueFromNow(String queueKey, {DateTime? now}) {
+  final DateTime at = now ?? DateTime.now(); // one instant, no boundary split
+  final List<JavAirEntry> queue = buildJavAirQueue(queueKey, now: at);
+  final JavAirSlot? slot = javAirNow(queueKey, now: at);
+  if (slot == null || slot.index == 0) return queue;
+  return <JavAirEntry>[
+    ...queue.skip(slot.index),
+    ...queue.take(slot.index),
+  ];
+}
+
+List<JavAirEntry> javAirEntries(String queueKey) {
+  final Map<String, dynamic> q = JavCatalogue.instance.javAirQueues;
+  List<dynamic> rows = q[queueKey] is List
+      ? q[queueKey] as List<dynamic>
+      : <dynamic>[];
+  if (queueKey == 'plus') {
+    final Set<String> plus = rows.map((dynamic e) => '$e').toSet();
+    rows = (q['mism'] is List ? q['mism'] as List<dynamic> : <dynamic>[])
+        .where((dynamic e) =>
+            e is List && e.isNotEmpty && plus.contains('${e[0]}'))
+        .toList();
+  }
+  return rows
+      .whereType<List<dynamic>>()
+      .where((List<dynamic> e) => e.length >= 2)
+      .map((List<dynamic> e) => JavAirEntry(
+          '${e[0]}', '${e[1]}', e.length > 2 ? '${e[2]}' : 'B'))
+      // 'null' code / path-shaped id built a bogus SupJav URL.
+      .where((JavAirEntry e) =>
+          RegExp(r'^[A-Za-z0-9][A-Za-z0-9-]*$').hasMatch(e.code) &&
+          RegExp(r'^\d+$').hasMatch(e.supjavId))
+      .toList();
+}
+
+/// Port of old javBuildQ(): tier-weighted shuffled queue.
+/// MISM+ plain shuffle; GTJ A1/B1/C8, NEOB A3/B4/C3, MISM A6/B3/C1.
+List<JavAirEntry> buildJavAirQueue(String queueKey,
+    {Random? random, DateTime? now}) {
+  // Default = deterministic per UTC day (46 live-sync); an explicit
+  // [random] still gives the old free shuffle for tests/callers.
+  final Random rnd = random ??
+      Random(_javAirSeed(queueKey, (now ?? DateTime.now()).toUtc()));
+  final List<JavAirEntry> list = javAirEntries(queueKey);
+  if (queueKey == 'plus' || list.length < 4) {
+    return list..shuffle(rnd);
+  }
+  final Map<String, List<JavAirEntry>> tier = <String, List<JavAirEntry>>{
+    'A': <JavAirEntry>[],
+    'B': <JavAirEntry>[],
+    'C': <JavAirEntry>[],
+  };
+  for (final JavAirEntry e in list) {
+    (tier[e.tier] ?? tier['B']!).add(e);
+  }
+  final Map<String, List<JavAirEntry>> bag = <String, List<JavAirEntry>>{
+    'A': <JavAirEntry>[],
+    'B': <JavAirEntry>[],
+    'C': <JavAirEntry>[],
+  };
+  void take(String t, int n, List<JavAirEntry> out) {
+    if (tier[t]!.isEmpty) return;
+    int guard = 0;
+    // Guard scales with the tier: 300 stopped before finding the
+    // last unseen entries of a >300 tier.
+    while (n > 0 && guard++ < tier[t]!.length * 2 + 10) {
+      if (bag[t]!.isEmpty) bag[t] = List<JavAirEntry>.from(tier[t]!)..shuffle(rnd);
+      final JavAirEntry e = bag[t]!.removeLast();
+      if (!out.contains(e)) {
+        out.add(e);
+        n--;
+      }
+    }
+  }
+
+  final bool gtj = queueKey == 'gtj';
+  final bool neob = queueKey == 'neob';
+  final int rounds = neob
+      ? max(1,
+          max((tier['A']!.length / 3).ceil(),
+              max((tier['B']!.length / 4).ceil(), (tier['C']!.length / 3).ceil())))
+      : gtj
+          ? max(tier['A']!.length,
+              max(tier['B']!.length, max((tier['C']!.length / 8).ceil(), 1)))
+          // Every tier must be reachable: rounds from B alone dropped
+      // A/C entries when B was the small tier.
+      : max(1,
+          max((tier['A']!.length / 6).ceil(),
+              max((tier['B']!.length / 3).ceil(), tier['C']!.length)));
+  final List<JavAirEntry> out = <JavAirEntry>[];
+  for (int i = 0; i < rounds; i++) {
+    final List<JavAirEntry> block = <JavAirEntry>[];
+    if (neob) {
+      take('A', 3, block);
+      take('B', 4, block);
+      take('C', 3, block);
+    } else if (gtj) {
+      take('A', 1, block);
+      take('B', 1, block);
+      take('C', 8, block);
+    } else {
+      take('A', 6, block);
+      take('B', 3, block);
+      take('C', 1, block);
+    }
+    block.shuffle(rnd);
+    out.addAll(block);
+  }
+  return out;
+}
+
+/// Resolve one JAVair entry: SupJav page first (old route), catalogue
+/// sources for the same code as backup. blocked=true means SupJav
+/// answered with a Cloudflare/verify wall (surface Verify, never drop).
+Future<({AdultServer? server, bool blocked})> resolveJavAirEntry(
+    JavAirEntry entry) async {
+  final List<JavSource> sources = <JavSource>[
+    JavSource('supjav', entry.pageUrl, -1),
+  ];
+  final JavItem? cat = JavCatalogue.instance.exact(entry.code);
+  if (cat != null) sources.addAll(cat.sources);
+  final List<AdultServer> servers = await raceResolve(sources);
+  final List<AdultServer> usable =
+      servers.where((AdultServer s) => s.status != 0).toList();
+  if (usable.isNotEmpty) return (server: usable.first, blocked: false);
+  // Only now spend a fetch on the Verify question (the old code fetched
+  // the SupJav page, then raceResolve fetched it again). All-red also
+  // lands here: a proven-dead server must not be queued as "ready".
+  final AdultFetchResult page = await adultGet(entry.pageUrl, timeoutSec: 14);
+  return (server: null, blocked: page.blocked);
+}
+
+// ------------------------------------------------------- stars 84 / 85
+// Old STAR_API: Worker /stars -> {v:1, stars:[{id,n,i,fi,c,a,...}]}
+// c: ws=Web Series, we=Western, jv=JAV. No key in app.
+
+class StarItem {
+  StarItem(this.raw);
+  final Map<String, dynamic> raw;
+  String get id => '${raw['id'] ?? ''}';
+  String get name => '${raw['n'] ?? raw['name'] ?? ''}';
+  String get photo =>
+      '${raw['i'] ?? raw['photo'] ?? raw['avatar'] ?? raw['img'] ?? ''}';
+  String get photoFallback =>
+      '${raw['fi'] ?? raw['fallback'] ?? raw['cover'] ?? ''}';
+  String get cat => '${raw['c'] ?? raw['cat'] ?? ''}'; // ws | we | jv
+  List<String> get aliases => raw['a'] is List
+      ? (raw['a'] as List<dynamic>).map((dynamic e) => '$e').toList()
+      : ('${raw['a'] ?? ''}'.isEmpty
+          ? <String>[]
+          : '${raw['a']}'.split(',').map((String e) => e.trim()).toList());
+  /// Gallery photos when the Worker row carries them (photos/gallery/
+  /// pics: url strings or {u/th/url} maps); empty otherwise — the
+  /// profile then falls back to video posters, never a dead tab.
+  List<String> get gallery {
+    final dynamic v = raw['photos'] ?? raw['gallery'] ?? raw['pics'];
+    if (v is! List) return <String>[];
+    final List<String> out = <String>[];
+    for (final dynamic e in v) {
+      final String u = e is Map
+          ? '${e['u'] ?? e['url'] ?? e['th'] ?? e['thumb'] ?? ''}'
+          : '$e';
+      if (u.startsWith('http') && !out.contains(u)) out.add(u);
+    }
+    return out;
+  }
+}
+
+Future<List<StarItem>> fetchStars() async {
+  final AdultFetchResult r =
+      await adultGet('$adultWorkerUrl/stars', timeoutSec: 20);
+  if (!r.ok) return <StarItem>[];
+  try {
+    final dynamic j = jsonDecode(r.body);
+    final List<dynamic> list =
+        (j is Map ? j['stars'] as List<dynamic>? : null) ?? <dynamic>[];
+    return list
+        .whereType<Map<dynamic, dynamic>>()
+        .map((Map<dynamic, dynamic> e) =>
+            StarItem(Map<String, dynamic>.from(e)))
+        .where((StarItem s) => s.name.isNotEmpty && s.id.isNotEmpty)
+        .toList();
+  } catch (e) {
+    debugPrint('stars fetch failed: $e');
+    return <StarItem>[];
+  }
+}
+
+// ---------------------------------------------------------- shorts 86
+// Javtiful reel: browse/search listing, stream via old ticket POST
+// (javtiful.com/video/<id>/playback), fallback = generic raceResolve.
+
+Future<List<JavItem>> fetchJavShorts({String actress = ''}) async {
+  final AdultSite site =
+      javSites.firstWhere((AdultSite s) => s.id == 'javtiful');
+  final String url =
+      actress.isEmpty ? site.browseUrl() : site.searchUrl(actress);
+  final AdultFetchResult r = await adultGet(url, timeoutSec: 15);
+  if (r.ok) {
+    final Set<String> seenShort = <String>{};
+    final List<JavItem> items = parseListing(r.body, site, r.url, limit: 80)
+        .where((JavItem i) =>
+            i.url.contains('/video/') && seenShort.add(i.url))
+        .toList();
+    if (items.isNotEmpty) return items;
+  }
+  // Catalogue fallback so the reel is never a dead screen. Await the
+  // load: opening Shorts before the hub left items empty here.
+  await JavCatalogue.instance.load();
+  final JavCatalogue cat = JavCatalogue.instance;
+  return actress.isEmpty
+      ? cat.items.where((JavItem i) => i.poster.isNotEmpty).take(80).toList()
+      : cat.byActress(actress, limit: 80);
+}
+
+Future<AdultServer?> resolveShortStream(JavItem item) async {
+  if (item.site == 'javtiful' || item.url.contains('javtiful.com')) {
+    final AdultServer? s = await _javtifulStream(item);
+    if (s != null) return s;
+  }
+  final List<AdultServer> servers = await raceResolve(item.sources);
+  final List<AdultServer> usable =
+      servers.where((AdultServer s) => s.status != 0).toList();
+  return usable.isNotEmpty ? usable.first : null;
+}
+
+Future<AdultServer?> _javtifulStream(JavItem item) async {
+  final AdultFetchResult page = await adultGet(item.url, timeoutSec: 14);
+  if (!page.ok) return null;
+  String videoId =
+      RegExp(r'''videoId["']?\s*:\s*"?(\d+)''').firstMatch(page.body)?.group(1) ??
+          '';
+  if (videoId.isEmpty) {
+    videoId =
+        RegExp(r'javtiful\.com/(?:[a-z]{2}/)?video/(\d+)')
+                .firstMatch(item.url)
+                ?.group(1) ??
+            '';
+  }
+  String ticket =
+      RegExp(r'''ticket["']?\s*:\s*["']([^"']+)["']''')
+              .firstMatch(page.body)
+              ?.group(1) ??
+          '';
+  if (videoId.isEmpty || ticket.isEmpty) return null;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    final HttpClient client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..userAgent = _ua;
+    try {
+      final HttpClientRequest req = await client.postUrl(
+          Uri.parse('https://javtiful.com/video/$videoId/playback'));
+      // Ticket + referer must not follow a cross-host redirect.
+      req.followRedirects = false;
+      req.headers.contentType =
+          ContentType('application', 'x-www-form-urlencoded');
+      req.headers.set(HttpHeaders.refererHeader, item.url);
+      req.add(utf8.encode('ticket=${Uri.encodeComponent(ticket)}'));
+      final HttpClientResponse res =
+          await req.close().timeout(const Duration(seconds: 10));
+      final List<int> raw = <int>[];
+      await for (final List<int> chunk
+          in res.timeout(const Duration(seconds: 10))) {
+        raw.addAll(chunk);
+        if (raw.length > 1024 * 1024) break;
+      }
+      final String body = utf8.decode(raw, allowMalformed: true);
+      final dynamic j = jsonDecode(body);
+      if (res.statusCode == 409 && j is Map && j['renewTicket'] != null) {
+        ticket = '${j['renewTicket']}';
+        continue;
+      }
+      final List<dynamic> sources =
+          (j is Map ? j['sources'] as List<dynamic>? : null) ?? <dynamic>[];
+      final List<AdultServer> out = <AdultServer>[];
+      for (final dynamic e in sources) {
+        if (e is! Map || '${e['src'] ?? ''}'.isEmpty) continue;
+        final int h = _asInt(e['size']) > 0
+            ? _asInt(e['size'])
+            : _qualityOf('${e['label'] ?? ''}');
+        final String stream = _abs('https://javtiful.com', '${e['src']}');
+        if (!stream.startsWith('https://')) continue;
+        out.add(AdultServer(
+          site: 'javtiful',
+          pageUrl: item.url,
+          name: h > 0 ? 'Javtiful ${h}p' : 'Javtiful',
+          streamUrl: stream,
+          quality: h,
+          uncensored: hasUncensoredMarker('${item.code} ${item.title} ${item.url}'),
+        ));
+      }
+      if (out.isEmpty) return null;
+      out.sort((AdultServer a, AdultServer b) =>
+          b.quality.compareTo(a.quality));
+      // Probe in preference order (<=1080 first): a red best quality
+      // must fall through to the next server, not play dead.
+      final List<AdultServer> ordered = <AdultServer>[
+        ...out.where((AdultServer s) => s.quality > 0 && s.quality <= 1080),
+        ...out.where((AdultServer s) => s.quality == 0 || s.quality > 1080),
+      ];
+      for (final AdultServer s in ordered.take(3)) {
+        await probeStream(s);
+        if (s.status != 0) return s;
+      }
+      return null;
+    } catch (e) {
+      debugPrint('javtiful playback failed: $e');
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+  return null;
+}
+
+// ------------------------------------------------------- exclusive 91
+// Old ES_DATA: sport Worker /lg /pb /et /fp (top-4), dedupe by handle.
+
+const String sportWorkerUrl =
+    'https://onair-sport-live.tausif01729.workers.dev';
+
+class CreatorItem {
+  CreatorItem(this.raw, this.source);
+  final Map<String, dynamic> raw;
+  final String source; // LeakGallery | PimpBunny | EroThots | Fapello
+  String get id => '${raw['id'] ?? ''}';
+  String get name => '${raw['name'] ?? raw['handle'] ?? ''}';
+  String get handle => '${raw['handle'] ?? ''}';
+  String get avatar => '${raw['avatar'] ?? ''}';
+  String get cover => '${raw['cover'] ?? ''}';
+  String get bio => '${raw['bio'] ?? ''}';
+  // Cached: the getter rebuilt (copied) every map on every access,
+  // and grids read .length + [i] per card — O(n^2) copies per build.
+  List<Map<String, dynamic>>? _photosCache;
+  List<Map<String, dynamic>>? _videosCache;
+  Object? _photosSrc;
+  Object? _videosSrc;
+  List<Map<String, dynamic>> get photos {
+    if (!identical(_photosSrc, raw['photos'])) {
+      _photosSrc = raw['photos'];
+      _photosCache = _maps(raw['photos']);
+    }
+    return _photosCache!;
+  }
+
+  List<Map<String, dynamic>> get videos {
+    if (!identical(_videosSrc, raw['videos'])) {
+      _videosSrc = raw['videos'];
+      _videosCache = _maps(raw['videos']);
+    }
+    return _videosCache!;
+  }
+  static List<Map<String, dynamic>> _maps(dynamic v) => v is List
+      ? v
+          .whereType<Map<dynamic, dynamic>>()
+          .map((Map<dynamic, dynamic> e) => Map<String, dynamic>.from(e))
+          .toList()
+      : <Map<String, dynamic>>[];
+}
+
+Future<List<CreatorItem>> fetchExclusiveCreators() async {
+  const List<List<String>> routes = <List<String>>[
+    <String>['/lg', 'LeakGallery'],
+    <String>['/pb', 'PimpBunny'],
+    <String>['/et', 'EroThots'],
+    <String>['/fp', 'Fapello'],
+  ];
+  final List<List<CreatorItem>> all = await Future.wait(routes.map(
+      (List<String> route) async {
+    final AdultFetchResult r =
+        await adultGet('$sportWorkerUrl${route[0]}', timeoutSec: 25);
+    if (!r.ok) return <CreatorItem>[];
+    try {
+      final dynamic j = jsonDecode(r.body);
+      final List<dynamic> list = j is List
+          ? j
+          : ((j is Map ? j['creators'] as List<dynamic>? : null) ??
+              <dynamic>[]);
+      return list
+          .whereType<Map<dynamic, dynamic>>()
+          .map((Map<dynamic, dynamic> e) =>
+              CreatorItem(Map<String, dynamic>.from(e), route[1]))
+          .where((CreatorItem c) => c.name.isNotEmpty)
+          .toList();
+    } catch (e) {
+      return <CreatorItem>[];
+    }
+  }));
+  final Map<String, CreatorItem> byHandle = <String, CreatorItem>{};
+  for (final CreatorItem c in all.expand((List<CreatorItem> l) => l)) {
+    String key = (c.handle.isEmpty ? c.name : c.handle)
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '');
+    // Non-Latin names strip to '' and every such creator merged into one.
+    if (key.isEmpty) key = (c.handle.isEmpty ? c.name : c.handle).toLowerCase();
+    final CreatorItem? old = byHandle[key];
+    if (old == null) {
+      byHandle[key] = c;
+    } else {
+      // Same creator on several top-4 sites: keep every photo/video.
+      old.raw['photos'] = <dynamic>[...old.photos, ...c.photos];
+      old.raw['videos'] = <dynamic>[...old.videos, ...c.videos];
+      if (old.avatar.isEmpty) old.raw['avatar'] = c.avatar;
+      if (old.cover.isEmpty) old.raw['cover'] = c.cover;
+    }
+  }
+  return byHandle.values.toList();
+}
+
+// --------------------------------------------------- wetreel/reddit 92
+// Old Wetreel feed = RedGIFs (temporary token) + TikPorn + Shorties.
+// Reddit added as its own reel source (public JSON, may 403 -> empty).
+
+/// Why the last reel fetch came back empty ('' = it did not):
+/// the UI must tell "Reddit blocked us (403)" from "no reels",
+/// instead of one dead "load হয়নি" for both (92 graceful).
+String lastReelFetchError = '';
+
+class ReelItem {
+  ReelItem({
+    required this.id,
+    required this.title,
+    required this.poster,
+    required this.streamUrl,
+    required this.pageUrl,
+    required this.source,
+    this.creator = '',
+  });
+  final String id;
+  final String title;
+  final String poster;
+  final String streamUrl;
+  final String pageUrl;
+  final String source; // RedGIF | Reddit
+  final String creator;
+}
+
+Future<List<ReelItem>> fetchWetreelReels(
+    {String query = '', int page = 1}) async {
+  final AdultFetchResult tok = await adultGet(
+      'https://api.redgifs.com/v2/auth/temporary',
+      timeoutSec: 12,
+      referer: 'https://www.redgifs.com/');
+  String token = '';
+  try {
+    final dynamic j = jsonDecode(tok.body);
+    // A non-string token stringified into a junk Authorization header.
+    if (j is Map && j['token'] is String) {
+      token = (j['token'] as String).trim();
+      if (token.contains(RegExp(r'\s'))) token = '';
+    }
+  } catch (e) {
+    token = '';
+  }
+  final String url = query.trim().isEmpty
+      ? 'https://api.redgifs.com/v2/gifs/search?order=trending&count=40&page=$page'
+      : 'https://api.redgifs.com/v2/gifs/search?search_text='
+          '${Uri.encodeComponent(query.trim())}&count=40&page=$page';
+  final AdultFetchResult r = await adultGet(url,
+      timeoutSec: 15,
+      referer: 'https://www.redgifs.com/',
+      headers: <String, String>{
+        HttpHeaders.acceptHeader: 'application/json',
+        if (token.isNotEmpty)
+          HttpHeaders.authorizationHeader: 'Bearer $token',
+      });
+  if (r.status != 200) {
+    lastReelFetchError = 'RedGIF HTTP ${r.status}';
+    return <ReelItem>[];
+  }
+  try {
+    final dynamic j = jsonDecode(r.body);
+    final List<dynamic> gifs =
+        (j is Map && j['gifs'] is List) ? j['gifs'] as List<dynamic> : <dynamic>[];
+    final List<ReelItem> out = <ReelItem>[];
+    for (final dynamic g in gifs) {
+      if (g is! Map) continue;
+      final Map<dynamic, dynamic> urls = g['urls'] is Map
+          ? g['urls'] as Map<dynamic, dynamic>
+          : <dynamic, dynamic>{};
+      final String stream = '${urls['hd'] ?? urls['sd'] ?? ''}';
+      // Empty id -> every such reel shares one pageUrl, so dedupe
+      // and the saved/liked key collapse distinct reels into one.
+      if (!stream.startsWith('https://') || '${g['id'] ?? ''}'.isEmpty) {
+        continue;
+      }
+      final String poster = '${urls['poster'] ?? urls['thumbnail'] ?? ''}';
+      out.add(ReelItem(
+        id: '${g['id'] ?? ''}',
+        title: '${g['title'] ?? g['description'] ?? ''}',
+        poster: poster.startsWith('https://') ? poster : '',
+        streamUrl: stream,
+        pageUrl:
+            'https://www.redgifs.com/watch/${Uri.encodeComponent('${g['id'] ?? ''}')}',
+        source: 'RedGIF',
+        creator: '${g['userName'] ?? ''}',
+      ));
+    }
+    lastReelFetchError = out.isEmpty ? 'RedGIF: no playable reels' : '';
+    return out;
+  } catch (e) {
+    debugPrint('wetreel redgifs failed: $e');
+    lastReelFetchError = 'RedGIF reply পড়া গেল না';
+    return <ReelItem>[];
+  }
+}
+
+final Map<String, String> _redditAfter = <String, String>{};
+
+Future<List<ReelItem>> fetchRedditReels(
+    {String query = '', int page = 1}) async {
+  if (page <= 1) _redditAfter.remove(query.trim());
+  final String after =
+      page <= 1 ? '' : (_redditAfter[query.trim()] ?? '');
+  // Page >1 with no cursor would refetch page 1 forever (the UI then
+  // dedupes to nothing and retries on every swipe near the end).
+  if (page > 1 && after.isEmpty) return <ReelItem>[];
+  final String tail =
+      after.isEmpty ? '' : '&after=${Uri.encodeQueryComponent(after)}';
+  final String url = query.trim().isEmpty
+      ? 'https://www.reddit.com/r/nsfw/hot.json?limit=40&raw_json=1$tail'
+      : 'https://www.reddit.com/search.json?q='
+          '${Uri.encodeComponent(query.trim())}&type=link&limit=40&raw_json=1$tail';
+  final AdultFetchResult r = await adultGet(url, timeoutSec: 15);
+  if (!r.ok) {
+    lastReelFetchError = r.status == 403
+        ? 'Reddit blocked (403) — Open site থেকে Verify করুন'
+        : 'Reddit HTTP ${r.status}';
+    return <ReelItem>[];
+  }
+  try {
+    final dynamic j = jsonDecode(r.body);
+    if (j is! Map || j['data'] is! Map) return <ReelItem>[];
+    final Map<dynamic, dynamic> data =
+        j['data'] as Map<dynamic, dynamic>;
+    _redditAfter[query.trim()] = '${data['after'] ?? ''}';
+    final List<dynamic> children =
+        data['children'] is List ? data['children'] as List<dynamic> : <dynamic>[];
+    final List<ReelItem> out = <ReelItem>[];
+    for (final dynamic ch in children) {
+      if (ch is! Map || ch['data'] is! Map) continue;
+      final Map<dynamic, dynamic> d =
+          ch['data'] as Map<dynamic, dynamic>;
+      String stream = '';
+      // media / secure_media / crosspost parent all carry the video.
+      for (final dynamic holder in <dynamic>[
+        d['media'],
+        d['secure_media'],
+        if (d['crosspost_parent_list'] is List &&
+            (d['crosspost_parent_list'] as List).isNotEmpty &&
+            (d['crosspost_parent_list'] as List).first is Map)
+          ((d['crosspost_parent_list'] as List).first as Map)['media'],
+      ]) {
+        if (stream.isNotEmpty) break;
+        if (holder is Map && holder['reddit_video'] is Map) {
+          final Map<dynamic, dynamic> rv =
+              holder['reddit_video'] as Map<dynamic, dynamic>;
+          // hls_url carries audio; fallback_url is video-only DASH
+          // (silent reels). Prefer HLS, keep fallback as backup.
+          stream = '${rv['hls_url'] ?? ''}';
+          if (!stream.startsWith('https://')) {
+            stream = '${rv['fallback_url'] ?? ''}';
+          }
+        }
+      }
+      if (stream.isEmpty) {
+        final String u = '${d['url_overridden_by_dest'] ?? d['url'] ?? ''}';
+        if (u.contains('.mp4')) stream = u;
+        // Imgur .gifv is an mp4 under the same name.
+        if (u.endsWith('.gifv')) {
+          stream = '${u.substring(0, u.length - 5)}.mp4';
+        }
+      }
+      // No permalink -> pageUrl is the bare domain for every such
+      // post: dedupe/saved keys collide across distinct reels.
+      final String permalink = '${d['permalink'] ?? ''}';
+      if (!stream.startsWith('https://') || !permalink.startsWith('/')) {
+        continue;
+      }
+      String poster = '${d['thumbnail'] ?? ''}';
+      if (!poster.startsWith('https://')) poster = '';
+      out.add(ReelItem(
+        id: '${d['id'] ?? ''}',
+        title: '${d['title'] ?? ''}',
+        poster: poster,
+        streamUrl: stream,
+        pageUrl: 'https://www.reddit.com$permalink',
+        source: 'Reddit',
+        creator: '${d['author'] ?? ''}',
+      ));
+    }
+    lastReelFetchError = out.isEmpty ? 'Reddit: no video posts' : '';
+    return out;
+  } catch (e) {
+    debugPrint('reddit reels failed: $e');
+    lastReelFetchError = 'Reddit reply পড়া গেল না';
+    return <ReelItem>[];
+  }
+}
+
+// ------------------------------------------------------------ manga 95
+// Worker prep spec (NO API key in app; Gemini keys stay in Worker):
+//   POST $adultWorkerUrl/manga-ocr
+//   body {route:'manga-ocr-v1', imageUrl, lang:'bn', manga, chapter, page}
+//   200  {ok:true, lines:[{text,bangla,x,y,w,h}], bangla:'...'}
+// Worker side to add: fetch imageUrl, Gemini vision OCR + Bangla
+// translation (common spoken Bangla), cache by imageUrl hash, return
+// lines in reading order. Until that route exists this returns empty
+// and the reader falls back to paste-text -> /subtr translation.
+
+class MangaOcrLine {
+  MangaOcrLine(this.text, this.bangla);
+  final String text;
+  final String bangla;
+}
+
+Future<List<MangaOcrLine>> workerMangaOcrBangla(String imageUrl,
+    {String manga = '', String chapter = '', int page = 0}) async {
+  // Worker only fetches public https; anything else is a certain
+  // 400 after a round trip.
+  if (!imageUrl.startsWith('https://') || imageUrl.length > 2048) {
+    return <MangaOcrLine>[];
+  }
+  final (int status, String body) = await _postJson(
+      '$adultWorkerUrl/manga-ocr',
+      <String, dynamic>{
+        'route': 'manga-ocr-v1',
+        'imageUrl': imageUrl,
+        'lang': 'bn',
+        'manga': String.fromCharCodes(manga.runes.take(120)),
+        'chapter': String.fromCharCodes(chapter.runes.take(60)),
+        'page': page < 0 ? 0 : page,
+      },
+      timeoutSec: 60);
+  if (status != 200) return <MangaOcrLine>[];
+  try {
+    final dynamic j = jsonDecode(body);
+    if (j is Map && j['lines'] is List) {
+      final List<MangaOcrLine> out = <MangaOcrLine>[];
+      for (final Map<dynamic, dynamic> e
+          in (j['lines'] as List<dynamic>)
+              .whereType<Map<dynamic, dynamic>>()
+              .take(60)) {
+        final String bangla = e['bangla'] is String
+            ? String.fromCharCodes(
+                (e['bangla'] as String).trim().runes.take(1000))
+            : '';
+        // Whitespace-only and consecutive duplicates painted blank
+        // / repeated lines over the page.
+        if (bangla.isEmpty ||
+            (out.isNotEmpty && out.last.bangla == bangla)) {
+          continue;
+        }
+        out.add(MangaOcrLine(
+            e['text'] is String
+                ? String.fromCharCodes(
+                    (e['text'] as String).runes.take(1000))
+                : '',
+            bangla));
+      }
+      if (out.isNotEmpty) return out;
+    }
+    if (j is Map && j['bangla'] is String &&
+        (j['bangla'] as String).trim().isNotEmpty) {
+      return <MangaOcrLine>[
+        MangaOcrLine(
+            '',
+            String.fromCharCodes(
+                (j['bangla'] as String).trim().runes.take(6000)))
+      ];
+    }
+  } catch (e) {
+    debugPrint('manga OCR worker failed: $e');
+  }
+  return <MangaOcrLine>[];
+}

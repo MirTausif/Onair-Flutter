@@ -10,27 +10,51 @@ final scanStatus = ValueNotifier<Map<String, bool>>({});
 final hideDead = ValueNotifier<bool>(false);
 final scanProgress = ValueNotifier<String?>(null); // null = idle
 bool _stop = false;
+bool _listening = false;
+bool _autoBusy = false;
 
 Future<void> loadScan() async {
   try {
     final s = await getPref('scan');
     if (s != null && s.isNotEmpty) {
-      scanStatus.value = Map<String, bool>.from(jsonDecode(s) as Map);
+      // Keep valid entries only: one corrupt value used to throw in
+      // Map.from, lose the whole scan map, and (same try) stop
+      // hideDead below from ever loading.
+      final dynamic decoded = jsonDecode(s);
+      if (decoded is Map) {
+        scanStatus.value = {
+          for (final e in decoded.entries)
+            if (e.value is bool) '${e.key}': e.value as bool
+        };
+      }
     }
-    hideDead.value = await getPref('hideDead') == '1';
   } catch (_) {}
-  library.addListener(_autoScan);
+  hideDead.value = await getPref('hideDead') == '1';
+  if (!_listening) {
+    _listening = true;
+    library.addListener(_autoScan);
+  }
   _autoScan();
 }
 
 /// Runs one round by itself when the chosen number of days has passed.
 Future<void> _autoScan() async {
-  if (library.value == null) return;
+  if (library.value == null || _autoBusy) return;
+  _autoBusy = true;
+  try {
+    await _autoScanInner();
+  } finally {
+    _autoBusy = false;
+  }
+}
+
+Future<void> _autoScanInner() async {
   final days = int.tryParse(await getPref('recheck') ?? '') ?? 0;
-  if (days == 0) return;
+  if (days <= 0) return;
   final last = int.tryParse(await getPref('lastScan') ?? '') ?? 0;
   if (DateTime.now().millisecondsSinceEpoch - last < days * 86400000) return;
-  await scan(int.tryParse(await getPref('scanCount') ?? '') ?? 100);
+  final count = int.tryParse(await getPref('scanCount') ?? '') ?? 100;
+  await scan(count <= 0 ? 100 : count);
 }
 
 Future<bool> _alive(String url) async {
@@ -65,18 +89,27 @@ Future<void> scan(int count, {bool onlyDead = false}) async {
             : !scanStatus.value.containsKey(u))
         .toList();
     if (todo.isEmpty && !onlyDead) todo = web;
-    todo = todo.take(count).toList();
+    todo = todo.take(count < 0 ? 0 : count).toList();
+    // Mutate one working copy: spreading the whole (up to 16k-entry)
+    // status map every 5 channels was O(n^2) copying per round.
+    // Progress updates already rebuild listeners reading the map.
+    final working = {...scanStatus.value};
+    scanStatus.value = working;
     for (var i = 0; i < todo.length && !_stop; i += 5) {
       final part = todo.skip(i).take(5).toList();
       final ok = await Future.wait(part.map(_alive));
-      scanStatus.value = {
-        ...scanStatus.value,
-        for (var j = 0; j < part.length; j++) part[j]: ok[j]
-      };
+      for (var j = 0; j < part.length; j++) {
+        working[part[j]] = ok[j];
+      }
       scanProgress.value = '${i + part.length}/${todo.length}';
     }
+    scanStatus.value = {...working};
     await setPref('scan', jsonEncode(scanStatus.value));
-    await setPref('lastScan', '${DateTime.now().millisecondsSinceEpoch}');
+    // A stopped round is not a completed round: don't suppress the
+    // next auto re-check for days because of it.
+    if (!_stop) {
+      await setPref('lastScan', '${DateTime.now().millisecondsSinceEpoch}');
+    }
   } finally {
     scanProgress.value = null;
   }
@@ -90,6 +123,7 @@ class ScannerSettings extends StatefulWidget {
 
 class _ScannerState extends State<ScannerSettings> {
   int count = 100, recheck = 0;
+  bool _touched = false; // pick before load lands wins
 
   @override
   void initState() {
@@ -100,14 +134,26 @@ class _ScannerState extends State<ScannerSettings> {
   Future<void> _load() async {
     final n = int.tryParse(await getPref('scanCount') ?? '');
     final d = int.tryParse(await getPref('recheck') ?? '');
-    if (!mounted) return;
+    if (!mounted || _touched) return;
     setState(() {
       count = const [100, 200, 500].contains(n) ? n! : 100;
       recheck = const [0, 1, 3, 7].contains(d) ? d! : 0;
     });
   }
 
+  bool _deadOpen = false;
+
   Future<void> _dead() async {
+    if (_deadOpen) return; // double tap stacked two sheets
+    _deadOpen = true;
+    try {
+      await _deadOnce();
+    } finally {
+      _deadOpen = false;
+    }
+  }
+
+  Future<void> _deadOnce() async {
     final gone = await removedChannels();
     var dead = [
       for (final c in library.value?.channels ?? <Channel>[])
@@ -115,8 +161,12 @@ class _ScannerState extends State<ScannerSettings> {
     ];
     if (!mounted) return;
     Future<void> apply() async {
-      await setPref('removed', jsonEncode(gone.toList()));
-      await loadLibrary();
+      try {
+        await setPref('removed', jsonEncode(gone.toList()));
+        await loadLibrary();
+      } catch (e) {
+        debugPrint('Dead-channel apply failed: $e');
+      }
     }
 
     await showModalBottomSheet<void>(
@@ -176,6 +226,7 @@ class _ScannerState extends State<ScannerSettings> {
               Row(children: [
                 const Expanded(child: Text('Channels per round')),
                 Pick<int>(title: 'Channels per round', value: count, items: const {100: '100', 200: '200', 500: '500'}, onChanged: (v) {
+                    _touched = true;
                     setState(() => count = v);
                     setPref('scanCount', '$count');
                   }),
@@ -183,6 +234,7 @@ class _ScannerState extends State<ScannerSettings> {
               Row(children: [
                 const Expanded(child: Text('Re-check every')),
                 Pick<int>(title: 'Re-check every', value: recheck, items: const {0: 'Off', 1: '1 day', 3: '3 days', 7: '7 days'}, onChanged: (v) {
+                    _touched = true;
                     setState(() => recheck = v);
                     setPref('recheck', '$recheck');
                   }),

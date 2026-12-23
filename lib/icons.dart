@@ -599,6 +599,39 @@ Path globeIcon() => Path()
   ..lineTo(21, 12)
   ..addOval(Rect.fromCenter(center: const Offset(12, 12), width: 8, height: 18));
 
+Path categoriesIcon() => Path()
+  ..addRRect(RRect.fromRectAndRadius(const Rect.fromLTWH(4, 4, 7, 7), const Radius.circular(2)))
+  ..addRRect(RRect.fromRectAndRadius(const Rect.fromLTWH(13, 4, 7, 7), const Radius.circular(2)))
+  ..addRRect(RRect.fromRectAndRadius(const Rect.fromLTWH(4, 13, 7, 7), const Radius.circular(2)))
+  ..addRRect(RRect.fromRectAndRadius(const Rect.fromLTWH(13, 13, 7, 7), const Radius.circular(2)));
+
+Path youtubeIcon() => Path()
+  ..addRRect(RRect.fromRectAndRadius(const Rect.fromLTWH(3, 6, 18, 12), const Radius.circular(4)))
+  ..moveTo(10.5, 9.5)
+  ..lineTo(15, 12)
+  ..lineTo(10.5, 14.5)
+  ..close();
+
+Path adultIcon() => Path()
+  ..addOval(Rect.fromCircle(center: const Offset(12, 12), radius: 8.5))
+  ..moveTo(8, 9)
+  ..lineTo(8, 15)
+  ..moveTo(8, 12)
+  ..lineTo(11, 12)
+  ..moveTo(11, 9)
+  ..lineTo(11, 15)
+  ..addOval(Rect.fromCircle(center: const Offset(15.5, 12), radius: 3));
+
+Path mangaIcon() => Path()
+  ..moveTo(12, 6)
+  ..cubicTo(9.5, 4.5, 6, 4.5, 4, 5.5)
+  ..lineTo(4, 19)
+  ..cubicTo(6, 18, 9.5, 18, 12, 19.5)
+  ..cubicTo(14.5, 18, 18, 18, 20, 19)
+  ..lineTo(20, 5.5)
+  ..cubicTo(18, 4.5, 14.5, 4.5, 12, 6)
+  ..lineTo(12, 19.5);
+
 class NavIcon extends StatelessWidget {
   const NavIcon(this.path, {super.key, required this.color, this.filled = false});
   final Path path;
@@ -630,5 +663,6 @@ class _IconPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_IconPainter old) => old.color != color;
+  bool shouldRepaint(_IconPainter old) =>
+      old.color != color || old.filled != filled || old.path != path;
 }

@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'bridge.dart';
 import 'data.dart';
+import 'show.dart';
 import 'theme.dart';
 
 /// Import links and tick one or more playlists; ticked ones are merged.
@@ -18,7 +20,7 @@ class _PlaylistState extends State<PlaylistSettings> {
   final url = TextEditingController();
   List<String> saved = [];
   Set<String> ticked = {builtInPlaylist};
-  bool busy = false;
+  bool busy = true; // until _load lands: ticks before it were overwritten
   Map<String, String> names = {};
 
   @override
@@ -34,18 +36,32 @@ class _PlaylistState extends State<PlaylistSettings> {
   }
 
   Future<void> _load() async {
-    final active = (await getPref('playlist') ?? '')
+    String? playlistPref;
+    try {
+      playlistPref = await getPref('playlist');
+    } catch (_) {}
+    final active = (playlistPref ?? '')
         .split('\n')
         .where((e) => e.isNotEmpty)
         .toSet();
     var links = <String>[];
     try {
       final s = await getPref('playlists');
-      if (s != null && s.isNotEmpty) links = List<String>.from(jsonDecode(s));
+      final dynamic decoded = (s == null || s.isEmpty) ? null : jsonDecode(s);
+      // Filter, don't cast: one non-string entry emptied the list.
+      if (decoded is List) {
+        links = [for (final e in decoded) if (e is String) e];
+      }
     } catch (_) {}
     try {
-      names = Map<String, String>.from(
-          jsonDecode(await getPref('playlistNames') ?? '{}'));
+      final dynamic decoded =
+          jsonDecode(await getPref('playlistNames') ?? '{}');
+      if (decoded is Map) {
+        names = {
+          for (final e in decoded.entries)
+            if (e.value is String) '${e.key}': e.value as String
+        };
+      }
     } catch (_) {}
     // A link imported by an older build is not in the saved list yet.
     for (final a in active) {
@@ -55,6 +71,7 @@ class _PlaylistState extends State<PlaylistSettings> {
     setState(() {
       saved = links;
       ticked = active.isEmpty ? {builtInPlaylist} : active;
+      busy = false;
     });
   }
 
@@ -62,18 +79,24 @@ class _PlaylistState extends State<PlaylistSettings> {
       SnackBar(content: Text(text), behavior: SnackBarBehavior.floating));
 
   Future<void> _apply(Set<String> next) async {
+    if (!mounted) return;
     setState(() {
       ticked = next.isEmpty ? {builtInPlaylist} : next;
       busy = true;
     });
-    await setPref('playlist', ticked.join('\n'));
-    await loadLibrary();
-    if (mounted) setState(() => busy = false);
+    try {
+      await setPref('playlist', ticked.join('\n'));
+      await loadLibrary();
+    } catch (e) {
+      debugPrint('Playlist apply failed: $e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
   }
 
-  Future<String?> _askName(String title, String info, String start) {
+  Future<String?> _askName(String title, String info, String start) async {
     final text = TextEditingController(text: start);
-    return showDialog<String>(
+    final result = await showDialog<String>(
       context: context,
       builder: (c) => AlertDialog(
         title: Text(title),
@@ -92,6 +115,8 @@ class _PlaylistState extends State<PlaylistSettings> {
         ],
       ),
     );
+    text.dispose();
+    return result;
   }
 
   Future<void> _saveNames() => setPref('playlistNames', jsonEncode(names));
@@ -105,13 +130,15 @@ class _PlaylistState extends State<PlaylistSettings> {
       final groups = {for (final c in list) c.category}.length;
       final name = await _askName(
           'Import preview', '${list.length} channels · $groups categories', start);
-      if (name != null) {
+      if (name != null && mounted) {
         if (!saved.contains(key)) saved = [...saved, key];
         if (name.isNotEmpty) names[key] = name;
         await setPref('playlists', jsonEncode(saved));
         await _saveNames();
         url.clear();
-        await _apply({key});
+        // Keep the other ticked playlists: importing one used to
+        // untick Onair Playlist + everything else, shrinking the library.
+        await _apply({...ticked, key});
       }
     } catch (e) {
       if (mounted) _say('Playlist আনা গেল না। File বা link ঠিক আছে কিনা দেখুন।');
@@ -121,14 +148,31 @@ class _PlaylistState extends State<PlaylistSettings> {
 
   Future<void> _import() async {
     final link = url.text.trim();
-    if (!link.startsWith('http')) return _say('সঠিক playlist link দিন');
+    final uri = Uri.tryParse(link);
+    if (uri == null ||
+        !(uri.scheme == 'http' || uri.scheme == 'https') ||
+        uri.host.isEmpty) {
+      return _say('সঠিক playlist link দিন');
+    }
     await _add(link, '');
   }
 
   Future<void> _importFile() async {
-    final path =
-        await const MethodChannel('onair').invokeMethod<String>('openFile');
-    if (path != null && mounted) await _add('file:$path', 'My playlist');
+    try {
+      final path =
+          await const MethodChannel('onair').invokeMethod<String>('openFile');
+      if (path != null && mounted) {
+        await _add('file:$path', 'My playlist');
+        // Cancelled/failed import: the openFile copy is not saved
+        // anywhere, so delete it instead of leaking it in storage.
+        if (!saved.contains('file:$path')) await _dropCopy(path);
+      } else if (path != null) {
+        await _dropCopy(path);
+      }
+    } catch (e) {
+      debugPrint('Import file failed: $e');
+      if (mounted) _say('File খোলা গেল না');
+    }
   }
 
   Future<void> _rename(String key) async {
@@ -138,25 +182,57 @@ class _PlaylistState extends State<PlaylistSettings> {
     await _saveNames();
   }
 
+  /// Deletes an openFile copy (filesDir/pl_<millis>.m3u) and nothing
+  /// else: the name check keeps a hand-edited pref from deleting
+  /// arbitrary files through _remove.
+  Future<void> _dropCopy(String path) async {
+    if (!RegExp(r'/pl_\d+\.m3u$').hasMatch(path)) return;
+    try {
+      await File(path).delete();
+    } catch (_) {}
+  }
+
   Future<void> _remove(String link) async {
     setState(() => saved = saved.where((e) => e != link).toList());
     await setPref('playlists', jsonEncode(saved));
     if (ticked.contains(link)) await _apply({...ticked}..remove(link));
+    if (link.startsWith('file:')) await _dropCopy(link.substring(5));
   }
 
   /// Writes the channels now shown (all ticked playlists) to an M3U file.
+  bool _exporting = false;
+  static final _cleanRe = RegExp(r'["\r\n]');
+
   Future<void> _export() async {
+    if (_exporting) return; // double tap opened two save dialogs
+    _exporting = true;
+    try {
+      await _exportOnce();
+    } finally {
+      _exporting = false;
+    }
+  }
+
+  Future<void> _exportOnce() async {
     final channels = library.value?.channels ?? <Channel>[];
     if (channels.isEmpty) return _say('কোনো channel নেই');
     final text = StringBuffer('#EXTM3U\n');
+    // One compiled pattern: a fresh RegExp per field per channel
+    // was ~48k compilations on a full library export.
+    String clean(String s) => s.replaceAll(_cleanRe, ' ');
     for (final c in channels) {
       final id = c.country.isEmpty ? '' : ' tvg-id="ch.${c.country}"';
-      text.writeln('#EXTINF:-1$id tvg-logo="${c.logo}" '
-          'group-title="${c.group}",${c.name}\n${c.url}');
+      text.writeln('#EXTINF:-1$id tvg-logo="${clean(c.logo)}" '
+          'group-title="${clean(c.group)}",${clean(c.name)}\n${c.url}');
     }
-    final ok = await const MethodChannel('onair')
-        .invokeMethod<bool>('saveFile', {'value': text.toString()});
-    if (mounted && ok == true) _say('File save হয়েছে');
+    try {
+      final ok = await const MethodChannel('onair')
+          .invokeMethod<bool>('saveFile', {'value': text.toString()});
+      if (mounted && ok == true) _say('File save হয়েছে');
+    } catch (e) {
+      debugPrint('Export failed: $e');
+      if (mounted) _say('File save হলো না');
+    }
   }
 
   Widget _row(String key, String label) => CheckboxListTile(
@@ -205,6 +281,12 @@ class _PlaylistState extends State<PlaylistSettings> {
           TextButton(
               onPressed: busy ? null : _export,
               child: const Text('Merge ticked playlists → save file')),
+          TextButton.icon(
+              onPressed: () => pushOnce(context, 
+                  MaterialPageRoute<void>(
+                      builder: (_) => const DownloadsScreen())),
+              icon: const Icon(Icons.download_outlined),
+              label: const Text('Downloads')),
         ]),
       );
 }

@@ -1,16 +1,59 @@
-import 'ai.dart';
+import 'i18n.dart';
 import 'youtube.dart';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'adult.dart' show AdultGate;
 import 'bridge.dart';
 import 'community.dart';
+import 'search.dart';
 import 'browser_home.dart';
 import 'data.dart';
 import 'icons.dart';
-import 'search.dart';
 import 'shows.dart';
 import 'wrapped.dart';
 import 'theme.dart';
+
+/// The native player writes EVERY played title into 'recent' (JAV code
+/// names, JAVair), so while the 18+ gate is OFF those entries must not
+/// show or replay from Home. Proper fix is player-side (parent lane);
+/// this hides the recognisable adult entries meanwhile.
+final _adultRecent = RegExp(
+    r'^(JAVair\b|MissAV\b|SupJav\b|JavGG\b|nJAV\b)|·\s*[A-Z]{2,}-?\d{2,}\b|^\s*[A-Z]{2,6}-\d{3,}\b|adult|porn|hentai|xxx',
+    caseSensitive: false);
+
+/// Adult playlist channels (same shape as live.dart): favorites
+/// must not show/play them while the gate is OFF or PIN-locked.
+final _adultChannel = RegExp(
+    r'xxx|mycam|\bmilf|porn|\badult|18\s*\+|\+\s*18|hentai|erotic|\bsex|\bjav|playboy|brazzers|redlight',
+    caseSensitive: false);
+
+bool _isAdultChannel(Channel c) =>
+    _adultChannel.hasMatch('${c.name} ${c.group} ${c.category}');
+
+// Favorites scan cached by identity: it walked the whole library
+// on every Home rebuild.
+Object? _favLib;
+Object? _favSet;
+List<Channel> _favList = const [];
+
+List<Channel> _favoriteChannels(List<Channel> channels, Set<String> favs) {
+  if (identical(_favLib, channels) && identical(_favSet, favs)) {
+    return _favList;
+  }
+  _favLib = channels;
+  _favSet = favs;
+  return _favList = [
+    for (final ch in channels)
+      if (favs.contains(ch.url)) ch
+  ];
+}
+
+List<Channel> _visibleRecent(List<Channel> list, bool gateOn) => gateOn
+    ? list
+    : [
+        for (final c in list)
+          if (!_adultRecent.hasMatch('${c.name} ${c.category} ${c.group}')) c
+      ];
 
 /// Home screen.
 class HomeScreen extends StatelessWidget {
@@ -27,14 +70,34 @@ class HomeScreen extends StatelessWidget {
       ));
   }
 
+  static bool _watching = false;
+
   Future<void> _watch(
       BuildContext context, List<Channel> list, int i) async {
-    if (!await playChannel(list, i) && context.mounted) {
-      _later(context, 'ইন্টারনেট সংযোগ নেই');
+    if (_watching) return; // double tap launched the player twice
+    _watching = true;
+    try {
+      if (!await playChannel(list, i) && context.mounted) {
+        _later(context, 'ইন্টারনেট সংযোগ নেই');
+      }
+    } finally {
+      _watching = false;
     }
   }
 
+  static bool _linking = false;
+
   Future<void> _streamLink(BuildContext context) async {
+    if (_linking) return; // double tap stacked two link dialogs
+    _linking = true;
+    try {
+      await _streamLinkOnce(context);
+    } finally {
+      _linking = false;
+    }
+  }
+
+  Future<void> _streamLinkOnce(BuildContext context) async {
     var text = '';
     final url = await showDialog<String>(
       context: context,
@@ -43,8 +106,11 @@ class HomeScreen extends StatelessWidget {
         content: TextField(
           autofocus: true,
           keyboardType: TextInputType.url,
+          style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
           decoration: const InputDecoration(hintText: 'https://…'),
           onChanged: (v) => text = v.trim(),
+          // Keyboard Go/Enter did nothing; only the Play button worked.
+          onSubmitted: (v) => Navigator.pop(d, v.trim()),
         ),
         actions: [
           TextButton(
@@ -55,9 +121,12 @@ class HomeScreen extends StatelessWidget {
         ],
       ),
     );
-    if (url == null || !context.mounted) return;
+    // Empty submit/Play is a cancel, not a bad-link error.
+    if (url == null || url.isEmpty || !context.mounted) return;
     final uri = Uri.tryParse(url);
-    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+    if (uri == null ||
+        !(uri.scheme == 'http' || uri.scheme == 'https') ||
+        uri.host.isEmpty) {
       _later(context, 'সঠিক link দিন');
       return;
     }
@@ -65,72 +134,182 @@ class HomeScreen extends StatelessWidget {
         context, [Channel('Direct stream', url, '', 'Direct', '')], 0);
   }
 
-  Widget _cards(BuildContext context, List<Channel> list) => SizedBox(
-        height: 120,
-        child: ListView.separated(
+  Widget _cards(BuildContext context, List<Channel> list) {
+    // Duplicate urls (same stream in two playlists, both favourited)
+    // gave duplicate ValueKeys and crashed the row. Key by url plus
+    // its occurrence number: stable across unfavourite shifts for
+    // the common unique-url case, unique for duplicates.
+    final seen = <String, int>{};
+    final keys = [
+      for (final ch in list)
+        ValueKey('${ch.url}#${seen[ch.url] = (seen[ch.url] ?? 0) + 1}')
+    ];
+    return SizedBox(
+        // Grows with the font size (capped 1.3) instead of clipping
+        // the 2-line name + category at large system fonts.
+        height: 150 * fontGrow(context),
+        child: ListView.builder(
           scrollDirection: Axis.horizontal,
+          physics: const BouncingScrollPhysics(),
+          cacheExtent: 400,
           itemCount: list.length,
-          separatorBuilder: (_, __) => const SizedBox(width: 10),
-          itemBuilder: (context, i) => SizedBox(
-            width: 170,
-            child: Glass(
-              onTap: () => _watch(context, list, i),
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  Text(list[i].name,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontWeight: FontWeight.w700)),
-                  Text(list[i].category,
-                      maxLines: 1,
-                      style: TextStyle(
-                          fontSize: 12,
-                          color: Theme.of(context)
-                              .colorScheme
-                              .onSurfaceVariant)),
-                ],
+          itemBuilder: (context, i) {
+            final ch = list[i];
+            final c = Theme.of(context).colorScheme;
+            return RepaintBoundary(
+              // Keyed by url: unfavouriting shifted every later card
+              // into the previous card's element, re-decoding its
+              // logo and flashing the wrong star state.
+              key: keys[i],
+              child: Container(
+                width: 190,
+                margin: EdgeInsets.only(right: i == list.length - 1 ? 0 : 12),
+                child: Glass(
+                  onTap: () => _watch(context, list, i),
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(children: [
+                        Container(
+                          width: 44,
+                          height: 44,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: c.onSurface.withValues(alpha: .12),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: ch.logo.isEmpty
+                              ? Text(
+                                  ch.name.isEmpty
+                                      ? '?'
+                                      : ch.name.characters.first,
+                                  style: const TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w700))
+                              : ClipRRect(
+                                  borderRadius: BorderRadius.circular(12),
+                                  child: Image.network(ch.logo,
+                                      width: 44,
+                                      height: 44,
+                                      fit: BoxFit.contain,
+                                      cacheWidth: 132,
+                                      gaplessPlayback: true,
+                                      errorBuilder: (_, __, ___) => Text(
+                                          ch.name.isEmpty
+                                              ? '?'
+                                              : ch.name.characters.first,
+                                          style: const TextStyle(
+                                              fontSize: 18,
+                                              fontWeight: FontWeight.w700))),
+                                ),
+                        ),
+                        const Spacer(),
+                        // Real toggle, not a dead star: tapping it used
+                        // to play the channel like the rest of the card.
+                        ValueListenableBuilder(
+                          valueListenable: favorites,
+                          builder: (_, f, __) => Semantics(
+                            button: true,
+                            label: f.contains(ch.url)
+                                ? 'Remove favorite ${ch.name}'
+                                : 'Favorite ${ch.name}',
+                            onTap: () => toggleFavorite(ch.url),
+                            child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => toggleFavorite(ch.url),
+                            child: Padding(
+                              // 48dp tap target (was 20+12=32dp: the
+                              // star was the hardest tap on Home).
+                              padding: const EdgeInsets.all(14),
+                              child: Icon(
+                                  f.contains(ch.url)
+                                      ? Icons.star
+                                      : Icons.star_border,
+                                  size: 20,
+                                  color: c.onSurfaceVariant),
+                            ),
+                            ),
+                          ),
+                        ),
+                      ]),
+                      const Spacer(),
+                      Text(ch.name,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w700)),
+                      Text(ch.category,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontSize: 12, color: c.onSurfaceVariant)),
+                    ],
+                  ),
+                ),
               ),
-            ),
-          ),
+            );
+          },
         ),
-      );
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
     final p = MediaQuery.paddingOf(context);
     final muted = TextStyle(color: c.onSurfaceVariant, fontSize: 14);
-    return ListView(
-      padding: EdgeInsets.fromLTRB(14, p.top + 14, 14, p.bottom + 16),
-      children: [
+    final narrow = MediaQuery.sizeOf(context).width < 300;
+    final sections = <Widget Function()>[
+      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Row(children: [
           Semantics(
             label: 'Onair',
             child: CustomPaint(
-                size: const Size(114, 32), painter: _Brand(c.onSurface)),
+                // 280dp: brand 114 + 3x44 buttons + gaps = 266 >
+                // 252 inner width (RenderFlex overflow). Brand
+                // shrinks under 340dp so the 48dp buttons fit:
+                // 80 + 3x48 + 20 = 244 < 252.
+                // Under 300dp even 80 overflowed (80+3x48+2x10=244
+                // over a 212dp inner width at 240dp): brand 56 and
+                // 6dp gaps = 212, buttons keep their 48dp targets.
+                size: narrow
+                    ? const Size(56, 15.75)
+                    : MediaQuery.sizeOf(context).width < 340
+                        ? const Size(80, 22.5)
+                        : const Size(114, 32),
+                painter: _Brand(c.onSurface)),
           ),
           const Spacer(),
-          IconButton(
-              tooltip: 'Search',
-              icon: const Icon(Icons.search),
-              onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const SearchScreen()))),
-          const SizedBox(width: 6),
+          // Global search (parts 6-7) had no entry point anywhere.
+          Semantics(
+            button: true,
+            label: 'Search',
+            onTap: () => pushOnce(context,
+                MaterialPageRoute(builder: (_) => const SearchScreen())),
+            child: Glass(
+              onTap: () => pushOnce(context, 
+                  MaterialPageRoute(builder: (_) => const SearchScreen())),
+              radius: 22,
+              padding: const EdgeInsets.all(12.5), // 23+25 = 48dp
+              child: Icon(Icons.search,
+                  size: 23, color: c.onSurface),
+            ),
+          ),
+          SizedBox(width: narrow ? 6 : 10),
           _RoundButton(globeIcon(),
               label: 'Web',
-              onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const BrowserHome()))),
-          const SizedBox(width: 10),
+              onTap: () => pushOnce(context, MaterialPageRoute(
+                  builder: (_) =>
+                      BrowserHome(onSettings: () => onOpenTab(5))))),
+          SizedBox(width: narrow ? 6 : 10),
           _RoundButton(chatIcon(),
               label: 'Community chat',
-              onTap: () => Navigator.of(context).push(MaterialPageRoute(
+              onTap: () => pushOnce(context, MaterialPageRoute(
                   builder: (_) => const CommunityScreen()))),
         ]),
         const SizedBox(height: 20),
-        Glass(
+        RepaintBoundary(
+            child: Glass(
           radius: 26,
           padding: const EdgeInsets.all(22),
           child: Column(
@@ -140,10 +319,25 @@ class HomeScreen extends StatelessWidget {
                 listenable: Listenable.merge([library, libraryError]),
                 builder: (_, __) {
                   if (libraryError.value) {
-                    return GestureDetector(
+                    // Was a bare GestureDetector on ~20dp of text:
+                    // no TalkBack button, tiny tap target.
+                    return Semantics(
+                      button: true,
+                      label: 'Playlist load failed. Tap to retry.',
                       onTap: loadLibrary,
-                      child: Text('Playlist load failed. Tap to retry.',
-                          style: muted),
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: loadLibrary,
+                        child: Container(
+                          constraints:
+                              const BoxConstraints(minHeight: 48),
+                          alignment: Alignment.centerLeft,
+                          child: ExcludeSemantics(
+                              child: Text(
+                                  'Playlist load failed. Tap to retry.',
+                                  style: muted)),
+                        ),
+                      ),
                     );
                   }
                   final n = library.value?.channels.length;
@@ -157,7 +351,14 @@ class HomeScreen extends StatelessWidget {
               const SizedBox(height: 8),
               ValueListenableBuilder(
                 valueListenable: recent,
-                builder: (context, r, _) => Column(
+                builder: (context, all, _) => ListenableBuilder(
+                  // unlockTick too: PIN unlock changes AdultGate.open
+                  // without enabled changing, so recent stayed hidden.
+                  listenable: Listenable.merge(
+                      [AdultGate.enabled, AdultGate.unlockTick]),
+                  builder: (context, __) {
+                    final r = _visibleRecent(all, AdultGate.open);
+                    return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(r.isEmpty ? 'Start watching' : r.first.name,
@@ -174,6 +375,8 @@ class HomeScreen extends StatelessWidget {
                       const SizedBox(height: 10),
                     ],
                   ],
+                    );
+                  },
                 ),
               ),
               _Pill('Import playlist', onTap: () => onOpenTab(5)),
@@ -182,16 +385,12 @@ class HomeScreen extends StatelessWidget {
                   onTap: () => _streamLink(context)),
             ],
           ),
-        ),
-        const SizedBox(height: 8),
-        OutlinedButton.icon(
-          onPressed: () => Navigator.push(
-              context, MaterialPageRoute(builder: (_) => const AiScreen())),
-          icon: const Icon(Icons.auto_awesome),
-          label: const Text('Onair AI'),
-        ),
+            )),
+      ]),
+      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        const SizedBox(height: 12),
         Glass(
-          onTap: () => Navigator.push(context,
+          onTap: () => pushOnce(context,
               MaterialPageRoute(builder: (_) => const YouTubeScreen())),
           padding: const EdgeInsets.all(16),
           child: Row(children: [
@@ -201,10 +400,14 @@ class HomeScreen extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('YouTube',
+                  const Text('YouTube Enhanced',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                           fontSize: 17, fontWeight: FontWeight.w700)),
-                  Text('Watch, search & subscribe',
+                  Text('Watch, search & subscribe — ad-free',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: muted.copyWith(fontSize: 12.5)),
                 ],
               ),
@@ -212,25 +415,44 @@ class HomeScreen extends StatelessWidget {
             Text('›', style: TextStyle(fontSize: 26, color: c.onSurface)),
           ]),
         ),
-        const _Section('Recently watched'),
+      ]),
+      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        _Section(tr('Recently watched')),
         ValueListenableBuilder(
           valueListenable: recent,
-          builder: (context, r, _) => r.isEmpty
-              ? Glass(child: Text('Nothing watched yet.', style: muted))
-              : _cards(context, r),
+          builder: (context, all, _) => ListenableBuilder(
+            listenable:
+                Listenable.merge([AdultGate.enabled, AdultGate.unlockTick]),
+            builder: (context, __) {
+              final r = _visibleRecent(all, AdultGate.open);
+              return r.isEmpty
+                  ? Glass(child: Text('Nothing watched yet.', style: muted))
+                  : _cards(context, r);
+            },
+          ),
         ),
+      ]),
+      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         const _Section('My TV Wrapped'),
         const _WrappedCard(),
+      ]),
+      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         ValueListenableBuilder(
             valueListenable: favorites,
-            builder: (_, f, __) => _Section('Favorites  ${f.length}')),
+            builder: (_, f, __) => _Section('${tr('Favorites')}  ${f.length}')),
         ListenableBuilder(
-          listenable: Listenable.merge([favorites, library]),
+          listenable: Listenable.merge(
+              [favorites, library, AdultGate.enabled, AdultGate.unlockTick]),
           builder: (context, _) {
-            final list = [
-              for (final ch in library.value?.channels ?? <Channel>[])
-                if (favorites.value.contains(ch.url)) ch
-            ];
+            final all = _favoriteChannels(
+                library.value?.channels ?? const <Channel>[],
+                favorites.value);
+            final list = AdultGate.open
+                ? all
+                : [
+                    for (final ch in all)
+                      if (!_isAdultChannel(ch)) ch
+                  ];
             return list.isEmpty
                 ? Glass(
                     child: Text(
@@ -246,11 +468,109 @@ class HomeScreen extends StatelessWidget {
               builder: (_, f, __) => _Pill('Channels (${f.length})',
                   onTap: () => onOpenTab(1))),
           _Pill('My Shows',
-              onTap: () => Navigator.push(context,
+              onTap: () => pushOnce(context,
                   MaterialPageRoute<void>(builder: (_) => const ShowsScreen()))),
         ]),
-      ],
+      ]),
+    ];
+    // Lazy: sections below the fold are not built until scrolled to.
+    return ListView.builder(
+      physics: const BouncingScrollPhysics(),
+      // 800 built every section (incl. the favorites library scan) at
+      // startup; 300 keeps one section ready below the fold.
+      cacheExtent: 300,
+      padding: EdgeInsets.fromLTRB(14, p.top + 14, 14, p.bottom + 96),
+      itemCount: sections.length,
+      itemBuilder: (_, i) => RepaintBoundary(child: sections[i]()),
     );
+  }
+}
+
+// Built once: the tile list and its 9 icon Paths were recreated on
+// every Categories rebuild (theme/language/graphics toggle).
+final _categoryTiles = <(String, String, Path, int)>[
+  ('Live TV', 'Live channels', liveIcon(), 1),
+  ('Show', 'Movies & series', showIcon(), 2),
+  ('Sports', 'Live sports', sportIcon(), 3),
+  ('Gaming Arena', 'Streams & clips', gameIcon(), 4),
+  ('YouTube', 'YouTube Enhanced', youtubeIcon(), 6),
+  ('Community', 'Onair community', chatIcon(), 7),
+  ('Adult', '18+ only', adultIcon(), 9),
+  ('Manga', '18+ only', mangaIcon(), 10),
+  ('Settings', 'App settings', settingsIcon(), 5),
+];
+
+/// Categories: 2-column glass grid like the Live TV categories screenshots
+/// (icon, name, subtitle), one tile per app section.
+class CategoriesScreen extends StatelessWidget {
+  const CategoriesScreen({super.key, required this.onOpenTab});
+  final ValueChanged<int> onOpenTab;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    final p = MediaQuery.paddingOf(context);
+    final tiles = _categoryTiles;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Padding(
+        padding: EdgeInsets.fromLTRB(14, p.top + 16, 14, 12),
+        child: Text(tr('Categories'),
+            style: TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                color: c.onSurfaceVariant)),
+      ),
+      Expanded(
+        child: GridView.builder(
+          physics: const BouncingScrollPhysics(),
+          cacheExtent: 400,
+          padding: EdgeInsets.fromLTRB(14, 0, 14, p.bottom + 96),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: gridCols(context, target: 175),
+            mainAxisSpacing: 14,
+            crossAxisSpacing: 14,
+            // Taller tiles at large fonts so icon+name+subtitle fit.
+            // Narrow screens too: at 280dp the 1.25 tile is ~95dp
+            // tall but icon+name+subtitle+padding need ~106dp
+            // (RenderFlex overflow); taller ratio under 340dp.
+            childAspectRatio: (MediaQuery.sizeOf(context).width < 300
+                    ? 0.92
+                    : MediaQuery.sizeOf(context).width < 340
+                        ? 1.05
+                        : 1.25) /
+                fontGrow(context),
+          ),
+          itemCount: tiles.length,
+          itemBuilder: (_, i) {
+            final (name, sub, icon, tab) = tiles[i];
+            return RepaintBoundary(
+              child: Glass(
+                onTap: () => onOpenTab(tab),
+                radius: 24,
+                padding: const EdgeInsets.all(18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    NavIcon(icon, color: c.onSurface),
+                    const Spacer(),
+                    Text(tr(name),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 19, fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 4),
+                    Text(sub,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: c.onSurfaceVariant)),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    ]);
   }
 }
 
@@ -270,14 +590,22 @@ class _WrappedCardState extends State<_WrappedCard>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // Gate toggle must re-filter the top channel now, not on the
+    // next app resume: an adult top stayed on Home after 18+ OFF.
+    AdultGate.enabled.addListener(_gateLoad);
+    AdultGate.unlockTick.addListener(_gateLoad);
     _load();
   }
 
   @override
   void dispose() {
+    AdultGate.enabled.removeListener(_gateLoad);
+    AdultGate.unlockTick.removeListener(_gateLoad);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
+
+  void _gateLoad() => _load();
 
   // Reload when the user comes back from the player.
   @override
@@ -285,7 +613,13 @@ class _WrappedCardState extends State<_WrappedCard>
     if (state == AppLifecycleState.resumed) _load();
   }
 
+  int _loadGen = 0;
+
   Future<void> _load() async {
+    // Gate toggle / resume / return-from-Wrapped can overlap loads:
+    // only the newest may publish, or a slower load started while
+    // 18+ was ON resurrects the adult top channel after gate OFF.
+    final gen = ++_loadGen;
     try {
       final raw = await getPref('wrapped');
       final days = raw == null || raw.isEmpty
@@ -295,27 +629,44 @@ class _WrappedCardState extends State<_WrappedCard>
       final from = DateTime(now.year, now.month, now.day - 6)
           .toIso8601String()
           .substring(0, 10);
+      final today = DateTime(now.year, now.month, now.day)
+          .toIso8601String()
+          .substring(0, 10);
       final channels = <String, num>{};
       num secs = 0, bytes = 0;
       for (final d in days.entries) {
-        if (d.key.compareTo(from) < 0) continue;
+        if (d.key.compareTo(from) < 0 || d.key.compareTo(today) > 0) {
+          continue;
+        }
+        if (d.value is! Map) continue;
         for (final c in (d.value as Map).entries) {
-          final v = c.value as List;
-          secs += v[0] as num;
-          bytes += v[1] as num;
-          final name = c.key as String;
-          channels[name] = (channels[name] ?? 0) + (v[0] as num);
+          final v = c.value;
+          if (v is! List || v.isEmpty || v[0] is! num) continue;
+          // Clamp: corrupt negative values drew negative bars/times.
+          final s = (v[0] as num) < 0 ? 0 : v[0] as num;
+          final b = v.length > 1 && v[1] is num && (v[1] as num) > 0
+              ? v[1] as num
+              : 0;
+          secs += s;
+          bytes += b;
+          final name = '${c.key}';
+          // Adult channel names must not surface as "top channel"
+          // on Home while the gate is OFF or PIN-locked.
+          if (AdultGate.open || !_adultRecent.hasMatch(name)) {
+            channels[name] = (channels[name] ?? 0) + s;
+          }
         }
       }
       var best = '—';
       num most = -1;
       channels.forEach((name, s) {
-        if (s > most) {
+        // 0-second entries are not a "top channel".
+        if (s > most && s > 0) {
           best = name;
           most = s;
         }
       });
-      if (!mounted) return;
+      if (!mounted || gen != _loadGen) return;
       setState(() {
         time = secs < 3600
             ? '${secs ~/ 60} min'
@@ -333,7 +684,7 @@ class _WrappedCardState extends State<_WrappedCard>
   @override
   Widget build(BuildContext context) => Glass(
         onTap: () async {
-          await Navigator.push(context,
+          await pushOnce(context,
               MaterialPageRoute<void>(builder: (_) => const WrappedScreen()));
           _load();
         },
@@ -341,7 +692,9 @@ class _WrappedCardState extends State<_WrappedCard>
         child: Row(children: [
           _Stat(time, 'watched this week'),
           _Stat(data, 'data this week'),
-          _Stat(top, 'top channel'),
+          _Stat(
+              AdultGate.open || !_adultRecent.hasMatch(top) ? top : '—',
+              'top channel'),
         ]),
       );
 }
@@ -378,6 +731,8 @@ class _Stat extends StatelessWidget {
                 style:
                     const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
             Text(label,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                     fontSize: 12,
                     color: Theme.of(context).colorScheme.onSurfaceVariant)),
@@ -406,15 +761,25 @@ class _PillState extends State<_Pill> {
       return Glass(
         onTap: widget.onTap,
         radius: 24,
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-        child: Text(widget.text, style: const TextStyle(fontSize: 16)),
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 15),
+        child: Text(widget.text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 16)),
       );
     }
     final c = Theme.of(context).colorScheme;
-    final ink = c.primary.computeLuminance() > .35
+    // .19 crossover, not .35: white on light amber was 3.77:1.
+    final ink = c.primary.computeLuminance() > .19
         ? const Color(0xFF111111)
         : Colors.white;
-    return GestureDetector(
+    // Primary pill was a bare GestureDetector: no TalkBack button
+    // (the non-primary Glass pill already had one via Glass).
+    return Semantics(
+      button: true,
+      label: widget.text.replaceAll('▶', '').trim(),
+      onTap: widget.onTap,
+      child: GestureDetector(
       onTapDown: (_) => setState(() => _down = true),
       onTapUp: (_) => setState(() => _down = false),
       onTapCancel: () => setState(() => _down = false),
@@ -423,7 +788,7 @@ class _PillState extends State<_Pill> {
         scale: _down ? .96 : 1,
         duration: const Duration(milliseconds: 120),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 13),
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(26),
             border: Border.all(color: Colors.white70, width: 1.2),
@@ -433,10 +798,16 @@ class _PillState extends State<_Pill> {
               colors: [c.primary, Color.lerp(c.primary, Colors.black, .17)!],
             ),
           ),
-          child: Text(widget.text,
-              style: TextStyle(
-                  color: ink, fontSize: 16, fontWeight: FontWeight.w700)),
+          child: ExcludeSemantics(
+              child: Text(widget.text,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                      color: ink,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700))),
         ),
+      ),
       ),
     );
   }
@@ -452,10 +823,11 @@ class _RoundButton extends StatelessWidget {
   Widget build(BuildContext context) => Semantics(
         button: true,
         label: label,
+        onTap: onTap,
         child: Glass(
           onTap: onTap,
           radius: 22,
-          padding: const EdgeInsets.all(10.5),
+          padding: const EdgeInsets.all(12.5), // 23+25 = 48dp
           child:
               NavIcon(icon, color: Theme.of(context).colorScheme.onSurface),
         ),

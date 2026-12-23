@@ -1,0 +1,3914 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+import 'bridge.dart';
+
+/// Show catalogue + website fetching (parts 7-33).
+///
+/// No API key lives in the app. TMDB / AI calls go through the owner's
+/// Cloudflare Worker, whose keys stay in Worker secrets. Worker contract
+/// (deploy is Ruposh's; app side is ready, parts 24/28/97):
+///   GET  $kShowWorkerBase/tmdb?path=search/movie&query=..&year=..
+///        -> Worker adds its TMDB key, forwards to
+///           api.themoviedb.org/3/<path>?<params>, returns TMDB JSON as-is.
+///           Only allowlisted read paths (search/*, discover/*,
+///           watch/providers/*, movie/*, tv/*); never echo the key.
+///   POST $kShowWorkerBase/ai  {messages:[{role,text}], language,
+///        verifiedTitles:[..], system:".."} -> {text:".."}
+///        (app also accepts OpenAI choices[] / Gemini candidates[] shapes).
+/// Empty base means "not wired yet": UI falls back to catalogue only.
+const String kShowWorkerBase = 'https://onair-ai.tausif01729.workers.dev';
+const String kShowAiPath = '/ai';
+const String kShowTmdbPath = '/tmdb';
+
+class ShowSite {
+  const ShowSite(this.key, this.name, this.origin);
+  final String key;
+  final String name;
+  final String origin;
+}
+
+/// Catalogue sites (old index.html TB_SITES / NC_BASE origins).
+const Map<String, ShowSite> showSites = {
+  'movielinkbd': ShowSite(
+      'movielinkbd', 'MovieLinkBD', 'https://gajmj5.movielinkbd.cx'),
+  'mlsbd': ShowSite('mlsbd', 'MLSBD', 'https://mlsbd.co'),
+  'deeptoplay': ShowSite('deeptoplay', 'Deepto Play', 'https://www.deeptoplay.com'),
+  'katdrama': ShowSite('katdrama', 'KatDrama', 'https://katdrama.org'),
+  'kaidrama': ShowSite('kaidrama', 'Kaidrama', 'https://kaidrama.com'),
+  'kissasian': ShowSite('kissasian', 'Kissasian', 'https://kissasian.cam'),
+  'dramacool': ShowSite('dramacool', 'Dramacool', 'https://dramacool2.live'),
+  'movibd': ShowSite('movibd', 'MoviBD', 'https://movibd.top'),
+  'moviekhhd': ShowSite('moviekhhd', 'Moviekhhd', 'https://moviekhhd.net'),
+  'koddo': ShowSite('koddo', 'Koddo', 'https://koddo.to'),
+  'rtally': ShowSite('rtally', 'Rtally', 'https://rtally.site'),
+  'cinedoze': ShowSite('cinedoze', 'Cinedoze', 'https://cinedoze.me'),
+  'toonworld': ShowSite('toonworld', 'ToonWorld', 'https://toonworld.xyz'),
+  'anix': ShowSite('anix', 'Anix', 'https://anix.com.co'),
+  'aniwatch': ShowSite('aniwatch', 'Aniwatch', 'https://aniwatch.co.at'),
+  'animesuge': ShowSite('animesuge', 'AnimeSuge', 'https://animesuge.cz'),
+  'animedekho': ShowSite('animedekho', 'AnimeDekho', 'https://animedekho.tv'),
+  'animelok': ShowSite('animelok', 'AnimeLok', 'https://animelok.cc'),
+};
+
+const Set<String> animeSites = {
+  'anix', 'aniwatch', 'animesuge', 'animedekho', 'animelok', 'toonworld',
+};
+
+/// One catalogue row: a title on one website.
+class ShowSource {
+  ShowSource({
+    required this.site,
+    required this.title,
+    required this.year,
+    required this.type,
+    required this.hasVideo,
+    required this.pageUrl,
+    required this.poster,
+    required this.dub,
+    required this.season,
+    required this.spec,
+    required this.meta,
+    required this.langs,
+    this.adult = false,
+  })  : normTitle = showNorm(title),
+        key = showCleanKey(title);
+  final String site;
+  final String title;
+  final String year;
+  final String type; // movie | tv | anime
+  final bool hasVideo;
+  final String pageUrl;
+  final String poster;
+  final bool dub; // only when the catalogue itself proves a dub
+  final int season;
+  final String spec; // site-specific server/episode spec (col 8)
+  final String meta; // pipe meta (col 9)
+  final String langs;
+  final bool adult; // catalogue adult flag; gated lane only, never Show grid
+
+  final String normTitle;
+  final String key;
+
+  /// Cached normalised meta for platform token matching (part 26):
+  /// platformItems scans every source, re-normalising meta per tap
+  /// over ~86k rows was the chip-tap lag.
+  late final String normMeta = showNorm(meta);
+
+  String get siteName => showSites[site]?.name ?? site;
+  String get origin => showSites[site]?.origin ?? '';
+  bool get isAnime => type == 'anime' || animeSites.contains(site);
+}
+
+/// A title merged across every catalogue site that has it.
+class ShowItem {
+  const ShowItem({
+    required this.title,
+    required this.year,
+    required this.type,
+    required this.poster,
+    required this.season,
+    required this.sources,
+  });
+  final String title;
+  final String year;
+  final String type;
+  final String poster;
+  final int season;
+  final List<ShowSource> sources;
+
+  bool get dub => sources.any((s) => s.dub);
+  String get primarySite =>
+      sources.isEmpty ? '' : sources.first.siteName;
+  String get id => '${showCleanKey(title)}|$type|s$season';
+}
+
+/// One playable / downloadable option resolved from a source.
+class StreamOption {
+  const StreamOption({
+    required this.label,
+    required this.url,
+    this.quality = 0,
+    this.server = '',
+    this.referer = '',
+    this.isDownload = false,
+    this.episode = 0,
+    this.season = 0,
+  });
+  final String label;
+  final String url;
+  final int quality;
+  final String server;
+  final String referer;
+  final bool isDownload;
+  final int episode;
+  final int season;
+  bool get isDirect =>
+      url.contains('.m3u8') || url.contains('.mp4') || url.contains('.mkv');
+}
+
+// ---------------------------------------------------------------------------
+// Title normalisation (ports of scNorm / scCleanKey / mlCatClean)
+// ---------------------------------------------------------------------------
+
+final RegExp _normKeep = RegExp(r'[^\p{L}\p{N}\p{M}]+', unicode: true);
+final RegExp _fullWidth = RegExp(r'[\uFF01-\uFF5E\u3000]');
+final RegExp _accentFold = RegExp(
+    r'[àáâãäåāăąçćčďđðèéêëēĕėęěğìíîïĩīĭįıłñńòóôõöøōŏőŕřśşšșťţțùúûüũūŭůűųýÿźżžßæœþ]');
+const Map<String, String> _accentMap = {
+  'à': 'a', 'á': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a', 'å': 'a', 'ā': 'a',
+  'ă': 'a', 'ą': 'a', 'ç': 'c', 'ć': 'c', 'č': 'c', 'ď': 'd', 'đ': 'd',
+  'ð': 'd', 'è': 'e', 'é': 'e', 'ê': 'e', 'ë': 'e', 'ē': 'e', 'ĕ': 'e',
+  'ė': 'e', 'ę': 'e', 'ě': 'e', 'ğ': 'g', 'ì': 'i', 'í': 'i', 'î': 'i',
+  'ï': 'i', 'ĩ': 'i', 'ī': 'i', 'ĭ': 'i', 'į': 'i', 'ı': 'i', 'ł': 'l',
+  'ñ': 'n', 'ń': 'n', 'ò': 'o', 'ó': 'o', 'ô': 'o', 'õ': 'o', 'ö': 'o',
+  'ø': 'o', 'ō': 'o', 'ŏ': 'o', 'ő': 'o', 'ŕ': 'r', 'ř': 'r', 'ś': 's',
+  'ş': 's', 'š': 's', 'ș': 's', 'ť': 't', 'ţ': 't', 'ț': 't', 'ù': 'u',
+  'ú': 'u', 'û': 'u', 'ü': 'u', 'ũ': 'u', 'ū': 'u', 'ŭ': 'u', 'ů': 'u',
+  'ű': 'u', 'ų': 'u', 'ý': 'y', 'ÿ': 'y', 'ź': 'z', 'ż': 'z', 'ž': 'z',
+  'ß': 'ss', 'æ': 'ae', 'œ': 'oe', 'þ': 'th',
+};
+
+/// Normalised search/key text. Non-Latin titles (Bangla/Japanese/
+/// Chinese) used to clean to '' — unsearchable, and every empty-key
+/// row risked merging into one wrong card; accented titles split
+/// mid-word ("Amélie" -> "am lie", so "amelie" found nothing).
+/// Letters/marks/numbers of any script stay, accents and full-width
+/// forms fold to plain ASCII (round12 harness: 360 accented titles).
+String showNorm(String s) {
+  var t = s.toLowerCase();
+  if (t.codeUnits.any((c) => c > 127)) {
+    t = t
+        .replaceAllMapped(_fullWidth, (m) {
+          final c = m.group(0)!.codeUnitAt(0);
+          return c == 0x3000 ? ' ' : String.fromCharCode(c - 0xFEE0);
+        })
+        .replaceAllMapped(
+            _accentFold, (m) => _accentMap[m.group(0)] ?? m.group(0)!);
+  }
+  return t.replaceAll(_normKeep, ' ').trim();
+}
+
+final RegExp _cleanTail = RegExp(
+    r'\s+(19|20)\d{2}$|\s+(hindi|bangla|bengali|english|tamil|telugu|malayalam|kannada|korean|chinese|japanese|thai|turkish|dual audio|multi audio|dubbed|dubb|dub|org|original|download|with english subtitles|english subtitles|full episodes online with english subtitles|full episodes|kissasian|dramacool|watch online|online|hq|4k|2160p|1080p|720p|480p|web dl|bluray|hdrip|complete|completed|ongoing)$');
+
+String showCleanKey(String title) {
+  var t = showNorm(title).replaceAllMapped(
+      RegExp(r'([aeo])\1+'), (m) => m.group(1)!);
+  // Season is a card dimension, not part of the title key (part 19):
+  // "X Season 2" / "X S02" must key with "X" so seasonCards() and
+  // sourcesFor(season:) see every season. "Part 2" stays distinct.
+  t = t
+      .replaceAll(
+          RegExp(r'\s+(season\s*\d{1,2}|s\d{1,2}(e\d{1,4}(-e?\d{1,4})?)?)$'),
+          '')
+      .trim();
+  var prev = '';
+  while (t.isNotEmpty && t != prev) {
+    prev = t;
+    t = t
+        .replaceAll(_cleanTail, '')
+        .replaceAll(
+            RegExp(
+                r'\s+(season\s*\d{1,2}|s\d{1,2}(e\d{1,4}(-e?\d{1,4})?)?)$'),
+            '')
+        .trim();
+  }
+  return t;
+}
+
+String cleanMlTitle(String raw) {
+  var t = raw
+      .replaceAll('&amp;', '&')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&#39;', "'")
+      .replaceAll('&apos;', "'")
+      .replaceAll('&nbsp;', ' ');
+  t = t.replaceAll(RegExp(r'\s+Alert\s+18\+', caseSensitive: false), '');
+  t = t.replaceAll(
+      RegExp(
+          r'\s*\((?:19|20)\d{2}\)\s*(?:S\d{1,2}\s*)?(?:(?:Hindi|Bangla|Bengali|English|Tamil|Telugu|Malayalam|Kannada|Marathi|Punjabi|Korean|Chinese|Japanese|Thai|Turkish|Indonesian|Vietnamese|Malaysian|Spanish|French|Russian|German|Arabic|Italian|Dual Audio|Multi|N/A|Others)(?:\s+(?:Dubbed|HQ Dubbed|With Subtitle|ORG|Original))?\s*)?(?:Download)?\s*$',
+          caseSensitive: false),
+      '');
+  t = t.replaceAll(
+      RegExp(
+          r'\s+(?:Hindi|Bangla|Bengali|English|Tamil|Telugu|Malayalam|Korean|Chinese|Japanese|Thai|Turkish)\s+(?:ORG|Dubbed|Dual Audio)\s*$',
+          caseSensitive: false),
+      '');
+  t = t.replaceAll(
+      RegExp(r'\s+(?:Full HD|Completed|With English Subtitle|Download)\s*$',
+          caseSensitive: false),
+      '');
+  return t.replaceAll(RegExp(r'\s+'), ' ').trim();
+}
+
+final RegExp _badPosterRe = RegExp(
+    r'(^|[/.])(imgbox|imgbb)\.com/|thumbnail[-_ ]?(temporarily[-_ ]?)?unavailable|image[-_ ]?not[-_ ]?found|no[-_ ]?(image|poster)|poster[-_ ]?none|default[-_ ]?(poster|image|thumb)|placeholder|placehold|blank\.(gif|png|jpg)|spacer\.(gif|png)|/404\.(png|jpg|webp)|/(null|undefined)([./?#]|$)|img/movielinkbd\.webp|kaidrama-site-image',
+    caseSensitive: false);
+
+/// Poster guard (parts 9/25): empty, data:/blob: (Image.network cannot
+/// load them and throws), known placeholder art, and non-http(s) junk
+/// never reach a card; the card falls back to the next source's poster
+/// or a plain placeholder box, never a broken image.
+bool badPoster(String url) {
+  final u = url.trim();
+  if (u.isEmpty) return true;
+  final lower = u.toLowerCase();
+  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+    return true;
+  }
+  // Host-only / hostless / spaced URLs are site roots or junk, not a
+  // poster: Image.network fails on them and the card must fall
+  // through to the next source instead (TMDB pp '/null' likewise).
+  if (u.contains(' ') || u.contains(r'\')) return true;
+  final uri = Uri.tryParse(u);
+  if (uri == null || uri.host.isEmpty || uri.path.isEmpty || uri.path == '/') {
+    return true;
+  }
+  return _badPosterRe.hasMatch(u);
+}
+
+int seasonOfTitle(String title) {
+  // SxxExx included: 169 movibd rows are titled "... S01E65" and
+  // the bare sN pattern needs a word boundary after the digits, so
+  // those rows landed season 0 and merged every season.
+  final m = RegExp(
+          r'\bs(\d{1,2})e\d{1,4}\b|\bseason\s*(\d{1,2})\b|\bs(\d{1,2})\b',
+          caseSensitive: false)
+      .firstMatch(title);
+  if (m == null) return 0;
+  return int.tryParse(m.group(1) ?? m.group(2) ?? m.group(3) ?? '') ?? 0;
+}
+
+// ---------------------------------------------------------------------------
+// B85 + gzip catalogue decoding (port of mlCatB85 in old index.html)
+// ---------------------------------------------------------------------------
+
+const String _b85Alphabet =
+    r'0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~';
+
+Uint8List b85Decode(String s) {
+  final table = List<int>.filled(128, 84);
+  for (var i = 0; i < _b85Alphabet.length; i++) {
+    table[_b85Alphabet.codeUnitAt(i)] = i;
+  }
+  final out = BytesBuilder(copy: false);
+  for (var i = 0; i < s.length; i += 5) {
+    final r = (s.length - i) < 5 ? s.length - i : 5;
+    var v = 0;
+    for (var a = 0; a < 5; a++) {
+      v = 85 * v + (a < r ? table[s.codeUnitAt(i + a) & 127] : 84);
+    }
+    // Same bytes as JS (s>>>24)&255 etc: Dart &255 after shift keeps the
+    // same low byte of each 32-bit lane.
+    if (r > 1) out.addByte((v >> 24) & 255);
+    if (r > 2) out.addByte((v >> 16) & 255);
+    if (r > 3) out.addByte((v >> 8) & 255);
+    if (r > 4) out.addByte(v & 255);
+  }
+  return out.takeBytes();
+}
+
+/// Extracts window.NAME="..." (B85 alphabet has no quote/backslash, so the
+/// first '";' ends it; catalogue files carry extra vars after it).
+String? extractB85Var(String js, String name) {
+  final marker = 'window.$name="';
+  final start = js.indexOf(marker);
+  if (start < 0) return null;
+  final from = start + marker.length;
+  final end = js.indexOf('";', from);
+  if (end < 0) return null;
+  return js.substring(from, end);
+}
+
+dynamic decodeCatalogueJson(String js, String varName) {
+  final b85 = extractB85Var(js, varName);
+  if (b85 == null) throw FormatException('$varName missing');
+  return jsonDecode(utf8.decode(gzip.decode(b85Decode(b85))));
+}
+
+// ---------------------------------------------------------------------------
+// Row parsing. Runs in an isolate via compute(); returns plain lists:
+// [site,title,year,type,hasVideo,pageUrl,poster,dub,season,spec,meta,langs]
+// ---------------------------------------------------------------------------
+
+String _s(dynamic v) => v == null ? '' : '$v';
+int _i(dynamic v) => v is num ? v.toInt() : int.tryParse(_s(v)) ?? 0;
+
+/// A Map/List title stringified to "{...}"/"[...]" junk that then
+/// showed as a card; only real text (or a bare number title) counts.
+String _titleOf(dynamic v) =>
+    v is String ? v : (v is num ? '$v' : '');
+
+/// Catalogue year, sanitised: 0 / null / "2021.0" / "2021-05-01" /
+/// junk 2099 must not reach the card or the ±1 year filter (a "0"
+/// year made sourcesFor keep only unknown-year rows). Upcoming
+/// years a few years out stay; far-future junk blanks.
+String _yearOf(dynamic v) {
+  final m = RegExp(r'\b(19|20)\d{2}\b').firstMatch(_s(v));
+  if (m == null) return '';
+  final y = int.parse(m.group(0)!);
+  return y <= DateTime.now().year + 5 ? '$y' : '';
+}
+
+int _seasonOf(int v) => (v < 0 || v > 99) ? 0 : v;
+
+/// Page path -> absolute URL. A bare "movie/x" path used to glue
+/// straight onto the origin ("https://site.cxmovie/x", dead host);
+/// an empty path stays empty instead of the site homepage, which
+/// deduped distinct titles into one homepage source.
+String _pageUrl(String origin, dynamic raw) {
+  final path = _s(raw).trim();
+  if (path.isEmpty) return '';
+  final lower = path.toLowerCase();
+  if (lower.startsWith('http://') || lower.startsWith('https://')) {
+    return Uri.encodeFull(path);
+  }
+  if (path.startsWith('//')) return Uri.encodeFull('https:$path');
+  return Uri.encodeFull(
+      path.startsWith('/') ? '$origin$path' : '$origin/$path');
+}
+
+String _posterFor(String site, String raw) {
+  var p = raw.trim().replaceAll('&amp;', '&');
+  if (p.isEmpty) return '';
+  if (p.startsWith('//')) p = 'https:$p';
+  final lower = p.toLowerCase();
+  final isHttp = lower.startsWith('http://') || lower.startsWith('https://');
+  if (site == 'movielinkbd' && !isHttp) {
+    p = 'https://img.movielinkapp.com/poster_$p';
+  } else if (p.startsWith('cd:')) {
+    p = 'https://cinedoze.me/wp-content/uploads/${p.substring(3)}';
+  } else if (!isHttp) {
+    if (site == 'rtally' && !p.startsWith('/')) {
+      // Rtally bare filename on its Sanity CDN (old ncPoster); this is
+      // the only bare-filename form in the real catalogues (11,571
+      // rows, all rtally — harness-counted).
+      p = 'https://cdn.sanity.io/images/o38ds5mw/rtally/$p?w=342&h=513&fit=crop';
+    } else {
+      // Any other relative poster belongs to its own site, never to
+      // Rtally's CDN (a KatDrama relative path would 404 there).
+      final origin = showSites[site]?.origin ?? '';
+      if (origin.isEmpty) return '';
+      p = p.startsWith('/') ? '$origin$p' : '$origin/$p';
+    }
+  }
+  p = Uri.encodeFull(p);
+  return badPoster(p) ? '' : p;
+}
+
+bool _dubFrom(String title, String meta, dynamic flag) {
+  if (_i(flag) == 1) return true;
+  final hay = '$title ${meta.split('|').first}';
+  return RegExp(r'\b(dubbed|dual[- ]?audio|multi[- ]?audio|dual-aud)\b',
+          caseSensitive: false)
+      .hasMatch(hay);
+}
+
+/// mlcat.js: columnar JSON, 10 columns x 19695 rows (decoded + counted).
+List<List<Object?>> parseMlcat(String js) {
+  final data = decodeCatalogueJson(js, 'MLCAT_B85');
+  if (data is! List || data.isEmpty || data.first is! List) return [];
+  // A non-List column (malformed asset) used to throw on cast and
+  // kill the whole catalogue load; it now reads as empty cells.
+  final cols = [for (final c in data) c is List ? c : const <dynamic>[]];
+  final n = cols.first.length;
+  dynamic at(int c, int r) => c < cols.length && r < cols[c].length
+      ? cols[c][r]
+      : null;
+  final out = <List<Object?>>[];
+  for (var r = 0; r < n; r++) {
+    final rawTitle = _titleOf(at(0, r));
+    // 18+ rows stay in the gated adult lane (col 12), never Show grid,
+    // instead of being dropped from the catalogue entirely.
+    final adultRow = RegExp(r'\b18\+').hasMatch(rawTitle);
+    final title = cleanMlTitle(rawTitle);
+    if (title.isEmpty) continue;
+    final ty = _s(at(2, r)).trim().toLowerCase();
+    final season = _seasonOf(_i(at(3, r)));
+    out.add([
+      'movielinkbd',
+      title,
+      _yearOf(at(1, r)),
+      ty == 'anime' ? 'anime' : (ty == 'movie' && season == 0 ? 'movie' : 'tv'),
+      _i(at(7, r)),
+      _pageUrl(showSites['movielinkbd']!.origin, at(6, r)),
+      _posterFor('movielinkbd', _s(at(5, r))),
+      _dubFrom(rawTitle, '', at(4, r)) ? 1 : 0,
+      season,
+      '',
+      '',
+      _s(at(9, r)),
+      adultRow ? 1 : 0, // adult flag (col 12)
+    ]);
+  }
+  return out;
+}
+
+/// sitecat/newcat/newcat2: {"rows":[[site,title,year,type,hasVideo,path,
+/// poster,dub,spec?,meta?], ...]}. Adult-flagged rows (meta col 7 == '1'
+/// for newcat sites) are kept ONLY in the gated adult lane (col 12 = 1,
+/// e.g. Ullu titles for part 27); ShowCatalogue separates them so they
+/// never reach Show search/browse.
+List<List<Object?>> parseSiteCat(List<String> args) {
+  final data = decodeCatalogueJson(args[0], args[1]);
+  final rows = (data is Map ? data['rows'] : null);
+  if (rows is! List) return [];
+  final out = <List<Object?>>[];
+  for (final row in rows) {
+    if (row is! List || row.length < 8) continue;
+    final site = _s(row[0]).trim().toLowerCase();
+    if (!showSites.containsKey(site)) continue;
+    var title = _titleOf(row[1])
+        .replaceAll('&amp;', '&')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#39;', "'")
+        .replaceAll(
+            RegExp(
+                r'\s+Full Episodes Online with English Subtitles - KissAsian$|\s+English Subtitles$|\s*\|\s*Full Episodes$|\s*[–-]\s*KatDrama$',
+                caseSensitive: false),
+            '')
+        .trim();
+    if (title.isEmpty) continue;
+    // Junk collection rows whose "title" is the site name itself
+    // (122 AnimeLok rows, no poster, no video proof) merged into one
+    // 98-source fake card in search (round11 harness). No other site
+    // has such rows; a real title equal to its site with video proof
+    // would still be kept.
+    if (showNorm(title) == site && _i(row[4]) != 1) continue;
+    final meta = row.length > 9 ? _s(row[9]) : '';
+    final metaParts = meta.split('|');
+    // newcat meta: lang|genres|rating|dur|s1|s2|eps|adult|langs|srv|sub
+    // Adult-platform tags force the gated lane even when the adult
+    // flag is 0 (real catalogue: 1 ALT Balaji row, Dhimaner Dinkaal,
+    // was leaking into ungated Show search; Ullu 124/124 flagged).
+    final normMeta = ' ${showNorm(meta)} ';
+    final adultFlag = (metaParts.length > 7 && metaParts[7] == '1') ||
+        normMeta.contains(' ullu ') ||
+        normMeta.contains(' altt ') ||
+        normMeta.contains(' prime shots ') ||
+        normMeta.contains(' alt balaji ') ||
+        normMeta.contains(' primeshots ') ||
+        normMeta.contains(' kooku ') ||
+        RegExp(r'\b18\+').hasMatch(title);
+    var season = seasonOfTitle(title);
+    if (season == 0 && metaParts.length > 4) {
+      season = _seasonOf(int.tryParse(metaParts[4]) ?? 0);
+    }
+    // Kaidrama meta is country|lang|genres|eps|status|season: its
+    // season lives in meta[5], not meta[4] (status text).
+    if (site == 'kaidrama' && season == 0 && metaParts.length > 5) {
+      season = _seasonOf(int.tryParse(metaParts[5]) ?? 0);
+    }
+    // Multi-season pack rows (meta[4]=first season, meta[5]=last,
+    // 233 animedekho + 189 rtally rows, e.g. "Season 1-4"): the
+    // source holds every season in the range, so it is an
+    // all-season (0) source. Seating it as Season 1 dropped it
+    // from the Season 2+ cards' Source lists entirely.
+    if (metaParts.length > 5) {
+      final from = int.tryParse(metaParts[4]) ?? 0;
+      final to = int.tryParse(metaParts[5]) ?? 0;
+      if (from > 0 && to > from) season = 0;
+    }
+    if (site == 'katdrama' && metaParts.length > 2) {
+      // meta[2] 0/junk means "unknown", not Season 0: it must not
+      // erase a real title season ("X Season 2" card became s0 and
+      // merged with Season 1 sources).
+      final katSeason = int.tryParse(metaParts[2]) ?? 0;
+      if (katSeason >= 1 && katSeason <= 99) season = katSeason;
+    }
+    final origin = showSites[site]!.origin;
+    // Type kept as collected (anime rows used to flatten to tv);
+    // unknown/empty type (346 real rows) falls back by season/site.
+    final rawType = _s(row[3]).trim().toLowerCase();
+    final type = rawType == 'movie'
+        ? 'movie'
+        : rawType == 'anime' || animeSites.contains(site)
+            ? (rawType == 'tv' || rawType == 'series' ? 'tv' : 'anime')
+            : 'tv';
+    out.add([
+      site,
+      title,
+      _yearOf(row[2]),
+      type,
+      _i(row[4]),
+      _pageUrl(origin, row[5]),
+      _posterFor(site, _s(row[6])),
+      _dubFrom(title, meta, row[7]) ? 1 : 0,
+      season,
+      row.length > 8 ? _s(row[8]) : '',
+      meta,
+      metaParts.length > 8 ? metaParts[8] : '',
+      adultFlag ? 1 : 0,
+    ]);
+  }
+  return out;
+}
+
+ShowSource _sourceFromRow(List<Object?> r) => ShowSource(
+      site: _s(r[0]),
+      title: _s(r[1]),
+      year: _s(r[2]),
+      type: _s(r[3]),
+      hasVideo: _i(r[4]) == 1,
+      pageUrl: _s(r[5]),
+      poster: _s(r[6]),
+      dub: _i(r[7]) == 1,
+      season: _i(r[8]),
+      spec: _s(r[9]),
+      meta: _s(r[10]),
+      langs: _s(r[11]),
+      adult: r.length > 12 && _i(r[12]) == 1,
+    );
+
+/// Deepto Play titles from old build-91 OTT_CAT (121 rows:
+/// [title, own poster, m|s, year, overview, deeptoplay path]).
+/// No Deepto rows exist in mlcat/sitecat/newcat/newcat2, so this list is
+/// the only Deepto catalogue; posters stay Deepto's own (parts 14/25).
+const List<List<String>> _deeptoRows = [
+  ["Ananta Bhalobasha","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/08/16/posters_62e34929bef175d12dd7764624d6e6bb_goplay_ononto_valobasha_2jpg.jpeg","s","2026","","/series/ananta-bhalobasha"],
+  ["Bokulpur Season 3","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/09/23/posters_b8df4e4038741acac584a5b31d33ed11_goplay_bokulpur_3_2_clean_newjpg.jpeg","s","2026","","/series/bokulpur"],
+  ["Dukkhotake Dilam Chuti","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/08/30/posters_8d6165767c3861bc4760ac5fb4674002_goplay_duukho_ta_ke_dilam_chuti_2jpg.jpeg","s","2026","",""],
+  ["Achena Atithi","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/07/30/posters_1e450bbd4e4a0c796e3b715fbc30c4ad_goplay_achena_atithi_2jpg_1.jpeg","s","2026","",""],
+  ["Shoubhagger Chotto Tara","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/06/29/posters_6bb520c13755eb02f7bad1db94692b86_goplay_shouvagger_chotto_tara_2jpg.jpeg","s","2026","",""],
+  ["Sultan Suleiman","https://jcwsw2vt33.gpcdn.net/uploads/images/2022/12/06/posters_8a1ec69ecb53bedc08c8fdd34b50d8a5_goplay_sultan_suleiman_2.png","s","2022","",""],
+  ["Gopon Shomrat","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/05/23/posters_14a86ec91450bd473b4c3887644aef99_goplay_gopon_shomrat_2jpg.jpeg","s","2026","",""],
+  ["Choddobeshi Bhalobasa","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/04/13/posters_3f34409e25589ff96fdc6062f88fcfa6_goplay_choddobeshi_valobasha_2jpg.jpeg","s","2026","",""],
+  ["Ashamapto Shomporko","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/03/19/posters_44a097ffc615dcb0a1b5b83b725361ee_goplay_oshomapto_shomporko_2jpg.jpeg","s","2026","",""],
+  ["Rajprashader Lu Zhen","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/11/24/posters_79493f013e1f311a768b9cd6d8906b13_goplay_rajprashader_lu_zhen_vod_2.jpg","s","2025","","/series/rajprashader-lu-zhen"],
+  ["Parampara","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/01/04/posters_5bc0b98eedd4c1b9c9525eaf038cb6b4_goplay_porompora_common_thumb_vod_2.jpg","s","2025","","/series/parampara"],
+  ["Khusbu","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/09/15/posters_667e0f3093b91a78bd8fb8ea6aa6be98_goplay_khushbu_vod_2_ep_1c.jpg","s","2025","","/series/khusbu"],
+  ["Rupnagar","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/09/07/posters_7a2ad4fb9899c91d7cfdf6757f6b7351_goplay_rupnogor_common_thumbnail_vod_2.jpg","s","2025","","/series/rupnagar"],
+  ["Amor Prem","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/03/01/posters_63e06223cb94c1428cc5fa7e964dc137_goplay_omor_prem_vod_2.jpg","m","2025","","/films/amor-prem"],
+  ["Good Doctor","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/12/31/posters_1a3492f5b6bf431af89f218db6a9e256_goplay_good_doctor_2.jpg","s","2024","","/series/good-doctor"],
+  ["Tumi Acho Sobkhane","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/03/19/posters_04807badc821793129badd0dfca36285_goplay_tumi_acho_shobkhane_2.jpg","s","2024","","/series/tumi-acho-sobkhane"],
+  ["Gaibo Tomar Jonno","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/06/16/posters_0670f54dc8547307fb3e7518be41f668_goplay_gaibo_tomar_jonno_vod_2_1.jpg","s","2024","","/series/gaibo-tomar-jonno"],
+  ["Bhalobasha Firey Elo","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/07/01/posters_e73203a550ab79203431e0607703993f_goplay_valobasha_fire_elo_new_vod_2.jpg","s","2024","","/series/bhalobasha-firey-elo"],
+  ["Bhalobashi Tomai","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/03/01/posters_ccf45c39f92a20f07fa4ec8f230e52ef_goplay_valobashi_tomay_vod_2.jpg","m","2025","",""],
+  ["Ai Ghor Ai Songsar","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/06/02/posters_e109f34dbe76a808f65d2b637e650351_goplay_ei_ghor_ei_shongshar_vod_2.jpg","m","2025","","/films/ai-ghor-ai-songsar"],
+  ["Kothin Protisodh","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/12/14/posters_127ac304ae26893719b264dd69950fe9_goplay_kothin_protishodh_vod_2.jpg","m","2024","",""],
+  ["Talash","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/12/11/posters_500366bb7f7c89a186a333600226035a_goplay_talash_2.jpg","m","2024","","/films/talash"],
+  ["Raat Jaga Phool","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/04/10/posters_e9caa46b2d9babbafb619abebffd0c26_goplay_raat_jaga_ful_2.jpg","m","2024","","/films/raat-jaga-phool"],
+  ["Mukhosh","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/12/13/posters_c12df628a381fba7c798143209e432b4_goplay_mukhosh_vod_2.jpg","m","2023","","/films/mukhosh"],
+  ["Jersey Number 16","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/02/13/posters_fdcb069f6300124328bb2ea2a0d44bf5_goplay_jersey_no_16_2.png","m","2025","",""],
+  ["Bhaia","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/05/10/posters_e304ba1254a82d8abecc0e166a4ee982_goplay_bhaiya_vod_2.jpg","m","2025","","/films/bhaia"],
+  ["Hrid Majhare","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/12/31/posters_57065593d17de70e70acf8e71f082c17_goplay_hridmajhare_vod_2_1.jpg","s","2023","","/series/hrid-majhare"],
+  ["Maya","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/04/13/posters_81cd75cf2ec00cd48bb42d31ff50f763_goplay_maya_2.jpg","m","","","/films/maya"],
+  ["Amar Bhai","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/03/01/posters_c613697d81612b8e2742c382a165bab0_goplay_amar_bhai_vod_2.jpg","m","","","/films/amar-bhai"],
+  ["Taandob","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/08/13/posters_5357101352723e0a50514035c40dd4e8_goplay_tandon_main_thumbnail_2.png","m","","","/films/taandob"],
+  ["Mastaner Upor Mastan","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/05/10/posters_c3e18e49406528ce2209e4ad643468e4_goplay_mastaner_upor_mastan_vod_2.jpg","m","","","/films/mastaner-upor-mastan"],
+  ["Meghna Konnya","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/09/21/posters_3673afe606c44670cd6cf41511f409d0_goplay_meghna_konna_movie_vod_2.jpg","m","","",""],
+  ["Bokader Kando","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/03/01/posters_b126ae4fac04f74cb264c7fa301f08d4_goplay_bokader_kando_vod_2jpg.jpeg","m","2025","","/films/bokader-kando"],
+  ["Bokulpur","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/09/23/posters_b8df4e4038741acac584a5b31d33ed11_goplay_bokulpur_3_2_clean_newjpg.jpeg","s","2022","",""],
+  ["Abotar","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/06/17/posters_d0211428f3a161d3155f8813d8056727_goplay_abotar_vod_2.jpg","s","2024","",""],
+  ["Money Machine","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/06/08/posters_2b5c1916f10bf626fa1e883908a6bfa4_goplay_money_machine_2.jpg","s","2022","",""],
+  ["\u0986\u09b0\u09cd\u099c\u09c7\u09a8\u09cd\u099f\u09bf\u09a8\u09be- \u09b0\u09cb\u09a1\u09c7\u09a8\u09cd\u099f \u09ac\u09a8\u09be\u09ae \u09a7\u09a8\u09c0 \u09ae\u09be\u09a8\u09c1\u09b7 | DW Documentary","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/10/27/posters_1924652aff82f24948c9631b399c62fb_goplay_9.png","m","","","/documentary/arjentina-rodent-bnam-dhnee-manush-dw-documentary"],
+  ["Biporjoykor and Birol Pongopal | DW Documentary","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/09/04/posters_875b325de111d943b0b24d51fb7d4e46_goplay_dw_template_vod_2_biprzykr_ebng_birl_pngopal.jpg","m","","","/documentary/biporjoykor-and-birol-pongopal-dw-documentary"],
+  ["Cameroon e Jibon Jibika Chorom Jhukite | DW Documentary","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/09/04/posters_3072ef1af5ecb5e73c8fc9b41cd0f33f_goplay_dw_template_vod_2_kzamerune_jeebn_jeebika_crm_jhunnkite.jpg","m","","","/documentary/cameroon-e-jibon-jibika-chorom-jhukite-dw-documentary"],
+  ["Chinar Notun Jatra | Episode 1","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/10/08/posters_868d7941b4fcddee01db4e4d1788ca48_goplay_ceener_ntun_zatra_vod_2_prw_1.jpg","m","","","/documentary/chinar-notun-jatra-episode-1"],
+  ["Chinar Notun Jatra | Episode 2","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/10/10/posters_6e7a9533379c81bd91e1386722fa52f1_goplay_ceener_ntun_zatra_vod_2_prw_2.jpg","m","","","/documentary/chinar-notun-jatra-episode-2"],
+  ["Chinar Notun Jatra | Episode 3","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/10/10/posters_e8194d3d8a43783ec5b1e9838e89cfca_goplay_ceener_ntun_zatra_vod_2_prw_3.jpg","m","","","/documentary/chinar-notun-jatra-episode-3"],
+  ["Chinar Notun Jatra | Episode 4","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/10/10/posters_3dbdc67abaa322d7ac2b9795ee2470ea_goplay_ceener_ntun_zatra_prw_04_vod_2.jpg","m","","","/documentary/chinar-notun-jatra-episode-4"],
+  ["Chinar Notun Jatra | Episode 5","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/10/12/posters_ff1c2d24afcb6b66ec5da60493822634_goplay_ceener_ntun_zatra_prw_05_vod_2.jpg","m","","","/documentary/chinar-notun-jatra-episode-5"],
+  ["Chinar Notun Jatra | Episode 6","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/12/11/posters_03a1f4988b12e527db4bd4eb9deb5119_goplay_ceener_ntun_zatra_episode_6_vod_2_1.jpg","m","","","/documentary/chinar-notun-jatra-episode-6"],
+  ["Chinar Notun Jatra | Episode 7","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/12/11/posters_347bf74609346241b1980c4fc87c2267_goplay_ceener_ntun_zatra_episode_7_1.jpg","m","","","/documentary/chinar-notun-jatra-episode-7"],
+  ["Chingri Utpadon Ebar AI Niyontrito Shoyonkriyo Poddhoti | DW Documentary","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/09/04/posters_784bcc1fa641104ae00402e768605c5a_goplay_dw_template_vod_2_cingri_uttpadne_ebar_eai_niyntrit_swyngkriy_pddhti.jpg","m","","","/documentary/chingri-utpadon-ebar-ai-niyontrito-shoyonkriyo-poddhoti-dw-documentary"],
+  ["Deepfake Video Shonakto Kora Aro Kothin Hocche | DW Documentary","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/09/02/posters_6e6fbd53e2e18d78025bc9a3856c0152_goplay_dw_template_vod_2_dipfek_vidioo_snakt_kra_aroo_kthin_hcche.jpg","m","","","/documentary/deepfake-video-shonakto-kora-aro-kothin-hocche-dw-documentary"],
+  ["Hong Kong e Rajnoitik Bondira Kormojibone Chorom Badhar Mukhe | DW Documentary","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/09/04/posters_8747411bd31e5ddcdbeafe3257a216af_goplay_dw_template_vod_2_hngkngye_rajnoitik_bndeera_krmjeebne_crm_badhar_mukhe.jpg","m","","","/documentary/hong-kong-e-rajnoitik-bondira-kormojibone-chorom-badhar-mukhe-dw-documentary"],
+  ["Javan Gondar Rokkhar Karjokrom | DW Documentary","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/09/04/posters_8ca8a3de518984ccbd743b6d04e82d1a_goplay_dw_template_vod_2_javan_gndar_rkshar_karzkrm.jpg","m","","","/documentary/javan-gondar-rokkhar-karjokrom-dw-documentary"],
+  ["Juktorastre Sobar Jonno Souroshokti | DW Documentary","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/09/04/posters_31dd9e9ced062ac6bb8e6120c576b2a5_goplay_dw_template_vod_2_zuktrashtre_sbar_jnz_serskti.jpg","m","","","/documentary/juktorastre-sobar-jonno-souroshokti-dw-documentary"],
+  ["Lithium Niye Chiler Bajimat | DW Documentary","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/09/01/posters_324226334d9189f28d40fc2083d030a1_goplay_dw_template_vod_2_lithiyam_niye_cilir_bajimat.jpg","m","","","/documentary/lithium-niye-chiler-bajimat-editors-choice-documentary-dw"],
+  ["Rush Samorik Bahinite Atke Pora Bharotiyoder Deshe Ferar Asha | DW Documentary","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/09/04/posters_5048992ce28e9bdef9b1edc05b3aa6fd_goplay_dw_template_vod_2_rus_samrik_bahineete_atke_pra_varteeyder_dese_ferar_asa.jpg","m","","","/documentary/rush-samorik-bahinite-atke-pora-bharotiyoder-deshe-ferar-asha-dw-documentary"],
+  ["Agnipurush","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/05/04/posters_8d025a141dcdb132d022446d4883bc43_goplay_agneepurush_main_2.jpg","m","","","/films/agnipurush"],
+  ["Amar Shontan","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/01/06/posters_78280522b8b5a96fe3261b698defd6fe_goplay_amar_shontan_vod_2.jpg","m","","","/films/amar-shontan"],
+  ["Apolap","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/08/28/posters_f760212d8aa23d3454abe6765566731d_goplay_f_apolap_2_1.jpg","m","","","/films/apolap"],
+  ["Bhondo Baba","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/04/24/posters_374e27f35b78371e55f90be0d3c772e0_goplay_vondo_baba_vod_2.jpg","m","","","/films/bhondo-baba"],
+  ["Bibhabori","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/10/31/posters_979fb50b2c162c44efcf667abf82b4e1_goplay_bivabori_2_1.jpg","m","","","/films/bibhabori"],
+  ["Criminals","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/03/08/posters_075267379cf08cc107191b834d2c5387_goplay_criminal_vod_2.jpg","m","","","/films/criminals"],
+  ["Dunia","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/06/26/posters_ab73da07cb9de9685998079c8b2ddad7_goplay_duniya_vod_2.jpg","m","","","/films/dunia"],
+  ["Durdorsho Premik","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/05/10/posters_533c69bf375b39e28b147dbb81a1f884_goplay_durdhorsho_premik_vod_2.jpg","m","","","/films/durdorsho-premik"],
+  ["Ekaler Haate Shekaler Shathe l Amader Arek Poribar","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/03/26/posters_b70b07ba7ae3443b7bb0e51d4c0e8315_goplay_ekaler_hate_sekaler_sathe_ep_2_2.jpg","m","","","/films/ekaler-haate-shekaler-shathe-l-amader-arek-poribar"],
+  ["Ekaler Haate Shekaler Shathe l Dostorkhaner Ifter Aitijjhay","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/03/29/posters_f2e35b154646294e09026676273d6372_goplay_ekaler_hate_shekaler_sathe_ep_3_vod_2.jpg","m","","","/films/ekaler-haate-shekaler-shathe-l-dostorkhaner-ifter-aitijjhay"],
+  ["Ekaler Haate Shekaler Shathe l Smritir Bazar","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/04/04/posters_9cd5e7dc46611aa3d845010f02f31906_goplay_ekaler_hate_shekaler_sathe_ep_4_vod_2.jpg","m","","","/films/ekaler-haate-shekaler-shathe-l-smritir-bazar"],
+  ["Eti Chittra","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/02/15/posters_e796e059ec764eabe666e69e03f5eb52_goplay_eitichitra_vod_2.jpg","m","","","/films/eti-chittra"],
+  ["Hide 'N Seek","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/06/24/posters_f258768d6c01d398bd7c6c621e7afcd7_goplay_hide_n_seek_thumbnail_up2.jpg","m","","","/films/hide-n-seek"],
+  ["Hottya Rahassyo","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/03/01/posters_a748afb51531f9a618f3cfa233610db0_goplay_hotta_rohossho_vod_2.jpg","m","","","/films/hottya-rahassyo"],
+  ["ICON MAN","https://jcwsw2vt33.gpcdn.net/uploads/images/2022/11/29/posters_f12a1498f9541ef7f3963c1efdf5650a_goplay_iconman_2.jpg","m","","","/films/icon-man"],
+  ["Jiner Abhishap","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/03/01/posters_3dfc1b0018c1426ec3fa950e6313c1b2_goplay_jiner_ovishap_vod_2.jpg","m","","","/films/jiner-abhishap"],
+  ["Jonmobhumi","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/03/01/posters_761c47ee2e246b64acf68407001078b7_goplay_jonmobhumi_vod_2.jpg","m","","","/films/jonmobhumi"],
+  ["Kagoj","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/09/28/posters_7c95c876e6460efb58f178c1a0acae6d_goplay_kagoj_vod_2.jpg","m","","","/films/kagoj"],
+  ["Khuni Poribar","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/03/01/posters_3a6f7ece7c11646aeef76206850d1681_goplay_khuni_poribar_vod_2.jpg","m","","","/films/khuni-poribar"],
+  ["Mission Extreme","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/12/10/posters_061ac4cf56b67b2bfc7d8eb61da48948_goplay_mission_extreme_2.jpg","m","","","/films/mission-extreme"],
+  ["Nadide Hayat","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/03/01/posters_38e21a0c22bc0fdc4e07b5beafe4a9be_goplay_nadide_hayat_vod_2_1.jpg","m","","","/films/nadide-hayat"],
+  ["Nari Keno Dakat","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/03/01/posters_acc281f20146c6479c745496a447cd1f_goplay_nari_dakat_vod_2.jpg","m","","","/films/nari-keno-dakat"],
+  ["Neyoti","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/03/01/posters_6740beb75869b67b016f94d80a2b0a45_goplay_niyoti_vod_2.jpg","m","","","/films/neyoti"],
+  ["Nikosh","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/06/26/posters_981be29260e1bb6fae6940489f4bd314_goplay_nikosh_21.jpg","m","","","/films/nikosh"],
+  ["Poison","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/06/09/posters_d2125f670e25d75a10e9fd27e1404c57_goplay_poison_vod_2.jpg","m","","","/films/poison"],
+  ["Pori","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/05/17/posters_f073df2e399916829c2ed0e64e722b36_goplay_pori_first_look_puja_800_1200.jpg","m","","","/films/pori"],
+  ["SHAAN","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/02/01/posters_a6ff646bf3014b01e41b3c8886bd6143_goplay_shaan_vod_2.jpg","m","","","/films/shaan"],
+  ["Shohore Onek Rod","https://jcwsw2vt33.gpcdn.net/uploads/images/2023/04/21/posters_7d518a1b12aef59a2e19ef8932ea14bf_goplay_shohore_onek_rodh_shandow_2.jpg","m","","","/films/shohore-onek-rod"],
+  ["Sobaito Shukhi Hote Chay","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/04/28/posters_289f03d6e1d1f17b1219672f969f03bd_goplay_sobai_to_sukhi_hote_chay_vod_2.jpg","m","","","/films/sobaito-shukhi-hote-chay"],
+  ["Thekao Mastan","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/05/10/posters_373e8b90654736cc5a46698e06db6214_goplay_thekao_mastan_vod_2.jpg","m","","","/films/thekao-mastan"],
+  ["Tomake Bou Banabo","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/04/24/posters_bdd40bcd48b673a3bad6dbaeb267e926_goplay_tomake_bou_banabo_vod_2.jpg","m","","","/films/tomake-bou-banabo"],
+  ["Tomorrow (Arabic version)","https://jcwsw2vt33.gpcdn.net/uploads/images/2022/12/18/posters_a54f2f0f98efcaf6fe3911f49816857a_goplay_tomorrow_arabic_2.jpg","m","","","/films/tomorrow-arabic-version"],
+  ["Tomorrow (Bangla version)","https://jcwsw2vt33.gpcdn.net/uploads/images/2022/11/05/posters_ebd05f856500180e1ae9672ba71fd6ae_goplay_tomorrow_bangla_version_2.jpg","m","","","/films/tomorrow-bangla-version"],
+  ["Tomorrow (Chinese version)","https://jcwsw2vt33.gpcdn.net/uploads/images/2022/12/18/posters_215012e5975616fefd2e849fa27fdd98_goplay_tomorrow_hindi_2.jpg","m","","","/films/tomorrow-chinese-version1"],
+  ["Tomorrow (English version)","https://jcwsw2vt33.gpcdn.net/uploads/images/2022/12/18/posters_4b82a085c2041d13b49db6d08d1271ca_goplay_tomorrow_english_2.jpg","m","","","/films/tomorrow-english-version"],
+  ["Tomorrow (French version)","https://jcwsw2vt33.gpcdn.net/uploads/images/2022/12/18/posters_5b379030b77cff3e4694457727c34524_goplay_tomorrow_french_2.jpg","m","","","/films/tomorrow-french-version"],
+  ["Tomorrow (German version)","https://jcwsw2vt33.gpcdn.net/uploads/images/2022/12/20/posters_2b89fcdda645a0d1677b8f6546ec0a40_goplay_tomorrow_germen_2.jpg","m","","","/films/tomorrow-german-version"],
+  ["Tomorrow (Hindi/Urdu version)","https://jcwsw2vt33.gpcdn.net/uploads/images/2022/12/18/posters_3e88c7911ed2823aa31a11d3ed240fbd_goplay_tomorrow_hindi_2.jpg","m","","","/films/tomorrow-hindiurdu-version"],
+  ["Tomorrow (Indonesian version)","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/04/02/posters_bfcabfa48e29a165f72cefc174afad2f_goplay_tomorrow_indonesian_version_2.jpg","m","","","/films/tomorrow-indonesian-version"],
+  ["Tomorrow (Japanese version)","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/04/02/posters_7befbe2601cb7e842bf69735939b5b10_goplay_tomorrow_japanese_version_2.jpg","m","","","/films/tomorrow-japanese-version"],
+  ["Tomorrow (Portuguese version)","https://jcwsw2vt33.gpcdn.net/uploads/images/2022/12/20/posters_78d04af74203ceac63cc95da50f735b1_goplay_tomorrow_portuguese_2.jpg","m","","","/films/tomorrow-portuguese-version"],
+  ["Tomorrow (Russian version)","https://jcwsw2vt33.gpcdn.net/uploads/images/2022/12/20/posters_444b10e7466645450a0b41946d4fc37d_goplay_tomorrow_russian_2.jpg","m","","","/films/tomorrow-russian-version"],
+  ["Tomorrow (Spanish version)","https://jcwsw2vt33.gpcdn.net/uploads/images/2022/12/18/posters_e771e89a6a4026dfff3fd19bd2b5903b_goplay_tomorrow_spanish_2.jpg","m","","","/films/tomorrow-spanish-version"],
+  ["Tribhuj","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/10/10/posters_a71c559ebdae6e85cb61f04cc604ec80_goplay_trivuj_vod_2.jpg","m","","","/films/tribhuj"],
+  ["UNO Sir","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/02/24/posters_1e90cd2e3c0d4dfc50d2d5529e0d8d31_goplay_vod_2_uno_sir_1.jpg","m","","","/films/uno-sir"],
+  ["Ekaler Haate Shekaler Shathe I Projonmer Joutho Shomoy","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/03/22/posters_b5dc8dda9a461d7d14c4500f7b09f651_goplay_ekaler_hate_sekaler_sathe_new_2.jpg","m","","","/movies/ekaler-hate-shekaler-shathe-i-projonmer-joutho-somoy"],
+  ["Shuvo Shokal","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/02/21/posters_23e90d2ba2e8602a7f0166fac4a4fcd1_goplay_vod_2.jpg","m","","","/movies/shuvo-shokal"],
+  ["The First Love","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/02/12/posters_614aa1346217cb9bcbedf4b74cf507a3_goplay_new_project_1.png","m","","","/movies/the-first-love"],
+  ["Bhalobashar Alo Adhar","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/11/02/tv_covers_8d90715392b08ce6bd7db48fc757cc63_goplay_valobashar_alo_adhar_vod_1.jpg","s","","","/series/bhalobashar-alo-adhar"],
+  ["Dena Pawna","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/11/02/tv_covers_d4ccd75f695ad9fb8ecfbedd2a69cc4c_goplay_dena_pawna_vod_1.jpg","s","","","/series/dena-pawna"],
+  ["Joba","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/11/02/tv_covers_56207e10a9202942851b30626057d909_goplay_joba_1.jpg","s","","","/series/joba"],
+  ["Sheuli Mala","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/11/02/tv_covers_1a796aad6083a746cfeb9016849aeae0_goplay_shiuly_mala_1.jpg","s","","","/series/sheuli-mala"],
+  ["Bachelors Kitchen","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/12/18/images_f24e08f44886666b8389c4072c8be9b6_goplay_bachelor_kitchen_epi_1_vod_3.jpg","s","","","/tv-shows/bachelors-kitchen"],
+  ["Berger Luxury Silk Wedding Glamshoot","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/09/11/images_bafe1a20b18a4fb42b1c1ca9b96b39ff_goplay_berzer_1280_720.jpg","s","","","/tv-shows/berger-luxury-silk-wedding-glamshoot"],
+  ["Binodon Ei Somoy","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/11/20/thumbnail_backgrounds_4edb8121c4a4d0f2d477d25f44a60d56_goplay_binodon_ei_shomoy_epi_1_vod_3.jpg","s","","","/tv-shows/binodon-ei-somoy"],
+  ["China Prodorshon","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/12/09/images_cafc50ee95909907d276b8c0638bc343_goplay_ceen_prdrsn_1.jpg","s","","","/tv-shows/china-prodorshon"],
+  ["Chular Par","https://jcwsw2vt33.gpcdn.net/uploads/images/2026/04/18/thumbnail_backgrounds_3cb225bda5e4aff3349d0ee3d9869c2b_goplay_chular_part_vod_3jpg.jpeg","s","","","/tv-shows/chular-par"],
+  ["Deepto Provati","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/09/22/thumbnail_backgrounds_cdd4ac61a0342dcb218b809760f74bb7_goplay_deepto_provati_bijn_mistree_vod_3.jpg","s","","","/tv-shows/deepto-provati"],
+  ["Deepto Star Hunt","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/05/09/images_039719567faf0cfb1c52440e47f75311_goplay_star_hunt_grand_finale_vod_3.jpg","s","","","/tv-shows/deepto-star-hunt"],
+  ["Dekhao Tomar Magic","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/08/08/thumbnail_backgrounds_3798560c50cab7959d99070a0ff6aff9_goplay_magic_1280_x_720_without_typo.jpg","s","","","/tv-shows/dekhao-tomar-magic"],
+  ["Fashion Canvas","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/05/19/thumbnail_backgrounds_cbb0c6558642235b97dc88288a635fac_goplay_fashion_canvas_vod_3.jpg","s","","","/tv-shows/fashion-canvas"],
+  ["Hajar Takar Proshno","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/04/26/images_9c2e9d4014d20d44e8fe84faf9435100_goplay_hjar_takar_proshno_epi_12_vod_3.jpg","s","","","/tv-shows/hajar-takar-proshno"],
+  ["Know Your Rights","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/09/11/thumbnail_backgrounds_59256d59d333842c13f2c8112f9d9bd2_goplay_know_your_rights_vod_3.jpg","s","","","/tv-shows/know-your-rights"],
+  ["Kothopokothon","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/06/25/thumbnail_backgrounds_20ebd7bc8e7d9ecc129c58dca0c049ee_goplay_kothopokothon_vod_3.jpg","s","","","/tv-shows/kothopokothon"],
+  ["My Story","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/11/17/thumbnail_backgrounds_0a8fdc1af60e88bc6f65d77466c2f9ee_goplay_my_story_1.jpg","s","","","/tv-shows/my-story"],
+  ["Shwapner Bazar","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/12/21/thumbnail_backgrounds_7e67703692d2b7be668cdadc8daf27df_goplay_shopner_bazar_epi_1_vod_3.jpg","s","","","/tv-shows/shwapner-bazar"],
+  ["Social Celebs","https://jcwsw2vt33.gpcdn.net/uploads/images/2025/04/27/images_337b59aec1671375903c4cdca4343871_goplay_social_celebs_dighi_vod_3.jpg","s","","","/tv-shows/social-celebs"],
+  ["The Talk Room","https://jcwsw2vt33.gpcdn.net/uploads/images/2024/11/02/tv_covers_b60cda8125f405d74417e0c21b39832d_goplay_the_talk_room_1.jpg","s","","","/tv-shows/the-talk-room"],
+];
+
+List<ShowSource> deeptoSources() => [
+      for (final r in _deeptoRows)
+        ShowSource(
+          site: 'deeptoplay',
+          title: r[0],
+          year: r[3],
+          type: r[2] == 'm' ? 'movie' : 'tv',
+          // 14 rows have no exact path in old OTT_CAT: search page only,
+          // so no video proof is claimed for those.
+          hasVideo: r[5].isNotEmpty,
+          pageUrl: r[5].isNotEmpty
+              ? 'https://www.deeptoplay.com${r[5]}'
+              : 'https://www.deeptoplay.com/search?q=${Uri.encodeQueryComponent(r[0])}',
+          poster: r[1], // Deepto's own thumbnail, never TMDB/MLBD
+          dub: false,
+          season: seasonOfTitle(r[0]),
+          spec: '',
+          meta: r[4],
+          langs: 'bn',
+        ),
+    ];
+
+
+/// Bangladeshi-platform static catalogue from old build-91 OTT_CAT
+/// (parts 25/26): [platform, title, own poster, m|s, year, overview].
+/// 510 rows — Klikk 276, Bioscope 101, Toffee 86, Chorki 34, Bongo 13.
+/// These titles/posters never reached Flutter before (only Deepto was
+/// ported), so Toffee showed 0 rows and Bioscope/Klikk only their
+/// meta-tagged subset. Binge OTT_CAT rows are poster-only with empty
+/// titles (49) and are deliberately NOT seated as titles. No page URL
+/// exists in OTT_CAT for these, so they carry no fake source: playback
+/// comes from the merged catalogue sources, poster stays the
+/// platform's own (never TMDB/MLBD).
+const List<List<String>> _bdStaticRows = [
+  ["Bioscope", "Kistimaat", "https://asset.bioscopelive.com/uploads/images/2025/09/22/posters_e801e936f8c668fcc19948c7dc2bf147_goplay_kistimaat.png", "m", "", ""],
+  ["Bioscope", "Kufa Motin", "https://asset.bioscopelive.com/uploads/images/2026/02/19/posters_320b8cd1e07a1b31e309614a0a7e6d78_goplay_kufa_motin.png", "s", "", ""],
+  ["Bioscope", "Nabab LLB", "https://asset.bioscopelive.com/uploads/images/2025/09/22/posters_349d0f6eb82903463dca8ca945a4329a_goplay_nabab_llb.png", "m", "", ""],
+  ["Bioscope", "Eye Wash", "https://asset.bioscopelive.com/uploads/images/2025/09/18/posters_437c7a2acd3343f1026d3f1ce67c3826_goplay_eye_wash.png", "s", "", ""],
+  ["Bioscope", "Ke?", "https://asset.bioscopelive.com/uploads/images/2025/03/11/posters_2990da7f0c7890106d045278546b0790_goplay_s_p.jpg", "s", "", ""],
+  ["Bioscope", "Borbaad", "https://asset.bioscopelive.com/uploads/images/2025/08/26/posters_90857c7876f8384aa9d125c25b5d4502_goplay_borbaad.png", "m", "2025", ""],
+  ["Bioscope", "Shaan", "https://asset.bioscopelive.com/uploads/images/2025/03/10/images_28ed9b4f25cc5997e4184732983592ab_goplay_shaan_port.jpg", "m", "2022", ""],
+  ["Bioscope", "Bhaiya Number One", "https://asset.bioscopelive.com/uploads/images/2025/08/03/posters_ef4101836230bc50f91fd43982ee8485_goplay_whatsapp_image_2025_08_03_at_11129_pm.jpeg", "m", "", ""],
+  ["Bioscope", "Bhangon", "https://asset.bioscopelive.com/uploads/images/2025/03/10/posters_b4a17bfcec946347f62593ba0b4d4b4d_goplay_bhangon_port.jpg", "m", "", ""],
+  ["Bioscope", "Agun", "https://asset.bioscopelive.com/uploads/images/2025/08/26/posters_af8f254ea56027ff565fe2a8c1e4f099_goplay_agun.jpg", "m", "", ""],
+  ["Bioscope", "Alibaba Chollish Chor", "https://asset.bioscopelive.com/uploads/images/2026/02/08/posters_7db83e85ebac67d093a916877df62969_goplay_alibaba_chollish_chor.png", "m", "", ""],
+  ["Bioscope", "Kokhono Ajante", "https://asset.bioscopelive.com/uploads/images/2025/09/10/posters_736d806c13ff47b5ec41643264cefe67_goplay_kokhono_ojante.png", "s", "", ""],
+  ["Bioscope", "Local", "https://asset.bioscopelive.com/uploads/images/2025/03/10/images_311ec53db1cb49dadcd4ff44428c5451_goplay_local_port.jpg", "m", "2023", ""],
+  ["Bioscope", "Kistir Sir", "https://asset.bioscopelive.com/uploads/images/2025/07/27/posters_8faf9363f0113c3f16dc521b71ac6e4d_goplay_whatsapp_image_2025_07_27_at_51639_pm.jpeg", "s", "", ""],
+  ["Bioscope", "Game Fighter", "https://asset.bioscopelive.com/uploads/images/2025/08/26/posters_926bb7fb4a34ebd8b16ea1385778746b_goplay_game_fighter.png", "m", "", ""],
+  ["Bioscope", "Biprotip", "https://asset.bioscopelive.com/uploads/images/2026/01/28/posters_4b4fd49267280cc6b48d6d5b1a05c401_goplay_biprotip.png", "s", "", ""],
+  ["Bioscope", "Tiger", "https://asset.bioscopelive.com/uploads/images/2025/08/28/posters_4dd157ed6fd4ae846c805d1f986b208e_goplay_tiger.png", "m", "", ""],
+  ["Bioscope", "Biye Korbo", "https://asset.bioscopelive.com/uploads/images/2025/09/10/posters_cbbf42adff555dab74e6b7391bfa98de_goplay_biye_korbo.png", "s", "", ""],
+  ["Bioscope", "Bikram Singha", "https://asset.bioscopelive.com/uploads/images/2025/08/26/posters_e872e63642c2059a3beca2d4c7dddb67_goplay_bikram_singha.png", "m", "", ""],
+  ["Bioscope", "Bir", "https://asset.bioscopelive.com/uploads/images/2026/02/05/posters_fb1d8df99be34d0a36a1c2341de5c20c_goplay_bir_prot.png", "m", "", ""],
+  ["Bioscope", "Toofan", "https://image.tmdb.org/t/p/w500/5TS3piPf3ZqISbRSrJ8lYeGQvfQ.jpg", "m", "2024", ""],
+  ["Bioscope", "Neel Dorja", "https://asset.bioscopelive.com/uploads/images/2025/03/11/posters_acc9523182ce672b943b822113896490_goplay_s_p.jpg", "s", "", ""],
+  ["Bioscope", "Super Khiladi", "https://asset.bioscopelive.com/uploads/images/2025/08/28/posters_0f09590fdfa26083672fa0b269626d78_goplay_super_khiladi.png", "m", "", ""],
+  ["Bioscope", "Golui", "https://asset.bioscopelive.com/uploads/images/2025/03/10/images_df790b42b08683de99afb3997cef592e_goplay_golui_port.jpg", "m", "", ""],
+  ["Bioscope", "Bagher Bachcha", "https://asset.bioscopelive.com/uploads/images/2025/08/26/posters_7dd418e39e36bcdfda724b8749599ce9_goplay_bagher_bachcha.png", "m", "", ""],
+  ["Bioscope", "Pagol Premi", "https://asset.bioscopelive.com/uploads/images/2025/08/26/posters_0005efa839cddfe48621d45ab4843b1d_goplay_pagol_premi.png", "m", "", ""],
+  ["Bioscope", "Power", "https://asset.bioscopelive.com/uploads/images/2025/08/04/posters_f20520dda7b606f6722bf059d57484e1_goplay_whatsapp_image_2025_08_04_at_10350_pm.jpeg", "m", "", ""],
+  ["Bioscope", "Tin Bodhu Ek Shami", "https://asset.bioscopelive.com/uploads/images/2025/07/31/posters_a15364779a497c90a62b4cfd1ce187c7_goplay_whatsapp_image_2025_07_31_at_52916_pm.jpeg", "s", "", ""],
+  ["Bioscope", "Kabadi", "https://asset.bioscopelive.com/uploads/images/2025/03/11/posters_4a7d80950182c86b4a8846d6ca2ca091_goplay_s_p.jpg", "s", "2023", ""],
+  ["Bioscope", "Bad Patient", "https://asset.bioscopelive.com/uploads/images/2025/12/01/posters_1be58c0f2f1b1465986370daf6c53782_goplay_bad_patient.png", "s", "", ""],
+  ["Bioscope", "Bhai Bhai 3", "https://asset.bioscopelive.com/uploads/images/2026/01/04/posters_1af84adcbd05e732193ffd81525fce88_goplay_bhai_bhai_3.png", "s", "", ""],
+  ["Bioscope", "Made In Barishal", "https://asset.bioscopelive.com/uploads/images/2025/07/29/posters_ed94c8cfdf054745f9439a834e19b1c7_goplay_whatsapp_image_2025_07_29_at_105309_am.jpeg", "s", "", ""],
+  ["Bioscope", "Bou Sasuri Boyra", "https://asset.bioscopelive.com/uploads/images/2025/09/10/posters_141cae9c483ced45a5370fdb78c82c40_goplay_bou_sasuri_boyra_jamai.png", "s", "", ""],
+  ["Bioscope", "Girl Friend Jokhon Boss", "https://asset.bioscopelive.com/uploads/images/2025/09/21/posters_1b7e9e01a669807bbe1d20a4c13fdf0c_goplay_gf_jookon_boss.png", "s", "", ""],
+  ["Bioscope", "Bepar na", "https://asset.bioscopelive.com/uploads/images/2025/11/09/posters_c29fce045fc88bf9a09c3307946f0262_goplay_bepar_na.png", "s", "", ""],
+  ["Bioscope", "Beshi Beshi", "https://asset.bioscopelive.com/uploads/images/2025/09/18/posters_3fecc71523ab07b20dfcccaafe3837d5_goplay_beshi_beshi.png", "s", "", ""],
+  ["Bioscope", "Ghotok Boy Friend", "https://asset.bioscopelive.com/uploads/images/2025/09/18/posters_9cccff1e1d1e0c0823f8d9a8f2037e5d_goplay_ghotok_bf.png", "s", "", ""],
+  ["Bioscope", "Dulavai Jindabad", "https://asset.bioscopelive.com/uploads/images/2025/07/30/posters_9646466e9f2d85c5f23519475fcf3f8b_goplay_whatsapp_image_2025_07_30_at_65501_pm.jpeg", "s", "", ""],
+  ["Bioscope", "Half Bariwala", "https://asset.bioscopelive.com/uploads/images/2025/07/30/posters_f6746274973b2722f7a52651033f3afc_goplay_whatsapp_image_2025_07_30_at_55543_pm.jpeg", "s", "", ""],
+  ["Bioscope", "Hujurer Modern Bou", "https://asset.bioscopelive.com/uploads/images/2025/07/30/posters_8627404665067be99f2f8569e3183d53_goplay_hujurer_mordan_bou.png", "s", "", ""],
+  ["Bioscope", "Kobi Jamai", "https://asset.bioscopelive.com/uploads/images/2025/07/31/posters_c60dc4b0c910775f9473816fa94fbd68_goplay_whatsapp_image_2025_07_31_at_45627_pm.jpeg", "s", "", ""],
+  ["Bioscope", "Noakhailla Pola Unlimited Tola", "https://asset.bioscopelive.com/uploads/images/2025/08/03/posters_cdb32ef28cd81ce074be482328c90687_goplay_whatsapp_image_2025_08_03_at_33049_pm.jpeg", "s", "", ""],
+  ["Bioscope", "Honeymoon A Hannan", "https://asset.bioscopelive.com/uploads/images/2025/09/18/posters_de6c335809279256e1e64ff6ffc91aae_goplay_honeymoone_hannan.png", "s", "", ""],
+  ["Bioscope", "Klikbaz", "https://asset.bioscopelive.com/uploads/images/2025/09/18/posters_b3ca54996dee9f94ce7bc0a2e045b8fc_goplay_klikkbuz.png", "s", "", ""],
+  ["Bioscope", "Home Politics", "https://asset.bioscopelive.com/uploads/images/2025/09/17/posters_34a7f021eeefbbe2589bf76ffccc546e_goplay_home_politics.png", "s", "", ""],
+  ["Bioscope", "Jamai Ador", "https://asset.bioscopelive.com/uploads/images/2025/07/27/posters_3c036f2e4267535ccfa85e6f271451fb_goplay_whatsapp_image_2025_07_27_at_33818_pm.jpeg", "s", "", ""],
+  ["Bioscope", "Jamai Keno Chor", "https://asset.bioscopelive.com/uploads/images/2025/07/27/posters_4fb801a1381c7128a1bcae980896f820_goplay_whatsapp_image_2025_07_27_at_34441_pm.jpeg", "s", "", ""],
+  ["Bioscope", "Shob Janta Samsurnahar", "https://asset.bioscopelive.com/uploads/images/2025/09/18/posters_01feece32b6acc45d7ce912c6fcb7c9a_goplay_sob_jaanta_samsul.png", "s", "", ""],
+  ["Bioscope", "Jemon Jamai Temon Shoshur", "https://asset.bioscopelive.com/uploads/images/2025/08/03/posters_388df6c3c2239102a88de550a8bed4b2_goplay_whatsapp_image_2025_08_03_at_103414_am.jpeg", "s", "", ""],
+  ["Bioscope", "Ore Baba Girlfriend", "https://asset.bioscopelive.com/uploads/images/2025/07/31/posters_079ab64f809ac09691dee212546c0786_goplay_whatsapp_image_2025_07_31_at_32309_pm.jpeg", "s", "", ""],
+  ["Bioscope", "Mayer Dafon", "https://asset.bioscopelive.com/uploads/images/2025/07/30/posters_542ee584cb045dda19b4765315df3b6a_goplay_mayer_dafon.png", "s", "", ""],
+  ["Bioscope", "Asha Amar Asha", "https://asset.bioscopelive.com/uploads/images/2026/02/08/posters_cefd083b3a48ba8de3650f1dddef8b3f_goplay_asha_amar_asha.png", "m", "", ""],
+  ["Bioscope", "Friendship Goal", "https://asset.bioscopelive.com/uploads/images/2025/09/18/posters_70cc1c1a8c58b89475b899b58bf31fb3_goplay_friendship_goal.png", "s", "", ""],
+  ["Bioscope", "Saatao", "https://asset.bioscopelive.com/uploads/images/2025/03/10/images_94e00089fb01f364acca6d74e01f6256_goplay_saatao_port.jpg", "m", "", ""],
+  ["Bioscope", "Obosheshe Bhalobeshe", "https://asset.bioscopelive.com/uploads/images/2025/08/17/posters_58ef4e6bc0ea89b266ac06a9fdf508d0_goplay_obosese_valobasa.png", "s", "", ""],
+  ["Bioscope", "Allah Sob Dekhen", "https://asset.bioscopelive.com/uploads/images/2025/09/17/posters_eee6ac0f225ebfe72decf94ece48b078_goplay_allah_sob_deken.jpg", "s", "", ""],
+  ["Bioscope", "Eid Upohar", "https://asset.bioscopelive.com/uploads/images/2025/07/31/posters_d10a72fb140f6dbe2b8fabd8b88536af_goplay_eid_upohar.png", "s", "", ""],
+  ["Bioscope", "Abegi mon", "https://asset.bioscopelive.com/uploads/images/2025/07/27/posters_9e1738a9ed072de4e2750421eb3ccce9_goplay_abegi_mon.jpg", "s", "", ""],
+  ["Bioscope", "Laal Shari", "https://asset.bioscopelive.com/uploads/images/2025/03/10/images_9d641ce6e7302ed9ded9515990c2aee8_goplay_laal_shari_port.jpg", "m", "", ""],
+  ["Bioscope", "Hridoy Shudhu Tomar Jonno", "https://asset.bioscopelive.com/uploads/images/2025/03/12/posters_5056b17b33e3b933210766c97af5bd4b_goplay_800x1200.jpg", "m", "", ""],
+  ["Bioscope", "Jontrona", "https://asset.bioscopelive.com/uploads/images/2025/08/26/posters_78eabbc87f3a954af6e8380398f3213f_goplay_jontrona.png", "m", "", ""],
+  ["Bioscope", "Jao Pakhi Bolo Tare", "https://asset.bioscopelive.com/uploads/images/2025/03/13/posters_a931f0fc301d935e55ab9c2ea322f6bc_goplay_800x1200.jpg", "m", "", ""],
+  ["Bioscope", "Beimani", "https://asset.bioscopelive.com/uploads/images/2025/08/26/posters_b8d5fc3ff480440339109db78c42f17e_goplay_beiman.jpg", "m", "", ""],
+  ["Bioscope", "Etim Jamai", "https://asset.bioscopelive.com/uploads/images/2025/07/31/posters_de7135c76d48ef69979dfa94eba24ef9_goplay_whatsapp_image_2025_07_31_at_40900_pm.jpeg", "s", "", ""],
+  ["Bioscope", "Amar Ma", "https://asset.bioscopelive.com/uploads/images/2025/09/17/posters_dc495ca7114af973520123de6ac4e53d_goplay_amar_ma.jpg", "s", "", ""],
+  ["Bioscope", "Fighter", "https://asset.bioscopelive.com/uploads/images/2025/08/26/posters_64a1b90e08971a75b98773ab937e89e9_goplay_fighter.png", "m", "", ""],
+  ["Bioscope", "Eksathe", "https://asset.bioscopelive.com/uploads/images/2025/09/18/posters_5635cc0bc6cb9fba2bba34599cefc2dd_goplay_ekshate.png", "s", "", ""],
+  ["Bioscope", "Mayer Kidney", "https://asset.bioscopelive.com/uploads/images/2025/07/31/posters_8c97da312bfc834ae3c184b57dab88b3_goplay_whatsapp_image_2025_07_31_at_50505_pm.jpeg", "s", "", ""],
+  ["Bioscope", "Oporadhi Maa", "https://asset.bioscopelive.com/uploads/images/2025/09/17/posters_7181b909fa7041a4a91ed1971fc230b9_goplay_oporadi_ma.jpg", "s", "", ""],
+  ["Bioscope", "Probashir Artonad", "https://asset.bioscopelive.com/uploads/images/2025/07/30/posters_ed01a44c7f527174e67b9cb2a98d8d10_goplay_probashir_arthonat.png", "s", "", ""],
+  ["Bioscope", "Riskawalar Songshar", "https://asset.bioscopelive.com/uploads/images/2025/07/31/posters_187b626ab1d12bdb0bc19648270ad7f0_goplay_whatsapp_image_2025_07_31_at_52324_pm.jpeg", "s", "", ""],
+  ["Bioscope", "Shot Maa", "https://asset.bioscopelive.com/uploads/images/2025/09/18/posters_b7201f15d43abbad4870a34b895e5b3f_goplay_soth_maa.png", "s", "", ""],
+  ["Bioscope", "Na Bola Kotha", "https://asset.bioscopelive.com/uploads/images/2025/10/28/posters_a227617005a0c0714d671ac03086e85e_goplay_na_bola_kotha.png", "m", "", ""],
+  ["Bioscope", "Guru", "https://asset.bioscopelive.com/uploads/images/2025/08/26/posters_6c0ca3cdc80e12d4af7d990dcad6fa1d_goplay_guru.png", "m", "", ""],
+  ["Bioscope", "Priyotoma", "https://asset.bioscopelive.com/uploads/images/2025/03/10/images_70003a375f5ca7ad7e9eb6de07c4ad7d_goplay_priyotoma_port.jpg", "m", "2023", ""],
+  ["Bioscope", "Adorer Jamai", "https://asset.bioscopelive.com/uploads/images/2026/05/05/posters_4b50e977ad3532ba594126ad1532792a_goplay_adorer_jamai_prot.png", "m", "", ""],
+  ["Bioscope", "Tumi Amar Prem", "https://asset.bioscopelive.com/uploads/images/2026/05/05/posters_fca0547acb9f4164fa1d543fdd5174ab_goplay_tumi_amar_prem_prot.png", "m", "", ""],
+  ["Bioscope", "Black War - Mission Extreme 2", "https://asset.bioscopelive.com/uploads/images/2025/03/13/posters_ccee93048d527f504ed938ae2c4cc390_goplay_800x1200.jpg", "m", "2023", ""],
+  ["Bioscope", "Operation Sundarban", "https://asset.bioscopelive.com/uploads/images/2025/08/19/posters_647dc94607740230a8df4b202becd027_goplay_operation_sundarban_poster.jpg", "m", "", ""],
+  ["Bioscope", "Driver", "https://asset.bioscopelive.com/uploads/images/2025/03/13/posters_c21d2314d706130f173cf8804c822fcd_goplay_driver_800x1200.jpg", "s", "", ""],
+  ["Bioscope", "Goblin : The Lonely And Great God", "https://asset.bioscopelive.com/uploads/images/2025/08/19/posters_0c1f3f04fadccb288dc2d14440e15298_goplay_gobline.png", "s", "", ""],
+  ["Bioscope", "Chokro 2", "https://asset.bioscopelive.com/uploads/images/2026/03/26/posters_a9c08c0c771420f84f36e03f5b301188_goplay_chokro_2_p.jpg", "s", "", ""],
+  ["Bioscope", "I Am Not A Robot", "https://asset.bioscopelive.com/uploads/images/2026/04/27/posters_22b686ab269cf8af29b5cc0f4a34755c_goplay_i_am_not_a_robot.png", "s", "", ""],
+  ["Bioscope", "Bhalobashar Rong-Charlie", "https://i.imageflix.cam/images/2025/12/28/a09a15f2a5e8925576ab306db0647d22.jpg", "m", "2025", ""],
+  ["Bioscope", "Noor", "https://i.ibb.co/nqCsTXgd/Noor-2025-Bengali-Bioscope-Plus-WEB-DL-H264-AAC-1080p-720p-480p-Download.webp", "m", "2025", ""],
+  ["Bioscope", "Plan B", "https://i.ibb.co.com/67N8C4yY/Plan-B-2025-Bengali-Bioscope-WEB-DL-H264-AAC-1080p-720p-480p-Download.webp", "m", "2025", ""],
+  ["Bioscope", "OK Jaanu-O Kadhal Kanmani", "https://i.ibb.co.com/Sj4JCbV/OK-Jaanu-O-Kadhal-Kanmani-2023-Bengali-Dubbed-ORG-Bongo-BD-WEB-DL-H264-AAC-1080p-720p-480p-Downloa.webp", "m", "2023", ""],
+  ["Bioscope", "Aura", "https://i.ibb.co.com/gbCM0QrS/Aura-2021-S01-Bengali-Bioscope-WEB-DL-H264-AAC-1080p-720p-480p-Downloa.webp", "s", "2021", ""],
+  ["Bioscope", "Teerondaj", "https://i.ibb.co.com/tBk9Qzk/Teerondaj-2022-S01-Bengali-Bioscope-WEB-DL-H264-AAC-1080p-720p-480p-Download.webp", "s", "2022", ""],
+  ["Bioscope", "Reply 1988", "https://i.ibb.co/tQJ5wbP/ad9b044e-f104-4e9d-b4d5-cd6d7373f2fb.jpg", "s", "2015", ""],
+  ["Bioscope", "Shei Meyeta", "https://cdn1.bioscopelive.com/c3c98d1b-c581-452d-a385-941ca69401e9/content/5e7f8609-ca8d-4688-998a-b77f9e81fff0/563a626a-630a-49c0-9365-7f4460288f33.jpg", "m", "2016", ""],
+  ["Bioscope", "The Amazing Spider-Man", "https://cdn1.bioscopelive.com/c3c98d1b-c581-452d-a385-941ca69401e9/content/2c55c059-2a3d-4d85-915d-2dc12daf416a/c0affb1d-1ff5-40c1-9252-333d9acc47f9.jpg", "m", "2024", ""],
+  ["Bioscope", "Spider Man Homecoming", "https://cdn1.bioscopelive.com/c3c98d1b-c581-452d-a385-941ca69401e9/content/9f9164c4-a595-4539-8489-54d262a02017/1ce39000-8cd5-4621-a846-62278b93b963.jpg", "m", "2024", ""],
+  ["Bioscope", "Spider-Man 3", "https://cdn1.bioscopelive.com/c3c98d1b-c581-452d-a385-941ca69401e9/content/e75d57ad-21dd-43ac-b5d4-25834da76709/f437a83b-6b72-4874-a088-30b9b70a20d6.jpg", "m", "2024", ""],
+  ["Bioscope", "Spider-Man 2", "https://cdn1.bioscopelive.com/c3c98d1b-c581-452d-a385-941ca69401e9/content/92c67742-021e-44fa-9919-0735779c52ee/3787f8a3-a690-4bfd-89bd-a7e1e5f77ab4.jpg", "m", "2024", ""],
+  ["Bioscope", "Spider-Man 1", "https://cdn1.bioscopelive.com/c3c98d1b-c581-452d-a385-941ca69401e9/content/a6e9575f-f901-4212-8610-45caa78ba64e/7ed5c30e-a880-42e4-8d99-00fca1d9e35a.jpg", "m", "2024", ""],
+  ["Bioscope", "Terminator Salvation", "https://cdn1.bioscopelive.com/c3c98d1b-c581-452d-a385-941ca69401e9/content/e7dd3a17-74b8-4fe4-9622-360f2f020583/33a3c35a-6e1a-44dc-b542-75edb21856c7.jpg", "m", "2024", ""],
+  ["Bioscope", "Ghost Rider", "https://cdn1.bioscopelive.com/c3c98d1b-c581-452d-a385-941ca69401e9/content/35945e18-4a2a-4bad-b126-7a1a133a2104/fd757bd6-5af0-4d75-8c8b-2504a1d10296.jpg", "m", "2023", ""],
+  ["Bioscope", "Jalaluddin", "https://i.ibb.co/tJ2TL3n/Jalaluddin-2023-S02-E01-22-Bengali-Dubbed-ORG-WEB-DL-H264-AAC-1080p-720p-480p-Downloa.jpg", "s", "2023", ""],
+  ["Bioscope", "Resident Evil 6", "https://cdn1.bioscopelive.com/c3c98d1b-c581-452d-a385-941ca69401e9/content/3ca42ce6-9359-4a00-a5ef-684db28b8cbb/ba0daada-8f86-429e-a313-51ae494a91c3.jpg", "m", "2023", ""],
+  ["Bioscope", "Resident Evil 5", "https://cdn1.bioscopelive.com/c3c98d1b-c581-452d-a385-941ca69401e9/content/8f8e195b-4082-4dfc-992b-6578e97a01f2/8c526d6f-94c4-48a5-8222-cf0a47226a39.jpg", "m", "2023", ""],
+  ["Chorki", "Feu Complete Saga", "https://image.chorkicdn.com/uploads/images/2026/11/12/posters_5f603fa749b909936dd9c1e28d3a7401_goplay_800x1200_wn.jpg", "s", "2026", ""],
+  ["Chorki", "IceCream", "https://image.chorkicdn.com/uploads/images/2026/10/19/posters_15a4991336fdecc5b84d0df210ccb83f_goplay_800x1200_wn_1.jpg", "m", "2026", ""],
+  ["Chorki", "Happily Married", "https://image.chorkicdn.com/uploads/images/2026/10/07/posters_4d8d909527265d26f1b35ce156b932c3_goplay_800x120002.jpg", "m", "2026", ""],
+  ["Chorki", "Mayar Jonjal (Debris Of Desire)", "https://image.chorkicdn.com/uploads/images/2026/09/23/posters_d79e3a752d5cfe867132bdaee4fd9a72_goplay_800x1200.jpg", "m", "2026", ""],
+  ["Chorki", "2nd Chorki Carnival", "https://image.chorkicdn.com/uploads/images/2026/09/10/posters_466d698964a210f92c3c15f4e46564ee_goplay_800x1200_5.jpg", "s", "2026", ""],
+  ["Chorki", "The University of Chankharpul", "https://image.chorkicdn.com/uploads/images/2026/08/25/posters_7e6c09ffb491c3148dc65e7c5480c878_goplay_800x1200_3.jpg", "m", "2026", ""],
+  ["Chorki", "Faisha Gesi", "https://image.chorkicdn.com/uploads/images/2026/08/19/posters_24cbbdb4a25d73b28eb4f12c7292628f_goplay_800x1200_wn_1.jpg", "m", "2026", ""],
+  ["Chorki", "Rongin Shurma", "https://image.chorkicdn.com/uploads/images/2026/08/06/posters_7196a588507347ffecc1fc249fe63974_goplay_roing_shurma_2_optimized_3000.png", "m", "2026", ""],
+  ["Chorki", "Paint on Dry Leaf", "https://image.chorkicdn.com/uploads/images/2026/08/04/posters_c70d72542a21e40f5772d98eb07902eb_goplay_800x1200_wn.jpg", "m", "2026", ""],
+  ["Chorki", "Rockstar", "https://image.chorkicdn.com/uploads/images/2026/07/22/posters_910647eb6bc29d153bcba713003d92b4_goplay_800x1200jpg.jpeg", "m", "2026", ""],
+  ["Chorki", "Lifeline", "https://image.chorkicdn.com/uploads/images/2026/06/20/posters_b9779a31bc2de03175100604883100af_goplay_wn.jpg", "m", "2026", ""],
+  ["Chorki", "Domm", "https://image.chorkicdn.com/uploads/images/2026/05/20/posters_c82d86a83546c4b7a80d182cf293cea4_goplay_800x1200_wn.jpg", "m", "2026", ""],
+  ["Chorki", "Cha Gorom", "https://image.chorkicdn.com/uploads/images/2026/04/13/posters_5383702cd1c0acdf5bcc554032d265be_goplay_800x1200_wn.jpg", "m", "2026", ""],
+  ["Chorki", "Cactus", "https://image.chorkicdn.com/uploads/images/2026/03/17/posters_1923d4beb0a591380998bd3eaf12f6b4_goplay_800x1200_wn.jpg", "s", "2026", ""],
+  ["Chorki", "Meu", "https://image.chorkicdn.com/uploads/images/2026/03/04/posters_c542edf9ec9e3d4f161bca1eb02ce7f7_goplay_800x1200_wnjpg.jpeg", "m", "2026", ""],
+  ["Chorki", "Dimlight", "https://image.chorkicdn.com/uploads/images/2025/12/10/posters_128385f7e0ed33cfa3cd8e7c1314b41a_goplay_800_1200.jpg", "m", "2025", ""],
+  ["Chorki", "Tomar Jonno Mon", "https://image.chorkicdn.com/uploads/images/2026/01/20/posters_33e2c70db74d17f8b6ebb11b69818d19_goplay_800_1200.jpg", "m", "2025", ""],
+  ["Chorki", "Utshob", "https://image.chorkicdn.com/uploads/images/2025/08/06/posters_597d9936fa3a7063c5fb1b0420b85696_goplay_800x1200.jpg", "m", "2025", ""],
+  ["Chorki", "Deyaler Desh", "https://image.chorkicdn.com/uploads/images/2025/07/16/posters_396e3485111b508f541ba03b9d3eb716_goplay_800_1200.jpg", "m", "2025", ""],
+  ["Chorki", "Daagi", "https://image.chorkicdn.com/uploads/images/2025/06/05/posters_819d5cec8a66473df474b876c45b094f_goplay_800_1200.jpg", "m", "2025", ""],
+  ["Chorki", "Borbaad", "https://image.chorkicdn.com/uploads/images/2025/06/05/posters_86b05b95ad43e9ba098937a6838ca213_goplay_800_1200.jpg", "m", "2025", ""],
+  ["Chorki", "Chokkor 302", "https://image.chorkicdn.com/uploads/images/2025/06/05/posters_9a5f77a44b0f7e9eb00c22a93fecddea_goplay_800_1200.jpg", "m", "2025", ""],
+  ["Chorki", "Insaaf", "https://image.chorkicdn.com/uploads/images/2025/09/03/posters_02c79d1367f3123ef9c6c8ee0a600315_goplay_800_1200.jpg", "m", "2025", ""],
+  ["Chorki", "Dui Shaw", "https://image.chorkicdn.com/uploads/images/2024/12/18/posters_9ab2b61b048a1952d3197bddc7dca64c_goplay_800x1200_wn.jpg", "s", "2024", ""],
+  ["Chorki", "Little Miss Chaos", "https://image.chorkicdn.com/uploads/images/2025/10/08/posters_d15c434b34ea701e9699cd84dd7e423a_goplay_800_1200.jpg", "m", "", ""],
+  ["Chorki", "Taandob", "https://image.chorkicdn.com/uploads/images/2025/08/06/posters_31215d9e60cd7028d29591387e6c45a7_goplay_800_1200.jpg", "m", "", ""],
+  ["Chorki", "Jongli", "https://image.chorkicdn.com/uploads/images/2025/06/05/posters_74ea14e6bc994031584d00f841b785ba_goplay_800_1200.jpg", "m", "", ""],
+  ["Chorki", "Unish20", "https://image.chorkicdn.com/uploads/images/2024/06/27/posters_9d13a55368bae8e8adfba39381ccd782_goplay_unish20_poster_portrait_vertical_with_mnemonic_800x1200.jpg", "m", "", ""],
+  ["Chorki", "Gulmohor", "https://image.chorkicdn.com/uploads/images/2025/05/14/posters_64be523e34bf6ca18ed4698f73195278_goplay_800_1200.jpg", "s", "2025", ""],
+  ["Chorki", "Kaalpurush", "https://image.chorkicdn.com/uploads/images/2024/07/09/posters_b098e503153dad15df47a8e5e7883878_goplay_kalpurush_poster_portrait_vertical_with_mnemonic_800x1200.jpg", "s", "2024", ""],
+  ["Chorki", "Syndicate", "https://image.chorkicdn.com/uploads/images/2024/06/26/posters_6b34808dd340a2f0d971677034f62b63_goplay_syndicate_poster_portrait_vertical_with_mnemonic_800x1200.jpg", "s", "2022", ""],
+  ["Chorki", "Guti", "https://image.chorkicdn.com/uploads/images/2024/07/09/posters_98ec11579775efd639f4d81f5664cbbb_goplay_guti_poster_portrait_vertical_with_mnemonic_800x1200.jpg", "s", "2023", ""],
+  ["Chorki", "MERCULES", "https://image.chorkicdn.com/uploads/images/2024/07/09/posters_348717b0c32f3ed7ca2864f387e533e8_goplay_mercules_poster_portrait_vertical_with_mnemonic_800x1200.jpg", "s", "2023", ""],
+  ["Chorki", "Adhunik Bangla Hotel", "https://image.chorkicdn.com/uploads/images/2024/10/30/posters_8b2b82ec6a2b3c3673dacc7000db0086_goplay_800x1200.jpg", "s", "2024", ""],
+  ["Bongo", "Bachelor Point", "https://cdn.bongo-solutions.com/919f93a7-400e-4149-a70d-204beb589074/content/f30942b3-7bcd-43b6-b713-fa4c12e66f61/c4356148-75d9-425f-835e-9411130cdd2c.jpg", "s", "", ""],
+  ["Bongo", "Shot Boot Three - Char Bicchu ar Max", "https://cdn.bongo-solutions.com/919f93a7-400e-4149-a70d-204beb589074/content/eab627f3-1598-41f7-b18f-fa0e3b3817f8/e5bb60c4-5541-4c0a-89a4-0aff3f809d13.jpg", "s", "", ""],
+  ["Bongo", "Khunsuti", "https://cdn.bongo-solutions.com/919f93a7-400e-4149-a70d-204beb589074/content/6d7211df-2720-45d2-94bd-cde8e6170cac/5e399d54-0bf2-42a3-b39a-41f884ba3b91.jpg", "s", "", ""],
+  ["Bongo", "Look A Like", "https://cdn.bongo-solutions.com/919f93a7-400e-4149-a70d-204beb589074/content/b41fcef1-a8fd-4037-8bdd-3b4853282096/6bea9ba3-ec02-469f-8d6a-5a7a7e70251d.jpg", "s", "", ""],
+  ["Bongo", "Sultan Salahuddin Ayyubi", "https://cdn.bongo-solutions.com/919f93a7-400e-4149-a70d-204beb589074/content/78909e07-c19a-417a-82e1-9514dca6744f/6b27759a-5c4b-41ef-b4ec-3409d151a2c2.jpg", "s", "", ""],
+  ["Bongo", "Jackpot", "https://cdn.bongo-solutions.com/abfea462-f64d-491e-9cd9-75ee001f45b0/content/55265887-e154-45f1-9329-37f6b7242cb8/82e98b09-413e-4daf-b12c-604cfef1f03e.jpg", "s", "", ""],
+  ["Bongo", "Nextdoor Neighbor", "https://cdn.bongo-solutions.com/919f93a7-400e-4149-a70d-204beb589074/content/28a8a4a8-bd46-4a71-9984-4f8bd19bf913/a46b15d3-d3c1-44c9-94da-de2b2e2a7997.jpg", "s", "", ""],
+  ["Bongo", "Girls Squad", "https://cdn.bongo-solutions.com/abfea462-f64d-491e-9cd9-75ee001f45b0/content/c068675f-e03d-42e8-aff1-cbee12ba3554/430eb920-de16-4962-a9d2-20a70d0d9d9f.jpg", "s", "", ""],
+  ["Bongo", "Family Feud", "https://cdn.bongo-solutions.com/919f93a7-400e-4149-a70d-204beb589074/content/d1f40df6-28ca-4e63-a6b7-3ed83d64f270/697ed36e-0996-4fdd-a6dd-53329cba664b.png", "s", "", ""],
+  ["Bongo", "Deiva Thirumagal - Nilar Baba", "https://cdn.bongo-solutions.com/919f93a7-400e-4149-a70d-204beb589074/content/ec83a305-d2ee-427d-81bb-54d068bda589/04b5df7c-0111-4024-abaa-a09c0e07ebb9.jpg", "s", "", ""],
+  ["Bongo", "Master", "https://cdn.bongo-solutions.com/919f93a7-400e-4149-a70d-204beb589074/content/4bb2c0ec-9a32-4096-bc37-e86e1792484c/beef56a6-be58-40e4-8939-3e4d68970ea5.jpg", "s", "", ""],
+  ["Bongo", "Antarjal", "https://cdn.bongo-solutions.com/abfea462-f64d-491e-9cd9-75ee001f45b0/content/0128b895-82df-404d-9902-20dfd5628bca/d7c4607d-3d79-4167-a81b-1d950e56d5ca.jpg", "s", "", ""],
+  ["Bongo", "Puff Daddy", "https://cdn.bongo-solutions.com/abfea462-f64d-491e-9cd9-75ee001f45b0/content/e663e8c4-a946-409e-8602-76d92ed24568/2d7e4d11-468d-4ef1-9120-5128b3901701.jpg", "s", "", ""],
+  ["Toffee", "Survivor", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/gDCW_6EBmgCY3StDhU9t/posters/2da1acea-c3a4-4913-b9e6-181792e1eb60.png", "m", "2015", "Framed for a terrorist bombing in London, a US embassy officer goes on the run from a ruthless assassin while racing to clear her name and prevent a devastating attack on New York."],
+  ["Toffee", "The Raid", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/gzCW_6EBmgCY3StDsk9h/posters/5ef3879d-0747-40a8-80cf-6cfb4e8612ed.png", "m", "2026", "After a drug raid goes wrong and her undercover partner dies, an anti-narcotics officer follows crucial evidence to dismantle a dangerous drug trafficking network and bring criminals to justice.."],
+  ["Toffee", "Alag", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/doYbP6EBJIOHmUel_kXr/posters/04d47c68-1a95-4946-8aa0-c336e000aa67.jpeg", "m", "2006", "A boy named Tejas has some superpowers who lives in a bolthole all his life. He has to come out of it and face the world after his father's death. The only contact with another human he had was his fa"],
+  ["Toffee", "Deewaar", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/qNYIP6EBalKyvLQI3bwO/posters/7be9ea7b-bcad-4956-ab34-70537ed8edb8.png", "m", "1975", "Deewaar' presents the story of a mother and her two sons, who make different choices in life. While the elder son Vijay joins the underworld, the younger brother Ravi becomes a police officer. As fate"],
+  ["Toffee", "Maine Pyar Kiya", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/99ZiP6EBalKyvLQIEd2z/posters/90b19eb7-f31a-45a4-b6ed-ce35a30680ce.jpeg", "m", "1989", "Kishan Kumar Choudhary and Karan were best friends. Kishen Kumar becomes a rich businessman whereas, Karan remains a humble diesel mechanic. Karan leaves his young daughter Suman at Kishan Kumar's hou"],
+  ["Toffee", "Paisa Paisa", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/TtZGP6EBalKyvLQIVtQt/posters/6d8701bd-5ebd-41d6-9bef-b6646d5232aa.jpeg", "m", "2016", "Rajiv falls into a trap and urgently needs some money. He calls his friend Ajay for some help but Ajay himself is dealing with a lot of issues. Will Ajay be able to help Rajiv get out of this trap?"],
+  ["Toffee", "Auzaar", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/PtZaP6EBalKyvLQIjNvJ/posters/11cf7b92-f929-4f0d-a5b5-5edcd0b7a356.png", "m", "1997", "Two inseparable friends, Yash Thakur (Sanjay Kapoor) and Suraj Prakash (Salman Khan) go their separate ways after completing their education. While Yash takes over his father’s business that discreetl"],
+  ["Toffee", "Bemisal", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/_9bxPqEBalKyvLQIIrWf/posters/ebf4abab-70d7-43bf-9f49-ede47bebaaf4.jpeg", "m", "1982", "Sudhir (Amitabh Bachchan) is an orphan who resorts to petty thieving when he loses his family. A magistrate then adopts him and raises him alongside his own son, Prashant (Vinod Mehra). The boys grow "],
+  ["Toffee", "The Dark Heaven", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/82878/posters/21ac144c-412e-40bb-8c8d-ab6acb05de9e.png", "m", "2026", "A new police inspector investigates mysterious deaths that strike the hill village of Mekkarai every seven years in June, uncovering secrets hidden beneath its deep-rooted beliefs."],
+  ["Toffee", "SP Chauhan: A Struggling Man", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/UNYbP6EBalKyvLQIEcQM/posters/7a9d9336-2dc2-4d1f-9db2-4be18581188d.jpeg", "m", "2019", "SP Chauhan is a biopic that traces the remarkable journey from poverty to the prosperity of a heroic social worker of Haryana, Thakur Satpal Chauhan, who braved adverse social conditions to promote wo"],
+  ["Toffee", "Saroj Ka Rishta", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/l9YwP6EBalKyvLQIqsqK/posters/34d3074f-ac65-4e5c-8d12-49f17dd5a2ae.jpeg", "m", "2022", "To win the love of her childhood sweetheart Vikram and to get rid of her obesity, Saroj decides to undergo a body transformation. However, things take a turn when Vikram lands up in Ghaziabad from Can"],
+  ["Toffee", "Revolver Rani", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/NNY6P6EBalKyvLQIwM8i/posters/f7c32ab3-742e-4f77-8aaf-68afbfc4b815.jpeg", "m", "2014", "Alka Singh, a formidable political leader, confronts her enemies after they kidnap her lover, Rohan Mehra. However, she fights back to rescue him and challenge those who dare to threaten her."],
+  ["Toffee", "Pyaar Ishq Aur Possession", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/KNY0P6EBalKyvLQIQMy_/posters/e32095a0-33dd-4891-9903-94713ae2d19e.jpeg", "m", "2024", "A gifted painter Lakshya's married life with Palak has lost its spark. Palak's ever increasing desire for a luxurious lifestyle constantly contradicts Lakshya's simple way of living. It is at this roc"],
+  ["Toffee", "One Day: Justice Delivered", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/GIYmP6EBJIOHmUeljUZ_/posters/cbecb15e-489d-43da-8436-1e766e52e301.jpeg", "m", "2019", "After Judge Tyagi retires, certain people go missing mysteriously. Things get complicated when crime branch officer Rathi investigates the cases and makes shocking revelations."],
+  ["Toffee", "Pepper Chicken", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/j4YrP6EBJIOHmUeliEdY/posters/ed595a4f-fa49-4be5-8c1d-542691fb20f5.jpeg", "m", "2020", "The night before her wedding, RJ Vaidehi leaves her office late and befriends her cab driver. It's the last day of her job and she's on her way to a different city to get married. Veidehi and her driv"],
+  ["Toffee", "Housefull 2", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/5NYzP6EBalKyvLQIp8tk/posters/e5c56c4a-88b5-4bdd-bc3c-f0cbfa37ec8a.png", "m", "2012", "Four fathers who are all sworn enemies, try to marry their daughter the son of a tycoon called Jolly. But when the real Jolly appears, there's a house full of confusion."],
+  ["Toffee", "Zila Ghaziabad", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/qNYzP6EBalKyvLQIasuP/posters/0985da0b-6849-4ee6-aac5-cf0cd49a9c4d.jpeg", "m", "2013", "'Action film based on true events in Ghaziabad. Story of gang war between two rivals Fauji (Arshad Warsi) and Satbir Singh (Vivek Oberoi). A corrupt cop, Pritam Singh (Sanjay Dutt), is sent to restore"],
+  ["Toffee", "Welcome", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/ZoYoP6EBJIOHmUelw0aH/posters/b97f1f07-7969-43fa-9a00-90a26bfbb397.jpeg", "m", "2007", "Uday and Majnu want to get their beautiful sister Sanjana to get married. Nobody is ready to marry her, as no one wants ro be associated with a family of dons. On the other hand Dr Ghungroo is on a hu"],
+  ["Toffee", "Welcome Wedding", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/NdY0P6EBalKyvLQIWMz1/posters/5f5d00c8-e27a-4b1c-a611-203fb65f0375.jpeg", "m", "2024", "Daljit Khurana (Darshan Jariwala), a wealthy but stingy widower wants his son, Prem (Sahil Kohli), to join him in his business in order to reduce the work pressure on him. However, Prem has his own se"],
+  ["Toffee", "Tedhi Medhi Kahaniyaan", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/8dYxP6EBalKyvLQIWMqx/posters/4649f4c5-89b5-4cf5-a830-f94f14861020.jpeg", "m", "2023", "Two woke millennials, pressured by their family, agree to give a chance to arrange marriage. Things start moving fast but a twist reveals the hypocrisy of the woke millennials"],
+  ["Toffee", "Shakeela", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/uIYzP6EBJIOHmUelx0h4/posters/f4dccda4-69fb-4c9d-92ff-98b04d270218.png", "m", "2020", "Inspired by a true story, ‘Shakeela’ is a biopic of the adult south Indian actress, chronicling her life - from her humble beginnings at a small town in south India to the highs and lows of her eventf"],
+  ["Toffee", "Ankhon Dekhi", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/4tYOP6EBalKyvLQIqb-7/posters/0c0927e8-9a14-4bbf-b049-42009e54b189.jpeg", "m", "2014", "‘Ankhon Dekhi’ is a story of Bauji (Sanjay Mishra), a 55-year-old man who lives with his joint family crammed in a small house. When an apparent well-wisher complains about Bauji's daughter having an "],
+  ["Toffee", "Chameli", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/wNY5P6EBalKyvLQIpc6M/posters/00615b55-2b21-49a6-bb52-fd315a7de610.png", "m", "2003", "Aman Kapoor, an investment banker, and Chameli, a prostitute, form a bond while finding shelter during the monsoon. He decides to free her from her pimp as his outlook to life changes after he meets h"],
+  ["Toffee", "Mumbai Matinee", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/PtY6P6EBalKyvLQI1s8_/posters/412761dd-36b5-4a37-ba74-393617d59085.jpeg", "m", "2003", "Debu, a 32-year-old advertising agent, enlists Baba Hindustani to help him lose his virginity. However, things take a turn when he meets Nitin Kapoor, a sleazy filmmaker."],
+  ["Toffee", "Mother", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/hdZqP6EBalKyvLQI9eD2/posters/ad5e2649-17ad-4645-ae49-b073fd89f692.jpeg", "m", "1999", "Asha is impregnated by one of the three men she has an affair with. She moves to Mauritius with her daughter Jiya to start a new life but her past soon catches up with her, leaving her in a hilarious "],
+  ["Toffee", "Bow Barracks Forever", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/btY7P6EBalKyvLQIW8_U/posters/890efb06-0f82-4a37-8274-8f40a6f51489.jpeg", "m", "2004", "A structure formerly used as military barracks becomes home to many families, the majority of which are Anglo Indians. Their crumbling lives are aptly reflected in the state of their ramshackle homes."],
+  ["Toffee", "Naatak", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/vIZjP6EBJIOHmUelN1Dt/posters/99e18462-6865-4466-9ef9-c2c42773c351.jpeg", "m", "1975", "Asha requests her best friend to impersonate her in front of a man she was bethroted when she was young. Asha wants her prospective groom Suresh to cancel their marriage because she already loves anot"],
+  ["Toffee", "Project Marathwada", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/IoYmP6EBJIOHmUelyUZ8/posters/3fbf3ffd-b5a8-42f8-b207-358dfc92a04d.jpeg", "m", "2016", "A poor old indebted farmer from Maharashtra named Tukaram is grief-stricken when his son commits suicide due to the failing crops and their worsening financial situation. The dumb-founded villagers, a"],
+  ["Toffee", "Firaaq", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/0tYZP6EBalKyvLQIT8NV/posters/0e1bbaf7-75ff-42b9-9932-8667d02d5704.jpeg", "m", "2009", "Inspired from the 2002 violence in Gujarat, this drama follows the lives of different people directly or indirectly affected by the riots, from a compassionate woman in an orthodox Gujarati family liv"],
+  ["Toffee", "Bollywood Calling", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/ZdY7P6EBalKyvLQIRc9A/posters/f402c674-6b5a-4202-b5e3-a2027b731fc5.jpeg", "m", "2001", "Patrick Stormaire, an ill, alcoholic American film director sets out to make a Bollywood movie. However, when he arrives in India, he learns that the script is yet to be written."],
+  ["Toffee", "Adrishya", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/74YtP6EBJIOHmUellUcD/posters/befc6332-732b-4eb9-8fee-82a5175d6124.jpeg", "m", "2018", "Adrishya is an emotional thriller which explores the intricacies of parenting a child. An outing of a family at their palatial summer home turns into a nightmare, as they battle supernatural forces an"],
+  ["Toffee", "John Day", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/ktYQP6EBalKyvLQIDsBB/posters/0fd22be1-3024-446d-8213-9e10a30ef79b.jpeg", "m", "2013", "A righteous mild-mannered bank manager John Day (Naseeruddin Shah) is devastated when his daughter is found dead, after getting caught in a forest fire while on a camping trip with her boyfriend at a "],
+  ["Toffee", "Bheja Fry -2", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/vYYXP6EBJIOHmUelZ0QK/posters/3c0d2012-f106-41a0-a4e0-a1923de0af52.jpeg", "m", "", ""],
+  ["Toffee", "Dirilis Ertugrul", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/ftPuMJUBm1RY_In7z1KK/posters/9002f5e2-334e-4536-925b-cab4f4695655.png", "s", "", ""],
+  ["Toffee", "The Spanish Princess", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/LdNURpUBm1RY_In7VmTO/posters/bef1899a-30f7-4c6b-9b45-04039c54ac2c.png", "s", "", ""],
+  ["Toffee", "Black Mafia Family", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/CtNlRpUBm1RY_In79WjS/posters/5f041878-c785-4df7-9068-891961abf62e.png", "s", "", ""],
+  ["Toffee", "Minus One : New Chapter", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/toffee/posters/d7d1a5a8-bdab-49a3-a0da-6494af776a9e.jpeg", "s", "", ""],
+  ["Toffee", "Django", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/e9NeRpUBm1RY_In7vGZA/posters/9ab078e9-84e9-42ca-8bfa-383d64d01b0e.png", "s", "", ""],
+  ["Toffee", "Jugaadistan", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77930-S1/posters/d09dd38a-e4ac-4629-ba78-5116b54da8b2.jpg", "s", "", ""],
+  ["Toffee", "Sherlock", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/6VbA_p4Bpp_5Ae2CIQAN/posters/cf710591-9b89-46fd-81b5-5be4f0b77a31.png", "s", "", ""],
+  ["Toffee", "Deal or No Deal Island", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77507-S1/posters/210f11bf-f94f-4394-a516-a48d0de4585f.jpg", "s", "", ""],
+  ["Toffee", "Shining Vale", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/FtNhRpUBm1RY_In7xWcb/posters/6eac9e61-cec2-47d2-a480-8c9e5a6457d0.png", "s", "", ""],
+  ["Toffee", "This Is Not a Murder Mystery", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/78080-S1/posters/efdc4f8f-1a53-4f2a-b7b8-965bfa807afd.jpg", "s", "", ""],
+  ["Toffee", "Rematch", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/toffee/posters/a0b999c9-f3a2-4315-8ccf-c398a5af7a39.jpg", "s", "", ""],
+  ["Toffee", "Paris Has Fallen", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/aFbe_p4Bpp_5Ae2CKgK3/posters/28744602-6f9d-4d39-9a03-fb4036b617e1.png", "s", "", ""],
+  ["Toffee", "Kurulus Osman", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/SSADy5gBEef-9-uV3MUk/posters/ac5f45b8-3b44-43c1-a01e-43b94eefe2ca.png", "s", "", ""],
+  ["Toffee", "Power Book II: Ghost", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/toffee/posters/1a70daa7-28c5-44d2-a3df-874faf8998e3.jpeg", "s", "", ""],
+  ["Toffee", "Vigil", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77673-S1/posters/87eb0170-58fc-4f8d-9ad9-08fcf99aeedb.jpg", "s", "", ""],
+  ["Toffee", "The Brave", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77663-S1/posters/f8cae1b7-76c5-4941-87ab-9efc467609d7.jpg", "s", "", ""],
+  ["Toffee", "Schitt's Creek", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/7z8ZRp8BI4iScXx9butw/posters/a9389175-9ed4-4c56-aef7-bc60ef950c5d.png", "s", "", ""],
+  ["Toffee", "A Beautiful Obsession", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/79475-S1/posters/ffb27fc2-b7ac-4a4d-bf55-2ed3b0cbaf48.jpg", "s", "", ""],
+  ["Toffee", "The Suspect", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77669-S1/posters/e2f09239-40bb-4400-a03b-7c332516f44d.jpg", "s", "", ""],
+  ["Toffee", "Curfew", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77567-S1/posters/7aee3d4b-962e-4326-9132-f2a0a1ad39d4.jpg", "s", "", ""],
+  ["Toffee", "No Man's Land", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77648-S1/posters/7cfac9ec-512f-4f1d-8b56-51c15d0066ec.jpg", "s", "", ""],
+  ["Toffee", "The Hack", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77667-S1/posters/394cf5b2-b5ea-41fd-88b5-647905c43f10.jpg", "s", "", ""],
+  ["Toffee", "Code of Silence", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77796-S1/posters/bc71cc9a-263a-43ea-9c3d-473ac5088a67.jpg", "s", "", ""],
+  ["Toffee", "Conflict", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/zuU5AZ8Bz8aXWM5igZLC/posters/1f698ed9-3135-4a08-890f-c0141769d1a7.png", "s", "", ""],
+  ["Toffee", "Spartacus", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/78124-S1/posters/06791cea-ca01-42f1-9294-865e017cec18.jpg", "s", "", ""],
+  ["Toffee", "Next of Kin", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77675-S1/posters/a811e3ae-bdf2-452b-b470-a3bf913b6b38.jpg", "s", "", ""],
+  ["Toffee", "Half Man", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/YeMjRp8BwGRsZ_KACdY5/posters/f28c17d5-0af1-4540-8b30-ff04d44d956f.png", "s", "", ""],
+  ["Toffee", "The Serpent Queen", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/v61YRpUBrjBfS2_RH6Wm/posters/2cdc51f3-c14c-494a-97d2-5d4588693425.png", "s", "", ""],
+  ["Toffee", "The Sentinels", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/MeMiRp8BwGRsZ_KAZtYi/posters/6d8fdd2d-3d73-4e97-a0f7-1f8bade0fb4f.png", "s", "", ""],
+  ["Toffee", "The Guest", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77666-S1/posters/25764c3f-4763-4afb-9e78-2618d9e6b733.jpg", "s", "", ""],
+  ["Toffee", "Descendants of the Sun", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/Tq8RgJYBrjBfS2_RVIKz/posters/273262da-e87a-4ab3-95cf-f467710fe7e6.png", "s", "", ""],
+  ["Toffee", "Heated Rivalry", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77574-S1/posters/6b59aada-f712-4abd-85da-4e278685804e.jpg", "s", "", ""],
+  ["Toffee", "Late Bloomer", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77580-S1/posters/95932919-289a-41d1-b339-1fa362bca952.jpg", "s", "", ""],
+  ["Toffee", "Wipeout USA", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/yVhFAZ8B__R-EhRPufo9/posters/f9605052-05cd-424a-bc0c-ee19342a0e4d.png", "s", "", ""],
+  ["Toffee", "Dr. Death", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77702-S1/posters/602f7911-ad24-4053-9b47-f55374227abe.jpg", "s", "", ""],
+  ["Toffee", "P.O.W. Bandi Yuddh Ke", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77650-S1/posters/abb37a23-bbbf-4850-8d78-c5b02becb019.jpg", "s", "", ""],
+  ["Toffee", "Love Island UK 10", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/Ga1WRpUBrjBfS2_RCaSf/posters/8231823f-802b-465e-8c61-4c665f69a257.png", "s", "", ""],
+  ["Toffee", "House Full", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/GNJv9JQBm1RY_In7k8i2/posters/7928456c-cde9-4808-8de7-a67a4040eb24.png", "s", "", ""],
+  ["Toffee", "Graduate", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/E9Jv9JQBm1RY_In7k8i2/posters/5321405f-7ded-4e9c-b960-2069a461c36b.png", "s", "", ""],
+  ["Toffee", "Badmaish Polapan", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/99I19pQBm1RY_In7GMy3/posters/0fe3e08a-0a18-4ed0-ba34-a7ab8c891f27.png", "s", "", ""],
+  ["Toffee", "Shonkho Bash", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/FtJv9JQBm1RY_In7k8i2/posters/fe220eb0-49c1-41b5-95da-16f543e1847f.png", "s", "", ""],
+  ["Toffee", "Kacher Jibon", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/UM05HpYBtpl-Sbt7B593/posters/0485ee82-b510-4ba2-a3cb-166d2502c261.png", "s", "", ""],
+  ["Toffee", "Gulshan Avenue", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/G9Jv9JQBm1RY_In7k8i2/posters/ab671132-de52-4df4-826e-c810e8a10bff.png", "s", "", ""],
+  ["Toffee", "Roilo Baki Dosh", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/1tIg9ZQBm1RY_In7z8qy/posters/b53f5dc7-96d6-4940-8059-b08504fb5fe3.png", "s", "", ""],
+  ["Toffee", "Bibaho Ovijan", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/LdJv9JQBm1RY_In7k8i2/posters/44d55cec-dbf9-4bb0-9aca-0795acba6999.png", "s", "", ""],
+  ["Toffee", "Bad Ass", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/9tI19pQBm1RY_In7GMy3/posters/7f5a629e-6eeb-4684-b438-05a9dbb9c4dd.png", "s", "", ""],
+  ["Toffee", "Kokhono Ajante", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/DiT99JwBEef-9-uVMUSz/posters/b064d23e-873a-4154-ac6d-cbe391166898.png", "s", "", ""],
+  ["Toffee", "Ghugur Basa", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/HtJv9JQBm1RY_In7k8i2/posters/5db44f8e-b464-455c-811a-c415d6cedbae.png", "s", "", ""],
+  ["Toffee", "Kabul", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/HB_vIJgBEef-9-uVaPwc/posters/83b38f5c-3400-46a7-aa23-7daa685bae84.png", "s", "", ""],
+  ["Toffee", "Four Years Later", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/77703-S1/posters/37bb155f-b693-4b8a-ac67-a8b8a155f147.jpg", "s", "", ""],
+  ["Toffee", "Minus One", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/WK3gKJUBrjBfS2_RMYgE/posters/4484a9bf-70a9-4ac6-92cc-2f08e89c367e.png", "s", "", ""],
+  ["Toffee", "I Am Not a Robot", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/toffee/posters/b071a142-af8c-418c-a65d-5db2ba5e730f.jpg", "s", "", ""],
+  ["Toffee", "Yaga", "https://assets-prod.services.toffeelive.com/w_480,q_75,f_webp/tC-Bt6EBmgCY3StD88jw/posters/094cd346-f9f2-4e1f-b11f-d858f8a757ce.png", "s", "", ""],
+  ["Klikk", "21.4", "https://www.klikk.tv/uploads/sh/IMG1795002091.jpg", "s", "", ""],
+  ["Klikk", "Amanush", "https://www.klikk.tv/uploads/sh/IMG1792063522.jpg", "s", "", ""],
+  ["Klikk", "Cafe House 2.0", "https://www.klikk.tv/uploads/sh/IMG1787910648.jpg", "s", "", ""],
+  ["Klikk", "Virginpur", "https://www.klikk.tv/uploads/sh/IMG1791029088.jpg", "s", "", ""],
+  ["Klikk", "Detective Charulata", "https://www.klikk.tv/uploads/sh/IMG1794990536.jpg", "s", "", ""],
+  ["Klikk", "Katakuti 2", "https://www.klikk.tv/uploads/sh/IMG1787988234.jpg", "s", "", ""],
+  ["Klikk", "Debi", "https://www.klikk.tv/uploads/sh/IMG1787120631.jpg", "s", "", ""],
+  ["Klikk", "Tilottoma", "https://www.klikk.tv/uploads/mv/IMG1787039364.webp", "m", "", ""],
+  ["Klikk", "Mahanayak Uttam Kumar (The Metro Station)", "https://www.klikk.tv/uploads/mv/IMG1790664011.jpg", "m", "", ""],
+  ["Klikk", "Shaktirupenn...", "https://www.klikk.tv/uploads/sh/IMG1782281205.jpg", "s", "", ""],
+  ["Klikk", "Bishakto Manush", "https://www.klikk.tv/uploads/mv/IMG1787641791.jpg", "m", "", ""],
+  ["Klikk", "Professor Sengupta", "https://www.klikk.tv/uploads/sh/IMG1785927537.jpg", "s", "", ""],
+  ["Klikk", "Ulto Rajar Desh", "https://www.klikk.tv/uploads/mv/IMG1782393272.jpg", "m", "", ""],
+  ["Klikk", "Aarshikathan", "https://www.klikk.tv/uploads/mv/IMG1784891837.jpg", "m", "", ""],
+  ["Klikk", "@Followers", "https://www.klikk.tv/uploads/sh/IMG1782720035.jpg", "s", "", ""],
+  ["Klikk", "Bini Sutar Taan", "https://www.klikk.tv/uploads/mv/IMG1786624813.jpg", "m", "", ""],
+  ["Klikk", "An Unfinished Story (Chapter-2)", "https://www.klikk.tv/uploads/mv/IMG1785474515.jpg", "m", "", ""],
+  ["Klikk", "Milkshake Murders", "https://www.klikk.tv/uploads/sh/IMG1786519850.jpg", "s", "", ""],
+  ["Klikk", "Love Prem Reloaded", "https://www.klikk.tv/uploads/mv/IMG1761722850.jpg", "m", "", ""],
+  ["Klikk", "Honeymoon", "https://www.klikk.tv/uploads/sh/IMG1782732052.jpg", "s", "", ""],
+  ["Klikk", "Bear Lagna", "https://www.klikk.tv/uploads/mv/IMG1783582785.jpg", "m", "", ""],
+  ["Klikk", "Antaranga", "https://www.klikk.tv/uploads/mv/IMG1783581864.jpg", "m", "", ""],
+  ["Klikk", "Baba Taraknath", "https://www.klikk.tv/uploads/mv/IMG1603434054.jpg", "m", "", ""],
+  ["Klikk", "Abak Prithibi", "https://www.klikk.tv/uploads/mv/IMG1787207155.jpg", "m", "", ""],
+  ["Klikk", "Byabodhan", "https://www.klikk.tv/uploads/mv/IMG1710486355.jpg", "m", "", ""],
+  ["Klikk", "Chowringhee", "https://www.klikk.tv/uploads/mv/IMG1786944712.jpg", "m", "", ""],
+  ["Klikk", "Ekai Eksho", "https://www.klikk.tv/uploads/mv/IMG1603702980.jpg", "m", "", ""],
+  ["Klikk", "Bidhilipi", "https://www.klikk.tv/uploads/mv/IMG1783582846.jpg", "m", "", ""],
+  ["Klikk", "Aakrosh", "https://www.klikk.tv/uploads/mv/IMG1789026622.jpg", "m", "", ""],
+  ["Klikk", "Hirak Jayanti", "https://www.klikk.tv/uploads/mv/IMG1772273538.jpg", "m", "", ""],
+  ["Klikk", "Badla", "https://www.klikk.tv/uploads/mv/IMG1783582739.jpg", "m", "", ""],
+  ["Klikk", "Sesh Pratiksha", "https://www.klikk.tv/uploads/mv/IMG1785153704.jpg", "m", "", ""],
+  ["Klikk", "Puja", "https://www.klikk.tv/uploads/mv/IMG1773469537.jpg", "m", "", ""],
+  ["Klikk", "Sindur Khela", "https://www.klikk.tv/uploads/mv/IMG1736315075.jpg", "m", "", ""],
+  ["Klikk", "Abhiman", "https://www.klikk.tv/uploads/mv/IMG1690182035.jpg", "m", "", ""],
+  ["Klikk", "Asol Nakol", "https://www.klikk.tv/uploads/mv/IMG1777705622.jpg", "m", "", ""],
+  ["Klikk", "Aparajitaa - An Unspoken Relationship", "https://www.klikk.tv/uploads/mv/IMG1781938603.jpg", "m", "", ""],
+  ["Klikk", "Bohomaan", "https://www.klikk.tv/uploads/mv/IMG1784540940.jpg", "m", "", ""],
+  ["Klikk", "Simul Parul", "https://www.klikk.tv/uploads/mv/IMG1708426533.jpg", "m", "", ""],
+  ["Klikk", "Sonar Pathar Bati", "https://www.klikk.tv/uploads/mv/IMG1604398229.jpg", "m", "", ""],
+  ["Klikk", "Raatporir Rupkatha", "https://www.klikk.tv/uploads/mv/IMG1779194893.jpg", "m", "", ""],
+  ["Klikk", "Sonar Kella", "https://www.klikk.tv/uploads/mv/IMG1783150988.jpg", "m", "", ""],
+  ["Klikk", "Turuper Tass", "https://www.klikk.tv/uploads/mv/IMG1786535452.jpg", "m", "", ""],
+  ["Klikk", "Padma Nadir Majhi", "https://www.klikk.tv/uploads/mv/IMG1795592149.jpg", "m", "", ""],
+  ["Klikk", "Sheser Golpo", "https://www.klikk.tv/uploads/mv/IMG1787663425.jpg", "m", "", ""],
+  ["Klikk", "Kadambari Aajo", "https://www.klikk.tv/uploads/mv/IMG1787811027.jpg", "m", "", ""],
+  ["Klikk", "Olpo Holeo Sotti", "https://www.klikk.tv/uploads/mv/IMG1787034008.webp", "m", "", ""],
+  ["Klikk", "Bijoya Dashami", "https://www.klikk.tv/uploads/mv/IMG1782452410.jpg", "m", "", ""],
+  ["Klikk", "Bhoy Peo Na", "https://www.klikk.tv/uploads/mv/IMG1788767223.jpg", "m", "", ""],
+  ["Klikk", "Nana Hee", "https://www.klikk.tv/uploads/mv/IMG1786947778.jpg", "m", "", ""],
+  ["Klikk", "Subho Muharat", "https://www.klikk.tv/uploads/mv/IMG1773469305.jpg", "m", "", ""],
+  ["Klikk", "Dosar", "https://www.klikk.tv/uploads/mv/IMG1785914251.jpg", "m", "", ""],
+  ["Klikk", "Sleelatahanir Pore", "https://www.klikk.tv/uploads/mv/IMG1784533936.jpg", "m", "", ""],
+  ["Klikk", "Tritiyo", "https://www.klikk.tv/uploads/mv/IMG1782455033.jpg", "m", "", ""],
+  ["Klikk", "Bhalobasar Galpo", "https://www.klikk.tv/uploads/mv/IMG1790144649.jpg", "m", "", ""],
+  ["Klikk", "Unishe April", "https://www.klikk.tv/uploads/mv/IMG1790668980.jpg", "m", "", ""],
+  ["Klikk", "Borfi", "https://www.klikk.tv/uploads/mv/IMG1782458911.jpg", "m", "", ""],
+  ["Klikk", "NH6", "https://www.klikk.tv/uploads/sh/IMG_L1778333288.jpg", "s", "", ""],
+  ["Klikk", "Chick Flick", "https://www.klikk.tv/uploads/sh/IMG_L1769839835.jpg", "s", "", ""],
+  ["Klikk", "#BHAGAR", "https://www.klikk.tv/uploads/sh/IMG_L1747991058.jpg", "s", "", ""],
+  ["Klikk", "Prankenstein", "https://www.klikk.tv/uploads/sh/IMG_L1769780556.jpg", "s", "", ""],
+  ["Klikk", "Benudar Tension", "https://www.klikk.tv/uploads/sh/IMG_L1683538184.jpg", "s", "", ""],
+  ["Klikk", "Cafe House", "https://www.klikk.tv/uploads/sh/IMG_L1780991817.jpg", "s", "", ""],
+  ["Klikk", "Inspector Nalinikanta 2", "https://www.klikk.tv/uploads/sh/IMG1761657428.jpg", "s", "", ""],
+  ["Klikk", "Picasso", "https://www.klikk.tv/uploads/sh/IMG1764410228.jpg", "s", "", ""],
+  ["Klikk", "Inspector Nalinikanta", "https://www.klikk.tv/uploads/sh/IMG1786354761.jpg", "s", "", ""],
+  ["Klikk", "Katakuti", "https://www.klikk.tv/uploads/sh/IMG1780900305.jpg", "s", "", ""],
+  ["Klikk", "Wrong Milanti", "https://www.klikk.tv/uploads/sh/IMG1787737502.jpg", "s", "", ""],
+  ["Klikk", "Encrypted", "https://www.klikk.tv/uploads/sh/IMG1782817730.jpg", "s", "", ""],
+  ["Klikk", "Olokkhis In Goa", "https://www.klikk.tv/uploads/sh/IMG1776154039.jpg", "s", "", ""],
+  ["Klikk", "Raja Rani Romeo", "https://www.klikk.tv/uploads/sh/IMG1789364352.jpg", "s", "", ""],
+  ["Klikk", "Jaisalmer Jomjomat", "https://www.klikk.tv/uploads/sh/IMG1787809497.jpg", "s", "", ""],
+  ["Klikk", "Roktopolash", "https://www.klikk.tv/uploads/sh/IMG1781680026.jpg", "s", "", ""],
+  ["Klikk", "Ashite Ashiona", "https://www.klikk.tv/uploads/mv/IMG1789456387.jpg", "m", "", ""],
+  ["Klikk", "Hirak Rajar Deshe", "https://www.klikk.tv/uploads/mv/IMG1781010019.jpg", "m", "", ""],
+  ["Klikk", "Chiriakhana", "https://www.klikk.tv/uploads/mv/IMG1786166106.jpg", "m", "", ""],
+  ["Klikk", "Apan Jan", "https://www.klikk.tv/uploads/mv/IMG1680509311.jpg", "m", "", ""],
+  ["Klikk", "Rater Rajani Gandha", "https://www.klikk.tv/uploads/mv/IMG1787116904.jpg", "m", "", ""],
+  ["Klikk", "Saheb", "https://www.klikk.tv/uploads/mv/IMG1781938674.jpg", "m", "", ""],
+  ["Klikk", "Har Mana Har", "https://www.klikk.tv/uploads/mv/IMG1715075256.jpg", "m", "", ""],
+  ["Klikk", "Sapath Nilam", "https://www.klikk.tv/uploads/mv/IMG1615622029.jpg", "m", "", ""],
+  ["Klikk", "Ganadevata", "https://www.klikk.tv/uploads/mv/IMG1689945428.jpg", "m", "", ""],
+  ["Klikk", "Bhagya Chakra", "https://www.klikk.tv/uploads/mv/IMG1789981687.jpg", "m", "", ""],
+  ["Klikk", "Dabar Chal", "https://www.klikk.tv/uploads/mv/IMG1625466836.jpg", "m", "", ""],
+  ["Klikk", "Bandhabi", "https://www.klikk.tv/uploads/mv/IMG1659681882.jpg", "m", "", ""],
+  ["Klikk", "Guru Dakshina", "https://www.klikk.tv/uploads/mv/IMG_L1698649778.jpg", "m", "", ""],
+  ["Klikk", "Chhoto Bou", "https://www.klikk.tv/uploads/mv/IMG_L1736147986.jpg", "m", "", ""],
+  ["Klikk", "Anjali", "https://www.klikk.tv/uploads/mv/IMG_L1736147683.jpg", "m", "", ""],
+  ["Klikk", "Maya Mamata", "https://www.klikk.tv/uploads/mv/IMG_L1663307323.jpg", "m", "", ""],
+  ["Klikk", "Abbajaan", "https://www.klikk.tv/uploads/mv/IMG_L1697612319.jpg", "m", "", ""],
+  ["Klikk", "Indrajit", "https://www.klikk.tv/uploads/mv/IMG_L1758374906.jpg", "m", "", ""],
+  ["Klikk", "Mukhyamantri", "https://www.klikk.tv/uploads/mv/IMG_L1693830655.jpg", "m", "", ""],
+  ["Klikk", "Bidrohi", "https://www.klikk.tv/uploads/mv/IMG_L1707205314.jpg", "m", "", ""],
+  ["Klikk", "Naach Nagini Naach Re", "https://www.klikk.tv/uploads/mv/IMG_L1661428218.jpg", "m", "", ""],
+  ["Klikk", "Goopy Bagha Phiray Elo", "https://www.klikk.tv/uploads/mv/IMG1786001589.jpg", "m", "", ""],
+  ["Klikk", "Ghatkali", "https://www.klikk.tv/uploads/mv/IMG1790231068.jpg", "m", "", ""],
+  ["Klikk", "Arogya Niketan", "https://www.klikk.tv/uploads/mv/IMG1689945131.jpg", "m", "", ""],
+  ["Klikk", "Baghini", "https://www.klikk.tv/uploads/mv/IMG1788161502.jpg", "m", "", ""],
+  ["Klikk", "Basanta Bilap", "https://www.klikk.tv/uploads/mv/IMG1777706202.jpg", "m", "", ""],
+  ["Klikk", "Mauchaak", "https://www.klikk.tv/uploads/mv/IMG1790577340.jpg", "m", "", ""],
+  ["Klikk", "Charmurti", "https://www.klikk.tv/uploads/mv/IMG1679562219.jpg", "m", "", ""],
+  ["Klikk", "Kuheli", "https://www.klikk.tv/uploads/mv/IMG1721974925.jpg", "m", "", ""],
+  ["Klikk", "Lalpathore", "https://www.klikk.tv/uploads/mv/IMG1694081265.jpg", "m", "", ""],
+  ["Klikk", "Eai Korechho Bhalo", "https://www.klikk.tv/uploads/mv/IMG1789456367.jpg", "m", "", ""],
+  ["Klikk", "Paka Dekha", "https://www.klikk.tv/uploads/mv/IMG1787051083.jpg", "m", "", ""],
+  ["Klikk", "Palatak", "https://www.klikk.tv/uploads/mv/IMG1785307699.jpg", "m", "", ""],
+  ["Klikk", "Mantramugdha", "https://www.klikk.tv/uploads/mv/IMG1664013008.jpg", "m", "", ""],
+  ["Klikk", "Ek Je Chhilo Desh", "https://www.klikk.tv/uploads/mv/IMG1612335219.jpg", "m", "", ""],
+  ["Klikk", "Agni Sanket", "https://www.klikk.tv/uploads/mv/IMG1789026658.jpg", "m", "", ""],
+  ["Klikk", "Marjiana Abdullah", "https://www.klikk.tv/uploads/mv/IMG1789981600.jpg", "m", "", ""],
+  ["Klikk", "Danny Detective Inc.", "https://www.klikk.tv/uploads/sh/IMG1783070254.jpg", "s", "", ""],
+  ["Klikk", "Pilkunj", "https://www.klikk.tv/uploads/sh/IMG1748866410.jpg", "s", "", ""],
+  ["Klikk", "Johny Bonny", "https://www.klikk.tv/uploads/sh/IMG1787994242.jpg", "s", "", ""],
+  ["Klikk", "Taki Tells", "https://www.klikk.tv/uploads/sh/IMG1785502103.jpg", "s", "", ""],
+  ["Klikk", "Chick Flick 2", "https://www.klikk.tv/uploads/sh/IMG1776154069.jpg", "s", "", ""],
+  ["Klikk", "Amader Samparka", "https://www.klikk.tv/uploads/mv/IMG1787641923.jpg", "m", "", ""],
+  ["Klikk", "Wrong Number", "https://www.klikk.tv/uploads/mv/IMG1787569107.jpg", "m", "", ""],
+  ["Klikk", "Protibimbo", "https://www.klikk.tv/uploads/sh/IMG1787038656.webp", "s", "", ""],
+  ["Klikk", "Gangulys Wed Guhas", "https://www.klikk.tv/uploads/sh/IMG1785928702.jpg", "s", "", ""],
+  ["Klikk", "Kalimpong Krimes", "https://www.klikk.tv/uploads/sh/IMG1788862169.jpg", "s", "", ""],
+  ["Klikk", "Neel Akasher Chandni", "https://www.klikk.tv/uploads/mv/IMG1789205169.jpg", "m", "", ""],
+  ["Klikk", "Sohorer Upokatha", "https://www.klikk.tv/uploads/mv/IMG1778234568.jpg", "m", "", ""],
+  ["Klikk", "Premer Phande Kakatua", "https://www.klikk.tv/uploads/mv/IMG1711701877.jpg", "m", "", ""],
+  ["Klikk", "Varanasi Junction", "https://www.klikk.tv/uploads/sh/IMG1773467916.jpg", "s", "", ""],
+  ["Klikk", "36 Ghanta", "https://www.klikk.tv/uploads/sh/IMG1771570765.jpg", "s", "", ""],
+  ["Klikk", "Amar Prem", "https://www.klikk.tv/uploads/mv/IMG1790750981.jpg", "m", "", ""],
+  ["Klikk", "Asha O Bhalobasha", "https://www.klikk.tv/uploads/mv/IMG1714980185.jpg", "m", "", ""],
+  ["Klikk", "Madhur Milan", "https://www.klikk.tv/uploads/mv/IMG1772273615.jpg", "m", "", ""],
+  ["Klikk", "Sud Asal", "https://www.klikk.tv/uploads/mv/IMG1781675546.jpg", "m", "", ""],
+  ["Klikk", "Palataka", "https://www.klikk.tv/uploads/mv/IMG1708755029.jpg", "m", "", ""],
+  ["Klikk", "Jhinuk Mala", "https://www.klikk.tv/uploads/mv/IMG1602931147.jpg", "m", "", ""],
+  ["Klikk", "Pujarini", "https://www.klikk.tv/uploads/mv/IMG1663225357.jpg", "m", "", ""],
+  ["Klikk", "Gharer Laxmi", "https://www.klikk.tv/uploads/mv/IMG1701329095.jpg", "m", "", ""],
+  ["Klikk", "Baba Keno Chakar", "https://www.klikk.tv/uploads/mv/IMG1783582701.jpg", "m", "", ""],
+  ["Klikk", "Sundari", "https://www.klikk.tv/uploads/mv/IMG1781675579.jpg", "m", "", ""],
+  ["Klikk", "Apon Par", "https://www.klikk.tv/uploads/mv/IMG1699603604.jpg", "m", "", ""],
+  ["Klikk", "Tomake Chai", "https://www.klikk.tv/uploads/mv/IMG1662379610.jpg", "m", "", ""],
+  ["Klikk", "Till Theke Tal", "https://www.klikk.tv/uploads/mv/IMG1614069849.jpg", "m", "", ""],
+  ["Klikk", "Streer Maryada", "https://www.klikk.tv/uploads/mv/IMG1662117919.jpg", "m", "", ""],
+  ["Klikk", "Shatru Pakhha", "https://www.klikk.tv/uploads/mv/IMG1665047838.jpg", "m", "", ""],
+  ["Klikk", "Adarer Bon", "https://www.klikk.tv/uploads/mv/IMG1700213531.jpg", "m", "", ""],
+  ["Klikk", "Baje Chobi", "https://www.klikk.tv/uploads/mv/IMG1787651599.jpg", "m", "", ""],
+  ["Klikk", "Michhil", "https://www.klikk.tv/uploads/mv/IMG1772873974.jpg", "m", "", ""],
+  ["Klikk", "Kandahar", "https://www.klikk.tv/uploads/mv/IMG1764740749.jpg", "m", "", ""],
+  ["Klikk", "Rudraa", "https://www.klikk.tv/uploads/mv/IMG1749711357.jpg", "m", "", ""],
+  ["Klikk", "Cafe Wall", "https://www.klikk.tv/uploads/mv/IMG1787641571.jpg", "m", "", ""],
+  ["Klikk", "Jumeli", "https://www.klikk.tv/uploads/mv/IMG1741242358.jpg", "m", "", ""],
+  ["Klikk", "Antare Bahire", "https://www.klikk.tv/uploads/mv/IMG1740030770.jpg", "m", "", ""],
+  ["Klikk", "Bhagat Singh The Real Hero", "https://www.klikk.tv/uploads/mv/IMG1786527795.jpg", "m", "", ""],
+  ["Klikk", "Amar Challenge", "https://www.klikk.tv/uploads/mv/IMG1736417866.jpg", "m", "", ""],
+  ["Klikk", "Pather Panchali", "https://www.klikk.tv/uploads/mv/IMG1786011370.jpg", "m", "", ""],
+  ["Klikk", "Aparajito", "https://www.klikk.tv/uploads/mv/IMG1781010290.jpg", "m", "", ""],
+  ["Klikk", "Abhijan", "https://www.klikk.tv/uploads/mv/IMG1781010315.jpg", "m", "", ""],
+  ["Klikk", "Simabaddha", "https://www.klikk.tv/uploads/mv/IMG1781010089.jpg", "m", "", ""],
+  ["Klikk", "Ashani Sanket", "https://www.klikk.tv/uploads/mv/IMG1781010164.jpg", "m", "", ""],
+  ["Klikk", "Sikkim", "https://www.klikk.tv/uploads/mv/IMG1781010627.jpg", "m", "", ""],
+  ["Klikk", "Jalsaghar", "https://www.klikk.tv/uploads/mv/IMG1785749646.jpg", "m", "", ""],
+  ["Klikk", "Remembering Satyajit Ray", "https://www.klikk.tv/uploads/mv/IMG1745327378.jpg", "m", "", ""],
+  ["Klikk", "Life of Satyajit Ray Through His Films (English)", "https://www.klikk.tv/uploads/mv/IMG1776851570.jpg", "m", "", ""],
+  ["Klikk", "Ramayan", "https://www.klikk.tv/uploads/sh/IMG1726307477.jpg", "s", "", ""],
+  ["Klikk", "Chhoto Ganesh", "https://www.klikk.tv/uploads/sh/IMG1794483093.jpg", "s", "", ""],
+  ["Klikk", "Panchatantrer Golpo", "https://www.klikk.tv/uploads/sh/IMG1794474148.jpg", "s", "", ""],
+  ["Klikk", "Akbar Birbal", "https://www.klikk.tv/uploads/sh/IMG1710509626.jpg", "s", "", ""],
+  ["Klikk", "Krishna Gopal", "https://www.klikk.tv/uploads/sh/IMG1794478499.jpg", "s", "", ""],
+  ["Klikk", "Handa Bhonda", "https://www.klikk.tv/uploads/sh/IMG1710509751.jpg", "s", "", ""],
+  ["Klikk", "Bantul The Great", "https://www.klikk.tv/uploads/sh/IMG1794552199.jpg", "s", "", ""],
+  ["Klikk", "Vikram Betal", "https://www.klikk.tv/uploads/sh/IMG1710509708.jpg", "s", "", ""],
+  ["Klikk", "Gopal Bhar", "https://www.klikk.tv/uploads/sh/IMG1710509730.jpg", "s", "", ""],
+  ["Klikk", "Kana Mamar Gapper Jhuli", "https://www.klikk.tv/uploads/sh/IMG1710509769.jpg", "s", "", ""],
+  ["Klikk", "Tabbu Gabbu", "https://www.klikk.tv/uploads/sh/IMG1726307507.jpg", "s", "", ""],
+  ["Klikk", "Chintu Goyenda", "https://www.klikk.tv/uploads/sh/IMG1711034437.jpg", "s", "", ""],
+  ["Klikk", "Nani Gopaler Biye", "https://www.klikk.tv/uploads/mv/IMG1776149746.jpg", "m", "", ""],
+  ["Klikk", "Jamalaye Jibanta Manush", "https://www.klikk.tv/uploads/mv/IMG1789456406.jpg", "m", "", ""],
+  ["Klikk", "Ora Thakey Odhare", "https://www.klikk.tv/uploads/mv/IMG1787985088.jpg", "m", "", ""],
+  ["Klikk", "Swayansiddha", "https://www.klikk.tv/uploads/mv/IMG1773469735.jpg", "m", "", ""],
+  ["Klikk", "Braja Buli", "https://www.klikk.tv/uploads/mv/IMG1721642844.jpg", "m", "", ""],
+  ["Klikk", "Mriter Marte Agaman", "https://www.klikk.tv/uploads/mv/IMG1784792763.jpg", "m", "", ""],
+  ["Klikk", "Swarga Martya", "https://www.klikk.tv/uploads/mv/IMG1692861576.jpg", "m", "", ""],
+  ["Klikk", "Agni Pariksha", "https://www.klikk.tv/uploads/mv/IMG1786603404.jpg", "m", "", ""],
+  ["Klikk", "Pennam Kolkata", "https://www.klikk.tv/uploads/mv/IMG1622443395.jpg", "m", "", ""],
+  ["Klikk", "Sare Chuattar", "https://www.klikk.tv/uploads/mv/IMG1789456446.jpg", "m", "", ""],
+  ["Klikk", "Personal Assistant", "https://www.klikk.tv/uploads/mv/IMG1790064397.jpg", "m", "", ""],
+  ["Klikk", "Shyamali", "https://www.klikk.tv/uploads/mv/IMG1694082041.jpg", "m", "", ""],
+  ["Klikk", "Keranir Jibon", "https://www.klikk.tv/uploads/mv/IMG1691733732.jpg", "m", "", ""],
+  ["Klikk", "Hashi Sudhu Hashi Noy", "https://www.klikk.tv/uploads/mv/IMG1786023460.jpg", "m", "", ""],
+  ["Klikk", "Ekti Raat", "https://www.klikk.tv/uploads/mv/IMG1786688717.jpg", "m", "", ""],
+  ["Klikk", "Pathey Holo Deri", "https://www.klikk.tv/uploads/mv/IMG1760610700.jpg", "m", "", ""],
+  ["Klikk", "Bipasha", "https://www.klikk.tv/uploads/mv/IMG1782196629.jpg", "m", "", ""],
+  ["Klikk", "Sabar Oparey", "https://www.klikk.tv/uploads/mv/IMG1782196803.jpg", "m", "", ""],
+  ["Klikk", "Deep Jele Jai", "https://www.klikk.tv/uploads/mv/IMG1714978996.jpg", "m", "", ""],
+  ["Klikk", "Silpi", "https://www.klikk.tv/uploads/mv/IMG1760610618.jpg", "m", "", ""],
+  ["Klikk", "Indrani", "https://www.klikk.tv/uploads/mv/IMG1786944801.jpg", "m", "", ""],
+  ["Klikk", "Sagarika", "https://www.klikk.tv/uploads/mv/IMG1760610597.jpg", "m", "", ""],
+  ["Klikk", "Naba Rag", "https://www.klikk.tv/uploads/mv/IMG1784900019.jpg", "m", "", ""],
+  ["Klikk", "Sadanander Mela", "https://www.klikk.tv/uploads/mv/IMG1788242815.jpg", "m", "", ""],
+  ["Klikk", "Jiban Trishna", "https://www.klikk.tv/uploads/mv/IMG1760610674.jpg", "m", "", ""],
+  ["Klikk", "Trijama", "https://www.klikk.tv/uploads/mv/IMG1760610647.jpg", "m", "", ""],
+  ["Klikk", "Megh Kalo", "https://www.klikk.tv/uploads/mv/IMG1722496089.jpg", "m", "", ""],
+  ["Klikk", "Dhooli", "https://www.klikk.tv/uploads/mv/IMG1714977860.jpg", "m", "", ""],
+  ["Klikk", "Devi Chowdhurani", "https://www.klikk.tv/uploads/mv/IMG1710422605.jpg", "m", "", ""],
+  ["Klikk", "Shwet Pathorer Thala", "https://www.klikk.tv/uploads/mv/IMG1781690079.jpg", "m", "", ""],
+  ["Klikk", "Dui Bon", "https://www.klikk.tv/uploads/mv/IMG1604651097.jpg", "m", "", ""],
+  ["Klikk", "Mayer Adhikar", "https://www.klikk.tv/uploads/mv/IMG1602675928.jpg", "m", "", ""],
+  ["Klikk", "Bandini", "https://www.klikk.tv/uploads/mv/IMG1777705260.jpg", "m", "", ""],
+  ["Klikk", "Abhagini", "https://www.klikk.tv/uploads/mv/IMG1781527765.jpg", "m", "", ""],
+  ["Klikk", "Maa O Meye", "https://www.klikk.tv/uploads/mv/IMG1694761438.jpg", "m", "", ""],
+  ["Klikk", "Antorshotta", "https://www.klikk.tv/uploads/mv/IMG1609236903.jpg", "m", "", ""],
+  ["Klikk", "Baluchari", "https://www.klikk.tv/uploads/mv/IMG1670219390.jpg", "m", "", ""],
+  ["Klikk", "Barujjye Family", "https://www.klikk.tv/uploads/sh/IMG1777705103.jpg", "s", "", ""],
+  ["Klikk", "Natok Korish Na Toh", "https://www.klikk.tv/uploads/sh/IMG1731488948.jpg", "s", "", ""],
+  ["Klikk", "Iti Memories", "https://www.klikk.tv/uploads/sh/IMG1787577888.jpg", "s", "", ""],
+  ["Klikk", "Kencho Khoondte Keute", "https://www.klikk.tv/uploads/mv/IMG1785910552.jpg", "m", "", ""],
+  ["Klikk", "Nawab", "https://www.klikk.tv/uploads/mv/IMG1782466300.jpg", "m", "", ""],
+  ["Klikk", "Mangal Deep", "https://www.klikk.tv/uploads/mv/IMG1789027235.jpg", "m", "", ""],
+  ["Klikk", "Maan Maryada", "https://www.klikk.tv/uploads/mv/IMG1691995186.jpg", "m", "", ""],
+  ["Klikk", "Debota", "https://www.klikk.tv/uploads/mv/IMG1691822258.jpg", "m", "", ""],
+  ["Klikk", "Bourani", "https://www.klikk.tv/uploads/mv/IMG1729250446.jpg", "m", "", ""],
+  ["Klikk", "Chowdhury Paribar", "https://www.klikk.tv/uploads/mv/IMG1777706171.jpg", "m", "", ""],
+  ["Klikk", "Anutap", "https://www.klikk.tv/uploads/mv/IMG1696922460.jpg", "m", "", ""],
+  ["Klikk", "Neoti", "https://www.klikk.tv/uploads/mv/IMG1603196591.jpg", "m", "", ""],
+  ["Klikk", "Dabidar", "https://www.klikk.tv/uploads/mv/IMG1613643244.jpg", "m", "", ""],
+  ["Klikk", "Ekanta Apan", "https://www.klikk.tv/uploads/mv/IMG1789026636.jpg", "m", "", ""],
+  ["Klikk", "Mejo Bou", "https://www.klikk.tv/uploads/mv/IMG1729250540.jpg", "m", "", ""],
+  ["Klikk", "Ekla Mon", "https://www.klikk.tv/uploads/mv/IMG_L1739778839.jpg", "m", "", ""],
+  ["Klikk", "Ebhabei Golpo Hok", "https://www.klikk.tv/uploads/mv/IMG_L1739778242.jpg", "m", "", ""],
+  ["Klikk", "Arokhoniya", "https://www.klikk.tv/uploads/mv/IMG_L1739779190.jpg", "m", "", ""],
+  ["Klikk", "Jighansha", "https://www.klikk.tv/uploads/sh/IMG_L1743503218.jpg", "s", "", ""],
+  ["Klikk", "Next", "https://www.klikk.tv/uploads/sh/IMG_L1628855393.jpg", "s", "", ""],
+  ["Klikk", "Goyenda Tatar", "https://www.klikk.tv/uploads/mv/IMG1699947915.jpg", "m", "", ""],
+  ["Klikk", "Sunderbaner Goppo", "https://www.klikk.tv/uploads/mv/IMG1745216919.jpg", "m", "", ""],
+  ["Klikk", "Chotto Goyenda", "https://www.klikk.tv/uploads/mv/IMG1650434844.jpg", "m", "", ""],
+  ["Klikk", "Mejdidi", "https://www.klikk.tv/uploads/mv/IMG1693044418.jpg", "m", "", ""],
+  ["Klikk", "Kony", "https://www.klikk.tv/uploads/mv/IMG1781157337.jpg", "m", "", ""],
+  ["Klikk", "Bandook Baaj", "https://www.klikk.tv/uploads/mv/IMG1680874501.jpg", "m", "", ""],
+  ["Klikk", "Golper Mayajaal", "https://www.klikk.tv/uploads/mv/IMG1778848557.jpg", "m", "", ""],
+  ["Klikk", "Ghoon", "https://www.klikk.tv/uploads/mv/IMG1782218325.jpg", "m", "", ""],
+  ["Klikk", "Charachar", "https://www.klikk.tv/uploads/mv/IMG1603106331.jpg", "m", "", ""],
+  ["Klikk", "Agni Kanya", "https://www.klikk.tv/uploads/mv/IMG1647326143.jpg", "m", "", ""],
+  ["Klikk", "Phirie Dao", "https://www.klikk.tv/uploads/mv/IMG1692700811.jpg", "m", "", ""],
+  ["Klikk", "Bhoy", "https://www.klikk.tv/uploads/mv/IMG1603017044.jpg", "m", "", ""],
+  ["Klikk", "Path O Prasad", "https://www.klikk.tv/uploads/mv/IMG1787052647.jpg", "m", "", ""],
+  ["Klikk", "Dan Protidan", "https://www.klikk.tv/uploads/mv/IMG1695214209.jpg", "m", "", ""],
+  ["Klikk", "Geet Sangeet", "https://www.klikk.tv/uploads/mv/IMG1772272997.jpg", "m", "", ""],
+  ["Klikk", "Kaal Ratri", "https://www.klikk.tv/uploads/mv/IMG1675075023.jpg", "m", "", ""],
+  ["Klikk", "Aagaman", "https://www.klikk.tv/uploads/mv/IMG1789026654.jpg", "m", "", ""],
+  ["Klikk", "Aggradani", "https://www.klikk.tv/uploads/mv/IMG1696849513.jpg", "m", "", ""],
+  ["Klikk", "Bhalobasa Bhalobasa", "https://www.klikk.tv/uploads/mv/IMG1777707717.jpg", "m", "", ""],
+  ["Klikk", "Aagoon", "https://www.klikk.tv/uploads/mv/IMG1698473596.jpg", "m", "", ""],
+  ["Klikk", "Arpita", "https://www.klikk.tv/uploads/mv/IMG1622792571.jpg", "m", "", ""],
+  ["Klikk", "Baikunther Will", "https://www.klikk.tv/uploads/mv/IMG1789366007.jpg", "m", "", ""],
+  ["Klikk", "Baishakhi Megh", "https://www.klikk.tv/uploads/mv/IMG1786439954.jpg", "m", "", ""],
+  ["Klikk", "Chokh", "https://www.klikk.tv/uploads/mv/IMG1677663899.jpg", "m", "", ""],
+  ["Klikk", "Dui Prithibi", "https://www.klikk.tv/uploads/mv/IMG1727677797.jpg", "m", "", ""],
+  ["Klikk", "Ekdin Pratidin", "https://www.klikk.tv/uploads/mv/IMG1715425789.jpg", "m", "", ""],
+  ["Klikk", "Grihayuddha", "https://www.klikk.tv/uploads/mv/IMG1787380223.jpg", "m", "", ""],
+  ["Klikk", "Jaj Saheb", "https://www.klikk.tv/uploads/mv/IMG1619081132.jpg", "m", "", ""],
+  ["Klikk", "Kalankini Kankabati", "https://www.klikk.tv/uploads/mv/IMG1787547654.jpg", "m", "", ""],
+  ["Klikk", "Bansari", "https://www.klikk.tv/uploads/mv/IMG1680958285.jpg", "m", "", ""],
+  ["Klikk", "Samadhan", "https://www.klikk.tv/uploads/mv/IMG1732536346.jpg", "m", "", ""],
+  ["Klikk", "Dak Diye Jai", "https://www.klikk.tv/uploads/mv/IMG1686894281.jpg", "m", "", ""],
+  ["Klikk", "Dhanaraj Tamang", "https://www.klikk.tv/uploads/mv/IMG1617876458.jpg", "m", "", ""],
+  ["Klikk", "Dui Purush", "https://www.klikk.tv/uploads/mv/IMG1689945384.jpg", "m", "", ""],
+  ["Klikk", "Saat Bhai Champa", "https://www.klikk.tv/uploads/mv/IMG1620993272.jpg", "m", "", ""],
+  ["Klikk", "Asadharan", "https://www.klikk.tv/uploads/mv/IMG1693985619.jpg", "m", "", ""],
+  ["Klikk", "Kabita", "https://www.klikk.tv/uploads/mv/IMG1611572291.jpg", "m", "", ""],
+  ["Klikk", "Kal Tumi Aleya", "https://www.klikk.tv/uploads/mv/IMG1604572549.jpg", "m", "", ""],
+  ["Klikk", "Laal Kuthi", "https://www.klikk.tv/uploads/mv/IMG1666951108.jpg", "m", "", ""],
+  ["Klikk", "Sabyasachi", "https://www.klikk.tv/uploads/mv/IMG1786759614.jpg", "m", "", ""],
+  ["Klikk", "Hangsharaj", "https://www.klikk.tv/uploads/mv/IMG1702464425.jpg", "m", "", ""],
+  ["Klikk", "Harmonium", "https://www.klikk.tv/uploads/mv/IMG1786359956.jpg", "m", "", ""],
+  ["Klikk", "Bhalo Theko", "https://www.klikk.tv/uploads/mv/IMG1786348747.jpg", "m", "", ""],
+  ["Klikk", "Mahaan", "https://www.klikk.tv/uploads/mv/IMG1692350365.jpg", "m", "", ""],
+  ["Klikk", "Jukti Takka Aar Gappo", "https://www.klikk.tv/uploads/mv/IMG1699105069.jpg", "m", "", ""],
+  ["Klikk", "Baishey Sravan", "https://www.klikk.tv/uploads/mv/IMG1715425726.jpg", "m", "", ""],
+  ["Klikk", "Adwitiya", "https://www.klikk.tv/uploads/mv/IMG1789369528.jpg", "m", "", ""],
+  ["Klikk", "Barnali", "https://www.klikk.tv/uploads/mv/IMG1613975224.jpg", "m", "", ""],
+];
+
+/// Clean keys of BD static titles, for the part-25 TMDB guard.
+final Set<String> _bdStaticKeys = {
+  for (final r in _bdStaticRows)
+    if (showCleanKey(r[1]).isNotEmpty) showCleanKey(r[1]),
+};
+
+// ---------------------------------------------------------------------------
+// Source priority (parts 13-16)
+// ---------------------------------------------------------------------------
+
+/// Lower is earlier. DeeptoPlay exception first (part 14), then KatDrama
+/// primary for its titles (part 16, old order katdrama:0, movielinkbd:1),
+/// then MovieLinkBD favourite; anime sites lead anime. A manual Source
+/// pick in detail does not go through this rank, so it is never overridden.
+int sourceRank(ShowSource s,
+    {required bool anime, String preferredSite = ''}) {
+  if (s.site == 'deeptoplay') return -20;
+  // KatDrama primary (part 16) beats a browse-row preferredSite on the
+  // card too, not only in detail sourcesFor: a search/browse card
+  // labelled MovieLinkBD that opens KatDrama-first is a mismatch.
+  // An incidental anime-site row (animelok/anix also collected the
+  // drama) must not demote KatDrama either: 23 tv/movie groups lost
+  // KatDrama-primary that way (round11 harness). A KatDrama row that
+  // is itself typed anime still yields to the anime sites.
+  if (s.site == 'katdrama' && (!anime || s.type != 'anime')) return -15;
+  // A non-anime preferredSite (usually the card's first catalogue row)
+  // must not demote the anime sites that lead an anime title.
+  if (preferredSite.isNotEmpty &&
+      s.site == preferredSite &&
+      !(anime && !animeSites.contains(s.site))) {
+    return -10;
+  }
+  if (anime) {
+    const order = [
+      'anix', 'aniwatch', 'animesuge', 'animedekho', 'animelok',
+      'toonworld', 'movielinkbd',
+    ];
+    final i = order.indexOf(s.site);
+    return i >= 0 ? i : 20;
+  }
+  const order = [
+    'katdrama', 'movielinkbd', 'mlsbd', 'rtally', 'cinedoze', 'kaidrama',
+    'kissasian', 'dramacool', 'koddo', 'movibd', 'moviekhhd',
+    'anix', 'aniwatch', 'animesuge', 'animedekho', 'animelok', 'toonworld',
+  ];
+  final i = order.indexOf(s.site);
+  return i >= 0 ? i : 30;
+}
+
+/// Exact duplicate rows (same site + same title page, e.g. a title
+/// collected into two catalogue files) are one source, not two Source
+/// rows; the copy with video proof / a poster wins. Different pages on
+/// the same site stay separate sources.
+List<ShowSource> dedupeSources(List<ShowSource> list) {
+  final byPage = <String, ShowSource>{};
+  for (final s in list) {
+    // Empty pageUrl: key by title too, or distinct titles on one
+    // site collapse into a single source row.
+    final k = s.pageUrl.isEmpty
+        ? '${s.site}||${s.key}|${s.season}'
+        : '${s.site}|${s.pageUrl}';
+    final old = byPage[k];
+    if (old == null) {
+      byPage[k] = s;
+      continue;
+    }
+    // Keep the best of both copies: the video-proven copy may have
+    // no poster while its duplicate does (blank card otherwise),
+    // and dub/langs/spec proof must not be lost either.
+    final keep = (s.hasVideo && !old.hasVideo) ? s : old;
+    final other = identical(keep, s) ? old : s;
+    byPage[k] = ShowSource(
+      site: keep.site,
+      title: keep.title,
+      year: keep.year.isNotEmpty ? keep.year : other.year,
+      type: keep.type,
+      hasVideo: keep.hasVideo || other.hasVideo,
+      pageUrl: keep.pageUrl,
+      poster: badPoster(keep.poster) && !badPoster(other.poster)
+          ? other.poster
+          : keep.poster,
+      dub: keep.dub || other.dub,
+      season: keep.season,
+      spec: keep.spec.isNotEmpty ? keep.spec : other.spec,
+      meta: keep.meta.isNotEmpty ? keep.meta : other.meta,
+      langs: keep.langs.isNotEmpty ? keep.langs : other.langs,
+      adult: keep.adult || other.adult,
+    );
+  }
+  return byPage.values.toList();
+}
+
+List<ShowSource> sortSources(List<ShowSource> list,
+    {bool anime = false, String preferredSite = ''}) {
+  final out = dedupeSources(list);
+  out.sort((a, b) {
+    final r = sourceRank(a, anime: anime, preferredSite: preferredSite)
+        .compareTo(sourceRank(b, anime: anime, preferredSite: preferredSite));
+    if (r != 0) return r;
+    // Proven video and a poster first inside the same site.
+    if (a.hasVideo != b.hasVideo) return a.hasVideo ? -1 : 1;
+    return a.title.compareTo(b.title);
+  });
+  return out;
+}
+
+
+/// Platforms row (part 26): old build-91 OTT_LIST, in old order.
+const List<String> platformNames = [
+  'Netflix', 'Amazon Prime Video', 'Disney+', 'Max', 'Apple TV+', 'Bongo',
+  'Paramount+', 'Peacock', 'Hulu', 'Tencent Video', 'iQIYI', 'Chorki',
+  'Youku', 'Mango TV', 'Bilibili', 'JioHotstar', 'ZEE5', 'Hoichoi',
+  'SonyLIV', 'Viu', 'WeTV', 'Crunchyroll', 'Rakuten Viki', 'Toffee',
+  'U-NEXT', 'Disney+ Hotstar', 'Canal+', 'Stan', 'Tubi', 'Binge',
+  'Pluto TV', 'Shudder', 'MUBI', 'Wavve', 'Bioscope', 'Deepto Play',
+  'Klikk', 'iScreen', 'Amazon MX Player', 'Sun NXT', 'Aha', 'JioTV',
+  'Airtel Xstream', 'Eros Now', 'ShemarooMe', 'Ullu', 'ALTT', 'Kooku',
+  'PrimeShots',
+];
+
+/// Indian platforms (part 27). Ullu/ALTT/Kooku/PrimeShots are adult
+/// platforms: gated behind adult18, titles from the adult lane only.
+const List<String> indianPlatformNames = [
+  'Ullu', 'ALTT', 'Amazon MX Player', 'ZEE5', 'SonyLIV', 'Aha',
+  'Eros Now', 'Hungama', 'Voot', 'Discovery+', 'Lionsgate Play',
+  'ShemarooMe', 'JioHotstar', 'Sun NXT', 'Hoichoi',
+];
+
+const Set<String> adultPlatforms = {'Ullu', 'ALTT', 'Kooku', 'PrimeShots'};
+
+/// Bangladeshi platforms: posters separately sourced, TMDB must never
+/// overwrite/blank them (part 25).
+const Set<String> bangladeshiPlatforms = {
+  'Bongo', 'Chorki', 'Hoichoi', 'Toffee', 'Binge', 'Bioscope',
+  'Deepto Play', 'Klikk', 'iScreen',
+};
+
+/// Old OTT_ALIAS + catalogue meta spellings ("Hoichoi Originals",
+/// "Bongo BD", "KLiKK Originals", "NetFlix", "Prime Video").
+const Map<String, List<String>> _platformAliases = {
+  // Catalogue token is "ALT Balaji" (94 rows); 'altbalaji' matched 0.
+  'altt': ['alt balaji', 'altbalaji', 'altt'],
+  // Old OTT_ALIAS spellings kept too (airtelxstreamplay, iscreenbd,
+  // tubitv, amazonminitv/minitv, disneyplushotstar): catalogue meta
+  // has 0 of them today, but a future collection using the old
+  // spelling must not silently empty the platform page.
+  'airtel xstream': ['airtelxstream', 'airtel xstream', 'airtelxstreamplay'],
+  'shemaroome': ['shemaroo', 'shemaroome'],
+  'amazon mx player': [
+    'mx player', 'amazon mx player', 'mxplayer', 'amazon minitv', 'minitv'
+  ],
+  'deepto play': ['deepto'],
+  'iscreen': ['iscreen', 'iscreenbd'],
+  'max': ['hbomax', 'max'],
+  'rakuten viki': ['viki', 'rakuten viki'],
+  'tubi': ['tubi', 'tubitv'],
+  'jiohotstar': ['hotstar', 'jiohotstar', 'disney hotstar'],
+  // Key must match platformNames spelling 'Disney+ Hotstar'
+  // lowercased; 'disney hotstar' never matched, page was empty.
+  'disney+ hotstar': ['hotstar', 'jiohotstar', 'disneyplushotstar'],
+  'tencent video': ['wetv', 'tencent'],
+  'wetv': ['wetv', 'tencent'],
+  'amazon prime video': ['prime video', 'amazon prime'],
+  'bongo': ['bongo'],
+  'klikk': ['klikk'],
+  'sonyliv': ['sony liv', 'sonyliv'],
+  'zee5': ['zee5', 'zee 5'],
+  'ullu': ['ullu'],
+  'kooku': ['kooku'],
+  'primeshots': ['prime shots', 'primeshots'],
+  'discovery+': ['discovery plus', 'discovery'],
+  'lionsgate play': ['lionsgate'],
+  'eros now': ['eros now', 'erosnow'],
+  'netflix': ['netflix'],
+  'chorki': ['chorki'],
+};
+
+/// Aliases normalised once. _platformTagged runs per catalogue row
+/// (platformItems scans the whole pool) and per card (_isBdTagged in
+/// _item): showNorm(alias) inside that loop re-ran its regexes
+/// ~150k x aliases on every platform tap.
+List<String> _normAliases(List<String> aliases) =>
+    [for (final a in aliases) showNorm(a)];
+
+final List<List<String>> _bdAliasesNorm = [
+  for (final p in bangladeshiPlatforms)
+    _normAliases(_platformAliases[p.toLowerCase()] ?? [p.toLowerCase()]),
+];
+
+/// [aliases] must already be showNorm-ed (see _normAliases).
+bool _platformTagged(ShowSource s, List<String> aliases) {
+  // Token match on meta (genre/platform tags) only: substring matching
+  // made "Aha" hit hundreds of unrelated titles, and title matching made
+  // "Hoichoi Unlimited" a Hoichoi title. Deepto rows are the platform.
+  if (s.site == 'deeptoplay') return aliases.contains('deepto');
+  final hay = ' ${s.normMeta} ';
+  for (final a in aliases) {
+    if (hay.contains(' $a ')) return true;
+  }
+  return false;
+}
+
+/// True when any source is a Bangladeshi-platform title (part 25 guard):
+/// Deepto source, BD meta tag, or a title in the BD static catalogue
+/// (its own poster must not be overwritten by TMDB even when the only
+/// playable source merged in is MovieLinkBD).
+bool isBangladeshiPlatformTitle(List<ShowSource> sources) => sources.any(
+    (s) =>
+        s.site == 'deeptoplay' ||
+        _bdStaticKeys.contains(s.key) ||
+        _bdAliasesNorm.any((a) => _platformTagged(s, a)));
+
+/// True when [source] itself is tagged with a Bangladeshi platform.
+bool _isBdTagged(ShowSource s) =>
+    s.site == 'deeptoplay' ||
+    _bdAliasesNorm.any((a) => _platformTagged(s, a));
+
+// ---------------------------------------------------------------------------
+// Catalogue
+// ---------------------------------------------------------------------------
+
+class ShowCatalogue {
+  ShowCatalogue(List<ShowSource> all, this.counts)
+      : sources = [for (final s in all) if (!s.adult) s],
+        adultSources = [for (final s in all) if (s.adult) s] {
+    _keyIndex; // built eagerly at load; shed/rebuilt under pressure
+  }
+  final List<ShowSource> sources;
+
+  /// Adult-flagged catalogue rows (Ullu/ALTT-type platform titles).
+  /// Only platformItems(adult: true) may read these, behind the 18+ gate.
+  final List<ShowSource> adultSources;
+  final Map<String, int> counts;
+  // Null = shed under memory pressure; rebuilt lazily from sources.
+  Map<String, List<ShowSource>>? _byKey;
+
+  Map<String, List<ShowSource>> get _keyIndex {
+    var m = _byKey;
+    if (m != null) return m;
+    m = <String, List<ShowSource>>{};
+    for (final s in sources) {
+      final k = s.key;
+      if (k.isEmpty) continue;
+      (m[k] ??= []).add(s);
+    }
+    return _byKey = m;
+  }
+
+  /// Memory-pressure eviction: drop the rebuildable key index, keep
+  /// the sources themselves so browse/search keep working and the
+  /// next sourcesFor/seasonCards lazily rebuilds the index.
+  void shedMemory() {
+    _byKey = null;
+    // Browse/platform caches hold up to 1500-item lists referencing
+    // sources; keeping them through memory pressure defeated the shed.
+    _browseCache.clear();
+    _platformCache.clear();
+  }
+
+  static Future<ShowCatalogue>? _loading;
+  static ShowCatalogue? loaded;
+
+  /// Lazy: nothing is decoded until Show/search first asks. Each file is
+  /// B85+gzip+JSON decoded in its own isolate (compute).
+  static Future<ShowCatalogue> load() {
+    if (loaded != null) return Future.value(loaded);
+    return _loading ??= _load().then((c) {
+      loaded = c;
+      return c;
+    }).catchError((Object e) {
+      _loading = null;
+      throw e;
+    });
+  }
+
+  static Future<ShowCatalogue> _load() async {
+    Future<String> asset(String name) => rootBundle.loadString(name);
+    final jobs = await Future.wait([
+      asset('mlcat.js').then((js) => compute(parseMlcat, js)),
+      asset('sitecat.js')
+          .then((js) => compute(parseSiteCat, [js, 'SITECAT_B85'])),
+      asset('newcat.js')
+          .then((js) => compute(parseSiteCat, [js, 'NEWCAT_B85'])),
+      asset('newcat2.js')
+          .then((js) => compute(parseSiteCat, [js, 'NEWCAT2_B85'])),
+    ]);
+    const names = ['mlcat', 'sitecat', 'newcat', 'newcat2'];
+    final counts = <String, int>{};
+    final sources = <ShowSource>[];
+    for (var i = 0; i < jobs.length; i++) {
+      counts[names[i]] = jobs[i].length;
+      sources.addAll(jobs[i].map(_sourceFromRow));
+    }
+    final deepto = deeptoSources();
+    counts['deeptoplay'] = deepto.length;
+    sources.addAll(deepto);
+    debugPrint('Show catalogue: $counts total=${sources.length}');
+    return ShowCatalogue(sources, counts);
+  }
+
+  /// Every catalogue source for a title, priority ordered (parts 11-16).
+  /// DeeptoPlay exception: a Deepto Play title plays from Deepto Play,
+  /// backup only MovieLinkBD + MLSBD.
+  List<ShowSource> sourcesFor(String title,
+      {String year = '',
+      String type = '',
+      int season = 0,
+      String preferredSite = '',
+      bool deeptoPlay = false}) {
+    final key = showCleanKey(title);
+    // Non-Latin titles clean to an empty key; matching '' would merge
+    // every empty-key row into one wrong card. Caller falls back to
+    // the card's own sources.
+    if (key.isEmpty) return const [];
+    var hits = List<ShowSource>.of(_keyIndex[key] ?? const []);
+    // DeeptoPlay exception is decided BEFORE year/type filters: Deepto
+    // years are often the platform year (90/121 rows have none, some
+    // are future-dated), so the ±1 year filter could drop the Deepto
+    // row itself or its MLBD backup and silently break part 14.
+    // A same-name Deepto row of the OTHER type (Deepto film vs MLBD
+    // series, or vice versa) must not hijack this card: the exception
+    // only applies when a Deepto row can be this title, or the caller
+    // explicitly opened a Deepto title (platform page / card tap).
+    final deeptoApplies = deeptoPlay ||
+        preferredSite == 'deeptoplay' ||
+        hits.any((s) =>
+            s.site == 'deeptoplay' &&
+            ((type != 'movie' && type != 'tv') ||
+                s.type == type ||
+                s.type.isEmpty ||
+                !hits.any((x) => x.site != 'deeptoplay' && x.type == type)) &&
+            // Same guard for season: a Deepto Season 3 row must not
+            // hijack the Season 2 card (and drop its real backups)
+            // when a same-season backup exists.
+            (season <= 0 ||
+                s.season == 0 ||
+                s.season == season ||
+                !hits.any((x) =>
+                    x.site != 'deeptoplay' &&
+                    (x.season == 0 || x.season == season))));
+    if (deeptoApplies) {
+      hits = hits
+          .where((s) =>
+              s.site == 'deeptoplay' ||
+              s.site == 'movielinkbd' ||
+              s.site == 'mlsbd')
+          .toList();
+      if (season > 0) {
+        final m =
+            hits.where((s) => s.season == 0 || s.season == season).toList();
+        if (m.any((s) => s.site == 'deeptoplay')) hits = m;
+      }
+      // Type guard inside the exception: a Deepto film must not merge
+      // a same-name series backup (or vice versa) when a same-type
+      // backup exists. The Deepto row itself is never dropped here.
+      if (type == 'movie' || type == 'tv') {
+        final m = hits
+            .where((s) => s.site == 'deeptoplay' || s.type == type)
+            .toList();
+        if (m.any((s) => s.site != 'deeptoplay')) hits = m;
+      }
+      return sortSources(hits, preferredSite: 'deeptoplay');
+    }
+    final y = int.tryParse(year) ?? 0;
+    // Junk year (0 / far future from a static/TMDB row) must not
+    // filter the real sources out; only a plausible year narrows.
+    if (y >= 1900 && y <= DateTime.now().year + 5) {
+      final near = hits.where((s) {
+        final sy = int.tryParse(s.year) ?? 0;
+        return sy == 0 || (sy - y).abs() <= 1;
+      }).toList();
+      if (near.isNotEmpty) hits = near;
+    }
+    if (type == 'movie') {
+      final m = hits.where((s) => s.type != 'tv').toList();
+      if (m.isNotEmpty) hits = m;
+    }
+    if (season > 0) {
+      final m =
+          hits.where((s) => s.season == 0 || s.season == season).toList();
+      if (m.isNotEmpty) hits = m;
+    }
+    final anime = type == 'anime' || hits.any((s) => s.isAnime);
+    // KatDrama primary (part 16): a browse-row preferredSite (usually
+    // MLBD, first catalogue hit) must not demote KatDrama. Every other
+    // catalogue source stays in Source, manually changeable in detail.
+    final preferred = hits.any((s) => s.site == 'katdrama') &&
+            preferredSite != 'katdrama'
+        ? ''
+        : preferredSite;
+    return sortSources(hits, anime: anime, preferredSite: preferred);
+  }
+
+  ShowItem _item(List<ShowSource> group,
+      {bool anime = false,
+      String preferredSite = '',
+      String posterOverride = ''}) {
+    final sorted =
+        sortSources(group, anime: anime, preferredSite: preferredSite);
+    final first = sorted.first;
+    var poster = badPoster(posterOverride) ? '' : posterOverride;
+    if (poster.isEmpty) {
+      // Deepto titles keep Deepto's own thumbnail (part 14/25), even if a
+      // backup source sorted first for another reason.
+      for (final s in sorted) {
+        if (s.site == 'deeptoplay' && !badPoster(s.poster)) {
+          poster = s.poster;
+          break;
+        }
+      }
+    }
+    if (poster.isEmpty) {
+      // Bangladeshi-platform titles keep the BD-tagged source's own
+      // poster on the card too (part 25), not whichever backup site
+      // sorted first.
+      for (final s in sorted) {
+        if (_isBdTagged(s) && !badPoster(s.poster)) {
+          poster = s.poster;
+          break;
+        }
+      }
+    }
+    if (poster.isEmpty) {
+      for (final s in sorted) {
+        if (!badPoster(s.poster)) {
+          poster = s.poster;
+          break;
+        }
+      }
+    }
+    var year = first.year;
+    if (year.isEmpty) {
+      for (final s in sorted) {
+        if (s.year.isNotEmpty) {
+          year = s.year;
+          break;
+        }
+      }
+    }
+    // Card shows "Season N" separately; don't repeat it in the title.
+    // A title that IS only "Season 2" must not strip to an empty card.
+    var cardTitle = first.title;
+    if (first.season > 0) {
+      final stripped = first.title
+          .replaceAll(
+              RegExp(r'\s*[-–:]?\s*(season\s*\d{1,2}|s\d{1,2})\s*$',
+                  caseSensitive: false),
+              '')
+          .trim();
+      if (stripped.isNotEmpty) cardTitle = stripped;
+    }
+    return ShowItem(
+      title: cardTitle,
+      year: year,
+      type: first.type,
+      poster: poster,
+      season: first.season,
+      sources: sorted,
+    );
+  }
+
+  /// Instant catalogue search: every word must match, exact/starts-with
+  /// first, duplicate cards from different sources merged into one item
+  /// whose Source list keeps every site.
+  List<ShowItem> search(String query, {int limit = 60}) {
+    if (limit <= 0) return const []; // take(-1) throws RangeError
+    // A pasted mega-query made every-word matching scan 86k titles
+    // once per word; cap length/words and dedupe repeated words.
+    final capped = query.runes.length > 240
+        ? String.fromCharCodes(query.runes.take(240))
+        : query;
+    final q = showNorm(capped);
+    if (q.isEmpty) return const [];
+    var words = <String>[];
+    for (final w in q.split(' ')) {
+      if (!words.contains(w)) words.add(w);
+      if (words.length >= 16) break;
+    }
+    // "Squid Game season 2": the season is a card dimension, not
+    // title text — word "2" substring-matched the year 2023 and
+    // Season 1 cards ranked in. Parse it out, rank that season
+    // first, never filter the rest away. Same for "S02" form.
+    var querySeason = 0;
+    final seasonAt = words.indexWhere(
+        (w) => w == 'season' || RegExp(r'^s\d{1,2}$').hasMatch(w));
+    if (seasonAt >= 0 && words.length > 1) {
+      if (words[seasonAt] == 'season' &&
+          seasonAt + 1 < words.length &&
+          RegExp(r'^\d{1,2}$').hasMatch(words[seasonAt + 1])) {
+        querySeason = int.parse(words[seasonAt + 1]);
+        words = [
+          for (var i = 0; i < words.length; i++)
+            if (i != seasonAt && i != seasonAt + 1) words[i]
+        ];
+      } else if (words[seasonAt] != 'season') {
+        querySeason = int.parse(words[seasonAt].substring(1));
+        words = [
+          for (var i = 0; i < words.length; i++)
+            if (i != seasonAt) words[i]
+        ];
+      }
+      if (words.isEmpty) {
+        words = q.split(' ');
+        querySeason = 0;
+      }
+    }
+    // "Dune 2021" / "Squid Game 2021" returned NOTHING: the year is
+    // not in normTitle, so every-word matching failed (round11
+    // harness). A year word beside title words is a disambiguator:
+    // match on the title words, rank year-matching groups first,
+    // never filter the rest out. A lone year ("1917") stays a title,
+    // and with two year words ("1917 2019", "Blade Runner 2049
+    // 2017") only the last is the disambiguator — the first is the
+    // title itself. "1917 movie" keeps 1917 as the title too.
+    var queryYear = 0;
+    if (words.length > 1) {
+      final yearIdx = [
+        for (var i = 0; i < words.length; i++)
+          if (RegExp(r'^(19|20)\d{2}$').hasMatch(words[i])) i
+      ];
+      if (yearIdx.isNotEmpty) {
+        final drop = yearIdx.last;
+        final rest = [
+          for (var i = 0; i < words.length; i++)
+            if (i != drop) words[i]
+        ];
+        const filler = {'movie', 'film', 'series', 'show', 'full', 'hd'};
+        final titleWords =
+            rest.where((w) => !filler.contains(w)).toList();
+        if (titleWords.isNotEmpty) {
+          queryYear = int.parse(words[drop]);
+          // Two years: keep the title year, drop only the last.
+          // One year: filler words go with it.
+          words = yearIdx.length >= 2 ? rest : titleWords;
+        } else if (rest.isNotEmpty) {
+          // "1917 movie": only filler beside the year, so the year
+          // IS the title and the filler goes.
+          words = [words[drop]];
+        }
+      }
+    }
+    final titleQ = words.join(' ');
+    final cleanQ = showCleanKey(capped);
+    final groups = <String, List<ShowSource>>{};
+    final score = <String, int>{};
+    final yearHit = <String, bool>{};
+    for (final s in sources) {
+      final norm = s.normTitle;
+      if (!words.every(norm.contains)) continue;
+      final gk = '${s.key}|${s.type}|${s.season}';
+      (groups[gk] ??= []).add(s);
+      if (queryYear > 0 && int.tryParse(s.year) == queryYear) {
+        yearHit[gk] = true;
+      }
+      final sc = norm == titleQ
+          ? 0
+          : norm.startsWith(titleQ)
+              ? 1
+              : s.key == cleanQ
+                  ? 2
+                  : 3;
+      if (sc < (score[gk] ?? 9)) score[gk] = sc;
+    }
+    int seasonOfKey(String k) =>
+        int.tryParse(k.substring(k.lastIndexOf('|') + 1)) ?? 0;
+    final keys = groups.keys.toList()
+      ..sort((a, b) {
+        if (querySeason > 0) {
+          final sa = seasonOfKey(a) == querySeason;
+          final sb = seasonOfKey(b) == querySeason;
+          if (sa != sb) return sa ? -1 : 1;
+        }
+        if (queryYear > 0) {
+          final ya = yearHit[a] ?? false;
+          final yb = yearHit[b] ?? false;
+          if (ya != yb) return ya ? -1 : 1;
+        }
+        final c = (score[a] ?? 9).compareTo(score[b] ?? 9);
+        if (c != 0) return c;
+        final n = groups[b]!.length.compareTo(groups[a]!.length);
+        if (n != 0) return n;
+        // Dart sort is not stable: deterministic tie-break so equal
+        // cards do not swap places between keystrokes.
+        return a.compareTo(b);
+      });
+    return [
+      for (final k in keys.take(limit))
+        _item(groups[k]!,
+            anime: groups[k]!.any((s) => s.isAnime)),
+    ];
+  }
+
+  /// Browse rows without TMDB: deduped poster cards from the catalogue.
+  /// [filter] matches type, site, or a meta genre/lang word.
+  final Map<String, List<ShowItem>> _browseCache = {};
+
+  /// platformItems results (key name|adult|limit), 8-entry LRU:
+  /// every platform tap re-scanned the whole pool + sourcesFor per
+  /// tagged group on the UI thread, including back-and-forth taps.
+  /// Sources are immutable for the catalogue's life, so a hit is
+  /// exact; bounded because one entry can hold 1500 items.
+  final Map<String, List<ShowItem>> _platformCache = {};
+
+  List<ShowItem> browse(
+      {String type = '', String site = '', String word = '',
+      int skip = 0, int limit = 24}) {
+    if (limit <= 0) return const [];
+    if (skip < 0) skip = 0;
+    final cacheKey = '$type|$site|$word|$skip|$limit';
+    final cached = _browseCache[cacheKey];
+    if (cached != null) return cached;
+    final seen = <String>{};
+    final out = <ShowItem>[];
+    var skipped = 0;
+    for (final s in sources) {
+      if (badPoster(s.poster) || !s.hasVideo) continue;
+      if (type.isNotEmpty && s.type != type) continue;
+      if (site.isNotEmpty && s.site != site) continue;
+      if (word.isNotEmpty) {
+        final hay = '${s.meta} ${s.langs} ${s.title}'.toLowerCase();
+        if (!hay.contains(word) &&
+            !hay.replaceAll(' ', '').contains(word)) {
+          continue;
+        }
+      }
+      final gk = '${s.key}|${s.type}|${s.season}';
+      if (!seen.add(gk)) continue;
+      if (skipped < skip) {
+        skipped++;
+        continue;
+      }
+      final group = sourcesFor(s.title,
+          year: s.year,
+          type: s.type,
+          season: s.season,
+          preferredSite: s.site);
+      // Empty clean-key (non-Latin title): sourcesFor is [], and
+      // _item([]) crashed on sorted.first. The row itself is the card.
+      out.add(_item(group.isEmpty ? [s] : group,
+          anime: group.any((x) => x.isAnime)));
+      if (out.length >= limit) break;
+    }
+    _browseCache[cacheKey] = out;
+    return out;
+  }
+
+  /// Platform page titles (parts 26-27): catalogue rows actually tagged
+  /// with the platform (cinedoze meta "Hoichoi Originals" etc., Deepto
+  /// rows), merged across sites like search. Adult platforms read the
+  /// gated adult lane and only when [adult] is true (18+ gate checked by
+  /// caller). Poster prefers the tagged source's own poster (part 25).
+  List<ShowItem> platformItems(String name,
+      {bool adult = false, int limit = 1500}) {
+    if (limit <= 0) return const [];
+    // Defence in depth (part 27): an adult platform without the
+    // verified 18+ gate returns nothing, whoever calls this — the
+    // chip gate is not the only line of defence.
+    if (adultPlatforms.contains(name) && !adult) return const [];
+    final cacheKey = '$name|$adult|$limit';
+    final hit = _platformCache.remove(cacheKey);
+    if (hit != null) {
+      _platformCache[cacheKey] = hit; // LRU refresh
+      return List.of(hit); // caller may hold/mutate its own list
+    }
+    final aliases = _normAliases(
+        _platformAliases[name.toLowerCase()] ?? [name.toLowerCase()]);
+    final pool = adult ? [...sources, ...adultSources] : sources;
+    final groups = <String, List<ShowSource>>{};
+    final taggedPoster = <String, String>{};
+    final taggedFirst = <String, ShowSource>{};
+    final taggedAll = <String, List<ShowSource>>{};
+    for (final s in pool) {
+      if (!_platformTagged(s, aliases)) continue;
+      // [adult] means the caller verified the 18+ gate: adult-flagged
+      // rows then surface on their own platform too (17 Hoichoi, 17
+      // Netflix, 20 Prime rows were unreachable on every page).
+      // With the gate off the pool already excludes adultSources.
+      final gk = '${s.key}|${s.type}|${s.season}';
+      if (!groups.containsKey(gk)) {
+        // Tagged source itself first (adult-lane rows are not in _byKey,
+        // so sourcesFor alone would lose the Ullu source), then every
+        // non-adult catalogue source for the same title.
+        final merged = sourcesFor(s.title,
+            year: s.year, type: s.type, season: s.season);
+        groups[gk] = [
+          s,
+          for (final m in merged)
+            // Empty pageUrl is not an identity: two distinct
+            // empty-page sources must both stay (pageUrl equality
+            // alone dropped every empty-page backup).
+            if ((s.pageUrl.isEmpty || m.pageUrl != s.pageUrl) &&
+                // An adult-platform title must not be hijacked by the
+                // DeeptoPlay exception via a same-name Deepto backup:
+                // Ullu/ALTT stays primary on its own page (part 27).
+                !(adultPlatforms.contains(name) &&
+                    m.site == 'deeptoplay'))
+              m,
+        ];
+      }
+      taggedFirst.putIfAbsent(gk, () => s);
+      final tagged = taggedAll[gk] ??= <ShowSource>[];
+      if (!tagged.any((x) =>
+          x.site == s.site &&
+          x.pageUrl == s.pageUrl &&
+          (s.pageUrl.isNotEmpty || x.title == s.title))) {
+        tagged.add(s);
+      }
+      if (!badPoster(s.poster)) {
+        taggedPoster.putIfAbsent(gk, () => s.poster);
+      }
+    }
+    // Bangladeshi static catalogue (part 25/26): Toffee had 0 tagged
+    // rows, Bioscope/Klikk/Chorki/Bongo only a tagged subset. Static
+    // own poster wins over the tagged poster; a static-only title
+    // still shows (sources merged from the catalogue, possibly none —
+    // the platform page then says so honestly instead of a dead Play).
+    final staticExtra = <ShowItem>[];
+    if (bangladeshiPlatforms.contains(name)) {
+      final staticSeen = <String>{};
+      for (final r in _bdStaticRows) {
+        if (r[0] != name || badPoster(r[2])) continue;
+        final clean = showCleanKey(r[1]);
+        if (clean.isEmpty) continue;
+        final type = r[3] == 'm' ? 'movie' : 'tv';
+        final season = seasonOfTitle(r[1]);
+        // A static film must not be suppressed by (or overwrite the
+        // poster of) a same-name series group, and vice versa: the
+        // old any-type prefix match did both. Season 0 static rows
+        // may poster any season group of the right type.
+        final existing = groups.keys.where((k) {
+          final parts = k.split('|');
+          if (parts.length < 3 || parts[0] != clean) return false;
+          final typeOk = type == 'movie'
+              ? parts[1] == 'movie'
+              : parts[1] != 'movie';
+          final seasonOk =
+              season == 0 || parts[2] == '$season' || parts[2] == '0';
+          return typeOk && seasonOk;
+        }).toList();
+        if (existing.isNotEmpty) {
+          taggedPoster[existing.first] = r[2];
+          continue;
+        }
+        if (!staticSeen.add('$clean|$type|$season')) continue;
+        staticExtra.add(ShowItem(
+          title: r[1],
+          year: _yearOf(r[4]),
+          type: type,
+          poster: r[2],
+          season: season,
+          sources: sourcesFor(r[1],
+              year: r[4], type: type, season: season),
+        ));
+      }
+    }
+    final keys = groups.keys.toList()
+      ..sort((a, b) {
+        final n = groups[b]!.length.compareTo(groups[a]!.length);
+        // Dart sort is not stable: equal-size groups swapped places
+        // between platform-page opens without a tie-break.
+        return n != 0 ? n : a.compareTo(b);
+      });
+    final taggedLimit =
+        limit > staticExtra.length ? limit - staticExtra.length : 0;
+    final result = <ShowItem>[
+      ...staticExtra.take(limit),
+      for (final k in keys.take(taggedLimit))
+        () {
+          final item = _item(groups[k]!,
+              anime: groups[k]!.any((s) => s.isAnime),
+              posterOverride: taggedPoster[k] ?? '');
+          final first = taggedFirst[k];
+          // _item re-sorts by site rank, which demotes the tagged
+          // platform source (Ullu/ALTT lane, unknown rank) below backup
+          // sites: the platform's own source stays primary (part 27).
+          // Only adult-platform lane rows need this: a Netflix/Hoichoi
+          // tag must not demote MovieLinkBD playback on its own page.
+          if (first == null || !adultPlatforms.contains(name)) {
+            return item;
+          }
+          // Every tagged adult-platform source stays ahead of backups,
+          // not only the first (Ullu + ALTT rows for one title).
+          final front = taggedAll[k] ?? [first];
+          // Empty pageUrl in front must not evict every empty-page
+          // backup from Source (identity is site+page, or the exact
+          // object when the page is unknown).
+          bool isFront(ShowSource s) => front.any((x) =>
+              identical(x, s) ||
+              (x.pageUrl.isNotEmpty &&
+                  x.site == s.site &&
+                  x.pageUrl == s.pageUrl));
+          return ShowItem(
+              title: item.title,
+              year: item.year,
+              type: item.type,
+              poster: item.poster,
+              season: item.season,
+              sources: [
+                ...front,
+                for (final s in item.sources)
+                  if (!isFront(s)) s,
+              ]);
+        }(),
+    ];
+    if (_platformCache.length >= 8) {
+      _platformCache.remove(_platformCache.keys.first);
+    }
+    _platformCache[cacheKey] = result;
+    return List.of(result);
+  }
+
+  /// Separate season cards for a multi-season title (part 19).
+  List<ShowItem> seasonCards(String title, {String type = 'tv'}) {
+    final key = showCleanKey(title);
+    if (key.isEmpty) return const [];
+    final bySeason = <int, List<ShowSource>>{};
+    for (final s in _keyIndex[key] ?? const <ShowSource>[]) {
+      // [type] was ignored: a film detail showed the same-name
+      // series' season chips (and a series showed film rows).
+      // tv/anime are the same card family; movie stays separate.
+      final typeOk = type == 'movie'
+          ? s.type == 'movie'
+          : s.type != 'movie';
+      if (!typeOk) continue;
+      (bySeason[s.season] ??= []).add(s);
+    }
+    final seasons = bySeason.keys.where((s) => s > 0).toList()..sort();
+    return [
+      for (final sn in seasons)
+        _item(bySeason[sn]!, anime: bySeason[sn]!.any((s) => s.isAnime)),
+    ];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Server / quality options from catalogue spec (parts 17-22)
+// ---------------------------------------------------------------------------
+
+const Map<String, List<String>> _embedHosts = {
+  'vh': ['https://morencius.com/v/', 'VidHide'],
+  'fm': ['https://filemoon.sx/e/', 'FileMoon'],
+  'sw': ['https://streamwish.com/e/', 'StreamWish'],
+  'lu': ['https://luluvid.com/e/', 'LuluVid'],
+  'va': ['https://vidara.to/e/', 'Vidara'],
+  'tu': ['https://turbovidhls.com/t/', 'TurboVid'],
+  'vm': ['https://vidmoly.to/embed-', 'Vidmoly'],
+  'ab': ['https://abyss.to/e/', 'Abyss'],
+  'su': ['https://strmup.cc/', 'StreamUp'],
+};
+
+/// 1080p is the primary quality; higher/lower stay available after it.
+int qualityRank(int q) {
+  const order = [1080, 2160, 1440, 720, 480, 0, 360, 240];
+  final i = order.indexOf(q);
+  return i < 0 ? 9 : i;
+}
+
+List<StreamOption> sortOptions(List<StreamOption> list) {
+  final out = List<StreamOption>.of(list);
+  out.sort((a, b) {
+    if (a.isDownload != b.isDownload) return a.isDownload ? 1 : -1;
+    if (a.isDirect != b.isDirect) return a.isDirect ? -1 : 1;
+    final q = qualityRank(a.quality).compareTo(qualityRank(b.quality));
+    if (q != 0) return q;
+    return a.label.compareTo(b.label);
+  });
+  return out;
+}
+
+/// Episode total for the selector (part 20). Site-aware: the old
+/// generic spec regex read quality numbers as episodes (rtally
+/// "dlq:1080:" -> 1080 episodes on 7,674 movie rows, and any series
+/// merged with such a row showed an Episodes (1080) selector), and
+/// cinedoze meta[6] is the pack link count, not the last episode
+/// (690 tv rows undercounted, e.g. eps 20-47 with meta[6]=28).
+
+/// Exact episode set proven by the catalogue spec, or null when the
+/// spec carries no per-episode proof (part 20). Constructed episode
+/// URLs are only offered for episodes in this set: before, Anix /
+/// AnimeSuge / Aniwatch / AnimeDekho / AnimeLok URLs were built for
+/// ANY episode number, so Ep 50 on a 12-episode row showed a dead
+/// source. Old index.html ncAnimeEps/ncDekhoEps/ncLokProof did the
+/// same gating; this ports it.
+Set<int>? specEpisodeSet(ShowSource s, {int season = 0}) {
+  // [season] is the card's season: an all-season pack source
+  // (season 0, meta range) must answer for the season being opened,
+  // not default to Season 1 and lose its Season 4/5 spec entries.
+  final effSeason = season > 0 ? season : s.season;
+  if (s.type == 'movie' || s.spec.isEmpty) return null;
+  final out = <int>{};
+  void addEp(int e) {
+    // A junk spec number (9999) built a 9999-chip episode selector;
+    // 2000 is the cap every other episode path already uses.
+    if (e >= 1 && e <= 2000) out.add(e);
+  }
+
+  void range(int a, int b) {
+    if (a < 1 || b < a || b - a > 2000) return;
+    for (var e = a; e <= b; e++) {
+      addEp(e);
+    }
+  }
+
+  if (s.site == 'deeptoplay') {
+    final m = RegExp(r'^eps:(\d{1,4})$').firstMatch(s.spec);
+    if (m != null) range(1, (int.tryParse(m.group(1)!) ?? 0));
+  } else if (s.site == 'kaidrama' ||
+      s.site == 'toonworld' ||
+      s.site == 'cinedoze') {
+    for (final part in s.spec.split(';')) {
+      final n = int.tryParse(part.split(':').first) ?? 0;
+      addEp(n);
+    }
+  } else if (s.site == 'rtally') {
+    for (final part in s.spec.split(';')) {
+      final star = part.indexOf('*:');
+      if (star > 0) {
+        // Positions are episode numbers: an empty id is a missing
+        // episode, not a shift of every later episode down by one
+        // (specOptions indexes ids[ep-1] the same way).
+        final ids = part.substring(star + 2).split(',');
+        for (var i = 0; i < ids.length; i++) {
+          if (ids[i].isNotEmpty) addEp(i + 1);
+        }
+      }
+    }
+  } else if (s.site == 'animedekho') {
+    final sn = effSeason > 0 ? effSeason : 1;
+    for (final part in s.spec.split(';')) {
+      var m = RegExp(r'^(\d+):(\d+):(/.*)$').firstMatch(part);
+      if (m != null) {
+        if ((int.tryParse(m.group(1)!) ?? 0) == sn) {
+          addEp(int.tryParse(m.group(2)!) ?? 0);
+        }
+        continue;
+      }
+      m = RegExp(r'^(\d+):(\d+)(?:-(\d+))?$').firstMatch(part);
+      if (m != null && (int.tryParse(m.group(1)!) ?? 0) == sn) {
+        range((int.tryParse(m.group(2)!) ?? 0),
+            (int.tryParse(m.group(3) ?? m.group(2)!) ?? 0));
+      }
+    }
+  } else if (s.site == 'animelok') {
+    // "P1;1:1@a=hi+en!" = proof for exactly S1E1 (465 rows); "W"
+    // (8,371 rows) is watch-page proof with no episode number.
+    if (s.spec.startsWith('P1;')) {
+      final sn = effSeason > 0 ? effSeason : 1;
+      for (final part in s.spec.substring(3).split(';')) {
+        final m = RegExp(r'^(\d+):(\d+)@').firstMatch(part);
+        if (m != null && (int.tryParse(m.group(1)!) ?? 0) == sn) {
+          addEp(int.tryParse(m.group(2)!) ?? 0);
+        }
+      }
+    }
+  } else if (s.site == 'anix' ||
+      s.site == 'aniwatch' ||
+      s.site == 'animesuge') {
+    for (final part in s.spec.split(';')) {
+      var m = RegExp(r'^(\d+):(/.*)$').firstMatch(part);
+      if (m != null) {
+        addEp(int.tryParse(m.group(1)!) ?? 0);
+        continue;
+      }
+      m = RegExp(r'^(\d+)(?:-(\d+))?[bsduv]$').firstMatch(part);
+      if (m != null) {
+        range((int.tryParse(m.group(1)!) ?? 0),
+            (int.tryParse(m.group(2) ?? m.group(1)!) ?? 0));
+      }
+    }
+  }
+  return out.isEmpty ? null : out;
+}
+
+int episodeCount(ShowSource s, {int season = 0}) {
+  if (s.type == 'movie') return 0;
+  final parts = s.meta.split('|');
+  int metaAt(int i) =>
+      parts.length > i ? int.tryParse(parts[i]) ?? 0 : 0;
+  // Declared total: KatDrama meta[3] (old katCard eps:+t[3]);
+  // anime/toonworld/rtally meta[6] (verified: rtally star counts
+  // match meta[6] on 1,974/1,974 rows). Cinedoze meta[6] is NOT
+  // (pack count), so it is excluded here. Kaidrama meta[3] is not
+  // a reliable total either (327 rows match its spec max, others
+  // say 1-2 for a 12-16 episode spec), so it is not used.
+  var declared = 0;
+  if (s.site == 'katdrama') {
+    declared = metaAt(3);
+  } else if (s.site != 'cinedoze') {
+    declared = metaAt(6);
+  }
+  if (declared > 2000) declared = 2000;
+  // Exact per-episode spec set (kaidrama/toonworld/cinedoze
+  // "ep:quality:...", rtally star ids, anime ranges/paths, AnimeDekho
+  // season ranges, AnimeLok P1 proof, Deepto live total_episodes).
+  // The selector total is the LARGER of exact proof and declared
+  // total: AnimeLok "P1;1:1@" proves only Ep 1 exists, and taking
+  // it as the total hid the selector on 139 rows whose meta[6]
+  // says 8-26 episodes. Exact-gating of constructed URLs is
+  // specOptions' job, not the selector's.
+  final exact = specEpisodeSet(s, season: season);
+  var best = declared;
+  if (exact != null) {
+    for (final e in exact) {
+      if (e > best) best = e;
+    }
+  }
+  if (best > 0) return best;
+  // Anime range spec like "1-12s" / "2u;4-12u" / animedekho "1:1-12".
+  best = 0;
+  for (final m in RegExp(r'(\d{1,4})-(\d{1,4})[a-z]').allMatches(s.spec)) {
+    final v = int.tryParse(m.group(2) ?? '') ?? 0;
+    if (v > best) best = v;
+  }
+  if (s.site == 'animedekho') {
+    for (final m in RegExp(r':(\d{1,4})-(\d{1,4})').allMatches(s.spec)) {
+      final v = int.tryParse(m.group(2) ?? '') ?? 0;
+      if (v > best) best = v;
+    }
+  }
+  return best > 2000 ? 2000 : best;
+}
+
+/// Options already proven by the catalogue spec; no network needed.
+List<StreamOption> specOptions(ShowSource s,
+    {int episode = 1, int season = 0}) {
+  final effSeason = season > 0 ? season : s.season;
+  final out = <StreamOption>[];
+  final ep = episode < 1 ? 1 : episode;
+  void add(String label, String url,
+      {int quality = 0, String server = '', bool download = false,
+      int epNo = 0}) {
+    // 'httpjunk...' passed the old startsWith('http') check and
+    // reached the player as a dead server (adult lane fixed this
+    // in round12; Show spec options had the same hole). Trim first:
+    // a leading-space URL was dropped before the scheme check.
+    final trimmed = url.trim();
+    final lower = trimmed.toLowerCase();
+    if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+      return;
+    }
+    final cleanUrl = Uri.encodeFull(trimmed);
+    if ((Uri.tryParse(cleanUrl)?.host ?? '').isEmpty) return;
+    if (out.any((o) => o.url == cleanUrl)) return;
+    out.add(StreamOption(
+        label: label,
+        url: cleanUrl,
+        quality: quality,
+        server: server.isEmpty ? s.siteName : server,
+        referer: s.pageUrl,
+        isDownload: download,
+        episode: epNo,
+        season: effSeason));
+  }
+
+  if (s.site == 'katdrama') {
+    for (final part in s.spec.split(';')) {
+      final eq = part.indexOf('=');
+      if (eq < 0) continue;
+      final head = part.substring(0, eq);
+      final m = RegExp(r'^(?:s(\d{1,2}):)?(\d{3,4})$', caseSensitive: false)
+          .firstMatch(head);
+      if (m == null) continue;
+      final sn = int.tryParse(m.group(1) ?? '') ?? 0;
+      if (sn > 0 && effSeason > 0 && sn != effSeason) continue;
+      final q = int.tryParse(m.group(2) ?? '') ?? 0;
+      final url = part.substring(eq + 1);
+      // Old katSpec dropped /pack/ landing URLs (not a file link);
+      // harness: 0 of 1,214 current spec URLs match, guard stays.
+      if (RegExp(r'/packs?/').hasMatch(url)) continue;
+      // KatDrama spec is a quality pack link (kdlinks), NOT a per-episode
+      // stream: label it as a pack, never as Ep N (parts 16/20). Season
+      // packs keep their season in the label (12 rows) so two 720p
+      // packs for different seasons are not identical rows.
+      add('${sn > 0 ? 'S$sn ' : ''}${q}p pack · KatDrama', url,
+          quality: q, download: true);
+    }
+    return sortOptions(out);
+  }
+  if (s.site == 'kaidrama') {
+    for (final part in s.spec.split(';')) {
+      final c = part.indexOf(':');
+      if (c < 0) continue;
+      final n = int.tryParse(part.substring(0, c)) ?? 0;
+      if (s.type != 'movie' && n != ep) continue;
+      // Movie rows use ep 0 in spec (132 rows): never label "Ep 0".
+      add(s.type == 'movie' || n == 0 ? 'Kaidrama' : 'Kaidrama · Ep $n',
+          part.substring(c + 1),
+          epNo: n);
+    }
+    return sortOptions(out);
+  }
+  if (s.site == 'toonworld') {
+    for (final part in s.spec.split(';')) {
+      final f = part.split(':');
+      if (f.length < 4) continue;
+      final n = int.tryParse(f[0]) ?? 0;
+      final q = int.tryParse(f[1]) ?? 0;
+      if (s.type != 'movie' && n != ep) continue;
+      add('${q}p · ToonWorld', f.sublist(3).join(':'),
+          quality: q, download: true, epNo: n);
+    }
+    return sortOptions(out);
+  }
+  if (s.site == 'cinedoze') {
+    for (final part in s.spec.split(';')) {
+      final f = part.split(':');
+      if (f.length < 4) continue;
+      final n = int.tryParse(f[0]) ?? 0;
+      final q = int.tryParse(f[1]) ?? 0;
+      if (s.type != 'movie' && n != 0 && n != ep) continue;
+      if (!RegExp(r'^[A-Za-z0-9]+$').hasMatch(f[3])) continue;
+      // Ep 0 on a series row is a whole-season pack (494 cinedoze tv
+      // rows; Ullu/ALTT packs land here too): label it a pack, never
+      // as the selected episode's own link.
+      final pack = s.type != 'movie' && n == 0;
+      add(
+          '${q == 2160 ? '4K ' : ''}${q}p${pack ? ' pack' : ''} · Cinedoze',
+          'https://cinedoze.me/links/${f[3]}/',
+          quality: q, download: true, epNo: n);
+    }
+    return sortOptions(out);
+  }
+  if (s.site == 'rtally') {
+    for (final part in s.spec.split(';')) {
+      if (part.isEmpty) continue;
+      if (part.startsWith('dlq:')) {
+        final f = part.split(':');
+        if (f.length < 3) continue;
+        final q = int.tryParse(f[1]) ?? 0;
+        add('${q}p Download · Rtally', f.sublist(2).join(':'),
+            quality: q, download: true);
+        continue;
+      }
+      if (part.startsWith('dl:')) {
+        final url = part.substring(3);
+        final stream = RegExp(r'^https?://[^/]+/(e|v|embed)/',
+                caseSensitive: false)
+            .hasMatch(url);
+        add(stream ? 'Stream · Rtally' : 'Download · Rtally', url,
+            download: !stream);
+        continue;
+      }
+      final star = part.length > 2 && part[2] == '*';
+      final code = part.length >= 2 ? part.substring(0, 2) : '';
+      final host = _embedHosts[code];
+      if (host == null) continue;
+      var id = part.substring(star ? 4 : 3);
+      if (star) {
+        final ids = id.split(',');
+        if (ep > ids.length) continue;
+        id = ids[ep - 1];
+      }
+      if (id.isEmpty) continue;
+      add('${host[1]} · Rtally', '${host[0]}$id${code == 'vm' ? '.html' : ''}',
+          server: host[1], epNo: star ? ep : 0);
+    }
+    return sortOptions(out);
+  }
+  if (animeSites.contains(s.site)) {
+    final page = s.pageUrl.replaceAll(RegExp(r'/$'), '');
+    // Exact-episode gate (part 20): a constructed episode URL is only
+    // offered when the catalogue spec proves that episode exists on
+    // this site. Spec-empty rows (anix 25 / aniwatch 16 / animesuge 8
+    // tv, all hasVideo=0) offer nothing here; resolve falls back to
+    // the title page / next source instead of a dead Ep N link.
+    final exact = specEpisodeSet(s, season: effSeason);
+    if (s.type != 'movie' && exact != null && !exact.contains(ep)) {
+      return out;
+    }
+    if (s.site == 'animedekho') {
+      if (s.type == 'movie') {
+        if (s.spec == 'M' || s.hasVideo) add('AnimeDekho', '$page?watch=1');
+      } else if (exact != null) {
+        // Exact path entry "season:ep:/path" wins over construction.
+        final sn = effSeason > 0 ? effSeason : 1;
+        String? exactPath;
+        for (final part in s.spec.split(';')) {
+          final m = RegExp(r'^(\d+):(\d+):(/.*)$').firstMatch(part);
+          if (m != null &&
+              (int.tryParse(m.group(1)!) ?? 0) == sn &&
+              (int.tryParse(m.group(2)!) ?? 0) == ep) {
+            exactPath = m.group(3);
+          }
+        }
+        final slug = page.split('/').last;
+        add('AnimeDekho · Ep $ep',
+            exactPath != null
+                ? '${s.origin}$exactPath'
+                : '${s.origin}/episode/$slug-${sn}x$ep/',
+            epNo: ep);
+      }
+    } else if (s.site == 'animelok') {
+      if (s.type == 'movie') {
+        if (s.hasVideo) {
+          add('AnimeLok', page.replaceFirst('/anime/', '/watch/'));
+        }
+      } else if (exact != null) {
+        add('AnimeLok · Ep $ep', page.replaceFirst('/anime/', '/watch/'),
+            epNo: ep);
+      } else if (ep == 1 && s.spec == 'W' && s.hasVideo) {
+        // "W" proves a watch page, not an episode number: only the
+        // default Ep 1 entry is offered; Ep 2+ must come from the
+        // live page or another source, never a guessed same URL
+        // labelled as that episode.
+        add('AnimeLok · Ep 1', page.replaceFirst('/anime/', '/watch/'),
+            epNo: 1);
+      }
+    } else if (s.site == 'aniwatch') {
+      if (exact != null) {
+        String? exactPath;
+        var letter = 's';
+        for (final part in s.spec.split(';')) {
+          final pm = RegExp(r'^(\d+):(/.*)$').firstMatch(part);
+          if (pm != null && (int.tryParse(pm.group(1)!) ?? 0) == ep) {
+            exactPath = pm.group(2);
+          }
+          final rm = RegExp(r'^(\d+)(?:-(\d+))?([bsduv])$').firstMatch(part);
+          if (rm != null &&
+              ep >= (int.tryParse(rm.group(1)!) ?? 0) &&
+              ep <= (int.tryParse(rm.group(2) ?? rm.group(1)!) ?? 0)) {
+            letter = rm.group(3)!;
+          }
+        }
+        final slug = page.split('/').last;
+        // Old pattern: subbed/sub/dubbed/dub by spec letter.
+        final suffix = {
+          's': 'english-subbed',
+          'u': 'english-sub',
+          'd': 'english-dubbed',
+          'v': 'english-dub',
+          'b': 'english-subbed',
+        }[letter];
+        add('Aniwatch · Ep $ep',
+            exactPath != null
+                ? '${s.origin}$exactPath'
+                : '${s.origin}/$slug-episode-$ep-$suffix/',
+            epNo: ep);
+      }
+    } else {
+      // Anix / AnimeSuge episode pages, exact-gated as above.
+      if (s.type == 'movie') {
+        if (s.hasVideo) add(s.siteName, page);
+      } else if (exact != null) {
+        add('${s.siteName} · Ep $ep', '$page/ep-$ep', epNo: ep);
+      }
+    }
+    return sortOptions(out);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Live title-page fetching + stream extraction (Show website-fetching)
+// ---------------------------------------------------------------------------
+
+const String _ua =
+    'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
+
+/// One fetch attempt's outcome. [error] is a short machine kind the UI
+/// turns into an honest note (timeout / blocked / notFound / httpNNN /
+/// network / tooLarge / challenge) instead of a silent empty list.
+class FetchOutcome {
+  const FetchOutcome(this.text, this.error, this.status);
+  final String? text;
+  final String error;
+  final int status;
+  bool get ok => text != null;
+}
+
+final RegExp _challengeRe = RegExp(
+    r'just a moment|attention required|performing security verification|verify you are human|verifying you are human|verify you are not a robot|human verification|checking (?:your )?browser|cf-challenge|cf_chl|__cf_chl|challenges\.cloudflare\.com|cf-mitigated|enable javascript and cookies to continue',
+    caseSensitive: false);
+
+/// Bounded fetch: at most 2 attempts (one retry, transient failures
+/// only — timeout/socket/5xx), 8s connect + 15s whole-attempt cap,
+/// 6MB body cap so a hostile/huge page cannot hang or OOM the detail
+/// screen. 401/403/404/410 and Cloudflare challenges are NOT retried
+/// (retrying a block only burns time); the caller falls back to the
+/// site search pattern or the next source and says why.
+Future<FetchOutcome> fetchTextDetailed(String url,
+    {String referer = '', int attempts = 2}) async {
+  var last = const FetchOutcome(null, 'network', 0);
+  final tries = attempts.clamp(1, 3);
+  for (var attempt = 0; attempt < tries; attempt++) {
+    if (attempt > 0) {
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+    }
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final uri = Uri.parse(url);
+      if (uri.scheme != 'http' && uri.scheme != 'https') {
+        return const FetchOutcome(null, 'badUrl', 0);
+      }
+      final req = await client.getUrl(uri)
+          .timeout(const Duration(seconds: 8));
+      req.headers.set(HttpHeaders.userAgentHeader, _ua);
+      req.headers.set(HttpHeaders.acceptHeader,
+          'text/html,application/xhtml+xml,application/json');
+      if (referer.isNotEmpty) {
+        req.headers.set(HttpHeaders.refererHeader, referer);
+      }
+      final res = await req.close().timeout(const Duration(seconds: 10));
+      final status = res.statusCode;
+      if (status == 404 || status == 410) {
+        await res.drain<void>().timeout(const Duration(seconds: 3),
+            onTimeout: () {});
+        return FetchOutcome(null, 'notFound', status);
+      }
+      if (status == 401 || status == 403) {
+        await res.drain<void>().timeout(const Duration(seconds: 3),
+            onTimeout: () {});
+        return FetchOutcome(null, 'blocked', status);
+      }
+      if (status < 200 || status >= 400) {
+        await res.drain<void>().timeout(const Duration(seconds: 3),
+            onTimeout: () {});
+        last = FetchOutcome(null, 'http$status', status);
+        if (status >= 500) continue; // transient: one bounded retry
+        return last;
+      }
+      final buf = StringBuffer();
+      final bodyWatch = Stopwatch()..start();
+      var bytes = 0;
+      var tooLarge = false;
+      // Idle timeout alone let a slow-drip body run forever under the
+      // byte cap; the whole body must land inside 15 s.
+      await for (final chunk in res
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .timeout(const Duration(seconds: 12))) {
+        if (bodyWatch.elapsed > const Duration(seconds: 15)) {
+          throw TimeoutException('body deadline');
+        }
+        bytes += chunk.length;
+        if (bytes > 6 * 1024 * 1024) {
+          tooLarge = true;
+          break;
+        }
+        buf.write(chunk);
+      }
+      if (tooLarge) return FetchOutcome(null, 'tooLarge', status);
+      final text = buf.toString();
+      // A 200 Cloudflare challenge page is not a title page: treating
+      // it as one produced empty/garbage servers with no explanation.
+      if (_challengeRe.hasMatch(
+          text.length > 20000 ? text.substring(0, 20000) : text)) {
+        return FetchOutcome(null, 'challenge', status);
+      }
+      return FetchOutcome(text, '', status);
+    } on TimeoutException {
+      last = const FetchOutcome(null, 'timeout', 0);
+    } on SocketException {
+      last = const FetchOutcome(null, 'network', 0);
+    } catch (e) {
+      debugPrint('fetchText $url failed: $e');
+      last = const FetchOutcome(null, 'network', 0);
+    } finally {
+      client.close(force: true);
+    }
+  }
+  return last;
+}
+
+Future<String?> fetchText(String url, {String referer = ''}) async =>
+    (await fetchTextDetailed(url, referer: referer)).text;
+
+/// Short honest Bangla note for a fetch error kind.
+String fetchErrorNote(String error, String siteName) {
+  switch (error) {
+    case 'timeout':
+      return '$siteName সাড়া দিচ্ছে না (timeout)।';
+    case 'blocked':
+    case 'challenge':
+      return '$siteName block/verify চাইছে, সরাসরি server পাওয়া যায়নি।';
+    case 'notFound':
+      return '$siteName-এ এই page আর নেই (404)।';
+    case 'tooLarge':
+      return '$siteName page অনেক বড়, পড়া যায়নি।';
+    case '':
+      return '';
+    default:
+      return '$siteName থেকে server পাওয়া যায়নি ($error)।';
+  }
+}
+
+int _qualityIn(String s) {
+  final m = RegExp(r'\b(2160|1440|1080|720|480|360|240)p?\b').firstMatch(s);
+  return m == null ? 0 : int.tryParse(m.group(1)!) ?? 0;
+}
+
+/// Extracts direct streams, embeds and download links from a title page.
+/// Landing HTML itself is never returned as a stream (Rtally rule).
+/// For series, links that name a different episode are dropped and links
+/// naming [episode] are labelled Ep N (part 20 exact episode links);
+/// unnumbered streams stay as generic servers.
+List<StreamOption> extractOptions(String html, ShowSource s,
+    {int episode = 1, int season = 0}) {
+  final effSeason = season > 0 ? season : s.season;
+  // Embedded-JSON pages (Deepto Play) escape slashes/quotes; unescape
+  // first or manifest URLs are cut at the first backslash.
+  final text = html
+      .replaceAll(r'\/', '/')
+      .replaceAll(r'\"', '"')
+      .replaceAll('&amp;', '&');
+  final out = <StreamOption>[];
+  // 'ep12'/'episode 12' count, and 'e-12' with a separator; a bare
+  // 'e123' inside a URL path is a file id, not an episode marker --
+  // matching it dropped valid streams for every other episode.
+  // SxxExx included: "s01e05" has no word boundary before the e, so
+  // the ep/e- patterns alone let other episodes' links through.
+  // Range packs ("s01e01-02", "Ep 1-8", Ullu/ALTT style) cover every
+  // episode inside the range and are labelled as a range, not Ep 1.
+  final epRangeRe = RegExp(
+      r'\b(?:s(\d{1,2})e(\d{1,4})|ep(?:isode)?[\s._-]?(\d{1,4}))\s*[-–]\s*(?:e)?(\d{1,4})\b',
+      caseSensitive: false);
+  final epRe = RegExp(
+      r'\b(?:s(\d{1,2})e(\d{1,4})|ep(?:isode)?[\s._-]?(\d{1,4})|e[\s._-](\d{1,4}))\b',
+      caseSensitive: false);
+  // Non-video iframes/embeds that used to show as dead "servers".
+  final junkHostRe = RegExp(
+      r'(google\.com/recaptcha|recaptcha|facebook\.com|twitter\.com|x\.com/widgets|disqus\.com|googletagmanager|google-analytics|doubleclick|adsystem|youtube\.com/embed|youtu\.be|vimeo\.com/video)',
+      caseSensitive: false);
+  final trailerRe =
+      RegExp(r'trailer|teaser|preview|promo', caseSensitive: false);
+  void add(String label, String url,
+      {bool download = false, String server = ''}) {
+    var u = url.trim().replaceAll(RegExp(r'[),.;]+$'), '');
+    if (u.startsWith('//')) u = 'https:$u';
+    if (u.startsWith('/')) u = '${s.origin}$u';
+    if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(u)) {
+      // Bare relative href ("links/abc", "ep-2"): resolve against the
+      // title page instead of dropping a real server link.
+      // 'httpjunk://x' is not relative and not http: it used to pass
+      // the startsWith('http') check as a dead server row.
+      if (RegExp(r'^[a-z][a-z0-9+.-]*:', caseSensitive: false).hasMatch(u)) {
+        return;
+      }
+      final base = Uri.tryParse(s.pageUrl);
+      if (base == null || u.startsWith('#')) return;
+      u = base.resolve(u).toString();
+    }
+    final parsed = Uri.tryParse(u);
+    if (parsed == null ||
+        (parsed.scheme != 'http' && parsed.scheme != 'https') ||
+        parsed.host.isEmpty) {
+      return;
+    }
+    u = parsed.toString();
+    if (u == s.pageUrl) return;
+    if (junkHostRe.hasMatch(u)) return;
+    if (!download && trailerRe.hasMatch(u)) return;
+    if (out.any((o) => o.url == u)) return;
+    if (out.length >= 40) return;
+    var epNo = 0;
+    var rangeLabel = '';
+    if (s.type != 'movie') {
+      final hay = '$label $u';
+      // Every episode marker must agree, not only the first: a label
+      // "Episode 5" over an s01e06 URL is Ep 6's link, and checking
+      // the first match alone let it play as Ep 5.
+      var sawMarker = false;
+      final rangeSpans = <(int, int)>[];
+      for (final rm in epRangeRe.allMatches(hay)) {
+        final snNo = int.tryParse(rm.group(1) ?? '') ?? 0;
+        final from =
+            int.tryParse(rm.group(2) ?? rm.group(3) ?? '') ?? 0;
+        final to = int.tryParse(rm.group(4) ?? '') ?? 0;
+        // "S01E01-1080p" is Ep 1 at 1080p, not an Ep 1-1080 pack.
+        const qualities = {240, 360, 480, 720, 1080, 1440, 2160};
+        if (from <= 0 ||
+            to < from ||
+            to - from > 500 ||
+            (qualities.contains(to) && to - from > 100)) {
+          continue;
+        }
+        sawMarker = true;
+        rangeSpans.add((rm.start, rm.end));
+        if (snNo > 0 && effSeason > 0 && snNo != effSeason) return;
+        if (episode < from || episode > to) return;
+        epNo = episode;
+        rangeLabel = 'Ep $from-$to pack';
+      }
+      {
+        // Single markers outside a valid range must also agree:
+        // "Ep 1-8 pack" label over an ep9 URL is not Ep 5's link.
+        // Range spans are blanked first so their own "ep1" start
+        // does not reject every other episode in the pack.
+        var rest = hay;
+        for (final span in rangeSpans.reversed) {
+          rest = rest.replaceRange(
+              span.$1, span.$2, ' ' * (span.$2 - span.$1));
+        }
+        for (final m in epRe.allMatches(rest)) {
+          final snNo = int.tryParse(m.group(1) ?? '') ?? 0;
+          final n =
+              int.tryParse(m.group(2) ?? m.group(3) ?? m.group(4) ?? '') ??
+                  0;
+          if (snNo > 0 && effSeason > 0 && snNo != effSeason) {
+            return; // other season's link
+          }
+          if (n > 0 && n != episode) return; // other episode's link
+          if (n > 0 && !sawMarker) epNo = n;
+        }
+      }
+    }
+    out.add(StreamOption(
+        label: rangeLabel.isNotEmpty
+            ? '$label · $rangeLabel'
+            : (epNo > 0 ? '$label · Ep $epNo' : label),
+        url: u,
+        quality: _qualityIn('$label $u'),
+        server: server.isEmpty ? s.siteName : server,
+        referer: s.pageUrl,
+        isDownload: download,
+        episode: epNo,
+        season: effSeason));
+  }
+
+  // Deepto Play manifest mapping (old dpDlGroups): a route_uri and its
+  // nearby m3u8 belong together; the episode route decides which
+  // manifest is Ep N, a series/film route is the complete title.
+  if (s.site == 'deeptoplay') {
+    final routeRe = RegExp(r'"route_uri":"([^"]+)"');
+    final manifestRe = RegExp(
+        r'"(?:url|manifest_url|manifest|stream_url)":"(https?://[^"]*?\.m3u8(?:\?[^"]*)?)"');
+    final routes = routeRe.allMatches(text).toList();
+    // Embedded JSON also carries related/recommended titles: their
+    // route+manifest pairs used to be offered as THIS title's stream.
+    // Only this title's own route (exact page path, its episode
+    // sub-routes, or — on a search page — a slug matching the title)
+    // may contribute a manifest.
+    final ownPath = Uri.tryParse(s.pageUrl)?.path ?? '';
+    // On a search page the last path segment is 'search' itself: a
+    // related title slugged 'search' must not count as this title.
+    final ownSlug = ownPath.startsWith('/search') ||
+            ownPath.split('/').where((x) => x.isNotEmpty).isEmpty
+        ? ''
+        : ownPath.split('/').where((x) => x.isNotEmpty).last;
+    // "Bokulpur Season 3" routes as /series/bokulpur: season is a
+    // card dimension, not part of the route slug.
+    final titleSlug = showNorm(s.title)
+        .replaceAll(' ', '-')
+        .replaceAll(RegExp(r'-(season-\d{1,2}|s\d{1,2})$'), '');
+    bool ownRoute(String route) {
+      final path = route.split('?').first.split('#').first;
+      if (ownPath.isNotEmpty &&
+          !ownPath.startsWith('/search') &&
+          (path == ownPath || path == '$ownPath/')) {
+        return true;
+      }
+      final slug = path.split('/').where((x) => x.isNotEmpty).isEmpty
+          ? ''
+          : path.split('/').where((x) => x.isNotEmpty).last;
+      // A route that explicitly names another season is that
+      // season's stream, however close the slug.
+      final routeSeason = RegExp(r'-(?:season-(\d{1,2})|s(\d{1,2}))$')
+          .firstMatch(slug.replaceAll(RegExp(r'-episode-\d+$'), ''));
+      if (routeSeason != null && effSeason > 0) {
+        final rs =
+            int.tryParse(routeSeason.group(1) ?? routeSeason.group(2) ?? '') ??
+                0;
+        if (rs > 0 && rs != effSeason) return false;
+      }
+      final epSlug = slug
+          .replaceAll(RegExp(r'-episode-\d+$'), '')
+          .replaceAll(RegExp(r'-(season-\d{1,2}|s\d{1,2})$'), '');
+      return epSlug.isNotEmpty &&
+          (epSlug == ownSlug || epSlug == titleSlug);
+    }
+
+    for (var i = 0; i < routes.length; i++) {
+      final route = routes[i].group(1)!;
+      if (route.contains('/clips/')) continue;
+      if (!ownRoute(route)) continue;
+      final end = i + 1 < routes.length
+          ? routes[i + 1].start
+          : (routes[i].end + 1200 < text.length
+              ? routes[i].end + 1200
+              : text.length);
+      final window = text.substring(routes[i].end, end);
+      final mm = manifestRe.firstMatch(window);
+      if (mm == null) continue;
+      final epM = RegExp(r'-episode-(\d+)/?(?:\?[^\"]*)?$')
+          .firstMatch(route);
+      if (s.type != 'movie' && epM != null) {
+        final n = int.tryParse(epM.group(1)!) ?? -1;
+        if (n != episode) continue;
+        add('Deepto Play stream', mm.group(1)!);
+      } else if (s.type == 'movie' ||
+          !route.contains('/episode/')) {
+        add('Deepto Play stream', mm.group(1)!);
+      }
+    }
+    if (out.isNotEmpty) return sortOptions(out);
+    // Route/manifest shape was present but no own manifest (VIP /
+    // login wall): generic extraction below would offer a related
+    // title's m3u8 as this title's stream. Only a page with no
+    // route_uri at all falls through to generic extraction.
+    if (routes.isNotEmpty) return out;
+  }
+
+  for (final m in RegExp(r'''https?://[^\s"'<>\\]+\.(?:m3u8|mp4|mkv)(?:\?[^\s"'<>\\]*)?''',
+          caseSensitive: false)
+      .allMatches(text)) {
+    add('${s.siteName} stream', m.group(0)!);
+  }
+  for (final m in RegExp(
+          r'''<iframe[^>]+src=["']([^"']+)["']''',
+          caseSensitive: false)
+      .allMatches(text)) {
+    add('${s.siteName} server', m.group(1)!);
+  }
+  for (final m in RegExp(
+          r'''https?://[^\s"'<>\\]+/(?:e|v|embed|watch)/[A-Za-z0-9._~%/-]+''',
+          caseSensitive: false)
+      .allMatches(text)) {
+    add('${s.siteName} server', m.group(0)!);
+  }
+  // Download-section links (MoviBD rule: no Watch Online -> these;
+  // Cinedoze/Ullu/KatDrama quality links live behind /links/ anchors
+  // whose label is often just "1080p").
+  final dlHostRe = RegExp(
+      r'download|hubcloud|vcloud|filebee|gdtot|vikingfile|gdflix|filepress|kdlinks|drive\.google|mega\.nz|mediafire|pixeldrain|gofile|1fichier|rapidgator|nitroflare|uploady|usersdrive|indishare|/links/',
+      caseSensitive: false);
+  for (final m in RegExp(
+          r'''<a[^>]+href=["']([^"']+)["'][^>]*>(.*?)</a>''',
+          caseSensitive: false, dotAll: true)
+      .allMatches(text)) {
+    final href = m.group(1)!;
+    final label = m.group(2)!.replaceAll(RegExp(r'<[^>]+>'), ' ').trim();
+    final hay = '$href $label'.toLowerCase();
+    if (dlHostRe.hasMatch(hay)) {
+      final q = _qualityIn(hay);
+      add('${q > 0 ? '${q}p ' : ''}Download · ${s.siteName}', href,
+          download: true);
+    }
+  }
+  return sortOptions(out);
+}
+
+/// Episode total discoverable from a fetched page: Deepto
+/// total_episodes, else the highest Ep N named in links (Ullu/
+/// Cinedoze/KatDrama pages where the catalogue has no episode count,
+/// so no selector existed and only Ep 1 links could ever show).
+int discoveredEpisodeTotal(String html, ShowSource s, {int season = 0}) {
+  final effSeason = season > 0 ? season : s.season;
+  if (s.type == 'movie') return 0;
+  final text = html.replaceAll(r'\/', '/');
+  // Embedded JSON carries related titles too: the first
+  // total_episodes may be a neighbour's smaller count, truncating
+  // this title's selector. The largest plausible total wins; an
+  // episode the page has no link for still resolves honestly.
+  var declared = 0;
+  for (final total in RegExp(
+          r'"(?:total_episodes|totalEpisodes|episode_count)":\s*"?(\d{1,4})"?')
+      .allMatches(text)) {
+    final n = int.tryParse(total.group(1)!) ?? 0;
+    if (n > declared && n <= 2000) declared = n;
+  }
+  if (declared > 0) return declared;
+  var best = 0;
+  // A quality number is not an episode count ("ep-720" file names
+  // built a 720-episode selector on a short series).
+  const qualities = {240, 360, 480, 720, 1080, 1440, 2160};
+  for (final m in RegExp(
+          r'(?:s(\d{1,2})e(\d{1,4})|ep(?:isode)?[\s._-]?(\d{1,4})|-episode-(\d{1,4}))\b',
+          caseSensitive: false)
+      .allMatches(text)) {
+    // Another season's SxxExx markers must not inflate this
+    // season's selector (related-season links on the same page).
+    final snNo = int.tryParse(m.group(1) ?? '') ?? 0;
+    if (snNo > 0 && effSeason > 0 && snNo != effSeason) continue;
+    final n =
+        int.tryParse(m.group(2) ?? m.group(3) ?? m.group(4) ?? '') ?? 0;
+    if (n > best && n <= 2000 && !qualities.contains(n)) best = n;
+  }
+  return best;
+}
+
+/// Resolve outcome with an honest note (parts 14/16/20/27): the UI
+/// shows [note] when no stream was found or a fallback was used,
+/// instead of a silent empty server list. [episodeTotal] is the
+/// page-discovered total (0 = unknown) for the episode selector.
+class ResolveOutcome {
+  const ResolveOutcome(this.options, {this.note = '', this.episodeTotal = 0});
+  final List<StreamOption> options;
+  final String note;
+  final int episodeTotal;
+  bool get hasStream => options.any((o) => !o.isDownload);
+}
+
+/// Site search patterns from old index.html TB_SITES, used only when
+/// the catalogue title page is gone/blocked: fetch the search page,
+/// take the exact-title link, fetch that (bounded: 2 extra fetches).
+const Map<String, String> _siteSearchPath = {
+  'movielinkbd': '/search?q=',
+  'mlsbd': '/?s=',
+  'katdrama': '/?s=',
+  'kaidrama': '/?s=',
+  'kissasian': '/?s=',
+  'dramacool': '/search?q=',
+  'movibd': '/search?q=',
+  'moviekhhd': '/search?ft=0&vt=',
+  'rtally': '/?s=',
+  'cinedoze': '/?s=',
+  'toonworld': '/search/',
+  'anix': '/filter?keyword=',
+  'aniwatch': '/?s=',
+  'animesuge': '/filter?keyword=',
+  'animedekho': '/browse/?q=',
+  'animelok': '/search?q=',
+  'deeptoplay': '/search?q=',
+};
+
+/// Exact-title link from a site search page: anchor text clean-key
+/// must equal the title clean-key (season suffix tolerated), href
+/// must stay on the site origin. No fuzzy first-result guessing.
+String? exactTitleLink(String html, ShowSource s) {
+  final want = showCleanKey(s.title);
+  if (want.isEmpty) return null;
+  final text = html.replaceAll(r'\/', '/').replaceAll('&amp;', '&');
+  for (final m in RegExp(r'''<a[^>]+href=["']([^"']+)["'][^>]*>(.*?)</a>''',
+          caseSensitive: false, dotAll: true)
+      .allMatches(text)) {
+    var href = m.group(1)!.trim();
+    if (href.startsWith('//')) href = 'https:$href';
+    if (href.startsWith('/')) href = '${s.origin}$href';
+    if (!href.startsWith('http')) {
+      final base = Uri.tryParse(s.pageUrl);
+      if (base == null) continue;
+      href = base.resolve(href).toString();
+    }
+    final hrefUri = Uri.tryParse(href);
+    final originUri = Uri.tryParse(s.origin);
+    if (hrefUri == null ||
+        originUri == null ||
+        hrefUri.host != originUri.host) {
+      continue;
+    }
+    if (href == s.pageUrl) continue;
+    final label = m
+        .group(2)!
+        .replaceAll(RegExp(r'<[^>]+>'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (label.isEmpty) continue;
+    // Clean-key strips season and year, so "X Season 1" / "Dune
+    // (1984)" matched a Season 2 / 2021 card and its unnumbered
+    // stream played the wrong season/remake. Explicit season or
+    // year in the label must agree when the card knows its own.
+    final labelSeason = seasonOfTitle(label);
+    if (labelSeason > 0 && s.season > 0 && labelSeason != s.season) {
+      continue;
+    }
+    // Last year in the label, and never when the year IS the
+    // title ("1917" the film, released 2019).
+    final labelYears =
+        RegExp(r'\b(19|20)\d{2}\b').allMatches(label).toList();
+    final labelYear = labelYears.isEmpty ? null : labelYears.last.group(0);
+    final wantYear = int.tryParse(s.year) ?? 0;
+    if (labelYear != null &&
+        !want.split(' ').contains(labelYear) &&
+        wantYear > 0 &&
+        (int.parse(labelYear) - wantYear).abs() > 1) {
+      continue;
+    }
+    if (showCleanKey(label) == want) return href;
+    // Deepto episode/series routes carry the slug, not anchor text.
+    if (s.site == 'deeptoplay' &&
+        RegExp(r'/(series|films|movies|tv-shows)/').hasMatch(href)) {
+      final slug = href.split('/').where((x) => x.isNotEmpty).last;
+      if (showCleanKey(slug.replaceAll('-', ' ')) == want) return href;
+    }
+  }
+  return null;
+}
+
+/// Title-page cache (10 min, 20 pages): switching episodes must not
+/// refetch the same page every tap (Ullu/KatDrama episode picking).
+final Map<String, (DateTime, String)> _pageCache = {};
+
+Future<FetchOutcome> _fetchPage(String url, String referer,
+    {int attempts = 2}) async {
+  final hit = _pageCache[url];
+  if (hit != null &&
+      DateTime.now().difference(hit.$1) < const Duration(minutes: 10)) {
+    return FetchOutcome(hit.$2, '', 200);
+  }
+  final out = await fetchTextDetailed(url, referer: referer, attempts: attempts);
+  if (out.ok) {
+    // Bound by count AND total chars: 20 pages x 6MB was ~120MB held.
+    var total = _pageCache.values.fold<int>(0, (a, e) => a + e.$2.length);
+    while (_pageCache.isNotEmpty &&
+        (_pageCache.length >= 12 || total + out.text!.length > 8000000)) {
+      total -= _pageCache.remove(_pageCache.keys.first)!.$2.length;
+    }
+    _pageCache[url] = (DateTime.now(), out.text!);
+  }
+  return out;
+}
+
+/// Resolves one source to playable options: catalogue spec first, then
+/// a real fetch of its title page, then (only on failure/empty) the
+/// old site search pattern for an exact-title page. MoviBD prefers
+/// download-section links. No dead source is invented: every option
+/// is a catalogue spec link or a link extracted from a fetched page.
+Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
+    {int episode = 1, int season = 0, bool allowSearchFallback = true}) async {
+  final effSeason = season > 0 ? season : s.season;
+  final spec = specOptions(s, episode: episode, season: effSeason);
+  final hasStream = spec.any((o) => !o.isDownload);
+  if (hasStream && s.site != 'movibd') {
+    return ResolveOutcome(spec,
+        episodeTotal: episodeCount(s, season: effSeason));
+  }
+  // Exact-spec gate: the catalogue proves which episodes this site
+  // has; asking for one it does not have must not fetch the page and
+  // surface an unnumbered (wrong-episode) stream.
+  final exact = specEpisodeSet(s, season: effSeason);
+  if (s.type != 'movie' &&
+      exact != null &&
+      !exact.contains(episode) &&
+      spec.isEmpty) {
+    return ResolveOutcome(const [],
+        note: 'Ep $episode ${s.siteName}-এ catalogue অনুযায়ী নেই।',
+        episodeTotal: episodeCount(s, season: effSeason));
+  }
+  var pageUrl = s.pageUrl;
+  var outcome = await _fetchPage(pageUrl, '${s.origin}/');
+  var usedSearchFallback = false;
+  List<StreamOption> found = const [];
+  var discovered = 0;
+  if (outcome.ok) {
+    discovered = discoveredEpisodeTotal(outcome.text!, s, season: effSeason);
+    found =
+        extractOptions(outcome.text!, s, episode: episode, season: effSeason);
+    // Deepto series page without a direct manifest: follow the exact
+    // Ep N route once (old dpDlGroups episode routes) and extract
+    // from that page. The episode page itself is never a "stream".
+    if (found.isEmpty && s.site == 'deeptoplay' && s.type != 'movie') {
+      final text = outcome.text!.replaceAll(r'\/', '/');
+      RegExpMatch? epRoute;
+      // Only this title's own episode route: the first Ep N route
+      // on the page may be a related title's, and following it
+      // offered that title's stream here.
+      final ownPath = Uri.tryParse(s.pageUrl)?.path ?? '';
+      final ownParts =
+          ownPath.split('/').where((x) => x.isNotEmpty).toList();
+      final ownSlug =
+          ownPath.startsWith('/search') || ownParts.isEmpty ? '' : ownParts.last;
+      final titleSlug = showNorm(s.title)
+          .replaceAll(' ', '-')
+          .replaceAll(RegExp(r'-(season-\d{1,2}|s\d{1,2})$'), '');
+      for (final m in RegExp(
+              r'(/[^"\s<>]*?/episode/([^/"\s<>]+)-episode-(\d+)/?)')
+          .allMatches(text)) {
+        if ((int.tryParse(m.group(3)!) ?? -1) != episode) continue;
+        final base = (m.group(2) ?? '')
+            .replaceAll(RegExp(r'-(season-\d{1,2}|s\d{1,2})$'), '');
+        if (base.isNotEmpty && (base == ownSlug || base == titleSlug)) {
+          epRoute = m;
+          break;
+        }
+      }
+      if (epRoute != null) {
+        final epUrl = '${s.origin}${epRoute.group(1)}';
+        final epOutcome = await _fetchPage(epUrl, pageUrl, attempts: 1);
+        if (epOutcome.ok) {
+          found = extractOptions(epOutcome.text!, s,
+              episode: episode, season: effSeason);
+          if (found.isEmpty) outcome = epOutcome;
+        }
+      }
+    }
+  }
+  if (found.isEmpty && spec.isEmpty && allowSearchFallback) {
+    // Title page gone/blocked/empty: old search pattern, exact title
+    // only. Skipped when a spec pack already exists (KatDrama pack
+    // stays primary; a search detour must not delay it).
+    final path = _siteSearchPath[s.site];
+    if (path != null && s.origin.isNotEmpty) {
+      final searchUrl =
+          '${s.origin}$path${Uri.encodeQueryComponent(s.title)}';
+      if (searchUrl != pageUrl) {
+        final searchOutcome =
+            await _fetchPage(searchUrl, '${s.origin}/', attempts: 1);
+        if (searchOutcome.ok) {
+          final link = exactTitleLink(searchOutcome.text!, s);
+          if (link != null) {
+            final retry = await _fetchPage(link, searchUrl, attempts: 1);
+            if (retry.ok) {
+              final retryFound = extractOptions(retry.text!, s,
+                  episode: episode, season: effSeason);
+              if (retryFound.isNotEmpty) {
+                found = retryFound;
+                pageUrl = link;
+                usedSearchFallback = true;
+                discovered =
+                    discoveredEpisodeTotal(retry.text!, s, season: effSeason);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  final seenUrls = <String>{};
+  final merged = sortOptions([
+    for (final o in [...spec, ...found])
+      if (seenUrls.add(o.url)) o,
+  ]);
+  final catalogueTotal = episodeCount(s, season: effSeason);
+  final total = discovered > catalogueTotal ? discovered : catalogueTotal;
+  if (s.site == 'movibd' && merged.isEmpty) {
+    // No Watch Online and no extracted link: the title page itself is
+    // the download-section entry (opened in browser, never player).
+    return ResolveOutcome(
+        [
+          StreamOption(
+              label: 'Download page · MoviBD',
+              url: s.pageUrl,
+              server: 'MoviBD',
+              referer: s.origin,
+              isDownload: true,
+              season: s.season),
+        ],
+        note: fetchErrorNote(outcome.error, s.siteName),
+        episodeTotal: total);
+  }
+  var note = '';
+  if (merged.isEmpty) {
+    note = outcome.ok
+        ? (s.site == 'deeptoplay'
+            ? 'Deepto Play-তে সরাসরি stream পাওয়া যায়নি (VIP/login হতে পারে)। Where to watch থেকে খুলুন।'
+            : '${s.siteName} page-এ Ep $episode-এর server পাওয়া যায়নি।')
+        : fetchErrorNote(outcome.error, s.siteName);
+  } else if (!merged.any((o) => !o.isDownload)) {
+    note = outcome.ok
+        ? '${s.siteName}-এ শুধু download pack পাওয়া গেছে, সরাসরি stream নেই।'
+        : '${fetchErrorNote(outcome.error, s.siteName)} Download pack আছে।';
+  } else if (usedSearchFallback) {
+    note = '${s.siteName} পুরনো page কাজ করেনি, search থেকে exact title page নেওয়া হয়েছে।';
+  }
+  return ResolveOutcome(merged, note: note, episodeTotal: total);
+}
+
+Future<List<StreamOption>> resolveSource(ShowSource s,
+        {int episode = 1}) async =>
+    (await resolveSourceDetailed(s, episode: episode)).options;
+
+// ---------------------------------------------------------------------------
+// Deepto Play live catalogue (part 14) + TMDB provider fallback (part 26)
+// ---------------------------------------------------------------------------
+
+/// Old build-91 DP_ARCH / DP_LISTS endpoints on api.deeptoplay.com.
+/// Bounded port: first page of each archive/list in parallel, then at
+/// most 2 `next` pages per endpoint (old code allowed 40 pages x 6
+/// archives = 255 requests; that is not repeated on a phone tap).
+const List<String> _deeptoArchives = [
+  'series', 'films', 'drama', 'micro-drama', 'originals', 'movies',
+];
+const List<String> _deeptoLists = [
+  'deeptoplay-top-10', 'deeptoplay-dubbed-series', 'deepto-originals',
+];
+
+List<ShowSource>? _deeptoLiveCache;
+DateTime? _deeptoLiveAt;
+DateTime? _deeptoLiveNegativeAt;
+Future<List<ShowSource>>? _deeptoLiveInFlight;
+
+/// Live Deepto titles as sources (exact route, own poster,
+/// total_episodes in spec). Empty on failure — the static 121 stay.
+/// Session cache 1h, negative cache 10 min (old DP_CAT_NEG rule).
+Future<List<ShowSource>> fetchDeeptoLiveSources() async {
+  final now = DateTime.now();
+  if (_deeptoLiveCache != null &&
+      _deeptoLiveAt != null &&
+      now.difference(_deeptoLiveAt!) < const Duration(hours: 1)) {
+    return _deeptoLiveCache!;
+  }
+  if (_deeptoLiveNegativeAt != null &&
+      now.difference(_deeptoLiveNegativeAt!) <
+          const Duration(minutes: 10)) {
+    return const [];
+  }
+  // One in-flight load shared by every caller: re-entering the
+  // platform page used to fire a second 9-endpoint fan-out.
+  final inFlight = _deeptoLiveInFlight;
+  if (inFlight != null) return inFlight;
+  final job = _fetchDeeptoLiveSourcesInner(now);
+  _deeptoLiveInFlight = job;
+  try {
+    return await job;
+  } finally {
+    if (identical(_deeptoLiveInFlight, job)) _deeptoLiveInFlight = null;
+  }
+}
+
+Future<List<ShowSource>> _fetchDeeptoLiveSourcesInner(DateTime now) async {
+  Future<List<dynamic>> page(String firstUrl) async {
+    final items = <dynamic>[];
+    String? url = firstUrl;
+    for (var i = 0; i < 3 && url != null; i++) {
+      final out = await fetchTextDetailed(url,
+          referer: 'https://www.deeptoplay.com/');
+      if (!out.ok) break;
+      dynamic data;
+      try {
+        data = jsonDecode(out.text!);
+      } catch (_) {
+        break;
+      }
+      final result = data is Map ? data['result'] : null;
+      final inner = result is Map ? result['data'] : null;
+      if (inner is! Map) break;
+      final list = inner['data'];
+      if (list is List) items.addAll(list);
+      final links = inner['links'];
+      final next = links is Map ? links['next'] : null;
+      url = next is String && next.startsWith('https://api.deeptoplay.com/')
+          ? next
+          : null;
+    }
+    return items;
+  }
+
+  final jobs = await Future.wait([
+    for (final a in _deeptoArchives)
+      page('https://api.deeptoplay.com/v1/archive/$a'),
+    for (final l in _deeptoLists)
+      page('https://api.deeptoplay.com/v1/lists/$l'),
+  ]).timeout(const Duration(seconds: 25), onTimeout: () => []);
+  final seenRoutes = <String>{};
+  final out = <ShowSource>[];
+  for (final job in jobs) {
+    for (final raw in job) {
+      if (raw is! Map) continue;
+      // Map/List title/route stringified to "{...}" junk cards.
+      final title = _titleOf(raw['title'])
+          .replaceAll('&amp;', '&')
+          .replaceAll('&#39;', "'")
+          .replaceAll('&quot;', '"')
+          .trim();
+      var route = _titleOf(raw['route_uri']).trim();
+      // route_uri is a path in the known shape; a full Deepto URL for
+      // the same route must not drop the title.
+      final routeUri = Uri.tryParse(route);
+      if (routeUri != null &&
+          (routeUri.host == 'www.deeptoplay.com' ||
+              routeUri.host == 'deeptoplay.com')) {
+        route = routeUri.path;
+      }
+      // '//host/x' or a backslash route is not a Deepto path.
+      if (title.isEmpty ||
+          !route.startsWith('/') ||
+          route.startsWith('//') ||
+          route.contains('\\')) {
+        continue;
+      }
+      // Query/fragment are not part of the route identity: the
+      // same title with ?ref=... was a second card.
+      route = route.split('#').first.split('?').first;
+      // Trailing-slash twins are one title, not two cards.
+      final routeKey =
+          route.length > 1 && route.endsWith('/') ? route.substring(0, route.length - 1) : route;
+      if (!seenRoutes.add(routeKey)) continue;
+      final posterRaw =
+          raw['poster'] ?? raw['thumbnail'] ?? raw['tv_cover'];
+      // Poster may arrive as {url|src|path: ...} instead of a string;
+      // dropping the whole title over that shape loses a playable
+      // Deepto source. Own poster only, never a substitute site's.
+      var poster = posterRaw is String
+          ? posterRaw.trim()
+          : posterRaw is Map
+              ? _titleOf(posterRaw['url'] ??
+                      posterRaw['src'] ??
+                      posterRaw['path'] ??
+                      '')
+                  .trim()
+              : '';
+      // Own poster may be protocol-relative or site-relative; that
+      // is still Deepto's own thumbnail, not a reason to drop the
+      // whole title (badPoster alone rejected both shapes).
+      if (poster.startsWith('//')) poster = 'https:$poster';
+      if (poster.startsWith('/') && !poster.startsWith('//')) {
+        poster = 'https://www.deeptoplay.com$poster';
+      }
+      poster = Uri.encodeFull(poster);
+      if (badPoster(poster)) continue; // old dpSectionList poster rule
+      final epsRaw = _i(raw['total_episodes']);
+      final eps = (epsRaw >= 1 && epsRaw <= 2000) ? epsRaw : 0;
+      final yearRaw = raw['year'] ?? raw['release_year'] ?? '';
+      out.add(ShowSource(
+        site: 'deeptoplay',
+        title: title,
+        // Junk/future years (2099) blank like catalogue years.
+        year: _yearOf(yearRaw),
+        // Static rows prove /documentary/ is a film-type row; live
+        // documentary routes used to get an episode selector.
+        type: RegExp(r'/(films?|movies?|documentary)/').hasMatch(route)
+            ? 'movie'
+            : 'tv',
+        hasVideo: true, // exact route from Deepto's own API
+        pageUrl: 'https://www.deeptoplay.com$route',
+        poster: poster,
+        dub: false,
+        season: seasonOfTitle(title),
+        spec: eps > 0 ? 'eps:$eps' : '',
+        meta: '',
+        langs: 'bn',
+      ));
+      if (out.length >= 600) break;
+    }
+    if (out.length >= 600) break;
+  }
+  if (out.isEmpty) {
+    _deeptoLiveNegativeAt = now;
+    return const [];
+  }
+  _deeptoLiveCache = out;
+  _deeptoLiveAt = now;
+  return out;
+}
+
+/// TMDB provider fallback for 0-row platforms (part 26, old
+/// ottProviders/ottResolve/ottQuery): resolve the platform to a TMDB
+/// watch-provider (exact normalised name or old OTT_ALIAS spelling)
+/// or an exact-name company, then discover movie+tv by popularity.
+/// Items carry NO sources — they are a provider list, not a playable
+/// claim; tapping one searches the catalogue for a real source.
+/// Adult platforms never come here (caller gates them out).
+const Map<String, List<String>> _providerAliases = {
+  'altt': ['altbalaji'],
+  'airtelxstream': ['airtelxstreamplay'],
+  'shemaroome': ['shemaroo'],
+  'amazonmxplayer': ['mxplayer', 'amazonminitv', 'minitv'],
+  'deeptoplay': ['deepto'],
+  'iscreen': ['iscreenbd'],
+  'max': ['hbomax'],
+  'rakutenviki': ['viki'],
+  'tubi': ['tubitv'],
+  'jiohotstar': ['hotstar', 'disneyplushotstar'],
+  'disneyplushotstar': ['hotstar', 'jiohotstar'],
+  'tencentvideo': ['wetv'],
+  'wetv': ['tencentvideo'],
+};
+
+String _providerNorm(String s) =>
+    s.toLowerCase().replaceAll('+', 'plus').replaceAll(RegExp(r'[^a-z0-9]'), '');
+
+final Map<String, List<ShowItem>> _providerCache = {};
+
+Future<List<ShowItem>> providerItems(String name) async {
+  // Adult platforms never use the TMDB provider fallback (part 27),
+  // whoever calls this.
+  if (adultPlatforms.contains(name)) return const [];
+  final cached = _providerCache[name];
+  if (cached != null) return cached;
+  final want = _providerNorm(name);
+  final names = [want, ...?_providerAliases[want]];
+  // Provider directory (movie + tv) through the Worker, no app key.
+  final dirs = await Future.wait([
+    tmdbViaWorker('watch/providers/movie'),
+    tmdbViaWorker('watch/providers/tv'),
+  ]);
+  int? providerId;
+  var region = 'US';
+  const regionOrder = [
+    'US', 'GB', 'IN', 'KR', 'JP', 'CN', 'BD', 'AU', 'CA', 'FR', 'DE',
+    'TH', 'ID',
+  ];
+  for (final dir in dirs) {
+    if (dir is! Map || dir['results'] is! List) continue;
+    for (final r in dir['results'] as List) {
+      if (r is! Map) continue;
+      if (!names.contains(_providerNorm(_s(r['provider_name'])))) continue;
+      // An invalid id must not stop the search: the other directory
+      // may carry the same provider with a real id.
+      if (_i(r['provider_id']) <= 0) continue;
+      providerId = _i(r['provider_id']);
+      final prio = r['display_priorities'];
+      if (prio is Map) {
+        for (final reg in regionOrder) {
+          if (prio.containsKey(reg)) {
+            region = reg;
+            break;
+          }
+        }
+      }
+      break;
+    }
+    if (providerId != null) break;
+  }
+  Map<String, String> params;
+  if (providerId != null && providerId > 0) {
+    params = {
+      'with_watch_providers': '$providerId',
+      'watch_region': region,
+      'sort_by': 'popularity.desc',
+      'page': '1',
+    };
+  } else {
+    // Company fallback, exact normalised name only (old code took the
+    // first search result blindly; a wrong company is a wrong list).
+    final found = await tmdbViaWorker('search/company', {'query': name});
+    int? companyId;
+    if (found is Map && found['results'] is List) {
+      for (final r in found['results'] as List) {
+        if (r is Map && names.contains(_providerNorm(_s(r['name'])))) {
+          companyId = _i(r['id']);
+          break;
+        }
+      }
+    }
+    if (companyId == null || companyId <= 0) return const [];
+    params = {
+      'with_companies': '$companyId',
+      'sort_by': 'popularity.desc',
+      'page': '1',
+    };
+  }
+  final pages = await Future.wait([
+    tmdbViaWorker('discover/movie', params),
+    tmdbViaWorker('discover/tv', params),
+  ]);
+  final out = <ShowItem>[];
+  final seen = <String>{};
+  for (var i = 0; i < pages.length; i++) {
+    final data = pages[i];
+    if (data is! Map || data['results'] is! List) continue;
+    for (final r in data['results'] as List) {
+      if (out.length >= 60) break;
+      if (r is! Map) continue;
+      // title may be a non-string shape while name is real text:
+      // ?? alone kept the junk and dropped the title.
+      var title = _titleOf(r['title']).trim();
+      if (title.isEmpty) title = _titleOf(r['name']).trim();
+      final pp = r['poster_path'];
+      if (title.isEmpty || pp is! String || !pp.startsWith('/')) continue;
+      final poster = 'https://image.tmdb.org/t/p/w500$pp';
+      if (badPoster(poster)) continue;
+      final date = _titleOf(r['release_date']).isNotEmpty
+          ? _titleOf(r['release_date'])
+          : _titleOf(r['first_air_date']);
+      final type = i == 0 ? 'movie' : 'tv';
+      final year = _yearOf(date);
+      // Same title, different year = a remake, not a duplicate.
+      // Empty clean-key (non-Latin title) must not dedupe every
+      // such title into one: fall back to the normalised title.
+      final dedupeKey = showCleanKey(title).isNotEmpty
+          ? showCleanKey(title)
+          : showNorm(title);
+      if (!seen.add('$dedupeKey|$type|$year')) continue;
+      out.add(ShowItem(
+        title: title,
+        year: year,
+        type: type,
+        poster: poster,
+        season: 0,
+        sources: const [],
+      ));
+    }
+  }
+  if (out.isNotEmpty) {
+    if (_providerCache.length >= 60) {
+      _providerCache.remove(_providerCache.keys.first);
+    }
+    _providerCache[name] = out;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Continue watching (part 29) + Downloads list (part 33), pref-backed
+// ---------------------------------------------------------------------------
+
+class ContinueEntry {
+  const ContinueEntry({
+    required this.title,
+    required this.year,
+    required this.type,
+    required this.poster,
+    required this.site,
+    required this.pageUrl,
+    required this.episode,
+    required this.season,
+    required this.updated,
+  });
+  final String title, year, type, poster, site, pageUrl;
+  final int episode, season, updated;
+  String get id => '${showCleanKey(title)}|$type|s$season';
+  Map<String, Object?> toJson() => {
+        't': title, 'y': year, 'ty': type, 'p': poster, 's': site,
+        'u': pageUrl, 'e': episode, 'sn': season, 'at': updated,
+      };
+  static ContinueEntry fromJson(Map m) => ContinueEntry(
+        title: _s(m['t']), year: _s(m['y']), type: _s(m['ty']),
+        poster: _s(m['p']), site: _s(m['s']), pageUrl: _s(m['u']),
+        episode: _i(m['e']), season: _i(m['sn']), updated: _i(m['at']),
+      );
+}
+
+// Continue/downloads writes are read-modify-write on one pref each:
+// two overlapping saves (double-tap Play, save racing a remove) both
+// read the old list and the later write silently dropped the other
+// change. Serialize every mutation through one chain.
+Future<void> _prefWriteChain = Future<void>.value();
+Future<void> _serializedPrefWrite(Future<void> Function() op) {
+  final Future<void> run = _prefWriteChain.then((_) => op());
+  _prefWriteChain = run.catchError((Object _) {});
+  return run;
+}
+
+Future<List<ContinueEntry>> loadContinue() async {
+  try {
+    final raw = await getPref('continueWatching');
+    if (raw == null || raw.isEmpty) return [];
+    return [
+      for (final m in jsonDecode(raw) as List)
+        if (m is Map) ContinueEntry.fromJson(m),
+    ];
+  } catch (_) {
+    return [];
+  }
+}
+
+Future<void> saveContinue(ContinueEntry entry) =>
+    _serializedPrefWrite(() async {
+      final list = await loadContinue();
+      final next = [entry, ...list.where((e) => e.id != entry.id)].take(30);
+      await setPref(
+          'continueWatching', jsonEncode([for (final e in next) e.toJson()]));
+    });
+
+Future<void> removeContinue(String id) => _serializedPrefWrite(() async {
+      final list = await loadContinue();
+      await setPref('continueWatching',
+          jsonEncode([for (final e in list.where((e) => e.id != id)) e.toJson()]));
+    });
+
+/// Saved download link (part 33). [status] stays 'link' for the saved
+/// row; live progress comes from the native engine (bridge dlList).
+/// [fileName] is precomputed so the engine (and the list UI) never has
+/// to guess; [ref] is the title page, sent as Referer when starting.
+/// Old saved entries without these fields still load.
+class DownloadEntry {
+  const DownloadEntry({
+    required this.title,
+    required this.label,
+    required this.url,
+    required this.site,
+    required this.added,
+    this.status = 'link',
+    this.fileName = '',
+    this.ref = '',
+  });
+  final String title, label, url, site, status, fileName, ref;
+  final int added;
+  String get displayFileName =>
+      fileName.isNotEmpty ? fileName : downloadFileName(title, label, url);
+  Map<String, Object?> toJson() => {
+        't': title, 'l': label, 'u': url, 's': site, 'at': added,
+        'st': status, 'fn': displayFileName, 'r': ref,
+      };
+  static DownloadEntry fromJson(Map m) => DownloadEntry(
+      title: _s(m['t']), label: _s(m['l']), url: _s(m['u']),
+      site: _s(m['s']), added: _i(m['at']),
+      status: _s(m['st']).isEmpty ? 'link' : _s(m['st']),
+      fileName: _s(m['fn']), ref: _s(m['r']));
+}
+
+String downloadFileName(String title, String label, String url) {
+  // Extension from the path only: ".mp4" inside a query string is not
+  // the file type. Base capped: catalogue titles reach 153 chars and
+  // an uncapped name + label can exceed filesystem name limits.
+  final path = url.split('?').first.split('#').first;
+  final ext = RegExp(r'\.(mp4|mkv|m3u8|zip|rar|webm|ts|mov|m4v)$', caseSensitive: false)
+      .firstMatch(path)
+      ?.group(1)
+      ?.toLowerCase();
+  var base = '$title $label'
+      .replaceAll(RegExp(r'[^\w\- ]+'), '')
+      .replaceAll(RegExp(r'\s+'), '_')
+      .trim();
+  if (base.length > 80) base = base.substring(0, 80).trim();
+  base = base.replaceAll(RegExp(r'[_\-.]+$'), '');
+  final saveExt = (ext == null || ext == 'm3u8') ? 'mp4' : ext;
+  return '${base.isEmpty ? 'onair_download' : base}.$saveExt';
+}
+
+Future<List<DownloadEntry>> loadDownloads() async {
+  try {
+    final raw = await getPref('downloads');
+    if (raw == null || raw.isEmpty) return [];
+    return [
+      for (final m in jsonDecode(raw) as List)
+        if (m is Map) DownloadEntry.fromJson(m),
+    ];
+  } catch (_) {
+    return [];
+  }
+}
+
+Future<void> addDownload(DownloadEntry entry) =>
+    _serializedPrefWrite(() async {
+      final list = await loadDownloads();
+      final next = [entry, ...list.where((e) => e.url != entry.url)].take(100);
+      await setPref('downloads', jsonEncode([for (final e in next) e.toJson()]));
+    });
+
+Future<void> removeDownload(String url) => _serializedPrefWrite(() async {
+      final list = await loadDownloads();
+      await setPref('downloads',
+          jsonEncode([for (final e in list.where((e) => e.url != url)) e.toJson()]));
+    });
+
+Future<void> clearDownloads() =>
+    _serializedPrefWrite(() => setPref('downloads', '[]'));
+
+// ---------------------------------------------------------------------------
+// Worker-backed TMDB + Show AI (parts 24, 28, 97). No keys in the app.
+// ---------------------------------------------------------------------------
+
+bool get workerReady => kShowWorkerBase.isNotEmpty;
+
+/// TMDB through the Worker; null when the Worker base is not set yet, so
+/// callers use catalogue posters/details instead of a baked-in token.
+Future<dynamic> tmdbViaWorker(String path,
+    [Map<String, String> params = const {}]) async {
+  if (!workerReady) return null;
+  final uri = Uri.parse('$kShowWorkerBase$kShowTmdbPath').replace(
+      queryParameters: {'path': path, ...params});
+  final text = await fetchText(uri.toString());
+  if (text == null) return null;
+  try {
+    return jsonDecode(text);
+  } catch (_) {
+    return null;
+  }
+}
+
+final Map<String, Map<String, String>?> _tmdbCache = {};
+
+/// TMDB-first poster/overview via Worker (part 24): exact-title match
+/// preferred, year-match guard (±1), season suffix stripped from the
+/// query, result cached per title. Returns null on any miss so the
+/// catalogue/website poster stays — never blank. Caller must skip
+/// Deepto/Bangladeshi-platform/anime titles (parts 14/25, anime rule).
+Future<Map<String, String>?> tmdbPosterFor(
+    String title, String year, String type) async {
+  if (!workerReady) return null;
+  var clean = title
+      .replaceAll(
+          RegExp(r'\s*[-–:]?\s*(season\s*\d{1,2}|s\d{1,2})\s*$',
+              caseSensitive: false),
+          '')
+      .trim();
+  if (clean.isEmpty) clean = title.trim();
+  if (clean.isEmpty) return null;
+  // Junk year (0 / 2099 from a static/live row) sent as
+  // primary_release_year returned nothing and the definitive-miss
+  // cache then poisoned the title for the session.
+  final safeYear = _yearOf(year);
+  final kind = type == 'movie' ? 'movie' : 'tv';
+  final cacheKey = '$kind|${showNorm(clean)}|$safeYear';
+  if (_tmdbCache.containsKey(cacheKey)) return _tmdbCache[cacheKey];
+  final data = await tmdbViaWorker('search/$kind', {
+    'query': clean,
+    'include_adult': 'false',
+    if (safeYear.isNotEmpty)
+      (kind == 'movie' ? 'primary_release_year' : 'first_air_date_year'):
+          safeYear,
+  });
+  Map<String, String>? best;
+  var ambiguous = false;
+  if (data is Map && data['results'] is List) {
+    final wantYear = int.tryParse(safeYear) ?? 0;
+    final want = showNorm(clean);
+    final exact = <Map<String, String>>[];
+    final near = <Map<String, String>>[];
+    for (final r in data['results'] as List) {
+      final pp = r is Map ? r['poster_path'] : null;
+      if (r is! Map || pp is! String || !pp.startsWith('/')) continue;
+      if (badPoster('https://image.tmdb.org/t/p/w500$pp')) continue;
+      final date = _titleOf(r['release_date']).isNotEmpty
+          ? _titleOf(r['release_date'])
+          : _titleOf(r['first_air_date']);
+      final gotYear =
+          date.length >= 4 ? int.tryParse(date.substring(0, 4)) ?? 0 : 0;
+      if (wantYear > 0 && gotYear > 0 && (gotYear - wantYear).abs() > 1) {
+        continue;
+      }
+      // Original-language title counts as exact too (KatDrama/Korean
+      // titles often match original_name, not the English name).
+      final names = [
+        _titleOf(r['title']),
+        _titleOf(r['name']),
+        _titleOf(r['original_title']),
+        _titleOf(r['original_name']),
+      ].map(showNorm).where((n) => n.isNotEmpty).toList();
+      final hit = {
+        'poster': 'https://image.tmdb.org/t/p/w500$pp',
+        'overview': _titleOf(r['overview']),
+        'year': gotYear > 0 ? '$gotYear' : '',
+      };
+      if (names.contains(want)) {
+        exact.add(hit);
+        continue;
+      }
+      // Near match only (subtitle/edition suffix) AND only with a
+      // year to guard it: a same-name stranger must never replace
+      // the catalogue poster with a wrong film's (723/724 KatDrama
+      // rows have no year).
+      if (wantYear > 0 &&
+          gotYear > 0 &&
+          names.any((got) =>
+              got.startsWith('$want ') || want.startsWith('$got '))) {
+        near.add(hit);
+      }
+    }
+    if (exact.isEmpty && near.isNotEmpty) {
+      // Several near matches with different posters = ambiguous,
+      // same rule as exact remakes: keep the catalogue poster.
+      if (near.map((h) => h['poster']).toSet().length == 1) {
+        best = near.first;
+      } else {
+        ambiguous = true;
+      }
+    }
+    if (exact.isNotEmpty) {
+      // Several exact-title films with different posters and none
+      // matching the catalogue year exactly = ambiguous (remakes,
+      // undated results): keep the catalogue poster rather than
+      // guessing the first result. An exact-year hit wins outright.
+      final posters = exact.map((h) => h['poster']).toSet();
+      final yearHit = wantYear > 0
+          ? exact.where((h) => h['year'] == '$wantYear').toList()
+          : const <Map<String, String>>[];
+      if (yearHit.isNotEmpty &&
+          yearHit.map((h) => h['poster']).toSet().length == 1) {
+        best = yearHit.first;
+      } else if (posters.length > 1) {
+        ambiguous = true;
+        best = null;
+      } else {
+        best = exact.first;
+      }
+    }
+  }
+  // Cache hits, definitive ambiguity, and a definitive no-match
+  // (data arrived, nothing matched): without the last, every card
+  // rebuild re-asked the Worker for the same miss. A Worker outage
+  // (data == null) is still not cached.
+  // A Worker error body ({error: ...}, no results list) is not a
+  // definitive miss and must not poison the cache for the session.
+  if (best != null ||
+      ambiguous ||
+      (data is Map && data['results'] is List)) {
+    if (_tmdbCache.length >= 300) _tmdbCache.remove(_tmdbCache.keys.first);
+    _tmdbCache[cacheKey] = best;
+  }
+  return best;
+}
+
+/// Show AI through the Worker. [verifiedTitles] are catalogue titles the
+/// answer may recommend; the Worker/model must not invent others. When
+/// the caller passes none, verified titles are derived here from the
+/// last user message against the catalogue (part 28).
+Future<String> askShowAi(List<Map<String, String>> messages,
+    {List<String> verifiedTitles = const [],
+    String language = 'English'}) async {
+  if (!workerReady) {
+    throw StateError('Show AI Worker endpoint is not set yet');
+  }
+  var verified = verifiedTitles;
+  if (verified.isEmpty && messages.isNotEmpty) {
+    try {
+      final cat = await ShowCatalogue.load();
+      final words = showNorm(messages.last['text'] ?? '')
+          .split(' ')
+          .where((w) => w.length > 3);
+      final seen = <String>{};
+      verified = [
+        for (final w in words)
+          for (final item in cat.search(w, limit: 4))
+            if (seen.add(item.id)) item.title,
+      ].take(12).toList();
+    } catch (_) {
+      verified = const [];
+    }
+  }
+  // Worker contract: <=12 turns, each sliced at 2000 chars, last
+  // turn must be the user, body <=64 KB. Blank/junk turns and a
+  // trailing model turn 400'd the whole question.
+  final turns = <Map<String, String>>[
+    for (final m in messages)
+      if ((m['text'] ?? '').trim().isNotEmpty)
+        {
+          'role': m['role'] == 'model' ? 'model' : 'user',
+          'text': String.fromCharCodes((m['text'] ?? '').runes.take(2000)),
+        }
+  ];
+  final tail = turns.length > 12 ? turns.sublist(turns.length - 12) : turns;
+  if (tail.isEmpty || tail.last['role'] != 'user') {
+    throw const FormatException('No user question for Show AI');
+  }
+  verified = [
+    for (final t in verified.take(12))
+      if (t.trim().isNotEmpty)
+        String.fromCharCodes(t.runes.take(160))
+  ];
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+  try {
+    final req =
+        await client.postUrl(Uri.parse('$kShowWorkerBase$kShowAiPath'));
+    req.headers.contentType = ContentType.json;
+    req.add(utf8.encode(jsonEncode({
+      'messages': tail,
+      'language': language,
+      'verifiedTitles': verified,
+      'system':
+          'You are Onair Show AI. Help with movies, series and anime. '
+              'Recommend only titles from verifiedTitles when suggesting '
+              'something to watch in Onair; never invent a title. '
+              'Answer briefly in $language.',
+    })));
+    final res = await req.close().timeout(const Duration(seconds: 35));
+    final buf = StringBuffer();
+    var bodyBytes = 0;
+    await for (final chunk
+        in res.transform(utf8.decoder).timeout(const Duration(seconds: 10))) {
+      bodyBytes += utf8.encode(chunk).length; // bytes, not UTF-16 units
+      if (bodyBytes > 1024 * 1024) throw const HttpException('too large');
+      buf.write(chunk);
+    }
+    final body = buf.toString();
+    if (res.statusCode != 200) {
+      throw HttpException('Worker HTTP ${res.statusCode}');
+    }
+    final data = jsonDecode(body);
+    if (data is Map) {
+      final text = data['text'] ?? data['answer'] ?? data['reply'];
+      if (text is String && text.trim().isNotEmpty) return text.trim();
+      // Tolerate a Worker that proxies the provider shape unchanged:
+      // OpenAI choices[0].message.content / Gemini candidates parts.
+      final choices = data['choices'];
+      if (choices is List && choices.isNotEmpty && choices.first is Map) {
+        final msg = (choices.first as Map)['message'];
+        if (msg is Map && msg['content'] is String) {
+          return msg['content'] as String;
+        }
+      }
+      final candidates = data['candidates'];
+      if (candidates is List &&
+          candidates.isNotEmpty &&
+          candidates.first is Map) {
+        final content = (candidates.first as Map)['content'];
+        final parts = content is Map ? content['parts'] : null;
+        if (parts is List) {
+          final joined = [
+            for (final p in parts)
+              if (p is Map && p['text'] is String) p['text'] as String,
+          ].join();
+          if (joined.trim().isNotEmpty) return joined.trim();
+        }
+      }
+    }
+    throw const FormatException('Empty AI answer');
+  } finally {
+    client.close(force: true);
+  }
+}

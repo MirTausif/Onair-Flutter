@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Onair Flutter manifest (push root).
+
+  This file is the checked-in replacement for the manifest that
+  .github/workflows/build.yml currently builds by sed-patching the
+  `flutter create` template. To use it, the workflow owner must copy it
+  over the generated manifest AFTER `flutter create` and drop the sed
+  lines that add permissions / PlayerActivity / BrowserActivity /
+  DownloadService / label / cleartext (they would duplicate entries):
+
+      cp AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+
+  It still relies on the generated android/ tree for:
+    - @style/LaunchTheme and @style/NormalTheme (res/values/styles.xml)
+    - @mipmap/ic_launcher (workflow copies ic_launcher.png in)
+    - res/layout/player_view.xml (workflow writes it; PlayerActivity
+      inflates R.layout.player_view)
+    - applicationId (workflow sets com.onair.tv.beta in
+      android/app/build.gradle.kts; it is NOT set here, on purpose)
+
+  No API keys, tokens or google-services values belong in this file.
+  Firebase config comes only from google-services.json + the
+  google-services Gradle plugin at build time (see Chat.kt); without
+  them Chat stays honestly off and the rest of the app runs.
+
+  Chat.kt and Downloads.kt are deliberately NOT declared as activities:
+  Chat is a plain class used by MainActivity and Downloads is an
+  object; only DownloadService is a real Android component.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Flutter template: lets the engine find text-processing apps. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.PROCESS_TEXT" />
+            <data android:mimeType="text/plain" />
+        </intent>
+    </queries>
+    <!-- Old build-91 also queried com.playz.tv / com.crexify.tv for the
+         Sports event apps. Sports is deferred and no Flutter code
+         references those packages, so they are not queried here;
+         re-add with the Sports rebuild if that code returns. -->
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- DownloadService WifiLock. -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Player wake mode (background/screen-off play) + download lock. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- DownloadService runs as dataSync; there is no mediaPlayback
+         service in the Flutter app (the player is an Activity), so
+         FOREGROUND_SERVICE_MEDIA_PLAYBACK is not requested. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Download progress/finished notifications (runtime-requested
+         in MainActivity.dlAdd on Android 13+). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Android 9 and older only: publish finished downloads to the
+         public Download folder (Downloads.publish). Newer Android
+         uses MediaStore and needs no storage permission. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <!-- NOT requested, on purpose:
+         REQUEST_INSTALL_PACKAGES - update check opens the https link
+           in the browser (MainActivity.openLink); nothing installs
+           an APK in-app.
+         READ_EXTERNAL_STORAGE / media permissions - files are picked
+           through ACTION_OPEN_DOCUMENT, which needs no permission. -->
+
+    <application
+        android:name="${applicationName}"
+        android:allowBackup="false"
+        android:hardwareAccelerated="true"
+        android:enableOnBackInvokedCallback="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Onair Beta"
+        android:usesCleartextTraffic="true">
+        <!-- label matches the current beta build (workflow sed sets
+             "Onair Beta" and applicationId com.onair.tv.beta); change
+             both together when leaving beta.
+             enableOnBackInvokedCallback: Player/Browser register
+             OnBackInvokedCallbacks (locked-player + WebView-history
+             back); without it API 33/34 keep legacy onBackPressed,
+             which the same handlers also serve. MainActivity is
+             FlutterActivity, which handles predictive back itself.
+             usesCleartextTraffic: many catalogue stream/site URLs are
+             plain http and would not play otherwise (old app parity).
+             allowBackup=false: prefs hold history/gate/download
+             cookies and must not leave the phone via backup. -->
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:exported="true"
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTop"
+            android:resizeableActivity="true"
+            android:theme="@style/LaunchTheme"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- No VIEW/SEND video intent-filters (old build-91 had
+                 them): MainActivity does not read incoming intent
+                 data, so advertising Onair as a video opener would
+                 be a dead control. Add them only together with
+                 intent handling in MainActivity. -->
+            <meta-data
+                android:name="io.flutter.embedding.android.NormalTheme"
+                android:resource="@style/NormalTheme" />
+        </activity>
+
+        <activity
+            android:name=".PlayerActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:supportsPictureInPicture="true"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+        <!-- Shorts mode overrides orientation to portrait at runtime;
+             PiP is only on the player, which implements it. -->
+
+        <activity
+            android:name=".BrowserActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:exported="false"
+            android:theme="@android:style/Theme.Black.NoTitleBar"
+            android:windowSoftInputMode="adjustResize" />
+
+        <service
+            android:name=".DownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <meta-data
+            android:name="flutterEmbedding"
+            android:value="2" />
+    </application>
+</manifest>

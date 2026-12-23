@@ -6,9 +6,26 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
+import android.graphics.Color
+import android.graphics.Matrix
+import android.view.TextureView
+import android.view.View
+import android.widget.FrameLayout
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMessageCodec
+import io.flutter.plugin.platform.PlatformView
+import io.flutter.plugin.platform.PlatformViewFactory
 
 class MainActivity : FlutterActivity() {
     private var chat: Chat? = null
@@ -25,71 +42,156 @@ class MainActivity : FlutterActivity() {
             val done = openResult
             openResult = null
             val uri = data?.data
-            if (resultCode != RESULT_OK || uri == null) done?.success(null)
+            if (resultCode != RESULT_OK || uri == null)
+                try { done?.success(null) } catch (e: Exception) { }
             else Thread {
+                // 16 MB cap (above the 8 MB community image limit and
+                // any sane M3U): the picker is */*, so an uncapped copy
+                // let a rejected multi-GB pick fill app storage forever.
+                // Overflow/error deletes the partial copy.
                 val path = try {
                     val f = java.io.File(filesDir, "pl_${System.currentTimeMillis()}.m3u")
-                    contentResolver.openInputStream(uri)!!.use { i -> f.outputStream().use { i.copyTo(it) } }
-                    f.absolutePath
+                    var ok = true
+                    try {
+                        val input = contentResolver.openInputStream(uri)
+                            ?: throw java.io.IOException("no stream")
+                        input.use { i ->
+                            f.outputStream().use { o ->
+                                val buf = ByteArray(64 * 1024)
+                                var total = 0L
+                                while (true) {
+                                    val n = i.read(buf)
+                                    if (n < 0) break
+                                    total += n
+                                    if (total > 16L * 1024 * 1024) { ok = false; break }
+                                    o.write(buf, 0, n)
+                                }
+                            }
+                        }
+                    } catch (e: Exception) { ok = false }
+                    if (ok) f.absolutePath else { f.delete(); null }
                 } catch (e: Exception) { null }
-                runOnUiThread { done?.success(path) }
+                // Engine may be gone by now: a late reply must not throw.
+                runOnUiThread { try { done?.success(path) } catch (e: Exception) { } }
             }.start()
         }
         if (requestCode == saveRequest) {
             val uri = data?.data
-            var saved = false
-            if (resultCode == RESULT_OK && uri != null) {
-                try {
+            // Capture + clear first: writing a large merged playlist
+            // on the main thread ANR'd, and a second saveFile call
+            // during the write must not see the stale pending result.
+            val done = fileResult; val text = fileText ?: ""
+            fileResult = null; fileText = null
+            if (resultCode != RESULT_OK || uri == null) {
+                try { done?.success(false) } catch (e: Exception) { }
+            } else Thread {
+                val saved = try {
                     contentResolver.openOutputStream(uri)?.use {
-                        it.write((fileText ?: "").toByteArray())
-                        saved = true
-                    }
-                } catch (e: Exception) {
-                    saved = false
-                }
-            }
-            fileResult?.success(saved)
-            fileResult = null
-            fileText = null
+                        it.write(text.toByteArray()); true
+                    } ?: false
+                } catch (e: Exception) { false }
+                runOnUiThread { try { done?.success(saved) } catch (e: Exception) { } }
+            }.start()
         }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val prefs = getSharedPreferences("onair", Context.MODE_PRIVATE)
+        Downloads.setup(this)
+        // Inline reel player (86/92): ExoPlayer platform view, no new
+        // .kt file, so the existing workflow cp list already covers it.
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            "onair/inline",
+            InlineVideoFactory(flutterEngine.dartExecutor.binaryMessenger))
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "onair")
+        // Engine recreated: the old Chat's Firestore listener would
+        // otherwise keep invoking the dead channel forever.
+        chat?.stop()
         val c = Chat(this, channel).also { chat = it }
         channel.setMethodCallHandler { call, result ->
                 when (call.method) {
-                    "get" -> result.success(prefs.getString(call.argument<String>("key"), null))
+                    // getString throws ClassCastException on a key the
+                    // native side stored as Int/Long (playerRestore*);
+                    // a Dart read of such a key must reply, not crash.
+                    "get" -> result.success(call.argument<String>("key")
+                        ?.let { try { prefs.getString(it, null) }
+                                catch (e: Exception) { null } })
                     "set" -> {
-                        prefs.edit().putString(call.argument<String>("key"), call.argument<String>("value")).apply()
+                        // A null key threw inside getString/putString
+                        // and killed the handler instead of replying.
+                        call.argument<String>("key")?.let {
+                            prefs.edit().putString(it, call.argument<String>("value")).apply()
+                        }
+                        result.success(null)
+                    }
+                    // Clear-all: wipe whole pref files so dynamic keys
+                    // (mangaPage:*, mangaOcr:*, chat name_*) and browser
+                    // history/bookmarks cannot survive the wipe; sign
+                    // the chat account out too (dialog promises token
+                    // removal). Download records/files are left alone:
+                    // deleting user files silently would be worse.
+                    "clearPrefs" -> {
+                        prefs.edit().clear().apply()
+                        getSharedPreferences("browser", Context.MODE_PRIVATE)
+                            .edit().clear().apply()
+                        c.signOut()
                         result.success(null)
                     }
                     "chatStart" -> { c.init(); c.start(); result.success(null) }
                     "chatStop" -> { c.stop(); result.success(null) }
                     "chatSignIn" -> { c.signIn(); result.success(null) }
                     "chatSignOut" -> { c.signOut(); result.success(null) }
-                    "chatSend" -> { c.send(call.argument<String>("value")!!); result.success(null) }
-                    "chatRename" -> { c.rename(call.argument<String>("value")!!); result.success(null) }
-                    "chatDelete" -> { c.delete(call.argument<String>("value")!!); result.success(null) }
+                    "chatSend" -> { call.argument<String>("value")?.let { c.send(it) }; result.success(null) }
+                    "chatRename" -> { call.argument<String>("value")?.let { c.rename(it) }; result.success(null) }
+                    "chatDelete" -> { call.argument<String>("value")?.let { c.delete(it) }; result.success(null) }
+                    "chatToken" -> c.token(result)
                     "update" -> c.latest(result)
                     "shows" -> c.shows(result)
-                    "showSave" -> c.showSave(call.arguments<Map<String, Any>>()!!, result)
-                    "showDelete" -> c.showDelete(call.argument<String>("id")!!, result)
+                    "showSave" -> {
+                        val data = call.arguments<Map<String, Any>>()
+                        if (data == null) result.error("shows", "bad data", null)
+                        else c.showSave(data, result)
+                    }
+                    "showDelete" -> {
+                        val id = call.argument<String>("id")
+                        if (id.isNullOrBlank()) result.error("shows", "bad id", null)
+                        else c.showDelete(id, result)
+                    }
                     "openLink" -> {
-                        val link = android.net.Uri.parse(call.argument<String>("value"))
-                        if (link.scheme == "https") startActivity(Intent(Intent.ACTION_VIEW, link))
+                        // Null/malformed/no-browser must not crash the
+                        // update check; https with a real host only.
+                        val link = try {
+                            android.net.Uri.parse(call.argument<String>("value") ?: "")
+                        } catch (e: Exception) { null }
+                        if (link != null && link.scheme == "https" &&
+                            !link.host.isNullOrEmpty()) {
+                            try {
+                                startActivity(Intent(Intent.ACTION_VIEW, link))
+                            } catch (e: Exception) { /* no browser app */ }
+                        }
                         result.success(null)
                     }
                     "netType" -> result.success(netType())
-                    "storage" -> result.success(dataDir.walkTopDown().filter { it.isFile }.map { it.length() }.sum())
+                    "storage" -> Thread {
+                        val total = try {
+                            dataDir.walkTopDown().filter { it.isFile }.map { it.length() }.sum()
+                        } catch (e: Exception) { 0L }
+                        runOnUiThread { try { result.success(total) } catch (e: Exception) { } }
+                    }.start()
                     "openFile" -> {
                         if (openResult != null) result.success(null)
                         else {
                             openResult = result
-                            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
-                                .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 7302)
+                            try {
+                                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
+                                    .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 7302)
+                            } catch (e: Exception) {
+                                // No documents provider: complete the
+                                // Dart future instead of crashing.
+                                openResult = null
+                                result.success(null)
+                            }
                         }
                     }
                     "saveFile" -> {
@@ -97,26 +199,92 @@ class MainActivity : FlutterActivity() {
                         else {
                             fileText = call.argument<String>("value")
                             fileResult = result
-                            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT)
-                                .addCategory(Intent.CATEGORY_OPENABLE)
-                                .setType("audio/x-mpegurl")
-                                .putExtra(Intent.EXTRA_TITLE, "Onair-merged.m3u"), saveRequest)
+                            try {
+                                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT)
+                                    .addCategory(Intent.CATEGORY_OPENABLE)
+                                    .setType("audio/x-mpegurl")
+                                    .putExtra(Intent.EXTRA_TITLE, "Onair-merged.m3u"), saveRequest)
+                            } catch (e: Exception) {
+                                fileResult = null
+                                fileText = null
+                                result.success(false)
+                            }
                         }
                     }
                     "browse" -> {
+                        // Explicit start still throws if the built
+                        // manifest lost BrowserActivity (workflow sed
+                        // drift): toast + reply, never crash the tap.
+                        try {
                         startActivity(Intent(this, BrowserActivity::class.java)
-                            .putExtra("url", call.argument<String>("url")))
+                            .putExtra("url", call.argument<String>("url"))
+                            .putExtra("hideBar", call.argument<Boolean>("hideBar") ?: false)
+                            .putExtra("undercover", call.argument<Boolean>("undercover") ?: false))
+                        } catch (e: Exception) {
+                            android.widget.Toast.makeText(this,
+                                "Browser খোলা যায়নি",
+                                android.widget.Toast.LENGTH_SHORT).show()
+                        }
                         result.success(null)
                     }
                     "downloads" -> {
-                        startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS))
+                        try {
+                            startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS))
+                        } catch (e: Exception) { /* no downloads app */ }
+                        result.success(null)
+                    }
+                    "dlList" -> result.success(Downloads.list().map { i ->
+                        mapOf("id" to i.id, "url" to i.url, "name" to i.name,
+                            "ext" to i.ext, "state" to i.state.name,
+                            "total" to i.total, "done" to i.done,
+                            "speed" to i.speed, "error" to i.error,
+                            "out" to i.outUri, "progress" to i.progress().toDouble())
+                    })
+                    "dlAdd" -> dlAdd(call, result)
+                    "dlAction" -> {
+                        val id = call.argument<Number>("id")?.toLong() ?: 0L
+                        when (call.argument<String>("action")) {
+                            "pause" -> Downloads.pause(id)
+                            "resume" -> Downloads.start(id)
+                            "remove" -> Downloads.remove(id, false)
+                            "clearFinished" -> Downloads.clearFinished()
+                            "pauseAll" -> Downloads.pauseAll()
+                            "startAll" -> Downloads.startAll()
+                        }
                         result.success(null)
                     }
                     "play" -> {
-                        startActivity(Intent(this, PlayerActivity::class.java)
-                            .putStringArrayListExtra("urls", ArrayList(call.argument<List<String>>("urls")!!))
-                            .putStringArrayListExtra("names", ArrayList(call.argument<List<String>>("names")!!))
-                            .putExtra("index", call.argument<Int>("index") ?: 0))
+                        val intent = Intent(this, PlayerActivity::class.java)
+                            .putStringArrayListExtra("urls",
+                                ArrayList(call.argument<List<String>>("urls") ?: emptyList()))
+                            .putStringArrayListExtra("names",
+                                ArrayList(call.argument<List<String>>("names") ?: emptyList()))
+                            .putExtra("index", call.argument<Int>("index") ?: 0)
+                            .putExtra("shorts", call.argument<Boolean>("shorts") ?: false)
+                            .putExtra("startMs",
+                                // Cap at 12h: a bogus huge startSec
+                                // overflowed startMs / sought past
+                                // any real stream (46).
+                                ((call.argument<Number>("startSec")?.toLong() ?: 0L)
+                                    .coerceIn(0L, 43_200L)) * 1000L)
+                            .putExtra("referer", call.argument<String>("referer"))
+                            .putStringArrayListExtra("referers",
+                                ArrayList(call.argument<List<String>>("referers")
+                                    ?: emptyList()))
+                        call.argument<Map<String, String>>("headers")?.let {
+                            intent.putExtra("headers", HashMap(it))
+                        }
+                        // Same manifest-drift guard as browse:
+                        // Kick/YouTube/Show play taps must not crash
+                        // if PlayerActivity is missing from the
+                        // built manifest; the Dart future completes.
+                        try {
+                            startActivity(intent)
+                        } catch (e: Exception) {
+                            android.widget.Toast.makeText(this,
+                                "Player খোলা যায়নি",
+                                android.widget.Toast.LENGTH_SHORT).show()
+                        }
                         result.success(null)
                     }
                     else -> result.notImplemented()
@@ -124,10 +292,86 @@ class MainActivity : FlutterActivity() {
             }
     }
 
+    /**
+     * Probe first (old engine), then start. A landing page (HTML) is
+     * refused honestly — the user opens it in the browser instead of
+     * saving a web page renamed .mp4. Direct file + HLS only.
+     */
+    private fun dlAdd(call: io.flutter.plugin.common.MethodCall,
+                      result: MethodChannel.Result) {
+        val url = (call.argument<String>("url") ?: "").trim().take(8192)
+        val name = (call.argument<String>("name") ?: "").trim().take(300)
+        val wantExt = (call.argument<String>("ext") ?: "").lowercase().take(10)
+        val ref = (call.argument<String>("referer") ?: "").take(4096)
+        if (!url.startsWith("http://", true) &&
+            !url.startsWith("https://", true)) {
+            result.success(mapOf("ok" to false, "error" to "সরাসরি download link নয়"))
+            return
+        }
+        if (Downloads.list().any { it.url == url &&
+                it.state != DlState.DONE && it.state != DlState.FAILED }) {
+            result.success(mapOf("ok" to true, "error" to "আগেই download হচ্ছে"))
+            return
+        }
+        // Progress notification needs this on Android 13+; download runs either way.
+        if (Build.VERSION.SDK_INT >= 33 && !isFinishing && !isDestroyed &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            try {
+                requestPermissions(
+                    arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7303)
+            } catch (e: Exception) { /* download runs without it */ }
+        }
+        // Probe reply can land after the engine detached: a late
+        // result.success then throws instead of completing Dart.
+        fun reply(value: Any?) {
+            try { result.success(value) } catch (e: Exception) { }
+        }
+        Downloads.probe(url, ref, "") { p ->
+            val landing = p.ext.lowercase() in
+                setOf("html", "htm", "php", "aspx", "jsp")
+            when {
+                !p.ok -> reply(mapOf("ok" to false,
+                    "error" to p.error.ifBlank { "Link-টা download করা গেল না" }))
+                landing -> reply(mapOf("ok" to false,
+                    "error" to "এটা download page — browser-এ খুলে download করুন"))
+                else -> {
+                    // Two fast taps both passed the first duplicate
+                    // check while probing: recheck before adding.
+                    if (Downloads.list().any { it.url == url &&
+                            it.state != DlState.DONE && it.state != DlState.FAILED }) {
+                        reply(mapOf("ok" to true, "error" to "আগেই download হচ্ছে"))
+                        return@probe
+                    }
+                    // Probe "bin" (octet-stream) trusts the caller's known
+                    // video ext; HLS keeps the probe ext (ts/mp4).
+                    val ext = if (p.hls) p.ext
+                        else if (p.ext == "bin" && wantExt in
+                            setOf("mp4", "mkv", "webm", "ts", "mov", "zip", "rar"))
+                            wantExt
+                        else p.ext.ifBlank { wantExt.ifBlank { "mp4" } }
+                    val item = Downloads.add(DlRequest(
+                        url = url,
+                        name = name.ifBlank { p.name.ifBlank { "video" } },
+                        ext = ext, ref = ref, hls = p.hls))
+                    reply(mapOf("ok" to true, "id" to item.id))
+                }
+            }
+        }
+    }
+
     private fun netType(): String {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return "Offline"
-        return if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) "Wi-Fi" else "Mobile"
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? ConnectivityManager ?: return "Offline"
+        val caps = try {
+            cm.getNetworkCapabilities(cm.activeNetwork)
+        } catch (e: Exception) { null } ?: return "Offline"
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+            else -> "Mobile"
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -137,13 +381,28 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
-        useFastestRefresh()
+        try { useFastestRefresh() } catch (e: Exception) { }
+        // WAITING_WIFI downloads hold no service/locks while waiting;
+        // app resume is one of their wake-up checks (the network
+        // callback in Downloads is the other). No-op on mobile data.
+        try { Downloads.resumeWaiting() } catch (e: Exception) { }
+    }
+
+    override fun onDestroy() {
+        // A throw here skipped super.onDestroy (leaked engine).
+        try { chat?.stop() } catch (e: Exception) { }
+        // Pending picker futures must not outlive the activity.
+        openResult = null; fileResult = null; fileText = null
+        super.onDestroy()
     }
 
     @Suppress("DEPRECATION")
     private fun useFastestRefresh() {
         if (Build.VERSION.SDK_INT < 23) return
-        val display = windowManager.defaultDisplay
+        // defaultDisplay/mode are platform types: a null here
+        // crashed onCreate/onResume before Flutter even drew.
+        try {
+        val display = windowManager.defaultDisplay ?: return
         val now = display.mode
         val best = display.supportedModes
             .filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }
@@ -151,5 +410,166 @@ class MainActivity : FlutterActivity() {
         val params = window.attributes
         params.preferredDisplayModeId = best.modeId
         window.attributes = params
+        } catch (e: Exception) { /* refresh rate is a bonus only */ }
+    }
+}
+
+/**
+ * Inline reel video factory (86 JAV Shorts / 92 Wetreel-Reddit).
+ * Creation params: url, referer, muted, loop. Per-view channel
+ * "onair/inline_<id>": play / pause / setMuted / seekTo / state
+ * (positionMs, durationMs, playing, buffering, error).
+ */
+class InlineVideoFactory(private val messenger: BinaryMessenger) :
+    PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+    override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
+        @Suppress("UNCHECKED_CAST")
+        val params = args as? Map<String, Any?> ?: emptyMap()
+        return InlineVideoView(context, messenger, viewId, params)
+    }
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+class InlineVideoView(
+    context: Context,
+    messenger: BinaryMessenger,
+    viewId: Int,
+    params: Map<String, Any?>,
+) : PlatformView {
+    private val root = FrameLayout(context).apply { setBackgroundColor(Color.BLACK) }
+    private val texture = TextureView(context)
+    private var player: ExoPlayer? = null
+    private var error = ""
+    private var disposed = false
+    private val channel = MethodChannel(messenger, "onair/inline_$viewId")
+
+    init {
+        root.addView(texture, FrameLayout.LayoutParams(-1, -1))
+        val url = params["url"] as? String ?: ""
+        val referer = params["referer"] as? String ?: ""
+        val muted = params["muted"] as? Boolean ?: true
+        val loop = params["loop"] as? Boolean ?: true
+        if (url.startsWith("http://") || url.startsWith("https://")) {
+          // ExoPlayer build/setup can throw (no codec/provider):
+          // platform-view creation must degrade to the error chip
+          // Dart already shows, not crash the reel page.
+          try {
+            // Same scoped factory as the player: a malformed referer
+            // is dropped, an https page referer is origin-reduced
+            // on a cleartext stream, credentials never enter here.
+            val cleanReferer = ScopedHttpDataSourceFactory.cleanReferer(referer)
+            val http = ScopedHttpDataSourceFactory(
+                "Mozilla/5.0 (Linux; Android 13; RMX3363) " +
+                    "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                    "Chrome/124.0 Mobile Safari/537.36",
+                if (cleanReferer != null) mapOf("Referer" to cleanReferer)
+                else emptyMap(),
+                setOfNotNull(ScopedHttpDataSourceFactory.hostOf(url),
+                    ScopedHttpDataSourceFactory.hostOf(cleanReferer)))
+            val p = ExoPlayer.Builder(context)
+                .setMediaSourceFactory(
+                    DefaultMediaSourceFactory(DefaultDataSource.Factory(context, http)))
+                .build()
+            player = p
+            p.setVideoTextureView(texture)
+            p.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+            p.volume = if (muted) 0f else 1f
+            p.addListener(object : Player.Listener {
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    applyCrop(videoSize)
+                }
+                override fun onPlayerError(e: PlaybackException) {
+                    error = e.errorCodeName
+                }
+                override fun onPlaybackStateChanged(state: Int) {
+                    if (state == Player.STATE_READY) error = ""
+                }
+            })
+            texture.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                player?.videoSize?.let { applyCrop(it) }
+            }
+            p.setMediaItem(MediaItem.fromUri(url))
+            p.prepare()
+            p.playWhenReady = true // muted autoplay, like Javtiful/RedGIFs
+          } catch (e: Exception) {
+            error = "player-init"
+            try { player?.release() } catch (_: Exception) { }
+            player = null
+          }
+        } else {
+            error = "bad-url"
+        }
+        channel.setMethodCallHandler { call, result ->
+            // A call already in flight when dispose() released the
+            // player must not command the released ExoPlayer.
+            if (disposed) { result.success(null); return@setMethodCallHandler }
+            try {
+            val p = player
+            when (call.method) {
+                "play" -> { p?.play(); result.success(null) }
+                "pause" -> { p?.pause(); result.success(null) }
+                "setMuted" -> {
+                    p?.volume = if (call.argument<Boolean>("muted") == true) 0f else 1f
+                    result.success(null)
+                }
+                "seekTo" -> {
+                    val ms = call.argument<Number>("positionMs")?.toLong() ?: 0L
+                    val dur = p?.duration ?: 0L
+                    p?.seekTo(if (dur > 0) ms.coerceIn(0L, dur) else ms.coerceAtLeast(0L))
+                    result.success(null)
+                }
+                "state" -> result.success(mapOf(
+                    "positionMs" to (p?.currentPosition?.coerceAtLeast(0L) ?: 0L),
+                    "durationMs" to (p?.duration?.takeIf { it != C.TIME_UNSET }
+                        ?.coerceAtLeast(0L) ?: 0L),
+                    "playing" to (p?.isPlaying ?: false),
+                    "buffering" to (p?.playbackState == Player.STATE_BUFFERING),
+                    "error" to error))
+                else -> result.notImplemented()
+            }
+            } catch (_: Exception) {
+                try { result.success(null) } catch (_: Exception) { }
+            }
+        }
+    }
+
+    /** Center-crop (fill) the TextureView, vertical-reel style. */
+    private fun applyCrop(size: VideoSize) {
+        if (disposed || size.width <= 0 || size.height <= 0) return
+        val vw = texture.width.toFloat()
+        val vh = texture.height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        // Rotated video displays swapped; cropping by coded size
+        // stretched a portrait reel the wrong way.
+        val rotated = size.unappliedRotationDegrees == 90 ||
+            size.unappliedRotationDegrees == 270
+        val sw = if (rotated) size.height else size.width
+        val sh = if (rotated) size.width else size.height
+        val scale = maxOf(vw / sw, vh / sh)
+        val sx = scale * sw / vw
+        val sy = scale * sh / vh
+        if (!sx.isFinite() || !sy.isFinite()) return
+        try {
+            texture.setTransform(Matrix().apply {
+                setScale(sx, sy, vw / 2f, vh / 2f)
+            })
+        } catch (_: Exception) { }
+    }
+
+    override fun getView(): View = root
+
+    override fun dispose() {
+        if (disposed) return
+        disposed = true
+        channel.setMethodCallHandler(null)
+        player?.let {
+            // A throw here (codec already gone) crashed the swipe
+            // that disposed the reel; each step is best-effort.
+            try { it.stop() } catch (_: Exception) { }
+            try { it.clearVideoTextureView(texture) } catch (_: Exception) { }
+            try { it.release() } catch (_: Exception) { }
+        }
+        player = null
+        root.removeAllViews()
     }
 }
