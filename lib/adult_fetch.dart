@@ -136,7 +136,7 @@ class AdultSite {
   final String id;
   final String name;
   final String base;
-  // {q}=percent, {p}=plus, {d}=dash-lower
+  // {q}=percent, {p}=plus, {d}=dash-lower, {u}=underscore-lower
   final String searchPath;
   final String tag; // jav | adult | western | exclusive | hentai | indian
   final List<List<String>> backups; // [base, searchPath] fallback only
@@ -156,9 +156,11 @@ String fillPath(String path, String q) {
       .replaceAll(RegExp(r'^-+|-+$'), '');
   // Non-Latin queries (actress/studio names) dash to '' and would
   // search '/search//' — fall back to the percent form there.
+  final String und = dash.replaceAll('-', '_');
   return path
       .replaceAll('{q}', pct)
       .replaceAll('{p}', plus)
+      .replaceAll('{u}', und.isEmpty ? pct : und)
       .replaceAll('{d}', dash.isEmpty ? pct : dash);
 }
 
@@ -206,7 +208,27 @@ const List<AdultSite> javSites = <AdultSite>[
       'jav'),
 ];
 
+/// Old TB_SITES western tube sites (build-91) + FullPorn/xMovies/
+/// PissVids/AnalVids/HQPorner/Trexporn. Search paths copied from
+/// old TB_SITES p:; studio search still uses its explicit order
+/// list, so these never enter Studio search ahead of FullPorn.
 const List<AdultSite> westernSites = <AdultSite>[
+  AdultSite('xvideos', 'XVideos', 'https://www.xvideos.com',
+      '/?k={p}', 'adult'),
+  AdultSite('xnxx', 'XNXX', 'https://www.xnxx.com', '/search/{u}',
+      'adult'),
+  AdultSite('pornhub', 'Pornhub', 'https://www.pornhub.com',
+      '/video/search?search={p}', 'adult'),
+  AdultSite('eporner', 'Eporner', 'https://www.eporner.com',
+      '/search/{d}/', 'adult'),
+  AdultSite('porntrex', 'Porntrex', 'https://porntrex.porn',
+      '/searchgate.php?q={p}', 'adult'),
+  AdultSite('noodlemagazine', 'Noodlemagazine',
+      'https://noodlemagazine.com', '/video/{q}', 'adult'),
+  AdultSite('sxyprn', 'Sxyprn', 'https://sxyprn.com', '/{d}.html',
+      'adult'),
+  AdultSite('xhamster', 'xHamster', 'https://xhamster.com',
+      '/search?q={p}', 'adult'),
   AdultSite('fullporn', 'FullPorn', 'https://www.fullporn.to',
       '/search/{d}/', 'adult'),
   AdultSite('xmovies', 'xMovies', 'https://xmovies.site', '/search/{d}',

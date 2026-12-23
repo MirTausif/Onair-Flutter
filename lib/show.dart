@@ -1441,13 +1441,41 @@ class _ShowDetailState extends State<ShowDetail> {
     // the same dead link under another quality label.
     final ordered = [o, ...streams.where((x) => x != o)];
     final seenUrl = <String>{};
-    final ready = [
+    final deduped = [
       for (final x in ordered)
         if (seenUrl.add(x.url)) x
     ];
+    // Never hand landing HTML to the player: while _resolve() is
+    // still running, options are raw catalogue spec rows (Rtally
+    // Vidara/LuluVid/FileMoon embed pages), and Play Now / a server
+    // tap in that window fed the embed page to ExoPlayer
+    // (ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED). Resolve each
+    // embed to its actual file here too; one that will not resolve
+    // drops out and the next server in the queue plays instead.
+    final ready = await resolveLandingOptions(deduped);
+    if (!mounted) return;
+    if (ready.isEmpty) {
+      // No server resolved to a file: no player, no error dialog —
+      // re-resolve, which auto-nexts to the next working source.
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(
+            content: Text('এই server চলল না, অন্য source দেখছি।'),
+            behavior: SnackBarBehavior.floating));
+      await _resolve();
+      return;
+    }
+    // Per-server referers: a resolved embed's CDN checks its own
+    // embed origin, and auto-next must not carry the previous
+    // server's page URL to a different host.
     await play([for (final x in ready) x.url],
         [for (final x in ready) '${widget.item.title} · ${x.label}'], 0,
-        referer: o.referer.isNotEmpty ? o.referer : s.pageUrl);
+        referer: ready.first.referer.isNotEmpty
+            ? ready.first.referer
+            : s.pageUrl,
+        referers: [
+          for (final x in ready) x.referer.isNotEmpty ? x.referer : s.pageUrl
+        ]);
   }
 
   Future<void> _playNow() async {

@@ -239,15 +239,17 @@ class _SettingsState extends State<SettingsScreen> {
   Future<void> _googleHonest() => showDialog<void>(
         context: context,
         builder: (d) => AlertDialog(
-          title: const Text('Google login ekhon hobe na'),
-          content: const Text(
-              'Ei build-e Firebase config nai, tai Google diye login '
-              'kora jabe na. Guest mode-ei thakun — data phone-e save '
-              'hocche. Firebase config ele Google login chalu hobe.'),
+          title: Text(tr('Google login is not available yet')),
+          content: Text(tr(
+              'Firebase is not configured in this build, so Google '
+              'login is not available. Stay in guest mode — your data '
+              'is being saved '
+              'on this phone. Google login will work once Firebase is '
+              'configured.')),
           actions: [
             FilledButton(
                 onPressed: () => Navigator.pop(d),
-                child: const Text('Bujhlam')),
+                child: Text(tr('Got it'))),
           ],
         ),
       );
@@ -256,17 +258,17 @@ class _SettingsState extends State<SettingsScreen> {
     final yes = await showDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Sign out / switch account?'),
-        content: const Text(
-            'Login screen-e fire jaben. Favorites, playlist ar My '
-            'Shows phone-ei thakbe, muchbe na.'),
+        title: Text(tr('Sign out / switch account?')),
+        content: Text(tr(
+            'You will return to the login screen. Favorites, playlists and '
+            'My Shows will stay on this phone and will not be deleted.')),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(d, false),
-              child: const Text('Na')),
+              child: Text(tr('No'))),
           FilledButton(
               onPressed: () => Navigator.pop(d, true),
-              child: const Text('Sign out')),
+              child: Text(tr('Sign out'))),
         ],
       ),
     );
@@ -278,13 +280,13 @@ class _SettingsState extends State<SettingsScreen> {
     final name = await showDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Profile name'),
+        title: Text(tr('Profile name')),
         content: TextField(
           controller: ctl,
           autofocus: true,
           maxLength: 40,
-          decoration: const InputDecoration(
-              hintText: 'Name (phone-ei save hobe)'),
+          decoration: InputDecoration(
+              hintText: tr('Name (saved on this phone)')),
           onSubmitted: (v) => Navigator.pop(d, v),
         ),
         actions: [

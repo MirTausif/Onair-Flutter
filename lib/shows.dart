@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'bridge.dart';
+import 'i18n.dart';
 import 'show.dart';
 import 'show_fetch.dart';
 import 'theme.dart';
@@ -200,9 +201,9 @@ class _ShowsState extends State<ShowsScreen> {
     }
     final shown = _cacheShown;
     return Scaffold(
-      appBar: AppBar(title: const Text('My Shows'), actions: [
+      appBar: AppBar(title: Text(tr('My Shows')), actions: [
         IconButton(
-            tooltip: 'Import shows (JSON)',
+            tooltip: tr('Import shows (JSON)'),
             icon: const Icon(Icons.file_upload_outlined),
             onPressed: _import),
         IconButton(icon: const Icon(Icons.add), onPressed: () => _edit()),
@@ -214,7 +215,7 @@ class _ShowsState extends State<ShowsScreen> {
                     padding: const EdgeInsets.symmetric(horizontal: 14),
                     child: TextField(
                       decoration:
-                          const InputDecoration(hintText: 'Search my shows'),
+                          InputDecoration(hintText: tr('Search my shows')),
                       onChanged: (v) => setState(() => query = v
                           .trim()
                           .toLowerCase()
@@ -231,19 +232,21 @@ class _ShowsState extends State<ShowsScreen> {
                         'tier': 'Tiers',
                         'stats': 'Stats'
                       }.entries)
-                        _chip(e.value, view == e.key, () => view = e.key),
+                        _chip(tr(e.value), view == e.key, () => view = e.key),
                       const SizedBox(width: 12),
                       for (final e in const {
                         'all': 'All',
                         'rated': 'Rated',
                         'wait': 'Waiting'
                       }.entries)
-                        _chip(e.value, filter == e.key, () => filter = e.key),
+                        _chip(tr(e.value), filter == e.key, () => filter = e.key),
                     ]),
                   ),
                   Padding(
                     padding: const EdgeInsets.all(8),
-                    child: Text('${list.length} shows · $rated rated'),
+                    child: Text(tr('{n} shows · {r} rated')
+                          .replaceAll('{n}', '${list.length}')
+                          .replaceAll('{r}', '$rated')),
                   ),
                   if (offline)
                     Padding(
@@ -254,14 +257,15 @@ class _ShowsState extends State<ShowsScreen> {
                         child: Row(children: [
                           const Icon(Icons.phone_android, size: 18),
                           const SizedBox(width: 8),
-                          const Expanded(
+                          Expanded(
                               child: Text(
-                                  'Sync off — login লাগবে না। List, tiers, '
-                                  'stats সব এই phone-এই save হচ্ছে; '
-                                  'Firebase চালু হলে sync হবে।',
-                                  style: TextStyle(fontSize: 13))),
+                                  tr('Sync off — no login needed. Your '
+                                      'list, tiers and stats are saved on '
+                                      'this phone; sync will start once '
+                                      'Firebase is enabled.'),
+                                  style: const TextStyle(fontSize: 13))),
                           TextButton(
-                              onPressed: _load, child: const Text('Retry')),
+                              onPressed: _load, child: Text(tr('Retry'))),
                         ]),
                       ),
                     ),
@@ -277,27 +281,28 @@ class _ShowsState extends State<ShowsScreen> {
                                       const Icon(Icons.movie_outlined,
                                           size: 44),
                                       const SizedBox(height: 10),
-                                      const Text('এখনো কোনো show নেই',
-                                          style: TextStyle(
+                                      Text(tr('No shows yet'),
+                                          style: const TextStyle(
                                               fontSize: 17,
                                               fontWeight: FontWeight.w700)),
                                       const SizedBox(height: 6),
-                                      const Text(
-                                          'নিজের দেখা show যোগ করুন, rating দিন — '
-                                          'List, Tiers আর Stats এখানেই দেখাবে।',
+                                      Text(
+                                          tr('Add shows you have watched and '
+                                              'rate them — List, Tiers and '
+                                              'Stats will appear here.'),
                                           textAlign: TextAlign.center),
                                       const SizedBox(height: 14),
                                       FilledButton.icon(
                                           onPressed: () => _edit(),
                                           icon: const Icon(Icons.add),
-                                          label: const Text('Add show')),
+                                          label: Text(tr('Add show'))),
                                     ]),
                               ),
                             ),
                           )
                         : shown.isEmpty && view != 'stats'
-                            ? const Center(
-                                child: Text('এই search/filter-এ কিছু নেই'))
+                            ? Center(
+                                child: Text(tr('Nothing in this search/filter')))
                             : view == 'tier'
                         ? _tierView(shown)
                         : view == 'stats'
@@ -350,7 +355,7 @@ class _ShowsState extends State<ShowsScreen> {
       if (!mounted) return;
       if (found.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Catalogue-এ পাওয়া যায়নি')));
+            SnackBar(content: Text(tr('Not found in the catalogue'))));
         return;
       }
       await pushOnce(context, MaterialPageRoute<void>(
@@ -358,7 +363,7 @@ class _ShowsState extends State<ShowsScreen> {
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Catalogue লোড হয়নি')));
+            SnackBar(content: Text(tr('Catalogue could not be loaded'))));
       }
     }
   }
@@ -410,31 +415,31 @@ class _ShowsState extends State<ShowsScreen> {
     final action = await showDialog<String>(
       context: context,
       builder: (c) => AlertDialog(
-        title: Text(m == null ? 'Add show' : 'Edit show'),
+        title: Text(tr(m == null ? 'Add show' : 'Edit show')),
         content: StatefulBuilder(
           builder: (c, setLocal) =>
               Column(mainAxisSize: MainAxisSize.min, children: [
             TextField(
                 controller: name,
-                decoration: const InputDecoration(hintText: 'Name')),
+                decoration: InputDecoration(hintText: tr('Name'))),
             TextField(
                 controller: rating,
                 keyboardType: const TextInputType.numberWithOptions(
                     decimal: true),
-                decoration: const InputDecoration(hintText: 'Rating 0-10')),
+                decoration: InputDecoration(hintText: tr('Rating 0-10'))),
             TextField(
                 controller: poster,
-                decoration: const InputDecoration(
-                    hintText: 'Poster URL (optional)')),
+                decoration: InputDecoration(
+                    hintText: tr('Poster URL (optional)'))),
             const SizedBox(height: 8),
             Row(children: [
               ChoiceChip(
-                  label: const Text('Series'),
+                  label: Text(tr('Series')),
                   selected: type == 's',
                   onSelected: (_) => setLocal(() => type = 's')),
               const SizedBox(width: 8),
               ChoiceChip(
-                  label: const Text('Movie'),
+                  label: Text(tr('Movie')),
                   selected: type == 'm',
                   onSelected: (_) => setLocal(() => type = 'm')),
             ]),
@@ -444,10 +449,10 @@ class _ShowsState extends State<ShowsScreen> {
           if (m != null)
             TextButton(
                 onPressed: () => Navigator.pop(c, 'delete'),
-                child: const Text('Delete')),
+                child: Text(tr('Delete'))),
           FilledButton(
               onPressed: () => Navigator.pop(c, 'save'),
-              child: const Text('Save')),
+              child: Text(tr('Save'))),
         ],
       ),
     );
@@ -463,14 +468,15 @@ class _ShowsState extends State<ShowsScreen> {
       final yes = await showDialog<bool>(
         context: context,
         builder: (c) => AlertDialog(
-          title: Text('Delete "${m?['t'] ?? ''}"?'),
+          title: Text(tr('Delete "{t}"?')
+              .replaceAll('{t}', '${m?['t'] ?? ''}')),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(c, false),
-                child: const Text('Cancel')),
+                child: Text(tr('Cancel'))),
             FilledButton(
                 onPressed: () => Navigator.pop(c, true),
-                child: const Text('Delete')),
+                child: Text(tr('Delete'))),
           ],
         ),
       );
@@ -485,7 +491,7 @@ class _ShowsState extends State<ShowsScreen> {
     // perfect 10: junk must be rejected, not rewarded.
     if (typedRating.isNotEmpty && (r == null || !r.isFinite)) {
       ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Rating সংখ্যা হতে হবে (0-10)')));
+          SnackBar(content: Text(tr('Rating must be a number (0-10)'))));
       return;
     }
     await _write('showSave', {
@@ -524,20 +530,20 @@ class _ShowsState extends State<ShowsScreen> {
       final ok = await showDialog<bool>(
         context: context,
         builder: (c) => AlertDialog(
-          title: const Text('Import shows'),
+          title: Text(tr('Import shows')),
           content: TextField(
             controller: ctrl,
             maxLines: 6,
-            decoration: const InputDecoration(
-                hintText: 'JSON list paste করুন — [{"t":"Name","r":9.5}]'),
+            decoration: InputDecoration(
+                hintText: tr('Paste a JSON list — [{"t":"Name","r":9.5}]')),
           ),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(c, false),
-                child: const Text('Cancel')),
+                child: Text(tr('Cancel'))),
             FilledButton(
                 onPressed: () => Navigator.pop(c, true),
-                child: const Text('Import')),
+                child: Text(tr('Import'))),
           ],
         ),
       );
@@ -578,12 +584,14 @@ class _ShowsState extends State<ShowsScreen> {
       }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text('Import শেষ — এখন ${all?.length ?? 0} shows')));
+            content: Text(tr('Import done — {n} shows now')
+                .replaceAll('{n}', '${all?.length ?? 0}'))));
       }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('JSON পড়া গেল না, কিছু বদলায়নি')));
+            SnackBar(content: Text(
+                tr('Could not read that JSON — nothing changed'))));
       }
     } finally {
       _importing = false;
@@ -706,7 +714,7 @@ class _ShowsState extends State<ShowsScreen> {
       itemCount: tierRows + (waiting.isNotEmpty ? 1 : 0),
       itemBuilder: (_, i) => i < tierRows
           ? target(i, row(_tiers[i].$1, _tiers[i].$3, groups[i]))
-          : row('Wait', Colors.grey, waiting),
+          : row(tr('Wait'), Colors.grey, waiting),
     );
   }
 
@@ -737,14 +745,14 @@ class _ShowsState extends State<ShowsScreen> {
       children: [
         Glass(
           child: Column(children: [
-            line('Total', '${list.length}'),
-            line('Rated', '${rated.length}'),
-            line('Waiting', '${list.length - rated.length}'),
-            line('Average',
+            line(tr('Total'), '${list.length}'),
+            line(tr('Rated'), '${rated.length}'),
+            line(tr('Waiting'), '${list.length - rated.length}'),
+            line(tr('Average'),
                 rated.isEmpty ? '—' : (sum / rated.length).toStringAsFixed(2)),
-            line('Rated %',
+            line(tr('Rated %'),
                 list.isEmpty ? '—' : '${(rated.length * 100 / list.length).round()}%'),
-            line('Median', () {
+            line(tr('Median'), () {
               if (rated.isEmpty) return '—';
               final rs = [for (final m in rated) (m['r'] as num).toDouble()]
                 ..sort();
@@ -756,11 +764,11 @@ class _ShowsState extends State<ShowsScreen> {
             }()),
             // The list is already sorted from highest to lowest.
             if (rated.isNotEmpty) ...[
-              line('Highest · ${mark(rated.first)}', '${rated.first['t']}'),
-              line('Lowest · ${mark(rated.last)}', '${rated.last['t']}'),
+              line('${tr('Highest')} · ${mark(rated.first)}', '${rated.first['t']}'),
+              line('${tr('Lowest')} · ${mark(rated.last)}', '${rated.last['t']}'),
             ],
-            line('Series', '${list.length - movies}'),
-            line('Movie', '$movies'),
+            line(tr('Series'), '${list.length - movies}'),
+            line(tr('Movie'), '$movies'),
           ]),
         ),
         const SizedBox(height: 14),
@@ -825,7 +833,7 @@ class _ShowsState extends State<ShowsScreen> {
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontWeight: FontWeight.w700)),
-              Text('${m['ty'] == 'm' ? 'Movie' : 'Series'}'
+              Text(tr(m['ty'] == 'm' ? 'Movie' : 'Series') +
                   '${va is num && va > 0 ? ' · TMDB ${va.toStringAsFixed(1)}' : ''}'),
             ]),
           ),

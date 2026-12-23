@@ -20,7 +20,7 @@ import 'theme.dart';
 
 /// First-launch login, like the old app: big Onair, Continue with
 /// Google (white pill), Continue as guest, guest note. Firebase
-/// config nai in this build, so Google cannot really sign in — the
+/// config is missing in this build, so Google cannot really sign in — the
 /// tap says that honestly instead of faking a login. Guest enters
 /// and the choice is remembered (authMode pref, playlists.dart);
 /// Settings > Profile can sign out / switch back to this screen.
@@ -30,16 +30,17 @@ class LoginScreen extends StatelessWidget {
   Future<void> _google(BuildContext context) => showDialog<void>(
         context: context,
         builder: (d) => AlertDialog(
-          title: const Text('Google login ekhon hobe na'),
-          content: const Text(
-              'Ei build-e Firebase config nai, tai Google diye login '
-              'kora jabe na. Guest hishebe dhukun — favorites, playlist '
-              'ar My Shows phone-ei save thakbe. Firebase config ele '
-              'Google login chalu hobe.'),
+          title: Text(tr('Google login is not available yet')),
+          content: Text(tr(
+              'Firebase is not configured in this build, so Google '
+              'login is not available. Continue as a guest — favorites, '
+              'playlists and '
+              'My Shows will be saved on this phone. Google login will '
+              'work once Firebase is configured.')),
           actions: [
             FilledButton(
                 onPressed: () => Navigator.pop(d),
-                child: const Text('Bujhlam')),
+                child: Text(tr('Got it'))),
           ],
         ),
       );
@@ -66,21 +67,21 @@ class LoginScreen extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 16),
-                Text('Welcome to Onair',
+                Text(tr('Welcome to Onair'),
                     style: TextStyle(
                         fontSize: 26,
                         fontWeight: FontWeight.w800,
                         color: c.onSurface)),
                 const SizedBox(height: 8),
                 Text(
-                    'Live TV, movies, series ar aro onek kichu — '
-                    'ek app-ei.',
+                    tr('Live TV, movies, series and much more — '
+                        'all in one app.'),
                     style: TextStyle(color: c.onSurfaceVariant)),
                 const SizedBox(height: 40),
                 // Continue with Google: white pill like the old app.
                 Semantics(
                   button: true,
-                  label: 'Continue with Google',
+                  label: tr('Continue with Google'),
                   onTap: () => _google(context),
                   child: GestureDetector(
                     onTap: () => _google(context),
@@ -93,20 +94,20 @@ class LoginScreen extends StatelessWidget {
                         border: Border.all(
                             color: c.onSurface.withValues(alpha: .15)),
                       ),
-                      child: const Row(
+                      child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          Text('G',
+                          const Text('G',
                               style: TextStyle(
                                   fontSize: 20,
                                   fontWeight: FontWeight.w900,
                                   color: Color(0xFF4285F4))),
-                          SizedBox(width: 12),
+                          const SizedBox(width: 12),
                           Flexible(
-                            child: Text('Continue with Google',
+                            child: Text(tr('Continue with Google'),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
+                                style: const TextStyle(
                                     fontSize: 16,
                                     fontWeight: FontWeight.w700,
                                     color: Color(0xFF1F1F1F))),
@@ -119,7 +120,7 @@ class LoginScreen extends StatelessWidget {
                 const SizedBox(height: 14),
                 Semantics(
                   button: true,
-                  label: 'Continue as guest',
+                  label: tr('Continue as guest'),
                   onTap: chooseGuest,
                   child: GestureDetector(
                     onTap: chooseGuest,
@@ -131,7 +132,7 @@ class LoginScreen extends StatelessWidget {
                         borderRadius: BorderRadius.circular(28),
                         border: Border.all(color: Colors.white38),
                       ),
-                      child: Text('Continue as guest',
+                      child: Text(tr('Continue as guest'),
                           textAlign: TextAlign.center,
                           style: TextStyle(
                               fontSize: 16,
@@ -142,10 +143,10 @@ class LoginScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 20),
                 Text(
-                    'Guest hishebe dhukle login charai sob cholbe. '
-                    'Favorites, playlist ar My Shows ei phone-ei save '
-                    'thakbe — onno phone-e sync hobe na, karon ekhon '
-                    'Firebase config nai.',
+                    tr('As a guest, everything works without login. '
+                        'Favorites, playlists and My Shows are saved on '
+                        'this phone only — they will not sync to another '
+                        'phone, because Firebase is not configured yet.'),
                     textAlign: TextAlign.center,
                     style: TextStyle(
                         fontSize: 13, color: c.onSurfaceVariant)),
@@ -973,16 +974,27 @@ class _NavButtonState extends State<_NavButton> {
               children: [
                 NavIcon(widget.path, color: color, filled: widget.filled),
                 const SizedBox(height: 2),
-                // 320dp: item is ~48dp, 'Gaming Arena' ellipsized
-                // to 'Gaming…' at 11px; 10px keeps more of it.
-                Text(widget.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    textScaler: TextScaler.noScaling,
-                    style: TextStyle(
-                        fontSize:
-                            MediaQuery.sizeOf(context).width < 340 ? 10 : 11,
-                        color: color)),
+                // 6 tabs visible: each item is ~54dp on a 360dp
+                // phone, so 'Categories'/'Community' (and 'Gaming
+                // Arena') ellipsized to 'Categori…'/'Communit…'.
+                // Fit the WHOLE label instead: FittedBox scales the
+                // text down just enough to fit the item width, so
+                // no label is ever cut; short labels stay full size.
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(widget.label,
+                        maxLines: 1,
+                        softWrap: false,
+                        textScaler: TextScaler.noScaling,
+                        style: TextStyle(
+                            fontSize: MediaQuery.sizeOf(context).width < 340
+                                ? 10
+                                : 11,
+                            color: color)),
+                  ),
+                ),
               ],
             ),
           ),

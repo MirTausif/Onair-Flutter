@@ -148,8 +148,79 @@ class StreamOption {
   final bool isDownload;
   final int episode;
   final int season;
-  bool get isDirect =>
-      url.contains('.m3u8') || url.contains('.mp4') || url.contains('.mkv');
+  bool get isDirect => isDirectStreamUrl(url);
+
+  /// Not a direct file: an embed/landing page (Vidara/LuluVid/
+  /// FileMoon /e/…), an episode/watch page, or an unknown-shape
+  /// server URL. It must be resolved to its actual stream first
+  /// (resolveLandingOptions: redirect/media-sniff keeps a real file
+  /// behind such a URL) — feeding landing HTML to ExoPlayer was the
+  /// ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED screenshot (Hope,
+  /// Rtally Vidara/LuluVid). Old build-91 cgIsLanding rule, plus
+  /// luluvid.com which the old host list missed.
+  bool get isLanding => !isDownload && !isDirect;
+}
+
+/// A URL ExoPlayer can open as media: media extension in the PATH
+/// (a ".mp4" only in the query of an embed page is not a file),
+/// Streamtape get_video, googlevideo videoplayback, or an HLS .txt
+/// playlist (old cgIsDirect).
+bool isDirectStreamUrl(String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty) {
+    return false;
+  }
+  final path = uri.path.toLowerCase();
+  if (RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts)$').hasMatch(path)) {
+    return true;
+  }
+  if (path.endsWith('/get_video') &&
+      RegExp(r'(^|\.)streamtape\.[a-z]+$').hasMatch(uri.host.toLowerCase())) {
+    return true;
+  }
+  if (path.contains('/videoplayback')) return true;
+  if (path.endsWith('.txt') &&
+      RegExp(r'hls|playlist|index|stream').hasMatch(path)) {
+    return true;
+  }
+  return false;
+}
+
+final RegExp _embedHostRe = RegExp(
+    r'(^|\.)(vidara\.[a-z]+|luluvid\.[a-z]+|lulustream\.[a-z]+|'
+    r'filemoon\.[a-z]+|morencius\.com|vidhide[a-z]*\.[a-z]+|'
+    r'streamwish\.[a-z]+|cloudwish\.[a-z]+|turbovidhls\.com|'
+    r'turbocloud\.[a-z]+|vidmoly\.[a-z]+|abyss\.[a-z]+|strmup\.cc|'
+    r'listeamed\.net|mixdrop\.[a-z]+|m1xdrop\.bz|dood[a-z]*\.[a-z]+|'
+    r'dooood\.[a-z]+|myvidplay\.com|streamtape\.[a-z]+|voe\.[a-z]+|'
+    r'earnvid\.[a-z]+|surrit\.[a-z]+|fc2stream\.tv|mostplayer\.com|'
+    r'vidcloudz\.[a-z]+|mycloudz\.cc|savedvids\.com|vide0\.net|'
+    r'streamhihi\.com|maxstream\.org|zumivids\.com|javhdz\.today)$');
+
+/// Landing/embed HTML, not media: a known embed host (Vidara,
+/// LuluVid, FileMoon, VidHide, StreamWish, TurboVid, Vidmoly,
+/// Abyss, StreamUp, Mixdrop, Dood, Streamtape, VOE…), an
+/// /e|embed|player|watch/ page, or an .html/.php page — unless the
+/// URL itself is a direct stream (isDirectStreamUrl wins, so a
+/// vidara CDN .m3u8 still plays). Keep in sync with the bridge.dart
+/// and PlayerActivity.kt landing gates.
+bool isLandingEmbedUrl(String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty) {
+    return false;
+  }
+  if (isDirectStreamUrl(url)) return false;
+  if (_embedHostRe.hasMatch(uri.host.toLowerCase())) return true;
+  final path = uri.path.toLowerCase();
+  if (RegExp(r'/(e|embed|player|watch)/[a-z0-9._~%/-]+$').hasMatch(path) ||
+      path.contains('/embed-')) {
+    return true;
+  }
+  return RegExp(r'\.(html?|php|aspx|jsp)$').hasMatch(path);
 }
 
 // ---------------------------------------------------------------------------
@@ -2636,6 +2707,528 @@ int _qualityIn(String s) {
   return m == null ? 0 : int.tryParse(m.group(1)!) ?? 0;
 }
 
+/// ------------------------------------------------------------------
+/// Landing/embed -> actual file resolution (Lane A, Hope screenshot).
+///
+/// Catalogue spec / extracted server rows for Rtally (Vidara, LuluVid,
+/// FileMoon, VidHide, StreamWish, TurboVid, Vidmoly, Abyss,
+/// StreamUp) and iframe/watch rows from title pages are EMBED PAGES,
+/// not files. Old build-91 never sent them to the player: cgIsLanding
+/// blocked them, cgResolveLanding fetched the embed page and
+/// javStreamIn/javEmbedHop extracted the direct m3u8/mp4 (packed-JS
+/// unpack included), and only that file reached ppBr; a landing that
+/// would not resolve fell through to the next source. This is that
+/// port. An option that still will not resolve is DROPPED here, so
+/// resolveSourceDetailed/UI auto-next moves to the next source
+/// instead of ExoPlayer showing ERROR_CODE_PARSING_CONTAINER_*.
+/// ------------------------------------------------------------------
+
+final RegExp _junkStreamRe = RegExp(
+    r'thumb|preview|trailer|teaser|paywall|vip[-_]?only|poster|banner|'
+    r'promo|sample|audio[-_]?only|/ads?/|adserver|doubleclick|'
+    r'googlesyndication|exoclick|popads',
+    caseSensitive: false);
+
+String _unescapeEmbed(String html) => html
+    .replaceAll(r'\/', '/')
+    .replaceAll(r'\"', '"')
+    .replaceAll(r'\u0026', '&')
+    .replaceAll(r'\u002f', '/')
+    .replaceAll(r'\u002F', '/')
+    .replaceAll('&amp;', '&')
+    .replaceAllMapped(
+        RegExp(r'''(["'(])//(?=[a-z0-9.-]+\.[a-z]{2,})''',
+            caseSensitive: false),
+        (m) => '${m.group(1)}https://');
+
+/// Dean Edwards packed-JS unpack (old javUnpacks): FileMoon/LuluVid/
+/// VidHide-family embed pages hide the JWPlayer sources inside
+/// eval(function(p,a,c,k,e,d){...}('...',radix,count,'words'.split('|'))).
+List<String> _unpackPacked(String html) {
+  final out = <String>[];
+  final re = RegExp(
+      r"""eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([^']*)'\.split\('\|'\)""");
+  for (final m in re.allMatches(html)) {
+    if (out.length >= 4) break;
+    try {
+      var body = m.group(1)!;
+      if (body.length > 400000) continue;
+      body = body.replaceAll(r"\'", "'").replaceAll(r'\\', r'\');
+      final radix = int.tryParse(m.group(2)!) ?? 0;
+      final count = int.tryParse(m.group(3)!) ?? 0;
+      final words = m.group(4)!.split('|');
+      if (radix < 2 || radix > 62 || count < 0 || count > 10000) continue;
+      if (words.length > 10000) continue;
+      String enc(int n) {
+        final r = n % radix;
+        final ch =
+            r > 35 ? String.fromCharCode(r + 29) : r.toRadixString(36);
+        return (n < radix ? '' : enc(n ~/ radix)) + ch;
+      }
+
+      final dict = <String, String>{};
+      final n = count < words.length ? count : words.length;
+      for (var i = 0; i < n; i++) {
+        if (words[i].isNotEmpty) dict[enc(i)] = words[i];
+      }
+      out.add(body.replaceAllMapped(RegExp(r'\b[A-Za-z0-9]+\b'),
+          (t) => dict[t.group(0)] ?? t.group(0)!));
+    } catch (_) {
+      // One malformed pack must not lose the plain-text stream.
+    }
+  }
+  return out;
+}
+
+/// Streamtape get_video construction (old javStIn).
+String? _streamtapeIn(String text) {
+  final re = RegExp(
+      r'''['"]((?:https?:)?//[^'"\s]+?/get_)['"]\s*\+\s*\(\s*['"]([^'"]+)['"]\s*\)((?:\s*\.substring\(\s*\d+\s*\))+)''');
+  for (final m in re.allMatches(text)) {
+    final host = RegExp(r'//([^/]+)/').firstMatch(m.group(1)!)?.group(1) ?? '';
+    if (!RegExp(r'(^|\.)streamtape\.[a-z]+$', caseSensitive: false)
+        .hasMatch(host)) {
+      continue;
+    }
+    var tail = m.group(2)!;
+    var ok = true;
+    for (final s in RegExp(r'substring\(\s*(\d+)\s*\)')
+        .allMatches(m.group(3)!)) {
+      final cut = int.tryParse(s.group(1)!) ?? 0;
+      if (cut > tail.length) {
+        ok = false;
+        break;
+      }
+      tail = tail.substring(cut);
+    }
+    if (ok && tail.startsWith('video?id=')) {
+      return 'https://$host/get_$tail&stream=1';
+    }
+  }
+  return null;
+}
+
+/// VOE application/json source decode (old javVoeIn/javVoeOne).
+String? _voeIn(String text) {
+  String? accept(String? v) {
+    if (v == null) return null;
+    var u = v.replaceAll(r'\u0026', '&').replaceAll(r'\u002f', '/');
+    if (u.startsWith('//')) u = 'https:$u';
+    if (!u.startsWith('http')) return null;
+    return isDirectStreamUrl(u) && !_junkStreamRe.hasMatch(u) ? u : null;
+  }
+
+  for (final m in RegExp(
+          r'''<script[^>]*type=["']application/json["'][^>]*>([\s\S]*?)</script>''',
+          caseSensitive: false)
+      .allMatches(text)) {
+    try {
+      dynamic data = jsonDecode(m.group(1)!);
+      if (data is List && data.isNotEmpty) data = data.first;
+      if (data is! Map) continue;
+      final raw = data['source'] ?? data['direct_access_url'];
+      if (raw is! String) continue;
+      final direct = accept(raw);
+      if (direct != null) return direct;
+      var t = raw.replaceAllMapped(RegExp(r'[a-zA-Z]'), (c) {
+        final ch = c.group(0)!;
+        final base = ch.codeUnitAt(0) <= 90 ? 65 : 97;
+        return String.fromCharCode(
+            (ch.codeUnitAt(0) - base + 13) % 26 + base);
+      });
+      for (final marker in const ['@\$', '^^', '~@', '%?', '*~', '!!', '#&']) {
+        t = t.split(marker).join('');
+      }
+      while (t.length % 4 != 0) {
+        t += '=';
+      }
+      var decoded = latin1.decode(base64Decode(t));
+      decoded = String.fromCharCodes(
+          decoded.codeUnits.map((c) => c - 3).toList().reversed);
+      while (decoded.length % 4 != 0) {
+        decoded += '=';
+      }
+      final inner = jsonDecode(latin1.decode(base64Decode(decoded)));
+      if (inner is Map) {
+        final hit = accept(
+            (inner['source'] ?? inner['direct_access_url'])?.toString());
+        if (hit != null) return hit;
+      }
+    } catch (_) {
+      // Not a VOE payload; the generic extraction still runs.
+    }
+  }
+  return null;
+}
+
+/// Best direct URL of one extension in [text]: master/playlist/index
+/// manifest first, then primary quality (1080p first, qualityRank),
+/// then page order. Trailer/preview/ad streams never win.
+String? _pickStream(String text, String ext) {
+  final re = RegExp(
+      'https?://[^\\s"\'<>\\\\]+?\\.$ext(?:\\?[^\\s"\'<>\\\\]*)?',
+      caseSensitive: false);
+  final seen = <String>{};
+  final hits = <(int, String)>[];
+  for (final m in re.allMatches(text)) {
+    final u = m.group(0)!.replaceAll(RegExp(r'[),.;]+$'), '');
+    if (_junkStreamRe.hasMatch(u) || !seen.add(u)) continue;
+    if (!isDirectStreamUrl(u)) continue;
+    hits.add((m.start, u));
+  }
+  if (hits.isEmpty) return null;
+  int master(String u) =>
+      RegExp(r'master|playlist|index', caseSensitive: false).hasMatch(u)
+          ? 0
+          : 1;
+  hits.sort((a, b) {
+    final m = master(a.$2).compareTo(master(b.$2));
+    if (m != 0) return m;
+    final q = qualityRank(_qualityIn(a.$2))
+        .compareTo(qualityRank(_qualityIn(b.$2)));
+    if (q != 0) return q;
+    return a.$1.compareTo(b.$1);
+  });
+  return hits.first.$2;
+}
+
+/// Direct stream inside an embed page (old javStreamIn): hls .txt,
+/// m3u8, VOE JSON, packed-JS sources, Streamtape get_video,
+/// base64 video_url, JWPlayer file/src, mp4/webm/mpd, relative
+/// stream paths. Null when the page carries no actual file — the
+/// caller then hops to a nested embed or drops the option; the
+/// landing HTML itself is never returned.
+String? extractDirectStream(String html, String pageUrl) {
+  if (html.isEmpty) return null;
+  final text = _unescapeEmbed(html);
+  String? hit;
+  final hlsTxt = RegExp(
+          r'''hls3["']?\s*[:=]\s*["']((?:https?:)?//[^"'\s]+?\.txt(?:\?[^"'\s]*)?)["']''',
+          caseSensitive: false)
+      .firstMatch(text);
+  if (hlsTxt != null && !_junkStreamRe.hasMatch(hlsTxt.group(1)!)) {
+    var u = hlsTxt.group(1)!;
+    if (u.startsWith('//')) u = 'https:$u';
+    if (isDirectStreamUrl(u)) return u;
+  }
+  hit = _pickStream(text, 'm3u8');
+  if (hit != null) return hit;
+  hit = _voeIn(text);
+  if (hit != null) return hit;
+  for (final unpacked in _unpackPacked(text)) {
+    final inner = _unescapeEmbed(unpacked);
+    hit = _pickStream(inner, 'm3u8') ?? _pickStream(inner, 'mp4');
+    if (hit != null) return hit;
+    for (final again in _unpackPacked(inner)) {
+      final deep = _unescapeEmbed(again);
+      hit = _pickStream(deep, 'm3u8') ?? _pickStream(deep, 'mp4');
+      if (hit != null) return hit;
+    }
+  }
+  hit = _streamtapeIn(text);
+  if (hit != null) return hit;
+  final b64 = RegExp(r'''video_url["']?\s*[:=]\s*["']([A-Za-z0-9+/=]{20,})["']''')
+      .firstMatch(text);
+  if (b64 != null) {
+    try {
+      final decoded = latin1.decode(base64Decode(b64.group(1)!));
+      hit = _pickStream(decoded, 'mp4') ?? _pickStream(decoded, 'm3u8');
+      if (hit != null) return hit;
+    } catch (_) {
+      // Not base64 after all.
+    }
+  }
+  // JWPlayer-style file/src with no media extension in the path
+  // (…/hls/…, …/playlist…): only stream-shaped values, never a
+  // poster or another embed page.
+  for (final m in RegExp(
+          r'''"(?:file|src|url|source|stream)"\s*:\s*"([^"]+)"''',
+          caseSensitive: false)
+      .allMatches(text)) {
+    var u = m.group(1)!.trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    final base = Uri.tryParse(pageUrl);
+    if (base != null && !u.startsWith('http')) {
+      u = base.resolve(u).toString();
+    }
+    if (_junkStreamRe.hasMatch(u) || isLandingEmbedUrl(u)) continue;
+    if (isDirectStreamUrl(u)) return u;
+    final path = Uri.tryParse(u)?.path.toLowerCase() ?? '';
+    if (u.startsWith('http') &&
+        (path.contains('/hls') || path.contains('playlist'))) {
+      return u;
+    }
+  }
+  hit = _pickStream(text, 'mp4') ??
+      _pickStream(text, 'webm') ??
+      _pickStream(text, 'mpd');
+  if (hit != null) return hit;
+  // Relative stream path quoted in the page, resolved on the embed.
+  final base = Uri.tryParse(pageUrl);
+  if (base != null) {
+    for (final m in RegExp(
+            r'''["']((?:/(?!/))?[A-Za-z0-9._~%-]+(?:/[A-Za-z0-9._~%-]+)+\.(?:m3u8|mp4)(?:\?[^"']*)?)["']''',
+            caseSensitive: false)
+        .allMatches(text)) {
+      final rel = m.group(1)!;
+      if (_junkStreamRe.hasMatch(rel)) continue;
+      final u = RegExp(r'^[^/]+\.[a-z]{2,}/', caseSensitive: false)
+              .hasMatch(rel)
+          ? 'https://$rel'
+          : base.resolve(rel).toString();
+      if (isDirectStreamUrl(u)) return u;
+    }
+  }
+  // Last resort (old javStreamIn): a base64 blob that decodes to a
+  // stream URL. Bounded so a page full of tokens cannot hang resolve.
+  var tried = 0;
+  for (final m in RegExp(r'[A-Za-z0-9+/=]{60,4000}').allMatches(text)) {
+    if (++tried > 20) break;
+    try {
+      final decoded = latin1.decode(base64Decode(m.group(0)!));
+      hit = _pickStream(decoded, 'm3u8') ?? _pickStream(decoded, 'mp4');
+      if (hit != null) return hit;
+    } catch (_) {
+      // Not base64 / not a stream.
+    }
+  }
+  return null;
+}
+
+/// Nested embed pages inside an embed page (old javEmbedHop, bounded):
+/// iframe src, data-embed(s) base64, quoted known-embed URLs.
+List<String> _embedHopCandidates(String html, String pageUrl) {
+  final text = _unescapeEmbed(html);
+  final out = <String>[];
+  final seen = <String>{pageUrl};
+  void add(String raw) {
+    var u = raw.trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    final base = Uri.tryParse(pageUrl);
+    if (base != null && u.startsWith('/')) u = base.resolve(u).toString();
+    if (!u.startsWith('http') || !seen.add(u)) return;
+    if (RegExp(
+            r'google|doubleclick|googlesyndication|exoclick|popads|'
+            r'adserver|/ads?/|disqus|facebook|twitter|login|signin|register',
+            caseSensitive: false)
+        .hasMatch(u)) {
+      return;
+    }
+    if (!isLandingEmbedUrl(u)) return;
+    if (out.length < 3) out.add(u);
+  }
+
+  for (final m in RegExp(
+          r'''data-embeds\s*=\s*["']([A-Za-z0-9+/=]{20,})["']''',
+          caseSensitive: false)
+      .allMatches(text)) {
+    try {
+      final data = jsonDecode(latin1.decode(base64Decode(m.group(1)!)));
+      if (data is List) {
+        for (final e in data) {
+          add(e is Map ? '${e['url'] ?? ''}' : '$e');
+        }
+      }
+    } catch (_) {
+      // Ignore a malformed data-embeds payload.
+    }
+  }
+  for (final m in RegExp(r'''data-embed\s*=\s*["']([A-Za-z0-9+/=]{20,})["']''',
+          caseSensitive: false)
+      .allMatches(text)) {
+    try {
+      add(latin1.decode(base64Decode(m.group(1)!)));
+    } catch (_) {
+      // Ignore a malformed data-embed payload.
+    }
+  }
+  for (final m in RegExp(
+          r'''<iframe[^>]+(?:src|data-src|data-lazy-src)\s*=\s*["']([^"'\s<>]+)["']''',
+          caseSensitive: false)
+      .allMatches(text)) {
+    add(m.group(1)!);
+  }
+  for (final m in RegExp(r'''["'](https?://[^"'\s<>]+)["']''')
+      .allMatches(text)) {
+    if (out.length >= 3) break;
+    add(m.group(1)!);
+  }
+  return out;
+}
+
+/// Fetch one embed page. A redirect to a direct file, a media
+/// content-type, or media magic bytes (#EXTM3U / ftyp / EBML / FLV /
+/// TS sync) means the URL already IS the file behind a landing-shaped
+/// path — returned as [direct], never dropped. Otherwise [html] is
+/// the page body for extractDirectStream. Bounded: 5 redirects, 8 s
+/// per hop, 3 MB body.
+Future<({String html, String direct})> _fetchEmbedPage(
+    String url, String referer) async {
+  var current = url;
+  var ref = referer;
+  for (var hop = 0; hop <= 5; hop++) {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final uri = Uri.tryParse(current);
+      if (uri == null ||
+          (uri.scheme != 'http' && uri.scheme != 'https') ||
+          uri.host.isEmpty) {
+        return (html: '', direct: '');
+      }
+      final req =
+          await client.getUrl(uri).timeout(const Duration(seconds: 8));
+      req.followRedirects = false;
+      req.headers.set(HttpHeaders.userAgentHeader, _ua);
+      req.headers.set(HttpHeaders.acceptHeader,
+          'text/html,application/xhtml+xml,application/json');
+      if (ref.isNotEmpty) req.headers.set(HttpHeaders.refererHeader, ref);
+      final res = await req.close().timeout(const Duration(seconds: 8));
+      final location = res.headers.value(HttpHeaders.locationHeader);
+      if (res.statusCode >= 300 && res.statusCode < 400 && location != null) {
+        await res.drain<void>().timeout(const Duration(seconds: 3),
+            onTimeout: () {});
+        final next = uri.resolve(location).toString();
+        if (isDirectStreamUrl(next)) return (html: '', direct: next);
+        ref = current;
+        current = next;
+        continue;
+      }
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        await res.drain<void>().timeout(const Duration(seconds: 3),
+            onTimeout: () {});
+        return (html: '', direct: '');
+      }
+      final type = (res.headers.contentType?.mimeType ?? '').toLowerCase();
+      final bytes = <int>[];
+      await for (final chunk
+          in res.timeout(const Duration(seconds: 8))) {
+        bytes.addAll(chunk.take(3 * 1024 * 1024 - bytes.length));
+        if (bytes.length >= 3 * 1024 * 1024) break;
+      }
+      final head = latin1.decode(bytes.take(64).toList(), allowInvalid: true);
+      final mediaMagic = head.contains('#EXTM3U') ||
+          (bytes.length > 8 && latin1.decode(bytes.sublist(4, 8)) == 'ftyp') ||
+          (bytes.length > 4 &&
+              bytes[0] == 0x1A &&
+              bytes[1] == 0x45 &&
+              bytes[2] == 0xDF &&
+              bytes[3] == 0xA3) ||
+          head.startsWith('FLV') ||
+          (bytes.length > 376 &&
+              bytes[0] == 0x47 &&
+              bytes[188] == 0x47 &&
+              bytes[376] == 0x47);
+      if (mediaMagic ||
+          type.startsWith('video/') ||
+          type.contains('mpegurl') ||
+          type.contains('mp2t')) {
+        return (html: '', direct: current);
+      }
+      if (_challengeRe.hasMatch(head)) return (html: '', direct: '');
+      return (
+        html: utf8.decode(bytes, allowMalformed: true),
+        direct: ''
+      );
+    } catch (_) {
+      return (html: '', direct: '');
+    } finally {
+      client.close(force: true);
+    }
+  }
+  return (html: '', direct: '');
+}
+
+/// Positive-only embed resolution cache (10 min, old CG_PRE): a
+/// verified file is reused; a failure is never cached, so a retry
+/// after Verify / a transient timeout resolves fresh.
+final Map<String, (DateTime, String)> _embedCache = {};
+
+Future<String?> _resolveEmbedUrl(String url, String referer,
+    {int depth = 0, Set<String>? seen}) async {
+  final hit = _embedCache[url];
+  if (hit != null &&
+      DateTime.now().difference(hit.$1) < const Duration(minutes: 10)) {
+    return hit.$2;
+  }
+  final visited = seen ?? <String>{};
+  if (!visited.add(url) || visited.length > 8) return null;
+  final page = await _fetchEmbedPage(url, referer);
+  String? direct = page.direct.isNotEmpty ? page.direct : null;
+  if (direct == null && page.html.isNotEmpty) {
+    direct = extractDirectStream(page.html, url);
+    if (direct == null && depth < 2) {
+      final hops = _embedHopCandidates(page.html, url);
+      if (hops.isNotEmpty) {
+        final origin = Uri.tryParse(url)?.origin ?? '';
+        final tries = await Future.wait([
+          for (final hop in hops)
+            _resolveEmbedUrl(hop, origin.isEmpty ? url : '$origin/',
+                depth: depth + 1, seen: {...visited})
+        ]);
+        for (final t in tries) {
+          if (t != null) {
+            direct = t;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (direct != null && !isLandingEmbedUrl(direct)) {
+    if (_embedCache.length >= 60) {
+      _embedCache.remove(_embedCache.keys.first);
+    }
+    _embedCache[url] = (DateTime.now(), direct);
+    return direct;
+  }
+  return null;
+}
+
+/// Resolve every landing/embed stream option to its actual file, in
+/// parallel (cap 8), preserving order. Direct and download options
+/// pass through untouched. An embed that will not resolve is dropped
+/// — never handed to the player as HTML — so the caller auto-nexts
+/// to the next server/source silently. The resolved option carries
+/// the embed origin as referer (CDN referer checks, old
+/// cgResolveLanding).
+Future<List<StreamOption>> resolveLandingOptions(
+    List<StreamOption> options) async {
+  if (!options.any((o) => o.isLanding)) return options;
+  var landingSeen = 0;
+  final jobs = <Future<String?>>[
+    for (final o in options)
+      if (o.isLanding && ++landingSeen <= 8)
+        _resolveEmbedUrl(o.url, o.referer)
+      else
+        Future<String?>.value(null)
+  ];
+  final resolved = await Future.wait(jobs);
+  final out = <StreamOption>[];
+  final seenUrls = <String>{};
+  for (var i = 0; i < options.length; i++) {
+    final o = options[i];
+    if (!o.isLanding) {
+      if (seenUrls.add(o.url)) out.add(o);
+      continue;
+    }
+    final direct = resolved[i];
+    if (direct == null || !seenUrls.add(direct)) continue;
+    final origin = Uri.tryParse(o.url)?.origin ?? '';
+    out.add(StreamOption(
+        label: o.label,
+        url: direct,
+        quality: o.quality > 0 ? o.quality : _qualityIn(direct),
+        server: o.server,
+        referer: origin.isEmpty ? o.referer : '$origin/',
+        episode: o.episode,
+        season: o.season));
+  }
+  // Order preserved: a manually chosen server stays first in the
+  // player queue; resolveSourceDetailed sorts its merged list itself.
+  return out;
+}
+
 /// Extracts direct streams, embeds and download links from a title page.
 /// Landing HTML itself is never returned as a stream (Rtally rule).
 /// For series, links that name a different episode are dropped and links
@@ -3055,11 +3648,22 @@ Future<FetchOutcome> _fetchPage(String url, String referer,
 Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
     {int episode = 1, int season = 0, bool allowSearchFallback = true}) async {
   final effSeason = season > 0 ? season : s.season;
-  final spec = specOptions(s, episode: episode, season: effSeason);
-  final hasStream = spec.any((o) => !o.isDownload);
-  if (hasStream && s.site != 'movibd') {
-    return ResolveOutcome(spec,
-        episodeTotal: episodeCount(s, season: effSeason));
+  var spec = specOptions(s, episode: episode, season: effSeason);
+  // Catalogue spec servers are often embed pages, not files (Rtally
+  // Vidara/LuluVid/FileMoon…): resolve each to its actual stream
+  // before anything reaches the player. One that will not resolve
+  // is dropped and resolution falls through to the title page /
+  // search fallback / UI auto-next source — landing HTML never
+  // plays (Hope ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED).
+  var droppedLanding = false;
+  if (spec.any((o) => !o.isDownload) && s.site != 'movibd') {
+    final before = spec.length;
+    spec = await resolveLandingOptions(spec);
+    droppedLanding = spec.length < before;
+    if (spec.any((o) => !o.isDownload)) {
+      return ResolveOutcome(spec,
+          episodeTotal: episodeCount(s, season: effSeason));
+    }
   }
   // Exact-spec gate: the catalogue proves which episodes this site
   // has; asking for one it does not have must not fetch the page and
@@ -3121,10 +3725,15 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
       }
     }
   }
-  if (found.isEmpty && spec.isEmpty && allowSearchFallback) {
-    // Title page gone/blocked/empty: old search pattern, exact title
-    // only. Skipped when a spec pack already exists (KatDrama pack
-    // stays primary; a search detour must not delay it).
+  if (found.isEmpty &&
+      allowSearchFallback &&
+      (spec.isEmpty || droppedLanding) &&
+      !spec.any((o) => !o.isDownload)) {
+    // Title page gone/blocked/empty, or every catalogue embed failed
+    // to resolve to a file: old search pattern, exact title only.
+    // Skipped when a spec pack already exists and nothing was
+    // dropped (KatDrama pack stays primary; a search detour must
+    // not delay it).
     final path = _siteSearchPath[s.site];
     if (path != null && s.origin.isNotEmpty) {
       final searchUrl =
@@ -3152,9 +3761,13 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
       }
     }
   }
+  // Title-page iframe/watch rows are landing pages too: resolve to
+  // the actual file or drop, same as catalogue embeds above.
+  final foundResolved = await resolveLandingOptions(found);
+  if (foundResolved.length < found.length) droppedLanding = true;
   final seenUrls = <String>{};
   final merged = sortOptions([
-    for (final o in [...spec, ...found])
+    for (final o in [...spec, ...foundResolved])
       if (seenUrls.add(o.url)) o,
   ]);
   final catalogueTotal = episodeCount(s, season: effSeason);
@@ -3177,11 +3790,13 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
   }
   var note = '';
   if (merged.isEmpty) {
-    note = outcome.ok
-        ? (s.site == 'deeptoplay'
-            ? 'Deepto Play-তে সরাসরি stream পাওয়া যায়নি (VIP/login হতে পারে)। Where to watch থেকে খুলুন।'
-            : '${s.siteName} page-এ Ep $episode-এর server পাওয়া যায়নি।')
-        : fetchErrorNote(outcome.error, s.siteName);
+    note = droppedLanding
+        ? '${s.siteName} server page থেকে সরাসরি stream বের করা যায়নি। অন্য Source দেখুন।'
+        : outcome.ok
+            ? (s.site == 'deeptoplay'
+                ? 'Deepto Play-তে সরাসরি stream পাওয়া যায়নি (VIP/login হতে পারে)। Where to watch থেকে খুলুন।'
+                : '${s.siteName} page-এ Ep $episode-এর server পাওয়া যায়নি।')
+            : fetchErrorNote(outcome.error, s.siteName);
   } else if (!merged.any((o) => !o.isDownload)) {
     note = outcome.ok
         ? '${s.siteName}-এ শুধু download pack পাওয়া গেছে, সরাসরি stream নেই।'

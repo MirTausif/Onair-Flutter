@@ -112,6 +112,46 @@ class PlayerActivity : Activity() {
     private fun prefStr(p: android.content.SharedPreferences, k: String): String? =
         try { p.getString(k, null) } catch (e: Exception) { null }
 
+    // Landing/embed HTML (Vidara/LuluVid/FileMoon /e/… and the other
+    // known embed hosts, /e|embed|player/ pages, .html/.php pages)
+    // is never media: ExoPlayer answers it with
+    // ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED. Dart resolves embeds
+    // to the actual file first (show_fetch resolveLandingOptions,
+    // bridge gate); this native gate drops any that still arrive so
+    // the queue auto-nexts to a real stream instead of an error
+    // dialog. A direct media extension in the path always wins, and
+    // extension-less live/HLS URLs on unknown hosts stay. Keep in
+    // sync with show_fetch isLandingEmbedUrl / bridge.dart.
+    private fun isLandingEmbedUrl(url: String): Boolean {
+        val uri = try { Uri.parse(url.trim()) } catch (e: Exception) { return false }
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.lowercase() ?: return false
+        val path = (uri.path ?: "").lowercase()
+        if (Regex("""\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts)$""").containsMatchIn(path) ||
+            path.contains("/videoplayback") ||
+            (path.endsWith("/get_video") &&
+                Regex("""(^|\.)streamtape\.[a-z]+$""").containsMatchIn(host))) {
+            return false
+        }
+        if (Regex(
+                """(^|\.)(vidara\.[a-z]+|luluvid\.[a-z]+|lulustream\.[a-z]+|""" +
+                """filemoon\.[a-z]+|morencius\.com|vidhide[a-z]*\.[a-z]+|""" +
+                """streamwish\.[a-z]+|cloudwish\.[a-z]+|turbovidhls\.com|""" +
+                """turbocloud\.[a-z]+|vidmoly\.[a-z]+|abyss\.[a-z]+|strmup\.cc|""" +
+                """listeamed\.net|mixdrop\.[a-z]+|m1xdrop\.bz|dood[a-z]*\.[a-z]+|""" +
+                """dooood\.[a-z]+|myvidplay\.com|streamtape\.[a-z]+|voe\.[a-z]+|""" +
+                """earnvid\.[a-z]+|surrit\.[a-z]+|fc2stream\.tv|mostplayer\.com|""" +
+                """vidcloudz\.[a-z]+|mycloudz\.cc|savedvids\.com|vide0\.net|""" +
+                """streamhihi\.com|maxstream\.org|zumivids\.com|javhdz\.today)$""")
+                .containsMatchIn(host)) {
+            return true
+        }
+        return Regex("""/(e|embed|player)/[a-z0-9._~%/-]+$""").containsMatchIn(path) ||
+            path.contains("/embed-") ||
+            Regex("""\.(html?|php|aspx|jsp)$""").containsMatchIn(path)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Predictive back (API 33+ opt-in / Android 15 target-35
@@ -130,17 +170,27 @@ class PlayerActivity : Activity() {
         // A null/blank element (bridge list with a hole) NPEd the
         // queue hash / MediaItem build; blank keeps index alignment
         // and fails as a source, auto-next moves past it.
-        val urls = intent.getStringArrayListExtra("urls")
+        val rawUrls = intent.getStringArrayListExtra("urls")
             ?.map { it ?: "" }
         // Names may be shorter than urls (bridge callers): pad, never crash.
         val rawNames = intent.getStringArrayListExtra("names") ?: arrayListOf()
-        if (urls.isNullOrEmpty()) {
+        if (rawUrls.isNullOrEmpty()) {
             finish()
             return
         }
+        // Drop landing/embed HTML from the queue (names/referers stay
+        // aligned via keptIndices): it can only parse-error, and the
+        // next real stream must play instead of an error dialog.
+        val keptIndices = rawUrls.indices.filter { !isLandingEmbedUrl(rawUrls[it]) }
+        if (keptIndices.isEmpty()) {
+            toast("সরাসরি stream পাওয়া যায়নি, অন্য source দেখুন")
+            finish()
+            return
+        }
+        val urls = keptIndices.map { rawUrls[it] }
         // Cap names: a huge title was toasted whole on every
         // transition and stored whole as a Wrapped-stats key.
-        val names = List(urls.size) { (rawNames.getOrNull(it) ?: "").take(300) }
+        val names = keptIndices.map { (rawNames.getOrNull(it) ?: "").take(300) }
         val settings = getSharedPreferences("onair", Context.MODE_PRIVATE)
         queueKey = try {
             java.security.MessageDigest.getInstance("SHA-256")
@@ -154,7 +204,12 @@ class PlayerActivity : Activity() {
         // there and a stale pref can never hijack a new queue. The
         // bundle is this activity's own; the pref fallback must match
         // this exact queue (queueKey) to be trusted.
-        var startIndex = intent.getIntExtra("index", 0).coerceIn(0, urls.size - 1)
+        // Intent index is in the unfiltered queue: land on that item
+        // if it survived, else the next surviving stream (or the last).
+        val wantedIndex = intent.getIntExtra("index", 0)
+            .coerceIn(0, rawUrls.size - 1)
+        var startIndex = keptIndices.indexOfFirst { it >= wantedIndex }
+            .takeIf { it >= 0 } ?: (urls.size - 1)
         var startPosMs = intent.getLongExtra("startMs", 0L).coerceAtLeast(0L)
         // True only when a saved VOD position was applied (not for a
         // live index-only restore, where startMs is the intent's
@@ -188,7 +243,10 @@ class PlayerActivity : Activity() {
         // media-item transition below. All of it goes through the
         // scoped factory: credentials never leak cross-host on
         // auto-next (see ScopedHttpDataSourceFactory).
-        val referers = intent.getStringArrayListExtra("referers") ?: arrayListOf()
+        val rawReferers = intent.getStringArrayListExtra("referers") ?: arrayListOf()
+        // Same landing filter as urls/names, so a referer never shifts
+        // onto the next source.
+        val referers = keptIndices.map { rawReferers.getOrNull(it) ?: "" }
         val perItemReferer = referers.any {
             ScopedHttpDataSourceFactory.cleanReferer(it) != null
         }
@@ -794,11 +852,18 @@ class PlayerActivity : Activity() {
                     http != null -> "Server সাড়া দিয়েছে HTTP $http। লিংকটি বন্ধ বা অনুমতি নেই।"
                     error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> "Stream server-এ পৌঁছানো যাচ্ছে না। Internet দেখুন।"
                     error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "Stream সময়মতো সাড়া দেয়নি।"
+                    error.errorCode / 1000 == 3 -> "এই source-এর file চালানো গেল না।"
                     error.errorCode / 1000 == 4 -> "এই ফোন stream-টি decode করতে পারছে না।"
                     else -> "Stream চালানো গেল না।"
                 }
                 // Fallback: silently try the next source, capped so a dead
                 // list cannot loop forever. Only then show the error box.
+                // A parsing/container error (landing HTML or a dead file
+                // shape, ERROR_CODE_PARSING_*) is never the user's
+                // problem while another source exists: auto-next at
+                // once, no toast, no error dialog, and no 6-failure cap
+                // stranding a good source later in the queue (the queue
+                // end still bounds it; Shorts wrap keeps the cap).
                 // JAVair offset was for the failed first item only:
                 // without this, READY of the auto-next video could
                 // seek it to near its end (46 seek leak).
@@ -814,11 +879,14 @@ class PlayerActivity : Activity() {
                     shortsMode && urls.size > 1 -> 0
                     else -> -1
                 }
-                if (next >= 0 && failures < 6) {
+                val parseError = error.errorCode / 1000 == 3
+                if (next >= 0 && (failures < 6 || (parseError && !shortsMode))) {
                     failures++
                     fallbackTarget = next
                     val gen = ++fallbackGen
-                    toast("এই source চলল না, পরেরটা দেখছি ($failures/$cap)")
+                    if (!parseError) {
+                        toast("এই source চলল না, পরেরটা দেখছি ($failures/$cap)")
+                    }
                     sleeper.postDelayed({
                         // Skip if the user already acted (moved away,
                         // moved back, tapped Try again/Next): the
@@ -831,7 +899,7 @@ class PlayerActivity : Activity() {
                             p.prepare()
                             p.play()
                         }
-                    }, 700L)
+                    }, if (parseError) 150L else 700L)
                     return
                 }
                 errorText?.text = "$why\n${error.errorCodeName}"

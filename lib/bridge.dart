@@ -68,6 +68,45 @@ bool _isWebUrl(String url) {
       uri.host.isNotEmpty;
 }
 
+/// Landing/embed HTML (Vidara/LuluVid/FileMoon /e/… and the other
+/// known embed hosts, /e|embed|player/ pages, .html/.php pages) is
+/// never media: ExoPlayer answers it with
+/// ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED. Callers resolve embeds
+/// to the actual file first (show_fetch resolveLandingOptions);
+/// this gate drops any that slip through so the queue auto-nexts to
+/// a real stream. A direct media extension in the path always wins,
+/// and extension-less live/HLS URLs on unknown hosts stay (only
+/// known embed shapes are dropped). Keep in sync with show_fetch
+/// isLandingEmbedUrl and the PlayerActivity.kt gate.
+bool _isLandingEmbedUrl(String url) {
+  final Uri? uri = Uri.tryParse(url.trim());
+  if (uri == null || !_isWebUrl(url)) return false;
+  final String path = uri.path.toLowerCase();
+  if (RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts)$').hasMatch(path) ||
+      path.contains('/videoplayback') ||
+      (path.endsWith('/get_video') &&
+          RegExp(r'(^|\.)streamtape\.[a-z]+$')
+              .hasMatch(uri.host.toLowerCase()))) {
+    return false;
+  }
+  if (RegExp(
+          r'(^|\.)(vidara\.[a-z]+|luluvid\.[a-z]+|lulustream\.[a-z]+|'
+          r'filemoon\.[a-z]+|morencius\.com|vidhide[a-z]*\.[a-z]+|'
+          r'streamwish\.[a-z]+|cloudwish\.[a-z]+|turbovidhls\.com|'
+          r'turbocloud\.[a-z]+|vidmoly\.[a-z]+|abyss\.[a-z]+|strmup\.cc|'
+          r'listeamed\.net|mixdrop\.[a-z]+|m1xdrop\.bz|dood[a-z]*\.[a-z]+|'
+          r'dooood\.[a-z]+|myvidplay\.com|streamtape\.[a-z]+|voe\.[a-z]+|'
+          r'earnvid\.[a-z]+|surrit\.[a-z]+|fc2stream\.tv|mostplayer\.com|'
+          r'vidcloudz\.[a-z]+|mycloudz\.cc|savedvids\.com|vide0\.net|'
+          r'streamhihi\.com|maxstream\.org|zumivids\.com|javhdz\.today)$')
+      .hasMatch(uri.host.toLowerCase())) {
+    return true;
+  }
+  return RegExp(r'/(e|embed|player)/[a-z0-9._~%/-]+$').hasMatch(path) ||
+      path.contains('/embed-') ||
+      RegExp(r'\.(html?|php|aspx|jsp)$').hasMatch(path);
+}
+
 /// A referer is only ever a real web page URL: no CRLF/header
 /// injection, no `httpfoo` prefix tricks, no bare host-less text.
 String _cleanReferer(String? referer) {
@@ -189,6 +228,9 @@ Future<void> play(List<String> urls, List<String> names, int index,
         uri?.scheme == 'file' ||
         url.startsWith('/');
     if (!playable) continue;
+    // Landing/embed HTML never reaches ExoPlayer (parse error
+    // dialog): drop it, the next real stream in the queue plays.
+    if (_isLandingEmbedUrl(url)) continue;
     if (keptIndex < 0 && i >= index) keptIndex = keptUrls.length;
     keptUrls.add(url);
     keptNames.add(i < names.length
