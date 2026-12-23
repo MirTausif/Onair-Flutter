@@ -751,7 +751,10 @@ class _NavBarState extends State<_NavBar> {
       return ListView.builder(
         controller: _scroll,
         scrollDirection: Axis.horizontal,
-        physics: const BouncingScrollPhysics(),
+        // Clamping, not bouncing: overscroll at the first/last
+        // tab opened a visible gap between the selected capsule
+        // and the bar edge (Manga screenshot, Ruposh 2026-12-23).
+        physics: const ClampingScrollPhysics(),
         itemCount: _labels.length,
         itemExtent: w,
         // Stack alignment + Positioned.fill: the capsule AND the
@@ -803,7 +806,11 @@ class _NavBarState extends State<_NavBar> {
             ),
             child: Container(
               height: 62,
-              padding: const EdgeInsets.all(5),
+              // Vertical only: horizontal padding stacked with the
+              // capsule's 6dp inset into an 11dp edge gap at the
+              // first/last tab. Now the edge gap is 6dp, same as
+              // top/bottom, and the capsule stays fully inside.
+              padding: const EdgeInsets.symmetric(vertical: 5),
               decoration: styleOf(context) == 'liquid'
                   ? BoxDecoration(
                       borderRadius: r,
@@ -839,7 +846,11 @@ class _NavBarState extends State<_NavBar> {
                   color: dark
                       ? Colors.white.withValues(alpha: .08)
                       : Colors.white.withValues(alpha: .55),
-                  padding: const EdgeInsets.all(5),
+                  // Vertical only: horizontal padding stacked with the
+                  // capsule's 6dp inset into an 11dp edge gap at the
+                  // first/last tab. Now the edge gap is 6dp, same as
+                  // top/bottom, and the capsule stays fully inside.
+                  padding: const EdgeInsets.symmetric(vertical: 5),
                   child: items,
                 ),
               ),
