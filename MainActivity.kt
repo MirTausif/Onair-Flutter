@@ -7,7 +7,10 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.view.TextureView
 import android.view.View
 import android.widget.FrameLayout
@@ -346,9 +349,6 @@ class MainActivity : FlutterActivity() {
                             .putStringArrayListExtra("referers",
                                 ArrayList(call.argument<List<String>>("referers")
                                     ?: emptyList()))
-                            .putStringArrayListExtra("metas",
-                                ArrayList(call.argument<List<String>>("metas")
-                                    ?: emptyList()))
                         call.argument<Map<String, String>>("headers")?.let {
                             intent.putExtra("headers", HashMap(it))
                         }
@@ -518,6 +518,9 @@ class InlineVideoView(
     private val texture = TextureView(context)
     private var player: ExoPlayer? = null
     private var error = ""
+    // Drama Rush portrait player modes; default "fill" keeps the
+    // existing reel crop for every current inline caller.
+    private var aspectMode = "fill"
     private var disposed = false
     private val channel = MethodChannel(messenger, "onair/inline_$viewId")
 
@@ -590,6 +593,44 @@ class InlineVideoView(
                     p?.volume = if (call.argument<Boolean>("muted") == true) 0f else 1f
                     result.success(null)
                 }
+                "setSpeed" -> {
+                    val speed = call.argument<Number>("speed")?.toFloat() ?: 1f
+                    p?.setPlaybackSpeed(speed.coerceIn(0.25f, 3f))
+                    result.success(null)
+                }
+                "setEnhance" -> {
+                    // Same matrix as PlayerActivity.enhance:
+                    // contrast 1+.06/level, saturation 1+.12/level.
+                    val level = (call.argument<Number>("level")?.toInt() ?: 0)
+                        .coerceIn(0, 3)
+                    if (level == 0) {
+                        texture.setLayerPaint(null)
+                    } else {
+                        val contrast = 1f + 0.06f * level
+                        val shift = 128f * (1f - contrast)
+                        val matrix = ColorMatrix().apply {
+                            setSaturation(1f + 0.12f * level)
+                        }
+                        matrix.postConcat(ColorMatrix(floatArrayOf(
+                            contrast, 0f, 0f, 0f, shift,
+                            0f, contrast, 0f, 0f, shift,
+                            0f, 0f, contrast, 0f, shift,
+                            0f, 0f, 0f, 1f, 0f)))
+                        texture.setLayerPaint(Paint().apply {
+                            colorFilter = ColorMatrixColorFilter(matrix)
+                        })
+                    }
+                    texture.invalidate()
+                    result.success(null)
+                }
+                "setAspect" -> {
+                    aspectMode = when (call.argument<String>("mode")) {
+                        "fit", "stretch" -> call.argument<String>("mode")!!
+                        else -> "fill"
+                    }
+                    player?.videoSize?.let { applyCrop(it) }
+                    result.success(null)
+                }
                 "seekTo" -> {
                     val ms = call.argument<Number>("positionMs")?.toLong() ?: 0L
                     val dur = p?.duration ?: 0L
@@ -623,7 +664,14 @@ class InlineVideoView(
             size.unappliedRotationDegrees == 270
         val sw = if (rotated) size.height else size.width
         val sh = if (rotated) size.width else size.height
-        val scale = maxOf(vw / sw, vh / sh)
+        if (aspectMode == "stretch") {
+            try { texture.setTransform(Matrix()) } catch (_: Exception) { }
+            return
+        }
+        // "fit" letterboxes the whole frame; "fill" (reels and
+        // Drama Rush 9:16/3:4 boxes) centre-crops to the box.
+        val scale = if (aspectMode == "fit") minOf(vw / sw, vh / sh)
+            else maxOf(vw / sw, vh / sh)
         val sx = scale * sw / vw
         val sy = scale * sh / vh
         if (!sx.isFinite() || !sy.isFinite()) return
