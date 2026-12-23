@@ -105,56 +105,6 @@ class HomeScreen extends StatelessWidget {
     }
   }
 
-  static bool _linking = false;
-
-  Future<void> _streamLink(BuildContext context) async {
-    if (_linking) return; // double tap stacked two link dialogs
-    _linking = true;
-    try {
-      await _streamLinkOnce(context);
-    } finally {
-      _linking = false;
-    }
-  }
-
-  Future<void> _streamLinkOnce(BuildContext context) async {
-    var text = '';
-    final url = await showDialog<String>(
-      context: context,
-      builder: (d) => GlassSheet(
-          child: AlertDialog(
-        title: const Text('Play a stream link'),
-        content: TextField(
-          autofocus: true,
-          keyboardType: TextInputType.url,
-          style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
-          decoration: const InputDecoration(hintText: 'https://…'),
-          onChanged: (v) => text = v.trim(),
-          // Keyboard Go/Enter did nothing; only the Play button worked.
-          onSubmitted: (v) => Navigator.pop(d, v.trim()),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(d), child: const Text('Cancel')),
-          TextButton(
-              onPressed: () => Navigator.pop(d, text),
-              child: const Text('Play')),
-        ],
-          )),
-    );
-    // Empty submit/Play is a cancel, not a bad-link error.
-    if (url == null || url.isEmpty || !context.mounted) return;
-    final uri = Uri.tryParse(url);
-    if (uri == null ||
-        !(uri.scheme == 'http' || uri.scheme == 'https') ||
-        uri.host.isEmpty) {
-      _later(context, 'Enter a valid link');
-      return;
-    }
-    await _watch(
-        context, [Channel('Direct stream', url, '', 'Direct', '')], 0);
-  }
-
   Widget _cards(BuildContext context, List<Channel> list) {
     // Duplicate urls (same stream in two playlists, both favourited)
     // gave duplicate ValueKeys and crashed the row. Key by url plus
@@ -579,7 +529,9 @@ class _WrappedCard extends StatefulWidget {
 
 class _WrappedCardState extends State<_WrappedCard>
     with WidgetsBindingObserver {
-  String time = '0 min', data = '0 KB', top = '—';
+  // '—' until loaded: 0 min / 0 KB before the pref read was a
+  // fake zero flashed on every Home open.
+  String time = '—', data = '—', top = '—';
 
   @override
   void initState() {
@@ -642,14 +594,14 @@ class _WrappedCardState extends State<_WrappedCard>
           final b = v.length > 1 && v[1] is num && (v[1] as num) > 0
               ? v[1] as num
               : 0;
+          final name = '${c.key}';
+          // Adult entries stay out of the totals too while the
+          // gate is OFF/PIN-locked, matching WrappedScreen —
+          // before, Home counted them and the two disagreed.
+          if (!AdultGate.open && _adultRecent.hasMatch(name)) continue;
           secs += s;
           bytes += b;
-          final name = '${c.key}';
-          // Adult channel names must not surface as "top channel"
-          // on Home while the gate is OFF or PIN-locked.
-          if (AdultGate.open || !_adultRecent.hasMatch(name)) {
-            channels[name] = (channels[name] ?? 0) + s;
-          }
+          channels[name] = (channels[name] ?? 0) + s;
         }
       }
       var best = '—';
@@ -663,14 +615,19 @@ class _WrappedCardState extends State<_WrappedCard>
       });
       if (!mounted || gen != _loadGen) return;
       setState(() {
-        time = secs < 3600
-            ? '${secs ~/ 60} min'
-            : '${secs ~/ 3600} h ${(secs % 3600) ~/ 60} min';
+        // Real small usage must not read as fake 0 min / 0 KB.
+        time = secs > 0 && secs < 60
+            ? '${secs.round()} sec'
+            : secs < 3600
+                ? '${secs ~/ 60} min'
+                : '${secs ~/ 3600} h ${(secs % 3600) ~/ 60} min';
         data = bytes >= 1 << 30
             ? '${(bytes / (1 << 30)).toStringAsFixed(2)} GB'
             : bytes >= 1 << 20
                 ? '${(bytes / (1 << 20)).toStringAsFixed(1)} MB'
-                : '${bytes ~/ 1024} KB';
+                : bytes > 0 && bytes < 1024
+                    ? '${bytes.round()} B'
+                    : '${(bytes / 1024).toStringAsFixed(bytes > 0 && bytes < 10240 ? 1 : 0)} KB';
         top = best;
       });
     } catch (_) {}

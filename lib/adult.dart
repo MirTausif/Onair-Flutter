@@ -6,6 +6,7 @@
 //   AdultSettingsSection()             // Settings: PIN + site ON/OFF
 //   AdultHubScreen()                   // full Adult/JAV hub
 //   JavAiScreen(), AdultCollectScreen()
+//   adultSettingsBuilder = (_) => SettingsScreen(...)  // shell wires
 // Nothing adult renders while the 18+ gate is OFF.
 import 'dart:async';
 import 'dart:convert';
@@ -30,6 +31,41 @@ import 'bridge.dart';
 import 'mini_player.dart';
 import 'theme.dart'
     show Glass, MarqueeRow, PosterSemantics, fontGrow, gridCols, pushOnce;
+
+/// Main Settings builder for the JAV hub gear (old jvsetGo exited
+/// the hub overlays to the main Settings tab and back restored the
+/// hub). settings.dart imports this file, so importing it back
+/// would be circular, and SettingsScreen needs the shell's live
+/// mode/accent/style + onMode/onAccent/onStyle callbacks, which
+/// only the shell owns. The shell therefore injects the builder
+/// once (reading its current widget props at tap time, like its
+/// cached Settings tab page):
+///   adultSettingsBuilder = (_) => SettingsScreen(
+///       mode: widget.mode, accent: widget.accent,
+///       style: widget.style, onStyle: widget.onStyle,
+///       onMode: widget.onMode, onAccent: widget.onAccent);
+/// Pushing it as a route keeps the JAV hub (search/scroll) alive
+/// underneath, so Back returns to the hub like old jvsetRestore.
+WidgetBuilder? adultSettingsBuilder;
+
+void _openAdultSettings(BuildContext context) {
+  final WidgetBuilder? builder = adultSettingsBuilder;
+  if (builder == null) {
+    // Shell has not wired the builder yet: never a dead gear.
+    Navigator.of(context).maybePop();
+    return;
+  }
+  pushOnce(
+      context,
+      MaterialPageRoute<void>(
+          builder: (BuildContext context) => Scaffold(
+                // SettingsScreen is a tab page (no Scaffold/AppBar
+                // of its own); the pushed route supplies both, so
+                // Back is visible and returns to the JAV hub.
+                appBar: AppBar(title: Text(tr('Settings'))),
+                body: Builder(builder: builder),
+              )));
+}
 
 // ------------------------------------------------------------------ gate
 
@@ -1419,9 +1455,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                           SnackBar(content: Text(tr('Coming soon'))));
                     }),
                     const SizedBox(width: 8),
-                    _jhCircle(Icons.settings_outlined, () {
-                      Navigator.of(context).maybePop();
-                    }),
+                    _jhCircle(Icons.settings_outlined,
+                        () => _openAdultSettings(context)),
                   ]),
                   const SizedBox(height: 16),
                 TextField(
@@ -2108,13 +2143,19 @@ const List<String> _adultCategories = <String>[
   'Brunette', 'Bukkake', 'Chubby', 'Cosplay', 'Creampie', 'Cumshot',
   'Deepthroat', 'DP', 'Ebony', 'Facial', 'Fetish', 'Fisting',
   'Gangbang', 'Gym', 'Handjob', 'Hardcore', 'Indian', 'Interracial',
-  'Japanese', 'Latina', 'Lesbian', 'Massage', 'Mature', 'MILF', 'Mom',
-  'Nurse', 'Office', 'Orgy', 'Outdoor', 'POV', 'Pregnant', 'Public',
+  'Japanese', 'Latina', 'Latest Scenes', 'Lesbian', 'Massage',
+  'Mature', 'MILF', 'Mom', 'Movies', 'Nurse', 'Office', 'Orgy',
+  'Outdoor', 'POV', 'Pregnant', 'Public',
   'Rough', 'Solo', 'Squirt', 'Teacher', 'Threesome', 'Trans', 'Wife',
 ];
 
-/// Real hub category count for entry labels (Show said a hard-coded
-/// 55 while this list holds fewer — derive, never invent).
+/// Real hub category count for entry labels: derived from the row
+/// list above, never a hard-coded number. Old AD_ROWS held 55
+/// entries (52 search categories + JAV/Latest Scenes/Movies) and
+/// the entry tile printed AD_ROWS.length; this list was missing
+/// Latest Scenes and Movies (53 shown), so both are real rows now
+/// and the derived count is 55 again. (JAV is the hub tile, BDSM
+/// is an extra row the old list did not have; Bondage was old.)
 final int adultCategoryCount = _adultCategories.length;
 
 class AdultHubScreen extends StatefulWidget {

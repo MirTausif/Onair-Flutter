@@ -4,7 +4,7 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
-import 'adult.dart' show AdultGate;
+import 'adult.dart' show AdultGate, adultSettingsBuilder;
 import 'bridge.dart';
 import 'cast.dart';
 import 'community.dart';
@@ -231,6 +231,16 @@ class _ShellState extends State<Shell> {
   @override
   void initState() {
     super.initState();
+    // JAV hub gear exits to main Settings (old jvsetGo); adult.dart
+    // cannot import settings.dart (circular), so inject the builder.
+    // Closure reads current widget.* at tap time, always live props.
+    adultSettingsBuilder = (_) => SettingsScreen(
+        mode: widget.mode,
+        accent: widget.accent,
+        style: widget.style,
+        onStyle: widget.onStyle,
+        onMode: widget.onMode,
+        onAccent: widget.onAccent);
     // Process-death restore: reopen on the tab the user left. A tap
     // before the pref lands wins over the restore. Adult/Manga (9/10)
     // are never restored: with the gate ON and no PIN, _GatedPage

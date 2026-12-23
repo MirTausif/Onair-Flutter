@@ -106,13 +106,19 @@ class _WrappedState extends State<WrappedScreen> {
     if (mounted) setState(() => loading = false);
   }
 
-  String _time(num s) =>
-      s < 3600 ? '${s ~/ 60} min' : '${s ~/ 3600} h ${(s % 3600) ~/ 60} min';
+  // Real small usage must not read as fake 0 min / 0 KB.
+  String _time(num s) => s > 0 && s < 60
+      ? '${s.round()} sec'
+      : s < 3600
+          ? '${s ~/ 60} min'
+          : '${s ~/ 3600} h ${(s % 3600) ~/ 60} min';
   String _size(num b) => b >= 1 << 30
       ? '${(b / (1 << 30)).toStringAsFixed(2)} GB'
       : b >= 1 << 20
           ? '${(b / (1 << 20)).toStringAsFixed(1)} MB'
-          : '${b ~/ 1024} KB';
+          : b > 0 && b < 1024
+              ? '${b.round()} B'
+              : '${(b / 1024).toStringAsFixed(b > 0 && b < 10240 ? 1 : 0)} KB';
 
   bool _resetting = false;
 

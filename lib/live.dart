@@ -47,6 +47,14 @@ const _languageCountries = {
   'Portuguese': ['pt', 'br'],
 };
 
+/// One canonical country code per channel: playlists mix case
+/// ('BD'/'bd') and UK/GB for the same country, which split the
+/// filter picker into duplicate rows with split counts.
+String _countryCode(Channel c) {
+  final code = c.country.trim().toLowerCase();
+  return code == 'gb' ? 'uk' : code;
+}
+
 bool _viewPrefsBusy = false;
 
 /// Reads the saved "Channel layout" and "Data saver" settings.
@@ -336,11 +344,12 @@ class _LiveScreenState extends State<LiveScreen> {
                   list.where((c) => favorites.value.contains(c.url)).toList();
             }
             if (country != null) {
-              list = list.where((c) => c.country == country).toList();
+              list = list.where((c) => _countryCode(c) == country).toList();
             }
             if (language != null) {
               final codes = _languageCountries[language]!;
-              list = list.where((c) => codes.contains(c.country)).toList();
+              list =
+                  list.where((c) => codes.contains(_countryCode(c))).toList();
             }
             if (q.isNotEmpty) {
               list = list.where((c) => _lowerName(c).contains(q)).toList();
@@ -437,7 +446,10 @@ class _LiveScreenState extends State<LiveScreen> {
                             .colorScheme
                             .onSurfaceVariant),
                     showCategories
-                    ? '${lib.categories.length} categories'
+                    // Visible categories only: adult-only ones are
+                    // hidden from the grid while the gate is OFF,
+                    // so the raw map length overstated the count.
+                    ? '${lib.categories.values.where((v) => ok18 || v.any((c) => !_isAdultChannel(c))).length} categories'
                     : javAir
                         ? 'JAVair · ${javAirChannels.length} channels'
                         : onairTv
@@ -473,16 +485,25 @@ class _LiveScreenState extends State<LiveScreen> {
   /// rows -> picker page (Back / title / Clear, search, counts,
   /// check on selected) -> white "Show N channels" pill.
   Future<void> _filter(Library lib) async {
-    final counts = <String, int>{};
-    for (final c in lib.channels) {
-      if (c.country.isNotEmpty) counts[c.country] = (counts[c.country] ?? 0) + 1;
-    }
-    final codes = counts.keys.toList()
+    // Same base as the channel list (category, 18+ gate, hide-dead,
+    // favourites, search): picker counts and the "Show N" pill
+    // must equal the list actually shown after applying. Before,
+    // country/language rows counted adult channels the gate hides
+    // and ignored the other filters, so counts never matched.
+    final base = (category == null
+            ? lib.channels
+            : lib.categories[category] ?? lib.channels)
+        .where((c) =>
+            (ok18 || !_isAdultChannel(c)) &&
+            (!hideDead.value || scanStatus.value[c.url] != false) &&
+            (!favOnly || favorites.value.contains(c.url)) &&
+            (_q.isEmpty || _lowerName(c).contains(_q)))
+        .toList();
+    final codes = <String>{
+      for (final c in base)
+        if (_countryCode(c).isNotEmpty) _countryCode(c)
+    }.toList()
       ..sort((a, b) => countryName(a).compareTo(countryName(b)));
-    int shownCount(String? co, String? la) => lib.channels.where((c) =>
-        (co == null || c.country == co) &&
-        (la == null || _languageCountries[la]!.contains(c.country)) &&
-        (ok18 || !_isAdultChannel(c))).length;
     var page = 0; // 0 menu, 1 country, 2 language
     var find = '';
     String? co = country, la = language;
@@ -502,6 +523,29 @@ class _LiveScreenState extends State<LiveScreen> {
             color: Theme.of(sheet).bottomSheetTheme.backgroundColor,
           ),
           child: StatefulBuilder(builder: (sheet, set) {
+        // One pass per sheet rebuild: country counts respect the
+        // chosen language, language counts the chosen country,
+        // and `shown` is exactly the applied list length.
+        final countryCounts = <String, int>{};
+        final languageCounts = <String, int>{};
+        var shown = 0;
+        for (final c in base) {
+          final code = _countryCode(c);
+          final langOk =
+              la == null || _languageCountries[la]!.contains(code);
+          final countryOk = co == null || code == co;
+          if (langOk && code.isNotEmpty) {
+            countryCounts[code] = (countryCounts[code] ?? 0) + 1;
+          }
+          if (countryOk) {
+            for (final e in _languageCountries.entries) {
+              if (e.value.contains(code)) {
+                languageCounts[e.key] = (languageCounts[e.key] ?? 0) + 1;
+              }
+            }
+          }
+          if (langOk && countryOk) shown++;
+        }
         Widget showPill() => Padding(
               padding: const EdgeInsets.only(top: 10),
               child: SizedBox(
@@ -515,7 +559,7 @@ class _LiveScreenState extends State<LiveScreen> {
                     setState(() { country = co; language = la; showCategories = false; });
                     Navigator.pop(sheet);
                   },
-                  child: Text('Show ${fmtCount(shownCount(co, la))} channels'),
+                  child: Text('Show ${fmtCount(shown)} channels'),
                 ),
               ),
             );
@@ -566,8 +610,8 @@ class _LiveScreenState extends State<LiveScreen> {
                 itemBuilder: (_, i) {
                   final v = items[i];
                   final n = isCountry
-                      ? counts[v]!
-                      : lib.channels.where((c) => _languageCountries[v]!.contains(c.country)).length;
+                      ? countryCounts[v] ?? 0
+                      : languageCounts[v] ?? 0;
                   final selected = isCountry ? v == co : v == la;
                   return ListTile(
                     shape: const StadiumBorder(),

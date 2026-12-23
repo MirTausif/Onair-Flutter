@@ -201,8 +201,9 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
 }
 
 
-/// Old-app splash: black screen, white O ring, brief fade into the
-/// app (login or Home). Shown once per cold start, never on sign-out.
+/// Old-app splash: black screen, white O ring with the Onair
+/// wordmark under it, brief fade into the app (login or Home).
+/// Shown once per cold start, never on sign-out.
 class _SplashGate extends StatefulWidget {
   const _SplashGate({required this.child});
   final Widget child;
@@ -239,8 +240,20 @@ class _SplashGateState extends State<_SplashGate> {
             child: const ColoredBox(
               color: Colors.black,
               child: Center(
-                child: CustomPaint(
-                    size: Size(104, 104), painter: _OIcon()),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CustomPaint(size: Size(104, 104), painter: _OIcon()),
+                    SizedBox(height: 18),
+                    // Brand wordmark: 'Onair' in every language.
+                    Text('Onair',
+                        style: TextStyle(
+                            fontSize: 34,
+                            height: 1,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.white)),
+                  ],
+                ),
               ),
             ),
           ),
@@ -299,16 +312,18 @@ class _LoginScreenState extends State<_LoginScreen> {
     await showDialog<void>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Google login is not available yet'),
-        content: const Text(
+        title: Text(tr('Google login is not available yet')),
+        // Same already-translated copy as shell.dart's login dialog.
+        content: Text(tr(
             'Firebase is not configured in this build, so Google '
-            'login cannot sign you in. Continue as a guest — you can '
-            'watch everything, and favorites, playlists and My Shows '
-            'are saved on this phone.'),
+            'login is not available. Continue as a guest — favorites, '
+            'playlists and '
+            'My Shows will be saved on this phone. Google login will '
+            'work once Firebase is configured.')),
         actions: [
           FilledButton(
               onPressed: () => Navigator.pop(d),
-              child: const Text('Got it')),
+              child: Text(tr('Got it'))),
         ],
       ),
     );
@@ -387,11 +402,13 @@ class _LoginScreenState extends State<_LoginScreen> {
                         fontWeight: FontWeight.w800,
                         color: Colors.white)),
                 const SizedBox(height: 12),
-                const Text('WATCH LIVE ANYWHERE',
+                Text(tr('WATCH LIVE ANYWHERE'),
                     textAlign: TextAlign.center,
                     style: TextStyle(
                         fontSize: 13,
-                        letterSpacing: 4,
+                        // Wide tracking is for the Latin tagline only;
+                        // it would break Bangla/Japanese glyph joining.
+                        letterSpacing: language.value == 'en' ? 4 : 0.5,
                         fontWeight: FontWeight.w600,
                         color: Colors.white60)),
                 const SizedBox(height: 48),
@@ -420,15 +437,15 @@ class _LoginScreenState extends State<_LoginScreen> {
                               ),
                             ),
                             const SizedBox(height: 14),
-                            const Text('Signing in…',
+                            Text(tr('Signing in…'),
                                 textAlign: TextAlign.center,
-                                style: TextStyle(
+                                style: const TextStyle(
                                     fontSize: 16,
                                     fontWeight: FontWeight.w600,
                                     color: Colors.white)),
                           ] else ...[
                             _pill(
-                              label: 'Continue with Google',
+                              label: tr('Continue with Google'),
                               white: true,
                               onTap: _google,
                               leading: const Text('G',
@@ -438,20 +455,22 @@ class _LoginScreenState extends State<_LoginScreen> {
                                       color: Color(0xFF4285F4))),
                             ),
                             const SizedBox(height: 18),
-                            const Row(children: [
-                              Expanded(child: Divider(color: Colors.white24)),
+                            Row(children: [
+                              const Expanded(
+                                  child: Divider(color: Colors.white24)),
                               Padding(
-                                padding:
-                                    EdgeInsets.symmetric(horizontal: 12),
-                                child: Text('or',
-                                    style: TextStyle(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 12),
+                                child: Text(tr('or'),
+                                    style: const TextStyle(
                                         color: Colors.white54)),
                               ),
-                              Expanded(child: Divider(color: Colors.white24)),
+                              const Expanded(
+                                  child: Divider(color: Colors.white24)),
                             ]),
                             const SizedBox(height: 18),
                             _pill(
-                              label: 'Continue as guest',
+                              label: tr('Continue as guest'),
                               white: false,
                               onTap: _guest,
                             ),
@@ -462,11 +481,12 @@ class _LoginScreenState extends State<_LoginScreen> {
                   ),
                 ),
                 const SizedBox(height: 22),
-                const Text(
-                    'Guests can watch everything. '
-                    'Community chat needs sign-in.',
+                Text(
+                    tr('Guests can watch everything. '
+                        'Community chat needs sign-in.'),
                     textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 13, color: Colors.white54)),
+                    style: const TextStyle(
+                        fontSize: 13, color: Colors.white54)),
               ],
             ),
           ),

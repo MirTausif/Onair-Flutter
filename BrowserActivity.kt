@@ -58,7 +58,7 @@ class BrowserActivity : Activity() {
     // Written from shouldInterceptRequest (background threads) and
     // read on close: synchronized set, snapshot before iterating.
     private val ucHosts = java.util.Collections.synchronizedSet(HashSet<String>())
-    private var adsOn = false
+    private var adsOn = true
     private var darkOn = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -93,9 +93,11 @@ class BrowserActivity : Activity() {
         undercover = intent.getBooleanExtra("undercover", false)
         val prefs = getSharedPreferences("browser", MODE_PRIVATE)
         // getBoolean ClassCasts on a wrong-typed stored value.
-        fun prefBool(k: String) = try { prefs.getBoolean(k, false) }
-            catch (e: Exception) { false }
-        adsOn = prefBool("ads")
+        fun prefBool(k: String, def: Boolean = false) =
+            try { prefs.getBoolean(k, def) }
+            catch (e: Exception) { def }
+        // Adblocker ON by default (Ruposh); a saved OFF still wins.
+        adsOn = prefBool("ads", true)
         darkOn = prefBool("dark")
         // Browser-home toggles write string 1/0 to "onair" prefs
         // (browserAds/browserDark/browserDesktop); honour those too,

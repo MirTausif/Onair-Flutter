@@ -161,6 +161,17 @@ const _words = <String, List<String>>{
         'なります。'
   ],
   'Got it': ['বুঝলাম', 'わかりました'],
+  // Login screen (main.dart _LoginScreen).
+  'WATCH LIVE ANYWHERE': [
+    'যেকোনো জায়গা থেকে লাইভ দেখুন',
+    'どこでもライブ視聴'
+  ],
+  'Signing in…': ['সাইন ইন হচ্ছে…', 'サインイン中…'],
+  'or': ['অথবা', 'または'],
+  'Guests can watch everything. Community chat needs sign-in.': [
+    'অতিথিরা সবকিছু দেখতে পারবেন। কমিউনিটি চ্যাটের জন্য সাইন ইন লাগবে।',
+    'ゲストでもすべて視聴できます。コミュニティチャットにはサインインが必要です。'
+  ],
   'Sign out / switch account?': [
     'সাইন আউট / অ্যাকাউন্ট বদলাবেন?',
     'サインアウト / アカウントを切り替えますか？'

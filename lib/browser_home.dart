@@ -40,7 +40,11 @@ class BrowserHome extends StatefulWidget {
 class _BrowserHomeState extends State<BrowserHome> {
   List<List<String>> mine = [];
   final bottom = TextEditingController(), smart = TextEditingController();
-  bool ads = false, dark = false, desktop = false;
+  // Adblocker ON by default (old BrowsOn); dark/desktop off.
+  bool ads = true, dark = false, desktop = false;
+  // Toggles tapped before the async pref load returns must not
+  // be overwritten by that load.
+  final _touched = <String>{};
   String findQuery = '';
 
   @override
@@ -60,7 +64,15 @@ class _BrowserHomeState extends State<BrowserHome> {
     }).catchError((Object e) => debugPrint('Shortcuts failed: $e'));
     for (final k in ['browserAds', 'browserDark', 'browserDesktop']) {
       _ch.invokeMethod<String>('get', {'key': k}).then((v) {
-        if (v == null || !mounted) return;
+        if (!mounted || _touched.contains(k)) return;
+        if (v == null) {
+          // First run: persist the adblocker default so the
+          // native browser (which reads this pref at open and
+          // defaults OFF itself) blocks ads from the first page,
+          // even if the user never opens this menu.
+          if (k == 'browserAds') _setPref(k, true);
+          return;
+        }
         setState(() {
           if (k == 'browserAds') ads = v == '1';
           if (k == 'browserDark') dark = v == '1';
@@ -71,6 +83,7 @@ class _BrowserHomeState extends State<BrowserHome> {
   }
 
   void _setPref(String key, bool v) {
+    _touched.add(key);
     _ch.invokeMethod('set', {'key': key, 'value': v ? '1' : '0'})
         .catchError((Object e) => debugPrint('Browser pref save: $e'));
   }
@@ -449,8 +462,14 @@ class _BrowserHomeState extends State<BrowserHome> {
                         _rail(Icons.speed, 'Speed test', _speedTest),
                         const SizedBox(height: 20),
                         _rail(Icons.settings, 'Settings', () {
+                          // No settings route wired: say so instead
+                          // of popping to nothing (dead button).
+                          if (widget.onSettings == null) {
+                            _snack('Settings is not available here');
+                            return;
+                          }
                           Navigator.pop(context);
-                          widget.onSettings?.call();
+                          widget.onSettings!.call();
                         }),
                       ]),
                     ),
