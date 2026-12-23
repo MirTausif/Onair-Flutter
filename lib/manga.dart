@@ -111,10 +111,20 @@ class MangaItem {
 }
 
 class MangaChapter {
-  MangaChapter(this.id, this.label, {this.url = ''});
+  MangaChapter(this.id, this.label,
+      {this.url = '', this.externalUrl = '', this.pageCount = -1});
   final String id;
   final String label;
   final String url; // non-MangaDex chapter page, fetched natively
+
+  /// MangaDex external chapter (e.g. Manga UP): at-home returns an
+  /// empty hash / 0-1 placeholder page, never the real pages.
+  /// Verified 2026-12-23 on Sono Bisque Doll: all 220 English
+  /// chapters are external, 4 with 0 pages, 216 with 1 placeholder.
+  final String externalUrl;
+  final int pageCount; // -1 = unknown (non-MangaDex sources)
+  bool get isExternalPlaceholder =>
+      externalUrl.isNotEmpty && pageCount >= 0 && pageCount <= 1;
 }
 
 /// Manga sources. A chip selects one; search, chapters and pages
@@ -159,8 +169,8 @@ bool _isChallenge(String body) =>
     body.contains('Attention Required');
 
 const String _blockedNote =
-    'এই source এখন উত্তর দিচ্ছে না (block/verification)। '
-    'Website খোলা হবে না — অন্য source chip বেছে নিন বা আবার চেষ্টা করুন।';
+    'This source is not answering right now (blocked or verification). '
+    'No website will be opened — pick another source or try again.';
 
 // MangaDex API bot-challenges browser user-agents ("if this isn't a
 // browser, don't send a browser UA", verified 2026-12-23: browser UA
@@ -216,9 +226,20 @@ Future<List<MangaItem>> mangaDexSearch(String query,
           }
         }
       }
+      // title.en is often missing (Sono Bisque Doll only has ja-ro);
+      // the English name then lives in altTitles. Preferring it also
+      // makes the cross-source fallback search match other sites.
+      String altEn = '';
+      for (final dynamic alt
+          in (attrs['altTitles'] is List ? attrs['altTitles'] as List : <dynamic>[])) {
+        if (alt is Map && '${alt['en'] ?? ''}'.trim().isNotEmpty) {
+          altEn = '${alt['en']}'.trim();
+          break;
+        }
+      }
       out.add(MangaItem(
         id: '${m['id']}',
-        title: '${titleMap['en'] ?? (titleMap.isEmpty ? 'Untitled' : titleMap.values.first)}',
+        title: '${titleMap['en'] ?? (altEn.isNotEmpty ? altEn : (titleMap.isEmpty ? 'Untitled' : titleMap.values.first))}',
         cover: cover,
         description: '${descMap['en'] ?? ''}',
         url: '', // API-only; no website page exists to open
@@ -282,6 +303,10 @@ Future<List<MangaChapter>> mangaDexChapters(String mangaId,
           id,
           '${vol.isNotEmpty ? 'Vol $vol · ' : ''}Chapter $ch'
           '${title.isNotEmpty ? ' — $title' : ''}',
+          externalUrl: '${a['externalUrl'] ?? ''}',
+          pageCount: a['pages'] is num
+              ? (a['pages'] as num).toInt()
+              : int.tryParse('${a['pages'] ?? ''}') ?? -1,
         ));
       }
       offset += data.length;
@@ -294,40 +319,77 @@ Future<List<MangaChapter>> mangaDexChapters(String mangaId,
   return out;
 }
 
+/// MangaDex at-home: GET /at-home/server/{chapterId} ->
+/// {baseUrl, chapter:{hash, data:[files], dataSaver:[files]}};
+/// page URL = baseUrl + /data/{hash}/{file} (or /data-saver/...).
+/// External chapters answer 200 with an empty hash and empty data
+/// (or one placeholder page) — that is NOT a loadable chapter, so
+/// it returns [] and the reader falls back to another source.
+/// One bounded retry: a single transient failure used to dead-end
+/// the reader on "Pages could not be loaded".
 Future<List<String>> mangaDexPages(String chapterId) async {
-  final AdultFetchResult r = await adultGet(
-      'https://api.mangadex.org/at-home/server/${Uri.encodeComponent(chapterId)}',
-      timeoutSec: 15, headers: _mangaDexHeaders);
-  if (!r.ok) return <String>[];
-  try {
-    final dynamic j = jsonDecode(r.body);
-    if (j is! Map || j['chapter'] is! Map) return <String>[];
-    final String base = '${j['baseUrl'] ?? ''}';
-    final Map<dynamic, dynamic> chapter =
-        j['chapter'] as Map<dynamic, dynamic>;
-    final String hash = '${chapter['hash'] ?? ''}';
-    if (!base.startsWith('https://') ||
-        hash.isEmpty ||
-        chapter['data'] is! List) {
-      return <String>[];
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
     }
-    // Null/empty page entries became a literal 'null' page URL
-    // (broken image mid-chapter); base must be a real https host
-    // with no userinfo before page URLs are built on it.
-    final Uri? baseUri = Uri.tryParse(base);
-    if (baseUri == null ||
-        baseUri.host.isEmpty ||
-        baseUri.userInfo.isNotEmpty) {
+    final AdultFetchResult r = await adultGet(
+        'https://api.mangadex.org/at-home/server/'
+        '${Uri.encodeComponent(chapterId)}?forcePort443=true',
+        timeoutSec: 15, headers: _mangaDexHeaders);
+    if (!r.ok || _isChallenge(r.body)) continue;
+    try {
+      final dynamic j = jsonDecode(r.body);
+      if (j is! Map || j['chapter'] is! Map) continue;
+      String base = '${j['baseUrl'] ?? ''}'.trim();
+      while (base.endsWith('/')) {
+        base = base.substring(0, base.length - 1);
+      }
+      final Map<dynamic, dynamic> chapter =
+          j['chapter'] as Map<dynamic, dynamic>;
+      final String hash = '${chapter['hash'] ?? ''}'.trim();
+      // data first (full quality); dataSaver when data is empty.
+      List<dynamic> files = chapter['data'] is List
+          ? chapter['data'] as List<dynamic>
+          : <dynamic>[];
+      String kind = 'data';
+      if (files.where((dynamic f) => f is String && f.isNotEmpty).isEmpty &&
+          chapter['dataSaver'] is List) {
+        files = chapter['dataSaver'] as List<dynamic>;
+        kind = 'data-saver';
+      }
+      final Uri? baseUri = Uri.tryParse(base);
+      if (baseUri == null ||
+          baseUri.scheme != 'https' ||
+          baseUri.host.isEmpty ||
+          baseUri.userInfo.isNotEmpty ||
+          hash.isEmpty) {
+        // Empty hash = external chapter: retrying cannot fix it.
+        mangaLastNote =
+            'This chapter is external on MangaDex, so MangaDex has '
+            'no pages for it.';
+        return <String>[];
+      }
+      final List<String> pages = files
+          .where((dynamic f) => f is String && f.trim().isNotEmpty)
+          .map((dynamic f) =>
+              '$base/$kind/${Uri.encodeComponent(hash)}/'
+              '${Uri.encodeComponent((f as String).trim())}')
+          .toList();
+      if (pages.isNotEmpty) {
+        mangaLastNote = '';
+        return pages;
+      }
+      mangaLastNote =
+          'This chapter is external on MangaDex, so MangaDex has '
+          'no pages for it.';
       return <String>[];
+    } catch (e) {
+      debugPrint('MangaDex at-home failed: $e');
     }
-    return (chapter['data'] as List<dynamic>)
-        .where((dynamic f) => f is String && f.isNotEmpty)
-        .map((dynamic f) =>
-            '$base/data/${Uri.encodeComponent(hash)}/${Uri.encodeComponent(f as String)}')
-        .toList();
-  } catch (e) {
-    return <String>[];
   }
+  mangaLastNote = 'MangaDex did not answer for this chapter. '
+      'Check your internet and try again.';
+  return <String>[];
 }
 
 
@@ -753,8 +815,8 @@ Future<List<MangaItem>> mangaSiteSearch(AdultSite site, String query) async {
         .toList();
   }
   if (items.isEmpty) {
-    mangaLastNote = '${site.name}-এ কিছু পাওয়া যায়নি। '
-        'অন্য নাম বা অন্য source chip চেষ্টা করুন।';
+    mangaLastNote = 'Nothing found on ${site.name}. '
+        'Try another title or another source.';
   }
   return items;
 }
@@ -770,7 +832,7 @@ Future<MangaDetailData> mangaSiteDetail(MangaItem item) async {
   }
   final List<MangaChapter> chapters = mangaParseChapters(r.body, item, r.url);
   if (chapters.isEmpty) {
-    mangaLastNote = '${item.source}-এ chapter list পাওয়া যায়নি।';
+    mangaLastNote = 'No chapter list found on ${item.source}.';
   }
   return MangaDetailData(
     chapters,
@@ -789,17 +851,149 @@ Future<List<String>> mangaSitePages(MangaChapter chapter, MangaItem item) async 
   }
   final List<String> pages = mangaParsePages(r.body, r.url);
   if (pages.isEmpty) {
-    mangaLastNote = '${item.source}-এ এই chapter-এর page পাওয়া যায়নি।';
+    mangaLastNote = 'No pages found for this chapter on ${item.source}.';
   }
   return pages;
 }
 
 /// Cover/page CDNs often check Referer; MangaDex uploads do not.
 Map<String, String>? mangaImageHeaders(MangaItem item, {String referer = ''}) {
-  if (item.siteId == 'mangadex') return null;
+  // MangaDex@Home nodes reject browser-like user agents (verified
+  // 2026-12-23: Mozilla UA -> 404, app UA -> 200 image). Image.network
+  // would otherwise send the Dart UA; pin the same app UA as the API.
+  if (item.siteId == 'mangadex') {
+    return const <String, String>{'User-Agent': 'Onair/1.0 (Android)'};
+  }
   final String ref =
       referer.isNotEmpty ? referer : (mangaSiteById(item.siteId)?.base ?? '');
   return ref.isEmpty ? null : <String, String>{'Referer': ref};
+}
+
+
+/// Pages plus the source they actually came from, so the reader
+/// sends the right image headers and caches translation per page.
+class MangaPagesResult {
+  MangaPagesResult(this.pages, this.item, this.chapter);
+  final List<String> pages;
+  final MangaItem item;
+  final MangaChapter chapter;
+}
+
+List<String> _titleTokens(String t) => t
+    .toLowerCase()
+    .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
+    .trim()
+    .split(RegExp(r'\s+'))
+    .where((String w) => w.isNotEmpty)
+    .toList();
+
+/// A fallback candidate must be the same series, not a spin-off:
+/// exact token match, or it contains every query token (subtitle
+/// variants). "Sono Bisque Doll wa H o Suru" is rejected for
+/// "...wa Koi o Suru" because it is missing a query token.
+bool _sameSeries(String query, String candidate) {
+  final List<String> q = _titleTokens(query);
+  final List<String> c = _titleTokens(candidate);
+  if (q.isEmpty || c.isEmpty) return false;
+  if (q.join(' ') == c.join(' ')) return true;
+  final Set<String> cSet = c.toSet();
+  return q.every(cSet.contains);
+}
+
+double _seriesScore(String query, String candidate) {
+  final List<String> q = _titleTokens(query);
+  final List<String> c = _titleTokens(candidate);
+  if (q.join(' ') == c.join(' ')) return 100;
+  // Fewer extra tokens = closer title.
+  return 50.0 - (c.length - q.length).abs();
+}
+
+/// Cross-source fallback: when the chosen source has no real pages
+/// for a chapter (MangaDex external chapters are the common case),
+/// search the other native sources in parallel for the same series,
+/// match the chapter number (exact, else the whole chapter a split
+/// part like 1.1 belongs to), and load its pages in-app. Returns
+/// null only when no source produced pages; the caller then shows
+/// an honest error instead of a placeholder page.
+Future<MangaPagesResult?> mangaFallbackPages(
+  MangaItem item,
+  MangaChapter chapter, {
+  bool adult = false,
+  void Function(String status)? onStatus,
+}) async {
+  if (adult && !mangaAdultAllowed()) return null;
+  final double? wantNum = _chapterNum('${chapter.label} ${chapter.url}');
+  final List<AdultSite> sites = mangaSites
+      .where((AdultSite s) => s.id != item.siteId && s.id != 'mangadex')
+      .toList();
+  onStatus?.call('Trying another source…');
+  final List<List<MangaItem>> found = await Future.wait(<Future<List<MangaItem>>>[
+    for (final AdultSite site in sites)
+      // One slow/dead source must not hold the reader hostage:
+      // mangaSiteSearch itself allows 20 s per source.
+      mangaSiteSearch(site, item.title)
+          .timeout(const Duration(seconds: 12),
+              onTimeout: () => <MangaItem>[])
+          .catchError((Object _) => <MangaItem>[]),
+  ]);
+  if (adult && !mangaAdultAllowed()) return null;
+  final List<MangaItem> candidates = <MangaItem>[
+    for (final List<MangaItem> list in found)
+      for (final MangaItem c in list)
+        if (_sameSeries(item.title, c.title)) c,
+  ]..sort((MangaItem a, MangaItem b) =>
+      _seriesScore(item.title, b.title)
+          .compareTo(_seriesScore(item.title, a.title)));
+  // One candidate per site, best first, bounded work.
+  final Set<String> seenSites = <String>{};
+  final List<MangaItem> queue = <MangaItem>[
+    for (final MangaItem c in candidates)
+      if (seenSites.add(c.siteId)) c,
+  ].take(4).toList();
+  MangaPagesResult? onePage;
+  for (final MangaItem cand in queue) {
+    if (adult && !mangaAdultAllowed()) return null;
+    onStatus?.call('Loading from ${cand.source}…');
+    try {
+      final MangaDetailData detail = await mangaSiteDetail(cand)
+          .timeout(const Duration(seconds: 15),
+              onTimeout: () =>
+                  MangaDetailData(<MangaChapter>[], '', ''));
+      MangaChapter? pick;
+      for (final MangaChapter c in detail.chapters) {
+        final double n = _chapterNum('${c.label} ${c.url}');
+        if (wantNum != null && wantNum < 1e9 && n == wantNum) {
+          pick = c;
+          break;
+        }
+      }
+      if (pick == null && wantNum != null && wantNum < 1e9) {
+        // Split part (1.1) with no exact match: the whole chapter.
+        final double whole = wantNum.floorToDouble();
+        for (final MangaChapter c in detail.chapters) {
+          if (_chapterNum('${c.label} ${c.url}') == whole) {
+            pick = c;
+            break;
+          }
+        }
+      }
+      pick ??= (wantNum == null || wantNum >= 1e9) &&
+              detail.chapters.isNotEmpty
+          ? detail.chapters.first
+          : null;
+      if (pick == null) continue;
+      final List<String> pages = await mangaSitePages(pick, cand)
+          .timeout(const Duration(seconds: 15),
+              onTimeout: () => <String>[]);
+      if (pages.length > 1) return MangaPagesResult(pages, cand, pick);
+      if (pages.length == 1) {
+        onePage ??= MangaPagesResult(pages, cand, pick);
+      }
+    } catch (e) {
+      debugPrint('manga fallback ${cand.source} failed: $e');
+    }
+  }
+  return onePage;
 }
 
 class MangaScreen extends StatefulWidget {
@@ -938,7 +1132,7 @@ class _MangaState extends State<MangaScreen> {
                         Text('No manga found on ${_site.name}'),
                         TextButton(
                             onPressed: () => _load(_box.text.trim()),
-                            child: const Text('আবার চেষ্টা করুন')),
+                            child: const Text('Try again')),
                       ]))
                 : GridView.builder(
                     padding: const EdgeInsets.all(10),
@@ -1112,7 +1306,7 @@ class _MangaDetailState extends State<MangaDetailScreen> {
     final clean = out.where((String l) => l.trim().isNotEmpty).toList();
     setState(() {
       _bangla = clean.isEmpty
-          ? 'Worker থেকে অনুবাদ এলো না।'
+          ? 'No translation came back. Try again.'
           : clean.join('\n\n');
     });
   }
@@ -1173,8 +1367,8 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                     child: CircularProgressIndicator(strokeWidth: 2))
                 : const Icon(Icons.translate),
             label: Text(_translating
-                ? 'অনুবাদ হচ্ছে…'
-                : 'বাংলা অনুবাদ (Worker Gemini)'),
+                ? 'Translating…'
+                : 'Translate to Bangla'),
           ),
           if (_bangla.isNotEmpty)
             Padding(
@@ -1182,6 +1376,13 @@ class _MangaDetailState extends State<MangaDetailScreen> {
               child: SelectableText(_bangla),
             ),
           const SizedBox(height: 16),
+          if (_chapters.any((MangaChapter c) => c.isExternalPlaceholder))
+            const Padding(
+              padding: EdgeInsets.only(bottom: 8),
+              child: Text(
+                  'Some chapters are external on MangaDex. Opening one '
+                  'loads it from another source automatically.'),
+            ),
           Text(
               _chapters.isEmpty
                   ? 'Chapters'
@@ -1203,7 +1404,7 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                   setState(() => _busy = true);
                   _loadChapters();
                 },
-                child: const Text('আবার চেষ্টা করুন')),
+                child: const Text('Try again')),
           if (!_busy && _chapters.isEmpty)
             ListTile(
                 title: Text(widget.item.siteId == 'mangadex'
@@ -1221,6 +1422,10 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                   dense: true,
                   leading: const Icon(Icons.menu_book),
                   title: Text(c.label),
+                  subtitle: c.isExternalPlaceholder
+                      ? const Text('External on MangaDex — opens from '
+                          'another source')
+                      : null,
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => pushOnce(
                       context,
@@ -1262,6 +1467,11 @@ class MangaReaderScreen extends StatefulWidget {
 class _MangaReaderState extends State<MangaReaderScreen> {
   List<String> _pages = <String>[];
   bool _busy = true;
+  String _status = 'Loading pages…';
+  String _error = '';
+  // Source the pages really came from (fallback may differ).
+  late MangaItem _sourceItem = widget.manga;
+  late MangaChapter _sourceChapter = widget.chapter;
   int _page = 0;
   PageController? _controller;
   String _translation = '';
@@ -1311,10 +1521,50 @@ class _MangaReaderState extends State<MangaReaderScreen> {
       return;
     }
     _loadStarted = true;
+    // No setState on first load (called from initState; fields
+    // already hold these values). Retry needs the spinner back.
+    if (mounted && !_busy) {
+      setState(() {
+        _busy = true;
+        _error = '';
+        _status = 'Loading pages…';
+      });
+    } else {
+      _error = '';
+      _status = 'Loading pages…';
+    }
     // Native only: MangaDex at-home API, other sources parsed in-app.
-    final List<String> pages = widget.manga.siteId == 'mangadex'
-        ? await mangaDexPages(widget.chapter.id)
-        : await mangaSitePages(widget.chapter, widget.manga);
+    // An external MangaDex chapter (0-1 placeholder page) never goes
+    // to at-home expecting real pages; it falls back directly.
+    List<String> pages = <String>[];
+    MangaItem sourceItem = widget.manga;
+    MangaChapter sourceChapter = widget.chapter;
+    if (!widget.chapter.isExternalPlaceholder) {
+      pages = widget.manga.siteId == 'mangadex'
+          ? await mangaDexPages(widget.chapter.id)
+          : await mangaSitePages(widget.chapter, widget.manga);
+      if (pages.length == 1 &&
+          widget.manga.siteId == 'mangadex' &&
+          widget.chapter.externalUrl.isNotEmpty) {
+        pages = <String>[]; // external placeholder, not a chapter
+      }
+    }
+    if (pages.isEmpty) {
+      final MangaPagesResult? fb = await mangaFallbackPages(
+        widget.manga,
+        widget.chapter,
+        adult: widget.adult,
+        onStatus: (String st) {
+          if (mounted) setState(() => _status = st);
+        },
+      );
+      if (fb != null && fb.pages.isNotEmpty) {
+        pages = fb.pages;
+        sourceItem = fb.item;
+        sourceChapter = fb.chapter;
+        mangaLastNote = '';
+      }
+    }
     final String? saved =
         await getPref('mangaPage:${widget.chapter.id}');
     if (saved != null && saved.isNotEmpty) {
@@ -1323,7 +1573,18 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     if (!mounted) return;
     setState(() {
       _pages = pages;
+      _sourceItem = sourceItem;
+      _sourceChapter = sourceChapter;
       _busy = false;
+      _error = pages.isEmpty
+          ? (widget.chapter.isExternalPlaceholder
+              ? 'This chapter is external on MangaDex and no other '
+                  'source had it. Check your internet and try again.'
+              : (mangaLastNote.isEmpty
+                  ? 'Pages could not be loaded. Check your internet '
+                      'and try again.'
+                  : mangaLastNote))
+          : '';
       _page = int.tryParse(saved ?? '0') ?? 0;
       // Negative saved page crashed PageController(initialPage:).
       if (_page < 0 || _page >= _pages.length) _page = 0;
@@ -1369,7 +1630,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
         h2 = ((h2 * 33) ^ c) & 0x7fffffff;
       }
       final String cacheKey =
-          'mangaOcr:${widget.chapter.id}:$h1-$h2-${imageUrl.length}';
+          'mangaOcr:${_sourceChapter.id}:$h1-$h2-${imageUrl.length}';
       final String? cached = await getPref(cacheKey);
       // Gate closed while the cache read was in flight: cached
       // adult Bangla must not paint (worker path already checked).
@@ -1382,12 +1643,12 @@ class _MangaReaderState extends State<MangaReaderScreen> {
         return;
       }
       if (mounted && _page == page) {
-        setState(() => _translation = 'Worker Gemini OCR চলছে…');
+        setState(() => _translation = 'Translating this page…');
       }
       final List<MangaOcrLine> lines = await workerMangaOcrBangla(
         imageUrl,
-        manga: widget.manga.title,
-        chapter: widget.chapter.label,
+        manga: _sourceItem.title,
+        chapter: _sourceChapter.label,
         page: page,
       );
       final List<String> clean = lines
@@ -1413,7 +1674,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     final String? text = await showDialog<String>(
       context: context,
       builder: (BuildContext ctx) => AlertDialog(
-        title: const Text('Bubble text → বাংলা'),
+        title: const Text('Translate bubble text'),
         content: TextField(
           controller: c,
           // Unbounded paste went whole to the Worker per line.
@@ -1421,7 +1682,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
           maxLines: 4,
           decoration: const InputDecoration(
               counterText: '',
-              hintText: 'Worker OCR এলো না — bubble text paste করুন'),
+              hintText: 'Paste the bubble text here'),
         ),
         actions: <Widget>[
           TextButton(
@@ -1451,7 +1712,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
         out.where((String l) => l.trim().isNotEmpty).toList();
     setState(() {
       _translation = cleanOut.isEmpty
-          ? 'Worker থেকে অনুবাদ এলো না।'
+          ? 'No translation came back. Try again.'
           : cleanOut.join('\n');
     });
   }
@@ -1508,7 +1769,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
             maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: <Widget>[
           IconButton(
-            tooltip: 'বাংলা অনুবাদ',
+            tooltip: 'Translate to Bangla',
             icon: _translating
                 ? const SizedBox(
                     width: 20,
@@ -1520,7 +1781,12 @@ class _MangaReaderState extends State<MangaReaderScreen> {
         ],
       ),
       body: _busy
-          ? const Center(child: CircularProgressIndicator())
+          ? Center(
+              child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
+              const CircularProgressIndicator(),
+              const SizedBox(height: 14),
+              Text(_status, style: const TextStyle(color: Colors.white)),
+            ]))
           : _pages.isEmpty
               // Dead end before: back was the only way out.
               ? Center(
@@ -1528,14 +1794,14 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
                       Text(
-                          mangaLastNote.isEmpty
+                          _error.isEmpty
                               ? 'Pages could not be loaded'
-                              : mangaLastNote,
+                              : _error,
                           textAlign: TextAlign.center,
                           style: const TextStyle(color: Colors.white)),
                       TextButton(
                           onPressed: _load,
-                          child: const Text('আবার চেষ্টা করুন')),
+                          child: const Text('Try again')),
                     ]))
               : Column(
                   children: <Widget>[
@@ -1564,8 +1830,8 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                             minScale: 1,
                             maxScale: 4,
                             child: Image.network(_pages[i],
-                                headers: mangaImageHeaders(widget.manga,
-                                    referer: widget.chapter.url),
+                                headers: mangaImageHeaders(_sourceItem,
+                                    referer: _sourceChapter.url),
                                 fit: BoxFit.contain,
                                 cacheWidth: cacheW,
                                 loadingBuilder: (BuildContext c, Widget child,
@@ -1603,21 +1869,23 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                         children: <Widget>[
                           IconButton(
                             tooltip: prevChapter == null
-                                ? 'আগের chapter নেই'
-                                : 'আগের: ${prevChapter.label}',
+                                ? 'No previous chapter'
+                                : 'Previous: ${prevChapter.label}',
                             icon: const Icon(Icons.skip_previous,
                                 color: Colors.white),
                             onPressed: prevChapter == null
                                 ? null
                                 : () => _openChapter(prevChapter),
                           ),
-                          Text('${_page + 1} / ${_pages.length}',
+                          Text(
+                              '${_page + 1} / ${_pages.length}'
+                              '${_sourceItem.siteId == widget.manga.siteId ? '' : ' · ${_sourceItem.source}'}',
                               style:
                                   const TextStyle(color: Colors.white)),
                           IconButton(
                             tooltip: nextChapter == null
-                                ? 'পরের chapter নেই'
-                                : 'পরের: ${nextChapter.label}',
+                                ? 'No next chapter'
+                                : 'Next: ${nextChapter.label}',
                             icon: const Icon(Icons.skip_next,
                                 color: Colors.white),
                             onPressed: nextChapter == null

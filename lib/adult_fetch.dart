@@ -940,16 +940,153 @@ String codeInText(String text) {
   return normalizeCode(m.group(1) ?? '');
 }
 
+/// Words that are tags/genres/scenes, never part of a derived
+/// actress name. Catalogue titles end in tag phrases as often as in
+/// names ("... Adult Video", "... After School", "... Ahegao Face")
+/// and the old last-two-words rule turned every repeated tag phrase
+/// into a fake Star with a random video poster as her photo.
+const Set<String> _hardTagWords = <String>{
+  'adult', 'video', 'videos', 'school', 'shooting', 'ahegao', 'face',
+  'after', 'before', 'anal', 'amateur', 'anime', 'hentai', 'cosplay',
+  'creampie', 'cumshot', 'facial', 'fetish', 'hardcore', 'porn', 'xxx',
+  'sex', 'teen', 'teens', 'milf', 'lesbian', 'gangbang', 'orgy',
+  'bukkake', 'deepthroat', 'blowjob', 'handjob', 'footjob', 'titjob',
+  'bdsm', 'bondage', 'uncensored', 'censored', 'mosaic', 'leaked',
+  'compilation', 'episode', 'episodes', 'series', 'movie', 'movies',
+  'scene', 'scenes', 'teacher', 'nurse', 'student', 'students',
+  'mother', 'sister', 'daughter', 'wife', 'girlfriend', 'boyfriend',
+  'husband', 'maid', 'secretary', 'aunt', 'cousin', 'neighbour',
+  'neighbor', 'classroom', 'college', 'university', 'office',
+  'massage', 'public', 'solo', 'squirt', 'threesome', 'foursome',
+  'voyeur', 'incest', 'stepmom', 'stepsister', 'stepmother',
+  'masturbation', 'orgasm', 'pussy', 'cock', 'dick', 'cum', 'tits',
+  'breast', 'breasts', 'ass', 'boobs', 'body', 'girl', 'girls',
+  'woman', 'women', 'lady', 'ladies', 'mom', 'mature', 'young',
+  'old', 'big', 'small', 'huge', 'tiny', 'busty', 'curvy', 'slim',
+  'blonde', 'brunette', 'ebony', 'latina', 'arab', 'asian',
+  'japanese', 'indian', 'thai', 'korean', 'chinese', 'american',
+  'european', 'russian', 'french', 'german', 'italian', 'spanish',
+  'brazilian', 'filipina', 'indonesian', 'vietnamese', 'malaysian',
+  'black', 'white', 'bbw', 'pov', 'vr', 'hd', 'full', 'premium',
+  'exclusive', 'part', 'final', 'special', 'limited', 'deluxe',
+  'collection', 'complete', 'version', 'edition', 'remake', 'return',
+  'revenge', 'secret', 'forbidden', 'dangerous', 'sweet', 'pure',
+  'innocent', 'naughty', 'dirty', 'filthy', 'lewd', 'obscene',
+  'perverted', 'shameful', 'beautiful', 'cute', 'sexy', 'hot',
+  'love', 'angel', 'devil', 'queen', 'princess', 'goddess', 'star',
+  'stars', 'model', 'models', 'actress', 'pornstar', 'channel',
+  'studio', 'studios', 'category', 'categories', 'tag', 'tags',
+  'home', 'house', 'room', 'hotel', 'beach', 'pool', 'gym', 'bath',
+  'shower', 'sauna', 'day', 'night', 'morning', 'summer', 'winter',
+  'spring', 'autumn', 'story', 'life', 'world', 'time', 'first',
+  'last', 'best', 'top', 'new', 'real', 'true', 'free', 'live',
+  'uncut', 'raw', 'extreme', 'intense', 'rough', 'gentle', 'slow',
+  'fast', 'deep', 'wet', 'dry', 'tight', 'loose', 'hairy', 'shaved',
+  'tattoo', 'piercing', 'glasses', 'uniform', 'dress', 'skirt',
+  'bikini', 'lingerie', 'stockings', 'heels', 'boots', 'mask',
+  'blindfold', 'rope', 'chain', 'collar', 'leash', 'whip', 'toy',
+  'toys', 'dildo', 'vibrator', 'machine', 'camera', 'phone',
+  'interview', 'audition', 'casting', 'debut', 'retirement',
+  'anniversary', 'birthday', 'christmas', 'valentine', 'wedding',
+  'honeymoon', 'vacation', 'trip', 'travel', 'date', 'dating',
+  'affair', 'cheating', 'cuckold', 'swinger', 'swapping', 'sharing',
+  'watching', 'caught', 'hidden', 'spy', 'peeping', 'flashing',
+  'exhibitionist', 'outdoor', 'indoor', 'car', 'train', 'bus',
+  'park', 'street', 'shop', 'store', 'restaurant', 'bar', 'club',
+  'party', 'festival', 'game', 'play', 'playing', 'training',
+  'lesson', 'lessons', 'class', 'classes', 'exam', 'test', 'work',
+  'job', 'boss', 'employee', 'customer', 'client', 'patient',
+  'doctor', 'hospital', 'clinic', 'prison', 'jail', 'police',
+  'soldier', 'army', 'military', 'war', 'battle', 'fight',
+  'wrestling', 'boxing', 'sport', 'sports', 'yoga', 'dance',
+  'dancing', 'singing', 'music', 'song', 'concert', 'show',
+  'performance', 'stage', 'theatre', 'theater', 'film', 'films',
+  'drama', 'comedy', 'horror', 'thriller', 'action', 'romance',
+  'fantasy', 'dream', 'dreams', 'nightmare', 'magic', 'magical',
+  'witch', 'vampire', 'zombie', 'monster', 'alien', 'robot',
+  'butler', 'servant', 'master', 'mistress', 'slave',
+  'owner', 'pet', 'dog', 'cat', 'horse', 'animal', 'animals',
+  'food', 'cooking', 'kitchen', 'dinner', 'lunch', 'breakfast',
+  'coffee', 'tea', 'wine', 'beer', 'drunk', 'sleep', 'sleeping',
+  'wake', 'waking', 'evening', 'afternoon', 'midnight',
+  'today', 'tomorrow', 'yesterday', 'week', 'month', 'year',
+  'years', 'hour', 'hours', 'minute', 'minutes', 'second',
+  'seconds', 'moment', 'forever', 'always', 'never', 'ever',
+  'only', 'just', 'very', 'really', 'so', 'too', 'much', 'many',
+  'more', 'most', 'less', 'least', 'other', 'another', 'same',
+  'different', 'own', 'my', 'your', 'his', 'her', 'their', 'our',
+  'this', 'that', 'these', 'those', 'what', 'when', 'where', 'why',
+  'how', 'who', 'whom', 'which', 'with', 'without', 'from', 'into',
+  'onto', 'upon', 'over', 'under', 'above', 'below', 'between',
+  'among', 'through', 'during', 'while', 'until', 'since', 'per',
+  'via', 'etc', 'unknown', 'anonymous', 'various', 'multiple',
+  'single', 'double', 'triple', 'twin', 'twins', 'pair', 'group',
+  'crowd', 'everyone', 'everybody', 'someone', 'somebody', 'anyone',
+  'nobody', 'people', 'person', 'man', 'men', 'boy', 'boys',
+  'guy', 'guys', 'male', 'female', 'human', 'humans', 'creature',
+};
+
+/// Is [name] plausibly a real person, not a tag/category phrase?
+/// [derived] (catalogue title tail) is strict: any tag word kills
+/// it. Worker stars are a curated feed, so only hard tag phrases
+/// and obvious non-names are rejected there (stage names may use
+/// words like Love/Angel).
+bool isLikelyActressName(String name, {bool derived = false}) {
+  final String n = name.trim().replaceAll(RegExp(r'\s+'), ' ');
+  if (n.length < 2 || n.length > 42) return false;
+  if (n.contains('http') || n.contains('/') || n.contains('@')) {
+    return false;
+  }
+  // Letters, spaces, hyphen, apostrophe, dot only; no digits.
+  if (!RegExp(r"^[\p{L}][\p{L} .'-]*$", unicode: true).hasMatch(n)) {
+    return false;
+  }
+  final List<String> words =
+      n.toLowerCase().split(RegExp(r"[\s.'-]+"))
+        ..removeWhere((String w) => w.isEmpty);
+  if (words.isEmpty || words.length > 4) return false;
+  const Set<String> hardPhrases = <String>{
+    'adult video', 'adult videos', 'after school', 'after shooting',
+    'ahegao face', 'adult time', 'full porn', 'toggle search',
+  };
+  if (hardPhrases.contains(n.toLowerCase())) return false;
+  if (derived) {
+    if (words.length != 2) return false;
+    return words.every((String w) =>
+        w.length >= 2 && !_hardTagWords.contains(w));
+  }
+  // Curated feed: reject when every word is a tag word, or a hard
+  // scene/tag word appears at all (school/shooting/ahegao/...).
+  const Set<String> hardAnywhere = <String>{
+    'adult', 'video', 'videos', 'school', 'shooting', 'ahegao',
+    'face', 'anal', 'amateur', 'anime', 'hentai', 'cosplay',
+    'creampie', 'cumshot', 'facial', 'porn', 'xxx', 'teen', 'milf',
+    'lesbian', 'gangbang', 'orgy', 'bukkake', 'deepthroat',
+    'blowjob', 'handjob', 'fetish', 'bdsm', 'bondage', 'hardcore',
+    'uncensored', 'censored', 'mosaic', 'compilation', 'episode',
+    'category', 'categories', 'toggle', 'search', 'language',
+  };
+  if (words.any(hardAnywhere.contains)) return false;
+  if (words.every(_hardTagWords.contains)) return false;
+  return true;
+}
+
 String actressOfTitle(String title) {
   String t = title
       .replaceAll(RegExp(r'\(Blu-ray Disc\)', caseSensitive: false), '')
       .trim();
   final List<String> words = t.split(RegExp(r'\s+'));
   if (words.length < 3) return '';
-  final List<String> tail = words.sublist(words.length - 2);
+  final List<String> tail = words
+      .sublist(words.length - 2)
+      .map((String w) =>
+          w.replaceAll(RegExp(r'^[^A-Za-z]+|[^A-Za-z]+$'), ''))
+      .toList();
   final RegExp cap = RegExp(r'^[A-Z][a-z]+$');
   if (cap.hasMatch(tail[0]) && cap.hasMatch(tail[1])) {
-    return '${tail[0]} ${tail[1]}';
+    final String name = '${tail[0]} ${tail[1]}';
+    // Tag phrase at the title tail is not an actress.
+    return isLikelyActressName(name, derived: true) ? name : '';
   }
   return '';
 }
@@ -1138,11 +1275,249 @@ int _durationOf(String text) {
       (int.tryParse(m.group(3) ?? '0') ?? 0);
 }
 
+
+/// A poster/photo URL that is really a thumbnail, not site chrome:
+/// logos, language flags, icons, avatars, sprites and placeholders
+/// were being shown as huge/blank/broken card posters.
+bool isRealPosterUrl(String url) {
+  final String u = url.trim();
+  if (!u.startsWith('http://') && !u.startsWith('https://')) return false;
+  final Uri? uri = Uri.tryParse(u);
+  if (uri == null || uri.host.isEmpty) return false;
+  final String path = uri.path.toLowerCase();
+  if (path.endsWith('.svg') || path.endsWith('.ico')) return false;
+  const List<String> junk = <String>[
+    'logo', 'flag', 'icon', 'avatar', 'sprite', 'placeholder',
+    'blank', 'favicon', 'watermark', 'banner', 'advert', 'spacer',
+    'pixel', '1x1', 'no-thumb', 'nothumb', 'noimage', 'no-image',
+    'default-thumb', 'default_thumb', 'default-avatar', '/lang/',
+    '/language/', '/flags/', 'toggle', 'loading', 'spinner',
+  ];
+  return !junk.any(path.contains);
+}
+
+const Set<String> _junkTitles = <String>{
+  'toggle search', 'toggle menu', 'toggle navigation', 'menu',
+  'search', 'home', 'login', 'log in', 'sign up', 'signup',
+  'register', 'categories', 'category', 'tags', 'tag', 'pornstars',
+  'pornstar', 'models', 'model', 'channels', 'channel', 'studios',
+  'studio', 'videos', 'video', 'latest videos', 'popular videos',
+  'most viewed', 'top rated', 'trending', 'view all', 'see all',
+  'show more', 'load more', 'next', 'previous', 'prev', 'back',
+  'language', 'languages', 'english', 'deutsch', 'german',
+  'français', 'french', 'español', 'spanish', 'italiano', 'italian',
+  'português', 'portuguese', 'русский', 'russian', '日本語',
+  'japanese', '中文', 'chinese', '한국어', 'korean', 'हिन्दी',
+  'hindi', 'العربية', 'arabic', 'türkçe', 'turkish', 'nederlands',
+  'dutch', 'polski', 'polish', 'čeština', 'czech', 'română',
+  'romanian', 'magyar', 'hungarian', 'svenska', 'swedish', 'dansk',
+  'danish', 'norsk', 'norwegian', 'suomi', 'finnish', 'ελληνικά',
+  'greek', 'українська', 'ukrainian', 'български', 'bulgarian',
+  'hrvatski', 'croatian', 'srpski', 'serbian', 'slovenčina',
+  'slovak', 'slovenščina', 'slovenian', 'lietuvių', 'lithuanian',
+  'latviešu', 'latvian', 'eesti', 'estonian', 'tiếng việt',
+  'vietnamese', 'ภาษาไทย', 'thai', 'bahasa indonesia',
+  'indonesian', 'bahasa melayu', 'malay', 'filipino', 'tagalog',
+  'বাংলা', 'bengali', 'اردو', 'urdu', 'فارسی', 'persian', 'עברית',
+  'hebrew',
+  // Single-word category labels are nav, not video titles.
+  'amateur', 'anal', 'anime', 'arab', 'asian', 'bbw', 'bdsm',
+  'beach', 'blonde', 'blowjob', 'bondage', 'brunette', 'bukkake',
+  'chubby', 'cosplay', 'creampie', 'cumshot', 'deepthroat',
+  'ebony', 'facial', 'fetish', 'fisting', 'gangbang', 'gym',
+  'handjob', 'hardcore', 'hentai', 'indian', 'interracial',
+  'latina', 'lesbian', 'massage', 'mature', 'milf', 'mom',
+  'nurse', 'office', 'orgy', 'outdoor', 'pov', 'pregnant',
+  'public', 'rough', 'solo', 'squirt', 'teacher', 'threesome',
+  'trans', 'wife',
+};
+
+/// Clean a listing title, or '' when it is not a real title at all:
+/// a URL/domain, nav/language/category label, or only a duration /
+/// view-count / quality badge. Cards must never show a URL subtitle.
+final Map<String, String> _cleanTitleCache = <String, String>{};
+
+String cleanListingTitle(String raw, {String siteName = ''}) {
+  // Card builds call this per frame; memoise by raw+site.
+  final String key = '$siteName\u0000$raw';
+  final String? hit = _cleanTitleCache[key];
+  if (hit != null) return hit;
+  final String out = _cleanListingTitle(raw, siteName: siteName);
+  if (_cleanTitleCache.length > 4000) _cleanTitleCache.clear();
+  _cleanTitleCache[key] = out;
+  return out;
+}
+
+String _cleanListingTitle(String raw, {String siteName = ''}) {
+  String t = _stripTags(raw);
+  if (t.isEmpty) return '';
+  final String low = t.toLowerCase();
+  if (low.startsWith('http://') ||
+      low.startsWith('https://') ||
+      low.startsWith('www.') ||
+      RegExp(r'^[\w-]+(\.[\w-]+)+(/\S*)?$').hasMatch(low)) {
+    return '';
+  }
+  if (low.contains('toggle')) return '';
+  // Strip leading/trailing duration, views and quality badges that
+  // tube anchors glue onto the title text.
+  t = t
+      .replaceAll(
+          RegExp(r'^\s*(?:\d{1,2}:)?[0-5]?\d:[0-5]\d\s*[-|·]?\s*'), '')
+      .replaceAll(
+          RegExp(r'\s*[-|·]?\s*(?:\d{1,2}:)?[0-5]?\d:[0-5]\d\s*$'), '')
+      .replaceAll(
+          RegExp(r'\s*[-|·]?\s*[\d.,]+\s*[km]?\s*(?:views?|likes?)\s*$',
+              caseSensitive: false),
+          '')
+      .replaceAll(
+          RegExp(r'^\s*(?:hd|4k|1080p|720p)\s*[-|·]?\s*',
+              caseSensitive: false),
+          '')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim()
+      .replaceAll(RegExp(r'^[-|·:]+|[-|·:]+$'), '')
+      .trim();
+  final String l2 = t.toLowerCase();
+  if (t.length < 4) return '';
+  if (_junkTitles.contains(l2)) return '';
+  if (siteName.isNotEmpty && l2 == siteName.toLowerCase()) return '';
+  // Only badges/numbers left after cleaning is not a title.
+  if (!RegExp(r'[\p{L}]', unicode: true).hasMatch(t)) return '';
+  return t;
+}
+
+const Set<String> _junkSegments = <String>{
+  'search', 'category', 'categories', 'tag', 'tags', 'genre',
+  'genres', 'page', 'login', 'signup', 'sign-up', 'register',
+  'logout', 'account', 'profile', 'settings', 'language', 'lang',
+  'country', 'models', 'model', 'pornstars', 'pornstar', 'stars',
+  'channels', 'channel', 'studios', 'studio', 'playlists',
+  'playlist', 'users', 'user', 'members', 'member',
+  'dmca', 'privacy', 'terms', 'about',
+  'contact', 'help', 'faq', 'toggle',
+};
+
+const Set<String> _langSegments = <String>{
+  'en', 'de', 'fr', 'es', 'it', 'pt', 'ru', 'ja', 'zh', 'ko', 'hi',
+  'ar', 'tr', 'nl', 'pl', 'cs', 'ro', 'hu', 'sv', 'da', 'no', 'fi',
+  'el', 'uk', 'bg', 'hr', 'sr', 'sk', 'sl', 'lt', 'lv', 'et', 'vi',
+  'th', 'id', 'ms', 'tl', 'bn', 'ur', 'fa', 'he',
+};
+
+/// Nav/language/search/category/ad hrefs are not videos, however
+/// pretty their flag/logo thumbnail looks.
+bool _isJunkHref(String href, String pageUrl) {
+  final Uri? u = Uri.tryParse(href);
+  final Uri? page = Uri.tryParse(pageUrl);
+  if (u == null || u.host.isEmpty) return true;
+  String bare(String h) => h.toLowerCase().replaceFirst('www.', '');
+  if (page != null && page.host.isNotEmpty) {
+    final String uh = bare(u.host);
+    final String ph = bare(page.host);
+    // Off-site anchors in a listing are ads/redirects, not videos.
+    if (uh != ph && !uh.endsWith('.$ph') && !ph.endsWith('.$uh')) {
+      return true;
+    }
+    // Toggle/fragment/sort links resolve back onto the listing page
+    // itself; a video page is never the search/browse page.
+    if (u.path == page.path) return true;
+  }
+  final List<String> segs = u.pathSegments
+      .map((String e) => e.toLowerCase())
+      .where((String e) => e.isNotEmpty)
+      .toList();
+  if (segs.isEmpty) return true; // site root / language home
+  if (segs.length == 1 && _langSegments.contains(segs[0])) return true;
+  if (segs.length >= 2 &&
+      _langSegments.contains(segs[0]) &&
+      _junkSegments.contains(segs[1])) {
+    return true;
+  }
+  if (segs.any(_junkSegments.contains)) return true;
+  // Bare listing roots (/videos/, /watch/, /latest/) with no slug.
+  const Set<String> listingRoots = <String>{
+    'videos', 'video', 'watch', 'movie', 'movies', 'latest',
+    'popular', 'trending', 'top', 'top-rated', 'most-viewed',
+    'newest', 'random', 'all', 'home', 'index', 'premium',
+    'vip', 'upload', 'download', 'downloads',
+  };
+  if (segs.length == 1 && listingRoots.contains(segs[0])) return true;
+  final String q = u.query.toLowerCase();
+  if (q.contains('toggle') || q.contains('language=') ||
+      q.contains('lang=')) {
+    return true;
+  }
+  return false;
+}
+
+/// First real thumbnail in an anchor/block: skip flag/logo/avatar
+/// imgs (often first in the tag) instead of taking img[0] blindly.
+String _posterFromHtml(String inner, String pageUrl) {
+  for (final RegExpMatch imgTag
+      in RegExp(r'<img\b[^>]*>', caseSensitive: false).allMatches(inner)) {
+    final String tag = imgTag.group(0) ?? '';
+    String attr(String name) {
+      final RegExpMatch? m = RegExp('$name\\s*=\\s*["\']([^"\']+)["\']',
+              caseSensitive: false)
+          .firstMatch(tag);
+      return m?.group(1)?.trim() ?? '';
+    }
+
+    final String alt = attr('alt').toLowerCase();
+    if (alt.contains('logo') ||
+        alt.contains('flag') ||
+        _junkTitles.contains(alt)) {
+      continue;
+    }
+    // Tiny declared size = flag/icon/avatar, not a video poster.
+    final int w = int.tryParse(attr('width')) ?? 0;
+    final int h = int.tryParse(attr('height')) ?? 0;
+    if (w > 0 && w <= 100 && h > 0 && h <= 100) continue;
+    String cand = attr('data-src');
+    if (cand.isEmpty) cand = attr('data-original');
+    if (cand.isEmpty) cand = attr('data-lazy-src');
+    if (cand.isEmpty) {
+      final String ss = attr('srcset');
+      if (ss.isNotEmpty) cand = ss.split(',').first.trim().split(' ').first;
+    }
+    if (cand.isEmpty || cand.startsWith('data:')) cand = attr('src');
+    if (cand.startsWith('data:')) continue;
+    final String poster = _abs(pageUrl, cand);
+    if (isRealPosterUrl(poster)) return poster;
+  }
+  return '';
+}
+
+/// Best real title among anchor text / img alt / title attribute.
+String _titleFromHtml(String inner, String anchorTag, String siteName) {
+  String best = cleanListingTitle(inner, siteName: siteName);
+  if (best.length >= 12) return best;
+  final List<String> cands = <String>[];
+  for (final RegExpMatch m
+      in RegExp(r'''alt=["']([^"']+)["']''', caseSensitive: false)
+          .allMatches(inner)) {
+    cands.add(m.group(1) ?? '');
+  }
+  final RegExpMatch? t =
+      RegExp(r'''title=["']([^"']+)["']''', caseSensitive: false)
+          .firstMatch(anchorTag);
+  if (t != null) cands.add(t.group(1) ?? '');
+  for (final String c in cands) {
+    final String clean = cleanListingTitle(c, siteName: siteName);
+    if (clean.length > best.length) best = clean;
+  }
+  return best;
+}
+
+
 /// Article-block listing parser for the web-series sites (old
 /// selectors article.video / article.vp-card / article.thumb-block):
 /// one card per <article>, title-page href must stay on the site
 /// host with a single-segment slug (old re:), poster/title may sit
-/// outside the anchor. Nav/ad/external links never become cards.
+/// outside the anchor. Nav/ad/external links never become cards,
+/// and a card needs a real title AND a real poster — never a URL
+/// subtitle or a blank/logo poster.
 List<JavItem> _parseArticleListing(
     String html, AdultSite site, String pageUrl, int limit) {
   final List<JavItem> out = <JavItem>[];
@@ -1163,51 +1538,27 @@ List<JavItem> _parseArticleListing(
       final Uri? u = Uri.tryParse(cand);
       if (u != null &&
           u.host.replaceAll('www.', '') == host &&
-          slugRe.hasMatch(u.path)) {
+          slugRe.hasMatch(u.path) &&
+          !_isJunkHref(cand, pageUrl)) {
         href = cand;
         break;
       }
     }
     if (href.isEmpty || !seen.add(href)) continue;
-    String poster = '';
-    final RegExpMatch? imgTag =
-        RegExp(r'<img\b[^>]*>', caseSensitive: false).firstMatch(inner);
-    if (imgTag != null) {
-      final String tag = imgTag.group(0) ?? '';
-      String attr(String name) {
-        final RegExpMatch? m = RegExp(
-                '$name\\s*=\\s*["\']([^"\']+)["\']',
-                caseSensitive: false)
-            .firstMatch(tag);
-        return m?.group(1)?.trim() ?? '';
-      }
-      String cand = attr('data-src');
-      if (cand.isEmpty) cand = attr('data-lazy-src');
-      if (cand.isEmpty || cand.startsWith('data:')) cand = attr('src');
-      if (!cand.startsWith('data:')) poster = _abs(pageUrl, cand);
-    }
+    final String poster = _posterFromHtml(inner, pageUrl);
     String title = '';
     final RegExpMatch? rt = RegExp(r'class="rtitle"[^>]*>([^<]+)<',
             caseSensitive: false)
         .firstMatch(inner);
-    if (rt != null) title = _unescape(rt.group(1) ?? '').trim();
-    if (title.isEmpty && imgTag != null) {
-      final RegExpMatch? alt = RegExp(r'''alt=["']([^"']+)["']''',
-              caseSensitive: false)
-          .firstMatch(imgTag.group(0) ?? '');
-      if (alt != null) title = _unescape(alt.group(1) ?? '').trim();
+    if (rt != null) {
+      title = cleanListingTitle(rt.group(1) ?? '', siteName: site.name);
     }
-    if (title.isEmpty) {
-      final RegExpMatch? t = RegExp(r'''title=["']([^"']+)["']''',
-              caseSensitive: false)
-          .firstMatch(inner);
-      if (t != null) title = _unescape(t.group(1) ?? '').trim();
-    }
-    if (title.isEmpty && poster.isEmpty) continue;
+    if (title.isEmpty) title = _titleFromHtml(inner, inner, site.name);
+    if (title.isEmpty || poster.isEmpty) continue;
     out.add(JavItem(
       code: '',
       site: site.id,
-      title: title.isEmpty ? href : title,
+      title: title,
       poster: poster,
       url: href,
       siteName: site.name,
@@ -1218,105 +1569,137 @@ List<JavItem> _parseArticleListing(
   return out;
 }
 
-/// Generic listing parser: anchors with an image and/or a title.
-/// Works across the WordPress/KVS-style adult sites in the site lists.
+/// Generic listing parser. A card is evidence of a video, not of
+/// page chrome: junk href (nav/language/search/category/ad), junk
+/// title (Toggle search, a language, a category, a URL) and junk
+/// poster (logo/flag/icon/placeholder) are all rejected. Browse /
+/// category / studio cards need a real title AND a real poster;
+/// exact-code JAV search keeps a poster-less hit (title falls back
+/// to the code, never to the URL) so sources are not lost.
+/// Thumb-anchor and title-anchor for the same video are merged:
+/// taking the first anchor alone gave poster + URL-as-title cards.
 List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
     {String exactCode = '', int limit = 60}) {
   if (site.tag == 'webseries') {
     return _parseArticleListing(html, site, pageUrl, limit);
   }
-  final List<JavItem> out = <JavItem>[];
-  final Set<String> seen = <String>{};
+  final Map<String, JavItem> byHref = <String, JavItem>{};
+  final List<String> order = <String>[];
   final RegExp anchor = RegExp(
       r'''<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>''',
       caseSensitive: false,
       dotAll: true);
   for (final RegExpMatch m in anchor.allMatches(html)) {
-    if (out.length >= limit) break;
     final String href = _abs(pageUrl, m.group(1) ?? '');
-    if (href.isEmpty || !seen.add(href)) continue;
+    if (href.isEmpty || _isJunkHref(href, pageUrl)) continue;
+    if (!byHref.containsKey(href) && order.length >= limit * 2) break;
     final String inner = m.group(2) ?? '';
-    String poster = '';
-    final RegExpMatch? imgTag =
-        RegExp(r'<img\b[^>]*>', caseSensitive: false).firstMatch(inner);
-    if (imgTag != null) {
-      // Lazy-load sites put a data:/blank placeholder in src and the
-      // real poster in data-src/srcset: attribute ORDER in the tag
-      // must not decide. Prefer lazy attrs, then srcset, then src;
-      // data: placeholders are never a poster.
-      final String tag = imgTag.group(0) ?? '';
-      String attr(String name) {
-        final RegExpMatch? m = RegExp(
-                '$name\\s*=\\s*["\']([^"\']+)["\']',
-                caseSensitive: false)
-            .firstMatch(tag);
-        return m?.group(1)?.trim() ?? '';
-      }
-
-      String cand = attr('data-src');
-      if (cand.isEmpty) cand = attr('data-original');
-      if (cand.isEmpty) cand = attr('data-lazy-src');
-      if (cand.isEmpty) {
-        final String ss = attr('srcset');
-        if (ss.isNotEmpty) cand = ss.split(',').first.trim().split(' ').first;
-      }
-      if (cand.isEmpty || cand.startsWith('data:')) cand = attr('src');
-      if (!cand.startsWith('data:')) poster = _abs(pageUrl, cand);
+    final String poster = _posterFromHtml(inner, pageUrl);
+    final String title = _titleFromHtml(inner, m.group(0) ?? '', site.name);
+    final int duration = _durationOf(inner);
+    final JavItem? old = byHref[href];
+    if (old == null) {
+      order.add(href);
+      byHref[href] = JavItem(
+        code: codeInText('$title $href'),
+        site: site.id,
+        title: title,
+        poster: poster,
+        url: href,
+        siteName: site.name,
+        sources: <JavSource>[JavSource(site.id, href, 0)],
+        durationSec: duration,
+      );
+    } else {
+      final String mergedTitle =
+          title.length > old.title.length ? title : old.title;
+      byHref[href] = JavItem(
+        code: codeInText('$mergedTitle $href'),
+        site: site.id,
+        title: mergedTitle,
+        poster: old.poster.isNotEmpty ? old.poster : poster,
+        url: href,
+        siteName: site.name,
+        sources: old.sources,
+        durationSec: duration > old.durationSec ? duration : old.durationSec,
+      );
     }
-    String title = _stripTags(inner);
-    if (title.isEmpty) {
-      final RegExpMatch? t =
-          RegExp(r'''title=["']([^"']+)["']''', caseSensitive: false)
-              .firstMatch(m.group(0) ?? '');
-      if (t != null) title = _unescape(t.group(1) ?? '');
-    }
-    // Skip nav/category/tag links: need a poster or a long title.
-    if (poster.isEmpty && title.length < 12) continue;
-    if (RegExp(r'/(category|categories|tag|tags|genre|page|login|signup)/',
-            caseSensitive: false)
-        .hasMatch(href)) {
-      continue;
-    }
-    final String code = codeInText('$title $href');
+  }
+  final List<JavItem> out = <JavItem>[];
+  for (final String href in order) {
+    final JavItem it = byHref[href]!;
+    String title = it.title;
     if (exactCode.isNotEmpty) {
       // Exact means exact: flat.contains() let SONE-620 match
       // SONE-6200 (and any longer code with the wanted prefix).
       final String want = exactCode.replaceAll('-MR', '');
       final String flatWant = want.replaceAll(RegExp(r'[^A-Z0-9]'), '');
-      // Match in the original text (separators optional) so word
-      // boundaries are real: SONE-620 must not match SONE-6200.
       final String upper = '$title $href'.toUpperCase();
       final RegExp codeRe =
           RegExp('${flatWant.split('').join(r'[-_ ]?')}(?![0-9])');
       bool flatHit = false;
-      for (final RegExpMatch m in codeRe.allMatches(upper)) {
-        if (m.start == 0 ||
-            !RegExp(r'[A-Z0-9]').hasMatch(upper[m.start - 1])) {
+      for (final RegExpMatch mm in codeRe.allMatches(upper)) {
+        if (mm.start == 0 ||
+            !RegExp(r'[A-Z0-9]').hasMatch(upper[mm.start - 1])) {
           flatHit = true;
           break;
         }
       }
       final bool exactHit =
-          code.replaceAll('-MR', '') == want || flatHit;
+          it.code.replaceAll('-MR', '') == want || flatHit;
       if (!exactHit) continue;
+      if (title.isEmpty) title = want;
+    } else {
+      // No fake cards: real title + real poster, or no card.
+      if (title.isEmpty || it.poster.isEmpty) continue;
     }
     out.add(JavItem(
-      code: code,
+      code: it.code,
       site: site.id,
-      title: title.isEmpty ? href : title,
-      poster: poster,
+      title: title,
+      poster: it.poster,
       url: href,
       siteName: site.name,
       // Live listing: no proof tier; U from title/source markers.
       sources: <JavSource>[
         JavSource(site.id, href, 0,
-            proven: hasUncensoredMarker('$code $title $href'))
+            proven: hasUncensoredMarker('${it.code} $title $href'))
       ],
-      durationSec: _durationOf(inner),
+      durationSec: it.durationSec,
     ));
   }
-  return out;
+  // One poster repeated across many different videos is site chrome
+  // (logo/placeholder that slipped the name checks), not thumbnails:
+  // drop those cards in browse mode, clear only the poster for an
+  // exact-code hit so the source survives.
+  final Map<String, int> posterCount = <String, int>{};
+  for (final JavItem it in out) {
+    if (it.poster.isNotEmpty) {
+      posterCount[it.poster] = (posterCount[it.poster] ?? 0) + 1;
+    }
+  }
+  final List<JavItem> cleaned = <JavItem>[];
+  for (final JavItem it in out) {
+    if (cleaned.length >= limit) break;
+    if (it.poster.isNotEmpty && (posterCount[it.poster] ?? 0) > 2) {
+      if (exactCode.isEmpty) continue;
+      cleaned.add(JavItem(
+        code: it.code,
+        site: it.site,
+        title: it.title,
+        poster: '',
+        url: it.url,
+        siteName: it.siteName,
+        sources: it.sources,
+        durationSec: it.durationSec,
+      ));
+    } else {
+      cleaned.add(it);
+    }
+  }
+  return cleaned;
 }
+
 
 // ------------------------------------------------------------ live search
 
@@ -1332,7 +1715,18 @@ class LiveSiteResult {
 Future<LiveSiteResult> liveSearchSite(AdultSite site, String query) async {
   final String code = normalizeCode(query);
   AdultFetchResult r = await adultGet(site.searchUrl(query));
-  List<JavItem> items = r.ok
+  // A search that redirected to the site/language home did not
+  // search: its homepage cards are not results for this query.
+  bool landedHome(String url) {
+    final List<String> segs = (Uri.tryParse(url)?.pathSegments ??
+            const <String>[])
+        .where((String e) => e.isNotEmpty)
+        .toList();
+    return segs.isEmpty ||
+        (segs.length == 1 && _langSegments.contains(segs[0].toLowerCase()));
+  }
+
+  List<JavItem> items = r.ok && !landedHome(r.url)
       ? parseListing(r.body, site, r.url, exactCode: code)
       : <JavItem>[];
   bool backup = false;
@@ -1346,8 +1740,9 @@ Future<LiveSiteResult> liveSearchSite(AdultSite site, String query) async {
       final AdultFetchResult br = await adultGet(url);
       if (br.ok && !br.blocked) reachable = true;
       if (!br.ok) continue;
-      final List<JavItem> bi =
-          parseListing(br.body, site, br.url, exactCode: code);
+      final List<JavItem> bi = landedHome(br.url)
+          ? <JavItem>[]
+          : parseListing(br.body, site, br.url, exactCode: code);
       if (bi.isNotEmpty) {
         items = bi;
         r = br;
@@ -1434,11 +1829,32 @@ Future<List<JavItem>> studioSearch(String studio,
   final List<LiveSiteResult> results = await Future.wait(
       sites.map((AdultSite s) => liveSearchSite(s, studio)));
   final Set<String> seenUrl = <String>{};
-  return <JavItem>[
+  final List<JavItem> all = <JavItem>[
     for (final LiveSiteResult r in results)
       for (final JavItem it in r.items)
-        if (seenUrl.add(it.url)) it
+        if (seenUrl.add(it.url) &&
+            cleanListingTitle(it.title, siteName: it.siteName)
+                .isNotEmpty &&
+            isRealPosterUrl(it.poster))
+          it
   ];
+  String flat(String v) =>
+      v.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
+  final String want = flat(studio);
+  final List<String> tokens = want
+      .split(' ')
+      .where((String w) => w.length >= 3)
+      .toList();
+  bool matches(JavItem it) {
+    final String hay = flat('${it.title} ${it.url}');
+    if (want.isNotEmpty && hay.contains(want)) return true;
+    if (tokens.isEmpty) return false;
+    final int hit = tokens.where(hay.contains).length;
+    return hit * 2 >= tokens.length;
+  }
+
+  final List<JavItem> matched = all.where(matches).toList();
+  return matched.isNotEmpty ? matched : all;
 }
 
 /// Exclusive / Wetreel / Reddit / hentai browse-or-search list.
@@ -2211,10 +2627,21 @@ class StarItem {
   final Map<String, dynamic> raw;
   String get id => '${raw['id'] ?? ''}';
   String get name => '${raw['n'] ?? raw['name'] ?? ''}';
-  String get photo =>
-      '${raw['i'] ?? raw['photo'] ?? raw['avatar'] ?? raw['img'] ?? ''}';
-  String get photoFallback =>
-      '${raw['fi'] ?? raw['fallback'] ?? raw['cover'] ?? ''}';
+  // Only a real photo URL: logo/flag/icon/avatar-default/placeholder
+  // values in the feed showed as broken/wrong star photos. Empty
+  // here means the UI shows a letter placeholder, never a poster.
+  String get photo {
+    final String u =
+        '${raw['i'] ?? raw['photo'] ?? raw['avatar'] ?? raw['img'] ?? ''}'
+            .trim();
+    return isRealPosterUrl(u) ? u : '';
+  }
+
+  String get photoFallback {
+    final String u =
+        '${raw['fi'] ?? raw['fallback'] ?? raw['cover'] ?? ''}'.trim();
+    return isRealPosterUrl(u) ? u : '';
+  }
   String get cat => '${raw['c'] ?? raw['cat'] ?? ''}'; // ws | we | jv
   List<String> get aliases => raw['a'] is List
       ? (raw['a'] as List<dynamic>).map((dynamic e) => '$e').toList()
@@ -2232,7 +2659,7 @@ class StarItem {
       final String u = e is Map
           ? '${e['u'] ?? e['url'] ?? e['th'] ?? e['thumb'] ?? ''}'
           : '$e';
-      if (u.startsWith('http') && !out.contains(u)) out.add(u);
+      if (isRealPosterUrl(u) && !out.contains(u)) out.add(u);
     }
     return out;
   }
@@ -2246,12 +2673,21 @@ Future<List<StarItem>> fetchStars() async {
     final dynamic j = jsonDecode(r.body);
     final List<dynamic> list =
         (j is Map ? j['stars'] as List<dynamic>? : null) ?? <dynamic>[];
-    return list
-        .whereType<Map<dynamic, dynamic>>()
-        .map((Map<dynamic, dynamic> e) =>
-            StarItem(Map<String, dynamic>.from(e)))
-        .where((StarItem s) => s.name.isNotEmpty && s.id.isNotEmpty)
-        .toList();
+    // No fake stars: tag/category phrases and non-names in the
+    // feed are dropped, duplicates merge keeping a real photo.
+    final Map<String, StarItem> byName = <String, StarItem>{};
+    for (final Map<dynamic, dynamic> e
+        in list.whereType<Map<dynamic, dynamic>>()) {
+      final StarItem st = StarItem(Map<String, dynamic>.from(e));
+      if (st.id.isEmpty || !isLikelyActressName(st.name)) continue;
+      final String key = st.name.trim().toLowerCase();
+      final StarItem? old = byName[key];
+      if (old == null ||
+          (old.photo.isEmpty && st.photo.isNotEmpty)) {
+        byName[key] = st;
+      }
+    }
+    return byName.values.toList();
   } catch (e) {
     debugPrint('stars fetch failed: $e');
     return <StarItem>[];

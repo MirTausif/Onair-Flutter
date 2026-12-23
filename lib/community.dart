@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'bridge.dart';
+import 'i18n.dart';
 import 'theme.dart';
 
 const _ch = MethodChannel('onair');
@@ -29,9 +30,30 @@ class CommunityScreen extends StatefulWidget {
 
 class _CommunityState extends State<CommunityScreen> {
   final input = TextEditingController();
+  // Own messenger: the root messenger only presents snackbars on
+  // the ROOT (shell) scaffold, so they landed on top of this
+  // screen's composer. With a local messenger the snackbar sits
+  // above this scaffold's bottomNavigationBar (the composer).
+  final _messenger = GlobalKey<ScaffoldMessengerState>();
+
+  void _showSnack(SnackBar bar) =>
+      _messenger.currentState?.showSnackBar(bar);
   Map? user;
   List messages = [];
   String? notice; // last native chatError, shown as a card not only a toast
+
+  /// Native chatError text can be Bangla; English/Japanese mode
+  /// must not show it (screenshot: Bangla Firebase text in English
+  /// mode). Bangla mode keeps the native text as-is.
+  String? get _noticeShown {
+    final n = notice;
+    if (n == null) return null;
+    if (language.value != 'bn' &&
+        RegExp(r'[\u0980-\u09FF]').hasMatch(n)) {
+      return tr('Community is not available yet (Firebase is not configured).');
+    }
+    return n;
+  }
   bool fromCache = false; // feed below is the last saved snapshot
   String? query; // null = search is closed
   Map polls = {}; // pollId -> {q, opts, votes} from native chatPolls
@@ -111,9 +133,9 @@ class _CommunityState extends State<CommunityScreen> {
           itemCount: list.length + 1,
           itemBuilder: (_, i) {
             if (i == 0) {
-              return const ListTile(
-                  title: Text('Recent members'),
-                  subtitle: Text('সাম্প্রতিক message থেকে'));
+              return ListTile(
+                  title: Text(tr('Recent members')),
+                  subtitle: Text(tr('From recent messages')));
             }
             final p = list[i - 1];
             return ListTile(
@@ -208,8 +230,8 @@ class _CommunityState extends State<CommunityScreen> {
         // black page read as "Community is broken/empty".
         state.setState(() => state.notice = '${call.arguments}');
         if (state == _live.where((s) => s.mounted).firstOrNull) {
-          ScaffoldMessenger.of(state.context)
-              .showSnackBar(SnackBar(content: Text('${call.arguments}')));
+          state._showSnack(
+              SnackBar(content: Text(state._noticeShown ?? '')));
         }
       }
     }
@@ -285,7 +307,7 @@ class _CommunityState extends State<CommunityScreen> {
     final url = await showDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
-        title: Text(kind == 'gif' ? 'Send a GIF link' : 'Send an image link'),
+        title: Text(tr(kind == 'gif' ? 'Send a GIF link' : 'Send an image link')),
         content: TextField(
           autofocus: true,
           keyboardType: TextInputType.url,
@@ -295,10 +317,10 @@ class _CommunityState extends State<CommunityScreen> {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(d), child: const Text('Cancel')),
+              onPressed: () => Navigator.pop(d), child: Text(tr('Cancel'))),
           FilledButton(
               onPressed: () => Navigator.pop(d, text),
-              child: const Text('Send')),
+              child: Text(tr('Send'))),
         ],
       ),
     );
@@ -306,8 +328,8 @@ class _CommunityState extends State<CommunityScreen> {
     final uri = Uri.tryParse(url);
     final host = uri?.host ?? '';
     if (url.length > 490) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Link অনেক লম্বা, ছোট link দিন')));
+      _showSnack(
+          SnackBar(content: Text(tr('Link is too long, give a shorter link'))));
       return;
     }
     // https only: _media() renders https links, an http link would be
@@ -316,8 +338,8 @@ class _CommunityState extends State<CommunityScreen> {
         uri!.userInfo.isNotEmpty ||
         url.contains(RegExp(r'\s')) ||
         !(host == 'res.cloudinary.com' || host.endsWith('.giphy.com'))) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('শুধু GIPHY / Cloudinary link চলবে')));
+      _showSnack(
+          SnackBar(content: Text(tr('Only GIPHY / Cloudinary links work'))));
       return;
     }
     _fire('chatSend', {'value': '[$kind]$url'});
@@ -349,8 +371,8 @@ class _CommunityState extends State<CommunityScreen> {
       // No native handler / picker throw was an unhandled async
       // error out of the tap; say so instead.
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('ছবি বাছা গেল না, আবার চেষ্টা করুন')));
+        _showSnack(
+            SnackBar(content: Text(tr('Could not pick an image, try again'))));
       }
       return;
     }
@@ -376,8 +398,8 @@ class _CommunityState extends State<CommunityScreen> {
     if (size == 0 || size > 8 * 1024 * 1024) {
       await drop();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('ছবি 8 MB-এর মধ্যে হতে হবে')));
+      _showSnack(
+          SnackBar(content: Text(tr('Image must be within 8 MB'))));
       return;
     }
     final head = await file.openRead(0, 12).first.catchError((_) => <int>[]);
@@ -409,8 +431,8 @@ class _CommunityState extends State<CommunityScreen> {
     if (type == null || !mounted) {
       await drop();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('শুধু JPG / PNG / WebP / GIF ছবি চলবে')));
+      _showSnack(SnackBar(
+          content: Text(tr('Only JPG / PNG / WebP / GIF images work'))));
       return;
     }
     // Preview + confirm (59): a wrong pick uploaded straight to the
@@ -422,19 +444,19 @@ class _CommunityState extends State<CommunityScreen> {
     final bool? go = await showDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('এই ছবি পাঠাবেন?'),
+        title: Text(tr('Send this image?')),
         content: Image.file(file,
             height: 220,
             cacheWidth: 720,
             fit: BoxFit.contain,
-            errorBuilder: (_, __, ___) => const Text('ছবি preview হলো না')),
+            errorBuilder: (_, __, ___) => Text(tr('Image preview failed'))),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(d, false),
-              child: const Text('না')),
+              child: Text(tr('No'))),
           FilledButton(
               onPressed: () => Navigator.pop(d, true),
-              child: const Text('পাঠান')),
+              child: Text(tr('Send'))),
         ],
       ),
     );
@@ -523,15 +545,14 @@ class _CommunityState extends State<CommunityScreen> {
     } catch (e) {
       if (mounted) {
         final s = '$e';
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text(s.contains('upload 404')
-                ? 'ছবি upload Worker route এখনো live হয়নি। '
-                    'Image link দিয়ে পাঠানো যাবে।'
+        _showSnack(SnackBar(
+            content: Text(tr(s.contains('upload 404')
+                ? 'Image upload route is not live yet. You can send an image link instead.'
                 : s.contains('sign-in required') || s.contains('upload 401')
-                    ? 'ছবি upload-এর জন্য sign-in লাগবে।'
+                    ? 'Sign in to upload images.'
                     : s.contains('upload 429')
-                        ? 'Upload limit শেষ। একটু পরে চেষ্টা করুন।'
-                        : 'ছবি upload হলো না। আবার চেষ্টা করুন')));
+                        ? 'Upload limit reached. Try again later.'
+                        : 'Image upload failed. Try again.'))));
       }
     } finally {
       await drop();
@@ -547,7 +568,7 @@ class _CommunityState extends State<CommunityScreen> {
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           ListTile(
             leading: const Icon(Icons.photo_library_outlined),
-            title: const Text('Photo or video'),
+            title: Text(tr('Photo or video')),
             onTap: () {
               Navigator.pop(sheet);
               _sendFromPhone();
@@ -555,7 +576,7 @@ class _CommunityState extends State<CommunityScreen> {
           ),
           ListTile(
             leading: const Icon(Icons.link),
-            title: const Text('Image link'),
+            title: Text(tr('Image link')),
             onTap: () {
               Navigator.pop(sheet);
               _sendMedia('img');
@@ -571,7 +592,7 @@ class _CommunityState extends State<CommunityScreen> {
           ),
           ListTile(
             leading: const Icon(Icons.sticky_note_2_outlined),
-            title: const Text('Sticker'),
+            title: Text(tr('Sticker')),
             onTap: () {
               Navigator.pop(sheet);
               _gifSheet('sticker');
@@ -579,7 +600,7 @@ class _CommunityState extends State<CommunityScreen> {
           ),
           ListTile(
             leading: const Icon(Icons.bar_chart),
-            title: const Text('Poll'),
+            title: Text(tr('Poll')),
             onTap: () {
               Navigator.pop(sheet);
               _pollSheet();
@@ -587,7 +608,7 @@ class _CommunityState extends State<CommunityScreen> {
           ),
           ListTile(
             leading: const Icon(Icons.link),
-            title: const Text('GIF link'),
+            title: Text(tr('GIF link')),
             onTap: () {
               Navigator.pop(sheet);
               _sendMedia('gif');
@@ -604,10 +625,9 @@ class _CommunityState extends State<CommunityScreen> {
   /// but nothing is ever shown as sent. Returns true when blocked.
   bool _blocked() {
     if (user != null) return false;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(notice ??
-            'পাঠাতে Google sign-in লাগবে (Firebase config এখনো নেই)। '
-                'Message পাঠানো হয়নি।')));
+    _showSnack(SnackBar(
+        content: Text(_noticeShown ??
+            tr('Google sign-in is needed to send (Firebase is not configured yet). Message was not sent.'))));
     return true;
   }
 
@@ -619,8 +639,8 @@ class _CommunityState extends State<CommunityScreen> {
     if (text.isEmpty) return;
     if (text.length > 500) {
       // Native chat truncates at 500; say so instead of silently cutting.
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Message 500 অক্ষরের মধ্যে রাখুন')));
+      _showSnack(
+          SnackBar(content: Text(tr('Keep the message within 500 characters'))));
       return;
     }
     _sending = true;
@@ -631,8 +651,8 @@ class _CommunityState extends State<CommunityScreen> {
       if (input.text.trim() == text) input.clear();
     } catch (_) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text('Message পাঠানো গেল না, আবার চেষ্টা করুন')));
+        _showSnack(SnackBar(
+            content: Text(tr('Message could not be sent, try again'))));
       }
     } finally {
       _sending = false;
@@ -646,15 +666,15 @@ class _CommunityState extends State<CommunityScreen> {
     final action = await showDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Profile'),
+        title: Text(tr('Profile')),
         content: TextField(controller: name, maxLength: 40),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(d, 'out'),
-              child: const Text('Sign out')),
+              child: Text(tr('Sign out'))),
           FilledButton(
               onPressed: () => Navigator.pop(d, 'save'),
-              child: const Text('Save')),
+              child: Text(tr('Save'))),
         ],
       ),
     );
@@ -673,14 +693,14 @@ class _CommunityState extends State<CommunityScreen> {
     final yes = await showDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Message মুছবেন?'),
+        title: Text(tr('Delete this message?')),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(d, false),
-              child: const Text('না')),
+              child: Text(tr('No'))),
           FilledButton(
               onPressed: () => Navigator.pop(d, true),
-              child: const Text('মুছুন')),
+              child: Text(tr('Delete'))),
         ],
       ),
     );
@@ -715,9 +735,9 @@ class _CommunityState extends State<CommunityScreen> {
           child: InteractiveViewer(
               child: Image.network(url,
                   cacheWidth: 1080,
-                  errorBuilder: (_, __, ___) => const Center(
-                      child: Text('ছবি আনা গেল না',
-                          style: TextStyle(color: Colors.white))))),
+                  errorBuilder: (_, __, ___) => Center(
+                      child: Text(tr('Could not load image'),
+                          style: const TextStyle(color: Colors.white))))),
         ),
       );
 
@@ -772,12 +792,12 @@ class _CommunityState extends State<CommunityScreen> {
         Row(children: [
           Icon(Icons.bar_chart, size: 18, color: color),
           const SizedBox(width: 6),
-          Text('Poll',
+          Text(tr('Poll'),
               style: TextStyle(fontWeight: FontWeight.w700, color: color)),
         ]),
         const SizedBox(height: 6),
         if (data == null || opts.isEmpty)
-          Text('Loading…', style: TextStyle(color: color))
+          Text(tr('Loading…'), style: TextStyle(color: color))
         else ...[
           Text('${data['q'] ?? ''}',
               style: TextStyle(fontWeight: FontWeight.w700, color: color)),
@@ -819,7 +839,7 @@ class _CommunityState extends State<CommunityScreen> {
               ),
             ),
           const SizedBox(height: 6),
-          Text('$total votes',
+          Text(tr('{n} votes').replaceAll('{n}', '$total'),
               style:
                   TextStyle(fontSize: 11, color: color.withValues(alpha: .6))),
         ],
@@ -835,8 +855,8 @@ class _CommunityState extends State<CommunityScreen> {
       await _ch.invokeMethod('chatPollVote', {'id': id, 'index': index});
     } catch (_) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text('Vote এখন চালু নেই, vote গোনা হয়নি।')));
+        _showSnack(SnackBar(
+            content: Text(tr('Voting is not available yet, vote was not counted.'))));
       }
     }
   }
@@ -867,12 +887,12 @@ class _CommunityState extends State<CommunityScreen> {
                 16, 0, 16, 16 + MediaQuery.viewInsetsOf(sheet).bottom),
             child: Column(mainAxisSize: MainAxisSize.min, children: [
               Row(children: [
-                const Expanded(
-                    child: Text('Poll',
+                Expanded(
+                    child: Text(tr('Poll'),
                         style: TextStyle(
                             fontSize: 18, fontWeight: FontWeight.w800))),
                 IconButton(
-                    tooltip: 'Close',
+                    tooltip: tr('Close'),
                     onPressed: () => Navigator.pop(sheet),
                     icon: const Icon(Icons.close)),
               ]),
@@ -880,8 +900,8 @@ class _CommunityState extends State<CommunityScreen> {
                 controller: question,
                 maxLength: 200,
                 style: TextStyle(color: c.onSurface),
-                decoration: const InputDecoration(
-                    hintText: 'Question', counterText: ''),
+                decoration: InputDecoration(
+                    hintText: tr('Question'), counterText: ''),
                 onChanged: (_) => setSheet(() => preview = false),
               ),
               const SizedBox(height: 8),
@@ -891,7 +911,7 @@ class _CommunityState extends State<CommunityScreen> {
                   maxLength: 80,
                   style: TextStyle(color: c.onSurface),
                   decoration: InputDecoration(
-                      hintText: 'Option ${i + 1}', counterText: ''),
+                      hintText: tr('Option {n}').replaceAll('{n}', '${i + 1}'), counterText: ''),
                   onChanged: (_) => setSheet(() => preview = false),
                 ),
                 const SizedBox(height: 8),
@@ -902,7 +922,7 @@ class _CommunityState extends State<CommunityScreen> {
                   child: TextButton(
                     onPressed: () =>
                         setSheet(() => options.add(TextEditingController())),
-                    child: const Text('Add option'),
+                    child: Text(tr('Add option')),
                   ),
                 ),
               if (preview) ...[
@@ -915,11 +935,10 @@ class _CommunityState extends State<CommunityScreen> {
                   onPreviewVote: (i) => setSheet(() => previewVote = i),
                 ),
                 const SizedBox(height: 6),
-                const Text(
-                    'Preview — post হয়নি। Post করতে sign-in/admin ও '
-                    'Firebase config লাগবে।',
+                Text(
+                    tr('Preview — not posted. Posting needs sign-in/admin and Firebase configuration.'),
                     textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 12)),
+                    style: const TextStyle(fontSize: 12)),
               ],
               const SizedBox(height: 10),
               SizedBox(
@@ -929,9 +948,9 @@ class _CommunityState extends State<CommunityScreen> {
                       backgroundColor: c.onSurface, foregroundColor: c.surface),
                   onPressed: () async {
                     if (question.text.trim().isEmpty || opts.length < 2) {
-                      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                          content:
-                              Text('Add a question and at least 2 options.')));
+                      _showSnack(SnackBar(
+                          content: Text(
+                              tr('Add a question and at least 2 options.'))));
                       return;
                     }
                     if (user?['admin'] == true) {
@@ -951,7 +970,7 @@ class _CommunityState extends State<CommunityScreen> {
                       previewVote = null;
                     });
                   },
-                  child: const Text('Post'),
+                  child: Text(tr('Post')),
                 ),
               ),
             ]),
@@ -1072,7 +1091,7 @@ class _CommunityState extends State<CommunityScreen> {
                     Padding(
                       padding: const EdgeInsets.only(right: 8),
                       child: ChoiceChip(
-                        label: Text(t == 'gif' ? 'GIF' : 'Sticker'),
+                        label: Text(t == 'gif' ? 'GIF' : tr('Sticker')),
                         selected: tab == t,
                         onSelected: (_) {
                           tab = t;
@@ -1085,7 +1104,7 @@ class _CommunityState extends State<CommunityScreen> {
                     child: TextField(
                       style: TextStyle(color: c.onSurface),
                       decoration:
-                          const InputDecoration(hintText: 'Search GIPHY'),
+                          InputDecoration(hintText: tr('Search GIPHY')),
                       onChanged: (v) {
                         queryText = v;
                         debounce?.cancel();
@@ -1100,7 +1119,7 @@ class _CommunityState extends State<CommunityScreen> {
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(4, 12, 4, 6),
                     child: Text(
-                        queryText.trim().isEmpty ? 'Trending' : 'Search',
+                        tr(queryText.trim().isEmpty ? 'Trending' : 'Search'),
                         style: TextStyle(
                             fontSize: 12,
                             letterSpacing: 1.2,
@@ -1108,18 +1127,17 @@ class _CommunityState extends State<CommunityScreen> {
                   ),
                 ),
                 if (routeOff)
-                  const Padding(
-                    padding: EdgeInsets.only(bottom: 8),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
                     child: Text(
-                        'GIF search এখনো চালু হয়নি (Worker route live নেই)। '
-                        'নিচে feed-এর GIF/sticker preview।',
-                        style: TextStyle(fontSize: 12)),
+                        tr('GIF search is not available yet (Worker route is not live). GIF/sticker preview from the feed is below.'),
+                        style: const TextStyle(fontSize: 12)),
                   ),
                 Expanded(
                   child: loading && items == null
                       ? const Center(child: CircularProgressIndicator())
                       : (items ?? []).isEmpty
-                          ? const Center(child: Text('No GIFs found.'))
+                          ? Center(child: Text(tr('No GIFs found.')))
                           : GridView.builder(
                               physics: const BouncingScrollPhysics(),
                               gridDelegate:
@@ -1140,10 +1158,9 @@ class _CommunityState extends State<CommunityScreen> {
                                     }
                                   } catch (_) {
                                     if (mounted) {
-                                      ScaffoldMessenger.of(context)
-                                          .showSnackBar(const SnackBar(
-                                              content: Text(
-                                                  'পাঠানো গেল না, আবার চেষ্টা করুন')));
+                                      _showSnack(SnackBar(
+                                              content: Text(tr(
+                                                  'Could not send, try again'))));
                                     }
                                   }
                                 },
@@ -1169,7 +1186,7 @@ class _CommunityState extends State<CommunityScreen> {
   }
 
   Widget _content(Map m, Color color) {
-    final text = m['del'] == true ? 'Message deleted' : '${m['text'] ?? ''}';
+    final text = m['del'] == true ? tr('Message deleted') : '${m['text'] ?? ''}';
     final pollId = _pollRe.firstMatch(text)?.group(1);
     if (pollId != null) {
       final data = polls[pollId];
@@ -1180,7 +1197,7 @@ class _CommunityState extends State<CommunityScreen> {
         Row(mainAxisSize: MainAxisSize.min, children: [
           Icon(Icons.campaign_outlined, size: 18, color: color),
           const SizedBox(width: 6),
-          Text('Announcement',
+          Text(tr('Announcement'),
               style: TextStyle(fontWeight: FontWeight.w700, color: color)),
         ]),
         const SizedBox(height: 4),
@@ -1199,7 +1216,7 @@ class _CommunityState extends State<CommunityScreen> {
           // Tenor): play natively, never dump the tap in the browser.
           onPressed: () => play([url], const ['Video'], 0),
           icon: Icon(Icons.play_circle, color: color),
-          label: Text('Video', style: TextStyle(color: color)));
+          label: Text(tr('Video'), style: TextStyle(color: color)));
     }
     // Old app: sticker sent big, min(48vw, 180px), no bubble behind it.
     final w = kind == 'sticker'
@@ -1224,7 +1241,7 @@ class _CommunityState extends State<CommunityScreen> {
                     child: const Center(
                         child: CircularProgressIndicator(strokeWidth: 2))),
             errorBuilder: (_, __, ___) =>
-                Text('ছবি আনা গেল না', style: TextStyle(color: color))),
+                Text(tr('Could not load image'), style: TextStyle(color: color))),
       ),
     );
   }
@@ -1385,8 +1402,23 @@ class _CommunityState extends State<CommunityScreen> {
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
     final shown = _shown; // once per build, not once per row
-    return Scaffold(
+    // Rebuild on language change: this tab can stay alive while
+    // Settings switches en/bn/ja, and tr() reads language.value.
+    return ValueListenableBuilder<String>(
+      valueListenable: language,
+      builder: (_, __, ___) => ScaffoldMessenger(
+        key: _messenger,
+        child: Scaffold(
+      // Composer lives in bottomNavigationBar, not the body: a
+      // floating SnackBar (e.g. the Firebase sign-in notice) then
+      // sits ABOVE the composer instead of overlapping it, and the
+      // bar rises with the keyboard.
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: _composer(c),
+      ),
       body: SafeArea(
+        bottom: false,
         child: Column(children: [
           // Floating pill header, like the community screenshots.
           Container(
@@ -1400,7 +1432,7 @@ class _CommunityState extends State<CommunityScreen> {
             child: Row(children: [
               // No dead back button on the shell tab (nothing to pop).
               if (Navigator.canPop(context)) ...[
-                _circle(Icons.arrow_back, 'Back',
+                _circle(Icons.arrow_back, tr('Back'),
                     () => Navigator.maybePop(context)),
                 const SizedBox(width: 8),
               ],
@@ -1410,12 +1442,12 @@ class _CommunityState extends State<CommunityScreen> {
                   child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('Community',
+                        Text(tr('Community'),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                                 fontSize: 18, fontWeight: FontWeight.w800)),
-                        Text('Onair community',
+                        Text(tr('Onair community'),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -1423,10 +1455,10 @@ class _CommunityState extends State<CommunityScreen> {
                       ]),
                 ),
               ),
-              _circle(query == null ? Icons.search : Icons.search_off, 'Search',
+              _circle(query == null ? Icons.search : Icons.search_off, tr('Search'),
                   () => setState(() => query = query == null ? '' : null)),
               const SizedBox(width: 6),
-              _circle(Icons.people_outline, 'Members', _members),
+              _circle(Icons.people_outline, tr('Members'), _members),
               const SizedBox(width: 6),
               OutlinedButton(
                 style: OutlinedButton.styleFrom(
@@ -1437,7 +1469,7 @@ class _CommunityState extends State<CommunityScreen> {
                 ),
                 onPressed: () =>
                     _fire(user == null ? 'chatSignIn' : 'chatSignOut'),
-                child: Text(user == null ? 'Sign in' : 'Sign out'),
+                child: Text(tr(user == null ? 'Sign in' : 'Sign out')),
               ),
             ]),
           ),
@@ -1447,25 +1479,24 @@ class _CommunityState extends State<CommunityScreen> {
               child: Glass(
                 padding: const EdgeInsets.all(14),
                 child: Column(children: [
-                  const Text('Onair Community',
+                  Text(tr('Onair Community'),
                       style:
                           TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
                   const SizedBox(height: 6),
                   Text(
-                      notice ??
-                          'Sign in with Google to chat with other '
-                              'Onair users.',
+                      _noticeShown ??
+                          tr('Sign in with Google to chat with other Onair users.'),
                       textAlign: TextAlign.center),
                   if (fromCache) ...[
                     const SizedBox(height: 6),
-                    const Text('নিচে আগের saved message দেখাচ্ছে।',
-                        style: TextStyle(fontSize: 12)),
+                    Text(tr('Showing previously saved messages below.'),
+                        style: const TextStyle(fontSize: 12)),
                   ],
                   const SizedBox(height: 10),
                   FilledButton.icon(
                       onPressed: () => _fire('chatSignIn'),
                       icon: const Icon(Icons.login),
-                      label: const Text('Continue with Google')),
+                      label: Text(tr('Continue with Google'))),
                 ]),
               ),
             ),
@@ -1477,7 +1508,7 @@ class _CommunityState extends State<CommunityScreen> {
                   style: TextStyle(color: c.onSurface),
                   onChanged: (v) => setState(() => query = v),
                   decoration:
-                      const InputDecoration(hintText: 'Search in chat')),
+                      InputDecoration(hintText: tr('Search in chat'))),
             ),
           Expanded(
             child: shown.isEmpty
@@ -1492,7 +1523,7 @@ class _CommunityState extends State<CommunityScreen> {
                               color: c.onSurface.withValues(alpha: .16)),
                           borderRadius: BorderRadius.circular(20),
                         ),
-                        child: Text('Today',
+                        child: Text(tr('Today'),
                             style: TextStyle(
                                 fontSize: 12, color: c.onSurfaceVariant)),
                       ),
@@ -1500,9 +1531,9 @@ class _CommunityState extends State<CommunityScreen> {
                       Padding(
                         padding: const EdgeInsets.all(24),
                         child: Text(
-                            (query ?? '').trim().isNotEmpty
+                            tr((query ?? '').trim().isNotEmpty
                                 ? 'No messages found.'
-                                : 'No messages yet. Say hello!',
+                                : 'No messages yet. Say hello!'),
                             textAlign: TextAlign.center),
                       ),
                     ]),
@@ -1516,66 +1547,69 @@ class _CommunityState extends State<CommunityScreen> {
                     itemBuilder: (_, i) => _item(shown, i, c),
                   ),
           ),
-          // Pill message bar: + , Write a message, GIF, send.
-          Container(
-            margin: const EdgeInsets.fromLTRB(10, 4, 10, 10),
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-            decoration: BoxDecoration(
-              color: c.onSurface.withValues(alpha: .06),
-              border: Border.all(color: c.onSurface.withValues(alpha: .16)),
-              borderRadius: BorderRadius.circular(36),
-            ),
-            child: Row(children: [
-              uploading
-                  ? const Padding(
-                      padding: EdgeInsets.all(10),
-                      child: SizedBox(
-                          width: 22,
-                          height: 22,
-                          child: CircularProgressIndicator(strokeWidth: 2)))
-                  : _circle(Icons.add, 'Send image', _attach),
-              Expanded(
-                child: TextField(
-                  controller: input,
-                  style: TextStyle(color: c.onSurface),
-                  onSubmitted: (_) => _send(),
-                  decoration: const InputDecoration(
-                    hintText: 'Write a message',
-                    filled: false,
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                  ),
-                ),
-              ),
-              OutlinedButton(
-                onPressed: () => _gifSheet('gif'),
-                child: const Text('GIF'),
-              ),
-              const SizedBox(width: 6),
-              // Live 500-char counter: over-limit was only told
-              // after tapping Send.
-              ValueListenableBuilder<TextEditingValue>(
-                valueListenable: input,
-                builder: (_, v, __) => v.text.isEmpty
-                    ? const SizedBox.shrink()
-                    : Text('${v.text.length}/500',
-                        style: TextStyle(
-                            fontSize: 11,
-                            color: v.text.length > 500
-                                ? Colors.red
-                                : c.onSurfaceVariant)),
-              ),
-              const SizedBox(width: 4),
-              IconButton.filled(
-                tooltip: 'Send',
-                onPressed: _send,
-                icon: const Icon(Icons.send),
-              ),
-            ]),
-          ),
         ]),
       ),
+      ),
+        ),
     );
   }
+
+  /// Pill message bar: + , Write a message, GIF, send.
+  Widget _composer(ColorScheme c) => Container(
+      margin: const EdgeInsets.fromLTRB(10, 4, 10, 6),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+      decoration: BoxDecoration(
+        color: c.onSurface.withValues(alpha: .06),
+        border: Border.all(color: c.onSurface.withValues(alpha: .16)),
+        borderRadius: BorderRadius.circular(36),
+      ),
+      child: Row(children: [
+        uploading
+            ? const Padding(
+                padding: EdgeInsets.all(10),
+                child: SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(strokeWidth: 2)))
+            : _circle(Icons.add, tr('Send image'), _attach),
+        Expanded(
+          child: TextField(
+            controller: input,
+            style: TextStyle(color: c.onSurface),
+            onSubmitted: (_) => _send(),
+            decoration: InputDecoration(
+              hintText: tr('Write a message'),
+              filled: false,
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
+            ),
+          ),
+        ),
+        OutlinedButton(
+          onPressed: () => _gifSheet('gif'),
+          child: const Text('GIF'),
+        ),
+        const SizedBox(width: 6),
+        // Live 500-char counter: over-limit was only told
+        // after tapping Send.
+        ValueListenableBuilder<TextEditingValue>(
+          valueListenable: input,
+          builder: (_, v, __) => v.text.isEmpty
+              ? const SizedBox.shrink()
+              : Text('${v.text.length}/500',
+                  style: TextStyle(
+                      fontSize: 11,
+                      color: v.text.length > 500
+                          ? Colors.red
+                          : c.onSurfaceVariant)),
+        ),
+        const SizedBox(width: 4),
+        IconButton.filled(
+          tooltip: tr('Send'),
+          onPressed: _send,
+          icon: const Icon(Icons.send),
+        ),
+      ]),
+    );
 }

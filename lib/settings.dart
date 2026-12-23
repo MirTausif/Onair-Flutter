@@ -1,7 +1,7 @@
 import 'i18n.dart';
 import 'dart:convert';
 import 'adult.dart';
-import 'adult_fetch.dart' show collectExport;
+import 'adult_fetch.dart' show allAdultSites, collectExport;
 import 'epg.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -113,28 +113,27 @@ class _SettingsState extends State<SettingsScreen> {
       if (!mounted) return;
       final link = r?['url'] as String?;
       if (r?['newer'] != true || link == null || link.isEmpty) {
-        return _say('নতুন update নেই');
+        return _say(tr('No new update'));
       }
       final yes = await showDialog<bool>(
         context: context,
         builder: (d) => AlertDialog(
-          title: const Text('নতুন update আছে'),
+          title: Text(tr('A new update is available')),
           content: Text('${r?['note'] ?? ''}'),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(d, false),
-                child: const Text('পরে')),
+                child: Text(tr('Later'))),
             FilledButton(
                 onPressed: () => Navigator.pop(d, true),
-                child: const Text('Download')),
+                child: Text(tr('Download'))),
           ],
         ),
       );
       if (yes == true) await ch.invokeMethod('openLink', {'value': link});
     } catch (e) {
       if (mounted) {
-        _say('Update check holo na — internet ba update server-e '
-            'problem. Eta mane notun update nei, emon na.');
+        _say(tr('Update check failed — internet or update server problem. This does not mean there is no new update.'));
       }
     } finally {
       if (mounted) setState(() => _checkingUpdate = false);
@@ -155,15 +154,15 @@ class _SettingsState extends State<SettingsScreen> {
     final yes = await showDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('সব data মুছবেন?'),
-        content: const Text('Favorites, playlist link, token ও theme মুছে যাবে।'),
+        title: Text(tr('Delete all data?')),
+        content: Text(tr('Favorites, playlist links, tokens and theme will be deleted.')),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(d, false),
-              child: const Text('না')),
+              child: Text(tr('No'))),
           FilledButton(
               onPressed: () => Navigator.pop(d, true),
-              child: const Text('মুছুন')),
+              child: Text(tr('Delete'))),
         ],
       ),
     );
@@ -172,7 +171,7 @@ class _SettingsState extends State<SettingsScreen> {
     // the phone could delete the PIN and turn 18+ on. PIN first.
     if (AdultGate.hasPin && !AdultGate.unlocked) {
       if (!mounted) return;
-      if (!await askAdultPin(context, 'Enter PIN to clear data')) return;
+      if (!await askAdultPin(context, tr('Enter PIN to clear data'))) return;
     }
     // Native whole-file wipe first (dynamic manga/chat/browser keys
     // the list below cannot name); the list stays as a fallback if
@@ -232,7 +231,7 @@ class _SettingsState extends State<SettingsScreen> {
     await setPref('playlist', '');
     await setPref('playlists', '');
     await loadLibrary();
-    if (mounted) _say('মুছে ফেলা হয়েছে। App বন্ধ করে আবার খুলুন।');
+    if (mounted) _say(tr('Deleted. Close and reopen the app.'));
     // Account choice wiped too: back to the login screen.
     profileName.value = 'Guest';
     authMode.value = '';
@@ -296,10 +295,10 @@ class _SettingsState extends State<SettingsScreen> {
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(d),
-              child: const Text('Cancel')),
+              child: Text(tr('Cancel'))),
           FilledButton(
               onPressed: () => Navigator.pop(d, ctl.text),
-              child: const Text('Save')),
+              child: Text(tr('Save'))),
         ],
       ),
     );
@@ -329,7 +328,7 @@ class _SettingsState extends State<SettingsScreen> {
 
   Future<void> _setPinWithRecovery() async {
     if (AdultGate.hasPin && !AdultGate.unlocked) {
-      if (!await askAdultPin(context, 'Enter current PIN')) return;
+      if (!await askAdultPin(context, tr('Enter current PIN'))) return;
       if (!mounted) return;
     }
     var question = _recoveryQuestions.first;
@@ -340,7 +339,7 @@ class _SettingsState extends State<SettingsScreen> {
       context: context,
       builder: (d) => StatefulBuilder(
         builder: (d, setD) => AlertDialog(
-          title: const Text('Set PIN with recovery question'),
+          title: Text(tr('Set PIN with recovery question')),
           content: SingleChildScrollView(
             child: Column(mainAxisSize: MainAxisSize.min, children: [
               TextField(
@@ -348,40 +347,40 @@ class _SettingsState extends State<SettingsScreen> {
                 obscureText: true,
                 keyboardType: TextInputType.number,
                 maxLength: 8,
-                decoration: const InputDecoration(labelText: 'New PIN'),
+                decoration: InputDecoration(labelText: tr('New PIN')),
               ),
               TextField(
                 controller: repeat,
                 obscureText: true,
                 keyboardType: TextInputType.number,
                 maxLength: 8,
-                decoration: const InputDecoration(labelText: 'Repeat PIN'),
+                decoration: InputDecoration(labelText: tr('Repeat PIN')),
               ),
               DropdownButtonFormField<String>(
                 initialValue: question,
                 isExpanded: true,
                 decoration:
-                    const InputDecoration(labelText: 'Recovery question'),
+                    InputDecoration(labelText: tr('Recovery question')),
                 items: [
                   for (final q in _recoveryQuestions)
-                    DropdownMenuItem(value: q, child: Text(q)),
+                    DropdownMenuItem(value: q, child: Text(tr(q))),
                 ],
                 onChanged: (v) => setD(() => question = v ?? question),
               ),
               TextField(
                 controller: answer,
-                decoration: const InputDecoration(
-                    labelText: 'Answer (case-insensitive)'),
+                decoration: InputDecoration(
+                    labelText: tr('Answer (case-insensitive)')),
               ),
             ]),
           ),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(d, false),
-                child: const Text('Cancel')),
+                child: Text(tr('Cancel'))),
             FilledButton(
                 onPressed: () => Navigator.pop(d, true),
-                child: const Text('Save')),
+                child: Text(tr('Save'))),
           ],
         ),
       ),
@@ -393,20 +392,20 @@ class _SettingsState extends State<SettingsScreen> {
       Future<void>.delayed(const Duration(milliseconds: 400), ctl.dispose);
     }
     if (ok != true || !mounted) return;
-    if (pinText.length < 4) return _say('PIN kompokkhe 4 digit din');
-    if (pinText != repeatText) return _say('Repeat PIN mile ni');
-    if (answerText.isEmpty) return _say('Recovery answer din');
+    if (pinText.length < 4) return _say(tr('PIN must be at least 4 digits'));
+    if (pinText != repeatText) return _say(tr('Repeat PIN does not match'));
+    if (answerText.isEmpty) return _say(tr('Enter a recovery answer'));
     await AdultGate.setPin(pinText);
     await setPref('pinRecoveryQ', question);
     await setPref('pinRecoveryA', _answerHash(answerText));
     if (mounted) {
       setState(() {});
-      _say('PIN + recovery question save hoyeche');
+      _say(tr('PIN and recovery question saved'));
     }
   }
 
   Future<void> _forgotPin() async {
-    if (!AdultGate.hasPin) return _say('PIN set kora nai');
+    if (!AdultGate.hasPin) return _say(tr('No PIN is set'));
     final question = await getPref('pinRecoveryQ');
     final want = await getPref('pinRecoveryA');
     if (!mounted) return;
@@ -414,16 +413,12 @@ class _SettingsState extends State<SettingsScreen> {
       return showDialog<void>(
         context: context,
         builder: (d) => AlertDialog(
-          title: const Text('Recovery question set nai'),
-          content: const Text(
-              'Ei PIN-er jonno recovery question set kora hoy ni, tai '
-              'answer diye PIN bodlano jabe na. PIN mone na thakle '
-              'Storage > Clear all local data chara upay nai (sob '
-              'local data muchbe).'),
+          title: Text(tr('No recovery question is set')),
+          content: Text(tr('No recovery question was set for this PIN, so the PIN cannot be changed by answering. If you do not remember the PIN, the only way is Storage > Clear all local data (all local data will be deleted).')),
           actions: [
             FilledButton(
                 onPressed: () => Navigator.pop(d),
-                child: const Text('Bujhlam')),
+                child: Text(tr('Got it'))),
           ],
         ),
       );
@@ -432,60 +427,60 @@ class _SettingsState extends State<SettingsScreen> {
     final given = await showDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Forgot PIN?'),
+        title: Text(tr('Forgot PIN?')),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
-          Text(question),
+          Text(tr(question)),
           TextField(
             controller: answer,
             autofocus: true,
-            decoration: const InputDecoration(
-                labelText: 'Answer (case-insensitive)'),
+            decoration: InputDecoration(
+                labelText: tr('Answer (case-insensitive)')),
             onSubmitted: (v) => Navigator.pop(d, v),
           ),
         ]),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(d),
-              child: const Text('Cancel')),
+              child: Text(tr('Cancel'))),
           FilledButton(
               onPressed: () => Navigator.pop(d, answer.text),
-              child: const Text('Check')),
+              child: Text(tr('Check'))),
         ],
       ),
     );
     Future<void>.delayed(const Duration(milliseconds: 400), answer.dispose);
     if (given == null || !mounted) return;
-    if (_answerHash(given) != want) return _say('Answer mile ni');
-    // Answer thik: notun PIN (repeat shoho) set korte din.
+    if (_answerHash(given) != want) return _say(tr('Answer does not match'));
+    // Correct answer: let them set a new PIN (with repeat).
     final pin = TextEditingController();
     final repeat = TextEditingController();
     final ok = await showDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Notun PIN din'),
+        title: Text(tr('Set a new PIN')),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
           TextField(
             controller: pin,
             obscureText: true,
             keyboardType: TextInputType.number,
             maxLength: 8,
-            decoration: const InputDecoration(labelText: 'New PIN'),
+            decoration: InputDecoration(labelText: tr('New PIN')),
           ),
           TextField(
             controller: repeat,
             obscureText: true,
             keyboardType: TextInputType.number,
             maxLength: 8,
-            decoration: const InputDecoration(labelText: 'Repeat PIN'),
+            decoration: InputDecoration(labelText: tr('Repeat PIN')),
           ),
         ]),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(d, false),
-              child: const Text('Cancel')),
+              child: Text(tr('Cancel'))),
           FilledButton(
               onPressed: () => Navigator.pop(d, true),
-              child: const Text('Save')),
+              child: Text(tr('Save'))),
         ],
       ),
     );
@@ -495,12 +490,12 @@ class _SettingsState extends State<SettingsScreen> {
       Future<void>.delayed(const Duration(milliseconds: 400), ctl.dispose);
     }
     if (ok != true || !mounted) return;
-    if (pinText.length < 4) return _say('PIN kompokkhe 4 digit din');
-    if (pinText != repeatText) return _say('Repeat PIN mile ni');
+    if (pinText.length < 4) return _say(tr('PIN must be at least 4 digits'));
+    if (pinText != repeatText) return _say(tr('Repeat PIN does not match'));
     await AdultGate.setPin(pinText);
     if (mounted) {
       setState(() {});
-      _say('Notun PIN save hoyeche');
+      _say(tr('New PIN saved'));
     }
   }
 
@@ -531,20 +526,20 @@ class _SettingsState extends State<SettingsScreen> {
     final storage = await _readStorage();
     if (!mounted) return;
     final lines = [
-      'Channels (merged library): ${library.value?.channels.length ?? 'loading'}',
-      'Favorites: ${favorites.value.length}',
-      'Recently watched: ${recent.value.length}',
-      'My Shows (local): $shows',
-      'Collect entries: $collect',
-      'Problem reports (local): $reports',
-      'App data: ${storage == null ? 'jana jay ni' : _fmtBytes(storage)}',
-      'Account: ${authMode.value == 'guest' ? 'Guest' : 'login nai'} '
-          '(Firebase config nai)',
+      '${tr('Channels (merged library)')}: ${library.value?.channels.length ?? tr('loading')}',
+      '${tr('Favorites')}: ${favorites.value.length}',
+      '${tr('Recently watched')}: ${recent.value.length}',
+      '${tr('My Shows (local)')}: $shows',
+      '${tr('Collect entries')}: $collect',
+      '${tr('Problem reports (local)')}: $reports',
+      '${tr('App data')}: ${storage == null ? tr('unknown') : _fmtBytes(storage)}',
+      '${tr('Account')}: ${authMode.value == 'guest' ? tr('Guest') : tr('Not signed in')} '
+          '(${tr('Firebase is not configured')})',
     ];
     await showDialog<void>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('App statistics (admins only)'),
+        title: Text(tr('App statistics (admins only)')),
         content: Text(lines.join('\n')),
         actions: [
           TextButton(
@@ -553,11 +548,11 @@ class _SettingsState extends State<SettingsScreen> {
                   ClipboardData(text: lines.join('\n')));
               if (d.mounted) Navigator.pop(d);
             },
-            child: const Text('Copy'),
+            child: Text(tr('Copy')),
           ),
           FilledButton(
               onPressed: () => Navigator.pop(d),
-              child: const Text('Close')),
+              child: Text(tr('Close'))),
         ],
       ),
     );
@@ -567,14 +562,13 @@ class _SettingsState extends State<SettingsScreen> {
     _collectOn.value = on;
     await setPref('adultCollectOn', on ? '1' : '0');
     if (mounted) {
-      _say(on ? 'Collect mode start hoyeche' : 'Collect mode pause');
+      _say(on ? tr('Collect mode started') : tr('Collect mode paused'));
     }
   }
 
   Future<void> _collectVerify() async {
     if (!AdultGate.open) {
-      return _say('Collect verify-r jonno 18+ ON + PIN unlock lagbe '
-          '(Adult section theke)');
+      return _say(tr('Collect verify needs 18+ ON and PIN unlock (from the Adult section)'));
     }
     await pushOnce(context,
         MaterialPageRoute<void>(
@@ -596,9 +590,9 @@ class _SettingsState extends State<SettingsScreen> {
       }
     } catch (_) {}
     if (!mounted) return;
-    if (entries.isEmpty) return _say('Collect-e kono entry nai');
+    if (entries.isEmpty) return _say(tr('No collect entries'));
     await Clipboard.setData(ClipboardData(text: collectExport(entries)));
-    if (mounted) _say('${entries.length} collect entries copy hoyeche');
+    if (mounted) _say(tr('{n} collect entries copied').replaceAll('{n}', '${entries.length}'));
   }
 
   Future<void> _publishUpdateLink() async {
@@ -611,11 +605,9 @@ class _SettingsState extends State<SettingsScreen> {
     final link = await showDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Upload update link (admins only)'),
+        title: Text(tr('Upload update link (admins only)')),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Text(
-              'Firebase config nai, tai link ekhon server-e publish '
-              'hobe na — phone-e save + copy hobe matro.'),
+          Text(tr('Firebase is not configured, so the link will not be published to a server — it will only be saved on this phone and copied.')),
           TextField(
             controller: ctl,
             keyboardType: TextInputType.url,
@@ -625,10 +617,10 @@ class _SettingsState extends State<SettingsScreen> {
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(d),
-              child: const Text('Cancel')),
+              child: Text(tr('Cancel'))),
           FilledButton(
               onPressed: () => Navigator.pop(d, ctl.text.trim()),
-              child: const Text('Save + copy')),
+              child: Text(tr('Save + copy'))),
         ],
       ),
     );
@@ -637,7 +629,7 @@ class _SettingsState extends State<SettingsScreen> {
     final uri = Uri.tryParse(link);
     if (link.isNotEmpty &&
         (uri == null || uri.scheme != 'https' || uri.host.isEmpty)) {
-      return _say('Sothik https link din');
+      return _say(tr('Enter a valid https link'));
     }
     await setPref('updateLink', link);
     if (link.isNotEmpty) {
@@ -645,8 +637,8 @@ class _SettingsState extends State<SettingsScreen> {
     }
     if (mounted) {
       _say(link.isEmpty
-          ? 'Update link muche fela hoyeche (local)'
-          : 'Link local save + copy hoyeche, publish hoy ni');
+          ? tr('Update link deleted (local)')
+          : tr('Link saved locally and copied, not published'));
     }
   }
 
@@ -655,26 +647,24 @@ class _SettingsState extends State<SettingsScreen> {
     final text = await showDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Report a problem'),
+        title: Text(tr('Report a problem')),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Text(
-              'Server report ekhon off (Firebase config nai). Report '
-              'phone-e save hobe ar clipboard-e copy hobe.'),
+          Text(tr('Server reports are off (Firebase is not configured). The report will be saved on this phone and copied to the clipboard.')),
           TextField(
             controller: ctl,
             autofocus: true,
             maxLines: 4,
             decoration:
-                const InputDecoration(hintText: 'Ki problem hocche?'),
+                InputDecoration(hintText: tr('What is the problem?')),
           ),
         ]),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(d),
-              child: const Text('Cancel')),
+              child: Text(tr('Cancel'))),
           FilledButton(
               onPressed: () => Navigator.pop(d, ctl.text.trim()),
-              child: const Text('Save report')),
+              child: Text(tr('Save report'))),
         ],
       ),
     );
@@ -700,7 +690,7 @@ class _SettingsState extends State<SettingsScreen> {
     await setPref('problemReports', jsonEncode(reports));
     await Clipboard.setData(ClipboardData(text: text));
     if (mounted) {
-      _say('Report phone-e save + copy hoyeche (${reports.length}ta)');
+      _say(tr('Report saved on this phone and copied ({n})').replaceAll('{n}', '${reports.length}'));
     }
   }
 
@@ -719,11 +709,231 @@ class _SettingsState extends State<SettingsScreen> {
             style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
       );
 
+  /// Old-app sized switch. The Material 3 default (52x32, solid
+  /// off-white track in mono) read as a giant white pill on the
+  /// phone; scale the switch itself down and keep the track
+  /// translucent so ON/OFF is clear without dominating the row.
+  /// Tap target stays the whole row via the callers' InkWell /
+  /// this GestureDetector, so shrinking the pill loses no taps.
+  Widget _smallSwitch(bool value, ValueChanged<bool> onChanged) =>
+      SizedBox(
+        width: 42,
+        height: 28,
+        child: FittedBox(
+          fit: BoxFit.contain,
+          child: Switch(
+            value: value,
+            onChanged: onChanged,
+            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            trackColor: WidgetStateProperty.resolveWith((st) =>
+                st.contains(WidgetState.selected)
+                    ? Theme.of(context)
+                        .colorScheme
+                        .onSurface
+                        .withValues(alpha: .85)
+                    : Theme.of(context)
+                        .colorScheme
+                        .onSurface
+                        .withValues(alpha: .14)),
+            thumbColor: WidgetStateProperty.resolveWith((st) =>
+                st.contains(WidgetState.selected)
+                    ? Theme.of(context).colorScheme.surface
+                    : Theme.of(context)
+                        .colorScheme
+                        .onSurface
+                        .withValues(alpha: .75)),
+            trackOutlineColor: WidgetStatePropertyAll(
+                Theme.of(context).colorScheme.onSurface.withValues(alpha: .18)),
+          ),
+        ),
+      );
+
   Widget _toggle(String label, bool value, ValueChanged<bool> onChanged) =>
-      Row(children: [
-        Expanded(child: Text(label, style: const TextStyle(fontSize: 16))),
-        Switch(value: value, onChanged: onChanged),
-      ]);
+      InkWell(
+        onTap: () => onChanged(!value),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 46),
+          child: Row(children: [
+            Expanded(
+                child: Text(label, style: const TextStyle(fontSize: 15))),
+            const SizedBox(width: 10),
+            _smallSwitch(value, onChanged),
+          ]),
+        ),
+      );
+
+  /// Compact 18+ tile (was adult.dart IAmAbove18Tile: full-height
+  /// SwitchListTile with the giant default switch). Same gate
+  /// behaviour: turning ON asks the PIN first when one is set.
+  Widget _above18Tile() => ValueListenableBuilder<bool>(
+        valueListenable: AdultGate.enabled,
+        builder: (_, on, __) => Glass(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+          child: InkWell(
+            onTap: () async {
+              final v = !on;
+              if (v && AdultGate.hasPin && !AdultGate.unlocked) {
+                if (!await askAdultPin(
+                    context, tr('Enter PIN to enable 18+'))) {
+                  return;
+                }
+              }
+              await AdultGate.setEnabled(v);
+            },
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: Row(children: [
+                const Icon(Icons.no_adult_content, size: 22),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(tr('I am above 18'),
+                            style: const TextStyle(fontSize: 15.5)),
+                        Text(
+                            on
+                                ? tr('Adult section is ON')
+                                : tr('Adult section is hidden everywhere'),
+                            style: TextStyle(
+                                fontSize: 12,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant)),
+                      ]),
+                ),
+                const SizedBox(width: 10),
+                _smallSwitch(on, (v) async {
+                  if (v && AdultGate.hasPin && !AdultGate.unlocked) {
+                    if (!await askAdultPin(
+                        context, tr('Enter PIN to enable 18+'))) {
+                      return;
+                    }
+                  }
+                  await AdultGate.setEnabled(v);
+                }),
+              ]),
+            ),
+          ),
+        ),
+      );
+
+  Future<void> _editAdultPin() async {
+    // Changing/removing the PIN while locked must ask for it first.
+    if (AdultGate.hasPin && !AdultGate.unlocked) {
+      if (!await askAdultPin(context, tr('Enter current PIN'))) return;
+      if (!mounted) return;
+    }
+    final ctl = TextEditingController();
+    final pin = await showDialog<String>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: Text(tr('Adult PIN')),
+        content: TextField(
+          controller: ctl,
+          obscureText: true,
+          keyboardType: TextInputType.number,
+          maxLength: 8,
+          decoration:
+              InputDecoration(labelText: tr('New PIN (empty = remove)')),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(d), child: Text(tr('Cancel'))),
+          FilledButton(
+              onPressed: () => Navigator.pop(d, ctl.text.trim()),
+              child: Text(tr('Save'))),
+        ],
+      ),
+    );
+    Future<void>.delayed(const Duration(milliseconds: 400), ctl.dispose);
+    if (pin == null) return;
+    await AdultGate.setPin(pin);
+    if (mounted) setState(() {});
+  }
+
+  /// Compact Adult websites ON/OFF (was adult.dart
+  /// AdultSettingsSection: dense SwitchListTiles that still grew
+  /// tall from the subtitle + giant switch). One 46dp row per
+  /// site, tag inline, small switch, whole row tappable.
+  Widget _adultSitesSection() => Glass(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          InkWell(
+            onTap: _editAdultPin,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 50),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Row(children: [
+                  const Icon(Icons.pin, size: 22),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                              AdultGate.hasPin
+                                  ? tr('Change / remove Adult PIN')
+                                  : tr('Set Adult PIN'),
+                              style: const TextStyle(fontSize: 15.5)),
+                          Text(tr('Asked before Adult opens'),
+                              style: TextStyle(
+                                  fontSize: 12,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant)),
+                        ]),
+                  ),
+                  const Icon(Icons.chevron_right, size: 20),
+                ]),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+            child: Text(tr('Adult websites ON/OFF'),
+                style: const TextStyle(
+                    fontSize: 14, fontWeight: FontWeight.w700)),
+          ),
+          ValueListenableBuilder<Set<String>>(
+            valueListenable: AdultGate.sitesOff,
+            builder: (_, off, __) => Column(children: [
+              for (final site in allAdultSites)
+                InkWell(
+                  onTap: () =>
+                      AdultGate.setSiteOn(site.id, off.contains(site.id)),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 46),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Row(children: [
+                        Expanded(
+                          child: Text(site.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 14.5)),
+                        ),
+                        Text(site.tag.toUpperCase(),
+                            style: TextStyle(
+                                fontSize: 10.5,
+                                letterSpacing: .6,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant)),
+                        const SizedBox(width: 10),
+                        _smallSwitch(!off.contains(site.id),
+                            (v) => AdultGate.setSiteOn(site.id, v)),
+                      ]),
+                    ),
+                  ),
+                ),
+            ]),
+          ),
+        ]),
+      );
 
   Widget _row(String label, Widget control) => Row(children: [
         Expanded(child: Text(label, maxLines: 2, overflow: TextOverflow.ellipsis)),
@@ -745,7 +955,7 @@ class _SettingsState extends State<SettingsScreen> {
     // Order matches the settings screenshots.
     final sections = <Widget Function()>[
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head('Profile'),
+            _head(tr('Profile')),
             Glass(
               padding: const EdgeInsets.all(16),
               child: Column(
@@ -778,8 +988,8 @@ class _SettingsState extends State<SettingsScreen> {
                               ),
                               Text(
                                   authMode.value == 'guest'
-                                      ? 'Guest · Firebase config nai, data phone-ei save hocche'
-                                      : 'Login kora nai',
+                                      ? tr('Guest · Firebase is not configured, data is saved on this phone')
+                                      : tr('Not signed in'),
                                   maxLines: 2,
                                   style: TextStyle(
                                       fontSize: 12.5,
@@ -787,7 +997,7 @@ class _SettingsState extends State<SettingsScreen> {
                             ]),
                       ),
                       IconButton(
-                        tooltip: 'Edit name',
+                        tooltip: tr('Edit name'),
                         icon: const Icon(Icons.edit_outlined),
                         onPressed: _editProfileName,
                       ),
@@ -800,19 +1010,19 @@ class _SettingsState extends State<SettingsScreen> {
                             style: TextStyle(
                                 fontWeight: FontWeight.w900,
                                 color: Color(0xFF4285F4))),
-                        label: const Text('Continue with Google'),
+                        label: Text(tr('Continue with Google')),
                       ),
                       OutlinedButton.icon(
                         onPressed: _signOut,
                         icon: const Icon(Icons.logout),
-                        label: const Text('Sign out / switch account'),
+                        label: Text(tr('Sign out / switch account')),
                       ),
                     ]),
                   ]),
             ),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head('Recently added'),
+            _head(tr('Recently added')),
             const PlaylistSettings(),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -836,8 +1046,8 @@ class _SettingsState extends State<SettingsScreen> {
                     padding: const EdgeInsets.all(16),
                     child: Column(children: [
                       Row(children: [
-                        const Expanded(
-                            child: Text('Subtitles',
+                        Expanded(
+                            child: Text(tr('Subtitles'),
                                 style: TextStyle(
                                     fontSize: 20,
                                     fontWeight: FontWeight.w800))),
@@ -854,16 +1064,16 @@ class _SettingsState extends State<SettingsScreen> {
                   _sheetBusy = false;
                 }
               },
-              child: const Row(children: [
-                Expanded(child: Text('Subtitles')),
-                Icon(Icons.chevron_right),
+              child: Row(children: [
+                Expanded(child: Text(tr('Subtitles'))),
+                const Icon(Icons.chevron_right),
               ]),
             ),
             _subHead(tr('Program guide (EPG)')),
             const EpgSettings(),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head('Appearance and data'),
+            _head(tr('Appearance and data')),
             _row(
                 tr('Language'),
                 Pick<String>(
@@ -879,10 +1089,10 @@ class _SettingsState extends State<SettingsScreen> {
                 Pick<String>(
                     title: tr('Graphics'),
                     value: graphics.value,
-                    items: const {
-                      'high': 'High',
-                      'balanced': 'Balanced',
-                      'lite': 'Lite'
+                    items: {
+                      'high': tr('High'),
+                      'balanced': tr('Balanced'),
+                      'lite': tr('Lite')
                     },
                     onChanged: (v) {
                       setState(() => graphics.value = v);
@@ -893,10 +1103,10 @@ class _SettingsState extends State<SettingsScreen> {
                 Pick<ThemeMode>(
                     title: tr('Theme'),
                     value: widget.mode,
-                    items: const {
-                      ThemeMode.system: 'System',
-                      ThemeMode.dark: 'Dark',
-                      ThemeMode.light: 'Light',
+                    items: {
+                      ThemeMode.system: tr('System'),
+                      ThemeMode.dark: tr('Dark'),
+                      ThemeMode.light: tr('Light'),
                     },
                     onChanged: widget.onMode)),
             _row(
@@ -914,11 +1124,11 @@ class _SettingsState extends State<SettingsScreen> {
                     items: {
                       for (final k in accents.keys)
                         k: k == 'mono'
-                            ? 'Mono (black & white)'
+                            ? tr('Mono (black & white)')
                             : k[0].toUpperCase() + k.substring(1)
                     },
                     onChanged: widget.onAccent)),
-            _toggle('FPS meter (admin only)', fpsMeter, (v) {
+            _toggle(tr('FPS meter (admin only)'), fpsMeter, (v) {
               _fpsTouched = true;
               setState(() => fpsMeter = v);
               fpsMeterOn.value = v;
@@ -928,17 +1138,17 @@ class _SettingsState extends State<SettingsScreen> {
               listenable: Listenable.merge([gridLayout, dataSaver]),
               builder: (_, __) => Column(children: [
                 Row(children: [
-                  const Expanded(child: Text('Channel layout')),
+                  Expanded(child: Text(tr('Channel layout'))),
                   Pick<bool>(
-                      title: 'Channel layout',
+                      title: tr('Channel layout'),
                       value: gridLayout.value,
-                      items: const {true: 'Grid', false: 'List'},
+                      items: {true: tr('Grid'), false: tr('List')},
                       onChanged: (v) {
                         gridLayout.value = v;
                         setPref('layout', v ? 'grid' : 'list');
                       }),
                 ]),
-                _toggle('Data saver (no logos, cap auto quality at 480p)', dataSaver.value,
+                _toggle(tr('Data saver (no logos, cap auto quality at 480p)'), dataSaver.value,
                     (v) {
                   dataSaver.value = v;
                   setPref('dataSaver', v ? '1' : '');
@@ -947,16 +1157,14 @@ class _SettingsState extends State<SettingsScreen> {
             ),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head('Content'),
-            // PIN-aware tile from adult.dart: this screen's old private
-            // toggle turned 18+ on without asking the PIN.
-            const IAmAbove18Tile(),
-            const Padding(
-              padding: EdgeInsets.only(left: 16, bottom: 4),
+            _head(tr('Content')),
+            // PIN-aware compact tile: turning 18+ on asks the PIN.
+            _above18Tile(),
+            Padding(
+              padding: const EdgeInsets.only(left: 16, bottom: 4, top: 4),
               child: Text(
-                  'Ticking this adds the Adult category to Categories. '
-                  'A 4-digit PIN is needed.',
-                  style: TextStyle(fontSize: 12)),
+                  tr('Ticking this adds the Adult category to Categories. A 4-digit PIN is needed.'),
+                  style: const TextStyle(fontSize: 12)),
             ),
             // PIN + recovery question (old app): set with repeat PIN,
             // forgot flow answers the question (case-insensitive).
@@ -968,19 +1176,19 @@ class _SettingsState extends State<SettingsScreen> {
             ListTile(
               contentPadding: const EdgeInsets.symmetric(horizontal: 16),
               leading: const Icon(Icons.pin_outlined),
-              title: const Text('Set PIN with recovery question'),
+              title: Text(tr('Set PIN with recovery question')),
               subtitle: Text(AdultGate.hasPin
-                  ? 'PIN set ache · recovery question diye bodlano jabe'
-                  : 'PIN + recovery question set korun'),
+                  ? tr('PIN is set · can be changed with the recovery question')
+                  : tr('Set a PIN and recovery question')),
               trailing: const Icon(Icons.chevron_right),
               onTap: _setPinWithRecovery,
             ),
             ListTile(
               contentPadding: const EdgeInsets.symmetric(horizontal: 16),
               leading: const Icon(Icons.lock_reset),
-              title: const Text('Forgot PIN?'),
+              title: Text(tr('Forgot PIN?')),
               subtitle:
-                  const Text('Recovery question-er answer diye notun PIN'),
+                  Text(tr('Answer the recovery question to set a new PIN')),
               trailing: const Icon(Icons.chevron_right),
               onTap: _forgotPin,
             ),
@@ -993,9 +1201,8 @@ class _SettingsState extends State<SettingsScreen> {
             ListenableBuilder(
               listenable:
                   Listenable.merge([AdultGate.enabled, AdultGate.unlockTick]),
-              builder: (_, __) => AdultGate.open
-                  ? const AdultSettingsSection()
-                  : const SizedBox(),
+              builder: (_, __) =>
+                  AdultGate.open ? _adultSitesSection() : const SizedBox(),
             ),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -1007,13 +1214,13 @@ class _SettingsState extends State<SettingsScreen> {
                 child: Row(children: [
                   Expanded(
                     child: Text(_storageError
-                        ? 'Storage হিসাব করা গেল না'
+                        ? tr('Could not calculate storage')
                         : snap.data == null
-                            ? 'হিসাব করা হচ্ছে…'
-                            : 'App data: ${_fmtBytes(snap.data!)}'),
+                            ? tr('Calculating…')
+                            : '${tr('App data')}: ${_fmtBytes(snap.data!)}'),
                   ),
                   IconButton(
-                    tooltip: 'Refresh storage size',
+                    tooltip: tr('Refresh storage size'),
                     icon: const Icon(Icons.refresh),
                     onPressed: () =>
                         setState(() => _storage = _readStorage()),
@@ -1021,14 +1228,14 @@ class _SettingsState extends State<SettingsScreen> {
                 ]),
               ),
             ),
-            Glass(onTap: _clear, child: const Text('Clear all local data')),
+            Glass(onTap: _clear, child: Text(tr('Clear all local data'))),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head('App Update'),
+            _head(tr('App Update')),
             Glass(
                 onTap: _update,
                 child: Row(children: [
-                  const Expanded(child: Text('Update now')),
+                  Expanded(child: Text(tr('Update now'))),
                   if (_checkingUpdate)
                     const SizedBox(
                         width: 18,
@@ -1046,71 +1253,88 @@ class _SettingsState extends State<SettingsScreen> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Text(
-                        'Admin gate: Firebase config nai, tai admin kina '
-                        'jachai hoy na. Nicher tools local — server-e '
-                        'kichu jay na.',
+                        tr('Admin gate: Firebase is not configured, so admin status cannot be verified. The tools below are local — nothing goes to a server.'),
                         style: TextStyle(
                             fontSize: 12.5, color: c.onSurfaceVariant)),
                     const SizedBox(height: 8),
                     ListTile(
                       contentPadding: EdgeInsets.zero,
                       leading: const Icon(Icons.link),
-                      title: const Text('Upload update link (admins only)'),
-                      subtitle: const Text(
-                          'Build link phone-e save + copy hobe (publish ekhon off)'),
+                      title: Text(tr('Upload update link (admins only)')),
+                      subtitle: Text(tr(
+                          'The build link will be saved on this phone and copied (publishing is off)')),
                       trailing: const Icon(Icons.chevron_right),
                       onTap: _publishUpdateLink,
                     ),
                     ListTile(
                       contentPadding: EdgeInsets.zero,
                       leading: const Icon(Icons.bar_chart),
-                      title: const Text('App statistics (admins only)'),
+                      title: Text(tr('App statistics (admins only)')),
                       trailing: const Icon(Icons.chevron_right),
                       onTap: _statistics,
                     ),
                     ValueListenableBuilder<bool>(
                       valueListenable: _collectOn,
-                      builder: (_, on, __) => SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        secondary: const Icon(Icons.collections_bookmark),
-                        title: Text(on
-                            ? 'Collect mode (admins only): cholche (pause)'
-                            : 'Collect mode (admins only): bondho (start)'),
-                        subtitle: const Text(
-                            'Admin collect — Verify-er por title page joma hoy'),
-                        value: on,
-                        onChanged: _setCollect,
+                      builder: (_, on, __) => InkWell(
+                        onTap: () => _setCollect(!on),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 52),
+                          child: Row(children: [
+                            const Icon(Icons.collections_bookmark, size: 22),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                        on
+                                            ? tr('Collect mode (admins only): running (pause)')
+                                            : tr('Collect mode (admins only): stopped (start)'),
+                                        style:
+                                            const TextStyle(fontSize: 15.5)),
+                                    Text(
+                                        tr('Admin collect — title pages are collected after Verify'),
+                                        style: TextStyle(
+                                            fontSize: 12,
+                                            color: c.onSurfaceVariant)),
+                                  ]),
+                            ),
+                            const SizedBox(width: 10),
+                            _smallSwitch(on, _setCollect),
+                          ]),
+                        ),
                       ),
                     ),
                     ListTile(
                       contentPadding: EdgeInsets.zero,
                       leading: const Icon(Icons.verified_user),
-                      title: const Text('Collect verify (admins only)'),
-                      subtitle: const Text(
-                          'Cloudflare site Verify + collect page khulbe'),
+                      title: Text(tr('Collect verify (admins only)')),
+                      subtitle: Text(tr(
+                          'Opens Cloudflare site Verify and the collect page')),
                       trailing: const Icon(Icons.chevron_right),
                       onTap: _collectVerify,
                     ),
                     ListTile(
                       contentPadding: EdgeInsets.zero,
                       leading: const Icon(Icons.ios_share),
-                      title: const Text('Collect export (admins only)'),
-                      subtitle: const Text('Joma entries clipboard-e copy'),
+                      title: Text(tr('Collect export (admins only)')),
+                      subtitle: Text(tr('Copies collected entries to the clipboard')),
                       trailing: const Icon(Icons.chevron_right),
                       onTap: _collectExport,
                     ),
                   ]),
             ),
             _head(tr('About')),
-            const Glass(
-                child: Text('Onair\nThe first app of Mir Tausif\n'
-                    'Guest mode: Firebase config nai, data phone-ei thake.')),
+            Glass(
+                child: Text(tr(
+                    'Onair\nThe first app of Mir Tausif\nGuest mode: Firebase is not configured, data stays on this phone.'))),
             const SizedBox(height: 10),
             Glass(
               onTap: _reportProblem,
-              child: const Row(children: [
-                Expanded(child: Text('Report a problem')),
-                Icon(Icons.report_problem_outlined),
+              child: Row(children: [
+                Expanded(child: Text(tr('Report a problem'))),
+                const Icon(Icons.report_problem_outlined),
               ]),
             ),
           ]),

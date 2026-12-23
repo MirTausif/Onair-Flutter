@@ -1,8 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'i18n.dart';
 import 'package:flutter/material.dart';
-import 'bridge.dart' show browse;
+import 'bridge.dart' show browse, getPref, setPref;
 import 'show.dart' show ShowDetail;
 import 'show_fetch.dart' show ShowCatalogue, showCleanKey, tmdbViaWorker;
 import 'theme.dart';
@@ -10,6 +11,17 @@ import 'theme.dart';
 /// Cast section (old app nf-cast): popular people + people search via
 /// the Worker /tmdb route (no key in the app). Tap a person for
 /// biography and their known titles.
+///
+/// Worker allowlist (verified live 2026-12-23): search/*,
+/// discover/movie|tv and movie|tv/{id} answer; person/* and
+/// movie/popular answer 400 "bad tmdb path". So person/popular can
+/// never load through the current Worker — that was the "Could not
+/// load cast" screenshot. Popular cast is therefore built from
+/// allowlisted routes: discover popular titles, then
+/// movie|tv/{id}?append_to_response=credits, aggregating their cast.
+/// person/popular is still tried first, so a future Worker that
+/// allowlists it takes over with no app change. Page 1 is cached in
+/// a pref and shown instantly / when refresh fails.
 class CastScreen extends StatefulWidget {
   const CastScreen({super.key, this.showBack = false});
 
@@ -27,6 +39,7 @@ class _CastScreenState extends State<CastScreen> {
   bool _loading = true;
   bool _loadingMore = false;
   bool _failed = false;
+  String _note = '';
   int _seq = 0;
   int _page = 1;
   int _totalPages = 1;
@@ -58,29 +71,186 @@ class _CastScreenState extends State<CastScreen> {
     }
   }
 
+  static List<Map> _resultsOf(dynamic data) {
+    final results = data is Map ? data['results'] : null;
+    if (results is! List) return const [];
+    return [for (final r in results) if (r is Map && r['id'] != null) r];
+  }
+
+  static int _totalPagesOf(dynamic data, int fallback) {
+    final v = data is Map ? data['total_pages'] : null;
+    if (v is num && v.isFinite) return v.toInt().clamp(1, 500);
+    return int.tryParse('${v ?? ''}')?.clamp(1, 500) ?? fallback;
+  }
+
+  /// Popular people from allowlisted Worker routes only (see header):
+  /// discover popular movies+TV for [page], append credits to the
+  /// top titles, aggregate cast by popularity. Returns null when
+  /// the Worker did not answer at all.
+  Future<(List<Map>, int)?> _popularViaDiscover(int page) async {
+    final lists = await Future.wait([
+      tmdbViaWorker('discover/movie',
+          {'page': '$page', 'sort_by': 'popularity.desc'}),
+      tmdbViaWorker(
+          'discover/tv', {'page': '$page', 'sort_by': 'popularity.desc'}),
+    ]);
+    final movies = _resultsOf(lists[0]);
+    final shows = _resultsOf(lists[1]);
+    if (movies.isEmpty && shows.isEmpty) return null;
+    final titles = <(String, Map)>[
+      for (final m in movies.take(6)) ('movie', m),
+      for (final t in shows.take(4)) ('tv', t),
+    ];
+    final details = await Future.wait([
+      for (final (kind, t) in titles)
+        tmdbViaWorker('$kind/${t['id']}',
+            {'append_to_response': 'credits'}),
+    ]);
+    final byId = <Object, Map>{};
+    for (int i = 0; i < titles.length; i++) {
+      final detail = details[i];
+      final credits = detail is Map ? detail['credits'] : null;
+      final cast = credits is Map ? credits['cast'] : null;
+      if (cast is! List) continue;
+      final title = titles[i].$2;
+      // Billing order: leads first; a person in two titles keeps
+      // the first (most popular title) known-for entry.
+      for (final r in cast.take(12)) {
+        if (r is! Map || r['id'] == null) continue;
+        byId.putIfAbsent(
+            r['id'] as Object,
+            () => <String, dynamic>{
+                  'id': r['id'],
+                  'name': r['name'] ?? r['original_name'] ?? '',
+                  'profile_path': r['profile_path'],
+                  'popularity': r['popularity'] ?? 0,
+                  'known_for_department': r['known_for_department'] ?? '',
+                  'known_for': <Map>[title],
+                });
+      }
+    }
+    if (byId.isEmpty) return null;
+    final people = byId.values.toList()
+      ..sort((a, b) => ((b['popularity'] as num?) ?? 0)
+          .compareTo((a['popularity'] as num?) ?? 0));
+    final totalMovie = _totalPagesOf(lists[0], page);
+    final totalTv = _totalPagesOf(lists[1], page);
+    final total = totalMovie > totalTv ? totalMovie : totalTv;
+    // Cap paging: deeper discover pages mostly repeat the same cast.
+    return (people.take(60).toList(), total.clamp(1, 10));
+  }
+
+  static bool _personPopularDead = false;
+
+  Future<(List<Map>, int)?> _fetchPage(String query, int page) async {
+    if (query.isNotEmpty) {
+      final data =
+          await tmdbViaWorker('search/person', {'query': query, 'page': '$page'});
+      final people = _resultsOf(data);
+      // An answered-but-empty search is a real empty, not a failure.
+      if (data is Map && data['results'] is List) {
+        return (people, _totalPagesOf(data, page));
+      }
+      return null;
+    }
+    // Future Worker may allowlist person/popular; current one 400s.
+    // After one empty answer, stop paying for it every page.
+    if (!_personPopularDead) {
+      final direct =
+          await tmdbViaWorker('person/popular', {'page': '$page'});
+      final directPeople = _resultsOf(direct);
+      if (directPeople.isNotEmpty) {
+        return (directPeople, _totalPagesOf(direct, page));
+      }
+      _personPopularDead = true;
+    }
+    return _popularViaDiscover(page);
+  }
+
+  static const String _cacheKey = 'castPopularCacheV1';
+
+  Future<List<Map>> _readCache() async {
+    try {
+      final raw = await getPref(_cacheKey);
+      if (raw == null || raw.isEmpty) return const [];
+      final j = jsonDecode(raw);
+      if (j is! List) return const [];
+      return [for (final r in j) if (r is Map && r['id'] != null) r];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  void _writeCache(List<Map> people) {
+    // Minimal fields only; known_for keeps one title for the grid.
+    final slim = [
+      for (final r in people.take(60))
+        <String, dynamic>{
+          'id': r['id'],
+          'name': r['name'] ?? '',
+          'profile_path': r['profile_path'],
+          'popularity': r['popularity'] ?? 0,
+          'known_for_department': r['known_for_department'] ?? '',
+          'known_for': [
+            if (r['known_for'] is List &&
+                (r['known_for'] as List).isNotEmpty &&
+                (r['known_for'] as List).first is Map)
+              <String, dynamic>{
+                for (final k in const [
+                  'id', 'title', 'name', 'poster_path',
+                  'release_date', 'first_air_date', 'media_type',
+                ])
+                  k: ((r['known_for'] as List).first as Map)[k],
+              },
+          ],
+        },
+    ];
+    setPref(_cacheKey, jsonEncode(slim));
+  }
+
   Future<void> _load(String query) async {
     final seq = ++_seq;
     _activeQuery = query.trim();
     _page = 1;
     _totalPages = 1;
+    // Saved popular cast paints instantly instead of a spinner,
+    // and stays if the refresh cannot reach the Worker.
+    List<Map> cached = const [];
+    if (_activeQuery.isEmpty) {
+      cached = await _readCache();
+      if (!mounted || seq != _seq) return;
+    }
     setState(() {
-      _loading = true;
+      _loading = cached.isEmpty;
       _failed = false;
+      _note = '';
+      if (cached.isNotEmpty) _people = cached;
     });
-    final data = _activeQuery.isEmpty
-        ? await tmdbViaWorker('person/popular', {'page': '1'})
-        : await tmdbViaWorker(
-            'search/person', {'query': _activeQuery, 'page': '1'});
+    (List<Map>, int)? fetched;
+    try {
+      fetched = await _fetchPage(_activeQuery, 1);
+    } catch (_) {
+      fetched = null;
+    }
     if (!mounted || seq != _seq) return;
-    final results = data is Map ? data['results'] : null;
     setState(() {
       _loading = false;
-      _failed = results is! List;
-      _totalPages =
-          data is Map ? (data['total_pages'] as num?)?.toInt() ?? 1 : 1;
-      _people = results is List
-          ? [for (final r in results) if (r is Map) r]
-          : const [];
+      if (fetched != null) {
+        _people = fetched.$1;
+        _totalPages = fetched.$2;
+        _failed = false;
+        if (_activeQuery.isEmpty && fetched.$1.isNotEmpty) {
+          _writeCache(fetched.$1);
+        }
+      } else if (cached.isNotEmpty) {
+        _people = cached;
+        _failed = false;
+        _note = 'Showing saved cast — could not refresh. '
+            'Check your internet and try again.';
+      } else {
+        _people = const [];
+        _failed = true;
+      }
     });
   }
 
@@ -89,28 +259,23 @@ class _CastScreenState extends State<CastScreen> {
     final seq = _seq;
     final next = _page + 1;
     setState(() => _loadingMore = true);
-    dynamic data;
+    (List<Map>, int)? fetched;
     try {
-      data = _activeQuery.isEmpty
-          ? await tmdbViaWorker('person/popular', {'page': '$next'})
-          : await tmdbViaWorker(
-              'search/person', {'query': _activeQuery, 'page': '$next'});
+      fetched = await _fetchPage(_activeQuery, next);
     } catch (_) {
-      data = null;
+      fetched = null;
     }
     if (!mounted || seq != _seq) return;
-    final results = data is Map ? data['results'] : null;
     setState(() {
       _loadingMore = false;
-      if (results is List) {
+      if (fetched != null) {
         _page = next;
-        _totalPages =
-            data is Map ? (data['total_pages'] as num?)?.toInt() ?? _page : _page;
+        _totalPages = fetched.$2;
         final seen = {for (final r in _people) r['id']};
         _people = [
           ..._people,
-          for (final r in results)
-            if (r is Map && seen.add(r['id'])) r,
+          for (final r in fetched.$1)
+            if (seen.add(r['id'])) r,
         ];
       }
     });
@@ -173,13 +338,26 @@ class _CastScreenState extends State<CastScreen> {
           ),
         ]),
       ),
+      if (_note.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+          child: Row(children: [
+            Expanded(child: Text(_note)),
+            TextButton(
+                onPressed: () => _load(_q.text),
+                child: Text(tr('Retry'))),
+          ]),
+        ),
       Expanded(
         child: _loading
             ? const Center(child: CircularProgressIndicator())
             : _failed
                 ? Center(
                     child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      Text(tr('Could not load cast. Check your internet.')),
+                      Text(tr('Could not load cast. The cast service '
+                          'did not answer — check your internet and '
+                          'try again.'),
+                          textAlign: TextAlign.center),
                       const SizedBox(height: 12),
                       FilledButton(
                           onPressed: () => _load(_q.text),
@@ -287,6 +465,7 @@ class _PersonPageState extends State<_PersonPage> {
   List<Map> _credits = const [];
   List<Map> _crew = const [];
   List<String> _photos = const [];
+  bool _loaded = false;
 
   @override
   void initState() {
@@ -296,18 +475,32 @@ class _PersonPageState extends State<_PersonPage> {
 
   Future<void> _load() async {
     final id = widget.person['id'];
-    if (id == null) return;
+    // Known-for titles from the grid/search answer paint at once;
+    // person/* detail routes are not allowlisted on the current
+    // Worker (400), so they must never blank this page.
+    final known = widget.person['known_for'];
+    if (known is List && known.isNotEmpty) {
+      // Direct assign: _load runs from initState, before first build.
+      _credits = [for (final r in known) if (r is Map) r];
+    }
+    if (id == null) {
+      if (mounted) setState(() => _loaded = true);
+      return;
+    }
     final fetched = await Future.wait([
       tmdbViaWorker('person/$id'),
       tmdbViaWorker('person/$id/combined_credits'),
       tmdbViaWorker('person/$id/external_ids'),
       tmdbViaWorker('person/$id/images'),
     ]);
-    final detail = fetched[0];
-    final credits = fetched[1];
     if (!mounted) return;
+    // Error shapes ({error: ...}) are not detail/credits.
+    final detailRaw = fetched[0];
+    final detail =
+        detailRaw is Map && detailRaw['id'] != null ? detailRaw : null;
+    final credits = fetched[1];
     final cast = credits is Map ? credits['cast'] : null;
-    final list = cast is List
+    var list = cast is List
         ? [for (final r in cast) if (r is Map) r]
         : <Map>[];
     list.sort((a, b) => ('${b['release_date'] ?? b['first_air_date'] ?? ''}')
@@ -318,11 +511,31 @@ class _PersonPageState extends State<_PersonPage> {
         : <Map>[];
     final profiles =
         fetched[3] is Map ? (fetched[3] as Map)['profiles'] : null;
+    if (list.isEmpty) {
+      // Allowlisted fallback: search/person carries known_for.
+      final name = '${widget.person['name'] ?? ''}'.trim();
+      if (name.isNotEmpty) {
+        final search =
+            await tmdbViaWorker('search/person', {'query': name});
+        if (!mounted) return;
+        for (final r in _CastScreenState._resultsOf(search)) {
+          if ('${r['id']}' != '$id') continue;
+          final kf = r['known_for'];
+          if (kf is List) {
+            list = [for (final k in kf) if (k is Map) k];
+          }
+          break;
+        }
+      }
+    }
     if (!mounted) return;
     setState(() {
-      _detail = detail is Map ? detail : null;
-      _external = fetched[2] is Map ? fetched[2] as Map : null;
-      _credits = list.take(40).toList();
+      _loaded = true;
+      _detail = detail;
+      final ext = fetched[2];
+      _external =
+          ext is Map && ext['id'] != null ? ext : null;
+      if (list.isNotEmpty) _credits = list.take(40).toList();
       _crew = crew.take(40).toList();
       _photos = profiles is List
           ? [
@@ -377,7 +590,7 @@ class _PersonPageState extends State<_PersonPage> {
       if (match == null ||
           showCleanKey(match.title) != showCleanKey(title)) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text('"$title" catalogue-এ এখনো নেই')));
+            content: Text('"$title" is not in the catalogue yet')));
         return;
       }
       final item = match;
@@ -549,6 +762,13 @@ class _PersonPageState extends State<_PersonPage> {
               if (place.isNotEmpty) _infoBox('Place of birth', place),
             ],
           ),
+          if (bio.isEmpty && _loaded) ...[
+            const SizedBox(height: 20),
+            Text(
+                'Biography is not available from the cast service yet. '
+                'Known titles are shown below.',
+                style: TextStyle(color: c.onSurfaceVariant)),
+          ],
           if (bio.isNotEmpty) ...[
             const SizedBox(height: 20),
             Text(tr('Biography'),

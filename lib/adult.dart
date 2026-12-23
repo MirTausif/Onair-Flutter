@@ -853,6 +853,79 @@ class ServerDot extends StatelessWidget {
   }
 }
 
+/// Card title defence: a URL/junk title never renders as a subtitle.
+String _cardTitle(JavItem item) =>
+    cleanListingTitle(item.title, siteName: item.siteName);
+
+String _fmtDuration(int sec) {
+  if (sec <= 0) return '';
+  final int h = sec ~/ 3600;
+  final int m = (sec % 3600) ~/ 60;
+  final int s = sec % 60;
+  String two(int v) => v.toString().padLeft(2, '0');
+  return h > 0 ? '$h:${two(m)}:${two(s)}' : '$m:${two(s)}';
+}
+
+/// No broken-image icons, no blank cards: a clean placeholder with
+/// the site initial when a poster is missing or fails to load.
+Widget _posterPlaceholder(BuildContext context, String label) {
+  return Container(
+    color: Theme.of(context).colorScheme.surfaceContainerHighest,
+    child: Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          const Icon(Icons.movie_outlined, size: 30),
+          if (label.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 10)),
+          ],
+        ],
+      ),
+    ),
+  );
+}
+
+/// Letter placeholder for a star with no real photo — never a
+/// random video poster, never a broken image.
+Widget _letterPlaceholder(BuildContext context, String name) {
+  final String letter = name.trim().isEmpty
+      ? '?'
+      : name.trim()[0].toUpperCase();
+  return Container(
+    color: Theme.of(context).colorScheme.surfaceContainerHighest,
+    child: Center(
+      child: Text(letter,
+          style: const TextStyle(
+              fontSize: 34, fontWeight: FontWeight.w900)),
+    ),
+  );
+}
+
+Widget _durationBadge(int sec) {
+  final String d = _fmtDuration(sec);
+  if (d.isEmpty) return const SizedBox.shrink();
+  return Positioned(
+    right: 5,
+    bottom: 5,
+    child: Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.72),
+        borderRadius: BorderRadius.circular(5),
+      ),
+      child: Text(d,
+          style: const TextStyle(
+              color: Colors.white,
+              fontSize: 10,
+              fontWeight: FontWeight.w700)),
+    ),
+  );
+}
+
 class JavCard extends StatelessWidget {
   const JavCard({super.key, required this.item, this.onTap});
   final JavItem item;
@@ -863,12 +936,13 @@ class JavCard extends StatelessWidget {
         () => pushOnce(context,
             MaterialPageRoute<void>(
                 builder: (_) => JavDetailScreen(item: item)));
+    final String cardTitle = _cardTitle(item);
     // Clean label instead of merged 'U CODE 3 <title>' fragments.
     return PosterSemantics(
       label: '${item.code.isEmpty ? item.siteName : item.code}'
           '${item.isUncensored ? ', uncensored' : ''}'
           '${item.sources.length > 1 ? ', ${item.sources.length} sources' : ''}'
-          '${item.title.isEmpty ? '' : ', ${item.title}'}',
+          '${cardTitle.isEmpty ? '' : ', $cardTitle'}',
       onTap: tap,
       child: InkWell(
       onTap: tap,
@@ -878,23 +952,24 @@ class JavCard extends StatelessWidget {
           Expanded(
             child: ClipRRect(
               borderRadius: BorderRadius.circular(10),
-              child: item.poster.isEmpty
-                  ? Container(
-                      color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                      child: const Center(child: Icon(Icons.movie)),
-                    )
-                  : Image.network(
+              child: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  if (!isRealPosterUrl(item.poster))
+                    _posterPlaceholder(context, item.siteName)
+                  else
+                    Image.network(
                       item.poster,
                       fit: BoxFit.cover,
                       width: double.infinity,
                       cacheWidth: 360,
-                      errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
-                          Container(
-                        color:
-                            Theme.of(c).colorScheme.surfaceContainerHighest,
-                        child: const Center(child: Icon(Icons.broken_image)),
-                      ),
+                      errorBuilder: (BuildContext c, Object e,
+                              StackTrace? s) =>
+                          _posterPlaceholder(c, item.siteName),
                     ),
+                  _durationBadge(item.durationSec),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 4),
@@ -918,10 +993,11 @@ class JavCard extends StatelessWidget {
                     style: const TextStyle(fontSize: 11)),
             ],
           ),
-          Text(item.title,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 11)),
+          if (cardTitle.isNotEmpty)
+            Text(cardTitle,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 11)),
         ],
       ),
       ),
@@ -930,6 +1006,11 @@ class JavCard extends StatelessWidget {
 }
 
 Widget _grid(BuildContext context, List<JavItem> items) {
+  // Blank/junk cards (URL subtitle, no title, no code) never show.
+  final List<JavItem> shown = items
+      .where((JavItem it) =>
+          it.code.isNotEmpty || _cardTitle(it).isNotEmpty)
+      .toList();
   return GridView.builder(
     padding: const EdgeInsets.all(10),
     gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -938,9 +1019,9 @@ Widget _grid(BuildContext context, List<JavItem> items) {
       mainAxisSpacing: 12,
       childAspectRatio: 0.62,
     ),
-    itemCount: items.length,
+    itemCount: shown.length,
     itemBuilder: (BuildContext context, int i) =>
-        RepaintBoundary(child: JavCard(item: items[i])),
+        RepaintBoundary(child: JavCard(item: shown[i])),
   );
 }
 
@@ -1764,16 +1845,19 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
                                       child: Stack(
                                         fit: StackFit.expand,
                                         children: <Widget>[
-                                          if (it.poster.isNotEmpty)
+                                          if (!isRealPosterUrl(it.poster))
+                                            _posterPlaceholder(
+                                                c, it.siteName)
+                                          else
                                             Image.network(it.poster,
                                                 fit: BoxFit.cover,
                                                 cacheWidth: 420,
                                                 errorBuilder: (BuildContext cc,
                                                         Object e,
                                                         StackTrace? st) =>
-                                                    const Center(
-                                                        child: Icon(
-                                                            Icons.movie))),
+                                                    _posterPlaceholder(
+                                                        cc, it.siteName)),
+                                          _durationBadge(it.durationSec),
                                           Positioned(
                                             left: 6,
                                             bottom: 5,
@@ -1792,7 +1876,7 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
                                     ),
                                   ),
                                   const SizedBox(height: 4),
-                                  Text(it.title,
+                                  Text(_cardTitle(it),
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(fontSize: 11)),
@@ -3629,6 +3713,14 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
           if (_busy) const LinearProgressIndicator(),
           if (_western.isNotEmpty)
             Expanded(child: _grid(context, _western))
+          else if (_searched && !_busy)
+            Expanded(
+                child: Center(
+                    child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text('No videos found for "${_q.trim()}" yet',
+                  textAlign: TextAlign.center),
+            )))
           else if (_busy)
             const Expanded(
                 child: Center(
@@ -3860,13 +3952,15 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
         _stars.map((StarItem st) => st.name.toLowerCase()).toSet();
     final List<StarItem> extra = <StarItem>[];
     for (final MapEntry<String, int> e in cat.actresses()) {
+      if (!isLikelyActressName(e.key, derived: true)) continue;
       if (!have.add(e.key.toLowerCase())) continue;
-      final List<JavItem> vids = cat.byActress(e.key, limit: 1);
+      // No photo: a video poster is not her photo (wrong person /
+      // cover art). The grid shows a letter placeholder instead.
       extra.add(StarItem(<String, dynamic>{
         'id': 'cat:${e.key}',
         'n': e.key,
         'c': 'jv',
-        'i': vids.isEmpty ? '' : vids.first.poster,
+        'i': '',
         'count': e.value,
       }));
     }
@@ -3889,6 +3983,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
       _shownKey = shownKey;
       final List<StarItem> list = _stars
           .where((StarItem st) =>
+              isLikelyActressName(st.name) &&
               (_cat == 'all' ||
                   st.cat == _cat ||
                   (_cat == 'saved' && actressSaved.has(st.name))) &&
@@ -4365,7 +4460,8 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
     final List<MapEntry<String, int>> list = cat
         .actresses()
         .where((MapEntry<String, int> e) =>
-            _q.isEmpty || e.key.toLowerCase().contains(_q))
+            isLikelyActressName(e.key, derived: true) &&
+            (_q.isEmpty || e.key.toLowerCase().contains(_q)))
         .toList();
     if (list.isEmpty) {
       return const Center(
@@ -4382,7 +4478,6 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
       itemCount: list.length,
       itemBuilder: (BuildContext context, int i) {
         final MapEntry<String, int> e = list[i];
-        final List<JavItem> vids = cat.byActress(e.key, limit: 1);
         return InkWell(
           onTap: () => pushOnce(
               context,
@@ -4393,15 +4488,9 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
               Expanded(
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(12),
-                  child: vids.isNotEmpty && vids.first.poster.isNotEmpty
-                      ? Image.network(vids.first.poster,
-                          fit: BoxFit.cover,
-                          width: double.infinity,
-                          cacheWidth: 300,
-                          errorBuilder: (BuildContext c, Object err,
-                                  StackTrace? st) =>
-                              const Center(child: Icon(Icons.person)))
-                      : const Center(child: Icon(Icons.person, size: 44)),
+                  // Letter placeholder: no real photo is known, and
+                  // a video poster would be the wrong photo.
+                  child: _letterPlaceholder(context, e.key),
                 ),
               ),
               const SizedBox(height: 4),
@@ -4420,20 +4509,24 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
 }
 
 Widget _starPhoto(StarItem st) {
-  Widget fallback() => st.photoFallback.isEmpty
-      ? const Center(child: Icon(Icons.person, size: 44))
-      : Image.network(st.photoFallback,
-          fit: BoxFit.cover,
-          width: double.infinity,
-          cacheWidth: 300,
-          errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
-              const Center(child: Icon(Icons.person, size: 44)));
-  if (st.photo.isEmpty) return fallback();
-  return Image.network(st.photo,
-      fit: BoxFit.cover,
-      width: double.infinity,
-      cacheWidth: 300,
-      errorBuilder: (BuildContext c, Object e, StackTrace? s) => fallback());
+  // Real photo or letter placeholder; broken/wrong images never show.
+  return Builder(builder: (BuildContext context) {
+    Widget fallback() => st.photoFallback.isEmpty
+        ? _letterPlaceholder(context, st.name)
+        : Image.network(st.photoFallback,
+            fit: BoxFit.cover,
+            width: double.infinity,
+            cacheWidth: 300,
+            errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
+                _letterPlaceholder(c, st.name));
+    if (st.photo.isEmpty) return fallback();
+    return Image.network(st.photo,
+        fit: BoxFit.cover,
+        width: double.infinity,
+        cacheWidth: 300,
+        errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
+            fallback());
+  });
 }
 
 class ActressProfileScreen extends StatefulWidget {
@@ -4542,7 +4635,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     final List<String> out = <String>[];
     final Set<String> seen = <String>{};
     void add(String u) {
-      if (u.startsWith('http') && seen.add(u)) out.add(u);
+      if (isRealPosterUrl(u) && seen.add(u)) out.add(u);
     }
 
     if (st != null) {
@@ -6934,7 +7027,14 @@ class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
       body: _busy
           ? const Center(child: CircularProgressIndicator())
           : _items.isEmpty
-              ? const Center(child: Text('No series found yet'))
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                        'No videos found for ${widget.name} yet',
+                        textAlign: TextAlign.center),
+                  ),
+                )
               : _grid(context, _items),
     );
   }
