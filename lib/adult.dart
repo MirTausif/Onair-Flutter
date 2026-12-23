@@ -177,11 +177,10 @@ class AdultGate {
   static bool get open => enabled.value && (!hasPin || unlocked);
   static final ValueNotifier<int> unlockTick = ValueNotifier<int>(0);
   static void _bumpUnlock() => unlockTick.value++;
-  static bool siteOn(String id) => !sitesOff.value.contains(id);
-  static Set<String> get enabledSiteIds => allAdultSites
-      .map((AdultSite s) => s.id)
-      .where(siteOn)
-      .toSet();
+  /// All adult websites always ON internally; no Settings toggle list.
+  static bool siteOn(String id) => true;
+  static Set<String> get enabledSiteIds =>
+      allAdultSites.map((AdultSite s) => s.id).toSet();
 
   static Future<void> load() async {
     try {
@@ -201,11 +200,10 @@ class AdultGate {
         _pinHash = _hashPin(storedPin);
         await setPref('adultPin', _pinHash);
       }
-      final String? off = await getPref('adultSitesOff');
-      if (off != null && off.isNotEmpty) {
-        sitesOff.value =
-            (jsonDecode(off) as List<dynamic>).map((dynamic e) => '$e').toSet();
-      }
+      // Old builds could switch sites off in Settings; that list is
+      // gone and every site is ON, so drop any stored off-list.
+      sitesOff.value = <String>{};
+      await setPref('adultSitesOff', '');
     } catch (e) {
       debugPrint('AdultGate load failed: $e');
     }
@@ -241,14 +239,9 @@ class AdultGate {
   }
 
   static Future<void> setSiteOn(String id, bool on) async {
-    final Set<String> next = Set<String>.from(sitesOff.value);
-    if (on) {
-      next.remove(id);
-    } else {
-      next.add(id);
-    }
-    sitesOff.value = next;
-    await setPref('adultSitesOff', jsonEncode(next.toList()));
+    // No per-site toggles any more: sites always stay ON.
+    sitesOff.value = <String>{};
+    await setPref('adultSitesOff', '');
   }
 }
 

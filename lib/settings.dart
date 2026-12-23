@@ -1,7 +1,7 @@
 import 'i18n.dart';
 import 'dart:convert';
 import 'adult.dart';
-import 'adult_fetch.dart' show allAdultSites, collectExport;
+import 'adult_fetch.dart' show collectExport;
 import 'epg.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -805,11 +805,10 @@ class _SettingsState extends State<SettingsScreen> {
     if (mounted) setState(() {});
   }
 
-  /// Compact Adult websites ON/OFF (was adult.dart
-  /// AdultSettingsSection: dense SwitchListTiles that still grew
-  /// tall from the subtitle + giant switch). One 46dp row per
-  /// site, tag inline, small switch, whole row tappable.
-  Widget _adultSitesSection() => Glass(
+  /// Adult PIN row only. Ruposh 2026-12-23: the adult website
+  /// ON/OFF toggle list must not show in Settings; every site
+  /// stays ON internally (AdultGate.siteOn is always true).
+  Widget _adultPinSection() => Glass(
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           InkWell(
@@ -843,46 +842,6 @@ class _SettingsState extends State<SettingsScreen> {
                 ]),
               ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
-            child: Text(tr('Adult websites ON/OFF'),
-                style: const TextStyle(
-                    fontSize: 14, fontWeight: FontWeight.w700)),
-          ),
-          ValueListenableBuilder<Set<String>>(
-            valueListenable: AdultGate.sitesOff,
-            builder: (_, off, __) => Column(children: [
-              for (final site in allAdultSites)
-                InkWell(
-                  onTap: () =>
-                      AdultGate.setSiteOn(site.id, off.contains(site.id)),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 46),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      child: Row(children: [
-                        Expanded(
-                          child: Text(site.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 14.5)),
-                        ),
-                        Text(site.tag.toUpperCase(),
-                            style: TextStyle(
-                                fontSize: 10.5,
-                                letterSpacing: .6,
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .onSurfaceVariant)),
-                        const SizedBox(width: 10),
-                        _smallSwitch(!off.contains(site.id),
-                            (v) => AdultGate.setSiteOn(site.id, v)),
-                      ]),
-                    ),
-                  ),
-                ),
-            ]),
           ),
         ]),
       );
@@ -1124,7 +1083,7 @@ class _SettingsState extends State<SettingsScreen> {
                         ]),
                       ),
                       const SizedBox(height: 10),
-                      _adultSitesSection(),
+                      _adultPinSection(),
                     ])
                   : const SizedBox(),
             ),
