@@ -185,6 +185,30 @@ Future<void> browse(String url,
   }
 }
 
+/// Opens [url] in the phone's external Chrome (Google Lens needs a
+/// real browser, not the in-app WebView). Native side tries Chrome
+/// first, then the default browser; returns false when neither can
+/// open it so the caller can say so honestly instead of a fake toast.
+Future<bool> openExternalChrome(String url) async {
+  if (url.length > 8192 || !_isWebUrl(url)) return false;
+  try {
+    return await _ch.invokeMethod<bool>('openChrome', {'value': url}) ??
+        false;
+  } on MissingPluginException {
+    // Older native build without openChrome: openLink is the same
+    // external ACTION_VIEW, just without the Chrome package pin.
+    try {
+      await _ch.invokeMethod('openLink', {'value': url});
+      return true;
+    } catch (_) {
+      return false;
+    }
+  } catch (e) {
+    debugPrint('openExternalChrome failed: $e');
+    return false;
+  }
+}
+
 /// Opens the native player; next/previous move through this list.
 /// [referer] is the page the chosen stream came from (referer-gated
 /// HLS/CDN checks need it on the stream host, which is usually a

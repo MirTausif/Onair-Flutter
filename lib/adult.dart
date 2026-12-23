@@ -9,10 +9,13 @@
 // Nothing adult renders while the 18+ gate is OFF.
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' show Random;
+import 'dart:io' show HttpClient, HttpClientRequest, HttpClientResponse;
+import 'dart:math' show Random, sqrt;
+import 'dart:ui' as ui;
 
-import 'dart:typed_data' show ByteData, Uint8List;
+import 'dart:typed_data' show ByteData, BytesBuilder, Uint8List;
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -418,6 +421,164 @@ final LocalMarks reelSaved = LocalMarks('reelSaved');
 final LocalMarks actressSaved = LocalMarks('actressSaved');
 final LocalMarks shortLiked = LocalMarks('shortLiked');
 final LocalMarks shortSaved = LocalMarks('shortSaved');
+/// Cum Vault pics (old VLT.p): photo urls hearted in the viewer.
+final LocalMarks vaultPics = LocalMarks('cumVaultPics');
+final LocalMarks vaultGalleries = LocalMarks('cumVaultGalleries');
+
+/// Cum Vault metadata (old VLT.p / VLT.g): a hearted pic/gallery is
+/// more than its URL — gallery title + page, source, thumb, photo
+/// count, index and save time persist in their own prefs, so the
+/// Vault shows real cards and reopens the gallery (not a raw URL in
+/// the browser). Legacy URL-only marks migrate in place.
+class VaultMeta {
+  VaultMeta._();
+  static final ValueNotifier<int> tick = ValueNotifier<int>(0);
+  static final Map<String, Map<String, dynamic>> pics =
+      <String, Map<String, dynamic>>{};
+  static final Map<String, Map<String, dynamic>> galleries =
+      <String, Map<String, dynamic>>{};
+  static Future<void>? _loading;
+  static Future<void> _chain = Future<void>.value();
+
+  static Future<void> load() {
+    return _loading ??= () async {
+      await vaultPics.load();
+      await vaultGalleries.load();
+      Future<Map<String, Map<String, dynamic>>> read(String key) async {
+        try {
+          final String? raw = await getPref(key);
+          if (raw == null || raw.isEmpty) {
+            return <String, Map<String, dynamic>>{};
+          }
+          final dynamic j = jsonDecode(raw);
+          if (j is! Map) return <String, Map<String, dynamic>>{};
+          return <String, Map<String, dynamic>>{
+            for (final MapEntry<dynamic, dynamic> e in j.entries)
+              if (e.value is Map)
+                '${e.key}': Map<String, dynamic>.from(
+                    e.value as Map<dynamic, dynamic>),
+          };
+        } catch (e) {
+          debugPrint('vault meta $key load failed: $e');
+          return <String, Map<String, dynamic>>{};
+        }
+      }
+
+      pics.addAll(await read('cumVaultPicsMeta'));
+      galleries.addAll(await read('cumVaultGalleriesMeta'));
+      bool migrated = false;
+      for (final String u in vaultPics.ids.value) {
+        if (!pics.containsKey(u)) {
+          pics[u] = <String, dynamic>{'k': u, 't': u, 'f': u, 'ts': 0};
+          migrated = true;
+        }
+      }
+      for (final String u in vaultGalleries.ids.value) {
+        if (!galleries.containsKey(u)) {
+          galleries[u] = <String, dynamic>{'u': u, 't': u, 'ts': 0};
+          migrated = true;
+        }
+      }
+      // Meta whose heart was removed elsewhere must not resurrect.
+      pics.removeWhere(
+          (String k, Map<String, dynamic> v) => !vaultPics.has(k));
+      galleries.removeWhere(
+          (String k, Map<String, dynamic> v) => !vaultGalleries.has(k));
+      if (migrated) await _persist();
+      tick.value++;
+    }();
+  }
+
+  static Future<void> _persist() async {
+    await setPref('cumVaultPicsMeta', jsonEncode(pics));
+    await setPref('cumVaultGalleriesMeta', jsonEncode(galleries));
+  }
+
+  static Future<bool> _toggle(
+      Future<bool> Function() body) {
+    final Future<bool> run = _chain.then((_) => body());
+    _chain = run.then((_) {}, onError: (Object e) {
+      debugPrint('vault toggle failed: $e');
+    });
+    return run;
+  }
+
+  /// Returns true when the pic is now saved.
+  static Future<bool> togglePic(String url,
+      {String title = '',
+      String gallery = '',
+      String source = '',
+      int index = 0}) {
+    return _toggle(() async {
+      await load();
+      if (vaultPics.has(url)) {
+        pics.remove(url);
+        await vaultPics.toggle(url);
+        await _persist();
+        tick.value++;
+        return false;
+      }
+      pics[url] = <String, dynamic>{
+        'k': url,
+        't': url,
+        'f': url,
+        'i': index,
+        'g': gallery,
+        'src': source,
+        'gt': title,
+        'ts': DateTime.now().millisecondsSinceEpoch,
+      };
+      await vaultPics.toggle(url);
+      await _persist();
+      tick.value++;
+      return true;
+    });
+  }
+
+  /// Returns true when the gallery is now saved.
+  static Future<bool> toggleGallery(String url,
+      {String title = '',
+      String source = '',
+      String thumb = '',
+      int count = 0}) {
+    return _toggle(() async {
+      await load();
+      if (vaultGalleries.has(url)) {
+        galleries.remove(url);
+        await vaultGalleries.toggle(url);
+        await _persist();
+        tick.value++;
+        return false;
+      }
+      galleries[url] = <String, dynamic>{
+        'u': url,
+        't': title.isEmpty ? url : title,
+        'src': source,
+        'i': thumb,
+        'n': count,
+        'ts': DateTime.now().millisecondsSinceEpoch,
+      };
+      await vaultGalleries.toggle(url);
+      await _persist();
+      tick.value++;
+      return true;
+    });
+  }
+
+  static List<Map<String, dynamic>> sortedPics() {
+    final List<Map<String, dynamic>> out = pics.values.toList()
+      ..sort((Map<String, dynamic> a, Map<String, dynamic> b) =>
+          ((b['ts'] as num?) ?? 0).compareTo((a['ts'] as num?) ?? 0));
+    return out;
+  }
+
+  static List<Map<String, dynamic>> sortedGalleries() {
+    final List<Map<String, dynamic>> out = galleries.values.toList()
+      ..sort((Map<String, dynamic> a, Map<String, dynamic> b) =>
+          ((b['ts'] as num?) ?? 0).compareTo((a['ts'] as num?) ?? 0));
+    return out;
+  }
+}
 
 /// Heart + bookmark pair bound to two [LocalMarks]; rebuilds on toggle.
 class MarkButtons extends StatelessWidget {
@@ -773,17 +934,26 @@ Widget _grid(BuildContext context, List<JavItem> items) {
 
 // ------------------------------------------------------------------- hub
 
-class AdultHubScreen extends StatefulWidget {
-  const AdultHubScreen({super.key});
+class JavHubScreen extends StatefulWidget {
+  const JavHubScreen({super.key, this.initialQuery = ''});
+
+  /// Show-search JAV scope hands its typed query here: the hub opens
+  /// already searching it (catalogue instantly + live sites), not
+  /// as a bare hub the user must retype into.
+  final String initialQuery;
   @override
-  State<AdultHubScreen> createState() => _AdultHubState();
+  State<JavHubScreen> createState() => _JavHubState();
 }
 
-class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
+class _JavHubState extends State<JavHubScreen> with _GateLoad {
   final TextEditingController _search = TextEditingController();
   String _chip = 'Latest';
   String _query = '';
+  // Busy from the first frame when a query arrives with the screen:
+  // "not found" must never flash before the search has even run.
   bool _liveBusy = false;
+  bool _liveDone = false;
+  bool _liveRunning = false;
   List<JavItem> _live = <JavItem>[];
   List<AdultSite> _verify = <AdultSite>[];
   Timer? _debounce;
@@ -806,10 +976,14 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
   @override
   void initState() {
     super.initState();
+    _query = widget.initialQuery.trim();
+    _search.text = _query;
+    _liveBusy = _query.isNotEmpty;
     gateLoad(() {
       JavCatalogue.instance.load().then((_) {
         if (mounted) setState(() {});
       });
+      if (_query.isNotEmpty) _runLive();
     });
   }
 
@@ -898,11 +1072,13 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
     // Submit before the debounce fires must search the typed text, not
     // the previous query still sitting in _query.
     final String q = _search.text.trim();
-    if (q.isEmpty || _liveBusy) return;
+    if (q.isEmpty || _liveRunning) return;
+    _liveRunning = true;
     _query = q;
     final int gen = ++_liveGen;
     setState(() {
       _liveBusy = true;
+      _liveDone = false;
       _live = <JavItem>[];
       _verify = <AdultSite>[];
     });
@@ -926,8 +1102,12 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
         });
       });
     } finally {
+      if (gen == _liveGen) _liveRunning = false;
       if (mounted && gen == _liveGen) {
-        setState(() => _liveBusy = false);
+        setState(() {
+          _liveBusy = false;
+          _liveDone = true;
+        });
       }
     }
   }
@@ -1008,31 +1188,63 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                     border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(14),
                         borderSide: BorderSide.none),
-                    suffixIcon: IconButton(
-                      tooltip: 'Live search 12 sites',
-                      icon: _liveBusy
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child:
-                                  CircularProgressIndicator(strokeWidth: 2))
-                          : const Icon(Icons.travel_explore),
-                      onPressed: _runLive,
+                    suffixIcon: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        if (_search.text.isNotEmpty)
+                          IconButton(
+                            tooltip: 'Clear',
+                            icon: const Icon(Icons.close),
+                            onPressed: () {
+                              _debounce?.cancel();
+                              _liveGen++;
+                              _liveRunning = false;
+                              _search.clear();
+                              setState(() {
+                                _query = '';
+                                _liveBusy = false;
+                                _liveDone = false;
+                                _live = <JavItem>[];
+                                _verify = <AdultSite>[];
+                                _verifyOpened.clear();
+                              });
+                            },
+                          ),
+                        IconButton(
+                          tooltip: 'Live search 12 sites',
+                          icon: _liveBusy
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                      strokeWidth: 2))
+                              : const Icon(Icons.travel_explore),
+                          onPressed: _runLive,
+                        ),
+                      ],
                     ),
                   ),
                   onChanged: (String v) {
+                    setState(() {}); // clear button visibility
                     _debounce?.cancel();
                     _debounce =
                         Timer(const Duration(milliseconds: 250), () {
                       if (mounted) {
                         _liveGen++;
-                        _liveBusy = false;
+                        _liveRunning = false;
                         setState(() {
                           _query = v.trim();
+                          // Catalogue search is instant, but the
+                          // live lane has not run for this text:
+                          // keep Checking until it finishes, never
+                          // flash not-found between keystrokes.
+                          _liveBusy = _query.isNotEmpty;
+                          _liveDone = false;
                           _live = <JavItem>[];
                           _verify = <AdultSite>[];
                           _verifyOpened.clear();
                         });
+                        if (_query.isNotEmpty) _runLive();
                       }
                     });
                   },
@@ -1051,7 +1263,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                     () => _push(const JavAiScreen())),
                 _navChip('Studios', Icons.business,
                     () => _push(const StudiosScreen())),
-                _navChip('Actresses', Icons.person,
+                _navChip('Stars', Icons.person,
                     () => _push(const ActressesScreen())),
                 _navChip('Shorts', Icons.swipe_vertical,
                     () => _push(const JavShortsScreen())),
@@ -1059,7 +1271,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                     () => _push(const JavAirScreen())),
                 _navChip('Western', Icons.public,
                     () => _push(const WesternScreen())),
-                _navChip('Exclusive', Icons.lock,
+                _navChip('Exclusive Sluts', Icons.lock,
                     () => _push(const ExclusiveScreen())),
                 _navChip('Wetreel', Icons.swipe_vertical,
                     () => _push(const WetreelScreen())),
@@ -1137,10 +1349,25 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
           Expanded(
             child: !cat.loaded && cat.error.isEmpty
                 ? const Center(child: CircularProgressIndicator())
-                // No spread copy of up to 300 items per build when
-                // there are no live results to append.
-                : _grid(context,
-                    _live.isEmpty ? items : <JavItem>[...items, ..._live]),
+                : _query.isNotEmpty && items.isEmpty && _live.isEmpty
+                    ? Center(
+                        child: _liveBusy || !_liveDone
+                            ? const Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  CircularProgressIndicator(),
+                                  SizedBox(height: 12),
+                                  Text('Checking…'),
+                                ],
+                              )
+                            : Text('"$_query" পাওয়া যায়নি'))
+                    // No spread copy of up to 300 items per build when
+                    // there are no live results to append.
+                    : _grid(
+                        context,
+                        _live.isEmpty
+                            ? items
+                            : <JavItem>[...items, ..._live]),
           ),
         ],
       ),
@@ -1156,6 +1383,1567 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
   }
 }
 
+// ------------------------------------------------------- Adult 18+ hub
+// Old hub (video v4 63s / v5 92s): back + "Adult 18+", 3-col tiles
+// Stars / Jerk Frames / Wetreel, Exclusive Sluts / JAV / Cum Vault,
+// then "Studios >" 2-row logo marquee (24 logo studios), then the
+// A-Z category rows (Amateur first) of wide cards, lazy per row.
+const List<String> _adultCategories = <String>[
+  'Amateur', 'Anal', 'Anime', 'Arab', 'Asian', 'BBC', 'BBW', 'BDSM',
+  'Beach', 'Big Ass', 'Big Tits', 'Blonde', 'Blowjob', 'Bondage',
+  'Brunette', 'Bukkake', 'Chubby', 'Cosplay', 'Creampie', 'Cumshot',
+  'Deepthroat', 'DP', 'Ebony', 'Facial', 'Fetish', 'Fisting',
+  'Gangbang', 'Gym', 'Handjob', 'Hardcore', 'Indian', 'Interracial',
+  'Japanese', 'Latina', 'Lesbian', 'Massage', 'Mature', 'MILF', 'Mom',
+  'Nurse', 'Office', 'Orgy', 'Outdoor', 'POV', 'Pregnant', 'Public',
+  'Rough', 'Solo', 'Squirt', 'Teacher', 'Threesome', 'Trans', 'Wife',
+];
+
+class AdultHubScreen extends StatefulWidget {
+  const AdultHubScreen({super.key});
+  @override
+  State<AdultHubScreen> createState() => _AdultHubState();
+}
+
+class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
+  @override
+  void initState() {
+    super.initState();
+    gateLoad(() {
+      JavCatalogue.instance.load().then((_) {
+        if (mounted) setState(() {});
+      });
+    });
+  }
+
+  void _push(Widget w) => pushOnce(
+      context, MaterialPageRoute<void>(builder: (_) => w));
+
+  Widget _tile(String label, IconData icon, Color a, Color b,
+      VoidCallback onTap) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(18),
+      child: Container(
+        decoration: BoxDecoration(
+          color: Theme.of(context).colorScheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+              color: Theme.of(context).colorScheme.outlineVariant),
+        ),
+        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: <Widget>[
+            Container(
+              width: 52,
+              height: 52,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: <Color>[a, b]),
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Icon(icon, color: Colors.white, size: 27),
+            ),
+            const SizedBox(height: 8),
+            Text(label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 13, fontWeight: FontWeight.w800)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _header(String label, VoidCallback onTap) {
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 16, 14, 8),
+        child: Row(
+          children: <Widget>[
+            Text(label,
+                style: const TextStyle(
+                    fontSize: 16, fontWeight: FontWeight.w800)),
+            const Icon(Icons.chevron_right, size: 18),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _gateGuard(() => _buildOpen(context));
+
+  Widget _buildOpen(BuildContext context) {
+    final JavCatalogue cat = JavCatalogue.instance;
+    // Old stSection: first 24 studios that have an exact logo.
+    final List<List<String>> logoStudios = <List<String>>[
+      for (final List<String> e in cat.studioList)
+        if (cat.studioLogos.containsKey(e[0])) e,
+    ].take(24).toList();
+    final List<List<String>> strip =
+        logoStudios.isNotEmpty ? logoStudios : cat.studioList.take(24).toList();
+    return Scaffold(
+      appBar: AppBar(title: const Text('Adult 18+')),
+      body: ListView.builder(
+        itemCount: 2 + _adultCategories.length,
+        itemBuilder: (BuildContext context, int i) {
+          if (i == 0) {
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+              child: GridView.count(
+                crossAxisCount: 3,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                crossAxisSpacing: 10,
+                mainAxisSpacing: 10,
+                childAspectRatio: 0.92,
+                children: <Widget>[
+                  _tile('Stars', Icons.star, const Color(0xFFFF4D6D),
+                      const Color(0xFF8A2BE2),
+                      () => _push(const ActressesScreen())),
+                  _tile('Jerk Frames', Icons.crop_free,
+                      const Color(0xFFFF8A3D), const Color(0xFFE8467F),
+                      () => _push(const JerkFramesScreen())),
+                  _tile('Wetreel', Icons.water_drop,
+                      const Color(0xFF2D9CDB), const Color(0xFF1450B4),
+                      () => _push(const WetreelScreen())),
+                  _tile('Exclusive Sluts', Icons.whatshot,
+                      const Color(0xFFFF2E88), const Color(0xFF7A0F4D),
+                      () => _push(const ExclusiveScreen())),
+                  _tile('JAV', Icons.waves, const Color(0xFFFF5A5A),
+                      const Color(0xFF8A1020),
+                      () => _push(const JavHubScreen())),
+                  _tile('Cum Vault', Icons.lock, const Color(0xFFFF3B5C),
+                      const Color(0xFF7A0F2E),
+                      () => _push(const CumVaultScreen())),
+                ],
+              ),
+            );
+          }
+          if (i == 1) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                _header('Studios', () => _push(const StudiosScreen())),
+                if (strip.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 14),
+                    child: Text('Studio logos loading…'),
+                  )
+                else
+                  for (int row = 0; row < 2; row++)
+                    SizedBox(
+                      height: 92,
+                      child: ListView.builder(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        itemCount: row == 0
+                            ? (strip.length > 12 ? 12 : strip.length)
+                            : (strip.length > 12 ? strip.length - 12 : 0),
+                        itemBuilder: (BuildContext context, int j) {
+                          final int idx = row * 12 + j;
+                          if (idx >= strip.length) {
+                            return const SizedBox.shrink();
+                          }
+                          final String name = strip[idx][0];
+                          return Padding(
+                            padding: const EdgeInsets.only(right: 10),
+                            child: InkWell(
+                              onTap: () =>
+                                  _push(_PlatformSearchScreen(name: name)),
+                              child: SizedBox(
+                                width: 84,
+                                child: Column(
+                                  children: <Widget>[
+                                    Expanded(
+                                        child: _StudioLogo(
+                                            name: name,
+                                            domain: strip[idx][1])),
+                                    const SizedBox(height: 3),
+                                    Text(name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(fontSize: 10)),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+              ],
+            );
+          }
+          final String name = _adultCategories[i - 2];
+          return _AdultCategoryRow(key: ValueKey<String>(name), name: name);
+        },
+      ),
+    );
+  }
+}
+
+/// One old hub category row: header tap opens the full category
+/// search; the wide-card strip loads when the row is first built
+/// (ListView builds near-viewport rows only, like the old IO lazy).
+class _AdultCategoryRow extends StatefulWidget {
+  const _AdultCategoryRow({super.key, required this.name});
+  final String name;
+  @override
+  State<_AdultCategoryRow> createState() => _AdultCategoryRowState();
+}
+
+class _AdultCategoryRowState extends State<_AdultCategoryRow> {
+  static int _inFlight = 0;
+  static final List<Completer<void>> _queue = <Completer<void>>[];
+
+  static Future<void> _acquire() async {
+    if (_inFlight < 3) {
+      _inFlight++;
+      return;
+    }
+    final Completer<void> c = Completer<void>();
+    _queue.add(c);
+    await c.future;
+  }
+
+  static void _release() {
+    if (_queue.isNotEmpty) {
+      _queue.removeAt(0).complete();
+    } else {
+      _inFlight--;
+    }
+  }
+  List<JavItem> _items = <JavItem>[];
+  bool _busy = true;
+  bool _started = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (AdultGate.open) {
+      _started = true;
+      _load();
+    }
+  }
+
+  Future<void> _load() async {
+    await _acquire();
+    try {
+      final List<JavItem> r = await westernSearch(
+          widget.name == 'Anime' ? 'hentai' : widget.name.toLowerCase(),
+          enabled: AdultGate.enabledSiteIds);
+      if (mounted) {
+        setState(() {
+          _items = r.take(24).toList();
+          _busy = false;
+        });
+      }
+    } catch (e) {
+      debugPrint('adult row ${widget.name} failed: $e');
+      if (mounted) setState(() => _busy = false);
+    } finally {
+      _release();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_started && AdultGate.open) {
+      _started = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        InkWell(
+          onTap: () => pushOnce(
+              context,
+              MaterialPageRoute<void>(
+                  builder: (_) => _AdultCategoryScreen(name: widget.name))),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 16, 14, 8),
+            child: Row(
+              children: <Widget>[
+                Text(widget.name,
+                    style: const TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.w800)),
+                const Icon(Icons.chevron_right, size: 18),
+              ],
+            ),
+          ),
+        ),
+        SizedBox(
+          height: 118,
+          child: _busy
+              ? ListView.builder(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  itemCount: 6,
+                  itemBuilder: (BuildContext c, int j) => Container(
+                    width: 190,
+                    margin: const EdgeInsets.only(right: 10),
+                    decoration: BoxDecoration(
+                      color: Theme.of(c)
+                          .colorScheme
+                          .surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                )
+              : _items.isEmpty
+                  ? const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 14),
+                      child: Text('No videos loaded — tap the title to search'),
+                    )
+                  : ListView.builder(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      itemCount: _items.length,
+                      itemBuilder: (BuildContext c, int j) {
+                        final JavItem it = _items[j];
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 10),
+                          child: InkWell(
+                            onTap: () => pushOnce(
+                                c,
+                                MaterialPageRoute<void>(
+                                    builder: (_) =>
+                                        JavDetailScreen(item: it))),
+                            child: SizedBox(
+                              width: 190,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Expanded(
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(12),
+                                      child: Stack(
+                                        fit: StackFit.expand,
+                                        children: <Widget>[
+                                          if (it.poster.isNotEmpty)
+                                            Image.network(it.poster,
+                                                fit: BoxFit.cover,
+                                                cacheWidth: 420,
+                                                errorBuilder: (BuildContext cc,
+                                                        Object e,
+                                                        StackTrace? st) =>
+                                                    const Center(
+                                                        child: Icon(
+                                                            Icons.movie))),
+                                          Positioned(
+                                            left: 6,
+                                            bottom: 5,
+                                            child: Text(it.siteName,
+                                                style: const TextStyle(
+                                                    color: Colors.white,
+                                                    fontSize: 10,
+                                                    fontWeight:
+                                                        FontWeight.w700,
+                                                    shadows: <Shadow>[
+                                                      Shadow(blurRadius: 4)
+                                                    ])),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(it.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 11)),
+                                ],
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Full category page behind a hub row header (old nfCatOpen web).
+class _AdultCategoryScreen extends StatefulWidget {
+  const _AdultCategoryScreen({required this.name});
+  final String name;
+  @override
+  State<_AdultCategoryScreen> createState() => _AdultCategoryState();
+}
+
+class _AdultCategoryState extends State<_AdultCategoryScreen>
+    with _GateLoad {
+  List<JavItem> _items = <JavItem>[];
+  bool _busy = true;
+
+  @override
+  void initState() {
+    super.initState();
+    gateLoad(_load);
+  }
+
+  Future<void> _load() async {
+    if (!AdultGate.open) return;
+    setState(() => _busy = true);
+    try {
+      final List<JavItem> r = await westernSearch(
+          widget.name == 'Anime' ? 'hentai' : widget.name.toLowerCase(),
+          enabled: AdultGate.enabledSiteIds);
+      if (mounted) setState(() => _items = r);
+    } catch (e) {
+      debugPrint('adult category ${widget.name} failed: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _gateGuard(() => _buildOpen(context));
+
+  Widget _buildOpen(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.name)),
+      body: _busy && _items.isEmpty
+          ? const Center(child: CircularProgressIndicator())
+          : _items.isEmpty
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      const Text('No videos found'),
+                      TextButton(
+                          onPressed: _load, child: const Text('Retry')),
+                    ],
+                  ),
+                )
+              : _grid(context, _items),
+    );
+  }
+}
+
+// ---------------------------------------------------------- Jerk Frames
+// Old PHX screen (v5 94-116s): search pill + filter icon, source
+// chips All / Western / JAV / Babepedia / Freeones / Mitaku /
+// EroPuru, tab chips per source (New/Popular, Latest/Models/Studios,
+// Latest/Hot/A-Z...), 2-col gallery cards (title overlaid bottom),
+// tap = gallery photos -> photo viewer. Data: the same public
+// gallery sites the old app parsed (pornpics/javpics/babepedia/
+// freeones/kiutaku/eropuru) via adultGet + generic anchor/img parse;
+// a source that returns nothing shows Retry + Open site, never fake
+// cards.
+class _GalleryCard {
+  const _GalleryCard(this.title, this.url, this.thumb, this.source,
+      {this.directory = false});
+  final String title;
+  final String url;
+  final String thumb;
+  final String source;
+  // Directory row (Stars/Tags/Channels/A-Z/...): tap searches this
+  // name inside the source instead of opening a gallery page.
+  final bool directory;
+}
+
+class JerkFramesScreen extends StatefulWidget {
+  const JerkFramesScreen({super.key});
+  @override
+  State<JerkFramesScreen> createState() => _JerkFramesState();
+}
+
+class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
+  String _src = 'All';
+  String _tab = 'New';
+  String _q = '';
+  bool _busy = true;
+  List<_GalleryCard> _cards = <_GalleryCard>[];
+  int _gen = 0;
+  int _page = 0;
+  bool _canMore = false;
+  // Per-source verify state: ok | empty | failed. A failed/blocked
+  // source surfaces Open site (Verify), never silently vanishes.
+  final Map<String, String> _srcState = <String, String>{};
+
+  // Old phxTabs, exact: Babepedia/Freeones have one tab only.
+  static const Map<String, List<String>> _tabs = <String, List<String>>{
+    'All': <String>['New', 'Popular'],
+    'Western': <String>['Popular', 'Stars', 'Tags', 'Channels', 'Creators'],
+    'JAV': <String>['Latest', 'Models', 'Studios'],
+    'Babepedia': <String>['New'],
+    'Freeones': <String>['Latest'],
+    'Mitaku': <String>['Latest', 'Hot', 'A-Z'],
+    'EroPuru': <String>[
+      'Latest', 'Actresses', 'Series', 'Tags', 'Makers', 'Directors',
+      'Genres', 'Days'
+    ],
+  };
+
+  static const Map<String, String> _bases = <String, String>{
+    'Western': 'https://www.pornpics.com',
+    'JAV': 'https://javpics.com',
+    'Babepedia': 'https://www.babepedia.com',
+    'Freeones': 'https://www.freeones.com',
+    'Mitaku': 'https://kiutaku.com',
+    'EroPuru': 'https://www.eropuru.com',
+  };
+
+  static const List<String> _javStudios = <String>[
+    'Heyzo', '1Pondo', 'Caribbeancom', 'CosPuri', 'Amateur',
+    'GirlsDelta', 'SpermMania', 'FellatioJapan', 'UraLesbian',
+    'TokyoFaceFuck', 'HandjobJapan', 'LegsJapan', 'Afterschool',
+    'Lollipopgirls', 'Cumbuffet',
+  ];
+
+  bool get _directoryTab =>
+      (_src == 'Western' && _tab != 'Popular') ||
+      (_src == 'JAV' && _tab == 'Studios') ||
+      (_src == 'Mitaku' && _tab == 'A-Z') ||
+      (_src == 'EroPuru' && _tab != 'Latest' && _tab != 'Days');
+
+  @override
+  void initState() {
+    super.initState();
+    gateLoad(_load);
+  }
+
+  String _slug(String q) => q
+      .trim()
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+
+  /// Old phxRoot URLs, page-aware. Search shapes are per-source
+  /// (Babepedia First_Last, JAV /porn/<slug>, Freeones ?s=, ...),
+  /// never one guessed slug for every site.
+  String _urlFor(String src, {int page = 0, bool reversed = false}) {
+    final String base = _bases[src] ?? '';
+    final String q = _q.trim();
+    if (q.isNotEmpty) {
+      final List<String> words =
+          q.split(RegExp(r'\s+')).where((String w) => w.isNotEmpty).toList();
+      final String name = reversed && words.length > 1
+          ? words.reversed.join(' ')
+          : q;
+      return switch (src) {
+        'Western' => page == 0
+            ? '$base/?q=${Uri.encodeQueryComponent(q)}'
+            : '$base/search/srch.php?q=${Uri.encodeQueryComponent(q)}'
+                '&lang=en&limit=20&offset=${page * 20}',
+        'JAV' => '$base/porn/${_slug(name)}${page > 0 ? '/${page + 1}' : ''}',
+        'Babepedia' =>
+          '$base/babe/${Uri.encodeComponent(name.split(RegExp(r'\s+')).map((String w) => w.isEmpty ? w : '${w[0].toUpperCase()}${w.substring(1).toLowerCase()}').join('_'))}/',
+        'Freeones' => '$base/?s=${Uri.encodeQueryComponent(q)}',
+        'Mitaku' =>
+          '$base/?search=${Uri.encodeQueryComponent(q)}${page > 0 ? '&start=${page * 20}' : ''}',
+        _ =>
+          '$base/search/?q=${Uri.encodeQueryComponent(q)}&p=${page + 1}',
+      };
+    }
+    final String tab = src == _src ? _tab : _tabs[src]!.first;
+    return switch (src) {
+      'Western' => switch (tab) {
+          'Stars' => '$base/pornstars/list/',
+          'Tags' => '$base/tags/',
+          'Channels' => '$base/channels/${page > 0 ? '${page + 1}/' : ''}',
+          'Creators' => '$base/creators/${page > 0 ? '${page + 1}/' : ''}',
+          _ => '$base/popular/?limit=20&offset=${page * 20}',
+        },
+      'JAV' => _src == 'All' && _tab == 'Popular'
+          ? '$base/porn/${page + 2}'
+          : '$base/porn${page > 0 ? '/${page + 1}' : ''}',
+      'Babepedia' => '$base/',
+      'Freeones' => '$base/photos/',
+      'Mitaku' => switch (tab) {
+          'Hot' => '$base/hot${page > 0 ? '?start=${page * 20}' : ''}',
+          'A-Z' => 'https://mitaku.net/a-z-cosplayers/',
+          _ => '$base/${page > 0 ? '?start=${page * 20}' : ''}',
+        },
+      _ => switch (tab) {
+          'Actresses' =>
+            '$base/zyoyu/mst/${<String>['a', 'k', 's', 't', 'n', 'h', 'm', 'y', 'r', 'w'][page.clamp(0, 9)]}',
+          'Series' => '$base/sirizu/index.html',
+          'Tags' => '$base/tag/index.html',
+          'Makers' => '$base/maker/index.html',
+          'Directors' => '$base/kantoku/index.html',
+          'Genres' => '$base/janru/index.html',
+          'Days' => '$base/ymd/index.html',
+          _ => '$base/okini/index.html${page > 0 ? '?p=${page + 1}' : ''}',
+        },
+    };
+  }
+
+  String _clean(String t) => t
+      .replaceAll('&amp;', '&')
+      .replaceAll('&#39;', "'")
+      .replaceAll('&apos;', "'")
+      .replaceAll('&quot;', '"')
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll(RegExp(r'<[^>]+>'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+
+  List<_GalleryCard> _parse(String html, String src, String base) {
+    // PornPics search paging answers JSON (old phxJson), not HTML.
+    final String trimmed = html.trim();
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        final dynamic j = jsonDecode(trimmed);
+        final List<dynamic> items = j is List
+            ? j
+            : j is Map
+                ? (j['items'] ?? j['data'] ?? j['galleries'] ?? <dynamic>[])
+                    as List<dynamic>
+                : <dynamic>[];
+        final List<_GalleryCard> out = <_GalleryCard>[];
+        final Set<String> seen = <String>{};
+        for (final dynamic e in items) {
+          if (e is! Map) continue;
+          String u = '${e['g_url'] ?? e['url'] ?? e['link'] ?? ''}';
+          if (u.startsWith('/')) u = '$base$u';
+          if (!u.startsWith('http') || !seen.add(u)) continue;
+          String thumb =
+              '${e['t_url_460'] ?? e['t_url'] ?? e['thumb'] ?? e['img'] ?? ''}';
+          if (thumb.startsWith('/')) thumb = '$base$thumb';
+          if (thumb.contains('1px')) thumb = '';
+          out.add(_GalleryCard(
+              _clean('${e['desc'] ?? e['title'] ?? e['alt'] ?? src}'),
+              u,
+              thumb,
+              src));
+          if (out.length >= 120) break;
+        }
+        if (out.isNotEmpty) return out;
+      } catch (e) {
+        debugPrint('jerk json parse failed: $e');
+      }
+    }
+    final List<_GalleryCard> out = <_GalleryCard>[];
+    final Set<String> seen = <String>{};
+    final bool directory = src == _src && _directoryTab && _q.trim().isEmpty;
+    final RegExp re = RegExp(
+        r'''<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]{0,900}?)</a>''',
+        caseSensitive: false);
+    for (final RegExpMatch m in re.allMatches(html)) {
+      if (out.length >= 120) break;
+      String href = _clean(m.group(1) ?? '');
+      final String inner = m.group(2) ?? '';
+      if (href.startsWith('//')) href = 'https:$href';
+      if (href.startsWith('/')) href = '$base$href';
+      final Uri? uri = Uri.tryParse(href);
+      if (uri == null || !href.startsWith('http')) continue;
+      // Same-site rows only: ads/social/nav links are not galleries.
+      final String host = uri.host.toLowerCase();
+      final String baseHost = Uri.parse(base).host.toLowerCase();
+      final bool sameSite = host == baseHost ||
+          host.endsWith('.${baseHost.replaceFirst('www.', '')}') ||
+          (src == 'Mitaku' && host.endsWith('mitaku.net'));
+      if (!sameSite) continue;
+      final String path = uri.path.toLowerCase();
+      if (path == '/' ||
+          RegExp(r'/(login|signup|register|contact|about|privacy|terms|dmca|2257)(/|$)')
+              .hasMatch(path)) {
+        continue;
+      }
+      final RegExpMatch? img = RegExp(
+              r'''(?:data-src|data-lazy-src|data-original|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)[^"']*)["']''',
+              caseSensitive: false)
+          .firstMatch(inner);
+      String thumb = img?.group(1) ?? '';
+      if (thumb.startsWith('//')) thumb = 'https:$thumb';
+      if (thumb.startsWith('/')) thumb = '$base$thumb';
+      if (thumb.contains('1px') ||
+          thumb.toLowerCase().contains('logo') ||
+          thumb.toLowerCase().contains('avatar') ||
+          thumb.toLowerCase().contains('icon')) {
+        thumb = '';
+      }
+      if (thumb.isEmpty && !directory) continue;
+      if (!seen.add(href)) continue;
+      String title = _clean(RegExp(r'''title=["']([^"']+)["']''')
+                  .firstMatch(m.group(0) ?? '')
+                  ?.group(1) ??
+              RegExp(r'''alt=["']([^"']+)["']''')
+                  .firstMatch(inner)
+                  ?.group(1) ??
+              inner);
+      // Mitaku video posts are not photo galleries (old rule: title
+      // "(Video)" or -800x445 cover — both signals).
+      if (src == 'Mitaku' &&
+          (RegExp(r'\(Video\)', caseSensitive: false).hasMatch(title) ||
+              thumb.contains('-800x445'))) {
+        continue;
+      }
+      if (title.isEmpty || title.length > 160) {
+        title = uri.pathSegments
+                .where((String e) => e.isNotEmpty)
+                .lastOrNull
+                ?.replaceAll(RegExp(r'[-_]+'), ' ')
+                .trim() ??
+            src;
+      }
+      out.add(_GalleryCard(title, href, thumb, src,
+          directory: directory));
+    }
+    return out;
+  }
+
+  /// Mitaku Worker fallback (old phxMkWorker): direct kiutaku empty/
+  /// blocked -> sport Worker /mk cards; A-Z names search kiutaku.
+  Future<List<_GalleryCard>> _mitakuWorker(int page) async {
+    try {
+      final String tab = _q.trim().isNotEmpty
+          ? 'new'
+          : _tab == 'Hot'
+              ? 'hot'
+              : _tab == 'A-Z'
+                  ? 'az'
+                  : 'new';
+      final String url = '$sportWorkerUrl/mk?tab=$tab'
+          '${_q.trim().isEmpty ? '' : '&q=${Uri.encodeQueryComponent(_q.trim())}'}'
+          '&page=$page';
+      final AdultFetchResult r = await adultGet(url, timeoutSec: 18);
+      if (!r.ok) return <_GalleryCard>[];
+      final dynamic j = jsonDecode(r.body);
+      if (j is! Map || j['ok'] != true) return <_GalleryCard>[];
+      if (tab == 'az' && j['models'] is List) {
+        return <_GalleryCard>[
+          for (final dynamic e in j['models'] as List<dynamic>)
+            if (e is Map && '${e['name'] ?? ''}'.isNotEmpty)
+              _GalleryCard('${e['name']}', '${e['u'] ?? ''}', '',
+                  'Mitaku',
+                  directory: true),
+        ];
+      }
+      if (j['creators'] is List) {
+        return <_GalleryCard>[
+          for (final dynamic e in j['creators'] as List<dynamic>)
+            if (e is Map && '${e['u'] ?? ''}'.startsWith('http'))
+              _GalleryCard('${e['t'] ?? 'Mitaku'}', '${e['u']}',
+                  '${e['i'] ?? ''}', 'Mitaku'),
+        ];
+      }
+    } catch (e) {
+      debugPrint('mitaku worker failed: $e');
+    }
+    return <_GalleryCard>[];
+  }
+
+  Future<List<_GalleryCard>> _loadSource(String src, int page) async {
+    if (src == 'JAV' && _src == 'JAV' && _tab == 'Studios' &&
+        _q.trim().isEmpty) {
+      _srcState[src] = 'ok';
+      return <_GalleryCard>[
+        for (final String name in _javStudios)
+          _GalleryCard(name, '${_bases[src]}/porn/$name', '', src,
+              directory: true),
+      ];
+    }
+    try {
+      AdultFetchResult r =
+          await adultGet(_urlFor(src, page: page), timeoutSec: 18);
+      List<_GalleryCard> cards =
+          r.ok ? _parse(r.body, src, _bases[src]!) : <_GalleryCard>[];
+      // Name-order fallback (old Babepedia/JAV reversed-name retry).
+      if (cards.isEmpty &&
+          _q.trim().split(RegExp(r'\s+')).length > 1 &&
+          (src == 'Babepedia' || src == 'JAV')) {
+        r = await adultGet(_urlFor(src, page: page, reversed: true),
+            timeoutSec: 18);
+        if (r.ok) cards = _parse(r.body, src, _bases[src]!);
+      }
+      if (cards.isEmpty && src == 'Mitaku') {
+        cards = await _mitakuWorker(page);
+      }
+      _srcState[src] =
+          cards.isNotEmpty ? 'ok' : (r.blocked || !r.ok ? 'failed' : 'empty');
+      return cards;
+    } catch (e) {
+      debugPrint('jerk frames $src failed: $e');
+      _srcState[src] = 'failed';
+      return <_GalleryCard>[];
+    }
+  }
+
+  Future<void> _load({bool more = false}) async {
+    if (!AdultGate.open) return;
+    final int gen = ++_gen;
+    final int page = more ? _page + 1 : 0;
+    setState(() => _busy = true);
+    final List<String> srcs = _src == 'All'
+        ? <String>['Western', 'JAV', 'Babepedia', 'Freeones', 'Mitaku', 'EroPuru']
+        : <String>[_src];
+    final List<List<_GalleryCard>> all = await Future.wait(
+        srcs.map((String src) => _loadSource(src, page)));
+    if (!mounted || gen != _gen) return;
+    final List<_GalleryCard> merged = <_GalleryCard>[];
+    final Set<String> seen = <String>{
+      if (more) ..._cards.map((_GalleryCard c) => c.url),
+    };
+    // Interleave sources like the old multi-feed.
+    for (int i = 0; merged.length < 240; i++) {
+      bool any = false;
+      for (final List<_GalleryCard> list in all) {
+        if (i < list.length && seen.add(list[i].url)) {
+          merged.add(list[i]);
+          any = true;
+        }
+      }
+      if (!any) break;
+    }
+    setState(() {
+      _cards = more ? <_GalleryCard>[..._cards, ...merged] : merged;
+      _page = page;
+      _canMore = merged.isNotEmpty &&
+          (!(_directoryTab) ||
+              (_src == 'EroPuru' && _tab == 'Actresses' && page < 9)) &&
+          !(_src == 'Babepedia' || _src == 'Freeones');
+      _busy = false;
+    });
+  }
+
+  Future<void> _openGallery(_GalleryCard card) async {
+    if (!AdultGate.open) return;
+    if (card.directory) {
+      // Directory row: search the name inside its own source.
+      setState(() {
+        _src = card.source;
+        _tab = _tabs[card.source]!.first;
+        _q = card.title;
+      });
+      _load();
+      return;
+    }
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(child: CircularProgressIndicator()),
+    );
+    List<String> photos = <String>[];
+    try {
+      final AdultFetchResult r = await adultGet(card.url, timeoutSec: 18);
+      if (r.ok) {
+        // Full-size hrefs first, then img srcs; dedupe by photo stem
+        // so a thumb and its full size do not both appear.
+        final Set<String> stems = <String>{};
+        final List<String> hrefs = <String>[];
+        final List<String> srcs = <String>[];
+        for (final RegExpMatch m in RegExp(
+                r'''(href|data-src|data-lazy-src|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
+                caseSensitive: false)
+            .allMatches(r.body)) {
+          String u = m.group(2) ?? '';
+          if (u.startsWith('//')) u = 'https:$u';
+          if (u.startsWith('/')) u = '${Uri.parse(card.url).origin}$u';
+          if (!u.startsWith('http')) continue;
+          (m.group(1) == 'href' ? hrefs : srcs).add(u);
+        }
+        for (final String u in <String>[...hrefs, ...srcs]) {
+          final String low = u.toLowerCase();
+          if (low.contains('1px') ||
+              low.contains('logo') ||
+              low.contains('avatar') ||
+              low.contains('icon') ||
+              low.contains('-800x445')) {
+            continue;
+          }
+          final String stem = low
+              .split('?')
+              .first
+              .replaceAll(
+                  RegExp(r'[-_](thumb|thumbnail|small|medium|large|\d+x\d+)(?=\.)'),
+                  '')
+              .replaceAll(RegExp(r'\.(jpg|jpeg|png|webp)$'), '');
+          if (stems.add(stem)) photos.add(u);
+          if (photos.length >= 300) break;
+        }
+      }
+    } catch (e) {
+      debugPrint('jerk gallery failed: $e');
+    }
+    if (!mounted) return;
+    Navigator.of(context).pop();
+    if (photos.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Gallery photos load হয়নি — site খুলছি (Verify)')));
+      await browse(card.url);
+      return;
+    }
+    pushOnce(
+        context,
+        MaterialPageRoute<void>(
+            builder: (_) => _GalleryScreen(
+                title: card.title,
+                photos: photos,
+                url: card.url,
+                source: card.source)));
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _gateGuard(() => _buildOpen(context));
+
+  Widget _buildOpen(BuildContext context) {
+    final List<String> tabs = _tabs[_src] ?? const <String>['Latest'];
+    final List<String> failed = _srcState.entries
+        .where((MapEntry<String, String> e) => e.value == 'failed')
+        .map((MapEntry<String, String> e) => e.key)
+        .toList();
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Jerk Frames'),
+        actions: <Widget>[
+          IconButton(
+            tooltip: 'Filter list',
+            icon: const Icon(Icons.tune),
+            onPressed: () => showModalBottomSheet<void>(
+              context: context,
+              builder: (BuildContext c) => SafeArea(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    const ListTile(title: Text('Source')),
+                    Wrap(
+                      spacing: 8,
+                      children: <Widget>[
+                        for (final String s in _tabs.keys)
+                          ChoiceChip(
+                            label: Text(s),
+                            selected: _src == s,
+                            onSelected: (_) {
+                              Navigator.of(c).pop();
+                              setState(() {
+                                _src = s;
+                                _tab = _tabs[s]!.first;
+                              });
+                              _load();
+                            },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+      body: Column(
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: TextField(
+              decoration: InputDecoration(
+                hintText: 'Search photos',
+                suffixIcon: IconButton(
+                    icon: const Icon(Icons.search), onPressed: _load),
+                border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(24)),
+                isDense: true,
+              ),
+              onChanged: (String v) => _q = v,
+              onSubmitted: (_) => _load(),
+            ),
+          ),
+          SizedBox(
+            height: 42 * fontGrow(context),
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              children: <Widget>[
+                for (final String s in _tabs.keys)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(s),
+                      selected: _src == s,
+                      onSelected: (_) {
+                        setState(() {
+                          _src = s;
+                          _tab = _tabs[s]!.first;
+                        });
+                        _load();
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          SizedBox(
+            height: 40 * fontGrow(context),
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              children: <Widget>[
+                for (final String t in tabs)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(t),
+                      selected: _tab == t,
+                      onSelected: (_) {
+                        setState(() => _tab = t);
+                        _load();
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (_busy) const LinearProgressIndicator(),
+          if (failed.isNotEmpty && !_busy)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+              child: Wrap(
+                spacing: 8,
+                children: <Widget>[
+                  for (final String s in failed)
+                    ActionChip(
+                      avatar: const Icon(Icons.verified_user, size: 16),
+                      label: Text('$s load হয়নি — Verify'),
+                      onPressed: () {
+                        if (AdultGate.open) browse(_urlFor(s));
+                      },
+                    ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: _cards.isEmpty && !_busy
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        const Text('Nothing found.'),
+                        TextButton(
+                            onPressed: _load, child: const Text('Retry')),
+                        if (_bases[_src] != null)
+                          TextButton(
+                              onPressed: () {
+                                if (AdultGate.open) browse(_urlFor(_src));
+                              },
+                              child: const Text('Open site (Verify)')),
+                      ],
+                    ),
+                  )
+                : GridView.builder(
+                    padding: const EdgeInsets.all(8),
+                    gridDelegate:
+                        SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: gridCols(context, target: 170),
+                      crossAxisSpacing: 8,
+                      mainAxisSpacing: 8,
+                      childAspectRatio: 0.78,
+                    ),
+                    itemCount: _cards.length,
+                    itemBuilder: (BuildContext c, int i) {
+                      final _GalleryCard card = _cards[i];
+                      return InkWell(
+                        onTap: () => _openGallery(card),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(12),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: <Widget>[
+                              Container(
+                                  color: Theme.of(c)
+                                      .colorScheme
+                                      .surfaceContainerHighest),
+                              if (card.thumb.isEmpty)
+                                const Center(
+                                    child: Icon(Icons.photo_library,
+                                        size: 40))
+                              else
+                                Image.network(card.thumb,
+                                    fit: BoxFit.cover,
+                                    cacheWidth: 420,
+                                    errorBuilder: (BuildContext cc, Object e,
+                                            StackTrace? st) =>
+                                        const Center(
+                                            child:
+                                                Icon(Icons.broken_image))),
+                              Positioned(
+                                left: 8,
+                                right: 8,
+                                bottom: 8,
+                                child: Text(
+                                    '${card.title}\n${card.source}',
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        shadows: <Shadow>[
+                                          Shadow(blurRadius: 6)
+                                        ])),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          if (_canMore && !_busy)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+              child: FilledButton.tonal(
+                onPressed: () => _load(more: true),
+                child: const Text('Load more'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Gallery page (old ph-gal): title + count + heart (Cum Vault),
+/// 3-col square grid, tap = photo viewer.
+class _GalleryScreen extends StatelessWidget {
+  const _GalleryScreen(
+      {required this.title,
+      required this.photos,
+      this.url = '',
+      this.source = ''});
+  final String title;
+  final List<String> photos;
+  final String url;
+  final String source;
+
+  @override
+  Widget build(BuildContext context) {
+    VaultMeta.load();
+    return _gateGuard(() => Scaffold(
+          appBar: AppBar(
+            title: Text(title,
+                maxLines: 1, overflow: TextOverflow.ellipsis),
+            actions: <Widget>[
+              Center(child: Text('${photos.length} photos')),
+              if (url.isNotEmpty)
+                ListenableBuilder(
+                  listenable: vaultGalleries.ids,
+                  builder: (BuildContext c, Widget? child) => IconButton(
+                    tooltip: 'Cum Vault',
+                    icon: Icon(vaultGalleries.has(url)
+                        ? Icons.favorite
+                        : Icons.favorite_border,
+                        color: vaultGalleries.has(url)
+                            ? Colors.redAccent
+                            : null),
+                    onPressed: () async {
+                      final bool saved = await VaultMeta.toggleGallery(url,
+                          title: title,
+                          source: source,
+                          thumb: photos.isEmpty ? '' : photos.first,
+                          count: photos.length);
+                      if (c.mounted) {
+                        ScaffoldMessenger.of(c).showSnackBar(SnackBar(
+                            content: Text(saved
+                                ? 'Saved to Cum Vault'
+                                : 'Removed from Cum Vault')));
+                      }
+                    },
+                  ),
+                ),
+            ],
+          ),
+          body: GridView.builder(
+            padding: const EdgeInsets.all(6),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: gridCols(context, target: 115),
+              crossAxisSpacing: 6,
+              mainAxisSpacing: 6,
+            ),
+            itemCount: photos.length,
+            itemBuilder: (BuildContext c, int i) => InkWell(
+              onTap: () => pushOnce(
+                  c,
+                  MaterialPageRoute<void>(
+                      builder: (_) => _PhotoViewer(
+                          photos: photos,
+                          start: i,
+                          title: title,
+                          galleryUrl: url,
+                          source: source))),
+              child: Image.network(photos[i],
+                  fit: BoxFit.cover,
+                  cacheWidth: 360,
+                  errorBuilder: (BuildContext cc, Object e,
+                          StackTrace? st) =>
+                      const Icon(Icons.broken_image)),
+            ),
+          ),
+        ));
+  }
+}
+
+// ------------------------------------------------------------ Cum Vault
+// Old VLT: Galleries / Reels / Pics saved by hearts, each with real
+// metadata (title, source, thumb, count, save time). Pics reopen in
+// the viewer with their gallery context; Galleries reopen the
+// gallery itself (photos re-fetched), never a raw URL in a browser.
+class CumVaultScreen extends StatefulWidget {
+  const CumVaultScreen({super.key});
+  @override
+  State<CumVaultScreen> createState() => _CumVaultState();
+}
+
+class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
+  String _tab = 'Photos';
+  List<Map<String, dynamic>> _reels = <Map<String, dynamic>>[];
+
+  @override
+  void initState() {
+    super.initState();
+    VaultMeta.load();
+    gateLoad(() {
+      getPref('reelSavedMeta').then((String? raw) {
+        if (!mounted || raw == null || raw.isEmpty) return;
+        try {
+          final dynamic j = jsonDecode(raw);
+          final List<dynamic> list =
+              j is List ? j : (j is Map ? j.values.toList() : <dynamic>[]);
+          setState(() {
+            _reels = list
+                .whereType<Map<dynamic, dynamic>>()
+                .map((Map<dynamic, dynamic> e) =>
+                    Map<String, dynamic>.from(e))
+                .toList();
+          });
+        } catch (e) {
+          debugPrint('cum vault reels failed: $e');
+        }
+      });
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _gateGuard(() => _buildOpen(context));
+
+  Widget _buildOpen(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Cum Vault')),
+      body: Column(
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.all(10),
+            child: ListenableBuilder(
+              listenable: VaultMeta.tick,
+              builder: (BuildContext c, Widget? child) => Row(
+                children: <Widget>[
+                  for (final (String, int) t in <(String, int)>[
+                    ('Photos', VaultMeta.galleries.length),
+                    ('Pictures', VaultMeta.pics.length),
+                    ('Reels', _reels.length),
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        label: Text('${t.$1} (${t.$2})'),
+                        selected: _tab == t.$1,
+                        onSelected: (_) => setState(() => _tab = t.$1),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          Expanded(child: _body()),
+        ],
+      ),
+    );
+  }
+
+  Widget _empty(String msg) => Center(child: Text(msg));
+
+  Widget _card(BuildContext c,
+      {required String thumb,
+      required String title,
+      required String sub,
+      required VoidCallback onTap,
+      required VoidCallback onRemove}) {
+    return InkWell(
+      onTap: onTap,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            Container(
+                color: Theme.of(c).colorScheme.surfaceContainerHighest),
+            if (thumb.startsWith('http'))
+              Image.network(thumb,
+                  fit: BoxFit.cover,
+                  cacheWidth: 420,
+                  errorBuilder: (BuildContext cc, Object e,
+                          StackTrace? st) =>
+                      const Center(child: Icon(Icons.broken_image)))
+            else
+              const Center(child: Icon(Icons.photo_library, size: 40)),
+            Positioned(
+              right: 2,
+              top: 2,
+              child: IconButton(
+                tooltip: 'Remove',
+                icon: const Icon(Icons.close,
+                    color: Colors.white,
+                    shadows: <Shadow>[Shadow(blurRadius: 6)]),
+                onPressed: onRemove,
+              ),
+            ),
+            Positioned(
+              left: 8,
+              right: 8,
+              bottom: 8,
+              child: Text(sub.isEmpty ? title : '$title\n$sub',
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      shadows: <Shadow>[Shadow(blurRadius: 6)])),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openVaultGallery(Map<String, dynamic> g) async {
+    if (!AdultGate.open) return;
+    final String url = '${g['u'] ?? ''}';
+    final String title = '${g['t'] ?? ''}';
+    final String source = '${g['src'] ?? ''}';
+    if (!url.startsWith('http')) return;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(child: CircularProgressIndicator()),
+    );
+    List<String> photos = <String>[];
+    try {
+      final AdultFetchResult r = await adultGet(url, timeoutSec: 18);
+      if (r.ok) {
+        final Set<String> seen = <String>{};
+        for (final RegExpMatch m in RegExp(
+                r'''(?:href|data-src|data-lazy-src|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
+                caseSensitive: false)
+            .allMatches(r.body)) {
+          String u = m.group(1) ?? '';
+          if (u.startsWith('//')) u = 'https:$u';
+          if (u.startsWith('/')) u = '${Uri.parse(url).origin}$u';
+          final String low = u.toLowerCase();
+          if (u.startsWith('http') &&
+              !low.contains('1px') &&
+              !low.contains('logo') &&
+              !low.contains('avatar') &&
+              seen.add(u)) {
+            photos.add(u);
+          }
+          if (photos.length >= 300) break;
+        }
+      }
+    } catch (e) {
+      debugPrint('vault gallery failed: $e');
+    }
+    if (!mounted) return;
+    Navigator.of(context).pop();
+    if (photos.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Gallery photos load হয়নি — site খুলছি (Verify)')));
+      await browse(url);
+      return;
+    }
+    pushOnce(
+        context,
+        MaterialPageRoute<void>(
+            builder: (_) => _GalleryScreen(
+                title: title, photos: photos, url: url, source: source)));
+  }
+
+  Future<void> _removeReel(Map<String, dynamic> r) async {
+    final String page = '${r['pageUrl'] ?? r['url'] ?? r['page'] ?? ''}';
+    await reelSaved.load();
+    if (page.isNotEmpty && reelSaved.has(page)) {
+      await reelSaved.toggle(page);
+    }
+    setState(() {
+      _reels = _reels
+          .where((Map<String, dynamic> e) =>
+              '${e['pageUrl'] ?? e['url'] ?? e['page'] ?? ''}' != page)
+          .toList();
+    });
+    await setPref('reelSavedMeta', jsonEncode(_reels));
+  }
+
+  Widget _body() {
+    if (_tab == 'Pictures') {
+      return ListenableBuilder(
+        listenable: Listenable.merge(
+            <Listenable>[vaultPics.ids, VaultMeta.tick]),
+        builder: (BuildContext c, Widget? child) {
+          final List<Map<String, dynamic>> pics = VaultMeta.sortedPics();
+          if (pics.isEmpty) {
+            return _empty('No pictures yet — photo viewer-এ heart চাপুন');
+          }
+          final List<String> urls = <String>[
+            for (final Map<String, dynamic> e in pics) '${e['k'] ?? ''}',
+          ];
+          return GridView.builder(
+            padding: const EdgeInsets.all(8),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: gridCols(c, target: 150),
+              crossAxisSpacing: 8,
+              mainAxisSpacing: 8,
+              childAspectRatio: 0.78,
+            ),
+            itemCount: pics.length,
+            itemBuilder: (BuildContext cc, int i) {
+              final Map<String, dynamic> e = pics[i];
+              final String gt = '${e['gt'] ?? ''}';
+              final String src = '${e['src'] ?? ''}';
+              return _card(cc,
+                  thumb: '${e['t'] ?? e['k'] ?? ''}',
+                  title: gt.isEmpty ? 'Photo' : gt,
+                  sub: src,
+                  onTap: () => pushOnce(
+                      cc,
+                      MaterialPageRoute<void>(
+                          builder: (_) => _PhotoViewer(
+                              photos: urls,
+                              start: i,
+                              title: gt,
+                              galleryUrl: '${e['g'] ?? ''}',
+                              source: src))),
+                  onRemove: () => VaultMeta.togglePic(urls[i]));
+            },
+          );
+        },
+      );
+    }
+    if (_tab == 'Photos') {
+      return ListenableBuilder(
+        listenable: Listenable.merge(
+            <Listenable>[vaultGalleries.ids, VaultMeta.tick]),
+        builder: (BuildContext c, Widget? child) {
+          final List<Map<String, dynamic>> gals =
+              VaultMeta.sortedGalleries();
+          if (gals.isEmpty) {
+            return _empty('No photos yet — gallery-তে heart চাপুন');
+          }
+          return GridView.builder(
+            padding: const EdgeInsets.all(8),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: gridCols(c, target: 150),
+              crossAxisSpacing: 8,
+              mainAxisSpacing: 8,
+              childAspectRatio: 0.78,
+            ),
+            itemCount: gals.length,
+            itemBuilder: (BuildContext cc, int i) {
+              final Map<String, dynamic> g = gals[i];
+              final int n = (g['n'] as num?)?.toInt() ?? 0;
+              final String src = '${g['src'] ?? ''}';
+              return _card(cc,
+                  thumb: '${g['i'] ?? ''}',
+                  title: '${g['t'] ?? ''}',
+                  sub: <String>[
+                    if (n > 0) '$n photos',
+                    if (src.isNotEmpty) src,
+                  ].join(' · '),
+                  onTap: () => _openVaultGallery(g),
+                  onRemove: () =>
+                      VaultMeta.toggleGallery('${g['u'] ?? ''}'));
+            },
+          );
+        },
+      );
+    }
+    if (_reels.isEmpty) {
+      return _empty('No saved reels yet — Wetreel-এ bookmark চাপুন');
+    }
+    return GridView.builder(
+      padding: const EdgeInsets.all(8),
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: gridCols(context, target: 130),
+        crossAxisSpacing: 8,
+        mainAxisSpacing: 8,
+        childAspectRatio: 0.62,
+      ),
+      itemCount: _reels.length,
+      itemBuilder: (BuildContext c, int i) {
+        final Map<String, dynamic> r = _reels[i];
+        final String poster = '${r['poster'] ?? r['thumb'] ?? ''}';
+        final String page = '${r['pageUrl'] ?? r['url'] ?? r['page'] ?? ''}';
+        return InkWell(
+          onTap: () {
+            if (AdultGate.open && page.startsWith('http')) browse(page);
+          },
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Expanded(
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: poster.isEmpty
+                          ? const Center(child: Icon(Icons.movie))
+                          : Image.network(poster,
+                              fit: BoxFit.cover,
+                              width: double.infinity,
+                              cacheWidth: 360,
+                              errorBuilder: (BuildContext cc, Object e,
+                                      StackTrace? st) =>
+                                  const Center(child: Icon(Icons.movie))),
+                    ),
+                    Positioned(
+                      right: 2,
+                      top: 2,
+                      child: IconButton(
+                        tooltip: 'Remove',
+                        icon: const Icon(Icons.close,
+                            color: Colors.white,
+                            shadows: <Shadow>[Shadow(blurRadius: 6)]),
+                        onPressed: () => _removeReel(r),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Text('${r['title'] ?? r['creator'] ?? ''}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11)),
+              if ('${r['creator'] ?? ''}'.isNotEmpty)
+                Text('${r['creator']}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 11)),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+
 // ---------------------------------------------------------------- detail
 
 class JavDetailScreen extends StatefulWidget {
@@ -1169,7 +2957,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   List<JavSource> _sources = <JavSource>[];
   List<AdultServer> _servers = <AdultServer>[];
   List<AdultSite> _verify = <AdultSite>[];
-  bool _busy = false;
+  // Busy from frame one: resolve starts in gateLoad, and the old
+  // false flashed "No server extracted yet" before it even ran.
+  bool _busy = true;
   bool _resolveAgain = false;
   Future<void>? _resolveFuture;
   final Set<String> _verifyOpened = <String>{};
@@ -1256,6 +3046,69 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       _resolveAgain = false;
       await _resolveAll();
     }
+  }
+
+  /// Actress / studio / tags from evidence only: actress = the
+  /// catalogue title tail, studio = code prefix, tags = genre words
+  /// actually present in the title (never invented). Every chip is
+  /// a real search/profile, no dead controls.
+  List<Widget> _metaChips(BuildContext context, JavItem item) {
+    final String actress = actressOfTitle(item.title);
+    final String studio = item.code.contains('-') ? item.prefix : '';
+    const List<String> genreWords = <String>[
+      'Uncensored', 'Creampie', 'Blowjob', 'Big Tits', 'Schoolgirl',
+      'Uniform', 'Cosplay', 'Nurse', 'Teacher', 'Office', 'Married',
+      'Milf', 'Mature', 'Squirting', 'Facial', 'Bukkake', 'Threesome',
+      'Lesbian', 'Massage', 'Outdoor', 'Public', 'Bondage', 'Anal',
+      'Deepthroat', 'Handjob', 'Footjob', 'Titjob', 'Cowgirl',
+      'Doggy', 'POV', 'VR', '4K', 'Decensored', 'Leaked',
+    ];
+    final String low = item.title.toLowerCase();
+    final List<String> tags = <String>[
+      for (final String g in genreWords)
+        if (low.contains(g.toLowerCase())) g,
+    ].take(8).toList();
+    if (actress.isEmpty && studio.isEmpty && tags.isEmpty) {
+      return const <Widget>[];
+    }
+    void push(Widget w) =>
+        pushOnce(context, MaterialPageRoute<void>(builder: (_) => w));
+    return <Widget>[
+      const SizedBox(height: 10),
+      if (actress.isNotEmpty || studio.isNotEmpty)
+        Wrap(spacing: 8, runSpacing: 8, children: <Widget>[
+          if (actress.isNotEmpty)
+            ActionChip(
+              avatar: const Icon(Icons.person, size: 16),
+              label: Text(actress),
+              onPressed: () => push(ActressProfileScreen(name: actress)),
+            ),
+          if (studio.isNotEmpty)
+            ActionChip(
+              avatar: const Icon(Icons.business, size: 16),
+              label: Text(studio),
+              onPressed: () => push(StudioVideosScreen(prefix: studio)),
+            ),
+          if (item.durationSec > 0)
+            Chip(
+              avatar: const Icon(Icons.timer_outlined, size: 16),
+              label: Text('${item.durationSec ~/ 60} min'),
+            ),
+        ]),
+      if (tags.isNotEmpty) ...<Widget>[
+        const SizedBox(height: 10),
+        const Text('Tags',
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 6),
+        Wrap(spacing: 8, runSpacing: 8, children: <Widget>[
+          for (final String t in tags)
+            ActionChip(
+              label: Text(t),
+              onPressed: () => push(JavHubScreen(initialQuery: t)),
+            ),
+        ]),
+      ],
+    ];
   }
 
   Future<void> _playServer(AdultServer server) async {
@@ -1356,6 +3209,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             ],
           ),
           Text(item.title),
+          ..._metaChips(context, item),
           const SizedBox(height: 12),
           Row(
             children: <Widget>[
@@ -1427,6 +3281,14 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           const SizedBox(height: 16),
           const Text('Source',
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+          if (_servers.isEmpty && _busy)
+            const ListTile(
+              leading: SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2)),
+              title: Text('Checking servers…'),
+            ),
           if (_servers.isEmpty && !_busy)
             const ListTile(title: Text('No server extracted yet')),
           ..._servers.map((AdultServer s) {
@@ -1466,7 +3328,9 @@ class StudiosScreen extends StatefulWidget {
 }
 
 class _StudiosState extends State<StudiosScreen> with _GateLoad {
+  final TextEditingController _box = TextEditingController();
   String _q = '';
+  bool _searched = false;
   List<List<String>>? _studiosCache;
   String _studiosKey = '';
   List<JavItem> _western = <JavItem>[];
@@ -1487,18 +3351,30 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
     final String q = _q.trim();
     if (q.isEmpty || !AdultGate.open) return;
     final int gen = ++_searchGen;
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _searched = false;
+    });
     try {
       // Rule: adult-tag sites only, FullPorn > xMovies > others, no JAV.
       final List<JavItem> r =
           await studioSearch(q, enabled: AdultGate.enabledSiteIds);
       if (!mounted || gen != _searchGen) return;
-      setState(() => _western = r);
+      setState(() {
+        _western = r;
+        _searched = true;
+      });
     } catch (e) {
       debugPrint('studio search failed: $e');
     } finally {
       if (mounted && gen == _searchGen) setState(() => _busy = false);
     }
+  }
+
+  @override
+  void dispose() {
+    _box.dispose();
+    super.dispose();
   }
 
   @override
@@ -1528,18 +3404,39 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
           Padding(
             padding: const EdgeInsets.all(12),
             child: TextField(
+              controller: _box,
               decoration: InputDecoration(
                 hintText: 'Studio search (FullPorn, xMovies…)',
                 prefixIcon: const Icon(Icons.search),
-                suffixIcon: IconButton(
-                    icon: const Icon(Icons.travel_explore),
-                    onPressed: _studioSearch),
+                suffixIcon: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      if (_q.isNotEmpty)
+                        IconButton(
+                          tooltip: 'Clear',
+                          icon: const Icon(Icons.close),
+                          onPressed: () {
+                            _box.clear();
+                            setState(() {
+                              _q = '';
+                              _searchGen++;
+                              _busy = false;
+                              _searched = false;
+                              _western = <JavItem>[];
+                            });
+                          },
+                        ),
+                      IconButton(
+                          icon: const Icon(Icons.travel_explore),
+                          onPressed: _studioSearch),
+                    ]),
                 border: const OutlineInputBorder(),
               ),
               onChanged: (String v) => setState(() {
                 _q = v;
                 _searchGen++;
                 _busy = false;
+                _searched = false;
                 _western = <JavItem>[];
               }),
               onSubmitted: (_) => _studioSearch(),
@@ -1548,9 +3445,24 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
           if (_busy) const LinearProgressIndicator(),
           if (_western.isNotEmpty)
             Expanded(child: _grid(context, _western))
-          else if (studios.isEmpty)
+          else if (_busy)
             const Expanded(
-                child: Center(child: Text('Studio logos loading…')))
+                child: Center(
+                    child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                      CircularProgressIndicator(),
+                      SizedBox(height: 12),
+                      Text('Checking…'),
+                    ])))
+          else if (studios.isEmpty)
+            Expanded(
+                child: Center(
+                    child: Text(!cat.loaded && _q.trim().isEmpty
+                        ? 'Studio logos loading…'
+                        : _searched || _q.trim().isNotEmpty
+                            ? '"${_q.trim()}" studio পাওয়া যায়নি'
+                            : 'Studio logos loading…')))
           else
             Expanded(
               child: GridView.builder(
@@ -1713,6 +3625,8 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
   bool _busy = true;
   String _cat = 'all'; // all | ws | we | jv | saved (old STAR_CATS + saved)
   String _q = '';
+  String _sort = 'pop'; // pop | new | az | za (old STX.sort)
+  final Map<String, String> _filters = <String, String>{};
   bool _mergeDone = false;
   List<StarItem>? _shownCache;
   String _shownKey = '';
@@ -1784,35 +3698,91 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
     // Cached: filtering + lowercasing every star name ran per build
     // (each keystroke, each save-mark toggle).
     final String shownKey =
-        '${identityHashCode(_stars)}|${_stars.length}|$_cat|$_q|'
+        '${identityHashCode(_stars)}|${_stars.length}|$_cat|$_q|$_sort|'
+        '${_filters.entries.map((MapEntry<String, String> e) => '${e.key}=${e.value}').join(',')}|'
         '${identityHashCode(actressSaved.ids.value)}';
     if (_shownKey != shownKey || _shownCache == null) {
       _shownKey = shownKey;
-      _shownCache = _stars
+      final List<StarItem> list = _stars
           .where((StarItem st) =>
               (_cat == 'all' ||
                   st.cat == _cat ||
                   (_cat == 'saved' && actressSaved.has(st.name))) &&
-              (_q.isEmpty || st.name.toLowerCase().contains(_q)))
+              (_q.isEmpty ||
+                  st.name.toLowerCase().contains(_q) ||
+                  st.aliases
+                      .any((String a) => a.toLowerCase().contains(_q))) &&
+              _filters.entries.every((MapEntry<String, String> e) =>
+                  _starField(st, e.key) == e.value))
           .toList();
+      switch (_sort) {
+        case 'az':
+          list.sort((StarItem a, StarItem b) =>
+              a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+        case 'za':
+          list.sort((StarItem a, StarItem b) =>
+              b.name.toLowerCase().compareTo(a.name.toLowerCase()));
+        case 'new':
+          // Worker order is newest-last in the old feed; reversed.
+          final List<StarItem> rev = list.reversed.toList();
+          list
+            ..clear()
+            ..addAll(rev);
+        default: // pop: old POP = sources, then videos, then name
+          list.sort((StarItem a, StarItem b) {
+            final int sa = a.raw['s'] is List ? (a.raw['s'] as List).length : 0;
+            final int sb = b.raw['s'] is List ? (b.raw['s'] as List).length : 0;
+            if (sb != sa) return sb - sa;
+            final num va = num.tryParse('${a.raw['v'] ?? 0}') ?? 0;
+            final num vb = num.tryParse('${b.raw['v'] ?? 0}') ?? 0;
+            if (vb != va) return vb.compareTo(va);
+            return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+          });
+      }
+      _shownCache = list;
     }
     final List<StarItem> shown = _shownCache!;
     return Scaffold(
-      appBar: AppBar(
-          title: Text(
-              'Actresses${_stars.isEmpty ? '' : ' (${shown.length})'}')),
+      appBar: AppBar(title: const Text('Stars')),
       body: Column(
         children: <Widget>[
           Padding(
-            padding: const EdgeInsets.all(12),
-            child: TextField(
-              decoration: const InputDecoration(
-                hintText: 'Search stars…',
-                prefixIcon: Icon(Icons.search),
-                border: OutlineInputBorder(),
-              ),
-              onChanged: (String v) =>
-                  setState(() => _q = v.trim().toLowerCase()),
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: TextField(
+                    decoration: InputDecoration(
+                      hintText: 'Search stars',
+                      border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(24)),
+                      isDense: true,
+                    ),
+                    onChanged: (String v) =>
+                        setState(() => _q = v.trim().toLowerCase()),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Stack(
+                  children: <Widget>[
+                    IconButton(
+                      tooltip: 'Filters',
+                      icon: const Icon(Icons.tune),
+                      onPressed: _openFilters,
+                    ),
+                    if (_filters.isNotEmpty)
+                      Positioned(
+                        right: 2,
+                        top: 2,
+                        child: CircleAvatar(
+                          radius: 9,
+                          child: Text('${_filters.length}',
+                              style: const TextStyle(fontSize: 10)),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
             ),
           ),
           SizedBox(
@@ -1838,6 +3808,14 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
               }).toList(),
             ),
           ),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 2, 14, 4),
+              child: Text('${shown.length} Stars',
+                  style: const TextStyle(fontSize: 11)),
+            ),
+          ),
           if (_busy) const LinearProgressIndicator(),
           Expanded(
             child: shown.isNotEmpty
@@ -1848,7 +3826,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                       crossAxisCount: gridCols(context, target: 115),
                       crossAxisSpacing: 10,
                       mainAxisSpacing: 10,
-                      childAspectRatio: 0.72,
+                      childAspectRatio: 0.82,
                     ),
                     itemCount: shown.length,
                     itemBuilder: (BuildContext context, int i) {
@@ -1862,31 +3840,19 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                         child: Column(
                           children: <Widget>[
                             Expanded(
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(12),
-                                child: _starPhoto(st),
+                              child: AspectRatio(
+                                aspectRatio: 1,
+                                child: ClipOval(child: _starPhoto(st)),
                               ),
                             ),
-                            const SizedBox(height: 4),
+                            const SizedBox(height: 5),
                             Text(st.name,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
+                                textAlign: TextAlign.center,
                                 style: const TextStyle(
-                                    fontWeight: FontWeight.w700)),
-                            Text(
-                                (st.cat == 'jv'
-                                        ? 'JAV'
-                                        : st.cat == 'we'
-                                            ? 'Western'
-                                            : st.cat == 'ws'
-                                                ? 'Web Series'
-                                                : '') +
-                                    (st.raw['count'] == null
-                                        ? ''
-                                        : ' · ${st.raw['count']} videos'),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 11)),
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600)),
                           ],
                         ),
                       );
@@ -1897,6 +3863,314 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                     : _catalogueActresses(context),
           ),
         ],
+      ),
+    );
+  }
+
+
+  /// Old SR_G field values (srPrep derivations included).
+  static String _starField(StarItem st, String key) {
+    final Map<String, dynamic> r = st.raw;
+    switch (key) {
+      case 'k':
+        return '${r['k'] ?? 'Other'}';
+      case 'u':
+        final String u = '${r['u'] ?? ''}';
+        return RegExp(r'^[A-Z]{1,3}$').hasMatch(u) ? u : '';
+      case 'bs':
+        const List<String> ord = <String>[
+          'AA', 'A', 'B', 'C', 'D', 'DD', 'DDD', 'E', 'F', 'FF', 'G',
+          'GG', 'H', 'HH', 'HHH', 'I', 'J', 'JJ', 'K', 'KK', 'L'
+        ];
+        final int t = ord.indexOf('${r['u'] ?? ''}');
+        return t < 0
+            ? ''
+            : t <= 2
+                ? 'Small'
+                : t <= 4
+                    ? 'Medium'
+                    : t <= 8
+                        ? 'Big'
+                        : 'Very big';
+      case 'as':
+        final List<num> a = '${r['m'] ?? ''}'
+            .split('-')
+            .map((String e) => num.tryParse(e) ?? 0)
+            .toList();
+        final num n =
+            a.length == 3 && a.every((num e) => e >= 40 && e <= 200)
+                ? a[2]
+                : 0;
+        return n == 0
+            ? ''
+            : n < 90
+                ? 'Small'
+                : n < 100
+                    ? 'Medium'
+                    : n < 110
+                        ? 'Big'
+                        : 'Very big';
+      case 'bt':
+        const Map<String, String> map = <String, String>{
+          'Slim': 'Slim', 'Athletic': 'Athletic', 'Average': 'Average',
+          'Curvy': 'Curvy', 'Stocky': 'Chubby', 'Large': 'Chubby',
+          'Chubby': 'Chubby', 'BBW': 'Chubby',
+        };
+        String bt = map['${r['bt'] ?? ''}'] ?? '';
+        final num t = num.tryParse('${r['t'] ?? 0}') ?? 0;
+        final num w = num.tryParse('${r['w'] ?? 0}') ?? 0;
+        if (bt.isEmpty && t >= 120 && t <= 220 && w >= 30 && w <= 200) {
+          final double bmi = w / ((t / 100) * (t / 100));
+          bt = bmi < 18.5
+              ? 'Slim'
+              : bmi < 23.5
+                  ? 'Average'
+                  : bmi < 27
+                      ? 'Curvy'
+                      : 'Chubby';
+        }
+        return bt;
+      case 'h':
+        return '${r['h'] ?? ''}';
+      case 'e':
+        return '${r['e'] ?? ''}';
+      case 'r':
+        return '${r['r'] ?? ''}';
+      case 'ag':
+        final int age = _starAge(st);
+        return age < 18
+            ? ''
+            : age <= 25
+                ? '18–25'
+                : age <= 35
+                    ? '26–35'
+                    : age <= 45
+                        ? '36–45'
+                        : age <= 90
+                            ? '46+'
+                            : '';
+      case 'ht':
+        final num t = num.tryParse('${r['t'] ?? 0}') ?? 0;
+        return t >= 120 && t <= 220
+            ? t < 160
+                ? 'Under 5 ft 3 in'
+                : t <= 170
+                    ? '5 ft 3 in – 5 ft 7 in'
+                    : 'Over 5 ft 7 in'
+            : '';
+      case 'b':
+        return r['b'] == 'natural'
+            ? 'Natural'
+            : r['b'] == 'enhanced'
+                ? 'Enhanced'
+                : '';
+      case 'tt':
+        return r['o'] == 1 ? 'Yes' : r['o'] == 0 ? 'No' : '';
+      case 'px':
+        return r['x'] == 1 ? 'Yes' : r['x'] == 0 ? 'No' : '';
+      default:
+        return '';
+    }
+  }
+
+  static int _starAge(StarItem st) {
+    final String bd = '${st.raw['bd'] ?? ''}';
+    final DateTime now = DateTime.now();
+    if (RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(bd)) {
+      final DateTime d = DateTime.parse(bd);
+      return now.year -
+          d.year -
+          (now.month < d.month ||
+                  (now.month == d.month && now.day < d.day)
+              ? 1
+              : 0);
+    }
+    final int ag = int.tryParse('${st.raw['ag'] ?? 0}') ?? 0;
+    return ag >= 18 && ag <= 80 ? ag + (now.year - 2026).clamp(0, 99) : 0;
+  }
+
+  static const List<List<String>> _filterDefs = <List<String>>[
+    <String>['k', 'Pick by country'],
+    <String>['u', 'Cup size'],
+    <String>['bs', 'Boobs size'],
+    <String>['as', 'Butt size'],
+    <String>['bt', 'Body type'],
+    <String>['h', 'Hair color'],
+    <String>['e', 'Eye color'],
+    <String>['r', 'Ethnicity'],
+    <String>['ag', 'Age'],
+    <String>['ht', 'Height'],
+    <String>['b', 'Breasts'],
+    <String>['tt', 'Tattoos'],
+    <String>['px', 'Piercings'],
+  ];
+
+  /// Old Filters sheet: Sort + collapsible groups with counts,
+  /// Reset / X, white "Show N Stars" pill applying the draft.
+  void _openFilters() {
+    String sort = _sort;
+    final Map<String, String> draft = Map<String, String>.from(_filters);
+    int countFor(Map<String, String> f) => _stars
+        .where((StarItem st) =>
+            (_cat == 'all' || st.cat == _cat) &&
+            f.entries.every((MapEntry<String, String> e) =>
+                _starField(st, e.key) == e.value))
+        .length;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (BuildContext c) => StatefulBuilder(
+        builder: (BuildContext c, StateSetter setSheet) {
+          final int n = countFor(draft);
+          return SafeArea(
+            child: SizedBox(
+              height: MediaQuery.of(c).size.height * 0.88,
+              child: Column(
+                children: <Widget>[
+                  ListTile(
+                    title: const Text('Filters',
+                        style: TextStyle(fontWeight: FontWeight.w800)),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        TextButton(
+                          onPressed: () => setSheet(() {
+                            draft.clear();
+                            sort = 'pop';
+                          }),
+                          child: const Text('Reset'),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close),
+                          onPressed: () => Navigator.of(c).pop(),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: ListView(
+                      children: <Widget>[
+                        ExpansionTile(
+                          title: const Text('Sort'),
+                          trailing: Text(<String, String>{
+                                'pop': 'Popular',
+                                'new': 'Newly added',
+                                'az': 'A to Z',
+                                'za': 'Z to A',
+                              }[sort] ??
+                              ''),
+                          children: <Widget>[
+                            Padding(
+                              padding: const EdgeInsets.all(10),
+                              child: Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: <Widget>[
+                                  for (final List<String> o
+                                      in const <List<String>>[
+                                    <String>['pop', 'Popular'],
+                                    <String>['new', 'Newly added'],
+                                    <String>['az', 'A to Z'],
+                                    <String>['za', 'Z to A'],
+                                  ])
+                                    ChoiceChip(
+                                      label: Text(o[1]),
+                                      selected: sort == o[0],
+                                      onSelected: (_) =>
+                                          setSheet(() => sort = o[0]),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                        for (final List<String> def in _filterDefs)
+                          if (!(_cat == 'jv' && def[0] == 'k'))
+                            Builder(builder: (BuildContext cc) {
+                              final Map<String, int> counts =
+                                  <String, int>{};
+                              for (final StarItem st in _stars) {
+                                if (_cat != 'all' && st.cat != _cat) {
+                                  continue;
+                                }
+                                final String v = _starField(st, def[0]);
+                                if (v.isNotEmpty) {
+                                  counts[v] = (counts[v] ?? 0) + 1;
+                                }
+                              }
+                              if (counts.isEmpty) {
+                                return const SizedBox.shrink();
+                              }
+                              final List<MapEntry<String, int>> opts =
+                                  counts.entries.toList()
+                                    ..sort((MapEntry<String, int> a,
+                                            MapEntry<String, int> b) =>
+                                        b.value.compareTo(a.value));
+                              return ExpansionTile(
+                                title: Text(def[1]),
+                                trailing: Text(draft[def[0]] ?? ''),
+                                children: <Widget>[
+                                  Padding(
+                                    padding: const EdgeInsets.all(10),
+                                    child: Wrap(
+                                      spacing: 8,
+                                      runSpacing: 8,
+                                      children: <Widget>[
+                                        for (final MapEntry<String, int> o
+                                            in opts)
+                                          ChoiceChip(
+                                            label:
+                                                Text('${o.key} ${o.value}'),
+                                            selected:
+                                                draft[def[0]] == o.key,
+                                            onSelected: (bool sel) =>
+                                                setSheet(() {
+                                              if (sel) {
+                                                draft[def[0]] = o.key;
+                                              } else {
+                                                draft.remove(def[0]);
+                                              }
+                                            }),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              );
+                            }),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: Colors.white,
+                          foregroundColor: Colors.black,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(24)),
+                        ),
+                        onPressed: () {
+                          setState(() {
+                            _sort = sort;
+                            _filters
+                              ..clear()
+                              ..addAll(draft);
+                          });
+                          Navigator.of(c).pop();
+                        },
+                        child: Text('Show $n Stars'),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -2104,7 +4378,174 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     pushOnce(
         context,
         MaterialPageRoute<void>(
-            builder: (_) => _PhotoViewer(photos: photos, start: i)));
+            builder: (_) => _PhotoViewer(
+                photos: photos, start: i, title: widget.name, source: 'Stars')));
+  }
+
+  bool _photosTab = false;
+  bool _bioOpen = true;
+
+  String _raw(String k) => '${widget.star?.raw[k] ?? ''}'.trim();
+
+  /// Old spInfo fact cards, same order/keys.
+  List<List<String>> _facts() {
+    final StarItem? st = widget.star;
+    if (st == null) return <List<String>>[];
+    final List<List<String>> out = <List<String>>[];
+    void add(String label, String v) {
+      if (v.isNotEmpty && v != 'null') out.add(<String>[label, v]);
+    }
+
+    String cap(String v) =>
+        v.isEmpty ? v : v[0].toUpperCase() + v.substring(1);
+    String yn(String k) =>
+        st.raw[k] == 1 ? 'Yes' : st.raw[k] == 0 ? 'No' : '';
+    final num uv = num.tryParse(_raw('uv')) ?? -1;
+    final num v = num.tryParse(_raw('v')) ?? 0;
+    if (uv >= 0 && _raw('uv').isNotEmpty) {
+      add('Unique videos', '${uv.toInt()}');
+    } else if (v > 0) {
+      add('Videos on source', '${v.toInt()}');
+    }
+    final int age = _ActressesState._starAge(st);
+    if (age >= 18 && age <= 90) add('Age', '$age');
+    add('Born', _raw('bd'));
+    add('Birthplace', _raw('p'));
+    add('Eyes', cap(_raw('e')));
+    add('Ethnicity', cap(_raw('r')));
+    final num w = num.tryParse(_raw('w')) ?? 0;
+    if (w > 0) add('Weight', '${w.toInt()} kg');
+    add('Hair length', cap(_raw('hl')));
+    add('Body type', cap(_raw('bt')));
+    add('Breasts', cap(_raw('b')));
+    add('Butt', cap(_raw('y')));
+    add('Tattoos', yn('o'));
+    add('Piercings', yn('x'));
+    add('Star sign', cap(_raw('zs')));
+    add('Blood type', _raw('bl'));
+    if (_raw('sh').isNotEmpty) add('Shoe size', '${_raw('sh')} cm');
+    add('Orientation', cap(_raw('so')));
+    final int cy = int.tryParse(_raw('cy')) ?? 0;
+    if (cy >= 1960) add('Career started', '$cy');
+    if (st.raw['st'] is List) {
+      add('Studios', (st.raw['st'] as List<dynamic>).join(', '));
+    }
+    add('Hobbies', _raw('hb'));
+    add('Instagram followers', _raw('ig'));
+    return out;
+  }
+
+  /// Old spBody chips: measurements / cup / height / hair.
+  List<String> _bodyChips() {
+    final List<String> out = <String>[];
+    final StarItem? st = widget.star;
+    if (st == null) return out;
+    int cm2in(num cm) => (cm / 2.54).round();
+    final List<String> m = _raw('m').split('-');
+    if (m.length == 3 &&
+        m.every((String e) => RegExp(r'^\d{2,3}$').hasMatch(e))) {
+      final List<int> n = m.map(int.parse).toList();
+      out.add(
+          'B${cm2in(n[0])} W${cm2in(n[1])} H${cm2in(n[2])} in');
+    }
+    if (RegExp(r'^[A-Z]{1,2}$').hasMatch(_raw('u'))) {
+      out.add('${_raw('u')} cup');
+    }
+    final num t = num.tryParse(_raw('t')) ?? 0;
+    if (t >= 120 && t <= 220) {
+      final int inches = cm2in(t);
+      out.add('${inches ~/ 12} ft ${inches % 12} in');
+    }
+    if (_raw('h').isNotEmpty) out.add('Hair: ${_raw('h')}');
+    return out;
+  }
+
+  /// Social buttons (old sp-so): real links from the star row when
+  /// present, else dashed search buttons for the name.
+  List<Widget> _socialButtons() {
+    final StarItem? st = widget.star;
+    final String name = widget.name;
+    String link(List<String> keys) {
+      if (st == null) return '';
+      for (final String k in keys) {
+        final String v = '${st.raw[k] ?? ''}'.trim();
+        if (v.startsWith('http')) return v;
+      }
+      final dynamic links = st.raw['links'] ?? st.raw['socials'];
+      if (links is Map) {
+        for (final String k in keys) {
+          final String v = '${links[k] ?? ''}'.trim();
+          if (v.startsWith('http')) return v;
+        }
+      }
+      return '';
+    }
+
+    final List<List<Object>> defs = <List<Object>>[
+      <Object>[
+        Icons.camera_alt,
+        'Instagram',
+        link(<String>['instagram', 'ig_url', 'insta']),
+        'https://www.instagram.com/explore/search/keyword/?q=${Uri.encodeQueryComponent(name)}',
+      ],
+      <Object>[
+        Icons.alternate_email,
+        'X',
+        link(<String>['twitter', 'x', 'tw']),
+        'https://x.com/search?q=${Uri.encodeQueryComponent(name)}',
+      ],
+      <Object>[
+        Icons.music_note,
+        'TikTok',
+        link(<String>['tiktok', 'tt']),
+        'https://www.tiktok.com/search?q=${Uri.encodeQueryComponent(name)}',
+      ],
+      <Object>[
+        Icons.play_circle_outline,
+        'YouTube',
+        link(<String>['youtube', 'yt']),
+        'https://www.youtube.com/results?search_query=${Uri.encodeQueryComponent(name)}',
+      ],
+      <Object>[
+        Icons.language,
+        'Web',
+        link(<String>['web', 'website', 'url']),
+        'https://www.google.com/search?q=${Uri.encodeQueryComponent(name)}',
+      ],
+    ];
+    return <Widget>[
+      for (final List<Object> d in defs)
+        Padding(
+          padding: const EdgeInsets.only(right: 10, bottom: 10),
+          child: InkWell(
+            onTap: () {
+              if (!AdultGate.open) return;
+              final String real = d[2] as String;
+              browse(real.isNotEmpty ? real : d[3] as String);
+            },
+            borderRadius: BorderRadius.circular(14),
+            child: Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: (d[2] as String).isNotEmpty
+                      ? Theme.of(context).colorScheme.outline
+                      : Theme.of(context)
+                          .colorScheme
+                          .outline
+                          .withValues(alpha: 0.45),
+                ),
+                color: Theme.of(context)
+                    .colorScheme
+                    .surfaceContainerHighest,
+              ),
+              child: Icon(d[0] as IconData, size: 22),
+            ),
+          ),
+        ),
+    ];
   }
 
   @override
@@ -2113,72 +4554,61 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
 
   Widget _buildOpen(BuildContext context) {
     final StarItem? st = widget.star;
-    // Once per build: _photos[i] in the grid itemBuilder rebuilt the
-    // whole deduped list for every photo card.
     final List<String> photos = _photos;
-    final List<String> details = <String>[
-      if (st != null && st.aliases.isNotEmpty)
-        'Also known as: ${st.aliases.join(', ')}',
-      if (st != null && '${st.raw['k'] ?? ''}'.isNotEmpty)
-        'Country: ${st.raw['k']}',
-      if (st != null && '${st.raw['u'] ?? ''}'.isNotEmpty)
-        'Cup: ${st.raw['u']}',
-      if (st != null && '${st.raw['m'] ?? ''}'.isNotEmpty)
-        'Bust-Waist-Hip: ${st.raw['m']}',
-      if (st != null && '${st.raw['h'] ?? ''}'.isNotEmpty)
-        'Hair: ${st.raw['h']}',
-      if (st != null && '${st.raw['bd'] ?? ''}'.isNotEmpty)
-        'Born: ${st.raw['bd']}',
-      if (st != null && '${st.raw['p'] ?? ''}'.isNotEmpty)
-        'Birthplace: ${st.raw['p']}',
-    ];
-    return DefaultTabController(
-      length: 2,
-      child: Scaffold(
-        appBar: AppBar(
-          title: Text(widget.name,
-              maxLines: 1, overflow: TextOverflow.ellipsis),
-          actions: <Widget>[
-            ListenableBuilder(
-              listenable: actressSaved.ids,
-              builder: (BuildContext context, Widget? child) => IconButton(
-                tooltip: 'Save actress',
-                icon: Icon(actressSaved.has(widget.name)
-                    ? Icons.bookmark
-                    : Icons.bookmark_border),
-                onPressed: () => actressSaved.toggle(widget.name),
-              ),
+    final List<List<String>> facts = _facts();
+    final String bio =
+        _raw('bio').isNotEmpty ? _raw('bio') : _raw('about');
+    final String catLabel = st == null
+        ? 'JAV'
+        : st.cat == 'jv'
+            ? 'JAV'
+            : st.cat == 'we'
+                ? 'Western'
+                : 'Web Series';
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.name,
+            maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: <Widget>[
+          ListenableBuilder(
+            listenable: actressSaved.ids,
+            builder: (BuildContext context, Widget? child) => IconButton(
+              tooltip: 'Save actress',
+              icon: Icon(actressSaved.has(widget.name)
+                  ? Icons.bookmark
+                  : Icons.bookmark_border),
+              onPressed: () => actressSaved.toggle(widget.name),
             ),
-            IconButton(
-              tooltip: 'Shorts',
-              icon: const Icon(Icons.swipe_vertical),
-              onPressed: () => pushOnce(
-                  context,
-                  MaterialPageRoute<void>(
-                      builder: (_) =>
-                          JavShortsScreen(actress: widget.name))),
-            ),
-          ],
-          bottom: const TabBar(tabs: <Tab>[
-            Tab(text: 'Videos'),
-            Tab(text: 'Photos'),
-          ]),
-        ),
-        body: Column(
-          children: <Widget>[
-            Padding(
-                padding: const EdgeInsets.all(12),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(12),
-                      child: SizedBox(
-                          width: 84,
-                          height: 112,
+          ),
+          IconButton(
+            tooltip: 'Shorts',
+            icon: const Icon(Icons.swipe_vertical),
+            onPressed: () => pushOnce(
+                context,
+                MaterialPageRoute<void>(
+                    builder: (_) =>
+                        JavShortsScreen(actress: widget.name))),
+          ),
+        ],
+      ),
+      body: CustomScrollView(
+        slivers: <Widget>[
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      SizedBox(
+                        width: 84,
+                        height: 84,
+                        child: ClipOval(
                           child: st != null
                               ? _starPhoto(st)
-                              : (photos.isEmpty
+                              : photos.isEmpty
                                   ? const Center(
                                       child: Icon(Icons.person, size: 44))
                                   : Image.network(photos.first,
@@ -2188,96 +4618,343 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                                               Object e, StackTrace? s) =>
                                           const Center(
                                               child: Icon(Icons.person,
-                                                  size: 44))))),
+                                                  size: 44))),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(widget.name,
+                                style: const TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w800)),
+                            const SizedBox(height: 5),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: <Widget>[
+                                for (final String chip in <String>[
+                                  catLabel,
+                                  if (_raw('k').isNotEmpty) _raw('k'),
+                                  ..._bodyChips(),
+                                ])
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 9, vertical: 4),
+                                    decoration: BoxDecoration(
+                                      borderRadius:
+                                          BorderRadius.circular(20),
+                                      border: Border.all(
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .outlineVariant),
+                                    ),
+                                    child: Text(chip,
+                                        style:
+                                            const TextStyle(fontSize: 11)),
+                                  ),
+                              ],
+                            ),
+                            if (st != null && st.aliases.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: Text(
+                                    'Also known as: ${st.aliases.join(', ')}',
+                                    style: const TextStyle(fontSize: 12)),
+                              ),
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Text(
+                                  '${_vids.length} videos · ${photos.length} photos'
+                                  '${_liveBusy ? ' · live খোঁজা হচ্ছে…' : ''}',
+                                  style: const TextStyle(fontSize: 12)),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (facts.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 14),
+                    GridView.count(
+                      crossAxisCount: 2,
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      crossAxisSpacing: 10,
+                      mainAxisSpacing: 10,
+                      childAspectRatio: 2.6,
+                      children: <Widget>[
+                        for (final List<String> f in facts)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .surfaceContainerHighest,
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: <Widget>[
+                                Text(f[0],
+                                    style: const TextStyle(fontSize: 11)),
+                                Text(f[1],
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w700)),
+                              ],
+                            ),
+                          ),
+                      ],
                     ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                  ],
+                  const SizedBox(height: 14),
+                  Wrap(children: _socialButtons()),
+                  if (bio.isNotEmpty) ...<Widget>[
+                    InkWell(
+                      onTap: () => setState(() => _bioOpen = !_bioOpen),
+                      child: Row(
                         children: <Widget>[
-                          Text(widget.name,
-                              style: const TextStyle(
-                                  fontSize: 18, fontWeight: FontWeight.w800)),
-                          for (final String d in details)
-                            Text(d, style: const TextStyle(fontSize: 12)),
-                          Text(
-                              '${_vids.length} videos · ${photos.length} photos'
-                              '${_liveBusy ? ' · live খোঁজা হচ্ছে…' : ''}',
-                              style: const TextStyle(fontSize: 12)),
+                          Icon(_bioOpen
+                              ? Icons.arrow_drop_down
+                              : Icons.arrow_right),
+                          const Text('More About Her',
+                              style:
+                                  TextStyle(fontWeight: FontWeight.w800)),
                         ],
                       ),
                     ),
+                    if (_bioOpen)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6, bottom: 8),
+                        child: Text(bio,
+                            style: const TextStyle(height: 1.45)),
+                      ),
                   ],
-                ),
-              ),
-            if (_busy) const LinearProgressIndicator(),
-            Expanded(
-              child: TabBarView(
-                children: <Widget>[
-                  _vids.isEmpty && !_busy
-                      ? Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              const Text('No videos found yet'),
-                              TextButton(
-                                  onPressed: _load,
-                                  child: const Text('Retry')),
-                            ],
+                  const SizedBox(height: 8),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: FilledButton(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: !_photosTab
+                                ? const Color(0xFF2D4BFF)
+                                : Theme.of(context)
+                                    .colorScheme
+                                    .surfaceContainerHighest,
+                            foregroundColor:
+                                !_photosTab ? Colors.white : null,
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(22)),
                           ),
-                        )
-                      : Column(
-                          children: <Widget>[
-                            Expanded(child: _grid(context, _vids)),
-                            if (_catShown < _catTotal)
-                              TextButton(
-                                  onPressed: _moreCatalogue,
-                                  child: Text(
-                                      'More catalogue videos ($_catShown/$_catTotal)')),
-                          ],
+                          onPressed: () =>
+                              setState(() => _photosTab = false),
+                          child: const Text('Videos'),
                         ),
-                  photos.isEmpty
-                      ? Center(
-                          child: Text(_busy || _liveBusy
-                              ? 'Photos লোড হচ্ছে…'
-                              : 'No photos yet'))
-                      : GridView.builder(
-                          padding: const EdgeInsets.all(8),
-                          gridDelegate:
-                              SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: gridCols(context, target: 115),
-                            crossAxisSpacing: 6,
-                            mainAxisSpacing: 6,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: _photosTab
+                                ? const Color(0xFF2D4BFF)
+                                : Theme.of(context)
+                                    .colorScheme
+                                    .surfaceContainerHighest,
+                            foregroundColor:
+                                _photosTab ? Colors.white : null,
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(22)),
                           ),
-                          itemCount: photos.length,
-                          itemBuilder: (BuildContext context, int i) {
-                            return InkWell(
-                              onTap: () => _openPhoto(i),
-                              child: Image.network(photos[i],
-                                  fit: BoxFit.cover,
-                                  cacheWidth: 360,
-                                  errorBuilder: (BuildContext c, Object e,
-                                          StackTrace? s) =>
-                                      const Icon(Icons.broken_image)),
-                            );
-                          },
+                          onPressed: () =>
+                              setState(() => _photosTab = true),
+                          child: const Text('Photos'),
                         ),
+                      ),
+                    ],
+                  ),
+                  if (_photosTab)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 10),
+                      child: Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: Text(widget.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.w700)),
+                          ),
+                          Text('${photos.length} photos'),
+                          ListenableBuilder(
+                            listenable: actressSaved.ids,
+                            builder: (BuildContext c, Widget? child) =>
+                                IconButton(
+                              tooltip: 'Save actress',
+                              icon: Icon(
+                                  actressSaved.has(widget.name)
+                                      ? Icons.favorite
+                                      : Icons.favorite_border,
+                                  color: actressSaved.has(widget.name)
+                                      ? Colors.redAccent
+                                      : null),
+                              onPressed: () =>
+                                  actressSaved.toggle(widget.name),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  if (_busy) const LinearProgressIndicator(),
                 ],
               ),
             ),
-          ],
-        ),
+          ),
+          if (!_photosTab)
+            _vids.isEmpty && !_busy
+                ? SliverFillRemaining(
+                    child: Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const Text('No videos found yet'),
+                          TextButton(
+                              onPressed: _load,
+                              child: const Text('Retry')),
+                        ],
+                      ),
+                    ),
+                  )
+                : SliverPadding(
+                    padding: const EdgeInsets.all(10),
+                    sliver: SliverGrid.builder(
+                      gridDelegate:
+                          SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: gridCols(context, target: 115),
+                        crossAxisSpacing: 10,
+                        mainAxisSpacing: 12,
+                        childAspectRatio: 0.62,
+                      ),
+                      itemCount: _vids.length,
+                      itemBuilder: (BuildContext c, int i) =>
+                          RepaintBoundary(child: JavCard(item: _vids[i])),
+                    ),
+                  )
+          else
+            photos.isEmpty
+                ? SliverFillRemaining(
+                    child: Center(
+                        child: Text(_busy || _liveBusy
+                            ? 'Photos লোড হচ্ছে…'
+                            : 'No photos yet')),
+                  )
+                : SliverPadding(
+                    padding: const EdgeInsets.all(6),
+                    sliver: SliverGrid.builder(
+                      gridDelegate:
+                          SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: gridCols(context, target: 115),
+                        crossAxisSpacing: 6,
+                        mainAxisSpacing: 6,
+                      ),
+                      itemCount: photos.length,
+                      itemBuilder: (BuildContext c, int i) => InkWell(
+                        onTap: () => _openPhoto(i),
+                        child: Image.network(photos[i],
+                            fit: BoxFit.cover,
+                            cacheWidth: 360,
+                            errorBuilder: (BuildContext cc, Object e,
+                                    StackTrace? s) =>
+                                const Icon(Icons.broken_image)),
+                      ),
+                    ),
+                  ),
+          if (!_photosTab && _catShown < _catTotal)
+            SliverToBoxAdapter(
+              child: TextButton(
+                  onPressed: _moreCatalogue,
+                  child: Text(
+                      'Load more ($_catShown/$_catTotal)')),
+            ),
+        ],
       ),
     );
   }
 }
 
-/// Full-screen photo viewer: swipe between gallery photos, pinch
-/// zoom, lazy (PageView builds neighbours only).
+
+/// Enhancer pixel pass (old phxEnhLocal math), top-level for
+/// compute(): [px, w, h, contrast, saturation, sharpen, radius].
+Uint8List _enhancePixels(List<Object> a) {
+  final Uint8List px = a[0] as Uint8List;
+  final int w = a[1] as int;
+  final int h = a[2] as int;
+  final double contrast = a[3] as double;
+  final double saturation = a[4] as double;
+  final double sharpen = a[5] as double;
+  final int u = a[6] as int;
+  final Uint8List orig = Uint8List.fromList(px);
+  for (int y = 0; y < h; y++) {
+    final int yUp = (y - u).clamp(0, h - 1);
+    final int yDn = (y + u).clamp(0, h - 1);
+    for (int x = 0; x < w; x++) {
+      final int i = 4 * (y * w + x);
+      final int iL = 4 * (y * w + (x - u).clamp(0, w - 1));
+      final int iR = 4 * (y * w + (x + u).clamp(0, w - 1));
+      final int iU = 4 * (yUp * w + x);
+      final int iD = 4 * (yDn * w + x);
+      double r = 0, g = 0, b = 0;
+      for (int ch = 0; ch < 3; ch++) {
+        final double t = orig[i + ch] / 255;
+        double d = t -
+            (orig[iL + ch] + orig[iR + ch] + orig[iU + ch] + orig[iD + ch]) /
+                1020;
+        d = d.clamp(-0.15, 0.15);
+        final double v = ((t + d * sharpen) - 0.5) * contrast + 0.5;
+        if (ch == 0) {
+          r = v;
+        } else if (ch == 1) {
+          g = v;
+        } else {
+          b = v;
+        }
+      }
+      final double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      px[i] = ((lum + (r - lum) * saturation) * 255).round().clamp(0, 255);
+      px[i + 1] =
+          ((lum + (g - lum) * saturation) * 255).round().clamp(0, 255);
+      px[i + 2] =
+          ((lum + (b - lum) * saturation) * 255).round().clamp(0, 255);
+    }
+  }
+  return px;
+}
+
+/// Full-screen photo viewer (old ph-lb): swipe, pinch zoom, bottom
+/// pill — n/total, heart (Cum Vault + metadata), Google Lens
+/// (external Chrome, image via Worker /img proxy so Lens can fetch
+/// a hotlink-blocked photo), real download (native engine, proxy
+/// first), quality enhancer (Off/AI/1x/2x/3x — AI via Worker /enh,
+/// 1x/2x/3x actual on-phone pixel sharpen/contrast/saturation with
+/// the old PHXE_P params, persisted), expand, close.
 class _PhotoViewer extends StatefulWidget {
-  const _PhotoViewer({required this.photos, required this.start});
+  const _PhotoViewer(
+      {required this.photos,
+      required this.start,
+      this.title = '',
+      this.galleryUrl = '',
+      this.source = ''});
   final List<String> photos;
   final int start;
+  final String title;
+  final String galleryUrl;
+  final String source;
 
   @override
   State<_PhotoViewer> createState() => _PhotoViewerState();
@@ -2288,11 +4965,292 @@ class _PhotoViewerState extends State<_PhotoViewer> {
       initialPage: widget.photos.isEmpty
           ? 0
           : widget.start.clamp(0, widget.photos.length - 1));
+  late int _page = widget.photos.isEmpty
+      ? 0
+      : widget.start.clamp(0, widget.photos.length - 1);
+  String _enhancer = 'Off'; // Off | AI | 1x | 2x | 3x (old PHXE_N)
+  bool _fill = false;
+  bool _enhBusy = false;
+  bool _dlBusy = false;
+  int _enhGen = 0;
+  // Enhanced results, keyed url|level; ui.Image so no re-encode.
+  final Map<String, ui.Image> _enhCache = <String, ui.Image>{};
+  final Set<String> _enhFailed = <String>{};
+
+  String get _referer {
+    if (widget.galleryUrl.startsWith('http')) return widget.galleryUrl;
+    return switch (widget.source) {
+      'Mitaku' => 'https://mitaku.net/',
+      'JAV' => 'https://javpics.com/',
+      'Babepedia' => 'https://www.babepedia.com/',
+      'Freeones' => 'https://www.freeones.com/',
+      'EroPuru' => 'https://www.eropuru.com/',
+      'Western' => 'https://www.pornpics.com/',
+      _ => '',
+    };
+  }
+
+  String _proxy(String url) =>
+      '$adultWorkerUrl/img?u=${Uri.encodeComponent(url)}'
+      '&r=${Uri.encodeComponent(_referer)}';
+
+  @override
+  void initState() {
+    super.initState();
+    VaultMeta.load();
+    getPref('phxEnh2').then((String? v) {
+      if (!mounted || v == null) return;
+      if (<String>['Off', 'AI', '1x', '2x', '3x'].contains(v) &&
+          v != _enhancer) {
+        setState(() => _enhancer = v);
+        _enhanceCurrent();
+      }
+    });
+  }
 
   @override
   void dispose() {
     _pages.dispose();
+    for (final ui.Image img in _enhCache.values) {
+      img.dispose();
+    }
     super.dispose();
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+          content: Text(msg), duration: const Duration(seconds: 2)));
+  }
+
+  String get _current => widget.photos.isEmpty
+      ? ''
+      : widget.photos[_page.clamp(0, widget.photos.length - 1)];
+
+  Future<Uint8List?> _fetchBytes(String url,
+      {bool proxy = true, int timeoutSec = 25}) async {
+    final List<String> tries = <String>[
+      if (proxy) _proxy(url),
+      url,
+    ];
+    for (final String u in tries) {
+      final HttpClient client = HttpClient()
+        ..connectionTimeout = Duration(seconds: timeoutSec);
+      try {
+        final HttpClientRequest req = await client
+            .getUrl(Uri.parse(u))
+            .timeout(Duration(seconds: timeoutSec));
+        req.headers.set('User-Agent',
+            'Mozilla/5.0 (Linux; Android 13; RMX3363) AppleWebKit/537.36 '
+            '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36');
+        if (!proxy && _referer.isNotEmpty) {
+          req.headers.set('Referer', _referer);
+        }
+        final HttpClientResponse res =
+            await req.close().timeout(Duration(seconds: timeoutSec));
+        final String ct =
+            (res.headers.contentType?.mimeType ?? '').toLowerCase();
+        if (res.statusCode < 200 ||
+            res.statusCode >= 300 ||
+            !ct.startsWith('image/')) {
+          await res.drain<void>().catchError((Object _) {});
+          continue;
+        }
+        final BytesBuilder bb = BytesBuilder(copy: false);
+        await for (final List<int> chunk
+            in res.timeout(Duration(seconds: timeoutSec))) {
+          bb.add(chunk);
+          if (bb.length > 25 * 1024 * 1024) break;
+        }
+        final Uint8List bytes = bb.takeBytes();
+        if (bytes.length > 512) return bytes;
+      } catch (e) {
+        debugPrint('photo fetch failed: $e');
+      } finally {
+        client.close(force: true);
+      }
+    }
+    return null;
+  }
+
+  Future<ui.Image?> _decode(Uint8List bytes) async {
+    try {
+      final ui.Codec codec = await ui.instantiateImageCodec(bytes);
+      final ui.FrameInfo frame = await codec.getNextFrame();
+      codec.dispose();
+      return frame.image;
+    } catch (e) {
+      debugPrint('photo decode failed: $e');
+      return null;
+    }
+  }
+
+  /// Old phxEnhLocal: unsharp mask + contrast + saturation, params
+  /// per level (1x/2x/3x). Runs on the real pixels (capped 9 MP
+  /// like the old canvas), never a cacheWidth relabel.
+  Future<ui.Image?> _enhanceLocal(String url, String level) async {
+    final Uint8List? bytes = await _fetchBytes(url);
+    if (bytes == null) return null;
+    ui.Image? src = await _decode(bytes);
+    if (src == null) return null;
+    try {
+      if (src.width * src.height > 9000000) {
+        final double scale = sqrt(9000000 / (src.width * src.height));
+        final ui.Codec codec = await ui.instantiateImageCodec(bytes,
+            targetWidth: (src.width * scale).round(),
+            targetHeight: (src.height * scale).round());
+        final ui.FrameInfo frame = await codec.getNextFrame();
+        codec.dispose();
+        src.dispose();
+        src = frame.image;
+      }
+      final int w = src.width;
+      final int h = src.height;
+      final ByteData? raw =
+          await src.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (raw == null) return null;
+      final Uint8List px = raw.buffer.asUint8List();
+      final List<double> par = switch (level) {
+        '1x' => const <double>[1.03, 1.02, 0.9],
+        '2x' => const <double>[1.05, 1.04, 1.6],
+        _ => const <double>[1.08, 1.07, 2.3], // 3x / AI fallback
+      };
+      final double contrast = par[0];
+      final double saturation = par[1];
+      final double sharpen = par[2];
+      final int u = (w / 1080).round().clamp(1, 3);
+      // Pixel loop off the UI isolate: 9 MP on the main thread
+      // froze swipe/zoom for seconds.
+      final Uint8List donePx = await compute(_enhancePixels,
+          <Object>[px, w, h, contrast, saturation, sharpen, u]);
+      px.setAll(0, donePx);
+      final Completer<ui.Image> done = Completer<ui.Image>();
+      ui.decodeImageFromPixels(
+          px, w, h, ui.PixelFormat.rgba8888, done.complete);
+      return await done.future;
+    } catch (e) {
+      debugPrint('local enhance failed: $e');
+      return null;
+    } finally {
+      src?.dispose();
+    }
+  }
+
+  /// AI level: Worker /enh (Picsart upscale server-side, key stays
+  /// in the Worker). No key / failure -> old behaviour: toast +
+  /// local 3x, never a fake "AI" label on an untouched photo.
+  Future<ui.Image?> _enhanceAi(String url, {bool quiet = false}) async {
+    final String enhUrl = '$adultWorkerUrl/enh'
+        '?u=${Uri.encodeComponent(url)}'
+        '&r=${Uri.encodeComponent(_referer)}&s=2';
+    final Uint8List? bytes =
+        await _fetchBytes(enhUrl, proxy: false, timeoutSec: 45);
+    if (bytes != null) {
+      final ui.Image? img = await _decode(bytes);
+      if (img != null) return img;
+    }
+    if (quiet) return null;
+    _toast('AI is not available now: 3x used');
+    return _enhanceLocal(url, '3x');
+  }
+
+  Future<void> _enhanceCurrent() async {
+    final String level = _enhancer;
+    final String url = _current;
+    if (level == 'Off' || url.isEmpty || !AdultGate.open) return;
+    final String key = '$url|$level';
+    if (_enhCache.containsKey(key) || _enhFailed.contains(key)) return;
+    final int gen = ++_enhGen;
+    setState(() => _enhBusy = true);
+    final ui.Image? img =
+        level == 'AI' ? await _enhanceAi(url) : await _enhanceLocal(url, level);
+    if (!mounted) {
+      img?.dispose();
+      return;
+    }
+    setState(() => _enhBusy = false);
+    if (img == null) {
+      _enhFailed.add(key);
+      if (gen == _enhGen && _current == url && _enhancer == level) {
+        _toast('Could not enhance this photo');
+      }
+      return;
+    }
+    // Bounded cache: enhanced frames are full-size bitmaps.
+    while (_enhCache.length >= 8) {
+      final String old = _enhCache.keys.first;
+      _enhCache.remove(old)?.dispose();
+    }
+    setState(() => _enhCache[key] = img);
+    // AI ahead-prefetch (old phxEnhAhead, capped to the next two so
+    // a long gallery does not burn the whole AI quota at once).
+    if (level == 'AI') {
+      for (int j = _page + 1;
+          j < widget.photos.length && j <= _page + 2;
+          j++) {
+        final String next = widget.photos[j];
+        final String nkey = '$next|AI';
+        if (_enhCache.containsKey(nkey) || _enhFailed.contains(nkey)) {
+          continue;
+        }
+        final ui.Image? ahead = await _enhanceAi(next, quiet: true);
+        if (!mounted) {
+          ahead?.dispose();
+          return;
+        }
+        if (ahead == null) {
+          _enhFailed.add(nkey);
+          break;
+        }
+        while (_enhCache.length >= 8) {
+          final String old = _enhCache.keys.first;
+          _enhCache.remove(old)?.dispose();
+        }
+        setState(() => _enhCache[nkey] = ahead);
+      }
+    }
+  }
+
+  Future<void> _openLens() async {
+    final String url = _current;
+    if (url.isEmpty || !AdultGate.open) return;
+    // Lens fetches the image itself: hand it the Worker /img copy
+    // (hotlink-blocked originals fail in Lens), opened in external
+    // Chrome like the old openApp — never the in-app WebView.
+    final String lens = 'https://lens.google.com/uploadbyurl?url='
+        '${Uri.encodeComponent(_proxy(url))}';
+    final bool ok = await openExternalChrome(lens);
+    if (!ok) _toast('Could not open Google Lens');
+  }
+
+  Future<void> _download() async {
+    final String url = _current;
+    if (url.isEmpty || _dlBusy || !AdultGate.open) return;
+    setState(() => _dlBusy = true);
+    final String base = widget.title
+        .replaceAll(RegExp(r'[^\w\- ]+'), '')
+        .trim();
+    final String name =
+        '${base.isEmpty ? 'photo' : base.substring(0, base.length.clamp(0, 40))}-${_page + 1}';
+    final String ext = RegExp(r'\.(jpg|jpeg|png|webp)(?:\?|$)')
+            .firstMatch(url.toLowerCase())
+            ?.group(1) ??
+        'jpg';
+    // Real download through the native engine (Download/Onair).
+    // Proxy first (referer/hotlink-proof), direct as fallback.
+    Map r = await dlAdd(_proxy(url), name, ext == 'jpeg' ? 'jpg' : ext,
+        referer: _referer);
+    if (r['ok'] != true) {
+      r = await dlAdd(url, name, ext == 'jpeg' ? 'jpg' : ext,
+          referer: _referer);
+    }
+    if (!mounted) return;
+    setState(() => _dlBusy = false);
+    _toast(r['ok'] == true
+        ? 'Download started'
+        : '${r['error'] ?? 'Could not save'}');
   }
 
   @override
@@ -2301,20 +5259,179 @@ class _PhotoViewerState extends State<_PhotoViewer> {
 
   Widget _buildOpen(BuildContext context) {
     final List<String> photos = widget.photos;
+    final String current = _current;
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: AppBar(backgroundColor: Colors.black),
-      body: PageView.builder(
-        controller: _pages,
-        itemCount: photos.length,
-        itemBuilder: (BuildContext context, int i) => InteractiveViewer(
-          child: Center(
-            child: Image.network(photos[i],
-                fit: BoxFit.contain,
-                cacheWidth: 1080,
-                errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
-                    const Icon(Icons.broken_image, color: Colors.white)),
-          ),
+      body: SafeArea(
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            PageView.builder(
+              controller: _pages,
+              itemCount: photos.length,
+              onPageChanged: (int i) {
+                setState(() => _page = i);
+                _enhanceCurrent();
+              },
+              itemBuilder: (BuildContext context, int i) {
+                final ui.Image? enhanced =
+                    _enhancer == 'Off' ? null : _enhCache['${photos[i]}|$_enhancer'];
+                return InteractiveViewer(
+                  child: Center(
+                    child: enhanced != null
+                        ? RawImage(
+                            image: enhanced,
+                            fit: _fill ? BoxFit.cover : BoxFit.contain,
+                            width: _fill ? double.infinity : null,
+                            height: _fill ? double.infinity : null,
+                          )
+                        : Image.network(photos[i],
+                            fit: _fill ? BoxFit.cover : BoxFit.contain,
+                            width: _fill ? double.infinity : null,
+                            height: _fill ? double.infinity : null,
+                            cacheWidth: 1600,
+                            errorBuilder: (BuildContext c, Object e,
+                                    StackTrace? s) =>
+                                const Icon(Icons.broken_image,
+                                    color: Colors.white)),
+                  ),
+                );
+              },
+            ),
+            if (_enhBusy)
+              const Positioned(
+                top: 16,
+                right: 16,
+                child: SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 2.5, color: Colors.white),
+                ),
+              ),
+            // Old bottom pill bar: n / total, heart (Cum Vault),
+            // Lens, download, quality enhancer, expand, X.
+            Positioned(
+              left: 12,
+              right: 12,
+              bottom: 14,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.72),
+                  borderRadius: BorderRadius.circular(28),
+                  border: Border.all(color: Colors.white24),
+                ),
+                child: Row(
+                  children: <Widget>[
+                    Text('${photos.isEmpty ? 0 : _page + 1} / ${photos.length}',
+                        style: const TextStyle(color: Colors.white)),
+                    const Spacer(),
+                    ListenableBuilder(
+                      listenable: vaultPics.ids,
+                      builder: (BuildContext c, Widget? child) =>
+                          IconButton(
+                        tooltip: 'Cum Vault',
+                        icon: Icon(
+                            vaultPics.has(current)
+                                ? Icons.favorite
+                                : Icons.favorite_border,
+                            color: vaultPics.has(current)
+                                ? Colors.redAccent
+                                : Colors.white),
+                        onPressed: current.isEmpty
+                            ? null
+                            : () async {
+                                final bool saved =
+                                    await VaultMeta.togglePic(current,
+                                        title: widget.title,
+                                        gallery: widget.galleryUrl,
+                                        source: widget.source,
+                                        index: _page);
+                                _toast(saved
+                                    ? 'Saved to Cum Vault'
+                                    : 'Removed from Cum Vault');
+                              },
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Google Lens',
+                      icon: const Icon(Icons.center_focus_strong,
+                          color: Colors.white),
+                      onPressed: current.isEmpty ? null : _openLens,
+                    ),
+                    IconButton(
+                      tooltip: 'Download',
+                      icon: _dlBusy
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2, color: Colors.white))
+                          : const Icon(Icons.download,
+                              color: Colors.white),
+                      onPressed: current.isEmpty ? null : _download,
+                    ),
+                    PopupMenuButton<String>(
+                      tooltip: 'Quality enhancer',
+                      icon: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const Icon(Icons.auto_awesome,
+                              color: Colors.white),
+                          if (_enhancer != 'Off')
+                            Text(' $_enhancer',
+                                style: const TextStyle(
+                                    color: Colors.white, fontSize: 11)),
+                        ],
+                      ),
+                      initialValue: _enhancer,
+                      onSelected: (String v) {
+                        setState(() => _enhancer = v);
+                        setPref('phxEnh2', v);
+                        _toast(v == 'Off'
+                            ? 'Quality enhancer off'
+                            : 'Quality enhancer: $v');
+                        _enhanceCurrent();
+                      },
+                      itemBuilder: (BuildContext c) =>
+                          <PopupMenuEntry<String>>[
+                        const PopupMenuItem<String>(
+                            enabled: false,
+                            child: Text('QUALITY ENHANCER')),
+                        for (final String v in <String>[
+                          'Off', 'AI', '1x', '2x', '3x'
+                        ])
+                          PopupMenuItem<String>(
+                            value: v,
+                            child: Row(
+                              children: <Widget>[
+                                Expanded(child: Text(v)),
+                                if (_enhancer == v)
+                                  const Icon(Icons.check, size: 16),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                    IconButton(
+                      tooltip: 'Expand',
+                      icon: Icon(
+                          _fill ? Icons.fullscreen_exit : Icons.fullscreen,
+                          color: Colors.white),
+                      onPressed: () => setState(() => _fill = !_fill),
+                    ),
+                    IconButton(
+                      tooltip: 'Close',
+                      icon: const Icon(Icons.close, color: Colors.white),
+                      onPressed: () => Navigator.of(context).maybePop(),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -2969,7 +6086,12 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
 // ------------------------------------------- western / generic / indian
 
 class WesternScreen extends StatefulWidget {
-  const WesternScreen({super.key});
+  const WesternScreen({super.key, this.initialQuery = '', this.title = 'Western'});
+
+  /// Show-search Adult scope hands its typed query here and the
+  /// search runs on open, instead of a bare hub.
+  final String initialQuery;
+  final String title;
   @override
   State<WesternScreen> createState() => _WesternState();
 }
@@ -2977,24 +6099,208 @@ class WesternScreen extends StatefulWidget {
 class _WesternState extends State<WesternScreen> with _GateLoad {
   final TextEditingController _box = TextEditingController();
   List<JavItem> _items = <JavItem>[];
+  // Busy from frame one when a query arrives: no not-found flash.
   bool _busy = false;
+  bool _searched = false;
   bool _keepTrailers = false;
+  int _minMin = 0; // duration filter, minutes; 0 = any
+  int _maxMin = 0;
+  String _sort = 'relevance'; // relevance | longest | shortest | sources
   int _searchGen = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _box.text = widget.initialQuery.trim();
+    _busy = _box.text.isNotEmpty;
+    gateLoad(() async {
+      await _loadFilter();
+      if (_box.text.trim().isNotEmpty) _search();
+    });
+  }
+
+  Future<void> _loadFilter() async {
+    try {
+      final String? raw = await getPref('adultFilter');
+      if (raw == null || raw.isEmpty) return;
+      final dynamic j = jsonDecode(raw);
+      if (j is! Map || !mounted) return;
+      setState(() {
+        _minMin = (j['min'] as num?)?.toInt() ?? 0;
+        _maxMin = (j['max'] as num?)?.toInt() ?? 0;
+        _keepTrailers = j['trailers'] == true;
+        final String sort = '${j['sort'] ?? 'relevance'}';
+        if (const <String>['relevance', 'longest', 'shortest', 'sources']
+            .contains(sort)) {
+          _sort = sort;
+        }
+      });
+    } catch (e) {
+      debugPrint('adult filter load failed: $e');
+    }
+  }
+
+  Future<void> _saveFilter() => setPref(
+      'adultFilter',
+      jsonEncode(<String, dynamic>{
+        'min': _minMin,
+        'max': _maxMin,
+        'trailers': _keepTrailers,
+        'sort': _sort,
+      }));
+
+  /// Duration min-max + sort over the fetched list. Unknown duration
+  /// (0) is kept: dropping it would silently hide sources whose
+  /// length the site never printed.
+  List<JavItem> get _shown {
+    final List<JavItem> out = <JavItem>[
+      for (final JavItem i in _items)
+        if (i.durationSec <= 0 ||
+            ((_minMin <= 0 || i.durationSec >= _minMin * 60) &&
+                (_maxMin <= 0 || i.durationSec <= _maxMin * 60)))
+          i,
+    ];
+    switch (_sort) {
+      case 'longest':
+        out.sort((JavItem a, JavItem b) =>
+            b.durationSec.compareTo(a.durationSec));
+      case 'shortest':
+        out.sort((JavItem a, JavItem b) =>
+            (a.durationSec <= 0 ? 1 << 30 : a.durationSec)
+                .compareTo(b.durationSec <= 0 ? 1 << 30 : b.durationSec));
+      case 'sources':
+        out.sort((JavItem a, JavItem b) =>
+            b.sources.length.compareTo(a.sources.length));
+    }
+    return out;
+  }
+
+  void _openFilter() {
+    final TextEditingController minBox =
+        TextEditingController(text: _minMin > 0 ? '$_minMin' : '');
+    final TextEditingController maxBox =
+        TextEditingController(text: _maxMin > 0 ? '$_maxMin' : '');
+    String sort = _sort;
+    bool trailers = _keepTrailers;
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (BuildContext c) => StatefulBuilder(
+        builder: (BuildContext c, StateSetter setSheet) => Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+          child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
+            const Text('Filter',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 12),
+            Row(children: <Widget>[
+              Expanded(
+                child: TextField(
+                  controller: minBox,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                      labelText: 'Min minutes', border: OutlineInputBorder()),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: TextField(
+                  controller: maxBox,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                      labelText: 'Max minutes', border: OutlineInputBorder()),
+                ),
+              ),
+            ]),
+            SwitchListTile(
+              title: const Text('Show trailers (0-3 min)'),
+              subtitle:
+                  const Text('PissVids/AnalVids always fully shown'),
+              value: trailers,
+              onChanged: (bool v) => setSheet(() => trailers = v),
+            ),
+            Wrap(spacing: 8, children: <Widget>[
+              for (final (String, String) o in const <(String, String)>[
+                ('relevance', 'Relevance'),
+                ('longest', 'Longest'),
+                ('shortest', 'Shortest'),
+                ('sources', 'Most sources'),
+              ])
+                ChoiceChip(
+                  label: Text(o.$2),
+                  selected: sort == o.$1,
+                  onSelected: (_) => setSheet(() => sort = o.$1),
+                ),
+            ]),
+            const SizedBox(height: 14),
+            Row(children: <Widget>[
+              TextButton(
+                onPressed: () {
+                  setSheet(() {
+                    minBox.clear();
+                    maxBox.clear();
+                    sort = 'relevance';
+                    trailers = false;
+                  });
+                },
+                child: const Text('Reset'),
+              ),
+              const Spacer(),
+              FilledButton(
+                onPressed: () {
+                  final bool trailerChanged = trailers != _keepTrailers;
+                  setState(() {
+                    _minMin = int.tryParse(minBox.text.trim()) ?? 0;
+                    _maxMin = int.tryParse(maxBox.text.trim()) ?? 0;
+                    if (_maxMin > 0 && _minMin > _maxMin) {
+                      final int t = _minMin;
+                      _minMin = _maxMin;
+                      _maxMin = t;
+                    }
+                    _sort = sort;
+                    _keepTrailers = trailers;
+                  });
+                  _saveFilter();
+                  Navigator.of(c).pop();
+                  if (trailerChanged && _box.text.trim().isNotEmpty) {
+                    _search();
+                  }
+                },
+                child: const Text('Apply'),
+              ),
+            ]),
+          ]),
+        ),
+      ),
+    ).whenComplete(() {
+      minBox.dispose();
+      maxBox.dispose();
+    });
+  }
 
   Future<void> _search() async {
     final String q = _box.text.trim();
     if (q.isEmpty || !AdultGate.open) return;
     final int gen = ++_searchGen;
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _searched = false;
+    });
     try {
       final List<JavItem> r = await westernSearch(q,
           enabled: AdultGate.enabledSiteIds, keepTrailers: _keepTrailers);
       if (!mounted || gen != _searchGen) return;
-      setState(() => _items = r);
+      setState(() {
+        _items = r;
+        _searched = true;
+      });
     } catch (e) {
       debugPrint('western search failed: $e');
     } finally {
-      if (mounted && gen == _searchGen) setState(() => _busy = false);
+      if (mounted && gen == _searchGen) {
+        setState(() {
+          _busy = false;
+          _searched = true;
+        });
+      }
     }
   }
 
@@ -3010,7 +6316,7 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
 
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Western')),
+      appBar: AppBar(title: Text(widget.title)),
       body: Column(
         children: <Widget>[
           Padding(
@@ -3020,11 +6326,34 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
               decoration: InputDecoration(
                 hintText: 'FullPorn · xMovies · PissVids · AnalVids…',
                 prefixIcon: const Icon(Icons.search),
-                suffixIcon: IconButton(
-                    icon: const Icon(Icons.travel_explore),
-                    onPressed: _search),
+                suffixIcon: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      if (_box.text.isNotEmpty)
+                        IconButton(
+                          tooltip: 'Clear',
+                          icon: const Icon(Icons.close),
+                          onPressed: () {
+                            _searchGen++;
+                            _box.clear();
+                            setState(() {
+                              _items = <JavItem>[];
+                              _busy = false;
+                              _searched = false;
+                            });
+                          },
+                        ),
+                      IconButton(
+                          tooltip: 'Filter',
+                          icon: const Icon(Icons.tune),
+                          onPressed: _openFilter),
+                      IconButton(
+                          icon: const Icon(Icons.travel_explore),
+                          onPressed: _search),
+                    ]),
                 border: const OutlineInputBorder(),
               ),
+              onChanged: (_) => setState(() {}),
               onSubmitted: (_) => _search(),
             ),
           ),
@@ -3036,15 +6365,30 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
             value: _keepTrailers,
             onChanged: (bool v) {
               setState(() => _keepTrailers = v);
+              _saveFilter();
               // Toggle used to do nothing until a manual re-search.
               if (_box.text.trim().isNotEmpty) _search();
             },
           ),
           if (_busy) const LinearProgressIndicator(),
           Expanded(
-            child: _items.isEmpty
-                ? const Center(child: Text('Search to load videos'))
-                : _grid(context, _items),
+            child: _shown.isEmpty
+                ? Center(
+                    child: _busy
+                        ? const Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              CircularProgressIndicator(),
+                              SizedBox(height: 12),
+                              Text('Checking…'),
+                            ],
+                          )
+                        : Text(_searched
+                            ? (_items.isEmpty
+                                ? 'কিছু পাওয়া যায়নি'
+                                : 'Filter-এ কিছু নেই — duration বাড়ান')
+                            : 'Search to load videos'))
+                : _grid(context, _shown),
           ),
         ],
       ),
@@ -3068,7 +6412,7 @@ class GenericAdultScreen extends StatefulWidget {
 class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   final TextEditingController _box = TextEditingController();
   List<JavItem> _items = <JavItem>[];
-  bool _busy = false;
+  bool _busy = true; // load starts in gateLoad: no not-found flash
   int _loadGen = 0;
 
   @override
@@ -3972,7 +7316,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                       crossAxisCount: gridCols(context, target: 115),
                       crossAxisSpacing: 10,
                       mainAxisSpacing: 10,
-                      childAspectRatio: 0.72,
+                      childAspectRatio: 0.82,
                     ),
                     itemCount: shown.length,
                     itemBuilder: (BuildContext context, int i) {
@@ -4123,12 +7467,24 @@ class _CreatorScreen extends StatelessWidget {
                               children: <Widget>[
                                 InkWell(
                                   onTap: () {
-                                    final String u =
-                                        _url(photos[i]);
-                                    if (AdultGate.open &&
-                                        u.startsWith('http')) {
-                                      browse(u);
-                                    }
+                                    if (!AdultGate.open) return;
+                                    final List<String> urls = <String>[
+                                      for (final Map<String, dynamic> e
+                                          in photos)
+                                        if (_url(e).startsWith('http'))
+                                          _url(e),
+                                    ];
+                                    final int at =
+                                        urls.indexOf(_url(photos[i]));
+                                    if (at < 0) return;
+                                    pushOnce(
+                                        context,
+                                        MaterialPageRoute<void>(
+                                            builder: (_) => _PhotoViewer(
+                                                photos: urls,
+                                                start: at,
+                                                title: creator.name,
+                                                source: creator.source)));
                                   },
                                   child: img.isEmpty
                                       ? const Icon(Icons.photo)

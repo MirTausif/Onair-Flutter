@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import 'adult.dart';
 import 'ai.dart';
+import 'cast.dart';
 import 'bridge.dart';
 import 'show_fetch.dart';
 import 'theme.dart';
@@ -42,8 +43,12 @@ Future<dynamic> getJson(Uri url) async {
 // Platforms (part 26, old OTT_LIST) and Indian platforms (part 27)
 // live in show_fetch.dart: platformNames / indianPlatformNames.
 
+/// Old Show chip rail, in old order (phone videos 2026-12-23):
+/// Trending / Movies / Series / Anime / Asian / Drama Rush / Deshi /
+/// Genres / 18+ Adult / Cast. Each chip swaps the rows below it.
 const _chips = [
-  'Series', 'Anime', 'Asian', 'Drama', 'Deshi', 'Genres', 'Adult 18+', 'Cast',
+  'Trending', 'Movies', 'Series', 'Anime', 'Asian', 'Drama Rush',
+  'Deshi', 'Genres', '18+ Adult', 'Cast',
 ];
 
 /// Poster with guard (parts 9/25): a bad/empty poster URL never goes
@@ -174,7 +179,10 @@ class ShowScreen extends StatefulWidget {
 class _ShowScreenState extends State<ShowScreen> {
   ShowCatalogue? cat;
   String? error;
-  String chip = '';
+  String chip = 'Trending';
+  String dramaSub = 'All';
+  bool searchOpen = false;
+  String searchKind = 'Movie / Series';
   String query = '';
   List<ContinueEntry> cont = [];
   final searchBox = TextEditingController();
@@ -238,42 +246,95 @@ class _ShowScreenState extends State<ShowScreen> {
             }));
   }
 
-  List<ShowItem> _row(String name) {
-    final c = cat;
-    if (c == null) return const [];
-    switch (name) {
-      case 'Trending Now':
-        return c.browse(limit: 24);
-      case 'Now Playing':
-        return c.browse(type: 'movie', skip: 24, limit: 24);
-      case 'Airing Now':
-        return c.browse(type: 'tv', limit: 24);
-      case 'Popular Series':
-        return c.browse(type: 'tv', skip: 24, limit: 24);
-      case 'Series':
-        return c.browse(type: 'tv', limit: 24);
-      case 'Anime':
-        return c.browse(site: 'anix', limit: 24);
-      case 'Asian':
-        return c.browse(site: 'katdrama', limit: 24);
-      case 'Drama':
-        return c.browse(word: 'drama', limit: 24);
-      case 'Deshi':
-        return c.browse(word: 'bangla', limit: 24);
-      default:
-        return c.browse(word: name.toLowerCase(), limit: 24);
-    }
+  List<ShowItem> _b(
+          {String type = '', String site = '', String word = '', int skip = 0}) =>
+      cat?.browse(type: type, site: site, word: word, skip: skip, limit: 24) ??
+      const [];
+
+  /// Rows under the selected chip, old headings in old order.
+  /// Empty rows are hidden instead of old empty placeholder boxes.
+  List<(String, List<ShowItem>)> get _sections {
+    final all = switch (chip) {
+      'Movies' => [
+          ('Popular Movies', _b(type: 'movie')),
+          ('Top Rated Movies', _b(type: 'movie', skip: 24)),
+          ('Hollywood Blockbusters', _b(type: 'movie', skip: 48)),
+          ('Bangla Movies', _b(type: 'movie', word: 'bangla')),
+          ('Tamil Movies', _b(type: 'movie', word: 'tamil')),
+          ('Telugu Movies', _b(type: 'movie', word: 'telugu')),
+        ],
+      'Series' => [
+          ('Popular Series', _b(type: 'tv')),
+          ('Top Rated Series', _b(type: 'tv', skip: 24)),
+        ],
+      'Anime' => [
+          ('Trending', _b(site: 'anix')),
+          ('This Season', _b(site: 'anix', skip: 24)),
+          ('Popular', _b(site: 'anix', skip: 48)),
+          ('Top Rated', _b(site: 'anix', skip: 72)),
+          ('Upcoming', _b(site: 'anix', skip: 96)),
+          ('Movies', _b(site: 'anix', type: 'movie')),
+        ],
+      'Asian' => [
+          ('K-Drama', _b(word: 'korean')),
+          ('C-Drama', _b(word: 'chinese')),
+          ('Japanese Dramas', _b(word: 'japanese')),
+          ('Malaysian Entertainment', _b(word: 'malaysian')),
+          ('Korean Cinema', _b(type: 'movie', word: 'korean')),
+          ('Taiwanese Dramas', _b(word: 'taiwan')),
+        ],
+      'Drama Rush' => [
+          (
+            'Drama Rush',
+            _b(word: dramaSub == 'All' ? 'drama' : dramaSub.toLowerCase())
+          ),
+        ],
+      'Deshi' => [
+          ('Bangla Movies', _b(word: 'bangla')),
+        ],
+      'Genres' => [
+          for (final g in const [
+            'Action', 'Comedy', 'Adventure', 'Animation', 'Crime',
+            'Horror', 'Romance', 'Sci-Fi', 'Thriller', 'Drama',
+          ])
+            (g, _b(word: g.toLowerCase())),
+        ],
+      _ => [
+          ('Trending Now', _b()),
+          ('Airing Now', _b(type: 'tv')),
+          ('Upcoming Movies', _b(type: 'movie', skip: 24)),
+        ],
+    };
+    return [for (final r in all) if (r.$2.isNotEmpty) r];
   }
 
-  List<String> get _rows => chip.isEmpty
-      ? const ['Trending Now', 'Now Playing', 'Airing Now', 'Popular Series']
-      : [chip];
-
-  Widget _heading(String text) => Padding(
+  /// Old row heading: title + chevron, tap opens the full grid page
+  /// (with its own in-row search) like old Airing Now / Platforms.
+  Widget _heading(String text, {VoidCallback? onTap}) => Padding(
         padding: const EdgeInsets.fromLTRB(0, 22, 0, 10),
-        child: Text(text,
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+        child: GestureDetector(
+          onTap: onTap,
+          behavior: HitTestBehavior.opaque,
+          child: Row(children: [
+            Expanded(
+              child: Text(text,
+                  style: const TextStyle(
+                      fontSize: 18, fontWeight: FontWeight.w700)),
+            ),
+            if (onTap != null) const Icon(Icons.chevron_right, size: 20),
+          ]),
+        ),
       );
+
+  void _openRowPage(String title, List<ShowItem> items) {
+    pushOnce(
+        context,
+        MaterialPageRoute<void>(
+            builder: (_) => _RowPage(title, items,
+                onOpen: (item) => _open(item,
+                    preferredSite:
+                        item.sources.isEmpty ? '' : item.sources.first.site))));
+  }
 
   Widget _posterCard(ShowItem item,
       {double width = 120, VoidCallback? onTap}) {
@@ -368,8 +429,7 @@ class _ShowScreenState extends State<ShowScreen> {
   double _posterCellWidth(BuildContext context, int cols, double pad) =>
       (MediaQuery.sizeOf(context).width - pad - (cols - 1) * 10) / cols;
 
-  Widget _posterRow(String name) {
-    final items = _row(name);
+  Widget _posterRow(List<ShowItem> items) {
     if (items.isEmpty) return const Text('কিছু পাওয়া যায়নি');
     return SizedBox(
       height: _rowHeight(context),
@@ -385,7 +445,7 @@ class _ShowScreenState extends State<ShowScreen> {
   }
 
   Widget _hero() {
-    final items = _row('Trending Now');
+    final items = _b();
     if (items.isEmpty) return const SizedBox(height: 8);
     final m = items.first;
     // excludeChild:false — the inner Details button stays reachable.
@@ -419,6 +479,10 @@ class _ShowScreenState extends State<ShowScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  if (m.primarySite.isNotEmpty)
+                    Text(m.primarySite,
+                        style: const TextStyle(
+                            color: Colors.white70, fontSize: 12)),
                   Text(m.title,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
@@ -428,6 +492,9 @@ class _ShowScreenState extends State<ShowScreen> {
                           fontWeight: FontWeight.w800)),
                   const SizedBox(height: 8),
                   FilledButton(
+                      style: FilledButton.styleFrom(
+                          backgroundColor: Colors.white,
+                          foregroundColor: Colors.black),
                       onPressed: () => _open(m),
                       child: const Text('Details')),
                 ],
@@ -440,64 +507,145 @@ class _ShowScreenState extends State<ShowScreen> {
     );
   }
 
+  Future<void> _openPlatform(String name) async {
+    final c = cat;
+    if (c == null) return;
+    // Ullu/ALTT/Kooku/PrimeShots: adult platforms, 18+ gate first
+    // (part 27); their titles come from the gated adult lane.
+    // Gate state is read for every platform: with 18+ on,
+    // adult-flagged titles also belong on their own platform
+    // page (Hoichoi/Netflix/Prime), not nowhere.
+    // Gate truly open (18+ ON + PIN entered), not the raw pref:
+    // reading adult18 alone let a PIN-locked user straight into
+    // Ullu/ALTT titles and adult-flagged rows on other platforms.
+    final adult = AdultGate.open;
+    if (adultPlatforms.contains(name) && !adult) {
+      _note(AdultGate.enabled.value
+          ? '$name 18+ platform — Adult tab-এ PIN দিন'
+          : '$name 18+ platform — Settings থেকে Adult 18+ চালু করুন');
+      return;
+    }
+    final items = c.platformItems(name, adult: adult);
+    if (!mounted) return;
+    pushOnce(context, MaterialPageRoute<void>(
+        builder: (_) => _PlatformPage(name, items, c,
+            deepto: name == 'Deepto Play')));
+  }
+
+  /// Old platform tile: square logo box with the name under it.
+  /// Exact platform logo assets are not in the Flutter bundle yet
+  /// (only indian-logos.js), so the box holds a letter placeholder,
+  /// never a poster/photo as a logo.
   Widget _platformChip(String name) => SizedBox(
         width: 84,
-        child: Glass(
-          radius: 18,
-          padding: const EdgeInsets.all(6),
-          onTap: () async {
-            final c = cat;
-            if (c == null) return;
-            // Ullu/ALTT/Kooku/PrimeShots: adult platforms, 18+ gate first
-            // (part 27); their titles come from the gated adult lane.
-            // Gate state is read for every platform: with 18+ on,
-            // adult-flagged titles also belong on their own platform
-            // page (Hoichoi/Netflix/Prime), not nowhere.
-            // Gate truly open (18+ ON + PIN entered), not the raw pref:
-            // reading adult18 alone let a PIN-locked user straight into
-            // Ullu/ALTT titles and adult-flagged rows on other platforms.
-            final adult = AdultGate.open;
-            if (adultPlatforms.contains(name) && !adult) {
-              _note(AdultGate.enabled.value
-                  ? '$name 18+ platform — Adult tab-এ PIN দিন'
-                  : '$name 18+ platform — Settings থেকে Adult 18+ চালু করুন');
-              return;
-            }
-            final items = c.platformItems(name, adult: adult);
-            if (!mounted) return;
-            pushOnce(context, MaterialPageRoute<void>(
-                builder: (_) => _PlatformPage(name, items, c,
-                    deepto: name == 'Deepto Play')));
-          },
-          child: Center(
-            child: Text(name,
-                maxLines: 2,
+        child: GestureDetector(
+          onTap: () => _openPlatform(name),
+          child: Column(children: [
+            Glass(
+              radius: 18,
+              padding: const EdgeInsets.all(6),
+              child: SizedBox(
+                height: 52,
+                child: Center(
+                  child: Text(name[0].toUpperCase(),
+                      style: const TextStyle(
+                          fontSize: 24, fontWeight: FontWeight.w800)),
+                ),
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(name,
+                maxLines: 1,
                 textAlign: TextAlign.center,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12)),
-          ),
+                style: const TextStyle(fontSize: 11)),
+          ]),
         ),
       );
 
-  Future<void> _pickGenre() async {
-    const genres = [
-      'Action', 'Comedy', 'Crime', 'Horror', 'Romance', 'Sci-Fi',
-      'Thriller', 'Drama', 'Animation',
-    ];
-    final name = await showModalBottomSheet<String>(
-      context: context,
-      builder: (sheet) => ListView(shrinkWrap: true, children: [
-        for (final g in genres)
-          ListTile(title: Text(g), onTap: () => Navigator.pop(sheet, g)),
-      ]),
+  void _openPlatformsPage() {
+    final names = <String>{
+      ...platformNames,
+      ...indianPlatformNames,
+    }.toList();
+    pushOnce(
+        context,
+        MaterialPageRoute<void>(
+            builder: (_) => Scaffold(
+                  appBar: AppBar(title: const Text('Platforms')),
+                  body: GridView.builder(
+                    padding: const EdgeInsets.all(14),
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 3,
+                      mainAxisSpacing: 14,
+                      crossAxisSpacing: 14,
+                      childAspectRatio: 0.92,
+                    ),
+                    itemCount: names.length,
+                    itemBuilder: (_, i) =>
+                        Align(child: _platformChip(names[i])),
+                  ),
+                )));
+  }
+
+  /// Old coloured chip pill (flame Trending, pink 18+ Adult, ...).
+  Widget _chipPill(String name) {
+    final (icon, color) = switch (name) {
+      'Trending' => (Icons.local_fire_department, Colors.deepOrange),
+      'Movies' => (Icons.movie_outlined, Colors.amber),
+      'Series' => (Icons.tv_outlined, Colors.deepPurple),
+      'Anime' => (Icons.animation, Colors.pink),
+      'Asian' => (Icons.language, Colors.orange),
+      'Drama Rush' => (Icons.bolt, Colors.deepOrange),
+      'Deshi' => (Icons.flag_outlined, Colors.green),
+      'Genres' => (Icons.grid_view_outlined, Colors.blue),
+      '18+ Adult' => (Icons.lock_outline, Colors.pink),
+      _ => (Icons.person_outline, Colors.teal),
+    };
+    final selected = chip == name;
+    return GestureDetector(
+      onTap: () {
+        if (name == 'Cast') {
+          // Old Cast chip opened the Cast page; it used to only
+          // show a snackbar here (dead control).
+          pushOnce(
+              context,
+              MaterialPageRoute<void>(
+                  builder: (_) =>
+                      const Scaffold(body: CastScreen(showBack: true))));
+        } else {
+          setState(() => chip = name);
+        }
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+        decoration: BoxDecoration(
+          color: selected
+              ? color
+              : Theme.of(context)
+                  .colorScheme
+                  .onSurface
+                  .withValues(alpha: .08),
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon,
+              size: 16,
+              color: selected ? Colors.white : color),
+          const SizedBox(width: 6),
+          Text(name,
+              style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: selected ? Colors.white : null)),
+        ]),
+      ),
     );
-    if (name != null && mounted) setState(() => chip = name);
   }
 
   @override
   Widget build(BuildContext context) {
     final pad = MediaQuery.paddingOf(context);
-    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
     if (error != null) {
       return Center(
           child: TextButton(onPressed: _load, child: Text('$error\nRetry')));
@@ -505,13 +653,33 @@ class _ShowScreenState extends State<ShowScreen> {
     if (cat == null) {
       return const Center(child: CircularProgressIndicator());
     }
-    final String sKey = '${identityHashCode(cat)}|${query.trim()}';
+    final String sKey = '${identityHashCode(cat)}|${query.trim()}|$searchKind';
     if (_searchKey != sKey) {
       _searchKey = sKey;
-      _searchCache =
+      final found =
           query.trim().isEmpty ? const <ShowItem>[] : cat!.search(query);
+      // Old search-kind dropdown: Anime keeps only anime-source
+      // cards; adult kinds never search the Show catalogue here,
+      // they route through the gated Adult hub (see dropdown).
+      _searchCache = switch (searchKind) {
+        'Anime' => [
+            for (final i in found)
+              if (i.sources.any((x) => x.isAnime)) i
+          ],
+        // Adult web series live in the catalogue on Ullu/ALTT/…:
+        // search the typed query, keep only adult-platform sources.
+        'Adult Web Series' => [
+            for (final i in found)
+              if (i.sources.any((x) =>
+                  x.adult || adultPlatforms.contains(x.siteName)))
+                i
+          ],
+        'JAV' || 'Adult Content' => const <ShowItem>[],
+        _ => found,
+      };
     }
     final results = _searchCache;
+    final sections = chip == '18+ Adult' ? const [] : _sections;
     // Adult-platform continue entries stay hidden while the gate is
     // OFF or PIN-locked (title + poster would leak on the Show tab).
     final visibleCont = AdultGate.open
@@ -531,64 +699,135 @@ class _ShowScreenState extends State<ShowScreen> {
           padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, 0),
           sliver: SliverList.list(children: [
         Row(children: [
-          Expanded(
-            child:
-                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('ONAIR',
-                  style:
-                      TextStyle(fontSize: 12, letterSpacing: 2, color: muted)),
-              const Text('Show',
-                  style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
-            ]),
+          const Expanded(
+            child: Text('Show',
+                style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
           ),
           IconButton(
             tooltip: 'Downloads',
             icon: const Icon(Icons.download_outlined),
-            onPressed: () => pushOnce(context, 
+            onPressed: () => pushOnce(context,
                 MaterialPageRoute<void>(
                     builder: (_) => const DownloadsScreen())),
           ),
-        ]),
-        const SizedBox(height: 10),
-        TextField(
-          controller: searchBox,
-          textInputAction: TextInputAction.search,
-          // Debounced: cat.search scans every catalogue source
-          // synchronously in build, so each keystroke paid a full
-          // scan for a query the next keystroke replaced (typing
-          // lag). 180 ms still feels instant; clear is immediate.
-          onChanged: (v) {
-            _searchDebounce?.cancel();
-            if (v.trim().isEmpty) {
-              if (query.isNotEmpty || v.isEmpty) {
-                setState(() => query = '');
+          IconButton(
+            tooltip: 'Search',
+            icon: Icon(searchOpen ? Icons.close : Icons.search),
+            onPressed: () => setState(() {
+              searchOpen = !searchOpen;
+              if (!searchOpen) {
+                query = '';
+                searchBox.clear();
               }
-              return;
-            }
-            // First keystroke: rebuild once so the clear button
-            // appears now, not after the debounce fires.
-            if (query.isEmpty && v.length == 1) setState(() {});
-            _searchDebounce =
-                Timer(const Duration(milliseconds: 180), () {
-              if (mounted && query != v) setState(() => query = v);
-            });
-          },
-          decoration: InputDecoration(
-            hintText: 'Search movies, series, anime…',
-            prefixIcon: const Icon(Icons.search),
-            suffixIcon: searchBox.text.isEmpty
-                ? null
-                : IconButton(
-                    icon: const Icon(Icons.close),
-                    onPressed: () {
-                      _searchDebounce?.cancel();
-                      setState(() {
-                        query = '';
-                        searchBox.clear();
-                      });
-                    }),
+            }),
           ),
-        ),
+        ]),
+        if (searchOpen || query.trim().isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Row(children: [
+            Expanded(
+              child: TextField(
+                controller: searchBox,
+                autofocus: searchOpen,
+                textInputAction: TextInputAction.search,
+                onSubmitted: (v) {
+                  final q = v.trim();
+                  if (q.isEmpty || !AdultGate.open) return;
+                  if (searchKind == 'JAV') {
+                    pushOnce(context, MaterialPageRoute<void>(
+                        builder: (_) => JavHubScreen(initialQuery: q)));
+                  } else if (searchKind == 'Adult Content') {
+                    pushOnce(context, MaterialPageRoute<void>(
+                        builder: (_) => WesternScreen(initialQuery: q)));
+                  }
+                },
+                // Debounced: cat.search scans every catalogue source
+                // synchronously in build, so each keystroke paid a full
+                // scan for a query the next keystroke replaced (typing
+                // lag). 180 ms still feels instant; clear is immediate.
+                onChanged: (v) {
+                  _searchDebounce?.cancel();
+                  if (v.trim().isEmpty) {
+                    if (query.isNotEmpty || v.isEmpty) {
+                      setState(() => query = '');
+                    }
+                    return;
+                  }
+                  if (query.isEmpty && v.length == 1) setState(() {});
+                  _searchDebounce =
+                      Timer(const Duration(milliseconds: 180), () {
+                    if (mounted && query != v) setState(() => query = v);
+                  });
+                },
+                decoration: InputDecoration(
+                  hintText: switch (searchKind) {
+                    'JAV' => 'Search JAV code, actress, studio…',
+                    'Adult Content' => 'Search adult content…',
+                    'Adult Web Series' => 'Search adult web series…',
+                    'Anime' => 'Search anime…',
+                    _ => 'Search movies, series…',
+                  },
+                  prefixIcon: const Icon(Icons.search),
+                  suffixIcon: searchBox.text.isEmpty
+                      ? null
+                      : IconButton(
+                          icon: const Icon(Icons.close),
+                          onPressed: () {
+                            _searchDebounce?.cancel();
+                            setState(() {
+                              query = '';
+                              searchBox.clear();
+                            });
+                          }),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            // Old kind dropdown next to the search box.
+            PopupMenuButton<String>(
+              initialValue: searchKind,
+              onSelected: (kind) {
+                if (kind == 'Movie / Series' || kind == 'Anime') {
+                  setState(() => searchKind = kind);
+                  return;
+                }
+                if (!AdultGate.open) {
+                  _note(AdultGate.enabled.value
+                      ? 'Adult tab-এ PIN দিন'
+                      : 'Adult 18+ Settings থেকে চালু করুন');
+                  return;
+                }
+                // JAV / Adult scopes search the typed query itself,
+                // not just open a bare hub to retype into.
+                final q = searchBox.text.trim();
+                setState(() {
+                  searchKind = kind;
+                  query = q;
+                });
+                if (kind == 'JAV') {
+                  pushOnce(context, MaterialPageRoute<void>(
+                      builder: (_) => JavHubScreen(initialQuery: q)));
+                } else if (kind == 'Adult Content') {
+                  pushOnce(context, MaterialPageRoute<void>(
+                      builder: (_) => WesternScreen(initialQuery: q)));
+                }
+                // Adult Web Series stays here: the grid below is
+                // the catalogue filtered to adult platforms.
+              },
+              itemBuilder: (_) => [
+                for (final k in const [
+                  'Movie / Series', 'Anime', 'JAV', 'Adult Content',
+                  'Adult Web Series',
+                ])
+                  PopupMenuItem(value: k, child: Text(k)),
+              ],
+              child: Chip(
+                label: Text(searchKind, style: const TextStyle(fontSize: 12)),
+                avatar: const Icon(Icons.arrow_drop_down, size: 18),
+              ),
+            ),
+          ]),
+        ],
           ]),
         ),
         if (query.trim().isNotEmpty) ...[
@@ -600,8 +839,26 @@ class _ShowScreenState extends State<ShowScreen> {
           if (results.isEmpty)
             SliverPadding(
               padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
-              sliver: const SliverToBoxAdapter(
-                  child: Text('কিছু পাওয়া যায়নি')),
+              sliver: SliverToBoxAdapter(
+                  child: (searchKind == 'JAV' ||
+                          searchKind == 'Adult Content')
+                      ? FilledButton.icon(
+                          onPressed: () {
+                            if (!AdultGate.open) return;
+                            final q = query.trim();
+                            pushOnce(
+                                context,
+                                MaterialPageRoute<void>(
+                                    builder: (_) => searchKind == 'JAV'
+                                        ? JavHubScreen(initialQuery: q)
+                                        : WesternScreen(
+                                            initialQuery: q)));
+                          },
+                          icon: const Icon(Icons.search),
+                          label: Text(
+                              '$searchKind-এ "${query.trim()}" search করুন'),
+                        )
+                      : const Text('কিছু পাওয়া যায়নি')),
             )
           else
             SliverPadding(
@@ -678,9 +935,9 @@ class _ShowScreenState extends State<ShowScreen> {
               ),
             ),
           ],
-          _heading('Platforms'),
+          _heading('Platforms', onTap: _openPlatformsPage),
           SizedBox(
-            height: 146,
+            height: 176,
             // Builder, not GridView.count(children:): all 49 Glass
             // platform chips were built on every Show build even
             // though ~8 are visible in the horizontal rail.
@@ -691,16 +948,16 @@ class _ShowScreenState extends State<ShowScreen> {
                 crossAxisCount: 2,
                 mainAxisSpacing: 8,
                 crossAxisSpacing: 8,
-                childAspectRatio: 69 / 84,
+                childAspectRatio: 84 / 84,
               ),
               padding: EdgeInsets.zero,
               itemCount: platformNames.length,
               itemBuilder: (_, i) => _platformChip(platformNames[i]),
             ),
           ),
-          _heading('Indian Platforms'),
+          _heading('Indian Platforms', onTap: _openPlatformsPage),
           SizedBox(
-            height: 72,
+            height: 88,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               itemCount: indianPlatformNames.length,
@@ -716,8 +973,16 @@ class _ShowScreenState extends State<ShowScreen> {
               Icon(Icons.auto_awesome),
               SizedBox(width: 12),
               Expanded(
-                  child:
-                      Text('Not sure which movie, series or anime to watch?')),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text("Let's ask AI!",
+                          style: TextStyle(fontWeight: FontWeight.w700)),
+                      Text(
+                          'Not sure which movie, series or anime to watch?',
+                          style: TextStyle(fontSize: 12)),
+                    ]),
+              ),
               Icon(Icons.chevron_right),
             ]),
           ),
@@ -728,40 +993,170 @@ class _ShowScreenState extends State<ShowScreen> {
               for (final name in _chips)
                 Padding(
                   padding: const EdgeInsets.only(right: 8),
-                  child: ChoiceChip(
-                    label: Text(name),
-                    selected: chip == name,
-                    onSelected: (on) {
-                      if (name == 'Genres') {
-                        _pickGenre();
-                      } else if (name == 'Adult 18+') {
-                        // AdultGate.open, not the adult18 pref: this chip
-                        // pushed the hub directly, bypassing a set PIN.
-                        if (AdultGate.open) {
-                          pushOnce(context, MaterialPageRoute(
-                              builder: (_) => const AdultHubScreen()));
-                        } else {
-                          _note(AdultGate.enabled.value
-                              ? 'Adult tab-এ PIN দিন'
-                              : 'Adult 18+ Settings থেকে চালু করুন');
-                        }
-                      } else if (name == 'Cast') {
-                        _note('Cast খুঁজতে উপরে নাম লিখুন');
-                      } else {
-                        setState(() => chip = on ? name : '');
-                      }
-                    },
-                  ),
+                  child: _chipPill(name),
                 ),
             ]),
           ),
-          for (final r in _rows) ...[
-            _heading(r),
-            _posterRow(r),
+          if (chip == 'Drama Rush') ...[
+            const SizedBox(height: 12),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(children: [
+                for (final sub in const ['All', 'CEO', 'Romance', 'Family'])
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(sub),
+                      selected: dramaSub == sub,
+                      onSelected: (_) => setState(() => dramaSub = sub),
+                    ),
+                  ),
+              ]),
+            ),
           ],
+          if (chip == '18+ Adult') ...[
+            const SizedBox(height: 16),
+            Glass(
+              onTap: () {
+                if (AdultGate.open) {
+                  pushOnce(context, MaterialPageRoute<void>(
+                      builder: (_) => const AdultHubScreen()));
+                } else {
+                  _note(AdultGate.enabled.value
+                      ? 'Adult tab-এ PIN দিন'
+                      : 'Adult 18+ Settings থেকে চালু করুন');
+                }
+              },
+              child: const Row(children: [
+                Chip(
+                    label: Text('18+',
+                        style: TextStyle(fontWeight: FontWeight.w800))),
+                SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Adult',
+                            style: TextStyle(
+                                fontSize: 17, fontWeight: FontWeight.w800)),
+                        Text('55 categories',
+                            style: TextStyle(fontSize: 12)),
+                      ]),
+                ),
+                Icon(Icons.chevron_right),
+              ]),
+            ),
+          ] else if (sections.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(top: 24),
+              child: Text('কিছু পাওয়া যায়নি'),
+            )
+          else
+            for (final section in sections) ...[
+              _heading(section.$1,
+                  onTap: () => _openRowPage(section.$1, section.$2)),
+              _posterRow(section.$2),
+            ],
             ]),
           ),
       ],
+    );
+  }
+}
+
+/// Full grid page for one Show row (old heading-chevron page):
+/// title, "Search in <row>" filter, poster grid.
+class _RowPage extends StatefulWidget {
+  const _RowPage(this.title, this.items, {required this.onOpen});
+  final String title;
+  final List<ShowItem> items;
+  final void Function(ShowItem) onOpen;
+  @override
+  State<_RowPage> createState() => _RowPageState();
+}
+
+class _RowPageState extends State<_RowPage> {
+  String filter = '';
+  @override
+  Widget build(BuildContext context) {
+    final q = showNorm(filter);
+    final shown = q.isEmpty
+        ? widget.items
+        : [
+            for (final i in widget.items)
+              if (showNorm(i.title).contains(q)) i
+          ];
+    final cols = gridCols(context, target: 115);
+    final cell =
+        (MediaQuery.sizeOf(context).width - 28 - (cols - 1) * 10) / cols;
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.title)),
+      body: Column(children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+          child: TextField(
+            onChanged: (v) => setState(() => filter = v.trim()),
+            decoration: InputDecoration(
+              hintText: 'Search in ${widget.title}',
+              prefixIcon: const Icon(Icons.search),
+              isDense: true,
+            ),
+          ),
+        ),
+        Expanded(
+          child: shown.isEmpty
+              ? const Center(child: Text('কিছু পাওয়া যায়নি'))
+              : GridView.builder(
+                  cacheExtent: 600,
+                  padding: const EdgeInsets.all(14),
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: cols,
+                    mainAxisSpacing: 12,
+                    crossAxisSpacing: 10,
+                    childAspectRatio:
+                        cell / (cell * 1.5 + 6 + 44 * fontGrow(context)),
+                  ),
+                  itemCount: shown.length,
+                  itemBuilder: (_, i) {
+                    final item = shown[i];
+                    return RepaintBoundary(
+                      child: PosterSemantics(
+                        label: item.title,
+                        onTap: () => widget.onOpen(item),
+                        child: GestureDetector(
+                          onTap: () => widget.onOpen(item),
+                          child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(14),
+                                  child: _posterImage(context, item.poster,
+                                      width: cell,
+                                      height: cell * 1.5,
+                                      fallbacks: [
+                                        for (final x in item.sources) x.poster
+                                      ]),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(item.title,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600)),
+                                Text(
+                                    '${item.year} · ${item.sources.length} sources',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 11)),
+                              ]),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ]),
     );
   }
 }
@@ -1575,6 +1970,8 @@ class _ShowDetailState extends State<ShowDetail> {
                   Text('${sources.length} sources'),
                   if (overview.isNotEmpty) ...[
                     const SizedBox(height: 8),
+                    const Text('Storyline',
+                        style: TextStyle(fontWeight: FontWeight.w700)),
                     Text(overview, maxLines: 6, overflow: TextOverflow.ellipsis),
                   ],
                 ]),
@@ -1718,26 +2115,29 @@ class _ShowDetailState extends State<ShowDetail> {
             onTap: () => _playOption(o),
           ),
         const SizedBox(height: 18),
-        const Text('Where to watch',
+        Text('Where to watch · ${sources.length} websites',
             style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-        for (final s in sources)
+        for (var si = 0; si < sources.length; si++)
           ListTile(
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.open_in_browser),
-            title: Text(s.siteName),
+            title: Text(sources[si].siteName),
             subtitle: Text(
-                s.site == 'deeptoplay'
-                    ? (s.hasVideo
-                        ? '${s.title} · Deepto Play-তেই চলবে (VIP সহ)'
-                        : '${s.title} · Deepto Play search page (exact page catalogue-এ নেই)')
-                    : (s.hasVideo
-                        ? s.title
-                        : '${s.title} · no video proof'),
+                sources[si].site == 'deeptoplay'
+                    ? (sources[si].hasVideo
+                        ? '${sources[si].title} · Deepto Play-তেই চলবে (VIP সহ)'
+                        : '${sources[si].title} · Deepto Play search page (exact page catalogue-এ নেই)')
+                    : (sources[si].hasVideo
+                        ? sources[si].title
+                        : '${sources[si].title} · no video proof'),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis),
-            trailing: s.dub ? const Text('DUB') : null,
+            trailing: Text(
+                '${sources[si].dub ? 'DUB · ' : ''}'
+                '${si == 0 ? 'Best match' : 'Found'}',
+                style: const TextStyle(fontSize: 11)),
             // Empty pageUrl row was a dead tap (browse('')).
-            onTap: s.pageUrl.isEmpty ? null : () => browse(s.pageUrl),
+            onTap: sources[si].pageUrl.isEmpty ? null : () => browse(sources[si].pageUrl),
           ),
       ]),
     );
