@@ -345,6 +345,11 @@ class PlayerActivity : Activity() {
         // queues, whose menus stay track-only.
         val rawMetas = intent.getStringArrayListExtra("metas") ?: arrayListOf()
         val metas = keptIndices.map { rawMetas.getOrNull(it) ?: "" }
+        // Adaptive YouTube rows: separate audio track per item,
+        // same landing-filter alignment as names/referers/metas.
+        val rawAudioUrls =
+            intent.getStringArrayListExtra("audioUrls") ?: arrayListOf()
+        val audioUrls = keptIndices.map { rawAudioUrls.getOrNull(it) ?: "" }
         val hasMetas = metas.any { it.contains('|') }
         queueSize = urls.size
         hasMetasQueue = hasMetas
@@ -377,9 +382,10 @@ class PlayerActivity : Activity() {
         // Build can throw on a phone with no usable codec/provider:
         // toast + finish instead of crashing onCreate (Kick/YouTube/
         // Show all land here through the bridge play call).
+        val dsFactory = DefaultDataSource.Factory(this, http)
         val p = try {
             ExoPlayer.Builder(this)
-                .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this, http)))
+                .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
                 .build()
         } catch (e: Exception) {
             toast("এই ফোনে player চালু করা যায়নি")
@@ -1316,7 +1322,7 @@ class PlayerActivity : Activity() {
         // startMs = JAVair live offset inside the first item (46);
         // ExoPlayer seeks before first frame, seekbar/duration then
         // come from the real stream, not the schedule estimate.
-        p.setMediaItems(urls.mapIndexed { i, u ->
+        val items = urls.mapIndexed { i, u ->
             MediaItem.Builder().setUri(u)
                 .apply {
                     ScopedHttpDataSourceFactory.mediaMimeType(u)
@@ -1324,7 +1330,29 @@ class PlayerActivity : Activity() {
                 }
                 .setMediaMetadata(MediaMetadata.Builder().setTitle(names[i]).build())
                 .build()
-        }, startIndex, startPosMs)
+        }
+        if (audioUrls.any { it.startsWith("https://") }) {
+            // Adaptive YouTube rows are video-only: merge each
+            // item's audio track (old app did the same) or the
+            // picture plays silent. Items without an audio track
+            // go through the default factory unchanged (HLS/muxed).
+            val sourceFactory = DefaultMediaSourceFactory(dsFactory)
+            p.setMediaSources(items.mapIndexed { i, item ->
+                val audio = audioUrls.getOrNull(i) ?: ""
+                if (audio.startsWith("https://")) {
+                    androidx.media3.exoplayer.source.MergingMediaSource(
+                        sourceFactory.createMediaSource(item),
+                        androidx.media3.exoplayer.source
+                            .ProgressiveMediaSource.Factory(dsFactory)
+                            .createMediaSource(
+                                MediaItem.Builder().setUri(audio).build()))
+                } else {
+                    sourceFactory.createMediaSource(item)
+                }
+            }, startIndex, startPosMs)
+        } else {
+            p.setMediaItems(items, startIndex, startPosMs)
+        }
         p.prepare()
         p.playWhenReady = true
         registerPipReceiver()

@@ -1787,6 +1787,66 @@ class _PlatformPageState extends State<_PlatformPage> {
       );
 }
 
+/// Duplicate/junk source-row key (same rule as adult detail):
+/// scheme/www/trailing-slash/tracking-query variants of one page
+/// or stream are one row, not repeated Where/Source rows.
+String _showRowKey(String url) {
+  final Uri? uri = Uri.tryParse(url.trim());
+  if (uri == null || uri.host.isEmpty) return url.trim().toLowerCase();
+  String host = uri.host.toLowerCase();
+  if (host.startsWith('www.')) host = host.substring(4);
+  String path = uri.path.toLowerCase().replaceAll(RegExp(r'/+'), '/');
+  while (path.length > 1 && path.endsWith('/')) {
+    path = path.substring(0, path.length - 1);
+  }
+  final List<String> keep = <String>[
+    for (final MapEntry<String, String> e in uri.queryParameters.entries)
+      if (!e.key.toLowerCase().startsWith('utm_') &&
+          !const <String>{'ref', 'referer', 'token', 'expiry', 'expires', 'sig', 'signature', 'auth', 'key'}
+              .contains(e.key.toLowerCase()))
+        '${e.key}=${e.value}',
+  ]..sort();
+  return '$host$path${keep.isEmpty ? '' : '?${keep.join('&')}'}';
+}
+
+/// One row per site+page, grouped by website in first-appearance
+/// (priority) order: interleaved same-site rows repeated the
+/// Where website card and the Source heading.
+List<ShowSource> _dedupeShowSources(List<ShowSource> list) {
+  final Set<String> seen = <String>{};
+  final List<ShowSource> uniq = <ShowSource>[
+    for (final ShowSource x in list)
+      if (x.pageUrl.isEmpty
+          ? seen.add('${x.site}|${x.title.toLowerCase()}|empty')
+          : seen.add('${x.site}|${_showRowKey(x.pageUrl)}'))
+        x,
+  ];
+  final Map<String, int> siteOrder = <String, int>{};
+  for (final ShowSource x in uniq) {
+    siteOrder.putIfAbsent(x.site, () => siteOrder.length);
+  }
+  final Map<ShowSource, int> at = <ShowSource, int>{
+    for (int i = 0; i < uniq.length; i++) uniq[i]: i,
+  };
+  uniq.sort((ShowSource a, ShowSource b) {
+    final int bySite =
+        (siteOrder[a.site] ?? 0).compareTo(siteOrder[b.site] ?? 0);
+    return bySite != 0 ? bySite : (at[a] ?? 0).compareTo(at[b] ?? 0);
+  });
+  return uniq;
+}
+
+List<StreamOption> _dedupeOptions(List<StreamOption> list) {
+  final Set<String> seen = <String>{};
+  return <StreamOption>[
+    for (final StreamOption o in list)
+      if (o.url.startsWith('http') &&
+          !o.label.trim().startsWith('http') &&
+          seen.add(_showRowKey(o.url)))
+        o,
+  ];
+}
+
 /// Detail: Where to watch (website title pages) + Source (every catalogue
 /// site, priority ordered) + server/quality/episode options (parts 10-23).
 class ShowDetail extends StatefulWidget {
@@ -1947,6 +2007,7 @@ class _ShowDetailState extends State<ShowDetail> {
         ...list,
       ];
     }
+    list = _dedupeShowSources(list);
     setState(() {
       sources = list;
       selected = list.isEmpty ? null : list.first;
@@ -2194,11 +2255,11 @@ class _ShowDetailState extends State<ShowDetail> {
         _optsCache[_optKey(found)] = o.options;
         setState(() {
           final at = sources.lastIndexWhere((x) => x.site == 'movielinkbd');
-          sources = [
+          sources = _dedupeShowSources([
             ...sources.sublist(0, at + 1),
             found,
             ...sources.sublist(at + 1),
-          ];
+          ]);
         });
       }).catchError((Object e) {
         debugPrint('MLSBD live check failed: $e');
@@ -2220,7 +2281,8 @@ class _ShowDetailState extends State<ShowDetail> {
     setState(() {
       resolving = true;
       resolveNote = '';
-      options = specOptions(s, episode: ep, season: widget.item.season);
+      options =
+          _dedupeOptions(specOptions(s, episode: ep, season: widget.item.season));
     });
     ResolveOutcome outcome;
     try {
@@ -2338,7 +2400,7 @@ class _ShowDetailState extends State<ShowDetail> {
     }
     setState(() {
       selected = chosen;
-      options = outcome.options;
+      options = _dedupeOptions(outcome.options);
       resolveNote = outcome.note;
       if (outcome.episodeTotal > discoveredEps) {
         discoveredEps = outcome.episodeTotal;
@@ -2470,6 +2532,18 @@ class _ShowDetailState extends State<ShowDetail> {
                   ].join(' · '),
                   loadVariants: () =>
                       _miniVariants(first: first, firstSource: selected),
+                  // Old admin Remove: hide every catalogue source
+                  // page of this title for everyone (hidesSet;
+                  // sourcesFor already drops hidden pageUrls).
+                  onRemoveAdmin: () => hidesSet(<Map>[
+                    for (final s in sources)
+                      if (s.pageUrl.startsWith('http'))
+                        <String, String>{
+                          'k': s.pageUrl,
+                          'm': 'hide',
+                          'sn': s.site,
+                        },
+                  ]),
                 ))).whenComplete(() => _playing = false);
   }
 

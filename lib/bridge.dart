@@ -143,9 +143,14 @@ Future<String> signInWithGoogle() async {
     if (r == null) return 'failed';
     final String code = '${r['code'] ?? 'failed'}';
     if (code != 'ok' || r['user'] != true) {
-      return const {'cancelled', 'not_configured', 'busy'}.contains(code)
-          ? code
-          : 'failed';
+      if (const {'cancelled', 'not_configured', 'busy'}.contains(code)) {
+        return code;
+      }
+      // Keep the native failure detail (ApiException status /
+      // Firebase error code): a bare 'failed' made every login
+      // failure undiagnosable from the phone.
+      final String detail = '${r['detail'] ?? ''}'.trim();
+      return detail.isEmpty ? 'failed' : 'failed:$detail';
     }
     final String name = '${r['name'] ?? ''}'.trim();
     final String email = '${r['email'] ?? ''}'.trim();
@@ -689,6 +694,7 @@ Future<void> play(List<String> urls, List<String> names, int index,
         {Map<String, String>? headers,
         String? referer,
         List<String>? referers,
+        List<String>? audioUrls,
         List<String>? metas,
         bool shorts = false,
         int startSec = 0,
@@ -701,6 +707,7 @@ Future<void> play(List<String> urls, List<String> names, int index,
   final List<String> keptUrls = <String>[];
   final List<String> keptNames = <String>[];
   final List<String> keptReferers = <String>[];
+  final List<String> keptAudioUrls = <String>[];
   final List<String> keptMetas = <String>[];
   int keptIndex = -1;
   // Window around the chosen index: a catalogue-sized queue blew
@@ -730,6 +737,12 @@ Future<void> play(List<String> urls, List<String> names, int index,
         .add(_cleanReferer(referers != null && i < referers.length
             ? referers[i]
             : null));
+    // Adaptive YouTube rows: separate audio track per item, kept
+    // aligned through the same landing filter as names/referers.
+    final String audio = audioUrls != null && i < audioUrls.length
+        ? audioUrls[i].trim()
+        : '';
+    keptAudioUrls.add(audio.length <= 8192 && _isWebUrl(audio) ? audio : '');
     keptMetas.add(metas != null && i < metas.length
         ? (metas[i].length > 200 ? metas[i].substring(0, 200) : metas[i])
         : '');
@@ -751,6 +764,8 @@ Future<void> play(List<String> urls, List<String> names, int index,
       if (cleanReferer.isNotEmpty) 'referer': cleanReferer,
       if (keptReferers.any((String r) => r.isNotEmpty))
         'referers': keptReferers,
+      if (keptAudioUrls.any((String r) => r.isNotEmpty))
+        'audioUrls': keptAudioUrls,
       if (keptMetas.any((String m) => m.isNotEmpty)) 'metas': keptMetas,
       if (shorts) 'shorts': true,
       if (startSec > 0) 'startSec': startSec,

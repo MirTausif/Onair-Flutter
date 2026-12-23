@@ -399,7 +399,8 @@ class _PlayStreamState extends State<_PlayStreamSheet> {
         if (streams.isNotEmpty) {
           await play([for (final s in streams) s.url],
               [for (final s in streams) '$label · ${s.label}'], 0,
-              headers: streams.first.headers);
+              headers: streams.first.headers,
+              audioUrls: [for (final s in streams) s.audioUrl ?? '']);
         } else {
           messenger.showSnackBar(SnackBar(
             content: Text(tr('Direct stream not found')),

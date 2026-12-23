@@ -1512,6 +1512,10 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
       viewType: 'onair/inline',
       creationParams: <String, dynamic>{
         'url': stream.url,
+        // Adaptive YouTube row: merge its audio track inline too,
+        // or Drama Rush plays the picture silent.
+        if (stream.audioUrl != null && stream.audioUrl!.isNotEmpty)
+          'audioUrl': stream.audioUrl,
         'referer': stream.headers?.entries
                 .where((e) => e.key.toLowerCase() == 'referer')
                 .map((e) => e.value)

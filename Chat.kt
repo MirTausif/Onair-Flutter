@@ -41,11 +41,10 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
         // (GitHub secret -> android/app/google-services.json) plus
         // the com.google.gms.google-services Gradle plugin, which
         // generates the google_app_id / default_web_client_id
-        // resources checked here. The workflow currently adds the
-        // Firebase libraries but neither the json nor the plugin, so
-        // chat stays honestly off; applying the plugin without the
-        // json would fail the build, and committing the json would
-        // put Firebase identifiers in the repo. Removing the
+        // resources checked here. A build whose workflow/secret did
+        // not supply them stays honestly off (not_configured);
+        // committing the json would put Firebase identifiers in
+        // the repo. Removing the
         // Firebase libraries instead is not an option while this
         // file imports them (community/My Shows/update would go).
         if (FirebaseApp.getApps(activity).isNotEmpty()) { warned = false; return }
@@ -541,7 +540,7 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
     private var pendingSignIn: MethodChannel.Result? = null
     private var pendingQuiet = false
 
-    private fun finishSignIn(code: String) {
+    private fun finishSignIn(code: String, detail: String = "") {
         val r = pendingSignIn ?: return
         pendingSignIn = null
         val quiet = pendingQuiet
@@ -555,7 +554,12 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
                 "failed" -> error("Login হয়নি")
             }
         }
-        reply(r, userState() + mapOf("ok" to (code == "ok"), "code" to code))
+        // detail = ApiException status / Firebase error code on
+        // failure, so the phone shows WHY (10 = SHA-1/package
+        // mismatch in Firebase, 12500 = Play services sign-in
+        // failure, 7 = network) instead of a bare 'failed'.
+        reply(r, userState() + mapOf("ok" to (code == "ok"),
+            "code" to code, "detail" to detail))
     }
 
     fun signIn(result: MethodChannel.Result, quiet: Boolean) {
@@ -606,13 +610,19 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
                     start()
                     finishSignIn("ok")
                 }
-                .addOnFailureListener { finishSignIn("failed") }
+                .addOnFailureListener { e ->
+                    val code = (e as? com.google.firebase.auth
+                        .FirebaseAuthException)?.errorCode
+                        ?: e.javaClass.simpleName
+                    finishSignIn("failed", "firebase:$code")
+                }
         } catch (e: ApiException) {
             // 12501 = user cancelled the picker: no error anywhere.
-            finishSignIn(if (e.statusCode == 12501) "cancelled" else "failed")
+            if (e.statusCode == 12501) finishSignIn("cancelled")
+            else finishSignIn("failed", "google:${e.statusCode}")
         } catch (e: Exception) {
             // Null/corrupt result intent throws non-Api exceptions.
-            finishSignIn("failed")
+            finishSignIn("failed", e.javaClass.simpleName)
         }
     }
 

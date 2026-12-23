@@ -328,7 +328,8 @@ class _LoginScreenState extends State<_LoginScreen> {
                 'playlists and '
                 'My Shows will be saved on this phone. Google login will '
                 'work once Firebase is configured.'
-            : 'Could not load. Try again')),
+            : 'Could not load. Try again'
+                '${code.startsWith('failed:') ? '\n(${code.substring(7)})' : ''}')),
         actions: [
           FilledButton(
               onPressed: () => Navigator.pop(d),

@@ -21,6 +21,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.os.Message
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
@@ -140,6 +141,12 @@ class BrowserActivity : Activity() {
         }
         if (hideBar) web.settings.mediaPlaybackRequiresUserGesture = false
         web.settings.domStorageEnabled = true
+        // Popunders (window.open / target=_blank) must reach
+        // onCreateWindow so Block ads can drop them; with multiple
+        // windows off they hijacked this same view (ads everywhere
+        // on video pages, first tap went to the ad).
+        web.settings.setSupportMultipleWindows(true)
+        web.settings.javaScriptCanOpenWindowsAutomatically = false
         web.settings.allowFileAccess = false
         web.settings.allowContentAccess = false
         if (undercover) web.settings.saveFormData = false
@@ -165,12 +172,27 @@ class BrowserActivity : Activity() {
             }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                // Block ads ON: a page throwing itself to an ad site with
-                // no real tap (popunder/redirect hijack) is stopped; a
-                // tapped link still goes where the user tapped.
-                if (adsOn && request.isForMainFrame && !request.hasGesture() &&
-                    isAdHost(request.url.host ?: "")
-                ) return true
+                // Block ads ON (old BrowserOverlay rule): a cross-site
+                // hop the user did not really tap -- transparent ad
+                // overlay, script redirect, push/social hijack -- is
+                // stopped, and a known ad host is stopped even when
+                // the overlay tap carried a gesture. A real tapped
+                // link (hit-test target == destination) still goes.
+                if (adsOn && request.isForMainFrame &&
+                    request.url.scheme in listOf("http", "https")) {
+                    val th = request.url.host ?: ""
+                    val ch = try { Uri.parse(view.url ?: "").host ?: "" }
+                        catch (e: Exception) { "" }
+                    if (th.isNotEmpty() && ch.isNotEmpty() &&
+                        siteOf(th) != siteOf(ch)) {
+                        val tapped = try { view.hitTestResult.extra ?: "" }
+                            catch (e: Exception) { "" }
+                        val realLink = tapped == request.url.toString()
+                        if (isAdHost(th) ||
+                            (!realLink && (isPushHost(th) ||
+                                !request.hasGesture()))) return true
+                    }
+                }
                 // Only web pages: links that try to open other apps are ignored.
                 return request.url.scheme !in listOf("http", "https")
             }
@@ -190,9 +212,49 @@ class BrowserActivity : Activity() {
                 if (!undercover && url.startsWith("http"))
                     save("history", view.title ?: url, url)
                 if (darkOn) applyDark()
+                if (adsOn) applyAdCss()
             }
         }
         web.webChromeClient = object : WebChromeClient() {
+            // New-window requests: ad/popunder windows are dropped
+            // (the video page stays), a real tapped target=_blank
+            // link loads here instead of vanishing.
+            override fun onCreateWindow(
+                view: WebView, isDialog: Boolean,
+                isUserGesture: Boolean, resultMsg: Message
+            ): Boolean {
+                if (!isUserGesture && adsOn) return false
+                val tmp = WebView(this@BrowserActivity)
+                tmp.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        v: WebView, r: WebResourceRequest
+                    ): Boolean {
+                        val target = r.url.toString()
+                        val th = r.url.host ?: ""
+                        val ch = try {
+                            Uri.parse(web.url ?: "").host ?: ""
+                        } catch (e: Exception) { "" }
+                        val tapped = try {
+                            web.hitTestResult.extra ?: ""
+                        } catch (e: Exception) { "" }
+                        val drop = adsOn && th.isNotEmpty() &&
+                            (isAdHost(th) ||
+                                (siteOf(th) != siteOf(ch) &&
+                                    (isPushHost(th) || tapped != target)))
+                        if (!drop && target.startsWith("http")) {
+                            web.loadUrl(target)
+                        }
+                        try { tmp.destroy() } catch (e: Exception) { }
+                        return true
+                    }
+                }
+                val transport =
+                    resultMsg.obj as WebView.WebViewTransport
+                transport.webView = tmp
+                resultMsg.sendToTarget()
+                return true
+            }
+
             override fun onShowCustomView(view: View, callback: CustomViewCallback) {
                 // Replacing one custom view with another: stay in
                 // landscape instead of flipping to portrait and back.
@@ -452,6 +514,28 @@ class BrowserActivity : Activity() {
         try { popup.show() } catch (e: Exception) { }
     }
 
+    // Cosmetic half of Block ads: banners/floating boxes served
+    // first-party or from rotating hosts never hit the host list,
+    // so known ad containers and ad-network iframes are hidden.
+    // Narrow selectors only -- players are never matched.
+    private fun applyAdCss() {
+        if (!::web.isInitialized || isDestroyed) return
+        try { web.evaluateJavascript(
+            "(function(){try{" +
+            "var s=document.getElementById('onair-adcss');" +
+            "if(!s){s=document.createElement('style');s.id='onair-adcss';" +
+            "document.documentElement.appendChild(s);}" +
+            "s.textContent='ins.adsbygoogle,[id^=div-gpt-ad],[id*=google_ads]," +
+            "[class*=adsbygoogle],iframe[src*=doubleclick],iframe[src*=googlesyndication]," +
+            "iframe[src*=exoclick],iframe[src*=exosrv],iframe[src*=juicyads]," +
+            "iframe[src*=trafficjunky],iframe[src*=adsterra],iframe[src*=hilltopads]," +
+            "iframe[src*=clickadu],iframe[src*=propellerads],iframe[src*=monetag]," +
+            "iframe[src*=popads],iframe[src*=popcash],iframe[src*=magsrv]," +
+            "iframe[src*=tsyndicate],[id*=popunder],[class*=popunder]" +
+            "{display:none!important;visibility:hidden!important}';" +
+            "}catch(e){}})()", null) } catch (e: Exception) { }
+    }
+
     // Dark mode for websites. Old app used androidx.webkit algorithmic
     // darkening; that library is not in this build, so a CSS invert is
     // injected instead — only on pages whose background is light, so an
@@ -686,11 +770,57 @@ private val AD_HOSTS = listOf(
     "mgid.com", "revcontent.com", "yandex.ru", "an.yandex.ru", "adform.net", "smartadserver.com",
     "cdn.pornfhd.com", "ad.gt", "serving-sys.com", "advertising.com", "bidswitch.net", "contextweb.com", "lijit.com",
     "2mdn.net", "zedo.com", "adskeeper.com", "monetag.com", "a-ads.com", "ero-advertising.com",
-    "velvetloom.net", "havenclick.com", "defeated.xxx", "jaya9bangla.com", "turbohost65.online", "luugy.com"
+    "velvetloom.net", "havenclick.com", "defeated.xxx", "jaya9bangla.com", "turbohost65.online", "luugy.com",
+    "trafficstars.com", "clickaine.com", "adnium.com", "adspyglass.com", "adtng.com",
+    "ad-maven.com", "admaven.com", "clickadu.net", "hilltopads.com", "pushground.com",
+    "richpush.com", "pushwhy.com", "datpush.com", "adpushup.com", "adskeeper.co.uk",
+    "mgid.net", "dable.io", "content-ad.net", "revcontent.net", "zergnet.com",
+    "adblade.com", "engageya.com", "nativendo.com", "plista.com", "ligatus.com"
 )
+
+// Social/push hijack targets (old PUSH_HOSTS): a video page
+// throwing the tab to Telegram/Facebook/etc. is an ad hop, not
+// navigation the user asked for.
+private val PUSH_HOSTS = listOf(
+    "t.me", "telegram.me", "telegram.org", "telegram.dog", "facebook.com", "fb.com", "fb.me", "fb.watch", "m.me",
+    "wa.me", "whatsapp.com", "instagram.com", "tiktok.com", "twitter.com", "x.com", "snapchat.com"
+)
+
+private fun isPushHost(h: String): Boolean {
+    val host = h.lowercase()
+    for (d in PUSH_HOSTS) if (host == d || host.endsWith(".$d")) return true
+    return false
+}
+
+// Registrable-ish site (m.example.com -> example.com), old siteOf.
+private fun siteOf(h: String): String {
+    val p = h.lowercase().split('.')
+    if (p.size <= 2) return h.lowercase()
+    val two = p[p.size - 2]
+    return if (p.last().length == 2 &&
+        two in listOf("co", "com", "org", "net", "gov", "ac"))
+        p.takeLast(3).joinToString(".")
+    else p.takeLast(2).joinToString(".")
+}
 
 private fun isAdHost(h: String): Boolean {
     val host = h.lowercase()
     for (d in AD_HOSTS) if (host == d || host.endsWith(".$d")) return true
+    // Rotating ad domains keep the network name, change the TLD /
+    // prefix (exoclick-ads.example, juicyads2.example): match the
+    // network label inside any host label, plus plain ad-server
+    // subdomains. Subresource + cross-site nav only, so a video
+    // CDN file is never touched by this.
+    val labels = host.split('.')
+    for (label in labels) {
+        if (label in listOf("ads", "adserver", "adservice", "popunder",
+                "popads", "adsterra", "exoclick", "juicyads",
+                "trafficjunky", "hilltopads", "clickadu", "propellerads",
+                "monetag", "trafficstars", "clickaine")) return true
+        if (label.contains("exoclick") || label.contains("juicyads") ||
+            label.contains("trafficjunky") || label.contains("adsterra") ||
+            label.contains("hilltopads") || label.contains("popunder"))
+            return true
+    }
     return false
 }

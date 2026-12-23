@@ -3,8 +3,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'bridge.dart' show play;
+import 'bridge.dart' show adminVerified, play;
 import 'i18n.dart' show tr;
+import 'show_fetch.dart' show DownloadEntry, addDownload;
 
 /// One playable server on the mini-player / watch page. The detail
 /// screens (Show, JAV/adult) resolve their catalogue sources into
@@ -53,6 +54,7 @@ class MiniWatchScreen extends StatefulWidget {
     this.initialVariants = const <MiniVariant>[],
     this.loadVariants,
     this.emptyNote = '',
+    this.onRemoveAdmin,
   });
   final String title;
   final String poster;
@@ -64,6 +66,11 @@ class MiniWatchScreen extends StatefulWidget {
   /// first. Called once on open and again on Retry.
   final Future<List<MiniVariant>> Function()? loadVariants;
   final String emptyNote;
+
+  /// Old watch page admin bar (hidPPBar): verified admins only,
+  /// removes this video for everyone (Firestore hides). Null =
+  /// no Remove row is ever built.
+  final Future<bool> Function()? onRemoveAdmin;
   @override
   State<MiniWatchScreen> createState() => _MiniWatchState();
 }
@@ -98,6 +105,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
   int _stallTicks = 0;
   int _lastPosMs = -1;
   int _loadGen = 0; // stale loader completion must not clobber Retry
+  bool _info = false; // old pp-info: storyline 3 lines -> full
+  bool _removing = false;
 
   MiniVariant? get _current =>
       _index >= 0 && _index < _variants.length ? _variants[_index] : null;
@@ -153,12 +162,38 @@ class _MiniWatchState extends State<MiniWatchScreen>
   }
 
   List<MiniVariant> _dedupe(List<MiniVariant> list) {
+    // Duplicate/junk server rows: the same stream re-signed with a
+    // fresh token query, or the same site+label+quality row handed
+    // over twice, showed as repeated Source rows. Key on
+    // host+path (query is signing/tracking noise) plus the row
+    // identity, so a real quality/audio sibling on the same path
+    // still survives. URL-shaped labels are junk, never shown.
     final seen = <String>{};
-    return <MiniVariant>[
-      for (final v in list)
-        if (v.url.startsWith('http') && !_isLanding(v.url) && seen.add(v.url))
-          v,
-    ];
+    final out = <MiniVariant>[];
+    for (final v in list) {
+      if (!v.url.startsWith('http') || _isLanding(v.url)) continue;
+      final uri = Uri.tryParse(v.url);
+      final hostPath = uri == null
+          ? v.url
+          : '${uri.host.toLowerCase()}${uri.path.toLowerCase()}';
+      final key =
+          '$hostPath|${v.siteName.toLowerCase()}|${v.label.trim().toLowerCase()}|${v.quality}|${v.audio.toLowerCase()}';
+      if (!seen.add(key)) continue;
+      out.add(v.label.trim().startsWith('http')
+          ? MiniVariant(
+              url: v.url,
+              label: v.siteName,
+              siteName: v.siteName,
+              audio: v.audio,
+              quality: v.quality,
+              referer: v.referer,
+              status: v.status,
+              uncensored: v.uncensored,
+              headers: v.headers,
+            )
+          : v);
+    }
+    return out;
   }
 
   Future<void> _load() async {
@@ -242,6 +277,79 @@ class _MiniWatchState extends State<MiniWatchScreen>
     var i = _variants.indexWhere((v) => test(v) && !_failed.contains(v.url));
     if (i < 0) i = _variants.indexWhere(test);
     if (i >= 0) _switchTo(i);
+  }
+
+  /// Old pp-rf: find the video again. With a loader the queue is
+  /// re-resolved (failed marks cleared, position kept); without
+  /// one the current stream simply remounts at the same spot.
+  void _refresh() {
+    _failed.clear();
+    _error = '';
+    _resumeMs = _posMs;
+    if (widget.loadVariants != null) {
+      _load();
+    } else if (_current != null) {
+      setState(() {
+        _nonce++;
+        _buffering = true;
+        _wantPlay = true;
+      });
+    }
+    _showControls();
+  }
+
+  /// Old pp-dl: enabled once playback has a real stream; queues
+  /// the playing file in Downloads with its referer.
+  Future<void> _download(MiniVariant cur) async {
+    await addDownload(DownloadEntry(
+      title: widget.title,
+      label: cur.label,
+      url: cur.url,
+      site: cur.siteName,
+      ref: cur.referer,
+      added: DateTime.now().millisecondsSinceEpoch,
+    ));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content:
+            Text(tr('Saved to Downloads — start it from Downloads.')),
+        behavior: SnackBarBehavior.floating,
+      ));
+  }
+
+  Future<void> _removeAdmin() async {
+    final remove = widget.onRemoveAdmin;
+    if (remove == null || _removing || !adminVerified.value) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text(tr('Remove this video for everyone?')),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: Text(tr('Cancel'))),
+          FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: Text(tr('Remove'))),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _removing = true);
+    final done = await remove();
+    if (!mounted) return;
+    setState(() => _removing = false);
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text(done
+            ? tr('Removed for everyone')
+            : tr('Could not save for everyone')),
+        behavior: SnackBarBehavior.floating,
+      ));
+    if (done) Navigator.of(context).maybePop();
   }
 
   Future<void> _send(String method, [Map<String, dynamic>? args]) async {
@@ -688,15 +796,49 @@ class _MiniWatchState extends State<MiniWatchScreen>
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
       children: [
-        Text(widget.title,
-            style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
+        // Old watch page order (ppRender): Refresh / Download
+        // action row, title with Info toggle, meta, storyline,
+        // then Source / Audio / Quality / servers below.
+        Row(children: [
+          Expanded(
+              child: _actBtn(Icons.refresh, tr('Refresh'),
+                  _loading ? null : _refresh)),
+          Expanded(
+              child: _actBtn(
+                  Icons.download_outlined,
+                  tr('Download'),
+                  cur == null ? null : () => _download(cur))),
+        ]),
+        const Divider(height: 25),
+        InkWell(
+          onTap: widget.about.isEmpty
+              ? null
+              : () => setState(() => _info = !_info),
+          child: Row(children: [
+            Expanded(
+              child: Text(widget.title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 20,
+                      height: 1.25,
+                      fontWeight: FontWeight.w800)),
+            ),
+            if (widget.about.isNotEmpty) ...[
+              const SizedBox(width: 10),
+              Text('${tr('Info')} ${_info ? '▴' : '▾'}',
+                  style:
+                      TextStyle(fontSize: 13, color: c.onSurfaceVariant)),
+            ],
+          ]),
+        ),
         if (widget.meta.isNotEmpty) ...[
-          const SizedBox(height: 4),
+          const SizedBox(height: 6),
           Text(widget.meta,
-              style: TextStyle(fontSize: 12.5, color: c.onSurfaceVariant)),
+              style: TextStyle(fontSize: 13, color: c.onSurfaceVariant)),
         ],
         if (cur != null) ...[
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
           Text(
             [
               cur.siteName,
@@ -705,6 +847,20 @@ class _MiniWatchState extends State<MiniWatchScreen>
               if (cur.audio.isNotEmpty) cur.audio,
             ].where((e) => e.isNotEmpty).join(' · '),
             style: TextStyle(fontSize: 12.5, color: c.onSurfaceVariant),
+          ),
+        ],
+        if (widget.about.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          InkWell(
+            onTap: () => setState(() => _info = !_info),
+            child: Text(widget.about,
+                maxLines: _info ? null : 3,
+                overflow:
+                    _info ? TextOverflow.visible : TextOverflow.ellipsis,
+                style: TextStyle(
+                    fontSize: 14,
+                    height: 1.55,
+                    color: c.onSurface.withValues(alpha: .82))),
           ),
         ],
         if (_loading && _variants.isNotEmpty) ...[
@@ -801,15 +957,46 @@ class _MiniWatchState extends State<MiniWatchScreen>
                 : const Icon(Icons.play_circle_outline),
             onTap: () => _switchTo(i),
           ),
-        if (widget.about.isNotEmpty) ...[
-          const SizedBox(height: 18),
-          Text(tr('About'),
-              style:
-                  const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 6),
-          Text(widget.about),
-        ],
+        // Old admin bar at the foot of the watch page; guests
+        // never see it (adminVerified is the verified-admin gate).
+        if (widget.onRemoveAdmin != null)
+          ValueListenableBuilder<bool>(
+            valueListenable: adminVerified,
+            builder: (_, admin, __) => admin
+                ? Padding(
+                    padding: const EdgeInsets.only(top: 22),
+                    child: OutlinedButton.icon(
+                      onPressed: _removing ? null : _removeAdmin,
+                      icon: const Icon(Icons.delete_outline, size: 18),
+                      label: Text(tr('Remove this video for everyone')),
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
       ],
+    );
+  }
+
+  /// Old pp-act button: icon over label, disabled at 35% (the
+  /// Download button before a stream exists).
+  Widget _actBtn(IconData icon, String label, VoidCallback? onTap) {
+    final color = Theme.of(context).colorScheme.onSurface;
+    return InkWell(
+      onTap: onTap,
+      child: Opacity(
+        opacity: onTap == null ? .35 : 1,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Column(children: [
+            Icon(icon, size: 24, color: color),
+            const SizedBox(height: 4),
+            Text(label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12)),
+          ]),
+        ),
+      ),
     );
   }
 

@@ -466,10 +466,17 @@ String _cleanHeader(String v) => String.fromCharCodes(
     v.replaceAll(RegExp(r'[\r\n\x00-\x1f\x7f]'), ' ').trim().runes.take(512));
 
 class YtStream {
-  const YtStream(this.url, this.label, [this.headers]);
+  const YtStream(this.url, this.label, [this.headers, this.audioUrl]);
   final String url;
   final String label;
   final Map<String, String>? headers;
+
+  /// Separate audio track for an adaptive (video-only) [url]:
+  /// InnerTube now answers most videos adaptive-only (no HLS, no
+  /// muxed file — live-checked 2026-12-24), and the old app played
+  /// those by merging video+audio in ExoPlayer. Null = [url] alone
+  /// carries sound (HLS / muxed / proxied).
+  final String? audioUrl;
 }
 
 /// Direct ad-free streams, best first: Worker extractor, then Invidious
@@ -640,10 +647,53 @@ Future<List<YtStream>> _innerTubeStreams(String id) async {
 
   final hlsOut = <YtStream>[];
   final muxed = <YtStream>[];
+  // Adaptive video rows by height (avc first: every phone decodes
+  // it; vp9/av01 rows for the same height are the fallback pick
+  // only when no avc row exists) + the best audio row overall.
+  final adaptiveByHeight = <int, (int, String)>{};
+  var bestAudio = '';
+  var bestAudioRank = -1;
   final seen = <String>{};
   for (final reply in replies) {
     final sd = reply?['streamingData'];
     if (sd is! Map) continue;
+    final adaptiveRows = sd['adaptiveFormats'];
+    if (adaptiveRows is List) {
+      for (final f in adaptiveRows) {
+        if (f is! Map) continue;
+        final url = _s(f['url']);
+        if (!_cleanStreamUrl(url)) continue;
+        final mime = _s(f['mimeType']).toLowerCase();
+        if (mime.startsWith('audio/')) {
+          // Original-language mp4a first (ExoPlayer-safe), then any
+          // mp4a, then opus; dubbed tracks never win over original.
+          final track = f['audioTrack'];
+          final disp = track is Map ? _s(track['displayName']) : '';
+          final dubbed = disp.isNotEmpty &&
+              !disp.toLowerCase().contains('original');
+          final rank = (dubbed ? 0 : 100) +
+              (mime.contains('mp4a') ? 10 : 0) +
+              (_n(f['bitrate']) ~/ 100000);
+          if (rank > bestAudioRank) {
+            bestAudioRank = rank;
+            bestAudio = url;
+          }
+          continue;
+        }
+        if (!mime.startsWith('video/')) continue;
+        final h = _n(f['height']);
+        if (h <= 0) continue;
+        final codecRank = mime.contains('avc1')
+            ? 2
+            : mime.contains('vp9') || mime.contains('vp09')
+                ? 1
+                : 0;
+        final cur = adaptiveByHeight[h];
+        if (cur == null || codecRank > cur.$1) {
+          adaptiveByHeight[h] = (codecRank, url);
+        }
+      }
+    }
     final hls = _s(sd['hlsManifestUrl']);
     if (_cleanStreamUrl(hls) && seen.add(hls)) {
       var maxH = 0;
@@ -674,11 +724,29 @@ Future<List<YtStream>> _innerTubeStreams(String id) async {
       }
     }
   }
+  // Adaptive pairs: <=1080p heights descending first (1080p is
+  // the primary quality), then taller rows for manual choice.
+  // Only with a real audio row — a silent video row is never a
+  // stream. Heights already covered by the HLS ladder still list:
+  // the ladder can 403 while the plain adaptive file plays.
+  final heights = adaptiveByHeight.keys.toList()
+    ..sort((a, b) {
+      final ra = a <= 1080 ? 0 : 1, rb = b <= 1080 ? 0 : 1;
+      return ra != rb ? ra - rb : b - a;
+    });
+  final adaptive = <YtStream>[
+    if (bestAudio.isNotEmpty)
+      for (final h in heights)
+        if (seen.add(adaptiveByHeight[h]!.$2))
+          YtStream(adaptiveByHeight[h]!.$2, '${h}p', null, bestAudio),
+  ];
   // HLS first (adaptive quality in-player, live included), then
-  // the muxed file as the auto-next backup. One HLS entry is
-  // enough; a second manifest is the same ladder.
+  // adaptive pairs (the only route for most videos now), then the
+  // muxed file as the auto-next backup. One HLS entry is enough;
+  // a second manifest is the same ladder.
   return [
     if (hlsOut.isNotEmpty) hlsOut.first,
+    ...adaptive,
     ...muxed,
     if (hlsOut.length > 1) hlsOut[1],
   ];
@@ -1011,6 +1079,7 @@ Future<int> playYouTubePool(
   final urls = <String>[];
   final names = <String>[];
   final referers = <String>[];
+  final audioUrls = <String>[];
   for (var i = 0; i < picked.length; i++) {
     if (results[i].isEmpty) continue;
     final s = results[i].first;
@@ -1023,9 +1092,10 @@ Future<int> playYouTubePool(
             .map((e) => e.value)
             .firstOrNull ??
         '');
+    audioUrls.add(s.audioUrl ?? '');
   }
   if (urls.isEmpty) return 0;
-  await play(urls, names, 0, referers: referers);
+  await play(urls, names, 0, referers: referers, audioUrls: audioUrls);
   return urls.length;
 }
 
@@ -1867,7 +1937,10 @@ class _VideoPageState extends State<_VideoPage> {
                       .map((e) => e.value)
                       .firstOrNull ??
                   ''
-          ]);
+          ],
+          // Adaptive rows are video-only: their audio track rides
+          // along per queue item or the picture plays silent.
+          audioUrls: [for (final s in list) s.audioUrl ?? '']);
       } else {
         // Tap must stay native: never auto-open the browser. The
         // browser opens only if the user taps this explicit action

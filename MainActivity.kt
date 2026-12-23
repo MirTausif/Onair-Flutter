@@ -391,6 +391,12 @@ class MainActivity : FlutterActivity() {
                             .putStringArrayListExtra("metas",
                                 ArrayList(call.argument<List<String>>("metas")
                                     ?: emptyList()))
+                            // Adaptive YouTube rows: separate audio
+                            // track per queue item (PlayerActivity
+                            // merges it; absent = muxed/HLS as before).
+                            .putStringArrayListExtra("audioUrls",
+                                ArrayList(call.argument<List<String>>("audioUrls")
+                                    ?: emptyList()))
                         call.argument<Map<String, String>>("headers")?.let {
                             intent.putExtra("headers", HashMap(it))
                         }
@@ -806,11 +812,27 @@ class InlineVideoView(
             texture.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 player?.videoSize?.let { applyCrop(it) }
             }
-            p.setMediaItem(MediaItem.Builder().setUri(url)
+            val item = MediaItem.Builder().setUri(url)
                 .apply {
                     ScopedHttpDataSourceFactory.mediaMimeType(url)
                         ?.let { setMimeType(it) }
-                }.build())
+                }.build()
+            // Adaptive YouTube row (video-only url + audioUrl):
+            // merge the two tracks like the old app, else silent.
+            val audioUrl = params["audioUrl"] as? String ?: ""
+            if (audioUrl.startsWith("https://")) {
+                val dsFactory = DefaultDataSource.Factory(context, http)
+                p.setMediaSource(
+                    androidx.media3.exoplayer.source.MergingMediaSource(
+                        DefaultMediaSourceFactory(dsFactory)
+                            .createMediaSource(item),
+                        androidx.media3.exoplayer.source.ProgressiveMediaSource
+                            .Factory(dsFactory)
+                            .createMediaSource(
+                                MediaItem.Builder().setUri(audioUrl).build())))
+            } else {
+                p.setMediaItem(item)
+            }
             p.prepare()
             p.playWhenReady = true // muted autoplay, like Javtiful/RedGIFs
           } catch (e: Exception) {
