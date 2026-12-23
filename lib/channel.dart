@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'adult.dart' show AdultGate;
 import 'bridge.dart';
 import 'theme.dart';
@@ -25,7 +26,7 @@ Future<void> loadFollows() {
   }();
 }
 
-Future<void> _toggle(String slug) async {
+Future<void> toggleFollow(String slug) async {
   await loadFollows();
   final next = [...follows.value];
   if (!next.remove(slug)) next.add(slug);
@@ -96,6 +97,17 @@ Future<Map> loadKickChannel(
           ? cats.first as Map
           : const {};
       final thumb = live?['thumbnail'];
+      // Socials/schedule shapes vary; take whatever the API really
+      // sends, never invent links.
+      final socials = <String, String>{};
+      for (final src in [j['socials'], user['socials'], j, user]) {
+        if (src is Map) {
+          for (final k in ['instagram','twitter','x','youtube','tiktok','discord','facebook']) {
+            final v = _s(src[k]);
+            if (v.isNotEmpty) socials.putIfAbsent(k, () => v);
+          }
+        }
+      }
       return {
         'slug': _s(j['slug']).isEmpty ? slug : _s(j['slug']),
         'id': _n(j['id']),
@@ -114,6 +126,10 @@ Future<Map> loadKickChannel(
         'hls': _s(j['playback_url']),
         'chatroom': j['chatroom'] is Map ? _n(j['chatroom']['id']) : 0,
         'started_at': _s(live?['created_at']),
+        'socials': socials,
+        'schedule': j['schedule'] ?? j['next_stream'] ?? j['upcoming'],
+        'subs_on': _truthy(j['subscription_enabled']) ||
+            _truthy(j['subscriptions_enabled']),
       };
     }
   } catch (_) {}
@@ -141,6 +157,9 @@ Future<Map> loadKickChannel(
     'hls': '',
     'chatroom': 0,
     'started_at': _s(w['started_at']),
+    'socials': const <String, String>{},
+    'schedule': null,
+    'subs_on': false,
   };
 }
 
@@ -262,7 +281,11 @@ class ChannelPage extends StatefulWidget {
 class _ChannelState extends State<ChannelPage> {
   Map? channel;
   bool loading = true, failed = false, gate = false, resolving = false, ok18 = false;
-  String tab = 'Chat'; // Chat | Videos | Clips | About
+  String tab = 'Home'; // Home | About | Videos | Clips | Chat | Schedule
+  String videoSort = 'new'; // new|old|view
+  String clipTime = 'all'; // all|today|week|month
+  List<Map> similar = [], panels = [];
+  bool _similarStarted = false, _panelsStarted = false;
   List<Map> messages = [], videos = [], clips = [];
   bool chatFailed = false, listsLoaded = false, saver = false;
   Timer? _poll, _viewers;
@@ -337,6 +360,9 @@ class _ChannelState extends State<ChannelPage> {
       }
       if (!gate) {
         _loadChat();
+        _loadLists();
+        _loadSimilar();
+        _loadPanels();
         _poll?.cancel();
         _poll = Timer.periodic(
             const Duration(seconds: 8), (_) => _loadChat(quiet: true));
@@ -446,6 +472,49 @@ class _ChannelState extends State<ChannelPage> {
     listsLoaded = _videosLoaded && _clipsLoaded;
   }
 
+  Future<void> _loadSimilar() async {
+    if (_similarStarted) return;
+    _similarStarted = true;
+    try {
+      final j = await widget.fetch('/live?limit=50&sort=viewers');
+      final list = j['streams'];
+      if (list is! List || !mounted) return;
+      final myCat = _s(channel?['category']).toLowerCase();
+      final all = [for (final e in list) if (e is Map) e];
+      bool vis(Map e) =>
+          _s(e['slug']) != widget.slug &&
+          (AdultGate.open || !_rawMature(e));
+      final same = [
+        for (final e in all)
+          if (vis(e) &&
+              myCat.isNotEmpty &&
+              _s(e['category'] is Map ? (e['category'] as Map)['name'] : '')
+                      .toLowerCase() ==
+                  myCat)
+            e
+      ];
+      setState(() => similar =
+          (same.isNotEmpty ? same : [for (final e in all) if (vis(e)) e])
+              .take(10)
+              .toList());
+    } catch (_) {}
+  }
+
+  Future<void> _loadPanels() async {
+    if (_panelsStarted) return;
+    _panelsStarted = true;
+    try {
+      final j = await kickJson(
+          'https://kick.com/api/v2/channels/${Uri.encodeComponent(widget.slug)}/panels');
+      final list = j is List ? j : (j is Map ? j['data'] : null);
+      if (list is List && mounted) {
+        setState(() => panels = [for (final e in list) if (e is Map) e]);
+      }
+    } catch (_) {
+      // No panels endpoint/data: About simply shows none.
+    }
+  }
+
   /// Native player, never the web player, when the HLS url is known.
   Future<void> _playLive() async {
     var c = channel!;
@@ -517,9 +586,16 @@ class _ChannelState extends State<ChannelPage> {
         : _s(v['video_url']);
     if (url.startsWith('http')) {
       await play([url], [_s(v['title'])], 0);
-    } else {
-      await browse(
-          'https://kick.com/${Uri.encodeComponent(widget.slug)}/clips/${Uri.encodeComponent(_s(v['id']))}');
+    } else if (mounted) {
+      // No direct clip URL: stay native, browser only on explicit tap.
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: const Text('Clip-এর direct link পাওয়া গেল না'),
+        action: SnackBarAction(
+          label: 'Kick-এ খুলুন',
+          onPressed: () => browse(
+              'https://kick.com/${Uri.encodeComponent(widget.slug)}/clips/${Uri.encodeComponent(_s(v['id']))}'),
+        ),
+      ));
     }
   }
 
@@ -542,7 +618,7 @@ class _ChannelState extends State<ChannelPage> {
       );
     }
     if (messages.isEmpty) {
-      return const Center(child: Text('Chat লোড হচ্ছে…'));
+      return const Center(child: Text('No chat messages yet.'));
     }
     return ListView.builder(
       reverse: true,
@@ -560,85 +636,119 @@ class _ChannelState extends State<ChannelPage> {
             text: TextSpan(
                 style: DefaultTextStyle.of(context).style,
                 children: [
-              TextSpan(
-                  text: '$name: ',
-                  style: const TextStyle(fontWeight: FontWeight.w800)),
-              TextSpan(text: _s(m['content'])),
-            ]),
+                  TextSpan(
+                      text: '$name: ',
+                      style: const TextStyle(fontWeight: FontWeight.w800)),
+                  TextSpan(text: _s(m['content'])),
+                ]),
           ),
         );
       },
     );
   }
 
+  List<Map> _shownVideos() {
+    final list = [
+      for (final v in videos)
+        if (AdultGate.open || !_rawMature(v)) v
+    ];
+    list.sort((a, b) => switch (videoSort) {
+          'old' => _s(a['created_at']).compareTo(_s(b['created_at'])),
+          'view' => _n(b['views'] ?? b['view_count'])
+              .compareTo(_n(a['views'] ?? a['view_count'])),
+          _ => _s(b['created_at']).compareTo(_s(a['created_at'])),
+        });
+    return list;
+  }
+
+  List<Map> _shownClips() {
+    final span = switch (clipTime) {
+      'today' => const Duration(days: 1),
+      'week' => const Duration(days: 7),
+      'month' => const Duration(days: 30),
+      _ => null,
+    };
+    final now = DateTime.now();
+    return [
+      for (final v in clips)
+        if ((AdultGate.open || !_rawMature(v)) &&
+            (span == null ||
+                (DateTime.tryParse(_s(v['created_at'])) != null &&
+                    now.difference(DateTime.parse(_s(v['created_at']))) <=
+                        span)))
+          v
+    ];
+  }
+
+  Widget _vodTile(Map v, bool isClip) {
+    final thumb = _img(v['thumbnail'] ?? v['thumbnail_url']);
+    final title =
+        _s(v['session_title']).isEmpty ? _s(v['title']) : _s(v['session_title']);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Glass(
+        radius: 18,
+        padding: const EdgeInsets.all(10),
+        onTap: () => isClip ? _playClip(v) : _playVod(v),
+        child: Row(children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: SizedBox(
+              width: 128,
+              height: 72,
+              child: !saver && thumb.startsWith('http')
+                  ? Image.network(thumb,
+                      fit: BoxFit.cover,
+                      cacheWidth: 360,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, __, ___) => ChannelLogo(
+                          name: title, logo: '', size: 72, radius: 10))
+                  : ChannelLogo(name: title, logo: '', size: 72, radius: 10),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontWeight: FontWeight.w700)),
+              Text(
+                  '${kickCount(_n(v['views'] ?? v['view_count']))} views'
+                  '${_rawMature(v) ? ' · 18+' : ''}',
+                  style: const TextStyle(fontSize: 12)),
+            ]),
+          ),
+        ]),
+      ),
+    );
+  }
+
   Widget _vodList(List<Map> list, bool isClip) {
     if (list.isEmpty) {
-      return const Center(child: Text('কিছু পাওয়া যায়নি'));
+      return Center(
+          child: Text(isClip ? 'No clips yet.' : 'No videos yet.'));
     }
     return ListView.builder(
       padding: const EdgeInsets.all(14),
       itemCount: list.length,
-      itemBuilder: (_, i) {
-        final v = list[i];
-        if (_rawMature(v) && !AdultGate.open) {
-          return const SizedBox();
-        }
-        final thumb = _img(v['thumbnail'] ?? v['thumbnail_url']);
-        return Padding(
-          padding: const EdgeInsets.only(bottom: 12),
-          child: Glass(
-            radius: 18,
-            padding: const EdgeInsets.all(10),
-            onTap: () => isClip ? _playClip(v) : _playVod(v),
-            child: Row(children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(10),
-                child: SizedBox(
-                  width: 128,
-                  height: 72,
-                  child: !saver && thumb.startsWith('http')
-                      ? Image.network(thumb,
-                          fit: BoxFit.cover,
-                          cacheWidth: 360,
-                          gaplessPlayback: true,
-                          errorBuilder: (_, __, ___) => ChannelLogo(
-                              name: _s(v['session_title']).isEmpty
-                                  ? _s(v['title'])
-                                  : _s(v['session_title']),
-                              logo: '',
-                              size: 72,
-                              radius: 10))
-                      : ChannelLogo(
-                          name: _s(v['session_title']).isEmpty
-                              ? _s(v['title'])
-                              : _s(v['session_title']),
-                          logo: '',
-                          size: 72,
-                          radius: 10),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                          _s(v['session_title']).isEmpty
-                              ? _s(v['title'])
-                              : _s(v['session_title']),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.w700)),
-                      Text(
-                          '${kickCount(_n(v['views'] ?? v['view_count']))} views',
-                          style: const TextStyle(fontSize: 12)),
-                    ]),
-              ),
-            ]),
-          ),
-        );
-      },
+      itemBuilder: (_, i) => _vodTile(list[i], isClip),
     );
+  }
+
+  void _openKick([String suffix = '']) {
+    if (gate) return;
+    browse('https://kick.com/${Uri.encodeComponent(widget.slug)}$suffix');
+  }
+
+  Future<void> _share() async {
+    await Clipboard.setData(ClipboardData(
+        text: 'https://kick.com/${Uri.encodeComponent(widget.slug)}'));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Channel link copy হয়েছে')));
+    }
   }
 
   @override
@@ -649,12 +759,7 @@ class _ChannelState extends State<ChannelPage> {
             IconButton(
               tooltip: 'Open on Kick',
               icon: const Icon(Icons.open_in_browser),
-              onPressed: () {
-                // Gated mature channel must not open on the website.
-                if (gate) return;
-                browse(
-                    'https://kick.com/${Uri.encodeComponent(widget.slug)}');
-              },
+              onPressed: () => _openKick(),
             ),
           ],
         ),
@@ -672,6 +777,185 @@ class _ChannelState extends State<ChannelPage> {
                             '18+ channel — Settings-এ "I am above 18" ON করুন'))
                     : _page(channel!),
       );
+
+  Widget _head(String text) => Padding(
+        padding: const EdgeInsets.only(top: 16, bottom: 8),
+        child: Text(text,
+            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+      );
+
+  Widget _homeTab(Map c) {
+    final vids = _shownVideos().take(5).toList();
+    final cls = _shownClips().take(5).toList();
+    final cats = <String>{
+      if (_s(c['category']).isNotEmpty) _s(c['category']),
+      for (final v in videos)
+        if (v['categories'] is List)
+          for (final e in v['categories'] as List)
+            if (e is Map && _s(e['name']).isNotEmpty) _s(e['name']),
+    };
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      if (similar.isNotEmpty) ...[
+        _head('Similar channels'),
+        SizedBox(
+          height: 96,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: similar.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 12),
+            itemBuilder: (_, i) {
+              final s = similar[i];
+              final slug = _s(s['slug']);
+              return GestureDetector(
+                onTap: () => pushOnce(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) =>
+                            ChannelPage(slug: slug, fetch: widget.fetch))),
+                child: SizedBox(
+                  width: 76,
+                  child: Column(children: [
+                    ChannelLogo(
+                        name: slug,
+                        logo: _s(s['avatar']),
+                        size: 52,
+                        radius: 26,
+                        dataSaver: saver),
+                    const SizedBox(height: 4),
+                    Text(slug,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12)),
+                    Text('🔴 ${kickCount(_n(s['viewers']))}',
+                        style: const TextStyle(fontSize: 11)),
+                  ]),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+      if (cats.isNotEmpty) ...[
+        _head('Recently Streamed Categories'),
+        Wrap(spacing: 8, children: [
+          for (final name in cats.take(8))
+            Chip(label: Text(name), visualDensity: VisualDensity.compact),
+        ]),
+      ],
+      _head('Stream Videos'),
+      if (vids.isEmpty)
+        const Text('No videos yet.')
+      else
+        for (final v in vids) _vodTile(v, false),
+      _head('Popular Clips'),
+      if (cls.isEmpty)
+        const Text('No clips yet.')
+      else
+        for (final v in cls) _vodTile(v, true),
+    ]);
+  }
+
+  Widget _aboutTab(Map c) {
+    final socials = c['socials'] is Map ? c['socials'] as Map : const {};
+    String socialUrl(String k, String v) {
+      if (v.startsWith('http')) return v;
+      final handle = v.replaceFirst('@', '');
+      return switch (k) {
+        'instagram' => 'https://instagram.com/$handle',
+        'twitter' || 'x' => 'https://x.com/$handle',
+        'youtube' => 'https://youtube.com/@$handle',
+        'tiktok' => 'https://tiktok.com/@$handle',
+        'facebook' => 'https://facebook.com/$handle',
+        _ => '',
+      };
+    }
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const SizedBox(height: 10),
+      Text(_s(c['description']).isEmpty
+          ? 'কোনো বিবরণ নেই'
+          : _s(c['description'])),
+      const SizedBox(height: 8),
+      Wrap(spacing: 8, runSpacing: 4, children: [
+        Chip(
+            label: Text('${kickCount(_n(c['followers']))} followers'),
+            visualDensity: VisualDensity.compact),
+        if (c['verified'] == true)
+          const Chip(
+              label: Text('Verified ✓'), visualDensity: VisualDensity.compact),
+        if (c['subs_on'] == true)
+          const Chip(
+              label: Text('Subscriptions on'),
+              visualDensity: VisualDensity.compact),
+      ]),
+      if (socials.isNotEmpty) ...[
+        _head('Social links'),
+        Wrap(spacing: 8, children: [
+          for (final e in socials.entries)
+            if (socialUrl('${e.key}', '${e.value}').isNotEmpty)
+              OutlinedButton(
+                onPressed: () =>
+                    browse(socialUrl('${e.key}', '${e.value}')),
+                child: Text('${e.key}' == 'x'
+                    ? 'X / Twitter'
+                    : '${e.key}'[0].toUpperCase() +
+                        '${e.key}'.substring(1)),
+              ),
+        ]),
+      ],
+      if (panels.isNotEmpty) ...[
+        _head('Panels'),
+        for (final panel in panels) ...[
+          if (_s(panel['title']).isNotEmpty)
+            Text(_s(panel['title']),
+                style: const TextStyle(fontWeight: FontWeight.w700)),
+          if (_s(panel['description']).isNotEmpty)
+            Text(_s(panel['description'])),
+          if (_s(panel['link']).startsWith('http'))
+            TextButton(
+                onPressed: () => browse(_s(panel['link'])),
+                child: const Text('Open link')),
+          const SizedBox(height: 8),
+        ],
+      ],
+      _head('Gift leaderboard'),
+      const Text(
+          'Gift leaderboard Kick login ছাড়া এখানে আনা যায় না — Kick-এ দেখুন।',
+          style: TextStyle(fontSize: 12)),
+      const SizedBox(height: 8),
+      OutlinedButton(
+          onPressed: () => _openKick('/about'),
+          child: const Text('Open on Kick')),
+    ]);
+  }
+
+  Widget _scheduleTab(Map c) {
+    final sched = c['schedule'];
+    final items = sched is List
+        ? [for (final e in sched) if (e is Map) e]
+        : sched is Map
+            ? [sched]
+            : const <Map>[];
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      _head('Schedule'),
+      if (items.isEmpty) ...[
+        const Text('No upcoming streams scheduled.'),
+        const SizedBox(height: 8),
+        OutlinedButton(
+            onPressed: () => _openKick('/about'),
+            child: const Text('Schedule on Kick')),
+      ] else
+        for (final e in items)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.schedule),
+            title: Text(_s(e['title'] ?? e['session_title']).isEmpty
+                ? widget.slug
+                : _s(e['title'] ?? e['session_title'])),
+            subtitle: Text(_s(e['start_time'] ?? e['starts_at'] ?? e['time'])),
+          ),
+    ]);
+  }
 
   Widget _page(Map c) {
     final live = c['is_live'] == true;
@@ -699,13 +983,6 @@ class _ChannelState extends State<ChannelPage> {
                 ? '🔴 LIVE · ${kickCount(_n(c['viewers']))} watching'
                     '${_s(c['category']).isEmpty ? '' : ' · ${_s(c['category'])}'}'
                 : 'Offline · ${kickCount(_n(c['followers']))} followers'),
-            trailing: ValueListenableBuilder<List<String>>(
-              valueListenable: follows,
-              builder: (_, f, __) => FilledButton(
-                  onPressed: () => _toggle(widget.slug),
-                  child:
-                      Text(f.contains(widget.slug) ? 'Following' : 'Follow')),
-            ),
           ),
           if (live) ...[
             GestureDetector(
@@ -731,8 +1008,7 @@ class _ChannelState extends State<ChannelPage> {
                         decoration: BoxDecoration(
                             color: Colors.red,
                             borderRadius: BorderRadius.circular(6)),
-                        child: Text(
-                            'LIVE · ${kickCount(_n(c['viewers']))}',
+                        child: Text('LIVE · ${kickCount(_n(c['viewers']))}',
                             style: const TextStyle(
                                 color: Colors.white,
                                 fontWeight: FontWeight.w800,
@@ -755,43 +1031,136 @@ class _ChannelState extends State<ChannelPage> {
             ),
           ],
           const SizedBox(height: 10),
-          Wrap(spacing: 8, children: [
-            for (final t in const ['Chat', 'Videos', 'Clips', 'About'])
-              ChoiceChip(
-                label: Text(t),
-                selected: tab == t,
-                onSelected: (_) {
-                  setState(() => tab = t);
-                  if (t == 'Videos' || t == 'Clips') _loadLists();
-                },
-              ),
+          // Old action row: Follow · Gift · Subscribe · Share.
+          // Gift/Subscribe need a Kick login, so they honestly open
+          // the channel on Kick instead of pretending to work here.
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            ValueListenableBuilder<List<String>>(
+              valueListenable: follows,
+              builder: (_, f, __) => FilledButton.icon(
+                  onPressed: () => toggleFollow(widget.slug),
+                  icon: Icon(f.contains(widget.slug)
+                      ? Icons.favorite
+                      : Icons.favorite_border),
+                  label:
+                      Text(f.contains(widget.slug) ? 'Following' : 'Follow')),
+            ),
+            OutlinedButton.icon(
+              onPressed: () => _openKick(),
+              icon: const Icon(Icons.card_giftcard),
+              label: const Text('Gift'),
+            ),
+            OutlinedButton.icon(
+              onPressed: () => _openKick(),
+              icon: const Icon(Icons.star_outline),
+              label: const Text('Subscribe'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _share,
+              icon: const Icon(Icons.share),
+              label: const Text('Share'),
+            ),
           ]),
-          if (tab == 'About') ...[
-            const SizedBox(height: 10),
-            Text(_s(c['description']).isEmpty
-                ? 'কোনো বিবরণ নেই'
-                : _s(c['description'])),
+          const SizedBox(height: 6),
+          Row(children: [
+            Expanded(
+              child: Text(
+                  live
+                      ? '• ${kickCount(_n(c['viewers']))} watching'
+                      : '${kickCount(_n(c['followers']))} followers',
+                  style: const TextStyle(fontSize: 12)),
+            ),
+            TextButton(
+                onPressed: () => _openKick(),
+                child: const Text('Open on Kick ›')),
+          ]),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(children: [
+              for (final t in const [
+                'Home',
+                'About',
+                'Videos',
+                'Clips',
+                'Chat',
+                'Schedule'
+              ])
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: Text(t),
+                    selected: tab == t,
+                    onSelected: (_) {
+                      setState(() => tab = t);
+                      if (t == 'Videos' || t == 'Clips' || t == 'Home') {
+                        _loadLists();
+                      }
+                    },
+                  ),
+                ),
+            ]),
+          ),
+          if (tab == 'Home') _homeTab(c),
+          if (tab == 'About') _aboutTab(c),
+          if (tab == 'Schedule') _scheduleTab(c),
+          if (tab == 'Videos') ...[
             const SizedBox(height: 8),
-            Text('${kickCount(_n(c['followers']))} followers'),
             Wrap(spacing: 8, children: [
-              OutlinedButton(
-                  onPressed: () => browse(
-                      'https://kick.com/${Uri.encodeComponent(widget.slug)}/videos'),
-                  child: const Text('Videos on Kick')),
-              OutlinedButton(
-                  onPressed: () => browse(
-                      'https://kick.com/${Uri.encodeComponent(widget.slug)}/about'),
-                  child: const Text('Schedule')),
+              for (final (v, label) in const [
+                ('new', 'Newest'),
+                ('old', 'Oldest'),
+                ('view', 'Most viewed'),
+              ])
+                ChoiceChip(
+                  label: Text(label),
+                  selected: videoSort == v,
+                  onSelected: (_) => setState(() => videoSort = v),
+                ),
+            ]),
+          ],
+          if (tab == 'Clips') ...[
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, children: [
+              for (final (v, label) in const [
+                ('all', 'All time'),
+                ('today', 'Today'),
+                ('week', 'This week'),
+                ('month', 'This month'),
+              ])
+                ChoiceChip(
+                  label: Text(label),
+                  selected: clipTime == v,
+                  onSelected: (_) => setState(() => clipTime = v),
+                ),
             ]),
           ],
         ]),
       ),
-      if (tab == 'Chat')
-        SizedBox(height: 320, child: _chatList())
-      else if (tab == 'Videos')
-        SizedBox(height: 320, child: _vodList(videos, false))
+      if (tab == 'Chat') ...[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+          child: Row(children: [
+            const Expanded(
+                child: Text('Chat',
+                    style:
+                        TextStyle(fontSize: 17, fontWeight: FontWeight.w800))),
+            Text('${kickCount(_n(c['viewers']))} watching',
+                style: const TextStyle(fontSize: 12)),
+          ]),
+        ),
+        SizedBox(height: 300, child: _chatList()),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
+          child: OutlinedButton.icon(
+            onPressed: () => _openKick(),
+            icon: const Icon(Icons.login),
+            label: const Text('Log in to Kick to send a message'),
+          ),
+        ),
+      ] else if (tab == 'Videos')
+        SizedBox(height: 320, child: _vodList(_shownVideos(), false))
       else if (tab == 'Clips')
-        SizedBox(height: 320, child: _vodList(clips, true)),
+        SizedBox(height: 320, child: _vodList(_shownClips(), true)),
     ]);
   }
 }

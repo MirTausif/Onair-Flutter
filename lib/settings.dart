@@ -182,7 +182,7 @@ class _SettingsState extends State<SettingsScreen> {
     // Every pref key the app writes (grep getPref/setPref), incl. adult
     // history/collect/JAVair queues and recent searches — clear-all
     // used to leave those behind.
-    const clearKeys = ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'adult18', 'adultPin', 'adultSitesOff', 'ytSubs', 'follows', 'catNames', 'recent', 'lang', 'style', 'theme', 'accent', 'fpsMeter', 'subAlpha', 'subWin', 'subWinA', 'recentSearches', 'epgLink', 'epgSources', 'playlistNames', 'removed', 'adultCollect', 'adultCollectOn', 'javAiHistory', 'sportSaved', 'pip', 'javQueue_jav-mism', 'javQueue_jav-mism-plus', 'javQueue_jav-gtj', 'javQueue_jav-neob', 'javAirResume_jav-mism', 'javAirResume_jav-mism-plus', 'javAirResume_jav-gtj', 'javAirResume_jav-neob', 'learnedDurations', 'exclusiveCreatorMeta', 'exclusiveLiked', 'exclusiveSaved', 'reelLiked', 'reelSaved', 'reelSavedMeta', 'shortLiked', 'shortSaved', 'javShortsAutoplay', 'wetreelAutoplay', 'actressSaved', 'continueWatching', 'downloads', 'links', 'communityDraft', 'showAiHistory', 'shellTab', 'authMode', 'profileName', 'pinRecoveryQ', 'pinRecoveryA', 'playlistMeta', 'updateLink', 'problemReports', 'scannerOn', 'recheckHours', 'deadAction', 'subBgColor'];
+    const clearKeys = ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'adult18', 'adultPin', 'adultSitesOff', 'ytSubs', 'follows', 'catNames', 'recent', 'lang', 'style', 'theme', 'accent', 'fpsMeter', 'subAlpha', 'subWin', 'subWinA', 'recentSearches', 'epgLink', 'epgSources', 'playlistNames', 'removed', 'adultCollect', 'adultCollectOn', 'javAiHistory', 'sportSaved', 'pip', 'javQueue_jav-mism', 'javQueue_jav-mism-plus', 'javQueue_jav-gtj', 'javQueue_jav-neob', 'javAirResume_jav-mism', 'javAirResume_jav-mism-plus', 'javAirResume_jav-gtj', 'javAirResume_jav-neob', 'learnedDurations', 'exclusiveCreatorMeta', 'exclusiveLiked', 'exclusiveSaved', 'reelLiked', 'reelSaved', 'reelSavedMeta', 'shortLiked', 'shortSaved', 'javShortsAutoplay', 'wetreelAutoplay', 'actressSaved', 'continueWatching', 'downloads', 'links', 'communityDraft', 'showAiHistory', 'shellTab', 'authMode', 'profileName', 'pinRecoveryQ', 'pinRecoveryA', 'playlistMeta', 'updateLink', 'problemReports', 'scannerOn', 'recheckHours', 'deadAction', 'subBgColor', 'gamingRecent', 'gamingSearches'];
     // One failed key must not abandon the rest of the wipe, and
     // ~70 sequential channel round-trips kept the clear spinner
     // (and the window to toggle things back on) open for seconds.
@@ -540,7 +540,7 @@ class _SettingsState extends State<SettingsScreen> {
     await showDialog<void>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('App statistics (admin)'),
+        title: const Text('App statistics (admins only)'),
         content: Text(lines.join('\n')),
         actions: [
           TextButton(
@@ -607,7 +607,7 @@ class _SettingsState extends State<SettingsScreen> {
     final link = await showDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
-        title: const Text('Publish update link (admin)'),
+        title: const Text('Upload update link (admins only)'),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
           const Text(
               'Firebase config nai, tai link ekhon server-e publish '
@@ -709,6 +709,12 @@ class _SettingsState extends State<SettingsScreen> {
                 color: Theme.of(context).colorScheme.onSurfaceVariant)),
       );
 
+  Widget _subHead(String text) => Padding(
+        padding: const EdgeInsets.only(top: 18, bottom: 8),
+        child: Text(text,
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+      );
+
   Widget _toggle(String label, bool value, ValueChanged<bool> onChanged) =>
       Row(children: [
         Expanded(child: Text(label, style: const TextStyle(fontSize: 16))),
@@ -802,19 +808,15 @@ class _SettingsState extends State<SettingsScreen> {
             ),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head(tr('Playlist')),
+            _head('Recently added'),
             const PlaylistSettings(),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _head(tr('Player')),
             const PlayerSettings(),
-          ]),
-      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head(tr('Channel scanner')),
+            _subHead(tr('Channel scanner')),
             const ScannerSettings(),
-          ]),
-      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head(tr('Subtitles')),
+            _subHead(tr('Subtitles')),
             Glass(
               onTap: () async {
                 if (_sheetBusy) return;
@@ -849,17 +851,15 @@ class _SettingsState extends State<SettingsScreen> {
                 }
               },
               child: const Row(children: [
-                Expanded(child: Text('Subtitle style')),
+                Expanded(child: Text('Subtitles')),
                 Icon(Icons.chevron_right),
               ]),
             ),
-          ]),
-      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head(tr('Program guide (EPG)')),
+            _subHead(tr('Program guide (EPG)')),
             const EpgSettings(),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head(tr('Appearance')),
+            _head('Appearance and data'),
             _row(
                 tr('Language'),
                 Pick<String>(
@@ -909,18 +909,17 @@ class _SettingsState extends State<SettingsScreen> {
                     value: widget.accent,
                     items: {
                       for (final k in accents.keys)
-                        k: k[0].toUpperCase() + k.substring(1)
+                        k: k == 'mono'
+                            ? 'Mono (black & white)'
+                            : k[0].toUpperCase() + k.substring(1)
                     },
                     onChanged: widget.onAccent)),
-            _toggle('FPS meter', fpsMeter, (v) {
+            _toggle('FPS meter (admin only)', fpsMeter, (v) {
               _fpsTouched = true;
               setState(() => fpsMeter = v);
               fpsMeterOn.value = v;
               setPref('fpsMeter', v ? '1' : '');
             }),
-          ]),
-      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head(tr('Channels')),
             ListenableBuilder(
               listenable: Listenable.merge([gridLayout, dataSaver]),
               builder: (_, __) => Column(children: [
@@ -935,16 +934,26 @@ class _SettingsState extends State<SettingsScreen> {
                         setPref('layout', v ? 'grid' : 'list');
                       }),
                 ]),
-                _toggle('Data saver (no logos, max 480p)', dataSaver.value,
+                _toggle('Data saver (no logos, cap auto quality at 480p)', dataSaver.value,
                     (v) {
                   dataSaver.value = v;
                   setPref('dataSaver', v ? '1' : '');
                 }),
               ]),
             ),
+          ]),
+      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            _head('Content'),
             // PIN-aware tile from adult.dart: this screen's old private
             // toggle turned 18+ on without asking the PIN.
             const IAmAbove18Tile(),
+            const Padding(
+              padding: EdgeInsets.only(left: 16, bottom: 4),
+              child: Text(
+                  'Ticking this adds the Adult category to Categories. '
+                  'A 4-digit PIN is needed.',
+                  style: TextStyle(fontSize: 12)),
+            ),
             // PIN + recovery question (old app): set with repeat PIN,
             // forgot flow answers the question (case-insensitive).
             // Shown even while PIN-locked — forgot must be reachable.
@@ -1004,11 +1013,11 @@ class _SettingsState extends State<SettingsScreen> {
             Glass(onTap: _clear, child: const Text('Clear all local data')),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head(tr('App update')),
+            _head('App Update'),
             Glass(
                 onTap: _update,
                 child: Row(children: [
-                  const Expanded(child: Text('Update now (check)')),
+                  const Expanded(child: Text('Update now')),
                   if (_checkingUpdate)
                     const SizedBox(
                         width: 18,
@@ -1018,14 +1027,8 @@ class _SettingsState extends State<SettingsScreen> {
                     const Icon(Icons.system_update_alt),
                 ])),
             const SizedBox(height: 10),
-            Glass(
-                onTap: _publishUpdateLink,
-                child: const Row(children: [
-                  Expanded(
-                      child: Text('Publish update link (admin)')),
-                  Icon(Icons.link),
-                ])),
-            _head('Admin'),
+            // Admin card lives inside App Update (old app order):
+            // Upload update link, App statistics, Collect mode.
             Glass(
               padding: const EdgeInsets.all(16),
               child: Column(
@@ -1040,8 +1043,17 @@ class _SettingsState extends State<SettingsScreen> {
                     const SizedBox(height: 8),
                     ListTile(
                       contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.link),
+                      title: const Text('Upload update link (admins only)'),
+                      subtitle: const Text(
+                          'Build link phone-e save + copy hobe (publish ekhon off)'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: _publishUpdateLink,
+                    ),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
                       leading: const Icon(Icons.bar_chart),
-                      title: const Text('App statistics (admin)'),
+                      title: const Text('App statistics (admins only)'),
                       trailing: const Icon(Icons.chevron_right),
                       onTap: _statistics,
                     ),
@@ -1051,8 +1063,8 @@ class _SettingsState extends State<SettingsScreen> {
                         contentPadding: EdgeInsets.zero,
                         secondary: const Icon(Icons.collections_bookmark),
                         title: Text(on
-                            ? 'Collect mode: cholche (pause)'
-                            : 'Collect mode: bondho (start)'),
+                            ? 'Collect mode (admins only): cholche (pause)'
+                            : 'Collect mode (admins only): bondho (start)'),
                         subtitle: const Text(
                             'Admin collect — Verify-er por title page joma hoy'),
                         value: on,
@@ -1062,7 +1074,7 @@ class _SettingsState extends State<SettingsScreen> {
                     ListTile(
                       contentPadding: EdgeInsets.zero,
                       leading: const Icon(Icons.verified_user),
-                      title: const Text('Collect verify (admin)'),
+                      title: const Text('Collect verify (admins only)'),
                       subtitle: const Text(
                           'Cloudflare site Verify + collect page khulbe'),
                       trailing: const Icon(Icons.chevron_right),
@@ -1071,19 +1083,10 @@ class _SettingsState extends State<SettingsScreen> {
                     ListTile(
                       contentPadding: EdgeInsets.zero,
                       leading: const Icon(Icons.ios_share),
-                      title: const Text('Collect export (admin)'),
+                      title: const Text('Collect export (admins only)'),
                       subtitle: const Text('Joma entries clipboard-e copy'),
                       trailing: const Icon(Icons.chevron_right),
                       onTap: _collectExport,
-                    ),
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.report_problem_outlined),
-                      title: const Text('Report a problem'),
-                      subtitle: const Text(
-                          'Phone-e save + copy hobe (server report ekhon off)'),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: _reportProblem,
                     ),
                   ]),
             ),
@@ -1091,6 +1094,14 @@ class _SettingsState extends State<SettingsScreen> {
             const Glass(
                 child: Text('Onair\nThe first app of Mir Tausif\n'
                     'Guest mode: Firebase config nai, data phone-ei thake.')),
+            const SizedBox(height: 10),
+            Glass(
+              onTap: _reportProblem,
+              child: const Row(children: [
+                Expanded(child: Text('Report a problem')),
+                Icon(Icons.report_problem_outlined),
+              ]),
+            ),
           ]),
     ];
     return ListView.builder(

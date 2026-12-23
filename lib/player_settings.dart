@@ -136,15 +136,15 @@ class _PlayerSettingsState extends State<PlayerSettings> {
             setState(() => aspect = v);
             setPref('aspect', v);
           }),
+          _field('userAgent', 'Stream User-Agent', agent),
+          _field('referer', 'Stream Referer (optional)', referer,
+              helper:
+                  'খালি রাখুন। দিলে সব stream server-এ এই ঠিকানা যাবে।'),
           _pick('Preferred quality', qualities, quality, (v) {
             _dirty.add('quality');
             setState(() => quality = v);
             setPref('quality', v);
           }),
-          _field('userAgent', 'Stream User-Agent', agent),
-          _field('referer', 'Stream Referer (optional)', referer,
-              helper:
-                  'খালি রাখুন। দিলে সব stream server-এ এই ঠিকানা যাবে।'),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Keep playing when the screen is off'),
@@ -157,23 +157,24 @@ class _PlayerSettingsState extends State<PlayerSettings> {
           ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text('Picture-in-picture on Home'),
-            value: pip,
-            onChanged: (v) {
-              _dirty.add('pip');
-              setState(() => pip = v);
-              setPref('pip', v ? '1' : '0');
-            },
-          ),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Volume boost above 100%'),
+            title: const Text('Allow volume boost above 100%'),
+            // Old-app warning: loudness enhancer, distortion/hearing.
             subtitle: const Text('বেশি জোরে শব্দ ফাটতে পারে ও কানের ক্ষতি হতে পারে।'),
             value: boost,
             onChanged: (v) {
               _dirty.add('boost');
               setState(() => boost = v);
               setPref('boost', v ? '1' : '');
+            },
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Picture-in-picture on Home'),
+            value: pip,
+            onChanged: (v) {
+              _dirty.add('pip');
+              setState(() => pip = v);
+              setPref('pip', v ? '1' : '0');
             },
           ),
         ]),
