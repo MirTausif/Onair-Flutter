@@ -957,8 +957,12 @@ class _SettingsState extends State<SettingsScreen> {
             // PIN + recovery question (old app): set with repeat PIN,
             // forgot flow answers the question (case-insensitive).
             // Shown even while PIN-locked — forgot must be reachable.
+            const SizedBox(height: 10),
+            Glass(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Column(children: [
             ListTile(
-              contentPadding: EdgeInsets.zero,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
               leading: const Icon(Icons.pin_outlined),
               title: const Text('Set PIN with recovery question'),
               subtitle: Text(AdultGate.hasPin
@@ -968,7 +972,7 @@ class _SettingsState extends State<SettingsScreen> {
               onTap: _setPinWithRecovery,
             ),
             ListTile(
-              contentPadding: EdgeInsets.zero,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
               leading: const Icon(Icons.lock_reset),
               title: const Text('Forgot PIN?'),
               subtitle:
@@ -976,6 +980,9 @@ class _SettingsState extends State<SettingsScreen> {
               trailing: const Icon(Icons.chevron_right),
               onTap: _forgotPin,
             ),
+              ]),
+            ),
+            const SizedBox(height: 10),
             // Only when the gate is truly open: with 18+ ON but PIN
             // locked, this section let anyone change/remove the PIN
             // (and flip adult sites) without entering it.

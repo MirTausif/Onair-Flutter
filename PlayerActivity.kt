@@ -423,7 +423,8 @@ class PlayerActivity : Activity() {
                 addView(circle, LinearLayout.LayoutParams(dp(36), dp(36)))
                 addView(TextView(this@PlayerActivity).apply {
                     this.text = text
-                    textSize = 7f
+                    // 7sp was unreadable on the phone frames.
+                    textSize = 8f
                     includeFontPadding = false
                     setTextColor(Color.WHITE)
                     gravity = Gravity.CENTER
@@ -542,8 +543,8 @@ class PlayerActivity : Activity() {
             // channel logo burned into the video (1+1 screenshot).
             background = GradientDrawable().apply {
                 cornerRadius = dp(20).toFloat()
-                setColor(Color.argb(150, 12, 12, 18))
-                setStroke(dp(1), Color.argb(90, 255, 255, 255))
+                setColor(Color.argb(110, 12, 12, 18))
+                setStroke(dp(1), Color.argb(130, 255, 255, 255))
             }
             setPadding(dp(14), dp(7), dp(14), dp(7))
             maxWidth = (resources.displayMetrics.widthPixels * 0.62f).toInt()
@@ -552,7 +553,10 @@ class PlayerActivity : Activity() {
         heading = name
         val head = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(glass("‹") { finish() })
+            // Old frame: back is a glass CIRCLE, not a pill.
+            addView(glassCircle("‹", 40, 20f) { finish() }
+                .also { it.contentDescription = "Back" },
+                LinearLayout.LayoutParams(dp(40), dp(40)))
             addView(name, LinearLayout.LayoutParams(-2, -2).apply {
                 setMargins(dp(8), 0, 0, 0)
             })
@@ -591,15 +595,13 @@ class PlayerActivity : Activity() {
         }
         timeLabel = times
         val badge = TextView(this).apply {
+            // Old frame: plain red LIVE text in the bottom bar,
+            // not a filled red pill.
             text = "LIVE"
-            textSize = 11f
-            setTextColor(Color.WHITE)
+            textSize = 12f
+            setTextColor(Color.rgb(255, 59, 48))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(8), dp(2), dp(8), dp(2))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat()
-                setColor(Color.argb(220, 200, 30, 40))
-            }
+            setShadowLayer(4f, 0f, 1f, Color.BLACK)
             visibility = View.GONE
         }
         liveBadge = badge
@@ -673,9 +675,9 @@ class PlayerActivity : Activity() {
             addView(head, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
                 setMargins(dp(14), dp(10), dp(72), 0)
             })
-            addView(centre, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER).apply {
-                setMargins(0, 0, dp(48), 0)
-            })
+            // Dead centre like the old frames; the old 48dp right
+            // margin shifted play/pause visibly left of centre.
+            addView(centre, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
             addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
                 setMargins(dp(14), 0, dp(72), dp(12))
             })
@@ -797,7 +799,7 @@ class PlayerActivity : Activity() {
         }
         // Above the centre cluster, never on top of play/+10s.
         root.addView(spinner, FrameLayout.LayoutParams(dp(40), dp(40),
-            Gravity.CENTER).apply { setMargins(0, 0, dp(48), dp(150)) })
+            Gravity.CENTER).apply { setMargins(0, 0, 0, dp(150)) })
         root.addView(box, FrameLayout.LayoutParams(dp(360), -2, Gravity.CENTER))
         root.addView(shield)
         setContentView(root)
@@ -1123,8 +1125,8 @@ class PlayerActivity : Activity() {
         setPadding(dp(14), 0, dp(14), 0)
         background = GradientDrawable().apply {
             cornerRadius = dp(24).toFloat()
-            setColor(Color.argb(110, 20, 20, 24))
-            setStroke(dp(1), Color.argb(120, 232, 236, 255))
+            setColor(Color.argb(88, 20, 20, 24))
+            setStroke(dp(1), Color.argb(160, 232, 236, 255))
         }
         setOnClickListener { action() }
     }
@@ -1145,10 +1147,11 @@ class PlayerActivity : Activity() {
         background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setSize(dp(sizeDp), dp(sizeDp))
-            // Dark glass (old player): white-translucent vanished
-            // over bright video and read as broken/transparent.
-            setColor(Color.argb(150, 12, 12, 18))
-            setStroke(dp(1), Color.argb(200, 255, 255, 255))
+            // Translucent dark glass (old frames): video shows
+            // through the circle, bright rim keeps it readable
+            // over bright scenes. 150 alpha read as solid black.
+            setColor(Color.argb(96, 12, 12, 18))
+            setStroke(dp(1), Color.argb(220, 255, 255, 255))
         }
         setOnClickListener { action() }
     }
@@ -1238,7 +1241,9 @@ class PlayerActivity : Activity() {
                 else 0
             timeLabel?.text = when {
                 dur > 0L -> "${fmtTime(p.currentPosition)} / ${fmtTime(dur)}"
-                live -> "LIVE"
+                // Badge already says LIVE at the right edge; the
+                // old frame shows just the elapsed time here.
+                live -> fmtTime(p.currentPosition)
                 else -> "${fmtTime(p.currentPosition)} / --:--"
             }
         }
@@ -1281,8 +1286,9 @@ class PlayerActivity : Activity() {
 
     private fun sheet() = GradientDrawable().apply {
         cornerRadius = dp(22).toFloat()
-        setColor(Color.argb(215, 18, 18, 22))
-        setStroke(dp(1), Color.argb(90, 232, 236, 255))
+        // Old menu frame is frosted/translucent, not near-solid.
+        setColor(Color.argb(168, 18, 18, 22))
+        setStroke(dp(1), Color.argb(130, 232, 236, 255))
     }
 
     private fun label(value: String, size: Float) = TextView(this).apply {

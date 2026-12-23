@@ -591,9 +591,12 @@ class _LiveScreenState extends State<LiveScreen> {
     // Flutter app yet, and they are not in playlist.gz (only
     // Mastiii is). Show all 7 honestly instead of a 1-channel list
     // that looks broken; the 6 are marked, never fake-playable.
+    // All 7 names, Mastiii included: if it ever leaves the
+    // playlist it shows as coming-soon instead of vanishing, so
+    // the category card's '7 channels' stays true.
     const virtual = [
-      'GaanBangla', 'Pabna', 'MTunes', 'ChillPill Japan', 'editv',
-      'Phonk Hub'
+      'GaanBangla', 'Pabna', 'Mastiii', 'MTunes', 'ChillPill Japan',
+      'editv', 'Phonk Hub'
     ];
     final missing = [
       for (final n in virtual)

@@ -121,7 +121,8 @@ class HomeScreen extends StatelessWidget {
     var text = '';
     final url = await showDialog<String>(
       context: context,
-      builder: (d) => AlertDialog(
+      builder: (d) => GlassSheet(
+          child: AlertDialog(
         title: const Text('Play a stream link'),
         content: TextField(
           autofocus: true,
@@ -139,7 +140,7 @@ class HomeScreen extends StatelessWidget {
               onPressed: () => Navigator.pop(d, text),
               child: const Text('Play')),
         ],
-      ),
+          )),
     );
     // Empty submit/Play is a cancel, not a bad-link error.
     if (url == null || url.isEmpty || !context.mounted) return;
@@ -283,6 +284,7 @@ class HomeScreen extends StatelessWidget {
         const SizedBox(height: 20),
         RepaintBoundary(
             child: Glass(
+          glow: true,
           radius: 26,
           padding: const EdgeInsets.all(22),
           child: Column(
@@ -491,11 +493,18 @@ class CategoriesScreen extends StatelessWidget {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Padding(
         padding: EdgeInsets.fromLTRB(14, p.top + 16, 14, 12),
-        child: Text(tr('Categories'),
-            style: TextStyle(
-                fontSize: 17,
-                fontWeight: FontWeight.w700,
-                color: c.onSurfaceVariant)),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: Glass(
+            radius: 22,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: Text(tr('Categories'),
+                style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                    color: c.onSurface)),
+          ),
+        ),
       ),
       Expanded(
         child: GridView.builder(
@@ -777,8 +786,25 @@ class _PillState extends State<_Pill> {
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(26),
-            color: Colors.white,
+            gradient: const LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Colors.white, Color(0xFFE9E7E0)]),
             border: Border.all(color: Colors.white70, width: 1.2),
+            boxShadow: gfxOf(context) == 'lite'
+                ? const []
+                : [
+                    BoxShadow(
+                        color: Colors.white.withValues(alpha: .15),
+                        blurRadius: 18,
+                        offset: const Offset(0, 3),
+                        blurStyle: BlurStyle.outer),
+                    BoxShadow(
+                        color: Colors.black.withValues(alpha: .35),
+                        blurRadius: 14,
+                        offset: const Offset(0, 6),
+                        blurStyle: BlurStyle.outer),
+                  ],
           ),
           child: ExcludeSemantics(
               child: Text(widget.text,

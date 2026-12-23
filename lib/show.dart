@@ -1027,23 +1027,23 @@ class _ShowScreenState extends State<ShowScreen> {
                       : 'Adult 18+ Settings থেকে চালু করুন');
                 }
               },
-              child: const Row(children: [
-                Chip(
+              child: Row(children: [
+                const Chip(
                     label: Text('18+',
                         style: TextStyle(fontWeight: FontWeight.w800))),
-                SizedBox(width: 12),
+                const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('Adult',
+                        const Text('Adult',
                             style: TextStyle(
                                 fontSize: 17, fontWeight: FontWeight.w800)),
-                        Text('55 categories',
-                            style: TextStyle(fontSize: 12)),
+                        Text('$adultCategoryCount categories',
+                            style: const TextStyle(fontSize: 12)),
                       ]),
                 ),
-                Icon(Icons.chevron_right),
+                const Icon(Icons.chevron_right),
               ]),
             ),
           ] else if (sections.isEmpty)

@@ -1,3 +1,5 @@
+import 'dart:ui' show ImageFilter;
+
 import 'package:flutter/material.dart';
 
 /// Old app accent colors: [dark mode, light mode]
@@ -56,9 +58,13 @@ class OnairGlass {
       end: Alignment.bottomRight,
       colors: dark
           ? [
-              Color.alphaBlend(h.withValues(alpha: .20), Colors.white.withValues(alpha: .10)),
-              indigo.withValues(alpha: .13),
-              blue.withValues(alpha: .05),
+              // Old cards are near-black: light lives at the top
+              // edge only, the body stays deep indigo-black. The
+              // previous .20 hue wash made every card grey-violet.
+              Color.alphaBlend(
+                  h.withValues(alpha: .12), Colors.white.withValues(alpha: .07)),
+              indigo.withValues(alpha: .08),
+              const Color(0xFF05050D).withValues(alpha: .55),
             ]
           : [
               Colors.white.withValues(alpha: .88),
@@ -365,6 +371,13 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
       ? const Color(0xFF111111)
       : Colors.white;
   final solid = dark ? OnairGlass.deepSolid : const Color(0xFFFCFBFF);
+  // Frosted tint for sheets/dialogs/menus: content glows through
+  // faintly like the old app instead of a flat solid slab. Kept
+  // >=.90 alpha so text stays readable even where no real
+  // BackdropFilter wraps the surface (Pick/login/PIN add one).
+  final frost = dark
+      ? const Color(0xFF17152B).withValues(alpha: .92)
+      : const Color(0xFFFCFBFF).withValues(alpha: .90);
   // Every container colour is set here, so no olive seed tint is left.
   final scheme = ColorScheme.fromSeed(seedColor: ac, brightness: b).copyWith(
     primary: ac,
@@ -443,23 +456,28 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
     listTileTheme: ListTileThemeData(
         textColor: tx, iconColor: tx, tileColor: Colors.transparent),
     popupMenuTheme: PopupMenuThemeData(
-        color: solid, textStyle: TextStyle(color: tx)),
+        color: frost,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(radius.clamp(0, 22).toDouble()),
+            side: BorderSide(color: edge, width: width)), textStyle: TextStyle(color: tx)),
     dropdownMenuTheme: DropdownMenuThemeData(
         textStyle: TextStyle(color: tx),
         menuStyle: MenuStyle(
-            backgroundColor: WidgetStatePropertyAll(solid))),
+            backgroundColor: WidgetStatePropertyAll(frost))),
     searchBarTheme: SearchBarThemeData(
-        backgroundColor: WidgetStatePropertyAll(solid),
+        backgroundColor: WidgetStatePropertyAll(frost),
         textStyle: WidgetStatePropertyAll(TextStyle(color: tx)),
         hintStyle: WidgetStatePropertyAll(
             TextStyle(color: tx.withValues(alpha: .65)))),
     searchViewTheme: SearchViewThemeData(
-        backgroundColor: solid,
+        backgroundColor: frost,
         headerTextStyle: TextStyle(color: tx, fontSize: 17),
         headerHintStyle:
             TextStyle(color: tx.withValues(alpha: .65), fontSize: 17)),
     dialogTheme: DialogThemeData(
-        backgroundColor: solid,
+        backgroundColor: frost,
+        surfaceTintColor: Colors.transparent,
         titleTextStyle:
             TextStyle(color: tx, fontSize: 20, fontWeight: FontWeight.w700),
         contentTextStyle: TextStyle(color: tx, fontSize: 15),
@@ -487,7 +505,9 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
         style: ButtonStyle(
             shape: WidgetStatePropertyAll(pill),
             elevation: WidgetStatePropertyAll(raised))),
-    outlinedButtonTheme: OutlinedButtonThemeData(style: button),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+        style: button.copyWith(
+            backgroundColor: WidgetStatePropertyAll(ink))),
     textButtonTheme: TextButtonThemeData(style: button),
     switchTheme: SwitchThemeData(
       trackColor: fill,
@@ -505,24 +525,67 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
           const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
       border: field(edge),
       enabledBorder: field(edge),
-      focusedBorder: field(ac),
+      focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(radius),
+          borderSide: BorderSide(color: ac, width: 1.4)),
     ),
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
-      backgroundColor: solid,
+      backgroundColor: frost,
       contentTextStyle: TextStyle(color: tx),
       shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(radius.clamp(0, 22).toDouble()),
           side: BorderSide(color: edge, width: width)),
     ),
     bottomSheetTheme: BottomSheetThemeData(
-      backgroundColor: solid,
+      backgroundColor: frost,
+      surfaceTintColor: Colors.transparent,
+      showDragHandle: true,
+      dragHandleColor: tx.withValues(alpha: .35),
       shape: RoundedRectangleBorder(
           borderRadius:
               BorderRadius.vertical(top: Radius.circular(radius)),
           side: BorderSide(color: edge, width: width)),
     ),
   );
+}
+
+/// Frosted wrapper for ONE sheet/dialog surface: the only places
+/// (with the nav bar) that pay for a real BackdropFilter, per the
+/// perf rule — scrolling cards never blur. High + Liquid Glass
+/// only; Balanced/Lite/other styles pass through to the theme's
+/// translucent frost colour. Wrap the sheet/dialog content; the
+/// clip keeps the blur inside the rounded rim.
+class GlassSheet extends StatelessWidget {
+  const GlassSheet(
+      {super.key, required this.child, this.radius = 30, this.topOnly = false});
+  final Widget child;
+  final double radius;
+
+  /// Bottom sheet: round/clip the top corners only, so no gap
+  /// opens at the screen's bottom edge.
+  final bool topOnly;
+
+  @override
+  Widget build(BuildContext context) {
+    if (styleOf(context) != 'liquid' || gfxOf(context) != 'high') {
+      return child;
+    }
+    final r = topOnly
+        ? BorderRadius.vertical(top: Radius.circular(radius))
+        : BorderRadius.circular(radius);
+    return ClipRRect(
+      borderRadius: r,
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+        child: CustomPaint(
+          foregroundPainter: GlassEdge(radius,
+              dark: Theme.of(context).brightness == Brightness.dark),
+          child: child,
+        ),
+      ),
+    );
+  }
 }
 
 /// Pill button that opens a menu from the bottom, like the old app.
@@ -563,7 +626,19 @@ class _PickState<T> extends State<Pick<T>> {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (sheet) {
+      // Theme frost is translucent: without a clear sheet bg the
+      // blur wrapper would double-tint. GlassSheet supplies blur+rim.
+      backgroundColor: Colors.transparent,
+      showDragHandle: false, // custom frost surface below
+      builder: (sheet) => GlassSheet(
+        radius: 30,
+        topOnly: true,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(30)),
+            color: Theme.of(sheet).bottomSheetTheme.backgroundColor,
+          ),
+          child: Builder(builder: (sheet) {
         final entries = items.entries.toList(growable: false);
         return SafeArea(
           // Cap the sheet: shrinkWrap alone overflowed short/landscape
@@ -601,7 +676,9 @@ class _PickState<T> extends State<Pick<T>> {
             ),
           ),
         );
-      },
+          }),
+        ),
+      ),
     );
     // Sheet can outlive this Pick (route/tab torn down under it):
     // onChanged into a disposed parent setStates a dead State.
@@ -673,6 +750,7 @@ class Glass extends StatefulWidget {
     this.radius = 24,
     this.padding = const EdgeInsets.all(18),
     this.semanticLabel,
+    this.glow = false,
   });
   final Widget child;
   final VoidCallback? onTap;
@@ -682,6 +760,11 @@ class Glass extends StatefulWidget {
   /// semantics are excluded so it is announced once — do not set
   /// it on cards containing real inner buttons.
   final String? semanticLabel;
+
+  /// Coloured depth shadow. Opt-in for hero/key surfaces only:
+  /// every card paying two blurred outer shadows was scroll cost
+  /// and a muddy halo the old app does not have.
+  final bool glow;
   final double radius;
   final EdgeInsetsGeometry padding;
 
@@ -716,7 +799,7 @@ class _GlassState extends State<Glass> {
     // One style lookup per build (was up to 4 Theme.of walks).
     final style = styleOf(context);
     if (style != 'liquid') {
-      final card = _frost(
+      final card = RepaintBoundary(child: _frost(
           Container(
             decoration: styleBox(context, widget.radius),
             padding: widget.padding,
@@ -724,7 +807,7 @@ class _GlassState extends State<Glass> {
           ),
           BorderRadius.circular(style == 'spat' ? 24 : widget.radius),
           dark,
-          on: const ['glass', 'spat'].contains(style));
+          on: widget.glow && const ['glass', 'spat'].contains(style)));
       // Static card: no gesture arena, no AnimatedScale ticker.
       if (!tappable) return card;
       return _button(card);
@@ -734,11 +817,16 @@ class _GlassState extends State<Glass> {
     // only. The AnimatedContainer touch-glow and AnimatedScale were
     // built for every card even when nothing could ever press it.
     if (!tappable) {
-      return _frost(
+      return RepaintBoundary(
+        child: _frost(
           CustomPaint(
+            // Shine BEHIND the content (it used to paint over text
+            // and posters); only the rim is a foreground painter.
+            painter: gfx == 'high' ? GlassShine(widget.radius) : null,
             foregroundPainter: gfx == 'lite'
                 ? null
-                : GlassEdge(widget.radius, simple: gfx == 'balanced'),
+                : GlassEdge(widget.radius,
+                    simple: gfx == 'balanced', dark: dark),
             child: DecoratedBox(
               decoration: BoxDecoration(
                 borderRadius: r,
@@ -748,13 +836,17 @@ class _GlassState extends State<Glass> {
             ),
           ),
           r,
-          dark);
+          dark,
+        ),
+      );
     }
     return _button(_frost(CustomPaint(
+          painter: gfx == 'high' ? GlassShine(widget.radius) : null,
           // Lite draws no rim or shine; Balanced keeps the rim only.
           foregroundPainter: gfx == 'lite'
               ? null
-              : GlassEdge(widget.radius, simple: gfx == 'balanced'),
+              : GlassEdge(widget.radius,
+                  simple: gfx == 'balanced', dark: dark),
           child: DecoratedBox(
             decoration: BoxDecoration(
               borderRadius: r,
@@ -814,8 +906,10 @@ class _GlassState extends State<Glass> {
   /// the lag. The gradient + GlassEdge rim already read as liquid glass on
   /// the smooth background. Only the floating nav bar keeps a real blur,
   /// and only on High graphics. Balanced/Lite get a flat card.
-  Widget _frost(Widget body, BorderRadius r, bool dark, {bool on = true}) {
-    if (!on || gfxOf(context) != 'high') return body;
+  Widget _frost(Widget body, BorderRadius r, bool dark, {bool? on}) {
+    // Shadow only where the caller asked for glow (hero surfaces);
+    // Balanced keeps it at half blur via glowShadow, Lite none.
+    if (!(on ?? widget.glow) || gfxOf(context) == 'lite') return body;
     return DecoratedBox(
       decoration: BoxDecoration(
           borderRadius: r, boxShadow: OnairGlass.glowShadow(context)),
@@ -824,56 +918,85 @@ class _GlassState extends State<Glass> {
   }
 }
 
-/// Bright rainbow-tinted rim and a soft diagonal shine, like the old app.
-class GlassEdge extends CustomPainter {
-  const GlassEdge(this.radius, {this.simple = false});
+/// Diagonal light streak across the glass body. Painted BEHIND
+/// the card content so it never washes over text or posters.
+class GlassShine extends CustomPainter {
+  const GlassShine(this.radius);
   final double radius;
-  final bool simple; // Balanced: main rim only, no shine/inner stroke
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect, Radius.circular(radius)),
+      Paint()
+        ..shader = const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            Color(0x14FFFFFF),
+            Color(0x00FFFFFF),
+            Color(0x1AFFFFFF),
+            Color(0x00FFFFFF),
+          ],
+          stops: [0, .38, .55, .72],
+        ).createShader(rect),
+    );
+  }
+
+  @override
+  bool shouldRepaint(GlassShine old) => old.radius != radius;
+}
+
+/// Bright rim + bottom refraction, like the old app: white-hot top
+/// edge, violet/blue light pooling at the bottom. Light mode gets
+/// a darker rim (the white rim vanished on the pale background).
+class GlassEdge extends CustomPainter {
+  const GlassEdge(this.radius, {this.simple = false, this.dark = true});
+  final double radius;
+  final bool simple; // Balanced: main rim only, no inner stroke
+  final bool dark;
 
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
     final r = Radius.circular(radius);
-    if (!simple) {
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(rect, r),
-        Paint()
-          ..shader = const LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              Color(0x00FFFFFF),
-              Color(0x00FFFFFF),
-              Color(0x1FFFFFFF),
-              Color(0x00FFFFFF),
-            ],
-            stops: [0, .45, .58, .72],
-          ).createShader(rect));
-    }
     canvas.drawRRect(
         RRect.fromRectAndRadius(rect.deflate(.7), r),
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = 1.4
-          ..shader = const LinearGradient(
+          ..shader = LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: [Color(0xE6F2F5FF), Color(0x668B5CF6), Color(0xAA38BDF8)],
+            colors: dark
+                ? const [
+                    Color(0xF2F5F8FF),
+                    Color(0x668B5CF6),
+                    Color(0xB338BDF8)
+                  ]
+                : const [
+                    Color(0xFFFFFFFF),
+                    Color(0x668B5CF6),
+                    Color(0x8038BDF8)
+                  ],
           ).createShader(rect));
     if (simple) return;
+    // Inner refraction: clear at the top, coloured at the bottom.
     canvas.drawRRect(
-        RRect.fromRectAndRadius(rect.deflate(1.6), r),
+        RRect.fromRectAndRadius(rect.deflate(1.8), r),
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = 1
           ..shader = const LinearGradient(
-            begin: Alignment.centerLeft,
-            end: Alignment.centerRight,
-            colors: [Color(0x5538BDF8), Color(0x00000000), Color(0x668B5CF6)],
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0x00000000), Color(0x00000000), Color(0x598B5CF6)],
+            stops: [0, .55, 1],
           ).createShader(rect));
   }
 
   @override
   bool shouldRepaint(GlassEdge old) =>
-      old.radius != radius || old.simple != simple;
+      old.radius != radius || old.simple != simple || old.dark != dark;
 }

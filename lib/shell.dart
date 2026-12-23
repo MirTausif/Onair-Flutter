@@ -29,7 +29,8 @@ class LoginScreen extends StatelessWidget {
 
   Future<void> _google(BuildContext context) => showDialog<void>(
         context: context,
-        builder: (d) => AlertDialog(
+        builder: (d) => GlassSheet(
+            child: AlertDialog(
           title: Text(tr('Google login is not available yet')),
           content: Text(tr(
               'Firebase is not configured in this build, so Google '
@@ -42,7 +43,7 @@ class LoginScreen extends StatelessWidget {
                 onPressed: () => Navigator.pop(d),
                 child: Text(tr('Got it'))),
           ],
-        ),
+            )),
       );
 
   @override
@@ -89,10 +90,21 @@ class LoginScreen extends StatelessWidget {
                       padding: const EdgeInsets.symmetric(
                           horizontal: 20, vertical: 16),
                       decoration: BoxDecoration(
-                        color: Colors.white,
+                        gradient: const LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [Colors.white, Color(0xFFE9E7E0)]),
                         borderRadius: BorderRadius.circular(28),
-                        border: Border.all(
-                            color: c.onSurface.withValues(alpha: .15)),
+                        border: Border.all(color: Colors.white70, width: 1.2),
+                        boxShadow: gfxOf(context) == 'lite'
+                            ? const []
+                            : [
+                                BoxShadow(
+                                    color: Colors.white.withValues(alpha: .16),
+                                    blurRadius: 22,
+                                    offset: const Offset(0, 4),
+                                    blurStyle: BlurStyle.outer),
+                              ],
                       ),
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
@@ -131,6 +143,7 @@ class LoginScreen extends StatelessWidget {
                         gradient: onairAccentGradient(context),
                         borderRadius: BorderRadius.circular(28),
                         border: Border.all(color: Colors.white38),
+                        boxShadow: OnairGlass.glowShadow(context),
                       ),
                       child: Text(tr('Continue as guest'),
                           textAlign: TextAlign.center,
@@ -400,12 +413,18 @@ class _Background extends StatelessWidget {
                 const Alignment(1, .9),
                 const Color(0xFF8A5AC8).withValues(alpha: dark ? .09 : .06)
               ),
-              if (styleOf(context) == 'liquid')
+              if (styleOf(context) == 'liquid') ...[
                 (
                   const Alignment(.56, -.28),
-                  (mono ? const Color(0xFF62DCD3) : c.primary)
-                      .withValues(alpha: dark ? .13 : .10)
+                  (mono ? OnairGlass.blue : c.primary)
+                      .withValues(alpha: dark ? .12 : .09)
                 ),
+                // Violet pool behind the floating nav, like old app.
+                (
+                  const Alignment(0, 1.05),
+                  OnairGlass.violet.withValues(alpha: dark ? .14 : .08)
+                ),
+              ],
             ],
           ),
         ),
@@ -522,7 +541,8 @@ class _GatedPageState extends State<_GatedPage> {
             }
           }
 
-          return AlertDialog(
+          return GlassSheet(
+              child: AlertDialog(
             title: const Text('Adult PIN'),
             content: TextField(
               controller: input,
@@ -542,7 +562,7 @@ class _GatedPageState extends State<_GatedPage> {
                   child: const Text('Cancel')),
               FilledButton(onPressed: submit, child: const Text('Unlock')),
             ],
-          );
+              ));
         },
       ),
     );
@@ -572,6 +592,7 @@ class _GatedPageState extends State<_GatedPage> {
           const SizedBox(height: 16),
           RepaintBoundary(
             child: Glass(
+              glow: true,
               radius: 26,
               padding: const EdgeInsets.all(22),
               child: Column(
@@ -681,6 +702,7 @@ class _FpsMeterState extends State<_FpsMeter> {
           decoration: BoxDecoration(
             color: Colors.black.withValues(alpha: .55),
             borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: Colors.white24),
           ),
           child: Text('${_fps.toStringAsFixed(0)} FPS',
               style: const TextStyle(color: Colors.white, fontSize: 11)),
@@ -717,6 +739,14 @@ class _NavBarState extends State<_NavBar> {
 
   void _reveal() {
     if (!_scroll.hasClients || _itemW <= 0) return;
+    // Already fully visible: leave the bar where it is. Centring
+    // on every tap made tapping the visible edge tab (Gaming
+    // Arena, 5th of 5) scroll Home/Live TV away for no reason.
+    final offset = _scroll.offset;
+    final start = widget.index * _itemW;
+    if (start >= offset - 0.5 && start + _itemW <= offset + _itemW * 5 + 0.5) {
+      return;
+    }
     final target = (widget.index - 2) * _itemW;
     final clamped = target.clamp(0.0, _scroll.position.maxScrollExtent);
     if (gfxOf(context) == 'lite') {
@@ -737,10 +767,12 @@ class _NavBarState extends State<_NavBar> {
     final Widget items = LayoutBuilder(builder: (context, box) {
       // 5 visible (Ruposh 2026-12-23); the rest scroll sideways.
       final w = box.maxWidth / 5;
-      // Rotation/resize: the px scroll offset now points at other
-      // tabs and the active one could sit off-screen until the
-      // next tap. Re-reveal once after this layout lands.
-      if (_itemW > 0 && (w - _itemW).abs() > 0.5 && !_revealQueued) {
+      // First layout (process-death restore can land on Settings/
+      // Cast with the bar still scrolled to Home) and rotation/
+      // resize: the px scroll offset points at other tabs and the
+      // active one could sit off-screen until the next tap.
+      // Re-reveal once after this layout lands.
+      if ((_itemW == 0 || (w - _itemW).abs() > 0.5) && !_revealQueued) {
         _revealQueued = true;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           _revealQueued = false;
@@ -757,34 +789,17 @@ class _NavBarState extends State<_NavBar> {
         physics: const ClampingScrollPhysics(),
         itemCount: _labels.length,
         itemExtent: w,
-        // Stack alignment + Positioned.fill: the capsule AND the
-        // icon+label column share the exact item center. Before,
-        // the capsule was Center()ed but _NavButton shrink-wrapped
-        // to its label width at the Stack's default topStart, so
-        // the icon sat left of the circle and the wide capsule
-        // overlapped the next label (Show/Sports screenshot,
-        // Ruposh 2026-12-23).
-        itemBuilder: (_, i) => Stack(
-          alignment: Alignment.center,
-          children: [
-            if (i == widget.index)
-              // Inset 6dp each side: never touches the neighbour
-              // item, whatever the screen width / scroll offset.
-              SizedBox(
-                width: w - 12 > 60 ? 60 : w - 12,
-                height: 50,
-                child: _Capsule(dark: dark),
-              ),
-            Positioned.fill(
-              child: _NavButton(
-                label: tr(_labels[i]),
-                path: _paths[i],
-                filled: i == 4,
-                active: i == widget.index,
-                onTap: () => widget.onTap(i),
-              ),
-            ),
-          ],
+        // Old frames: the active highlight is a CIRCLE around the
+        // icon only, label below it outside the circle (Gaming
+        // frame). The old 60x50 capsule around icon+label read as
+        // a rounded rectangle and crowded the neighbour label.
+        itemBuilder: (_, i) => _NavButton(
+          label: tr(_labels[i]),
+          path: _paths[i],
+          filled: i == 4,
+          active: i == widget.index,
+          dark: dark,
+          onTap: () => widget.onTap(i),
         ),
       );
     });
@@ -804,7 +819,17 @@ class _NavBarState extends State<_NavBar> {
                       ? c.surface.withValues(alpha: .92)
                       : null),
             ),
-            child: Container(
+            // Clip to the bar radius: without it the press light
+            // and first/last item painted square corners past
+            // the rounded edge (the high branch already clips).
+            child: ClipRRect(
+              borderRadius: r,
+              child: CustomPaint(
+                foregroundPainter:
+                    styleOf(context) == 'liquid' && gfx != 'lite'
+                        ? GlassEdge(31, simple: true, dark: dark)
+                        : null,
+                child: Container(
               height: 62,
               // Vertical only: horizontal padding stacked with the
               // capsule's 6dp inset into an 11dp edge gap at the
@@ -814,9 +839,23 @@ class _NavBarState extends State<_NavBar> {
               decoration: styleOf(context) == 'liquid'
                   ? BoxDecoration(
                       borderRadius: r,
-                      border: Border.all(color: c.outline))
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: dark
+                            ? [
+                                OnairGlass.violet.withValues(alpha: .20),
+                                OnairGlass.blue.withValues(alpha: .08),
+                              ]
+                            : [
+                                Colors.white.withValues(alpha: .75),
+                                OnairGlass.blue.withValues(alpha: .18),
+                              ],
+                      ))
                   : styleBox(context, 31),
-              child: items,
+                  child: items,
+                ),
+              ),
             ),
           ),
         ),
@@ -834,18 +873,37 @@ class _NavBarState extends State<_NavBar> {
                 color: Colors.black.withValues(alpha: dark ? .5 : .14),
                 blurRadius: 18,
                 blurStyle: BlurStyle.outer),
+            BoxShadow(
+                color: OnairGlass.violet.withValues(alpha: dark ? .22 : .12),
+                blurRadius: 26,
+                offset: const Offset(0, 6),
+                blurStyle: BlurStyle.outer),
           ]),
           child: ClipRRect(
             borderRadius: r,
             child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+              filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
               child: CustomPaint(
-                foregroundPainter: const GlassEdge(31),
+                foregroundPainter: GlassEdge(31, dark: dark),
                 child: Container(
                   height: 62,
-                  color: dark
-                      ? Colors.white.withValues(alpha: .08)
-                      : Colors.white.withValues(alpha: .55),
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: dark
+                          ? [
+                              OnairGlass.violet.withValues(alpha: .18),
+                              Colors.white.withValues(alpha: .06),
+                              OnairGlass.blue.withValues(alpha: .10),
+                            ]
+                          : [
+                              Colors.white.withValues(alpha: .62),
+                              OnairGlass.violet.withValues(alpha: .12),
+                              OnairGlass.blue.withValues(alpha: .16),
+                            ],
+                    ),
+                  ),
                   // Vertical only: horizontal padding stacked with the
                   // capsule's 6dp inset into an 11dp edge gap at the
                   // first/last tab. Now the edge gap is 6dp, same as
@@ -883,7 +941,7 @@ class _Capsule extends StatelessWidget {
               color: dark
                   ? white.withValues(alpha: .2)
                   : black.withValues(alpha: .07),
-              borderRadius: BorderRadius.circular(28),
+              borderRadius: BorderRadius.circular(18),
               border: Border.all(color: white.withValues(alpha: .45)),
               boxShadow: [
                 BoxShadow(
@@ -897,9 +955,9 @@ class _Capsule extends StatelessWidget {
               borderRadius: BorderRadius.circular(switch (style) {
                 'mini' => 10,
                 'skeu' => 12,
-                'clay' => 22,
+                'clay' => 18,
                 'neo' => 18,
-                _ => 26,
+                _ => 18,
               }),
               border: style == 'skeu'
                   ? Border.all(color: black.withValues(alpha: .35))
@@ -908,23 +966,33 @@ class _Capsule extends StatelessWidget {
       );
     }
     return CustomPaint(
-      foregroundPainter: const GlassEdge(26),
+      foregroundPainter: GlassEdge(18, dark: dark),
       child: DecoratedBox(
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(26),
+          borderRadius: BorderRadius.circular(18),
           gradient: LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
             colors: dark
                 ? [
-                    Colors.white.withValues(alpha: .24),
+                    Colors.white.withValues(alpha: .30),
+                    OnairGlass.violet.withValues(alpha: .16),
                     Colors.white.withValues(alpha: .07),
                   ]
                 : [
-                    Colors.black.withValues(alpha: .05),
-                    Colors.black.withValues(alpha: .09),
+                    Colors.white.withValues(alpha: .85),
+                    OnairGlass.violet.withValues(alpha: .14),
                   ],
           ),
+          boxShadow: gfxOf(context) == 'lite'
+              ? const []
+              : [
+                  BoxShadow(
+                      color: OnairGlass.violet
+                          .withValues(alpha: dark ? .28 : .16),
+                      blurRadius: 14,
+                      blurStyle: BlurStyle.outer),
+                ],
         ),
       ),
     );
@@ -937,12 +1005,14 @@ class _NavButton extends StatefulWidget {
     required this.path,
     required this.filled,
     required this.active,
+    required this.dark,
     required this.onTap,
   });
   final String label;
   final Path path;
   final bool filled;
   final bool active;
+  final bool dark;
   final VoidCallback onTap;
 
   @override
@@ -986,46 +1056,62 @@ class _NavButtonState extends State<_NavButton> {
         child: AnimatedScale(
           scale: _down ? .92 : 1,
           duration: const Duration(milliseconds: 120),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 200),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(26),
-              // Light starts at the touched point.
-              gradient: RadialGradient(center: Alignment.center, radius: .9, colors: [
-                c.primary.withValues(alpha: _down ? .30 : 0),
-                c.primary.withValues(alpha: 0),
-              ]),
-            ),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                NavIcon(widget.path, color: color, filled: widget.filled),
-                const SizedBox(height: 2),
-                // 5 tabs visible: each item is ~65dp on a 360dp
-                // phone, so 'Categories'/'Community' (and 'Gaming
-                // Arena') ellipsized to 'Categori…'/'Communit…'.
-                // Fit the WHOLE label instead: FittedBox scales the
-                // text down just enough to fit the item width, so
-                // no label is ever cut; short labels stay full size.
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 2),
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Text(widget.label,
-                        maxLines: 1,
-                        softWrap: false,
-                        textAlign: TextAlign.center,
-                        textScaler: TextScaler.noScaling,
-                        style: TextStyle(
-                            fontSize: MediaQuery.sizeOf(context).width < 340
-                                ? 10
-                                : 11,
-                            color: color)),
-                  ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              // 36dp circle around the icon only (old frames);
+              // press light stays inside the same circle instead
+              // of spilling over the whole item rectangle.
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(18),
+                  gradient: RadialGradient(
+                      center: Alignment.center,
+                      radius: .9,
+                      colors: [
+                        c.primary.withValues(alpha: _down ? .30 : 0),
+                        c.primary.withValues(alpha: 0),
+                      ]),
                 ),
-              ],
-            ),
+                child: Stack(alignment: Alignment.center, children: [
+                  if (widget.active)
+                    Positioned.fill(child: _Capsule(dark: widget.dark)),
+                  NavIcon(widget.path,
+                      color: color, filled: widget.filled),
+                ]),
+              ),
+              const SizedBox(height: 2),
+              // 5 tabs visible: each item is ~65dp on a 360dp
+              // phone, so 'Categories'/'Community' (and 'Gaming
+              // Arena') ellipsized to 'Categori…'/'Communit…'.
+              // Fit the WHOLE label instead: FittedBox scales the
+              // text down just enough to fit the item width, so
+              // no label is ever cut; short labels stay full size.
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(widget.label,
+                      maxLines: 1,
+                      softWrap: false,
+                      textAlign: TextAlign.center,
+                      textScaler: TextScaler.noScaling,
+                      style: TextStyle(
+                          // 36 circle + 2 + label must fit the 52dp
+                          // inner bar height without overflow.
+                          height: 1,
+                          fontSize:
+                              MediaQuery.sizeOf(context).width < 340
+                                  ? 10
+                                  : 11,
+                          color: color)),
+                ),
+              ),
+            ],
           ),
         ),
       ),

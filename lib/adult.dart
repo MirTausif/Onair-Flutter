@@ -23,7 +23,7 @@ import 'adult_fetch.dart';
 import 'bridge.dart';
 import 'manga.dart';
 import 'theme.dart'
-    show PosterSemantics, fontGrow, gridCols, pushOnce;
+    show Glass, PosterSemantics, fontGrow, gridCols, pushOnce;
 
 // ------------------------------------------------------------------ gate
 
@@ -643,7 +643,11 @@ class IAmAbove18Tile extends StatelessWidget {
     return ValueListenableBuilder<bool>(
       valueListenable: AdultGate.enabled,
       builder: (BuildContext context, bool on, Widget? child) {
-        return SwitchListTile(
+        // Glass like the neighbouring Settings cards (Profile /
+        // App Update); this tile sat flat between them.
+        return Glass(
+          padding: EdgeInsets.zero,
+          child: SwitchListTile(
           secondary: const Icon(Icons.no_adult_content),
           title: const Text('I am above 18'),
           subtitle: Text(on
@@ -656,6 +660,7 @@ class IAmAbove18Tile extends StatelessWidget {
             }
             await AdultGate.setEnabled(v);
           },
+          ),
         );
       },
     );
@@ -672,12 +677,16 @@ class AdultEntryTile extends StatelessWidget {
       valueListenable: AdultGate.enabled,
       builder: (BuildContext context, bool on, Widget? child) {
         if (!on) return const SizedBox.shrink();
-        return ListTile(
-          leading: const Icon(Icons.no_adult_content),
-          title: Text(label),
-          subtitle: const Text('JAV · Western · Exclusive · Hentai'),
-          trailing: const Icon(Icons.chevron_right),
+        return Glass(
+          padding: EdgeInsets.zero,
           onTap: () => _openHub(context),
+          child: ListTile(
+            leading: const Icon(Icons.no_adult_content),
+            title: Text(label),
+            subtitle: const Text('JAV · Western · Exclusive · Hentai'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _openHub(context),
+          ),
         );
       },
     );
@@ -740,7 +749,9 @@ class _AdultSettingsState extends State<AdultSettingsSection> {
           Listenable.merge(<Listenable>[AdultGate.enabled, AdultGate.unlockTick]),
       builder: (BuildContext context, Widget? child) {
         if (!AdultGate.open) return const SizedBox.shrink();
-        return Column(
+        return Glass(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
             ListTile(
@@ -772,7 +783,8 @@ class _AdultSettingsState extends State<AdultSettingsSection> {
                 );
               },
             ),
-          ],
+            ],
+          ),
         );
       },
     );
@@ -1399,6 +1411,10 @@ const List<String> _adultCategories = <String>[
   'Rough', 'Solo', 'Squirt', 'Teacher', 'Threesome', 'Trans', 'Wife',
 ];
 
+/// Real hub category count for entry labels (Show said a hard-coded
+/// 55 while this list holds fewer — derive, never invent).
+final int adultCategoryCount = _adultCategories.length;
+
 class AdultHubScreen extends StatefulWidget {
   const AdultHubScreen({super.key});
   @override
@@ -1421,18 +1437,13 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
 
   Widget _tile(String label, IconData icon, Color a, Color b,
       VoidCallback onTap) {
-    return InkWell(
+    // Glass like Live/Gaming/Show cards; the hub tiles were the
+    // only flat surfaceContainerHighest boxes in the sections.
+    return Glass(
+      radius: 18,
+      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
       onTap: onTap,
-      borderRadius: BorderRadius.circular(18),
-      child: Container(
-        decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(
-              color: Theme.of(context).colorScheme.outlineVariant),
-        ),
-        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
-        child: Column(
+      child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
             Container(
@@ -1455,7 +1466,6 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                     fontSize: 13, fontWeight: FontWeight.w800)),
           ],
         ),
-      ),
     );
   }
 
