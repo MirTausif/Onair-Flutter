@@ -199,6 +199,7 @@ class _ShowScreenState extends State<ShowScreen> {
   @override
   void initState() {
     super.initState();
+    loadPlatformLogos().then((_) { if (mounted) setState(() {}); });
     _load();
   }
 
@@ -539,9 +540,26 @@ class _ShowScreenState extends State<ShowScreen> {
   }
 
   /// Old platform tile: square logo box with the name under it.
-  /// Exact platform logo assets are not in the Flutter bundle yet
-  /// (only indian-logos.js), so the box holds a letter placeholder,
-  /// never a poster/photo as a logo.
+  /// Exact OTT_LIST logos (49/49) from platform-logos.js; letter
+  /// placeholder only if a logo is somehow missing, never a poster.
+  Widget _platformLogo(String name) {
+    final String data = platformLogos[name] ?? '';
+    final int comma = data.indexOf(',');
+    if (data.startsWith('data:') && comma > 0) {
+      try {
+        return Image.memory(base64Decode(data.substring(comma + 1)),
+            fit: BoxFit.contain,
+            cacheWidth: 240,
+            errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+                Text(name[0].toUpperCase(),
+                    style: const TextStyle(
+                        fontSize: 24, fontWeight: FontWeight.w800)));
+      } catch (_) {}
+    }
+    return Text(name[0].toUpperCase(),
+        style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w800));
+  }
+
   Widget _platformChip(String name) => SizedBox(
         width: 84,
         child: GestureDetector(
@@ -552,11 +570,7 @@ class _ShowScreenState extends State<ShowScreen> {
               padding: const EdgeInsets.all(6),
               child: SizedBox(
                 height: 52,
-                child: Center(
-                  child: Text(name[0].toUpperCase(),
-                      style: const TextStyle(
-                          fontSize: 24, fontWeight: FontWeight.w800)),
-                ),
+                child: Center(child: _platformLogo(name)),
               ),
             ),
             const SizedBox(height: 4),

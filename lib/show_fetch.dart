@@ -1442,6 +1442,29 @@ const List<String> indianPlatformNames = [
 
 const Set<String> adultPlatforms = {'Ullu', 'ALTT', 'Kooku', 'PrimeShots'};
 
+/// Exact old OTT_LIST platform logos (49/49, data URIs in
+/// platform-logos.js extracted from old build-91 index).
+Map<String, String> platformLogos = <String, String>{};
+Future<void>? _platformLogosFuture;
+Future<void> loadPlatformLogos() {
+  return _platformLogosFuture ??= () async {
+    try {
+      final String js = await rootBundle.loadString('platform-logos.js');
+      final int a = js.indexOf('{');
+      final int b = js.lastIndexOf('}');
+      if (a >= 0 && b > a) {
+        final dynamic j = jsonDecode(js.substring(a, b + 1));
+        if (j is Map) {
+          platformLogos = j.map((dynamic k, dynamic v) =>
+              MapEntry<String, String>('$k', '$v'));
+        }
+      }
+    } catch (e) {
+      debugPrint('platform logos failed: $e');
+    }
+  }();
+}
+
 /// Bangladeshi platforms: posters separately sourced, TMDB must never
 /// overwrite/blank them (part 25).
 const Set<String> bangladeshiPlatforms = {

@@ -1401,7 +1401,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                             _live.isEmpty ? items : <JavItem>[...items, ..._live])
                         : ListView(children: <Widget>[
                             _hubRow(context, tr('Studios'), tr('See All'),
-                                () => _push(const StudiosScreen()),
+                                () => _push(const JavStudiosScreen()),
                                 _studioTiles(context)),
                             _hubRow(context, tr('Actresses'), tr('See All'),
                                 () => _push(const ActressesScreen()),
@@ -1464,39 +1464,55 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         ]);
   }
 
-  // JAV studios only (old hub): code-prefix studios, MOODYZ/S1/SOD
-  // first. The western ST_LIST (Brazzers/Bang Bros) belongs to the
-  // Adult hub Studios screen, never here.
-  static const List<List<String>> _javStudioNames = <List<String>>[
-    <String>['MIDE', 'MOODYZ'], <String>['MIDV', 'MOODYZ'],
-    <String>['SONE', 'S1'], <String>['SSIS', 'S1'], <String>['SSNI', 'S1'],
-    <String>['STARS', 'SOD'], <String>['SDAM', 'SOD'],
-    <String>['IPZZ', 'IdeaPocket'], <String>['IPX', 'IdeaPocket'],
-    <String>['PRED', 'Premium'], <String>['JUQ', 'Madonna'],
-    <String>['JUL', 'Madonna'], <String>['MEYD', 'Tameike Goro'],
-    <String>['CAWD', 'kawaii*'], <String>['START', 'SOD'],
-    <String>['PPPE', 'OPPAI'], <String>['EBWH', 'E-BODY'],
-    <String>['GVH', 'Glory Quest'], <String>['ROE', 'Madonna'],
-    <String>['ADN', 'Attackers'], <String>['ATID', 'Attackers'],
-    <String>['DLDSS', 'DAHLIA'], <String>['NIMA', 'Nadeshiko'],
-    <String>['BLK', 'KIRARI'],
-  ];
+  // JAV studios: old JVH_STU_ORD/JVH_LOGO seed (996/647).
+
+  Widget _javStudioLogo(String name) {
+    final JavCatalogue cat = JavCatalogue.instance;
+    final String url = cat.javStudioLogos[name] ?? '';
+    final String bgHex = cat.javStudioLogoBg[name] ?? '';
+    Color bg = const Color(0xFF2A0A16);
+    if (bgHex.startsWith('#') && bgHex.length == 7) {
+      final int? n = int.tryParse(bgHex.substring(1), radix: 16);
+      if (n != null) bg = Color(0xFF000000 | n);
+    }
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(6),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.white24),
+      ),
+      child: url.isEmpty
+          ? Center(
+              child: Text(name,
+                  maxLines: 2,
+                  textAlign: TextAlign.center,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w900)))
+          : Image.network(url,
+              fit: BoxFit.contain,
+              cacheWidth: 240,
+              errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+                  Center(
+                      child: Text(name,
+                          maxLines: 2,
+                          textAlign: TextAlign.center,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w900)))),
+    );
+  }
 
   Widget _studioTiles(BuildContext context) {
-    final JavCatalogue cat = JavCatalogue.instance;
-    final List<List<String>> shown = <List<String>>[
-      for (final List<String> e in _javStudioNames)
-        if (cat.hasPrefix(e[0])) e,
-    ];
-    if (shown.length < 24) {
-      for (final MapEntry<String, int> e in cat.studios()) {
-        if (shown.length >= 24) break;
-        if (e.key.length < 3 || e.key == 'FC2PPV') continue;
-        if (shown.any((List<String> x) => x[0] == e.key)) continue;
-        shown.add(<String>[e.key, e.key]);
-      }
-    }
-    final List<List<String>> tiles = shown.take(24).toList();
+    // Old hub: first 24 of JVH_STU_ORD with exact JVH_LOGO logos.
+    final List<String> tiles =
+        JavCatalogue.instance.javStudios.take(24).toList();
     if (tiles.isEmpty) {
       return const Padding(
           padding: EdgeInsets.symmetric(horizontal: 14),
@@ -1511,37 +1527,14 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         itemBuilder: (BuildContext c, int i) => Padding(
           padding: const EdgeInsets.only(right: 10),
           child: InkWell(
-            onTap: () =>
-                _push(StudioVideosScreen(prefix: tiles[i][0])),
+            onTap: () => _push(JavStudioVideosScreen(name: tiles[i])),
             child: SizedBox(
               width: 84,
               child: Column(children: <Widget>[
-                Expanded(
-                  child: Container(
-                    width: double.infinity,
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(colors: <Color>[
-                        Color(0xFF2A0A16), Color(0xFF5C0E28)]),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: Colors.white24),
-                    ),
-                    child: Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(6),
-                        child: Text(tiles[i][1],
-                            maxLines: 2,
-                            textAlign: TextAlign.center,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w900)),
-                      ),
-                    ),
-                  ),
-                ),
+                Expanded(child: _javStudioLogo(tiles[i])),
                 const SizedBox(height: 3),
-                Text('${tiles[i][1]} · ${tiles[i][0]}', maxLines: 1,
+                Text(tiles[i],
+                    maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontSize: 11)),
               ]),
@@ -4081,6 +4074,177 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
 }
 
 // ------------------------------------------------- studios / actresses
+
+/// JAV Studios See All: old 996 studios, 647 exact logos, search.
+/// Tap = that studio's videos (catalogue + live JAV search).
+class JavStudiosScreen extends StatefulWidget {
+  const JavStudiosScreen({super.key});
+  @override
+  State<JavStudiosScreen> createState() => _JavStudiosState();
+}
+
+class _JavStudiosState extends State<JavStudiosScreen> with _GateLoad {
+  String _q = '';
+  @override
+  void initState() {
+    super.initState();
+    gateLoad(() {
+      JavCatalogue.instance.load().then((_) {
+        if (mounted) setState(() {});
+      });
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => _gateGuard(() {
+        final JavCatalogue cat = JavCatalogue.instance;
+        final String ql = _q.toLowerCase();
+        final List<String> list = cat.javStudios
+            .where((String e) => ql.isEmpty || e.toLowerCase().contains(ql))
+            .toList();
+        return Scaffold(
+          appBar: AppBar(title: Text('Studios (${cat.javStudios.length})')),
+          body: Column(children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: TextField(
+                decoration: const InputDecoration(
+                  hintText: 'Search studios…',
+                  prefixIcon: Icon(Icons.search),
+                  border: OutlineInputBorder(),
+                ),
+                onChanged: (String v) => setState(() => _q = v),
+              ),
+            ),
+            Expanded(
+              child: list.isEmpty
+                  ? const Center(child: Text('Studio logos loading…'))
+                  : GridView.builder(
+                      padding: const EdgeInsets.all(10),
+                      gridDelegate:
+                          SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: gridCols(context, target: 115),
+                        crossAxisSpacing: 10,
+                        mainAxisSpacing: 10,
+                        childAspectRatio: 0.92,
+                      ),
+                      itemCount: list.length,
+                      itemBuilder: (BuildContext c, int i) => InkWell(
+                        onTap: () => pushOnce(
+                            context,
+                            MaterialPageRoute<void>(
+                                builder: (_) =>
+                                    JavStudioVideosScreen(name: list[i]))),
+                        child: Column(children: <Widget>[
+                          Expanded(
+                              child: _JavStudioLogoTile(name: list[i])),
+                          const SizedBox(height: 5),
+                          Text(list[i],
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 11, fontWeight: FontWeight.w700)),
+                        ]),
+                      ),
+                    ),
+            ),
+          ]),
+        );
+      });
+}
+
+class _JavStudioLogoTile extends StatelessWidget {
+  const _JavStudioLogoTile({required this.name});
+  final String name;
+  @override
+  Widget build(BuildContext context) {
+    final JavCatalogue cat = JavCatalogue.instance;
+    final String url = cat.javStudioLogos[name] ?? '';
+    final String bgHex = cat.javStudioLogoBg[name] ?? '';
+    Color bg = const Color(0xFFF2F2EE);
+    if (bgHex.startsWith('#') && bgHex.length == 7) {
+      final int? n = int.tryParse(bgHex.substring(1), radix: 16);
+      if (n != null) bg = Color(0xFF000000 | n);
+    }
+    Widget letter() => Center(
+        child: Text(name,
+            maxLines: 2,
+            textAlign: TextAlign.center,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+                fontSize: 13, fontWeight: FontWeight.w900)));
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration:
+          BoxDecoration(color: bg, borderRadius: BorderRadius.circular(20)),
+      child: url.isEmpty
+          ? letter()
+          : Image.network(url,
+              fit: BoxFit.contain,
+              cacheWidth: 240,
+              errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+                  letter()),
+    );
+  }
+}
+
+/// One JAV studio's videos: catalogue title match + live JAV search.
+class JavStudioVideosScreen extends StatefulWidget {
+  const JavStudioVideosScreen({super.key, required this.name});
+  final String name;
+  @override
+  State<JavStudioVideosScreen> createState() => _JavStudioVideosState();
+}
+
+class _JavStudioVideosState extends State<JavStudioVideosScreen>
+    with _GateLoad {
+  List<JavItem> _items = <JavItem>[];
+  bool _busy = true;
+  @override
+  void initState() {
+    super.initState();
+    gateLoad(_load);
+  }
+
+  Future<void> _load() async {
+    await JavCatalogue.instance.load();
+    final List<JavItem> cat =
+        JavCatalogue.instance.search(widget.name, limit: 120);
+    if (mounted) {
+      setState(() {
+        _items = cat;
+        _busy = false;
+      });
+    }
+    try {
+      final List<LiveSiteResult> r = await liveSearchJav(widget.name,
+          enabled: AdultGate.enabledSiteIds);
+      final Set<String> seen =
+          _items.map((JavItem e) => e.code).toSet();
+      final List<JavItem> extra = <JavItem>[
+        for (final LiveSiteResult x in r)
+          for (final JavItem it in x.items)
+            if (seen.add(it.code)) it,
+      ];
+      if (mounted && extra.isNotEmpty) {
+        setState(() => _items = <JavItem>[..._items, ...extra]);
+      }
+    } catch (e) {
+      debugPrint('jav studio live failed: $e');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => _gateGuard(() => Scaffold(
+        appBar: AppBar(title: Text(widget.name)),
+        body: _busy
+            ? const Center(child: CircularProgressIndicator())
+            : _items.isEmpty
+                ? const Center(child: Text('No videos found'))
+                : _grid(context, _items),
+      ));
+}
 
 class StudiosScreen extends StatefulWidget {
   const StudiosScreen({super.key});

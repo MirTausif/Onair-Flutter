@@ -451,6 +451,16 @@ List<dynamic> _parseCatalogueAssets(List<String> assets) {
     _extractJsonWindow(indianJs, 'ST_LIST') ?? <dynamic>[],
     _extractJsonWindow(indianJs, 'ST_LOGOS') ?? <String, dynamic>{},
     failures,
+    assets.length > 2
+        ? _extractJsonWindow(assets[2], 'JVH_STU_ORD') ?? <dynamic>[]
+        : <dynamic>[],
+    assets.length > 2
+        ? _extractJsonWindow(assets[2], 'JVH_LOGO') ?? <String, dynamic>{}
+        : <String, dynamic>{},
+    assets.length > 2
+        ? _extractJsonWindow(assets[2], 'JVH_LOGO_BG') ??
+            <String, dynamic>{}
+        : <String, dynamic>{},
   ];
 }
 
@@ -466,6 +476,11 @@ class JavCatalogue {
   List<List<String>> studioList = <List<String>>[]; // [name, domain]
   Map<String, Map<String, String>> studioLogos =
       <String, Map<String, String>>{}; // name -> {u,bg,ink,pad}
+  // JAV studios (old JVH_STU 996 / JVH_LOGO 647 exact / JVH_LOGO_BG),
+  // order = old hub order (MOODYZ, Madonna, S1 NO.1 STYLE, ...).
+  List<String> javStudios = <String>[];
+  Map<String, String> javStudioLogos = <String, String>{};
+  Map<String, String> javStudioLogoBg = <String, String>{};
   bool loaded = false;
   List<MapEntry<String, int>>? _studiosCache;
   List<MapEntry<String, int>>? _actressesCache;
@@ -528,6 +543,7 @@ class JavCatalogue {
       final List<String> assets = await Future.wait(<Future<String>>[
         _loadParts('indian-logos.js', 3),
         _loadParts('newcat.js', 2),
+        rootBundle.loadString('jav-studios.js'),
       ]);
       final List<dynamic> parsed =
           await compute(_parseCatalogueAssets, assets);
@@ -564,6 +580,14 @@ class JavCatalogue {
           parsed.length > 6 && parsed[6] is List
               ? parsed[6] as List<dynamic>
               : <dynamic>[];
+      if (parsed.length > 9) {
+        javStudios = (parsed[7] is List ? parsed[7] as List<dynamic> : [])
+            .map((dynamic e) => _str(e))
+            .where((String e) => e.isNotEmpty)
+            .toList();
+        javStudioLogos = strMap(parsed[8]);
+        javStudioLogoBg = strMap(parsed[9]);
+      }
       final Map<String, JavItem> map = <String, JavItem>{};
       for (final dynamic r in rows) {
         if (r is! List || r.length < 7) continue;
