@@ -3,25 +3,130 @@ import 'dart:convert';
 
 import 'i18n.dart';
 import 'package:flutter/material.dart';
-import 'bridge.dart' show browse, getPref, setPref;
+import 'adult.dart' show ActressProfileScreen;
+import 'adult_fetch.dart' show StarItem, fetchStars;
+import 'bridge.dart' show getPref, openExternalChrome, setPref;
 import 'show.dart' show ShowDetail;
-import 'show_fetch.dart' show ShowCatalogue, showCleanKey, tmdbViaWorker;
+import 'show_fetch.dart' show ShowCatalogue, ShowItem, showCleanKey, tmdbViaWorker;
 import 'theme.dart';
 
-/// Cast section (old app nf-cast): popular people + people search via
-/// the Worker /tmdb route (no key in the app). Tap a person for
-/// biography and their known titles.
-///
-/// Worker allowlist (verified live 2026-12-23): search/*,
-/// discover/movie|tv and movie|tv/{id} answer; person/* and
-/// movie/popular answer 400 "bad tmdb path". So person/popular can
-/// never load through the current Worker — that was the "Could not
-/// load cast" screenshot. Popular cast is therefore built from
-/// allowlisted routes: discover popular titles, then
-/// movie|tv/{id}?append_to_response=credits, aggregating their cast.
-/// person/popular is still tried first, so a future Worker that
-/// allowlists it takes over with no app change. Page 1 is cached in
-/// a pref and shown instantly / when refresh fails.
+/// Cast section — old app nf-cast / nf-person, same to same:
+/// popular grid (person/popular, photo required), search
+/// (search/person, include_adult from the 18+ setting), profile
+/// (person/{id} + combined_credits,external_ids,images), social
+/// buttons opening DIRECTLY outside the app with brand icons,
+/// Stars crossover, adult gate, exact age, Known Credits,
+/// Known-for posters (catalogue poster first, DUB + source label),
+/// Photos, Acting/department work grids (deduped, merged roles),
+/// credit tap opens the TMDB title detail. All TMDB data through
+/// the Worker /tmdb route — no key in the app. Worker allowlist
+/// includes person/* (fixed 2026-12-23). Discover aggregation and
+/// the page-1 cache stay only as fallbacks if the Worker stops
+/// answering person/popular.
+
+final RegExp _adx = RegExp(
+    r'\b(gangbang|gang bang|blowjob|bukkake|threesome|foursome|orgy|hardcore|porn|pornstar|xxx|creampie|squirt|cumshot|handjob|anal|dap|nympho|slut|fetish|bdsm|hentai|erotica)\b',
+    caseSensitive: false);
+
+/// Old adSafe: adult-flagged or explicit-titled rows are hidden
+/// while 18+ is off.
+bool _adSafe(Map? e, bool adultOn) {
+  if (adultOn || e == null) return true;
+  if (e['adult'] == true) return false;
+  final t = '${e['title'] ?? e['name'] ?? e['original_title'] ?? e['original_name'] ?? ''}';
+  return !_adx.hasMatch(t);
+}
+
+/// Old srcNorm (Stars matching): lowercase, strip accents and
+/// season/part words, keep only letters/digits.
+String _srcNorm(String s) {
+  var out = s.toLowerCase();
+  const accents = {
+    'à': 'a', 'á': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a', 'å': 'a',
+    'è': 'e', 'é': 'e', 'ê': 'e', 'ë': 'e', 'ì': 'i', 'í': 'i',
+    'î': 'i', 'ï': 'i', 'ò': 'o', 'ó': 'o', 'ô': 'o', 'õ': 'o',
+    'ö': 'o', 'ù': 'u', 'ú': 'u', 'û': 'u', 'ü': 'u', 'ý': 'y',
+    'ÿ': 'y', 'ñ': 'n', 'ç': 'c',
+  };
+  accents.forEach((k, v) => out = out.replaceAll(k, v));
+  out = out
+      .replaceAll(RegExp(r'\b(the\s+)?final\s+season\b'), ' ')
+      .replaceAll(RegExp(r'\b(season|part|cour)\s*\d+\b'), ' ')
+      .replaceAll(RegExp(r'\b\d+(st|nd|rd|th)\s+season\b'), ' ');
+  return out.replaceAll(RegExp(r'[^a-z0-9\u0080-\uFFFF]+'), '');
+}
+
+Future<bool> _adultOn() async => (await getPref('adult18')) == '1';
+
+/// Stars crossover lookup (old castOpen): exact srcNorm match on
+/// the star name or any alias. Only when 18+ is on.
+Future<StarItem?> _findStar(String name) async {
+  final key = _srcNorm(name.trim());
+  if (key.isEmpty) return null;
+  try {
+    final stars = await fetchStars();
+    for (final st in stars) {
+      if (_srcNorm(st.name) == key) return st;
+      for (final a in st.aliases) {
+        if (_srcNorm(a) == key) return st;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+/// Sticky glass header (old .nc-h): glass round back button,
+/// 20px title, optional full-width search pill below.
+class _CastHeader extends StatelessWidget {
+  const _CastHeader({required this.title, this.onBack, this.search});
+  final String title;
+  final VoidCallback? onBack;
+  final Widget? search;
+  @override
+  Widget build(BuildContext context) {
+    final p = MediaQuery.paddingOf(context);
+    return Container(
+      padding: EdgeInsets.fromLTRB(14, p.top + 12, 14, 12),
+      decoration: BoxDecoration(
+        color: Theme.of(context).scaffoldBackgroundColor.withValues(alpha: .92),
+        border: Border(
+            bottom: BorderSide(
+                color: Theme.of(context)
+                    .colorScheme
+                    .onSurface
+                    .withValues(alpha: .08))),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          if (onBack != null) ...[
+            Glass(
+              radius: 21,
+              padding: EdgeInsets.zero,
+              onTap: onBack,
+              semanticLabel: tr('Back'),
+              child: const SizedBox(
+                  width: 42,
+                  height: 42,
+                  child: Icon(Icons.chevron_left, size: 26)),
+            ),
+            const SizedBox(width: 12),
+          ],
+          Expanded(
+            child: Text(title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -.2)),
+          ),
+        ]),
+        if (search != null) ...[const SizedBox(height: 12), search!],
+      ]),
+    );
+  }
+}
+
 class CastScreen extends StatefulWidget {
   const CastScreen({super.key, this.showBack = false});
 
@@ -39,6 +144,7 @@ class _CastScreenState extends State<CastScreen> {
   bool _loading = true;
   bool _loadingMore = false;
   bool _failed = false;
+  bool _adult = false;
   String _note = '';
   int _seq = 0;
   int _page = 1;
@@ -64,9 +170,9 @@ class _CastScreenState extends State<CastScreen> {
   void _onScroll() {
     if (!_scroll.hasClients || _loading || _loadingMore) return;
     if (_page >= _totalPages) return;
-    // Near the end: fetch the next page before the user hits it.
+    // Old IntersectionObserver rootMargin 900px.
     if (_scroll.position.pixels >=
-        _scroll.position.maxScrollExtent - 600) {
+        _scroll.position.maxScrollExtent - 900) {
       _loadMore();
     }
   }
@@ -83,10 +189,8 @@ class _CastScreenState extends State<CastScreen> {
     return int.tryParse('${v ?? ''}')?.clamp(1, 500) ?? fallback;
   }
 
-  /// Popular people from allowlisted Worker routes only (see header):
-  /// discover popular movies+TV for [page], append credits to the
-  /// top titles, aggregate cast by popularity. Returns null when
-  /// the Worker did not answer at all.
+  /// Fallback only (Worker person/popular down): aggregate cast
+  /// from popular discover titles. Returns null on no answer.
   Future<(List<Map>, int)?> _popularViaDiscover(int page) async {
     final lists = await Future.wait([
       tmdbViaWorker('discover/movie',
@@ -113,8 +217,6 @@ class _CastScreenState extends State<CastScreen> {
       final cast = credits is Map ? credits['cast'] : null;
       if (cast is! List) continue;
       final title = titles[i].$2;
-      // Billing order: leads first; a person in two titles keeps
-      // the first (most popular title) known-for entry.
       for (final r in cast.take(12)) {
         if (r is! Map || r['id'] == null) continue;
         byId.putIfAbsent(
@@ -136,35 +238,48 @@ class _CastScreenState extends State<CastScreen> {
     final totalMovie = _totalPagesOf(lists[0], page);
     final totalTv = _totalPagesOf(lists[1], page);
     final total = totalMovie > totalTv ? totalMovie : totalTv;
-    // Cap paging: deeper discover pages mostly repeat the same cast.
     return (people.take(60).toList(), total.clamp(1, 10));
   }
 
   static bool _personPopularDead = false;
 
   Future<(List<Map>, int)?> _fetchPage(String query, int page) async {
+    _adult = await _adultOn();
+    List<Map> clean(List<Map> rows, {required bool photoRequired}) => [
+          for (final r in rows)
+            if ('${r['name'] ?? ''}'.isNotEmpty &&
+                (!photoRequired ||
+                    '${r['profile_path'] ?? ''}'.isNotEmpty) &&
+                _adSafe(r, _adult))
+              r
+        ];
     if (query.isNotEmpty) {
-      final data =
-          await tmdbViaWorker('search/person', {'query': query, 'page': '$page'});
-      final people = _resultsOf(data);
-      // An answered-but-empty search is a real empty, not a failure.
+      final data = await tmdbViaWorker('search/person', {
+        'query': query,
+        'page': '$page',
+        'include_adult': _adult ? 'true' : 'false',
+        'language': 'en-US',
+      });
       if (data is Map && data['results'] is List) {
-        return (people, _totalPagesOf(data, page));
+        return (
+          clean(_resultsOf(data), photoRequired: false),
+          _totalPagesOf(data, page)
+        );
       }
       return null;
     }
-    // Future Worker may allowlist person/popular; current one 400s.
-    // After one empty answer, stop paying for it every page.
     if (!_personPopularDead) {
-      final direct =
-          await tmdbViaWorker('person/popular', {'page': '$page'});
-      final directPeople = _resultsOf(direct);
-      if (directPeople.isNotEmpty) {
-        return (directPeople, _totalPagesOf(direct, page));
+      final direct = await tmdbViaWorker(
+          'person/popular', {'page': '$page', 'language': 'en-US'});
+      final people = clean(_resultsOf(direct), photoRequired: true);
+      if (people.isNotEmpty) {
+        return (people, _totalPagesOf(direct, page));
       }
       _personPopularDead = true;
     }
-    return _popularViaDiscover(page);
+    final fb = await _popularViaDiscover(page);
+    if (fb == null) return null;
+    return (clean(fb.$1, photoRequired: true), fb.$2);
   }
 
   static const String _cacheKey = 'castPopularCacheV1';
@@ -182,7 +297,6 @@ class _CastScreenState extends State<CastScreen> {
   }
 
   void _writeCache(List<Map> people) {
-    // Minimal fields only; known_for keeps one title for the grid.
     final slim = [
       for (final r in people.take(60))
         <String, dynamic>{
@@ -213,11 +327,13 @@ class _CastScreenState extends State<CastScreen> {
     _activeQuery = query.trim();
     _page = 1;
     _totalPages = 1;
-    // Saved popular cast paints instantly instead of a spinner,
-    // and stays if the refresh cannot reach the Worker.
     List<Map> cached = const [];
     if (_activeQuery.isEmpty) {
-      cached = await _readCache();
+      _adult = await _adultOn();
+      cached = [
+        for (final r in await _readCache())
+          if (_adSafe(r, _adult)) r
+      ];
       if (!mounted || seq != _seq) return;
     }
     setState(() {
@@ -245,8 +361,8 @@ class _CastScreenState extends State<CastScreen> {
       } else if (cached.isNotEmpty) {
         _people = cached;
         _failed = false;
-        _note = 'Showing saved cast — could not refresh. '
-            'Check your internet and try again.';
+        _note = tr('Showing saved cast — could not refresh. '
+            'Check your internet and try again.');
       } else {
         _people = const [];
         _failed = true;
@@ -285,62 +401,62 @@ class _CastScreenState extends State<CastScreen> {
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
     final p = MediaQuery.paddingOf(context);
+    final wide = MediaQuery.sizeOf(context).width >= 560;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Padding(
-        padding: EdgeInsets.fromLTRB(14, p.top + 16, 14, 12),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            if (widget.showBack)
-              IconButton(
-                icon: const Icon(Icons.arrow_back),
-                onPressed: () => Navigator.of(context).maybePop(),
-              ),
-            Text(tr('Cast'),
-                style: const TextStyle(
-                    fontSize: 28, fontWeight: FontWeight.w800)),
-          ]),
-          const SizedBox(height: 12),
-          TextField(
+      _CastHeader(
+        title: tr('Cast'),
+        onBack: widget.showBack
+            ? () => Navigator.of(context).maybePop()
+            : null,
+        search: SizedBox(
+          height: 42,
+          child: TextField(
             controller: _q,
             textInputAction: TextInputAction.search,
-            // Instant: typing searches (debounced 300 ms), Enter
-            // is no longer required to see people.
             onChanged: (v) {
-              setState(() {}); // clear button visibility
+              setState(() {});
               _debounce?.cancel();
-              _debounce = Timer(const Duration(milliseconds: 300), () {
-                if (mounted) _load(v);
+              // Old debounce: 350 ms.
+              _debounce = Timer(const Duration(milliseconds: 350), () {
+                if (mounted && v.trim() != _activeQuery) _load(v);
               });
             },
             onSubmitted: (v) {
               _debounce?.cancel();
               _load(v);
             },
-            style: TextStyle(color: c.onSurface),
+            style: TextStyle(color: c.onSurface, fontSize: 15),
             decoration: InputDecoration(
               hintText: tr('Search actors'),
-              prefixIcon: const Icon(Icons.search),
+              isDense: true,
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
               suffixIcon: _q.text.isEmpty
                   ? null
                   : IconButton(
-                      icon: const Icon(Icons.close),
+                      icon: const Icon(Icons.close, size: 18),
                       onPressed: () {
                         _debounce?.cancel();
                         _q.clear();
                         _load('');
                       }),
               filled: true,
-              fillColor: c.surfaceContainerHighest.withValues(alpha: .5),
+              fillColor: c.onSurface.withValues(alpha: .08),
               border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(24),
-                  borderSide: BorderSide.none),
+                  borderRadius: BorderRadius.circular(21),
+                  borderSide: BorderSide(
+                      color: c.onSurface.withValues(alpha: .18))),
+              enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(21),
+                  borderSide: BorderSide(
+                      color: c.onSurface.withValues(alpha: .18))),
             ),
           ),
-        ]),
+        ),
       ),
       if (_note.isNotEmpty)
         Padding(
-          padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
           child: Row(children: [
             Expanded(child: Text(_note)),
             TextButton(
@@ -350,18 +466,15 @@ class _CastScreenState extends State<CastScreen> {
         ),
       Expanded(
         child: _loading
-            ? const Center(child: CircularProgressIndicator())
+            ? Center(child: Text(tr('Loading…')))
             : _failed
                 ? Center(
                     child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      Text(tr('Could not load cast. The cast service '
-                          'did not answer — check your internet and '
-                          'try again.'),
-                          textAlign: TextAlign.center),
+                      Text(tr('Could not load.')),
                       const SizedBox(height: 12),
                       FilledButton(
                           onPressed: () => _load(_q.text),
-                          child: Text(tr('Retry'))),
+                          child: Text(tr('Try again'))),
                     ]),
                   )
                 : _people.isEmpty
@@ -371,52 +484,64 @@ class _CastScreenState extends State<CastScreen> {
                         physics: const BouncingScrollPhysics(),
                         cacheExtent: 400,
                         padding:
-                            EdgeInsets.fromLTRB(14, 0, 14, p.bottom + 96),
+                            EdgeInsets.fromLTRB(14, 8, 14, p.bottom + 96),
                         gridDelegate:
                             SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: gridCols(context, target: 120),
-                          mainAxisSpacing: 14,
-                          crossAxisSpacing: 14,
+                          // Old grid: 3 columns, 4 from 560px.
+                          crossAxisCount: wide ? 4 : 3,
+                          mainAxisSpacing: 18,
+                          crossAxisSpacing: 10,
                           childAspectRatio: 0.72 / fontGrow(context),
                         ),
                         itemCount: _people.length + (_loadingMore ? 1 : 0),
                         itemBuilder: (_, i) {
                           if (i >= _people.length) {
-                            return const Center(
-                                child: CircularProgressIndicator());
+                            return Center(child: Text(tr('Loading…')));
                           }
                           final person = _people[i];
                           final name = '${person['name'] ?? ''}';
                           final photo = person['profile_path'];
                           final known = person['known_for'];
-                          final knownTitle = known is List &&
-                                  known.isNotEmpty &&
-                                  known.first is Map
-                              ? '${known.first['title'] ?? known.first['name'] ?? ''}'
-                              : '';
-                          // Old Cast grid: circular photo, name and
-                          // known-for title under it, no card box.
+                          var knownTitle = '';
+                          if (known is List) {
+                            for (final k in known) {
+                              if (k is Map && _adSafe(k, _adult)) {
+                                knownTitle =
+                                    '${k['title'] ?? k['name'] ?? ''}';
+                                if (knownTitle.isNotEmpty) break;
+                              }
+                            }
+                          }
                           return RepaintBoundary(
                             child: GestureDetector(
+                              // Grid tap = full profile (Stars section
+                              // inside), old {full:true}.
                               onTap: () => pushOnce(
                                   context,
                                   MaterialPageRoute(
-                                      builder: (_) =>
-                                          _PersonPage(person: person))),
+                                      builder: (_) => _PersonPage(
+                                          person: person, full: true))),
                               child: Column(children: [
                                 Expanded(
-                                  child: AspectRatio(
-                                    aspectRatio: 1,
-                                    child: ClipOval(
-                                      child: photo is String &&
-                                              photo.isNotEmpty
-                                          ? Image.network(
-                                              'https://image.tmdb.org/t/p/w342$photo',
-                                              fit: BoxFit.cover,
-                                              errorBuilder: (_, __, ___) =>
-                                                  _initial(name, c),
-                                            )
-                                          : _initial(name, c),
+                                  child: Center(
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                          maxWidth: 120, maxHeight: 120),
+                                      child: AspectRatio(
+                                        aspectRatio: 1,
+                                        child: ClipOval(
+                                          child: photo is String &&
+                                                  photo.isNotEmpty
+                                              ? Image.network(
+                                                  'https://image.tmdb.org/t/p/w185$photo',
+                                                  fit: BoxFit.cover,
+                                                  errorBuilder:
+                                                      (_, __, ___) =>
+                                                          _initial(name, c),
+                                                )
+                                              : _initial(name, c),
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -426,6 +551,7 @@ class _CastScreenState extends State<CastScreen> {
                                     textAlign: TextAlign.center,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
+                                        fontSize: 12,
                                         fontWeight: FontWeight.w700)),
                                 if (knownTitle.isNotEmpty)
                                   Text(knownTitle,
@@ -452,9 +578,23 @@ class _CastScreenState extends State<CastScreen> {
       );
 }
 
+/// One merged work row (old cpGroup): same title once, roles
+/// merged, max episode count kept.
+class _Work {
+  _Work(this.m);
+  final Map m;
+  final List<String> roles = [];
+  int episodes = 0;
+}
+
 class _PersonPage extends StatefulWidget {
-  const _PersonPage({required this.person});
+  const _PersonPage({required this.person, this.full = true});
   final Map person;
+
+  /// true from the Cast grid: full profile with Stars section.
+  /// false from a title's cast row: a Stars match goes straight
+  /// to the Stars page (old castOpen {full:false}).
+  final bool full;
   @override
   State<_PersonPage> createState() => _PersonPageState();
 }
@@ -462,10 +602,19 @@ class _PersonPage extends StatefulWidget {
 class _PersonPageState extends State<_PersonPage> {
   Map? _detail;
   Map? _external;
-  List<Map> _credits = const [];
+  List<Map> _cast = const [];
   List<Map> _crew = const [];
   List<String> _photos = const [];
   bool _loaded = false;
+  bool _adult = false;
+  StarItem? _star;
+  int _knownCredits = 0;
+  // title-key -> catalogue item (poster first, DUB, source label)
+  Map<String, ShowItem> _catHits = const {};
+  final Map<String, int> _shown = {};
+
+  String get _name =>
+      '${_detail?['name'] ?? widget.person['name'] ?? ''}';
 
   @override
   void initState() {
@@ -474,352 +623,1124 @@ class _PersonPageState extends State<_PersonPage> {
   }
 
   Future<void> _load() async {
-    final id = widget.person['id'];
-    // Known-for titles from the grid/search answer paint at once;
-    // person/* detail routes are not allowlisted on the current
-    // Worker (400), so they must never blank this page.
-    final known = widget.person['known_for'];
-    if (known is List && known.isNotEmpty) {
-      // Direct assign: _load runs from initState, before first build.
-      _credits = [for (final r in known) if (r is Map) r];
+    _adult = await _adultOn();
+    final name = '${widget.person['name'] ?? ''}'.trim();
+    // Adult gate (old): adult person + 18+ off = locked toast.
+    if (!_adult && widget.person['adult'] == true) {
+      _locked();
+      return;
+    }
+    // Stars crossover before TMDB detail (old order).
+    StarItem? star;
+    if (_adult && name.isNotEmpty) {
+      star = await _findStar(name);
+      if (!mounted) return;
+      if (star != null && !widget.full) {
+        Navigator.of(context).pushReplacement(MaterialPageRoute<void>(
+            builder: (_) =>
+                ActressProfileScreen(name: star!.name, star: star)));
+        return;
+      }
+    }
+    var id = widget.person['id'];
+    if (id == null && name.isNotEmpty) {
+      final search = await tmdbViaWorker('search/person', {
+        'query': name,
+        'page': '1',
+        'include_adult': _adult ? 'true' : 'false',
+        'language': 'en-US',
+      });
+      if (!mounted) return;
+      final rows = _CastScreenState._resultsOf(search);
+      Map? hit;
+      for (final r in rows) {
+        if (_srcNorm('${r['name'] ?? ''}') == _srcNorm(name)) {
+          hit = r;
+          break;
+        }
+      }
+      id = (hit ?? (rows.isEmpty ? null : rows.first))?['id'];
     }
     if (id == null) {
       if (mounted) setState(() => _loaded = true);
       return;
     }
-    final fetched = await Future.wait([
-      tmdbViaWorker('person/$id'),
-      tmdbViaWorker('person/$id/combined_credits'),
-      tmdbViaWorker('person/$id/external_ids'),
-      tmdbViaWorker('person/$id/images'),
-    ]);
+    final one = await tmdbViaWorker('person/$id', {
+      'language': 'en-US',
+      'append_to_response': 'combined_credits,external_ids,images',
+    });
     if (!mounted) return;
-    // Error shapes ({error: ...}) are not detail/credits.
-    final detailRaw = fetched[0];
-    final detail =
-        detailRaw is Map && detailRaw['id'] != null ? detailRaw : null;
-    final credits = fetched[1];
-    final cast = credits is Map ? credits['cast'] : null;
-    var list = cast is List
-        ? [for (final r in cast) if (r is Map) r]
-        : <Map>[];
-    list.sort((a, b) => ('${b['release_date'] ?? b['first_air_date'] ?? ''}')
-        .compareTo('${a['release_date'] ?? a['first_air_date'] ?? ''}'));
-    final crewRaw = credits is Map ? credits['crew'] : null;
-    final crew = crewRaw is List
-        ? [for (final r in crewRaw) if (r is Map) r]
-        : <Map>[];
-    final profiles =
-        fetched[3] is Map ? (fetched[3] as Map)['profiles'] : null;
-    if (list.isEmpty) {
-      // Allowlisted fallback: search/person carries known_for.
-      final name = '${widget.person['name'] ?? ''}'.trim();
-      if (name.isNotEmpty) {
-        final search =
-            await tmdbViaWorker('search/person', {'query': name});
-        if (!mounted) return;
-        for (final r in _CastScreenState._resultsOf(search)) {
-          if ('${r['id']}' != '$id') continue;
-          final kf = r['known_for'];
-          if (kf is List) {
-            list = [for (final k in kf) if (k is Map) k];
-          }
-          break;
-        }
-      }
+    final detail = one is Map && one['id'] != null ? one : null;
+    if (detail != null && detail['adult'] == true && !_adult) {
+      _locked();
+      return;
     }
-    if (!mounted) return;
+    // Full profile: re-check Stars with the TMDB name (old).
+    if (_adult && star == null && detail != null) {
+      star = await _findStar('${detail['name'] ?? ''}');
+      if (!mounted) return;
+    }
+    final credits = detail?['combined_credits'];
+    bool okWork(dynamic r) =>
+        r is Map &&
+        (r['media_type'] == 'movie' || r['media_type'] == 'tv') &&
+        _adSafe(r, _adult);
+    final cast = credits is Map && credits['cast'] is List
+        ? [for (final r in credits['cast'] as List) if (okWork(r)) r as Map]
+        : <Map>[];
+    final crew = credits is Map && credits['crew'] is List
+        ? [for (final r in credits['crew'] as List) if (okWork(r)) r as Map]
+        : <Map>[];
+    final profiles = (detail?['images'] as Map?)?['profiles'];
     setState(() {
       _loaded = true;
       _detail = detail;
-      final ext = fetched[2];
-      _external =
-          ext is Map && ext['id'] != null ? ext : null;
-      if (list.isNotEmpty) _credits = list.take(40).toList();
-      _crew = crew.take(40).toList();
+      _star = star;
+      final ext = detail?['external_ids'];
+      _external = ext is Map ? ext : null;
+      _cast = cast;
+      _crew = crew;
+      // Old Known Credits: unique adult-safe movie/tv titles.
+      _knownCredits = {
+        for (final r in [...cast, ...crew]) '${r['media_type']}${r['id']}'
+      }.length;
       _photos = profiles is List
           ? [
               for (final r in profiles)
                 if (r is Map && r['file_path'] is String)
                   r['file_path'] as String
-            ].take(20).toList()
+            ].take(14).toList()
           : const [];
     });
+    _fillCatalogue();
   }
 
-  Widget _infoBox(String label, String value) => Glass(
-        radius: 14,
-        padding: const EdgeInsets.all(10),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(label, style: const TextStyle(fontSize: 11)),
-          const SizedBox(height: 2),
-          Text(value,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontWeight: FontWeight.w700)),
-        ]),
-      );
+  void _locked() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(tr(
+            'Adult is locked. Turn on “I am above 18” in Settings.'))));
+    Navigator.of(context).maybePop();
+  }
 
-  bool _openingCredit = false;
-
-  /// Credit tap opens that title in Onair: catalogue search by the
-  /// exact title (year-checked when the credit carries a date),
-  /// honest note when the catalogue does not hold it yet.
-  Future<void> _openCredit(Map r) async {
-    if (_openingCredit) return;
-    final title = '${r['title'] ?? r['name'] ?? ''}'.trim();
-    if (title.isEmpty) return;
-    _openingCredit = true;
+  Future<void> _fillCatalogue() async {
     try {
       final cat = await ShowCatalogue.load();
-      if (!mounted) return;
-      final year =
-          '${r['release_date'] ?? r['first_air_date'] ?? ''}'
-              .split('-')
-              .first;
-      final found = cat.search(title, limit: 20);
-      var match = found.isEmpty ? null : found.first;
-      for (final f in found) {
-        if (showCleanKey(f.title) != showCleanKey(title)) continue;
-        if (year.isEmpty || f.year == year) {
-          match = f;
+      final out = <String, ShowItem>{};
+      for (final r in _knownFor()) {
+        final title = '${r['title'] ?? r['name'] ?? ''}'.trim();
+        if (title.isEmpty) continue;
+        final year =
+            '${r['release_date'] ?? r['first_air_date'] ?? ''}'
+                .split('-')
+                .first;
+        for (final f in cat.search(title, limit: 10)) {
+          if (showCleanKey(f.title) != showCleanKey(title)) continue;
+          if (year.isNotEmpty && f.year.isNotEmpty && f.year != year) {
+            continue;
+          }
+          out[showCleanKey(title)] = f;
           break;
         }
-        match = f;
       }
-      if (match == null ||
-          showCleanKey(match.title) != showCleanKey(title)) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text('"$title" is not in the catalogue yet')));
-        return;
-      }
-      final item = match;
-      pushOnce(context,
-          MaterialPageRoute<void>(builder: (_) => ShowDetail(item)));
-    } finally {
-      _openingCredit = false;
-    }
+      if (mounted && out.isNotEmpty) setState(() => _catHits = out);
+    } catch (_) {}
   }
 
-  Widget _posterRow(List<Map> rows) => SizedBox(
-        height: 190,
-        child: ListView.separated(
-          scrollDirection: Axis.horizontal,
-          itemCount: rows.length,
-          separatorBuilder: (_, __) => const SizedBox(width: 10),
-          itemBuilder: (_, i) {
-            final r = rows[i];
-            final poster = r['poster_path'];
-            final year =
-                '${r['release_date'] ?? r['first_air_date'] ?? ''}'
-                    .split('-')
-                    .first;
-            return SizedBox(
-              width: 104,
-              child: InkWell(
-                onTap: () => _openCredit(r),
-                borderRadius: BorderRadius.circular(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(14),
-                      child: poster is String && poster.isNotEmpty
-                          ? Image.network(
-                              'https://image.tmdb.org/t/p/w342$poster',
-                              width: 104,
-                              height: 140,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => const SizedBox(
-                                  width: 104,
-                                  height: 140,
-                                  child: Icon(Icons.movie_outlined)))
-                          : const SizedBox(
-                              width: 104,
-                              height: 140,
-                              child: Icon(Icons.movie_outlined)),
-                    ),
-                    const SizedBox(height: 6),
-                    Text('${r['title'] ?? r['name'] ?? ''}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            fontSize: 12, fontWeight: FontWeight.w600)),
-                    Text(
-                        '${r['character'] ?? r['job'] ?? ''}'
-                        '${year.isEmpty ? '' : ' · $year'}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 11)),
-                  ]),
-              ),
-            );
-          },
-        ),
+  /// Old Known-for: poster required, deduped, top 14 popularity.
+  List<Map> _knownFor() {
+    final seen = <String>{};
+    final rows = [
+      for (final r in [..._cast, ..._crew])
+        if ('${r['poster_path'] ?? ''}'.isNotEmpty &&
+            seen.add('${r['media_type']}${r['id']}'))
+          r
+    ]..sort((a, b) => ((b['popularity'] as num?) ?? 0)
+        .compareTo((a['popularity'] as num?) ?? 0));
+    return rows.take(14).toList();
+  }
+
+  /// Old work grouping: Acting first, crew departments by size,
+  /// rows deduped with merged roles, date desc then popularity.
+  List<(String, bool, List<_Work>)> _groups() {
+    List<_Work> merge(List<Map> rows, bool acting) {
+      final byKey = <String, _Work>{};
+      for (final r in rows) {
+        final w = byKey.putIfAbsent(
+            '${r['media_type']}${r['id']}', () => _Work(r));
+        final role = '${acting ? r['character'] ?? '' : r['job'] ?? ''}';
+        if (role.isNotEmpty && !w.roles.contains(role)) {
+          w.roles.add(role);
+        }
+        final ep = (r['episode_count'] as num?)?.toInt() ?? 0;
+        if (ep > w.episodes) w.episodes = ep;
+      }
+      String date(Map r) =>
+          '${r['release_date'] ?? r['first_air_date'] ?? ''}';
+      return byKey.values.toList()
+        ..sort((a, b) {
+          final da = date(a.m), db = date(b.m);
+          if (da == db) {
+            return ((b.m['popularity'] as num?) ?? 0)
+                .compareTo((a.m['popularity'] as num?) ?? 0);
+          }
+          if (da.isEmpty) return 1;
+          if (db.isEmpty) return -1;
+          return db.compareTo(da);
+        });
+    }
+
+    final out = <(String, bool, List<_Work>)>[];
+    final acting = merge(_cast, true);
+    if (acting.isNotEmpty) out.add(('Acting', true, acting));
+    final byDept = <String, List<Map>>{};
+    for (final r in _crew) {
+      byDept.putIfAbsent('${r['department'] ?? 'Crew'}', () => []).add(r);
+    }
+    final depts = byDept.keys.toList()
+      ..sort((a, b) => byDept[b]!.length.compareTo(byDept[a]!.length));
+    for (final d in depts) {
+      out.add((d, false, merge(byDept[d]!, false)));
+    }
+    return out;
+  }
+
+  /// Exact age (old): birthday not yet reached this year = -1;
+  /// for Died, age at death. Null when unknown/out of range.
+  int? _ageAt(String birthday, String? on) {
+    final b = DateTime.tryParse(birthday);
+    if (b == null) return null;
+    final t = on == null ? DateTime.now() : DateTime.tryParse(on);
+    if (t == null) return null;
+    var age = t.year - b.year;
+    if (t.isBefore(DateTime(t.year, b.month, b.day))) age--;
+    return age >= 0 && age < 130 ? age : null;
+  }
+
+  void _openCredit(Map r) {
+    // Old: credit tap opens the TMDB title detail.
+    pushOnce(
+        context,
+        MaterialPageRoute<void>(
+            builder: (_) => _TmdbTitlePage(
+                kind: '${r['media_type'] ?? 'movie'}',
+                id: r['id'],
+                title: '${r['title'] ?? r['name'] ?? ''}')));
+  }
+
+  Widget _chip(String t) => Container(
+        margin: const EdgeInsets.only(top: 3),
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: .65),
+            borderRadius: BorderRadius.circular(6)),
+        child: Text(t,
+            style: const TextStyle(
+                color: Colors.white,
+                fontSize: 10,
+                fontWeight: FontWeight.w700)),
       );
+
+  Widget _posterCard(Map r, {double width = 104}) {
+    final title = '${r['title'] ?? r['name'] ?? ''}';
+    final hit = _catHits[showCleanKey(title)];
+    final tmdbPoster = '${r['poster_path'] ?? ''}'.isNotEmpty
+        ? 'https://image.tmdb.org/t/p/w342${r['poster_path']}'
+        : '';
+    // Catalogue poster first (old nfCard), TMDB as fallback.
+    final poster = (hit != null && hit.poster.isNotEmpty)
+        ? hit.poster
+        : tmdbPoster;
+    return SizedBox(
+      width: width,
+      child: InkWell(
+        onTap: () => _openCredit(r),
+        borderRadius: BorderRadius.circular(14),
+        child: Stack(children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(14),
+            child: poster.isNotEmpty
+                ? Image.network(poster,
+                    width: width,
+                    height: width * 1.5,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => tmdbPoster.isNotEmpty &&
+                            poster != tmdbPoster
+                        ? Image.network(tmdbPoster,
+                            width: width,
+                            height: width * 1.5,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, __, ___) => _posterPh(width))
+                        : _posterPh(width))
+                : _posterPh(width),
+          ),
+          Positioned(
+            left: 6,
+            bottom: 6,
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (hit != null && hit.dub) _chip('DUB'),
+                  // Source label: catalogue site, else TMDB.
+                  _chip(hit?.primarySite.isNotEmpty == true
+                      ? hit!.primarySite
+                      : 'TMDB'),
+                ]),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _posterPh(double width) => Container(
+        width: width,
+        height: width * 1.5,
+        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+        alignment: Alignment.center,
+        child: const Icon(Icons.movie_outlined),
+      );
+
+  /// Old work grid (cp-gg): 3 cols (4 wide), poster, title 2
+  /// lines, year · role · episodes; 40 at a time, Show more.
+  Widget _workGrid(String group, bool acting, List<_Work> rows) {
+    final shown = _shown[group] ?? 40;
+    final c = Theme.of(context).colorScheme;
+    final wide = MediaQuery.sizeOf(context).width >= 560;
+    final visible = rows.take(shown).toList();
+    return Column(children: [
+      GridView.builder(
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: wide ? 4 : 3,
+          mainAxisSpacing: 16,
+          crossAxisSpacing: 10,
+          childAspectRatio: 0.58 / fontGrow(context),
+        ),
+        itemCount: visible.length,
+        itemBuilder: (_, i) {
+          final w = visible[i];
+          final r = w.m;
+          final title = '${r['title'] ?? r['name'] ?? ''}';
+          final year =
+              '${r['release_date'] ?? r['first_air_date'] ?? ''}'
+                  .split('-')
+                  .first;
+          final role = acting
+              ? (w.roles.isEmpty
+                  ? ''
+                  : '${tr('as')} ${w.roles.take(2).join(' / ')}')
+              : w.roles.take(3).join(', ');
+          final sub = [
+            year,
+            role,
+            if (w.episodes > 1) '${w.episodes} ${tr('episodes')}',
+          ].where((e) => e.isNotEmpty).join(' · ');
+          return InkWell(
+            onTap: () => _openCredit(r),
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: '${r['poster_path'] ?? ''}'.isNotEmpty
+                          ? Image.network(
+                              'https://image.tmdb.org/t/p/w342${r['poster_path']}',
+                              width: double.infinity,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => Container(
+                                  color: c.surfaceContainerHighest,
+                                  alignment: Alignment.center,
+                                  child: Padding(
+                                      padding: const EdgeInsets.all(8),
+                                      child: Text(title,
+                                          textAlign: TextAlign.center,
+                                          style: const TextStyle(
+                                              fontSize: 12)))))
+                          : Container(
+                              color: c.surfaceContainerHighest,
+                              alignment: Alignment.center,
+                              child: Padding(
+                                  padding: const EdgeInsets.all(8),
+                                  child: Text(title,
+                                      textAlign: TextAlign.center,
+                                      style:
+                                          const TextStyle(fontSize: 12)))),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 12, fontWeight: FontWeight.w600)),
+                  if (sub.isNotEmpty)
+                    Text(sub,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            fontSize: 11, color: c.onSurfaceVariant)),
+                ]),
+          );
+        },
+      ),
+      if (rows.length > shown)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Glass(
+            radius: 14,
+            padding:
+                const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+            onTap: () => setState(() => _shown[group] = shown + 40),
+            child: Text(tr('Show more')),
+          ),
+        ),
+    ]);
+  }
+
+  /// Old spInfo rows for the Stars crossover section.
+  List<(String, String, bool)> _starInfo(StarItem st) {
+    final r = st.raw;
+    final out = <(String, String, bool)>[];
+    void add(String label, Object? v, [bool wide = false]) {
+      final s = '${v ?? ''}'.trim();
+      if (s.isNotEmpty && s != 'null') out.add((tr(label), s, wide));
+    }
+
+    String cap(Object? v) {
+      final s = '${v ?? ''}';
+      return s.isEmpty ? '' : s[0].toUpperCase() + s.substring(1);
+    }
+
+    String yn(Object? v) => v == 1 ? tr('Yes') : v == 0 ? tr('No') : '';
+    var age = 0;
+    final bd = '${r['bd'] ?? ''}';
+    if (RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(bd)) {
+      age = _ageAt(bd, null) ?? 0;
+    } else {
+      final ag = int.tryParse('${r['ag'] ?? ''}') ?? 0;
+      if (ag >= 18 && ag <= 80) {
+        age = ag + (DateTime.now().year - 2026).clamp(0, 99);
+      }
+    }
+    final uv = num.tryParse('${r['uv'] ?? ''}');
+    final v = num.tryParse('${r['v'] ?? ''}') ?? 0;
+    if (uv != null && uv >= 0) {
+      add('Unique videos', uv.toInt().toString());
+    } else if (v > 0) {
+      add('Videos on source', v.toInt().toString());
+    }
+    if (age >= 18 && age <= 90) add('Age', age);
+    add('Born', bd);
+    add('Birthplace', r['p']);
+    add('Eyes', '${r['e'] ?? ''}'.isEmpty ? '' : tr('${r['e']}'));
+    add('Ethnicity', '${r['r'] ?? ''}'.isEmpty ? '' : tr('${r['r']}'));
+    final w = num.tryParse('${r['w'] ?? ''}') ?? 0;
+    add('Weight', w > 0 ? '${w.toInt()} kg' : '');
+    add('Hair length', '${r['hl'] ?? ''}'.isEmpty ? '' : tr('${r['hl']}'));
+    add('Body type', '${r['bt'] ?? ''}'.isEmpty ? '' : tr('${r['bt']}'));
+    add('Breasts', '${r['b'] ?? ''}'.isEmpty ? '' : tr(cap(r['b'])));
+    add('Butt', '${r['y'] ?? ''}'.isEmpty ? '' : tr(cap(r['y'])));
+    add('Tattoos', yn(r['o']));
+    add('Piercings', yn(r['x']));
+    add('Star sign', '${r['zs'] ?? ''}'.isEmpty ? '' : tr('${r['zs']}'));
+    add('Blood type', r['bl']);
+    add('Shoe size', '${r['sh'] ?? ''}'.isEmpty ? '' : '${r['sh']} cm');
+    add('Orientation', '${r['so'] ?? ''}'.isEmpty ? '' : tr('${r['so']}'));
+    final cy = int.tryParse('${r['cy'] ?? ''}') ?? 0;
+    add('Career started', cy >= 1960 ? cy : '');
+    add('Studios', r['st'] is List ? (r['st'] as List).join(', ') : '', true);
+    add('Hobbies', r['hb'], true);
+    add('Instagram followers', r['ig']);
+    return out;
+  }
+
+  Widget _infoGrid(List<(String, String, bool)> rows) {
+    final c = Theme.of(context).colorScheme;
+    return Wrap(spacing: 8, runSpacing: 8, children: [
+      for (final (label, value, wide) in rows)
+        SizedBox(
+          width: wide
+              ? double.infinity
+              : (MediaQuery.sizeOf(context).width - 16 * 2 - 8) / 2,
+          child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(label,
+                    style: TextStyle(
+                        fontSize: 11, color: c.onSurfaceVariant)),
+                const SizedBox(height: 2),
+                Text(value,
+                    style: const TextStyle(fontWeight: FontWeight.w700)),
+              ]),
+        ),
+    ]);
+  }
 
   @override
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
-    final name = '${widget.person['name'] ?? ''}';
-    final photo = widget.person['profile_path'];
+    final name = _name;
+    final photo =
+        _detail?['profile_path'] ?? widget.person['profile_path'];
     final bio = '${_detail?['biography'] ?? ''}';
     final also = _detail?['also_known_as'];
     final alsoText = also is List && also.isNotEmpty
-        ? 'Also known as: ${also.take(3).join(', ')}'
+        ? '${tr('Also known as')}: ${also.take(6).join(', ')}'
         : '';
     final dept = '${_detail?['known_for_department'] ?? ''}';
     final gender = switch (_detail?['gender']) {
-      1 => 'Female',
-      2 => 'Male',
+      1 => tr('Female'),
+      2 => tr('Male'),
+      3 => tr('Non-binary'),
       _ => '',
     };
     final birthday = '${_detail?['birthday'] ?? ''}';
-    final birthYear = int.tryParse(birthday.split('-').first) ?? 0;
-    final age = birthYear > 0 ? DateTime.now().year - birthYear : 0;
+    final deathday = '${_detail?['deathday'] ?? ''}';
+    final age = birthday.isEmpty ? null : _ageAt(birthday, null);
+    final deathAge =
+        (birthday.isEmpty || deathday.isEmpty)
+            ? null
+            : _ageAt(birthday, deathday);
     final place = '${_detail?['place_of_birth'] ?? ''}';
-    final socials = <(IconData, String)>[
-      if ('${_external?['instagram_id'] ?? ''}'.isNotEmpty)
-        (Icons.camera_alt_outlined,
-            'https://instagram.com/${_external!['instagram_id']}'),
-      if ('${_external?['twitter_id'] ?? ''}'.isNotEmpty)
-        (Icons.alternate_email, 'https://x.com/${_external!['twitter_id']}'),
-      if ('${_external?['facebook_id'] ?? ''}'.isNotEmpty)
-        (Icons.facebook,
-            'https://facebook.com/${_external!['facebook_id']}'),
-      if ('${_detail?['homepage'] ?? ''}'.startsWith('http'))
-        (Icons.language, '${_detail!['homepage']}'),
+    final info = <(String, String, bool)>[
+      if (dept.isNotEmpty) (tr('Known for'), tr(dept), false),
+      if (_knownCredits > 0)
+        (tr('Known Credits'), '$_knownCredits', false),
+      if (gender.isNotEmpty) (tr('Gender'), gender, false),
+      if (birthday.isNotEmpty)
+        (
+          tr('Born'),
+          deathday.isEmpty && age != null ? '$birthday ($age)' : birthday,
+          false
+        ),
+      if (deathday.isNotEmpty)
+        (
+          tr('Died'),
+          deathAge != null ? '$deathday ($deathAge)' : deathday,
+          false
+        ),
+      if (place.isNotEmpty) (tr('Birthplace'), place, false),
     ];
-    final crewByDept = <String, List<Map>>{};
-    for (final r in _crew) {
-      crewByDept.putIfAbsent('${r['department'] ?? 'Crew'}', () => []).add(r);
-    }
+    final socials = <(String, String, String)>[
+      if ('${_external?['instagram_id'] ?? ''}'.isNotEmpty)
+        ('instagram', 'Instagram',
+            'https://www.instagram.com/${_external!['instagram_id']}'),
+      if ('${_external?['twitter_id'] ?? ''}'.isNotEmpty)
+        ('x', 'X / Twitter',
+            'https://twitter.com/${_external!['twitter_id']}'),
+      if ('${_external?['facebook_id'] ?? ''}'.isNotEmpty)
+        ('facebook', 'Facebook',
+            'https://www.facebook.com/${_external!['facebook_id']}'),
+      if ('${_external?['tiktok_id'] ?? ''}'.isNotEmpty)
+        ('tiktok', 'TikTok',
+            'https://www.tiktok.com/@${_external!['tiktok_id']}'),
+      if ('${_external?['youtube_id'] ?? ''}'.isNotEmpty)
+        ('youtube', 'YouTube',
+            'https://www.youtube.com/@${_external!['youtube_id']}'),
+      if ('${_external?['imdb_id'] ?? ''}'.isNotEmpty)
+        ('imdb', 'IMDb',
+            'https://www.imdb.com/name/${_external!['imdb_id']}'),
+      if ('${_detail?['homepage'] ?? ''}'.startsWith('http'))
+        ('web', tr('Website'), '${_detail!['homepage']}'),
+    ];
+    final groups = _groups();
     return Scaffold(
-      appBar: AppBar(title: Text(name)),
-      body: ListView(
-        physics: const BouncingScrollPhysics(),
-        padding: const EdgeInsets.all(16),
-        children: [
-          // Old person header: round photo left, name + also-known right.
-          Row(children: [
-            CircleAvatar(
-              radius: 42,
-              backgroundImage: photo is String && photo.isNotEmpty
-                  ? NetworkImage('https://image.tmdb.org/t/p/w342$photo')
-                  : null,
-              child: photo is String && photo.isNotEmpty
-                  ? null
-                  : Text(name.isEmpty ? '?' : name[0].toUpperCase(),
-                      style: const TextStyle(
-                          fontSize: 30, fontWeight: FontWeight.w800)),
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+      body: Column(children: [
+        _CastHeader(
+            title: name,
+            onBack: () => Navigator.of(context).maybePop()),
+        Expanded(
+          child: !_loaded
+              ? Center(child: Text(tr('Loading…')))
+              : ListView(
+                  physics: const BouncingScrollPhysics(),
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 40),
                   children: [
-                    Text(name,
-                        style: const TextStyle(
-                            fontSize: 24, fontWeight: FontWeight.w800)),
-                    if (alsoText.isNotEmpty)
-                      Text(alsoText,
+                    Row(children: [
+                      CircleAvatar(
+                        radius: 42,
+                        backgroundImage:
+                            photo is String && photo.isNotEmpty
+                                ? NetworkImage(
+                                    'https://image.tmdb.org/t/p/w185$photo')
+                                : null,
+                        child: photo is String && photo.isNotEmpty
+                            ? null
+                            : Text(
+                                name.isEmpty
+                                    ? '?'
+                                    : name[0].toUpperCase(),
+                                style: const TextStyle(
+                                    fontSize: 30,
+                                    fontWeight: FontWeight.w800)),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(name,
+                                  style: const TextStyle(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w800)),
+                              if (alsoText.isNotEmpty)
+                                Text(alsoText,
+                                    style: TextStyle(
+                                        color: c.onSurfaceVariant)),
+                            ]),
+                      ),
+                    ]),
+                    if (socials.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Wrap(spacing: 10, runSpacing: 10, children: [
+                        for (final (kind, label, url) in socials)
+                          Glass(
+                            radius: 14,
+                            padding: EdgeInsets.zero,
+                            semanticLabel: label,
+                            // Direct external (old target=_blank):
+                            // phone browser / social app, never the
+                            // in-app WebView.
+                            onTap: () async {
+                              final ok = await openExternalChrome(url);
+                              if (!ok && context.mounted) {
+                                ScaffoldMessenger.of(context)
+                                    .showSnackBar(SnackBar(
+                                        content: Text(tr(
+                                            'Could not open the link'))));
+                              }
+                            },
+                            child: SizedBox(
+                                width: 44,
+                                height: 44,
+                                child: _BrandIcon(kind)),
+                          ),
+                      ]),
+                    ],
+                    if (_star != null) ...[
+                      const SizedBox(height: 20),
+                      Text(tr('Stars'),
+                          style: const TextStyle(
+                              fontSize: 18, fontWeight: FontWeight.w800)),
+                      const SizedBox(height: 8),
+                      _infoGrid(_starInfo(_star!)),
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Glass(
+                          radius: 14,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 16, vertical: 10),
+                          onTap: () => Navigator.of(context)
+                              .pushReplacement(MaterialPageRoute<void>(
+                                  builder: (_) => ActressProfileScreen(
+                                      name: _star!.name, star: _star))),
+                          child: Text(tr('Open Stars page and videos')),
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+                      const Text('TMDB',
+                          style: TextStyle(
+                              fontSize: 18, fontWeight: FontWeight.w800)),
+                    ],
+                    if (info.isNotEmpty) ...[
+                      const SizedBox(height: 16),
+                      _infoGrid(info),
+                    ],
+                    if (bio.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      // Collapsible, open by default (old <details open>).
+                      ExpansionTile(
+                        initiallyExpanded: true,
+                        tilePadding: EdgeInsets.zero,
+                        childrenPadding: EdgeInsets.zero,
+                        shape: const Border(),
+                        collapsedShape: const Border(),
+                        title: Text(tr('Biography'),
+                            style: const TextStyle(
+                                fontSize: 16, fontWeight: FontWeight.w600)),
+                        children: [
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(bio,
+                                style: TextStyle(
+                                    fontSize: 13,
+                                    height: 1.55,
+                                    color: c.onSurfaceVariant)),
+                          ),
+                        ],
+                      ),
+                    ],
+                    if (_knownFor().isNotEmpty) ...[
+                      const SizedBox(height: 20),
+                      Text(tr('Known for'),
+                          style: const TextStyle(
+                              fontSize: 18, fontWeight: FontWeight.w800)),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        height: 156,
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          itemCount: _knownFor().length,
+                          separatorBuilder: (_, __) =>
+                              const SizedBox(width: 10),
+                          itemBuilder: (_, i) =>
+                              _posterCard(_knownFor()[i]),
+                        ),
+                      ),
+                    ],
+                    if (_photos.isNotEmpty) ...[
+                      const SizedBox(height: 20),
+                      Text(tr('Photos'),
+                          style: const TextStyle(
+                              fontSize: 18, fontWeight: FontWeight.w800)),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        height: 170,
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          itemCount: _photos.length,
+                          separatorBuilder: (_, __) =>
+                              const SizedBox(width: 10),
+                          itemBuilder: (_, i) => ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: Image.network(
+                                'https://image.tmdb.org/t/p/w342${_photos[i]}',
+                                height: 170,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) =>
+                                    const SizedBox(height: 170)),
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (groups.isEmpty && _loaded) ...[
+                      const SizedBox(height: 20),
+                      Text(tr('No works found.'),
                           style: TextStyle(color: c.onSurfaceVariant)),
-                  ]),
-            ),
-          ]),
-          if (socials.isNotEmpty) ...[
-            const SizedBox(height: 14),
-            Row(children: [
-              for (final (icon, url) in socials)
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: Glass(
-                    radius: 12,
-                    padding: const EdgeInsets.all(10),
-                    onTap: () => browse(url),
-                    child: Icon(icon, size: 20),
-                  ),
+                    ],
+                    for (final (group, acting, rows) in groups) ...[
+                      const SizedBox(height: 20),
+                      Row(children: [
+                        Text(tr(group),
+                            style: const TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.w800)),
+                        const SizedBox(width: 6),
+                        Text('${rows.length}',
+                            style: TextStyle(
+                                fontSize: 12, color: c.onSurfaceVariant)),
+                      ]),
+                      const SizedBox(height: 8),
+                      _workGrid(group, acting, rows),
+                    ],
+                  ],
                 ),
-            ]),
-          ],
-          const SizedBox(height: 16),
-          // Old info boxes: department/credits, gender, birthday, place.
-          GridView.count(
-            crossAxisCount: 2,
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            mainAxisSpacing: 8,
-            crossAxisSpacing: 8,
-            childAspectRatio: 2.6,
-            children: [
-              if (dept.isNotEmpty) _infoBox('Known for', dept),
-              if (_credits.isNotEmpty)
-                _infoBox('Credits', '${_credits.length}'),
-              if (gender.isNotEmpty) _infoBox('Gender', gender),
-              if (birthday.isNotEmpty)
-                _infoBox('Birthday',
-                    age > 0 ? '$birthday ($age)' : birthday),
-              if (place.isNotEmpty) _infoBox('Place of birth', place),
-            ],
-          ),
-          if (bio.isEmpty && _loaded) ...[
-            const SizedBox(height: 20),
-            Text(
-                'Biography is not available from the cast service yet. '
-                'Known titles are shown below.',
-                style: TextStyle(color: c.onSurfaceVariant)),
-          ],
-          if (bio.isNotEmpty) ...[
-            const SizedBox(height: 20),
-            Text(tr('Biography'),
-                style: const TextStyle(
-                    fontSize: 18, fontWeight: FontWeight.w800)),
-            const SizedBox(height: 8),
-            Text(bio, style: TextStyle(color: c.onSurfaceVariant)),
-          ],
-          if (_credits.isNotEmpty) ...[
-            const SizedBox(height: 20),
-            Text(tr('Known for'),
-                style: const TextStyle(
-                    fontSize: 18, fontWeight: FontWeight.w800)),
-            const SizedBox(height: 8),
-            _posterRow(_credits),
-          ],
-          if (_photos.isNotEmpty) ...[
-            const SizedBox(height: 20),
-            Text(tr('Photos'),
-                style: const TextStyle(
-                    fontSize: 18, fontWeight: FontWeight.w800)),
-            const SizedBox(height: 8),
-            SizedBox(
-              height: 150,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                itemCount: _photos.length,
-                separatorBuilder: (_, __) => const SizedBox(width: 10),
-                itemBuilder: (_, i) => ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
-                  child: Image.network(
-                      'https://image.tmdb.org/t/p/w342${_photos[i]}',
-                      width: 104,
-                      height: 150,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) =>
-                          const SizedBox(width: 104, height: 150)),
-                ),
-              ),
-            ),
-          ],
-          for (final entry in crewByDept.entries) ...[
-            const SizedBox(height: 20),
-            Text(entry.key,
-                style: const TextStyle(
-                    fontSize: 18, fontWeight: FontWeight.w800)),
-            const SizedBox(height: 8),
-            _posterRow(entry.value),
-          ],
-        ],
+        ),
+      ]),
+    );
+  }
+}
+
+/// Brand icons drawn like the old SO_SVG set (44px glass square,
+/// 22px glyph), not generic Material icons.
+class _BrandIcon extends StatelessWidget {
+  const _BrandIcon(this.kind);
+  final String kind;
+  @override
+  Widget build(BuildContext context) {
+    final color = Theme.of(context).colorScheme.onSurface;
+    if (kind == 'imdb') {
+      return Center(
+        child: Container(
+          width: 30,
+          height: 20,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+              border: Border.all(color: color, width: 1.8),
+              borderRadius: BorderRadius.circular(4)),
+          child: Text('IMDb',
+              style: TextStyle(
+                  color: color,
+                  fontSize: 8,
+                  fontWeight: FontWeight.w800)),
+        ),
+      );
+    }
+    return Center(
+      child: SizedBox(
+        width: 22,
+        height: 22,
+        child: CustomPaint(painter: _BrandPainter(kind, color)),
       ),
+    );
+  }
+}
+
+class _BrandPainter extends CustomPainter {
+  _BrandPainter(this.kind, this.color);
+  final String kind;
+  final Color color;
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = size.width / 24;
+    canvas.scale(s);
+    final stroke = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.9
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final fill = Paint()..color = color;
+    switch (kind) {
+      case 'instagram':
+        canvas.drawRRect(
+            RRect.fromRectAndRadius(
+                const Rect.fromLTWH(3.5, 3.5, 17, 17),
+                const Radius.circular(5)),
+            stroke);
+        canvas.drawCircle(const Offset(12, 12), 4, stroke);
+        canvas.drawCircle(const Offset(17.2, 6.8), 1, fill);
+      case 'facebook':
+        final p = Path()
+          ..moveTo(13.6, 21)
+          ..lineTo(13.6, 13.4)
+          ..lineTo(16.2, 13.4)
+          ..lineTo(16.6, 10.4)
+          ..lineTo(13.6, 10.4)
+          ..lineTo(13.6, 8.5)
+          ..quadraticBezierTo(13.6, 7, 15.1, 7)
+          ..lineTo(16.7, 7)
+          ..lineTo(16.7, 4.3)
+          ..lineTo(14.4, 4.2)
+          ..quadraticBezierTo(11.1, 4.2, 11.1, 8.1)
+          ..lineTo(11.1, 10.4)
+          ..lineTo(8, 10.4)
+          ..lineTo(8, 13.4)
+          ..lineTo(11.1, 13.4)
+          ..lineTo(11.1, 21)
+          ..close();
+        canvas.drawPath(p, fill);
+      case 'x':
+        final p = Path()
+          ..moveTo(5, 4.5)
+          ..lineTo(8.6, 4.5)
+          ..lineTo(19, 19.5)
+          ..lineTo(15.4, 19.5)
+          ..close();
+        canvas.drawPath(p, stroke);
+        canvas.drawLine(const Offset(18.6, 4.5), const Offset(12.9, 11),
+            stroke);
+        canvas.drawLine(const Offset(5.4, 19.5), const Offset(11.1, 13),
+            stroke);
+      case 'tiktok':
+        final p = Path()
+          ..moveTo(14, 4)
+          ..lineTo(14, 14.3)
+          ..arcToPoint(const Offset(10.7, 17.6),
+              radius: const Radius.circular(3.3), clockwise: false)
+          ..arcToPoint(const Offset(7.4, 14.3),
+              radius: const Radius.circular(3.3), clockwise: false)
+          ..arcToPoint(const Offset(10.7, 11),
+              radius: const Radius.circular(3.3), clockwise: false);
+        canvas.drawPath(p, stroke);
+        final q = Path()
+          ..moveTo(14, 4)
+          ..quadraticBezierTo(14.3, 6.3, 18.5, 8.1);
+        canvas.drawPath(q, stroke);
+      case 'youtube':
+        canvas.drawRRect(
+            RRect.fromRectAndRadius(
+                const Rect.fromLTWH(2.8, 5.8, 18.4, 12.4),
+                const Radius.circular(3.6)),
+            stroke);
+        final p = Path()
+          ..moveTo(10.2, 9.4)
+          ..lineTo(10.2, 14.6)
+          ..lineTo(14.8, 12)
+          ..close();
+        canvas.drawPath(p, fill);
+      default: // web
+        canvas.drawCircle(const Offset(12, 12), 8.5, stroke);
+        canvas.drawOval(
+            Rect.fromCenter(
+                center: const Offset(12, 12), width: 8, height: 17),
+            stroke);
+        canvas.drawLine(
+            const Offset(3.5, 12), const Offset(20.5, 12), stroke);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_BrandPainter old) =>
+      old.kind != kind || old.color != color;
+}
+
+/// TMDB title detail (old tmdb-detail, reached by credit tap):
+/// backdrop/poster, title, year/rating/runtime/genres, overview,
+/// cast row (tap = person, Stars match goes straight to Stars),
+/// and a catalogue button when Onair holds the title.
+class _TmdbTitlePage extends StatefulWidget {
+  const _TmdbTitlePage(
+      {required this.kind, required this.id, required this.title});
+  final String kind;
+  final Object? id;
+  final String title;
+  @override
+  State<_TmdbTitlePage> createState() => _TmdbTitlePageState();
+}
+
+class _TmdbTitlePageState extends State<_TmdbTitlePage> {
+  Map? _d;
+  bool _loaded = false;
+  bool _adult = false;
+  ShowItem? _catHit;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    _adult = await _adultOn();
+    if (widget.id != null) {
+      final data = await tmdbViaWorker('${widget.kind}/${widget.id}', {
+        'language': 'en-US',
+        'append_to_response': 'credits',
+      });
+      if (!mounted) return;
+      if (data is Map && data['id'] != null) {
+        if (data['adult'] == true && !_adult) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(tr(
+                  'Adult is locked. Turn on “I am above 18” in Settings.'))));
+          Navigator.of(context).maybePop();
+          return;
+        }
+        setState(() => _d = data);
+      }
+    }
+    if (mounted) setState(() => _loaded = true);
+    // Catalogue match for the Watch-in-Onair button.
+    try {
+      final cat = await ShowCatalogue.load();
+      final title = '${_d?['title'] ?? _d?['name'] ?? widget.title}'.trim();
+      final year =
+          '${_d?['release_date'] ?? _d?['first_air_date'] ?? ''}'
+              .split('-')
+              .first;
+      for (final f in cat.search(title, limit: 10)) {
+        if (showCleanKey(f.title) != showCleanKey(title)) continue;
+        if (year.isNotEmpty && f.year.isNotEmpty && f.year != year) {
+          continue;
+        }
+        if (mounted) setState(() => _catHit = f);
+        break;
+      }
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = Theme.of(context).colorScheme;
+    final d = _d;
+    final title = '${d?['title'] ?? d?['name'] ?? widget.title}';
+    final year =
+        '${d?['release_date'] ?? d?['first_air_date'] ?? ''}'
+            .split('-')
+            .first;
+    final rating = (d?['vote_average'] as num?)?.toDouble() ?? 0;
+    final runtime = (d?['runtime'] as num?)?.toInt() ??
+        ((d?['episode_run_time'] is List &&
+                (d!['episode_run_time'] as List).isNotEmpty)
+            ? ((d['episode_run_time'] as List).first as num).toInt()
+            : 0);
+    final genres = d?['genres'] is List
+        ? [
+            for (final g in d!['genres'] as List)
+              if (g is Map) '${g['name'] ?? ''}'
+          ].where((e) => e.isNotEmpty).join(', ')
+        : '';
+    final overview = '${d?['overview'] ?? ''}';
+    final backdrop = '${d?['backdrop_path'] ?? ''}';
+    final poster = '${d?['poster_path'] ?? ''}';
+    final credits = d?['credits'];
+    final castRows = credits is Map && credits['cast'] is List
+        ? [
+            for (final r in credits['cast'] as List)
+              if (r is Map && _adSafe(r, _adult)) r
+          ].take(20).toList()
+        : <Map>[];
+    return Scaffold(
+      body: Column(children: [
+        _CastHeader(
+            title: title,
+            onBack: () => Navigator.of(context).maybePop()),
+        Expanded(
+          child: !_loaded
+              ? Center(child: Text(tr('Loading…')))
+              : d == null
+                  ? Center(child: Text(tr('Could not load.')))
+                  : ListView(
+                      physics: const BouncingScrollPhysics(),
+                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 40),
+                      children: [
+                        if (backdrop.isNotEmpty)
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(16),
+                            child: Image.network(
+                                'https://image.tmdb.org/t/p/w780$backdrop',
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) =>
+                                    const SizedBox.shrink()),
+                          ),
+                        const SizedBox(height: 14),
+                        Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              if (poster.isNotEmpty)
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(12),
+                                  child: Image.network(
+                                      'https://image.tmdb.org/t/p/w342$poster',
+                                      width: 96,
+                                      height: 144,
+                                      fit: BoxFit.cover,
+                                      errorBuilder: (_, __, ___) =>
+                                          const SizedBox(
+                                              width: 96, height: 144)),
+                                ),
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(title,
+                                          style: const TextStyle(
+                                              fontSize: 20,
+                                              fontWeight: FontWeight.w800)),
+                                      const SizedBox(height: 6),
+                                      Text(
+                                          [
+                                            year,
+                                            if (rating > 0)
+                                              '★ ${rating.toStringAsFixed(1)}',
+                                            if (runtime > 0)
+                                              '$runtime ${tr('min')}',
+                                            widget.kind == 'tv'
+                                                ? tr('Series')
+                                                : tr('Movie'),
+                                          ]
+                                              .where((e) => e.isNotEmpty)
+                                              .join(' · '),
+                                          style: TextStyle(
+                                              color: c.onSurfaceVariant)),
+                                      if (genres.isNotEmpty) ...[
+                                        const SizedBox(height: 4),
+                                        Text(genres,
+                                            style: TextStyle(
+                                                color: c.onSurfaceVariant)),
+                                      ],
+                                    ]),
+                              ),
+                            ]),
+                        if (_catHit != null) ...[
+                          const SizedBox(height: 16),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Glass(
+                              radius: 14,
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 18, vertical: 12),
+                              onTap: () => pushOnce(
+                                  context,
+                                  MaterialPageRoute<void>(
+                                      builder: (_) =>
+                                          ShowDetail(_catHit!))),
+                              child: Text(tr('Watch in Onair')),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 16),
+                        Text(
+                            overview.isEmpty
+                                ? tr('No description available for this title.')
+                                : overview,
+                            style: TextStyle(
+                                height: 1.55, color: c.onSurfaceVariant)),
+                        if (castRows.isNotEmpty) ...[
+                          const SizedBox(height: 20),
+                          Text(tr('Cast'),
+                              style: const TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w800)),
+                          const SizedBox(height: 10),
+                          SizedBox(
+                            height: 132,
+                            child: ListView.separated(
+                              scrollDirection: Axis.horizontal,
+                              itemCount: castRows.length,
+                              separatorBuilder: (_, __) =>
+                                  const SizedBox(width: 12),
+                              itemBuilder: (_, i) {
+                                final r = castRows[i];
+                                final nm = '${r['name'] ?? ''}';
+                                final ph = '${r['profile_path'] ?? ''}';
+                                return SizedBox(
+                                  width: 76,
+                                  child: GestureDetector(
+                                    // Detail cast tap = not full:
+                                    // Stars match goes straight there.
+                                    onTap: () => pushOnce(
+                                        context,
+                                        MaterialPageRoute<void>(
+                                            builder: (_) => _PersonPage(
+                                                person: r, full: false))),
+                                    child: Column(children: [
+                                      CircleAvatar(
+                                        radius: 34,
+                                        backgroundImage: ph.isNotEmpty
+                                            ? NetworkImage(
+                                                'https://image.tmdb.org/t/p/w185$ph')
+                                            : null,
+                                        child: ph.isNotEmpty
+                                            ? null
+                                            : Text(nm.isEmpty
+                                                ? '?'
+                                                : nm[0].toUpperCase()),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      Text(nm,
+                                          maxLines: 2,
+                                          textAlign: TextAlign.center,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600)),
+                                      if ('${r['character'] ?? ''}'
+                                          .isNotEmpty)
+                                        Text('${r['character']}',
+                                            maxLines: 1,
+                                            textAlign: TextAlign.center,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                                fontSize: 10,
+                                                color: c.onSurfaceVariant)),
+                                    ]),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+        ),
+      ]),
     );
   }
 }
