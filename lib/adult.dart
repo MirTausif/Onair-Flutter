@@ -18,6 +18,7 @@ import 'dart:typed_data' show ByteData, BytesBuilder, Uint8List;
 import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 import 'adult_fetch.dart';
 import 'show.dart' show ShowDetail;
@@ -26,6 +27,7 @@ import 'show_fetch.dart'
 import 'jav_hub_assets.dart';
 import 'i18n.dart' show tr;
 import 'bridge.dart';
+import 'mini_player.dart';
 import 'theme.dart'
     show Glass, MarqueeRow, PosterSemantics, fontGrow, gridCols, pushOnce;
 
@@ -377,6 +379,71 @@ Uint8List? _logoBytes(String data) {
     return null;
   }
 }
+
+/// Exact collected studio logo, whatever its file type. 52 of the
+/// collected logos are SVG (western 48: 41 http + 7 data-URI, JAV 4);
+/// Image.network/memory cannot decode SVG, so in Flutter those exact
+/// logos errored and fell back to a domain favicon / letter — the
+/// "wrong logos seated" the user saw (13 of the first 24 western
+/// strip logos are SVG). SVG goes through flutter_svg, raster keeps
+/// Image; contain + centre, never crop/stretch. On any error the
+/// caller's letter placeholder shows, never a favicon substitute.
+Widget _exactLogoImage(String url, Widget Function() fallback) {
+  final String u = url.trim();
+  final String lower = u.toLowerCase();
+  final String path = lower.split('?').first.split('#').first;
+  final bool isSvg = lower.startsWith('data:image/svg+xml') ||
+      path.endsWith('.svg');
+  if (isSvg) {
+    if (lower.startsWith('data:')) {
+      try {
+        final String payload = u.substring(u.indexOf(',') + 1);
+        final String svg = lower.contains(';base64')
+            ? utf8.decode(base64Decode(payload))
+            : Uri.decodeComponent(payload);
+        return SvgPicture.string(svg,
+            fit: BoxFit.contain,
+            alignment: Alignment.center,
+            placeholderBuilder: (BuildContext c) => fallback(),
+            errorBuilder: (BuildContext c, Object e, StackTrace st) =>
+                fallback());
+      } catch (_) {
+        return fallback();
+      }
+    }
+    return SvgPicture.network(u,
+        fit: BoxFit.contain,
+        alignment: Alignment.center,
+        placeholderBuilder: (BuildContext c) => fallback(),
+        errorBuilder: (BuildContext c, Object e, StackTrace st) =>
+            fallback());
+  }
+  if (lower.startsWith('data:')) {
+    final Uint8List? bytes = _logoBytes(u);
+    if (bytes == null) return fallback();
+    return Image.memory(bytes,
+        width: double.infinity,
+        height: double.infinity,
+        fit: BoxFit.contain,
+        alignment: Alignment.center,
+        cacheWidth: 240,
+        errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+            fallback());
+  }
+  return Image.network(u,
+      width: double.infinity,
+      height: double.infinity,
+      fit: BoxFit.contain,
+      alignment: Alignment.center,
+      cacheWidth: 240,
+      errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+          fallback());
+}
+
+/// Letter colour that stays readable on a logo card background
+/// (white letter on a white JAV logo card was invisible).
+Color _letterInk(Color bg) =>
+    bg.computeLuminance() > 0.5 ? const Color(0xFF111111) : Colors.white;
 
 // ------------------------------------------------- local like/save marks
 // Phone-only persistence via bridge prefs (no account, no key):
@@ -1722,6 +1789,15 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       final int? n = int.tryParse(bgHex.substring(1), radix: 16);
       if (n != null) bg = Color(0xFF000000 | n);
     }
+    Widget letter() => Center(
+        child: Text(name,
+            maxLines: 2,
+            textAlign: TextAlign.center,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+                color: _letterInk(bg),
+                fontSize: 13,
+                fontWeight: FontWeight.w900)));
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(6),
@@ -1730,29 +1806,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: Colors.white24),
       ),
-      child: url.isEmpty
-          ? Center(
-              child: Text(name,
-                  maxLines: 2,
-                  textAlign: TextAlign.center,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w900)))
-          : Image.network(url,
-              fit: BoxFit.contain,
-              cacheWidth: 240,
-              errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-                  Center(
-                      child: Text(name,
-                          maxLines: 2,
-                          textAlign: TextAlign.center,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w900)))),
+      child: url.isEmpty ? letter() : _exactLogoImage(url, letter),
     );
   }
 
@@ -3936,42 +3990,87 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     }
   }
 
-  Future<void> _playServer(AdultServer server) async {
-    if (!AdultGate.open) return;
-    // Green/yellow click plays THAT server first; a red (proven dead)
-    // click queues it last behind usable servers instead of first.
-    // Rest of queue best-first (green > yellow, stream > embed,
-    // quality): mid-resolve _servers is append order, so auto-next
-    // could land on a yellow embed while a green stream sat below.
-    final List<AdultServer> usable = _servers
-        .where((AdultServer s) => s != server && s.status != 0)
-        .toList()
-      ..sort((AdultServer a, AdultServer b) {
-        if (a.status != b.status) return b.status.compareTo(a.status);
-        final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
-        final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
-        if (sa != sb) return sb.compareTo(sa);
-        if (a.rank != b.rank) return a.rank.compareTo(b.rank);
-        return b.quality.compareTo(a.quality);
-      });
-    final List<AdultServer> ordered = server.status == 0
-        ? <AdultServer>[...usable, server]
-        : <AdultServer>[server, ...usable];
+  bool _miniOpen = false; // double-tap Play Now / server row
+
+  /// Server-row tap: opens the mini-player/watch page with that
+  /// server first, never fullscreen direct (old watch page).
+  void _playServer(AdultServer server) => _openMini(first: server);
+
+  /// Play Now: always opens the mini-player/watch page at once,
+  /// even while servers are still resolving — the page shows its
+  /// loading state and starts when a server is ready, instead of
+  /// the tap silently waiting on the resolve behind the detail.
+  void _playNow() => _openMini();
+
+  void _openMini({AdultServer? first}) {
+    if (!AdultGate.open || _miniOpen) return;
+    _miniOpen = true;
+    final item = widget.item;
+    pushOnce(
+        context,
+        MaterialPageRoute<void>(
+            builder: (_) => MiniWatchScreen(
+                  title: item.code.isEmpty ? item.siteName : item.code,
+                  poster: item.poster,
+                  about: item.title,
+                  meta: <String>[
+                    tr('ADULT 18+'),
+                    item.siteName,
+                    if (item.durationSec > 0)
+                      tr('{n} min')
+                          .replaceAll('{n}', '${item.durationSec ~/ 60}'),
+                    tr('{n} sources')
+                        .replaceAll('{n}', '${_sources.length}'),
+                  ].join(' · '),
+                  emptyNote: tr('Stream not found — try Refresh / Verify'),
+                  loadVariants: () => _miniVariants(first: first),
+                ))).whenComplete(() => _miniOpen = false);
+  }
+
+  static int _serverOrder(AdultServer a, AdultServer b) {
+    if (a.status != b.status) return b.status.compareTo(a.status);
+    final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
+    final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
+    if (sa != sb) return sb.compareTo(sa);
+    if (a.rank != b.rank) return a.rank.compareTo(b.rank);
+    return b.quality.compareTo(a.quality);
+  }
+
+  List<MiniVariant> _toVariants(List<AdultServer> ordered) {
     final Set<String> seenUrl = <String>{};
-    final List<AdultServer> ready = ordered
-        .where((AdultServer s) =>
-            s.playUrl.isNotEmpty && seenUrl.add(s.playUrl))
-        .toList();
-    if (ready.isEmpty) {
-      // Server row with no stream yet: resolve its page in-app and
-      // play natively; website only via Where/Verify, never here.
-      if (server.pageUrl.startsWith('http')) {
+    return <MiniVariant>[
+      for (final AdultServer s in ordered)
+        if (s.playUrl.isNotEmpty && seenUrl.add(s.playUrl))
+          MiniVariant(
+            url: s.playUrl,
+            label: s.name,
+            siteName: adultSiteName(s.site),
+            quality: s.quality,
+            // Per-server referer: each queue item carries its own
+            // source page, so referer-gated CDNs accept it and
+            // auto-next never sends the previous site's page URL.
+            referer: s.referer.isNotEmpty ? s.referer : s.pageUrl,
+            status: s.status,
+            uncensored: s.uncensored,
+          ),
+    ];
+  }
+
+  /// Background resolve for the watch page (runs behind the mini
+  /// player's loading state, never in front of Play Now).
+  Future<List<MiniVariant>> _miniVariants({AdultServer? first}) async {
+    if (!AdultGate.open) return const <MiniVariant>[];
+    if (first != null && first.playUrl.isEmpty) {
+      // Server row with no stream yet: resolve its page in-app;
+      // website only via Where/Verify, never here.
+      if (first.pageUrl.startsWith('http')) {
         final List<AdultServer> fresh = await raceResolve(
-            <JavSource>[JavSource(server.site, server.pageUrl, 0)]);
-        if (!mounted || !AdultGate.open) return;
+            <JavSource>[JavSource(first.site, first.pageUrl, 0)]);
+        if (!mounted || !AdultGate.open) return const <MiniVariant>[];
         final List<AdultServer> usableFresh = fresh
             .where((AdultServer s) => s.status != 0 && s.playUrl.isNotEmpty)
-            .toList();
+            .toList()
+          ..sort(_serverOrder);
         if (usableFresh.isNotEmpty) {
           final Set<String> known =
               _servers.map((AdultServer s) => s.playUrl).toSet();
@@ -3980,78 +4079,67 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                     (AdultServer s) => !known.contains(s.playUrl)),
                 ..._servers,
               ]);
-          await play(
-            usableFresh.map((AdultServer s) => s.playUrl).toList(),
-            usableFresh
-                .map((AdultServer s) => '${s.name} · ${widget.item.code}')
-                .toList(),
-            0,
-            referers: usableFresh
-              .map((AdultServer s) =>
-                  s.referer.isNotEmpty ? s.referer : s.pageUrl)
-              .toList(),
-          );
-          return;
+          return _toVariants(usableFresh);
         }
       }
       if (mounted) {
         setState(() => _note =
             tr('Stream not found on this server — try another server / Verify'));
       }
-      return;
+      return const <MiniVariant>[];
     }
-    // Per-server referer: each queue item carries its own source
-    // page, so referer-gated CDNs accept it and auto-next to
-    // another site never sends the previous site's page URL.
-    await play(
-      ready.map((AdultServer s) => s.playUrl).toList(),
-      ready
-          .map((AdultServer s) => '${s.name} · ${widget.item.code}')
-          .toList(),
-      0,
-      referers: ready
-          .map((AdultServer s) =>
-              s.referer.isNotEmpty ? s.referer : s.pageUrl)
-          .toList(),
-    );
-  }
-
-  Future<void> _playNow() async {
-    if (!AdultGate.open) return;
-    // Wait for an in-flight resolve instead of dumping the user into
-    // the website because _servers was still empty.
-    if (_busy) await _resolveFuture;
-    if (!mounted || !AdultGate.open) return;
-    if (_servers.isEmpty) await _resolveAll();
-    List<AdultServer> usable =
-        _servers.where((AdultServer s) => s.status != 0).toList();
-    if (usable.isEmpty && widget.item.code.isNotEmpty) {
-      // Play Now must resolve in-app: one live-merge + re-resolve
-      // retry instead of dumping the user into the source website.
-      await _liveMerge();
-      if (_busy) await _resolveFuture;
-      if (!mounted || !AdultGate.open) return;
-      usable = _servers.where((AdultServer s) => s.status != 0).toList();
+    if (first == null) {
+      // Wait for an in-flight resolve (bounded) instead of
+      // declaring no stream because _servers is still empty.
+      if (_busy) {
+        await _resolveFuture
+            ?.timeout(const Duration(seconds: 25), onTimeout: () {});
+      }
+      if (!mounted || !AdultGate.open) return const <MiniVariant>[];
+      if (_servers.isEmpty) {
+        await _resolveAll()
+            .timeout(const Duration(seconds: 25), onTimeout: () {});
+      }
+      if (!_servers.any((AdultServer s) => s.status != 0) &&
+          widget.item.code.isNotEmpty) {
+        // One live-merge + re-resolve retry instead of dumping
+        // the user into the source website.
+        await _liveMerge()
+            .timeout(const Duration(seconds: 25), onTimeout: () {});
+        if (_busy) {
+          await _resolveFuture
+              ?.timeout(const Duration(seconds: 25), onTimeout: () {});
+        }
+      }
+      if (!mounted || !AdultGate.open) return const <MiniVariant>[];
     }
-    usable.sort((AdultServer a, AdultServer b) {
-      if (a.status != b.status) return b.status.compareTo(a.status);
-      final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
-      final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
-      if (sa != sb) return sb.compareTo(sa);
-      if (a.rank != b.rank) return a.rank.compareTo(b.rank);
-      return b.quality.compareTo(a.quality);
-    });
-    if (usable.isNotEmpty) {
-      await _playServer(usable.first);
-    } else if (_servers.any((AdultServer s) => s.playUrl.isNotEmpty)) {
-      // Only red (probe-dead) rows left: still try natively, the
-      // probe can false-negative; never the website.
-      await _playServer(
-          _servers.firstWhere((AdultServer s) => s.playUrl.isNotEmpty));
-    } else if (mounted) {
-      setState(() => _note =
-          tr('Stream not found — try Refresh / Verify'));
+    // Green/yellow click plays THAT server first; a red (proven
+    // dead) click queues it last behind usable servers instead of
+    // first. Rest of queue best-first (green > yellow, stream >
+    // embed, quality): mid-resolve _servers is append order, so
+    // auto-next could land on a yellow embed while a green stream
+    // sat below.
+    final List<AdultServer> usable = _servers
+        .where((AdultServer s) => s != first && s.status != 0)
+        .toList()
+      ..sort(_serverOrder);
+    final List<AdultServer> ordered = first == null
+        ? (usable.isNotEmpty
+            ? usable
+            // Only red (probe-dead) rows left: still try natively,
+            // the probe can false-negative; never the website.
+            : _servers
+                .where((AdultServer s) => s.playUrl.isNotEmpty)
+                .toList()
+              ..sort(_serverOrder))
+        : (first.status == 0
+            ? <AdultServer>[...usable, first]
+            : <AdultServer>[first, ...usable]);
+    final List<MiniVariant> variants = _toVariants(ordered);
+    if (variants.isEmpty && mounted) {
+      setState(() => _note = tr('Stream not found — try Refresh / Verify'));
     }
+    return variants;
   }
 
   /// Tags from evidence only: genre words actually present in the
@@ -4629,20 +4717,16 @@ class _JavStudioLogoTile extends StatelessWidget {
             maxLines: 2,
             textAlign: TextAlign.center,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-                fontSize: 13, fontWeight: FontWeight.w900)));
+            style: TextStyle(
+                color: _letterInk(bg),
+                fontSize: 13,
+                fontWeight: FontWeight.w900)));
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.all(10),
       decoration:
           BoxDecoration(color: bg, borderRadius: BorderRadius.circular(20)),
-      child: url.isEmpty
-          ? letter()
-          : Image.network(url,
-              fit: BoxFit.contain,
-              cacheWidth: 240,
-              errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-                  letter()),
+      child: url.isEmpty ? letter() : _exactLogoImage(url, letter),
     );
   }
 }
@@ -4768,7 +4852,7 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
     final JavCatalogue cat = JavCatalogue.instance;
     // Exact old ST_LIST (703) + ST_LOGOS (513 exact, +indian merge) from indian-logos.js;
     // Indian platform logos merge in like the old app. Letter
-    // placeholder / favicon chain only when no exact logo is known.
+    // placeholder only when no exact collected logo is known.
     final String sKey =
         '$_q|${identityHashCode(cat.studioList)}|${cat.studioList.length}';
     if (_studiosKey != sKey || _studiosCache == null) {
@@ -4896,8 +4980,29 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
   }
 }
 
-/// Old stBox(): exact logo on its bg/ink, else favicon chain, else
-/// letter. Never a poster/photo as logo.
+/// Collected contrast/scale overrides (western-logo-poster-fix
+/// 2026-12-20 ST_LOGO_FIX) that the Flutter port dropped: white-part
+/// logos need a dark card, tiny wide logos need small padding.
+/// name -> card bg hex; pad set = small-padding names.
+const Map<String, String> _stLogoFixBg = <String, String>{
+  'TheArtemixxx': '#111111', 'TeenSexMania': '#111111',
+  'BangVan': '#111111', 'SexWithMuslims': '#111111',
+  'MomsTight': '#111111', 'StrapLez': '#F2F2EE',
+  'BrattySis': '#111111', 'LadyLyne': '#111111',
+  'Milflicious': '#111111', 'Strippers4K': '#111111',
+};
+const Set<String> _stLogoFixPad = <String>{
+  'SheSeducedMe', 'MilfAF', 'MyMilfz', 'MongerInAsia',
+  'GangbangCreampie', 'DatingMyStepson', 'DivineBitches',
+  'SexAndSubmission', 'RiggsFilms', 'SofieMarieXXX', 'MomDrips',
+  'HerLimit', 'BadDaddyPOV', 'BaddiesOnlyPOV', 'Swallowed',
+  'ATKGirlfriends', 'JapanHDV', 'MrLuckyPOV',
+};
+
+/// Old stBox(): exact collected logo on its bg/ink, else letter
+/// placeholder. Never a poster/photo/favicon as logo: the favicon
+/// chain seated generic/wrong marks for every studio without an
+/// exact logo (and for every SVG exact logo Image could not decode).
 class _StudioLogo extends StatelessWidget {
   const _StudioLogo({required this.name, required this.domain});
   final String name;
@@ -4915,7 +5020,7 @@ class _StudioLogo extends StatelessWidget {
     final JavCatalogue cat = JavCatalogue.instance;
     final Map<String, String>? logo = cat.studioLogos[name];
     final String indian = cat.indianLogos[name] ?? '';
-    String url = logo?['u'] ?? '';
+    final String url = logo?['u'] ?? '';
     Color bg = const Color(0xFFF2F2EE);
     if (logo != null) {
       final String b = logo['bg'] ?? 'transparent';
@@ -4925,64 +5030,29 @@ class _StudioLogo extends StatelessWidget {
               : const Color(0xFFF2F2EE))
           : (_hex(b) ?? bg);
     }
-    Widget inner;
-    final Uint8List? dataBytes =
-        url.startsWith('data:') ? _logoBytes(url) : null;
-    // Indian bytes decoded only in the branch that shows them: the
-    // eager decode ran for every studio card build, logo or not.
-    if (dataBytes != null) {
-      inner = Image.memory(dataBytes,
-          cacheWidth: 240,
-          fit: BoxFit.contain,
-          errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-              _letter());
-    } else if (url.isNotEmpty && !url.startsWith('data:')) {
-      inner = Image.network(url,
-          fit: BoxFit.contain,
-          cacheWidth: 240,
-          errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-              _favicon());
-    } else if (indian.isNotEmpty && _logoBytes(indian) != null) {
-      inner = Image.memory(_logoBytes(indian)!,
-          cacheWidth: 240,
-          fit: BoxFit.contain,
-          errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-              _favicon());
-    } else {
-      inner = _favicon();
-    }
+    final String? fixBg = _stLogoFixBg[name];
+    if (fixBg != null) bg = _hex(fixBg) ?? bg;
+    Widget letter() => Center(
+          child: Text(name.isEmpty ? '?' : name[0].toUpperCase(),
+              style: TextStyle(
+                  fontSize: 30,
+                  fontWeight: FontWeight.w900,
+                  color: _letterInk(bg))),
+        );
+    // Exact collected logo first (SVG included), then the exact
+    // collected Indian-platform logo, else letter placeholder.
+    final Widget inner = url.isNotEmpty
+        ? _exactLogoImage(url, letter)
+        : indian.isNotEmpty
+            ? _exactLogoImage(indian, letter)
+            : letter();
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(14),
+      padding: EdgeInsets.all(_stLogoFixPad.contains(name) ? 3 : 10),
       decoration: BoxDecoration(
           color: bg, borderRadius: BorderRadius.circular(20)),
       child: inner,
     );
-  }
-
-  Widget _letter() => Center(
-        child: Text(name.isEmpty ? '?' : name[0].toUpperCase(),
-            style: const TextStyle(
-                fontSize: 30,
-                fontWeight: FontWeight.w900,
-                color: Color(0xFF111111))),
-      );
-
-  Widget _favicon() {
-    if (domain.isEmpty) return _letter();
-    final String d = Uri.encodeComponent(domain.trim());
-    final List<String> chain = <String>[
-      'https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON'
-          '&url=https://$d&size=128',
-      'https://www.google.com/s2/favicons?sz=128&domain=$d',
-      'https://icons.duckduckgo.com/ip3/$d.ico',
-    ];
-    Widget img(int i) => Image.network(chain[i],
-        fit: BoxFit.contain,
-        cacheWidth: 160,
-        errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-            i + 1 < chain.length ? img(i + 1) : _letter());
-    return img(0);
   }
 }
 
@@ -8260,18 +8330,25 @@ class _IndianPlatformsState extends State<IndianPlatformsScreen>
                     '';
                 final Uint8List? bytes =
                     data.isEmpty ? null : _logoBytes(data);
-                final Widget logo = bytes == null
-                    ? CircleAvatar(
-                        child: Text(name.isEmpty ? '?' : name[0]))
-                    : Image.memory(bytes,
-                        cacheWidth: 192,
-                        height: 48,
-                        fit: BoxFit.contain,
-                        errorBuilder: (BuildContext c, Object e,
-                                StackTrace? s) =>
-                            CircleAvatar(
-                                child:
-                                    Text(name.isEmpty ? '?' : name[0])));
+                // Square logo box, contain + centre, name below
+                // (same platform-tile rule as Show Platforms).
+                final Widget logo = SizedBox(
+                    width: 64,
+                    height: 64,
+                    child: bytes == null
+                        ? CircleAvatar(
+                            child: Text(name.isEmpty ? '?' : name[0]))
+                        : Image.memory(bytes,
+                            cacheWidth: 192,
+                            width: double.infinity,
+                            height: double.infinity,
+                            fit: BoxFit.contain,
+                            alignment: Alignment.center,
+                            errorBuilder: (BuildContext c, Object e,
+                                    StackTrace? s) =>
+                                CircleAvatar(
+                                    child: Text(
+                                        name.isEmpty ? '?' : name[0]))));
                 return InkWell(
                   onTap: () => pushOnce(
                       context,

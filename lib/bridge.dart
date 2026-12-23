@@ -226,6 +226,35 @@ Future<String> netType() async {
   }
 }
 
+/// Native page fetch (MainActivity httpText, old AN.tubeText):
+/// WebView UA + CookieManager cookies (Verify clearance actually
+/// reaches the resolver), Referer, manual redirects, gzip.
+/// Returns {status, body, url, contentType} or null when the native
+/// side is unavailable / transport failed — callers fall back to
+/// Dart HttpClient, never to an empty page.
+Future<Map<dynamic, dynamic>?> nativeHttpText(String url,
+    {String referer = '',
+    String method = 'GET',
+    String body = '',
+    Map<String, String> headers = const <String, String>{},
+    int timeoutSec = 15}) async {
+  if (url.length > 8192 || !_isWebUrl(url)) return null;
+  try {
+    final r = await _ch.invokeMethod<Map<dynamic, dynamic>>('httpText', {
+      'url': url,
+      'referer': _cleanReferer(referer),
+      'method': method,
+      'body': body,
+      'headers': headers,
+      'timeoutSec': timeoutSec,
+    }).timeout(Duration(seconds: timeoutSec + 10));
+    if (r == null || r['status'] is! num) return null;
+    return r;
+  } catch (_) {
+    return null;
+  }
+}
+
 bool _isWebUrl(String url) {
   final Uri? uri = Uri.tryParse(url.trim());
   return uri != null &&
@@ -263,7 +292,17 @@ bool _isLandingEmbedUrl(String url) {
           r'dooood\.[a-z]+|myvidplay\.com|streamtape\.[a-z]+|voe\.[a-z]+|'
           r'earnvid\.[a-z]+|surrit\.[a-z]+|fc2stream\.tv|mostplayer\.com|'
           r'vidcloudz\.[a-z]+|mycloudz\.cc|savedvids\.com|vide0\.net|'
-          r'streamhihi\.com|maxstream\.org|zumivids\.com|javhdz\.today)$')
+          r'streamhihi\.com|maxstream\.org|zumivids\.com|javhdz\.today|'
+          r'supremejav\.com|evsishere\.xyz|playmogo\.com|ds2play\.[a-z]+|'
+          r'f4s[a-z0-9-]*\.[a-z]+|f4jav\.xyz|sexjavhd\.online|'
+          r'videplay\.us|streambeast\.upn\.one|javplayers\.com|'
+          r'dooplayer\.com|vsembed\.[a-z]+|findjav\.com|javside\.[a-z]+|'
+          r'emturbovid\.[a-z]+|emturbovip\.com|playmate\.to|mxdrop\.to|'
+          r'mixdroop\.[a-z]+|asianembed\.[a-z]+|streamsb\.[a-z]+|'
+          r'sbplay\.[a-z]+|goload\.[a-z]+|fembed\.[a-z]+|'
+          r'streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|'
+          r'megaplay\.buzz|rabbitstream\.net|dokicloud\.one|'
+          r'vidcloud\.[a-z]+|javclan\.com|javship\.tv)$')
       .hasMatch(uri.host.toLowerCase())) {
     return true;
   }

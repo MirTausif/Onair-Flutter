@@ -198,7 +198,17 @@ final RegExp _embedHostRe = RegExp(
     r'dooood\.[a-z]+|myvidplay\.com|streamtape\.[a-z]+|voe\.[a-z]+|'
     r'earnvid\.[a-z]+|surrit\.[a-z]+|fc2stream\.tv|mostplayer\.com|'
     r'vidcloudz\.[a-z]+|mycloudz\.cc|savedvids\.com|vide0\.net|'
-    r'streamhihi\.com|maxstream\.org|zumivids\.com|javhdz\.today)$');
+    r'streamhihi\.com|maxstream\.org|zumivids\.com|javhdz\.today|'
+    r'supremejav\.com|evsishere\.xyz|playmogo\.com|ds2play\.[a-z]+|'
+    r'f4s[a-z0-9-]*\.[a-z]+|f4jav\.xyz|sexjavhd\.online|'
+    r'videplay\.us|streambeast\.upn\.one|javplayers\.com|'
+    r'dooplayer\.com|vsembed\.[a-z]+|findjav\.com|javside\.[a-z]+|'
+    r'emturbovid\.[a-z]+|emturbovip\.com|playmate\.to|mxdrop\.to|'
+    r'mixdroop\.[a-z]+|asianembed\.[a-z]+|streamsb\.[a-z]+|'
+    r'sbplay\.[a-z]+|goload\.[a-z]+|fembed\.[a-z]+|'
+    r'streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|'
+    r'megaplay\.buzz|rabbitstream\.net|dokicloud\.one|'
+    r'vidcloud\.[a-z]+|javclan\.com|javship\.tv)$');
 
 /// Landing/embed HTML, not media: a known embed host (Vidara,
 /// LuluVid, FileMoon, VidHide, StreamWish, TurboVid, Vidmoly,
@@ -2757,6 +2767,33 @@ final RegExp _challengeRe = RegExp(
 /// site search pattern or the next source and says why.
 Future<FetchOutcome> fetchTextDetailed(String url,
     {String referer = '', int attempts = 2}) async {
+  // Native fetch first (old AN.tubeText): WebView cookies/UA pass
+  // Cloudflare/age gates Dart HttpClient cannot, and Verify in the
+  // browser finally feeds the resolver. Dart loop below is the
+  // fallback when native is absent or transport-fails; a native
+  // HTTP answer (even 403/challenge) is authoritative, no re-ask.
+  final native = await nativeHttpText(url, referer: referer, timeoutSec: 15);
+  if (native != null) {
+    final status = (native['status'] as num).toInt();
+    final text = '${native['body'] ?? ''}';
+    if (status == 404 || status == 410) {
+      return FetchOutcome(null, 'notFound', status);
+    }
+    if (status == 401 || status == 403) {
+      return FetchOutcome(null, 'blocked', status);
+    }
+    if (status >= 400 && status < 500) {
+      return FetchOutcome(null, 'http$status', status);
+    }
+    if (status >= 200 && status < 400) {
+      if (_challengeRe.hasMatch(
+          text.length > 20000 ? text.substring(0, 20000) : text)) {
+        return FetchOutcome(null, 'challenge', status);
+      }
+      if (text.isNotEmpty) return FetchOutcome(text, '', status);
+    }
+    // 5xx / empty 200: transient — fall through to the Dart retry.
+  }
   var last = const FetchOutcome(null, 'network', 0);
   final tries = attempts.clamp(1, 3);
   for (var attempt = 0; attempt < tries; attempt++) {
@@ -3160,7 +3197,7 @@ List<String> _embedHopCandidates(String html, String pageUrl) {
   final text = _unescapeEmbed(html);
   final out = <String>[];
   final seen = <String>{pageUrl};
-  void add(String raw) {
+  void add(String raw, {bool iframe = false}) {
     var u = raw.trim();
     if (u.startsWith('//')) u = 'https:$u';
     final base = Uri.tryParse(pageUrl);
@@ -3168,12 +3205,18 @@ List<String> _embedHopCandidates(String html, String pageUrl) {
     if (!u.startsWith('http') || !seen.add(u)) return;
     if (RegExp(
             r'google|doubleclick|googlesyndication|exoclick|popads|'
-            r'adserver|/ads?/|disqus|facebook|twitter|login|signin|register',
+            r'adserver|/ads?/|disqus|facebook|twitter|login|signin|register|'
+            r'captcha|recaptcha|histats|analytics|sharethis|addthis',
             caseSensitive: false)
         .hasMatch(u)) {
       return;
     }
-    if (!isLandingEmbedUrl(u)) return;
+    // An iframe src IS an embed by construction (anime megaplay/
+    // vidnest-style hosts match no known-host pattern); the known-
+    // host gate stays only for bare quoted URLs, where any link in
+    // the page would otherwise be fetched as a "server".
+    if (!iframe && !isLandingEmbedUrl(u)) return;
+    if (isDirectStreamUrl(u)) return;
     if (out.length < 3) out.add(u);
   }
 
@@ -3205,7 +3248,7 @@ List<String> _embedHopCandidates(String html, String pageUrl) {
           r'''<iframe[^>]+(?:src|data-src|data-lazy-src)\s*=\s*["']([^"'\s<>]+)["']''',
           caseSensitive: false)
       .allMatches(text)) {
-    add(m.group(1)!);
+    add(m.group(1)!, iframe: true);
   }
   for (final m in RegExp(r'''["'](https?://[^"'\s<>]+)["']''')
       .allMatches(text)) {
@@ -3223,6 +3266,35 @@ List<String> _embedHopCandidates(String html, String pageUrl) {
 /// per hop, 3 MB body.
 Future<({String html, String direct})> _fetchEmbedPage(
     String url, String referer) async {
+  // Native first (cookies/UA/referer like the old tubeTextFastRef):
+  // embed hosts gate on all three, Dart alone got 403/challenge.
+  final native =
+      await nativeHttpText(url, referer: referer, timeoutSec: 12);
+  if (native != null) {
+    final status = (native['status'] as num).toInt();
+    final body = '${native['body'] ?? ''}';
+    final finalUrl = '${native['url'] ?? url}';
+    final type = '${native['contentType'] ?? ''}'.toLowerCase();
+    if (status >= 200 && status < 400) {
+      if (isDirectStreamUrl(finalUrl) ||
+          type.startsWith('video/') ||
+          type.contains('mpegurl') ||
+          type.contains('mp2t') ||
+          body.trimLeft().startsWith('#EXTM3U')) {
+        return (html: '', direct: finalUrl);
+      }
+      if (body.isNotEmpty && !_challengeRe.hasMatch(body.length > 20000
+          ? body.substring(0, 20000)
+          : body)) {
+        return (html: body, direct: '');
+      }
+      // Challenge/empty native answer: Dart would only re-ask the
+      // same gate with a weaker fingerprint; report no page.
+      if (body.isNotEmpty) return (html: '', direct: '');
+    } else if (status >= 400 && status < 500) {
+      return (html: '', direct: '');
+    }
+  }
   var current = url;
   var ref = referer;
   for (var hop = 0; hop <= 5; hop++) {
@@ -3599,13 +3671,14 @@ List<StreamOption> extractOptions(String html, ShowSource s,
     if (routes.isNotEmpty) return out;
   }
 
-  for (final m in RegExp(r'''https?://[^\s"'<>\\]+\.(?:m3u8|mp4|mkv)(?:\?[^\s"'<>\\]*)?''',
+  for (final m in RegExp(
+          r'''(?:https?:)?//[^\s"'<>\\]+\.(?:m3u8|mp4|mkv|webm|mpd)(?:\?[^\s"'<>\\]*)?''',
           caseSensitive: false)
       .allMatches(text)) {
     add('${s.siteName} stream', m.group(0)!);
   }
   for (final m in RegExp(
-          r'''<iframe[^>]+src=["']([^"']+)["']''',
+          r'''<iframe[^>]+(?:src|data-src|data-lazy-src)=["']([^"']+)["']''',
           caseSensitive: false)
       .allMatches(text)) {
     add('${s.siteName} server', m.group(1)!);

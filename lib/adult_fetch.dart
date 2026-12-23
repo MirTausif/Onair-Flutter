@@ -24,7 +24,10 @@ import 'dart:typed_data' show BytesBuilder;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 
+import 'bridge.dart' show nativeHttpText;
 import 'i18n.dart' show tr;
+import 'show_fetch.dart'
+    show extractDirectStream, isDirectStreamUrl, isLandingEmbedUrl;
 
 /// Existing Onair Worker. Keys live in the Worker, never in the app.
 const String adultWorkerUrl = 'https://onair-ai.tausif01729.workers.dev';
@@ -133,7 +136,7 @@ class AdultServer {
   final int rank;
   // Referer the stream/embed host demands (javhdz.today needs the
   // JavHD/JavSeen title page); '' = use pageUrl.
-  final String referer;
+  String referer;
   // -1 unknown/checking, 0 proven dead (red), 1 unknown/slow (yellow),
   // 2 stream-proven playable (green). Green is ONLY set by probeStream().
   int status = -1;
@@ -1201,6 +1204,22 @@ Future<AdultFetchResult> adultGet(String url,
     {int timeoutSec = 12,
     String referer = '',
     Map<String, String> headers = const <String, String>{}}) async {
+  // Native fetch first (old AN.tubeText): WebView UA + CookieManager
+  // cookies. Dart-only fetching lost every Cloudflare/age-gated site
+  // (SupJav/MissAV/BestJavPorn/Fapello/HentaiHaven/TikPorn answer
+  // 403/challenge to a cookieless HTTP/1.1 client) and made the
+  // Verify browser useless — its clearance cookie was never read.
+  // A native HTTP answer is authoritative; transport failure or a
+  // 5xx falls through to the Dart client below.
+  final Map<dynamic, dynamic>? native = await nativeHttpText(url,
+      referer: referer, headers: headers, timeoutSec: timeoutSec);
+  if (native != null) {
+    final int status = (native['status'] as num).toInt();
+    final String body = '${native['body'] ?? ''}';
+    if (status < 500 && (body.isNotEmpty || status >= 400)) {
+      return AdultFetchResult(status, body, '${native['url'] ?? url}');
+    }
+  }
   // No badCertificateCallback: accepting every cert let any network
   // MITM read/alter adult browsing; a bad-cert site now fails closed
   // and surfaces Verify instead.
@@ -2175,7 +2194,7 @@ Future<List<JavItem>> genericAdultList(AdultSite site, String query,
 // ------------------------------------------------------- server resolving
 
 final RegExp _streamRe = RegExp(
-    r'''https?://[^\s"'<>\\]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?''',
+    r'''(?:https?:)?//[^\s"'<>\\]+?\.(?:m3u8|mp4|webm|mkv|mpd)(?:\?[^\s"'<>\\]*)?''',
     caseSensitive: false);
 final RegExp _embedRe = RegExp(
     r'''(?:iframe|embed)[^>]*(?:src|data-src)=["']([^"']+)["']''',
@@ -2276,7 +2295,8 @@ Future<List<AdultServer>> _resolveServersPage(
         uncensored: source.uncensored));
   }
   for (final RegExpMatch m in _streamRe.allMatches(html)) {
-    final String u = m.group(0) ?? '';
+    String u = m.group(0) ?? '';
+    if (u.startsWith('//')) u = 'https:$u';
     if (u.isEmpty) continue;
     final String low = u.toLowerCase();
     if (low.contains('preview') || low.contains('trailer')) continue;
@@ -2604,6 +2624,65 @@ void _siteServers(JavSource source, String html, Set<String> seen,
   }
 }
 
+/// Resolve one embed-only server to its actual file (old
+/// cgResolveLanding / javStreamIn, which the adult lane never
+/// ported): most JAV/western servers ARE embed pages, so playUrl
+/// handed landing HTML to the bridge gate (dropped = nothing
+/// plays) or to ExoPlayer (parse error). Fetch the embed page with
+/// the title page as Referer, extract the direct stream (packed
+/// JS / VOE / Streamtape included via show_fetch), hop one nested
+/// iframe if needed. On success streamUrl is set and referer
+/// becomes the embed origin (CDN referer check), except javhdz
+/// rows which keep the title-page Referer rule. Failure leaves the
+/// server embed-only/yellow — never a guessed stream.
+Future<void> _resolveEmbedServer(AdultServer server) async {
+  if (server.streamUrl.isNotEmpty || server.embedUrl.isEmpty) return;
+  final String embed = server.embedUrl;
+  if (isDirectStreamUrl(embed)) {
+    server.streamUrl = embed;
+    return;
+  }
+  final String ref =
+      server.referer.isNotEmpty ? server.referer : server.pageUrl;
+  final Set<String> seen = <String>{embed};
+  Future<String?> fromPage(String pageUrl, String pageRef, int depth) async {
+    final AdultFetchResult r =
+        await adultGet(pageUrl, timeoutSec: 12, referer: pageRef);
+    if (!r.ok) return null;
+    // Redirect landed on the file itself.
+    if (isDirectStreamUrl(r.url)) return r.url;
+    final String? direct = extractDirectStream(r.body, r.url);
+    if (direct != null && !isLandingEmbedUrl(direct)) return direct;
+    if (depth >= 1) return null;
+    // One nested iframe hop (embed-in-embed players).
+    for (final RegExpMatch m in RegExp(
+            r'''<iframe[^>]+(?:src|data-src|data-lazy-src)\s*=\s*["']([^"'\s<>]+)["']''',
+            caseSensitive: false)
+        .allMatches(r.body.replaceAll(r'\/', '/'))) {
+      String hop = (m.group(1) ?? '').trim();
+      if (hop.startsWith('//')) hop = 'https:$hop';
+      if (hop.startsWith('/')) hop = _abs(r.url, hop);
+      if (!hop.startsWith('http') || !seen.add(hop)) continue;
+      if (RegExp(r'google|doubleclick|exoclick|popads|captcha|disqus',
+              caseSensitive: false)
+          .hasMatch(hop)) {
+        continue;
+      }
+      final String? got = await fromPage(hop, r.url, depth + 1);
+      if (got != null) return got;
+    }
+    return null;
+  }
+
+  final String? direct = await fromPage(embed, ref, 0);
+  if (direct == null) return;
+  server.streamUrl = direct;
+  if (!_hostOf(embed).contains('javhdz')) {
+    final String origin = Uri.tryParse(embed)?.origin ?? '';
+    if (origin.isNotEmpty) server.referer = '$origin/';
+  }
+}
+
 /// Probe a stream URL. Green (2) ONLY when the stream itself answers:
 /// HEAD or Range GET with 200/206 and a video/playlist content type, an
 /// #EXTM3U body, or an mp4 ftyp box. 404/410 = red (0). Anything else
@@ -2622,6 +2701,7 @@ Future<int> probeStream(AdultServer server) async {
         await client.getUrl(Uri.parse(url)).timeout(
               const Duration(seconds: 8),
             );
+    req.headers.set(HttpHeaders.acceptHeader, '*/*');
     req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-2047');
     req.headers.set(HttpHeaders.refererHeader,
         server.referer.isNotEmpty ? server.referer : server.pageUrl);
@@ -2712,6 +2792,10 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
       probeSlots--;
     }
     try {
+      // Embed-only row: resolve to the actual file first, then
+      // probe that file — green must mean the stream plays, and
+      // the play queue must never carry landing HTML.
+      await _resolveEmbedServer(s);
       await probeStream(s);
       if (onServer != null) onServer(s);
     } finally {
@@ -3298,29 +3382,53 @@ Future<AdultServer?> _javtifulStream(JavItem item) async {
           '';
   if (videoId.isEmpty || ticket.isEmpty) return null;
   for (int attempt = 0; attempt < 2; attempt++) {
-    final HttpClient client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10)
-      ..userAgent = _ua;
     try {
-      final HttpClientRequest req = await client.postUrl(
-          Uri.parse('https://javtiful.com/video/$videoId/playback'));
-      // Ticket + referer must not follow a cross-host redirect.
-      req.followRedirects = false;
-      req.headers.contentType =
-          ContentType('application', 'x-www-form-urlencoded');
-      req.headers.set(HttpHeaders.refererHeader, item.url);
-      req.add(utf8.encode('ticket=${Uri.encodeComponent(ticket)}'));
-      final HttpClientResponse res =
-          await req.close().timeout(const Duration(seconds: 10));
-      final List<int> raw = <int>[];
-      await for (final List<int> chunk
-          in res.timeout(const Duration(seconds: 10))) {
-        raw.addAll(chunk);
-        if (raw.length > 1024 * 1024) break;
+      // Native POST first: ticket is bound to the page session
+      // cookie/UA that adultGet (native) just used; a cookieless
+      // Dart POST was answered 403/409-forever.
+      int statusCode = 0;
+      String body = '';
+      final Map<dynamic, dynamic>? native = await nativeHttpText(
+          'https://javtiful.com/video/$videoId/playback',
+          referer: item.url,
+          method: 'POST',
+          body: 'ticket=${Uri.encodeComponent(ticket)}',
+          headers: const <String, String>{
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          timeoutSec: 10);
+      if (native != null) {
+        statusCode = (native['status'] as num).toInt();
+        body = '${native['body'] ?? ''}';
+      } else {
+        final HttpClient client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 10)
+          ..userAgent = _ua;
+        try {
+          final HttpClientRequest req = await client.postUrl(
+              Uri.parse('https://javtiful.com/video/$videoId/playback'));
+          req.followRedirects = false;
+          req.headers.contentType =
+              ContentType('application', 'x-www-form-urlencoded');
+          req.headers.set(HttpHeaders.refererHeader, item.url);
+          req.add(utf8.encode('ticket=${Uri.encodeComponent(ticket)}'));
+          final HttpClientResponse res =
+              await req.close().timeout(const Duration(seconds: 10));
+          statusCode = res.statusCode;
+          final List<int> raw = <int>[];
+          await for (final List<int> chunk
+              in res.timeout(const Duration(seconds: 10))) {
+            raw.addAll(chunk);
+            if (raw.length > 1024 * 1024) break;
+          }
+          body = utf8.decode(raw, allowMalformed: true);
+        } finally {
+          client.close(force: true);
+        }
       }
-      final String body = utf8.decode(raw, allowMalformed: true);
       final dynamic j = jsonDecode(body);
-      if (res.statusCode == 409 && j is Map && j['renewTicket'] != null) {
+      if (statusCode == 409 && j is Map && j['renewTicket'] != null) {
         ticket = '${j['renewTicket']}';
         continue;
       }
@@ -3360,8 +3468,6 @@ Future<AdultServer?> _javtifulStream(JavItem item) async {
     } catch (e) {
       debugPrint('javtiful playback failed: $e');
       return null;
-    } finally {
-      client.close(force: true);
     }
   }
   return null;

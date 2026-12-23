@@ -11,6 +11,10 @@ dependencies:
     sdk: flutter
   flutter_localizations:
     sdk: flutter
+  # Exact collected studio logos include 52 SVG files (western 48,
+  # JAV 4); Image.network/memory cannot decode SVG, so those exact
+  # logos fell back to favicons/letters and looked like wrong logos.
+  flutter_svg: ^2.0.17
 
 flutter:
   uses-material-design: true

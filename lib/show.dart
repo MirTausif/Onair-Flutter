@@ -10,6 +10,7 @@ import 'ai.dart';
 import 'cast.dart';
 import 'drama_rush.dart' show DramaRushSection;
 import 'bridge.dart';
+import 'mini_player.dart';
 import 'show_fetch.dart';
 import 'theme.dart';
 import 'i18n.dart' show tr;
@@ -639,7 +640,10 @@ class _ShowScreenState extends State<ShowScreen> {
     if (data.startsWith('data:') && comma > 0) {
       try {
         return Image.memory(base64Decode(data.substring(comma + 1)),
+            width: double.infinity,
+            height: double.infinity,
             fit: BoxFit.contain,
+            alignment: Alignment.center,
             cacheWidth: 240,
             errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
                 Text(name[0].toUpperCase(),
@@ -652,15 +656,18 @@ class _ShowScreenState extends State<ShowScreen> {
   }
 
   Widget _platformChip(String name) => SizedBox(
-        width: 84,
+        width: 80,
         child: GestureDetector(
           onTap: () => _openPlatform(name),
           child: Column(children: [
+            // SQUARE logo box (user 21:42): the old 84x64 rectangle
+            // left the square 144px logos floating in a wide box.
+            // AspectRatio 1 + contain + centre = no crop/stretch.
             Glass(
               radius: 18,
               padding: const EdgeInsets.all(6),
-              child: SizedBox(
-                height: 52,
+              child: AspectRatio(
+                aspectRatio: 1,
                 child: Center(child: _platformLogo(name)),
               ),
             ),
@@ -695,7 +702,7 @@ class _ShowScreenState extends State<ShowScreen> {
             crossAxisCount: 3,
             mainAxisSpacing: 14,
             crossAxisSpacing: 14,
-            childAspectRatio: 0.92,
+            childAspectRatio: 0.85,
           ),
           itemCount: names.length,
           itemBuilder: (_, i) => Align(child: _platformChip(names[i])),
@@ -1088,10 +1095,11 @@ class _ShowScreenState extends State<ShowScreen> {
                 return Column(children: [
                   for (int row = 0; row < 2; row++)
                     MarqueeRow(
-                      height: 88,
+                      // Square 80px box + name below needs ~104.
+                      height: 104,
                       direction: row == 0 ? -1 : 1,
                       speed: row == 0 ? 22 : 24,
-                      itemWidth: 92,
+                      itemWidth: 88,
                       padding: EdgeInsets.zero,
                       itemCount:
                           row == 0 ? half : names.length - half,
@@ -1686,6 +1694,10 @@ class _ShowDetailState extends State<ShowDetail> {
   List<StreamOption> options = [];
   bool resolving = false;
   int _resolveGen = 0;
+  // In-flight resolve, so the mini-player loader can await the
+  // same fetch instead of starting a second one (which bumped the
+  // generation and threw away the first fetch's servers).
+  Future<void>? _resolveFuture;
   int episode = 1;
   String poster = '';
   String overview = '';
@@ -2066,7 +2078,9 @@ class _ShowDetailState extends State<ShowDetail> {
     _preResolve = jobs.isEmpty ? null : Future.wait(jobs).then((_) {});
   }
 
-  Future<void> _resolve() async {
+  Future<void> _resolve() => _resolveFuture = _resolveInner();
+
+  Future<void> _resolveInner() async {
     final s = selected;
     if (s == null) return;
     // Generation guard: switching episode/source mid-fetch must not let
@@ -2198,29 +2212,28 @@ class _ShowDetailState extends State<ShowDetail> {
     return _epTotalCache = best;
   }
 
+  /// Server-row tap: downloads queue as before; a stream opens
+  /// the mini-player/watch page with that server first, never
+  /// fullscreen direct (old watch page).
   Future<void> _playOption(StreamOption o) async {
     final s = selected;
     if (s == null || _playing) return;
+    if (!o.isDownload) {
+      _openMini(first: o);
+      return;
+    }
     _playing = true;
     try {
-      await _playOptionInner(o, s);
-    } finally {
-      _playing = false;
-    }
-  }
-
-  Future<void> _playOptionInner(StreamOption o, ShowSource s) async {
-    await saveContinue(ContinueEntry(
-        title: widget.item.title,
-        year: widget.item.year,
-        type: widget.item.type,
-        poster: poster,
-        site: s.site,
-        pageUrl: s.pageUrl,
-        episode: episode,
-        season: widget.item.season,
-        updated: DateTime.now().millisecondsSinceEpoch));
-    if (o.isDownload) {
+      await saveContinue(ContinueEntry(
+          title: widget.item.title,
+          year: widget.item.year,
+          type: widget.item.type,
+          poster: poster,
+          site: s.site,
+          pageUrl: s.pageUrl,
+          episode: episode,
+          season: widget.item.season,
+          updated: DateTime.now().millisecondsSinceEpoch));
       await addDownload(DownloadEntry(
           title: widget.item.title,
           label: o.label,
@@ -2237,8 +2250,120 @@ class _ShowDetailState extends State<ShowDetail> {
               content: Text(tr('Saved to Downloads — start it from Downloads.')),
               behavior: SnackBarBehavior.floating));
       }
-      return;
+    } finally {
+      _playing = false;
     }
+  }
+
+  /// Play Now: always opens the mini-player/watch page at once,
+  /// even while the background resolve is still running — the
+  /// page shows its loading state and starts when a server is
+  /// ready. The detail button is never disabled on "Finding…"
+  /// (Avengers screenshot: a slow resolve stranded it grey).
+  void _playNow() => _openMini();
+
+  void _openMini({StreamOption? first}) {
+    if (_playing) return;
+    _playing = true;
+    // pushOnce drops a double-tap; the guard clears when the
+    // watch page pops so back-then-Play works again.
+    pushOnce(
+        context,
+        MaterialPageRoute<void>(
+            builder: (_) => MiniWatchScreen(
+                  title: widget.item.title,
+                  poster: poster.isNotEmpty ? poster : widget.item.poster,
+                  about: overview,
+                  meta: <String>[
+                    tr(widget.item.type == 'movie' ? 'Movie' : 'Series'),
+                    if (widget.item.year.isNotEmpty) widget.item.year,
+                    if (widget.item.season > 0)
+                      tr('Season {n}')
+                          .replaceAll('{n}', '${widget.item.season}'),
+                    if (widget.item.type != 'movie')
+                      tr('Ep {n}').replaceAll('{n}', '$episode'),
+                    if (sources.isNotEmpty)
+                      '${sources.map((x) => x.site).toSet().length} ${tr('websites')}',
+                  ].join(' · '),
+                  loadVariants: () =>
+                      _miniVariants(first: first, firstSource: selected),
+                ))).whenComplete(() => _playing = false);
+  }
+
+  /// Background resolve for the watch page: catalogue sources are
+  /// already on the detail, so this only waits for the in-flight
+  /// stream resolve (bounded) and builds the ready queue. It runs
+  /// behind the mini player's loading state, never in front of
+  /// the Play Now button.
+  Future<List<MiniVariant>> _miniVariants(
+      {StreamOption? first, ShowSource? firstSource}) async {
+    // Detail opened before the catalogue finished loading: wait
+    // for its sources instead of declaring no stream.
+    for (var i = 0; i < 40 && sources.isEmpty && mounted; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+    if (resolving) {
+      // Await the same fetch; on timeout fall through with the
+      // catalogue spec rows, which _readyVariants landing-resolves.
+      await _resolveFuture
+          ?.timeout(const Duration(seconds: 25), onTimeout: () {});
+    } else if (options.isEmpty && selected != null) {
+      await _resolve()
+          .timeout(const Duration(seconds: 25), onTimeout: () {});
+    }
+    if (!mounted) return const <MiniVariant>[];
+    final s = selected;
+    if (s == null) return const <MiniVariant>[];
+    final stream = options.where((o) => !o.isDownload).toList();
+    final chosen = first != null && !first.isDownload
+        ? first
+        : (stream.isNotEmpty ? stream.first : null);
+    if (chosen == null) return const <MiniVariant>[];
+    await saveContinue(ContinueEntry(
+        title: widget.item.title,
+        year: widget.item.year,
+        type: widget.item.type,
+        poster: poster,
+        site: s.site,
+        pageUrl: s.pageUrl,
+        episode: episode,
+        season: widget.item.season,
+        updated: DateTime.now().millisecondsSinceEpoch));
+    var ready = await _readyVariants(chosen, first != null ? (firstSource ?? s) : s,
+        optionsSource: s);
+    if (ready.isEmpty && mounted) {
+      // No server resolved to a file: re-resolve once, which
+      // auto-nexts to the next working source, then rebuild.
+      await _resolve()
+          .timeout(const Duration(seconds: 25), onTimeout: () {});
+      final s2 = selected;
+      final stream2 = options.where((o) => !o.isDownload).toList();
+      if (s2 != null && stream2.isNotEmpty) {
+        ready = await _readyVariants(stream2.first, s2);
+      }
+    }
+    return <MiniVariant>[
+      for (final v in ready)
+        MiniVariant(
+          url: v.$2.url,
+          label: v.$2.label,
+          siteName: v.$1.siteName,
+          audio: showAudioLabel(v.$1, v.$2),
+          quality: v.$2.quality,
+          // Per-server referer: a resolved embed's CDN checks its
+          // own embed origin, and auto-next must not carry the
+          // previous server's page URL to a different host.
+          referer:
+              v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl,
+        ),
+    ];
+  }
+
+  /// The ready cross-source queue for [o] on [s] (landing embeds
+  /// resolved to files, downloads and duplicates dropped).
+  Future<List<(ShowSource, StreamOption)>> _readyVariants(
+      StreamOption o, ShowSource s,
+      {ShowSource? optionsSource}) async {
     // Cross-source queue (old watch page): chosen server first,
     // then the selected site's other servers, then every other
     // catalogue website's resolved servers in priority order.
@@ -2250,7 +2375,7 @@ class _ShowDetailState extends State<ShowDetail> {
     final pre = _preResolve;
     if (pre != null) {
       await pre.timeout(const Duration(seconds: 2), onTimeout: () {});
-      if (!mounted) return;
+      if (!mounted) return const <(ShowSource, StreamOption)>[];
     }
     final variants = <(ShowSource, StreamOption)>[];
     final seenUrl = <String>{};
@@ -2261,11 +2386,13 @@ class _ShowDetailState extends State<ShowDetail> {
     }
 
     addVariant(s, o);
+    // options belong to the currently selected source, which an
+    // auto-next may have changed since the tapped server's row.
     for (final x in options) {
-      addVariant(s, x);
+      addVariant(optionsSource ?? s, x);
     }
     for (final src in sources) {
-      if (identical(src, s)) continue;
+      if (identical(src, s) || identical(src, optionsSource)) continue;
       for (final x in _optsCache[_optKey(src)] ?? const <StreamOption>[]) {
         addVariant(src, x);
       }
@@ -2287,7 +2414,6 @@ class _ShowDetailState extends State<ShowDetail> {
         else
           Future<List<StreamOption>>.value([v.$2]),
     ]);
-    if (!mounted) return;
     final ready = <(ShowSource, StreamOption)>[];
     final readyUrls = <String>{};
     for (var i = 0; i < variants.length; i++) {
@@ -2295,65 +2421,7 @@ class _ShowDetailState extends State<ShowDetail> {
         if (readyUrls.add(x.url)) ready.add((variants[i].$1, x));
       }
     }
-    if (ready.isEmpty) {
-      // No server resolved to a file: no player, no error dialog —
-      // re-resolve, which auto-nexts to the next working source.
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(
-            content: Text(tr('This server did not work, looking at another source.')),
-            behavior: SnackBarBehavior.floating));
-      await _resolve();
-      return;
-    }
-    String cleanMeta(String v) => v.replaceAll('|', '/');
-    // Per-server referers: a resolved embed's CDN checks its own
-    // embed origin, and auto-next must not carry the previous
-    // server's page URL to a different host.
-    await play(
-        [for (final v in ready) v.$2.url],
-        [
-          for (final v in ready)
-            '${widget.item.title} · ${v.$1.siteName} · ${v.$2.label}'
-        ],
-        0,
-        referer: ready.first.$2.referer.isNotEmpty
-            ? ready.first.$2.referer
-            : ready.first.$1.pageUrl,
-        referers: [
-          for (final v in ready)
-            v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl
-        ],
-        metas: [
-          for (final v in ready)
-            '${cleanMeta(v.$1.siteName)}|'
-                '${cleanMeta(showAudioLabel(v.$1, v.$2))}|'
-                '${v.$2.quality}|'
-                '${cleanMeta(v.$2.label)}'
-        ]);
-  }
-
-  Future<void> _playNow() async {
-    if (_playing) return;
-    // A resolve is already in flight: starting a second one bumped
-    // the generation and threw away the first fetch's servers.
-    if (options.isEmpty && !resolving) await _resolve();
-    if (!mounted) return;
-    final stream = options.where((o) => !o.isDownload).toList();
-    if (stream.isNotEmpty) {
-      await _playOption(stream.first);
-    } else if (options.isNotEmpty) {
-      await _playOption(options.first);
-    } else if (selected != null) {
-      // Play Now is native-player only: no stream means no player
-      // and no website either. The website lives in Where to watch
-      // below; Source switching stays in-app.
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(
-            content: Text(tr('No direct stream found. Change the source, or open the website from Where to watch below.')),
-            behavior: SnackBarBehavior.floating));
-    }
+    return ready;
   }
 
   Future<void> _pickSource() async {
@@ -2706,17 +2774,22 @@ class _ShowDetailState extends State<ShowDetail> {
                     : tr('No storyline available yet.')),
                 const SizedBox(height: 20),
                 // Old Play Now pill under Storyline, before Where.
+                // Always visible and tappable: catalogue sources are
+                // ready immediately, and the stream resolve runs in
+                // the background — it must never disable this button
+                // or strand it on a grey "Finding…" pill. A tap
+                // while resolving opens the mini-player page, which
+                // shows the loading state until a server is ready.
                 SizedBox(
                   width: double.infinity,
                   height: 50,
                   child: FilledButton.icon(
-                    onPressed: resolving ? null : _playNow,
+                    onPressed: _playNow,
                     style: FilledButton.styleFrom(
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(999))),
                     icon: const Icon(Icons.play_arrow),
-                    label:
-                        Text(resolving ? tr('Finding…') : tr('Play Now')),
+                    label: Text(tr('Play Now')),
                   ),
                 ),
                 const SizedBox(height: 22),

@@ -399,6 +399,7 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(null)
                     }
+                    "httpText" -> httpText(call, result)
                     else -> result.notImplemented()
                 }
             }
@@ -470,6 +471,181 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * Native page fetch (old build-91 AN.tubeText / AN.httpText).
+     * Dart HttpClient alone broke most sources: no cookies (the
+     * Verify browser's Cloudflare clearance lives in WebView
+     * CookieManager and was never read), HTTP/1.1-only TLS
+     * fingerprint, no age-gate/session cookie jar. This fetch uses
+     * the WebView default UA (clearance cookies are UA-bound),
+     * reads + stores CookieManager cookies per URL, sends the page
+     * Referer, follows redirects manually (Referer kept https ->
+     * https cross-host like a browser, dropped on downgrade;
+     * Authorization/Cookie headers never cross hosts), gunzips,
+     * caps the body at 6 MB. Args: url, referer, method, body,
+     * headers (map), timeoutSec. Reply: {status, body, url,
+     * contentType} or null on transport failure (Dart falls back).
+     */
+    private fun httpText(call: io.flutter.plugin.common.MethodCall,
+                         result: MethodChannel.Result) {
+        val startUrl = (call.argument<String>("url") ?: "").trim().take(8192)
+        if (!startUrl.startsWith("http://", true) &&
+            !startUrl.startsWith("https://", true)) {
+            result.success(null); return
+        }
+        val referer0 = (call.argument<String>("referer") ?: "").take(4096)
+        val method = (call.argument<String>("method") ?: "GET").uppercase()
+            .let { if (it == "POST") "POST" else "GET" }
+        val reqBody = (call.argument<String>("body") ?: "").take(262144)
+        val timeoutMs = ((call.argument<Number>("timeoutSec")?.toInt() ?: 15)
+            .coerceIn(3, 45)) * 1000
+        @Suppress("UNCHECKED_CAST", "DEPRECATION")
+        val extraHeaders = (call.argument<Map<String, String>>("headers")
+            ?: emptyMap()).entries.take(16)
+        fun reply(value: Any?) {
+            try { result.success(value) } catch (e: Exception) { }
+        }
+        Thread {
+            var out: Map<String, Any?>? = null
+            try {
+                val ua = try {
+                    android.webkit.WebSettings.getDefaultUserAgent(this)
+                } catch (e: Exception) { "" }.ifBlank {
+                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+                }
+                val cm = try { android.webkit.CookieManager.getInstance() }
+                    catch (e: Exception) { null }
+                var current = java.net.URL(startUrl)
+                var referer = referer0
+                var sendBody = if (method == "POST") reqBody else ""
+                var headers = extraHeaders
+                var hops = 0
+                while (true) {
+                    val conn = current.openConnection()
+                        as java.net.HttpURLConnection
+                    conn.connectTimeout = timeoutMs
+                    conn.readTimeout = timeoutMs
+                    conn.instanceFollowRedirects = false
+                    conn.requestMethod = if (sendBody.isNotEmpty()) "POST" else "GET"
+                    conn.setRequestProperty("User-Agent", ua)
+                    conn.setRequestProperty("Accept",
+                        "text/html,application/xhtml+xml,application/json,*/*")
+                    conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                    conn.setRequestProperty("Accept-Encoding", "gzip")
+                    conn.setRequestProperty("Upgrade-Insecure-Requests", "1")
+                    if (referer.startsWith("http", true) &&
+                        !(referer.startsWith("https://", true) &&
+                            current.protocol == "http")) {
+                        conn.setRequestProperty("Referer", referer)
+                    }
+                    for ((k, v) in headers) {
+                        val name = k.trim()
+                        if (name.isEmpty() || name.length > 64 ||
+                            v.length > 4096 ||
+                            name.any { it == ':' || it == '\r' || it == '\n' } ||
+                            v.any { it == '\r' || it == '\n' }) continue
+                        if (name.equals("host", true) ||
+                            name.equals("content-length", true) ||
+                            name.equals("connection", true)) continue
+                        conn.setRequestProperty(name, v)
+                    }
+                    // WebView cookies for exactly this URL (Verify
+                    // clearance, age gates, sessions). An explicit
+                    // Cookie header from Dart wins over the jar.
+                    if (headers.none { it.key.equals("cookie", true) }) {
+                        try {
+                            cm?.getCookie(current.toString())
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { conn.setRequestProperty("Cookie", it) }
+                        } catch (e: Exception) { }
+                    }
+                    if (sendBody.isNotEmpty()) {
+                        conn.doOutput = true
+                        if (headers.none {
+                                it.key.equals("content-type", true) }) {
+                            conn.setRequestProperty("Content-Type",
+                                "application/x-www-form-urlencoded")
+                        }
+                        conn.outputStream.use {
+                            it.write(sendBody.toByteArray(Charsets.UTF_8))
+                        }
+                    }
+                    val status = conn.responseCode
+                    // Store Set-Cookie back into the WebView jar so
+                    // the next fetch / Verify browser share session.
+                    try {
+                        conn.headerFields.entries
+                            .filter { it.key?.equals("Set-Cookie", true) == true }
+                            .forEach { entry ->
+                                entry.value.forEach { sc ->
+                                    cm?.setCookie(current.toString(), sc)
+                                }
+                            }
+                        cm?.flush()
+                    } catch (e: Exception) { }
+                    val location = conn.getHeaderField("Location")
+                    if (status in 301..308 && status != 304 &&
+                        !location.isNullOrBlank() && hops < 6) {
+                        val next = java.net.URL(current, location)
+                        if (next.protocol != "http" && next.protocol != "https") {
+                            conn.disconnect(); break
+                        }
+                        try { conn.inputStream?.close() } catch (e: Exception) { }
+                        conn.disconnect()
+                        if (next.host != current.host ||
+                            (current.protocol == "https" &&
+                                next.protocol == "http")) {
+                            headers = headers.filter {
+                                !it.key.equals("authorization", true) &&
+                                    !it.key.equals("cookie", true)
+                            }
+                        }
+                        // Browser rule: referer for the redirect hop
+                        // is the page that redirected (https only).
+                        referer = if (current.protocol == "https" &&
+                            next.protocol == "http") "" else current.toString()
+                        if (status != 307 && status != 308) sendBody = ""
+                        current = next
+                        hops++
+                        continue
+                    }
+                    val raw = try {
+                        if (status >= 400) conn.errorStream else conn.inputStream
+                    } catch (e: Exception) { null }
+                    var body = ""
+                    if (raw != null) {
+                        val gz = (conn.contentEncoding ?: "")
+                            .contains("gzip", true)
+                        val stream = if (gz) java.util.zip.GZIPInputStream(raw)
+                            else raw
+                        val buf = java.io.ByteArrayOutputStream()
+                        val chunk = ByteArray(64 * 1024)
+                        stream.use { s ->
+                            while (buf.size() < 6 * 1024 * 1024) {
+                                val n = s.read(chunk)
+                                if (n < 0) break
+                                buf.write(chunk, 0,
+                                    minOf(n, 6 * 1024 * 1024 - buf.size()))
+                            }
+                        }
+                        body = String(buf.toByteArray(), Charsets.UTF_8)
+                    }
+                    out = mapOf(
+                        "status" to status,
+                        "body" to body,
+                        "url" to current.toString(),
+                        "contentType" to (conn.contentType ?: ""))
+                    conn.disconnect()
+                    break
+                }
+            } catch (e: Exception) {
+                out = null
+            }
+            runOnUiThread { reply(out) }
+        }.start()
     }
 
     private fun netType(): String {
@@ -603,7 +779,11 @@ class InlineVideoView(
             texture.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 player?.videoSize?.let { applyCrop(it) }
             }
-            p.setMediaItem(MediaItem.fromUri(url))
+            p.setMediaItem(MediaItem.Builder().setUri(url)
+                .apply {
+                    ScopedHttpDataSourceFactory.mediaMimeType(url)
+                        ?.let { setMimeType(it) }
+                }.build())
             p.prepare()
             p.playWhenReady = true // muted autoplay, like Javtiful/RedGIFs
           } catch (e: Exception) {

@@ -8,11 +8,16 @@ import 'i18n.dart' show tr;
 
 /// YouTube without any API key in the app.
 ///
-/// Data: Onair Worker first (Invidious-shaped JSON), then public Invidious
-/// instances in turn. Playback extracts a direct muxed stream (Worker
-/// `/yt/stream`, else Invidious `formatStreams`) into the native player:
-/// no ads, no web player bar. Browsing the watch page is only the last
-/// fallback when every extractor fails.
+/// Data: Onair Worker first (Invidious-shaped JSON), then public
+/// Invidious + Piped instances racing (Piped replies are mapped to
+/// the Invidious shape). Playback: on-device InnerTube first (see
+/// _innerTubeStreams), then Piped / Worker / Invidious racing; the
+/// winner's muxed-or-HLS stream goes into the native player: no
+/// ads, no web player bar. Browsing the watch page is only the
+/// last fallback when every extractor fails. 2026-12-23 live
+/// check: Worker /yt/* 502, all six Invidious instances below
+/// 403/dead, pipedapi.ducks.party alive — a single-family
+/// extractor is exactly how YouTube broke everywhere at once.
 ///
 /// Worker contract (Invidious /api/v1 shape):
 ///   GET /yt/trending?region=BD   -> [video, ...]
@@ -35,6 +40,18 @@ const _instances = [
   'https://yt.artemislena.eu',
   'https://invidious.flokinet.to',
 ];
+/// Piped API instances (different extractor family + proxied
+/// streams, so they survive Invidious-wide outages and their URLs
+/// are not bound to the extracting IP). Dead ones just lose the
+/// race; order is verified-alive first (2026-12-23).
+const _pipedInstances = [
+  'https://pipedapi.ducks.party',
+  'https://pipedapi.kavin.rocks',
+  'https://api.piped.yt',
+  'https://pipedapi.adminforge.de',
+  'https://pipedapi.reallyaweso.me',
+  'https://pipedapi.leptons.xyz',
+];
 
 Future<dynamic> _getJson(String url,
     {Duration limit = const Duration(seconds: 14)}) async {
@@ -42,7 +59,10 @@ Future<dynamic> _getJson(String url,
   try {
     final req = await client.getUrl(Uri.parse(url)).timeout(limit);
     req.headers.set('accept', 'application/json');
-    req.headers.set('user-agent', 'Onair/1.0 (Android)');
+    // A bare app UA is bot-flagged by instances/Worker edge rules;
+    // browser UA like every other fetch lane.
+    req.headers.set('user-agent',
+        'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36');
     final res = await req.close().timeout(limit);
     // Status first: reading a slow-drip error body to the end
     // before admitting failure stalled the fallback race.
@@ -132,11 +152,184 @@ Future<dynamic> _yt(String path,
     return _firstOk(
       [
         for (final i in _instances)
-          _getJson('$i/api/v1$path', limit: const Duration(seconds: 10))
+          _getJson('$i/api/v1$path', limit: const Duration(seconds: 10)),
+        // Piped family races alongside: when every Invidious
+        // instance is down (2026-12-23) this is the only data
+        // route left, mapped to the same shape the UI reads.
+        _pipedData(path),
       ],
       accept: (v) => _ytShapeOk(v, wantList, allowEmpty),
     );
   }
+}
+
+/// One Piped item (stream/channel/playlist) -> Invidious shape.
+Map<String, dynamic> _pipedItem(Map v) {
+  final url = _s(v['url']);
+  final channelId = RegExp(r'/channel/([A-Za-z0-9_-]+)').firstMatch(url)?[1] ??
+      RegExp(r'/channel/([A-Za-z0-9_-]+)')
+          .firstMatch(_s(v['uploaderUrl']))?[1] ??
+      '';
+  if (v['type'] == 'channel') {
+    return {
+      'type': 'channel',
+      'author': _s(v['name']),
+      'authorId': channelId,
+      'authorThumbnails': [
+        {'url': _s(v['thumbnail'])}
+      ],
+      'subCount': _n(v['subscribers']),
+      'description': _s(v['description']),
+    };
+  }
+  final videoId =
+      RegExp(r'[?&]v=([A-Za-z0-9_-]{11})').firstMatch(url)?[1] ?? '';
+  final dur = _n(v['duration']);
+  return {
+    'type': 'video',
+    'videoId': videoId,
+    'title': _s(v['title']),
+    'author': _s(v['uploaderName']),
+    'authorId': channelId,
+    'lengthSeconds': dur > 0 ? dur : 0,
+    // Piped marks live streams with duration -1.
+    'liveNow': dur < 0,
+    'viewCount': _n(v['views']),
+    'published': _n(v['uploaded']) ~/ 1000,
+    'publishedText': _s(v['uploadedDate']),
+    'videoThumbnails': [
+      {'url': _s(v['thumbnail'])}
+    ],
+    'authorThumbnails': [
+      {'url': _s(v['uploaderAvatar'])}
+    ],
+  };
+}
+
+List<Map<String, dynamic>> _pipedItems(dynamic list) => [
+      for (final v in (list is List ? list : const []))
+        if (v is Map && _s(v['url']).isNotEmpty) _pipedItem(v)
+    ];
+
+/// Piped equivalent of an Invidious-shaped _yt() path, racing the
+/// Piped instances. Throws when no instance answers usefully, so
+/// _firstOk treats it as one more losing try.
+Future<dynamic> _pipedData(String path) async {
+  final uri = Uri.parse(path);
+  final seg = uri.pathSegments;
+  Future<dynamic> race(String pipedPath,
+      {bool Function(dynamic)? accept}) {
+    return _firstOk(
+      [
+        for (final b in _pipedInstances)
+          _getJson('$b$pipedPath', limit: const Duration(seconds: 10))
+      ],
+      accept: accept,
+    );
+  }
+
+  if (uri.path == '/trending') {
+    final region = uri.queryParameters['region'] ?? 'BD';
+    final j = await race('/trending?region=$region',
+        accept: (v) => v is List && v.isNotEmpty);
+    return _pipedItems(j);
+  }
+  if (uri.path == '/search') {
+    final q = uri.queryParameters['q'] ?? '';
+    final j = await race(
+        '/search?q=${Uri.encodeQueryComponent(q)}&filter=all',
+        accept: (v) => v is Map && v['items'] is List);
+    var items = _pipedItems((j as Map)['items']);
+    if (uri.queryParameters['duration'] == 'short') {
+      items = [
+        for (final v in items)
+          if (v['type'] != 'video' ||
+              (_n(v['lengthSeconds']) > 0 &&
+                  _n(v['lengthSeconds']) <= 60))
+            v
+      ];
+    } else if (uri.queryParameters['features'] == 'live') {
+      items = [
+        for (final v in items)
+          if (v['liveNow'] == true) v
+      ];
+    }
+    return items;
+  }
+  if (seg.length == 2 && seg[0] == 'videos') {
+    final j = await race('/streams/${seg[1]}',
+        accept: (v) => v is Map && _s(v['title']).isNotEmpty);
+    final m = j as Map;
+    final dur = _n(m['duration']);
+    return {
+      'videoId': seg[1],
+      'title': _s(m['title']),
+      'author': _s(m['uploader']),
+      'authorId': RegExp(r'/channel/([A-Za-z0-9_-]+)')
+              .firstMatch(_s(m['uploaderUrl']))?[1] ??
+          '',
+      'description': _s(m['description']),
+      'lengthSeconds': dur > 0 ? dur : 0,
+      'liveNow': m['livestream'] == true,
+      'viewCount': _n(m['views']),
+      'likeCount': _n(m['likes']),
+      'published': _n(m['uploaded']) ~/ 1000,
+      'videoThumbnails': [
+        {'url': _s(m['thumbnailUrl'])}
+      ],
+      'authorThumbnails': [
+        {'url': _s(m['uploaderAvatar'])}
+      ],
+      'recommendedVideos': _pipedItems(m['relatedStreams']),
+    };
+  }
+  if (seg.length == 2 && seg[0] == 'channels') {
+    final j = await race('/channel/${seg[1]}',
+        accept: (v) => v is Map && _s(v['name']).isNotEmpty);
+    final m = j as Map;
+    return {
+      'author': _s(m['name']),
+      'authorId': _s(m['id']).isEmpty ? seg[1] : _s(m['id']),
+      'authorThumbnails': [
+        {'url': _s(m['avatarUrl'])}
+      ],
+      'subCount': _n(m['subscriberCount']),
+      'description': _s(m['description']),
+      'latestVideos': _pipedItems(m['relatedStreams']),
+    };
+  }
+  if (seg.length == 2 && seg[0] == 'comments') {
+    final j = await race('/comments/${seg[1]}',
+        accept: (v) => v is Map && v['comments'] is List);
+    return {
+      'comments': [
+        for (final c in (j as Map)['comments'] as List)
+          if (c is Map)
+            {
+              'author': _s(c['author']),
+              'authorId': RegExp(r'/channel/([A-Za-z0-9_-]+)')
+                      .firstMatch(_s(c['commentorUrl']))?[1] ??
+                  '',
+              'content': _s(c['commentText']),
+              'publishedText': _s(c['commentedTime']),
+              'likeCount': _n(c['likeCount']),
+              'authorThumbnails': [
+                {'url': _s(c['thumbnail'])}
+              ],
+            }
+      ],
+    };
+  }
+  if (seg.length == 2 && seg[0] == 'playlists') {
+    final j = await race('/playlists/${seg[1]}',
+        accept: (v) => v is Map && v['relatedStreams'] is List);
+    final m = j as Map;
+    return {
+      'title': _s(m['name']),
+      'videos': _pipedItems(m['relatedStreams']),
+    };
+  }
+  throw const HttpException('no piped route');
 }
 
 String _s(dynamic v) => v == null ? '' : '$v';
@@ -316,136 +509,366 @@ Future<List<YtStream>> extractYouTubeStreams(String id) async {
   }
 }
 
-Future<List<YtStream>> _extractYouTubeStreams(String id) async {
-  List<YtStream> sorted(List<YtStream> list, List<int> heights,
-      [List<int> bitrates = const []]) {
-    // Same height, several containers/bitrates: keep the highest
-    // bitrate, not whichever the instance listed first.
-    if (bitrates.length == list.length) {
-      final order0 = [for (var i = 0; i < list.length; i++) i]
-        ..sort((a, b) => bitrates[b].compareTo(bitrates[a]));
-      list = [for (final i in order0) list[i]];
-      heights = [for (final i in order0) heights[i]];
+/// Direct InnerTube player extraction, no API key in the app (the
+/// youtubei/v1/player endpoint needs none for these clients; old
+/// app used native NewPipe + a VISIONOS fallback for the same
+/// job). Verified live 2026-12-23 from a datacenter IP, keyless:
+/// VISIONOS + IOS answer OK with an HLS manifest (variants to
+/// 1080p avc, audio muxed by ExoPlayer track selection),
+/// ANDROID_VR + ANDROID answer OK with a muxed progressive file
+/// (itag 18, 360p); the itag-18 bytes and the HLS manifest both
+/// fetched 200/206. Worker /yt/stream answered 502 and every
+/// listed Invidious instance was 403/dead at the same time, which
+/// is why YouTube played nowhere. All four clients race in
+/// parallel — sequential client tries doubled the wait, and one
+/// client family being bot-walled must not kill playback.
+/// Extraction is on-device on purpose: googlevideo URLs carry
+/// the extracting IP, so a Worker-extracted URL can 403 on the
+/// phone. Age/login-gated videos answer LOGIN_REQUIRED/
+/// UNPLAYABLE and fall through to Piped/Worker/Invidious below,
+/// never a guessed stream. Ciphered formats (signatureCipher,
+/// no plain url) are skipped, never deciphered.
+Future<List<YtStream>> _innerTubeStreams(String id) async {
+  Future<Map?> player(Map<String, dynamic> client, String ua,
+      String clientNameId, String clientVersion) async {
+    final http = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final req = await http
+          .postUrl(Uri.parse(
+              'https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false'))
+          .timeout(const Duration(seconds: 8));
+      req.headers.contentType = ContentType.json;
+      req.headers.set('user-agent', ua);
+      req.headers.set('x-youtube-client-name', clientNameId);
+      req.headers.set('x-youtube-client-version', clientVersion);
+      req.headers.set('x-goog-api-format-version', '2');
+      req.add(utf8.encode(jsonEncode(<String, dynamic>{
+        'videoId': id,
+        'context': <String, dynamic>{'client': client},
+        'contentCheckOk': true,
+        'racyCheckOk': true,
+      })));
+      final res = await req.close().timeout(const Duration(seconds: 10));
+      if (res.statusCode != 200) {
+        await res.drain<void>().timeout(const Duration(seconds: 3),
+            onTimeout: () {});
+        return null;
+      }
+      final buf = StringBuffer();
+      var bytes = 0;
+      await for (final chunk
+          in res.transform(utf8.decoder).timeout(const Duration(seconds: 10))) {
+        bytes += chunk.length;
+        if (bytes > 4 * 1024 * 1024) return null;
+        buf.write(chunk);
+      }
+      final dynamic j = jsonDecode(buf.toString());
+      if (j is! Map) return null;
+      // A non-OK playability can still carry a stale streamingData;
+      // only OK is a promise the URL plays.
+      final ps = j['playabilityStatus'];
+      if (ps is Map && _s(ps['status']) != 'OK') return null;
+      return j;
+    } catch (_) {
+      return null;
+    } finally {
+      http.close(force: true);
     }
-    // One chip per height (instances repeat 720p in several containers).
-    final seenH = <int>{};
-    final keep = <int>[
-      for (var i = 0; i < list.length; i++)
-        if (heights[i] <= 0 || seenH.add(heights[i])) i,
-    ];
-    list = [for (final i in keep) list[i]];
-    heights = [for (final i in keep) heights[i]];
-    final order = [for (var i = 0; i < list.length; i++) i]
-      ..sort((a, b) => heights[b].compareTo(heights[a]));
-    final sortedIdx = order;
-    // Auto-play <=1080p; auto-next then steps DOWN in quality before
-    // ever jumping up to 1440/2160 (data), unknown height last.
-    final primary =
-        sortedIdx.indexWhere((i) => heights[i] > 0 && heights[i] <= 1080);
-    if (primary < 0) return [for (final i in sortedIdx) list[i]];
-    final head = sortedIdx[primary];
-    final rest = [for (final i in sortedIdx) if (i != head) i]
-      ..sort((a, b) {
-        int rank(int h) => h <= 0 ? 2 : (h <= 1080 ? 0 : 1);
-        final r = rank(heights[a]).compareTo(rank(heights[b]));
-        if (r != 0) return r;
-        return rank(heights[a]) == 1
-            ? heights[a].compareTo(heights[b])
-            : heights[b].compareTo(heights[a]);
-      });
-    return [list[head], for (final i in rest) list[i]];
   }
 
+  Map<String, dynamic> client(String name, String version,
+          [Map<String, dynamic> extra = const {}]) =>
+      {
+        'clientName': name,
+        'clientVersion': version,
+        'hl': 'en',
+        'gl': 'US',
+        ...extra,
+      };
+  final replies = await Future.wait([
+    // VISIONOS: the old app's proven fallback client, HLS ladder.
+    player(
+        client('VISIONOS', '1.04', {
+          'deviceMake': 'Apple',
+          'deviceModel': 'RealityDevice17,1',
+          'osName': 'visionOS',
+          'osVersion': '26.6.0.23O770',
+          'platform': 'MOBILE',
+          'clientScreen': 'WATCH',
+        }),
+        'com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)',
+        '101',
+        '1.04'),
+    // IOS: same HLS ladder, different bot-wall surface.
+    player(
+        client('IOS', '20.10.4', {
+          'deviceMake': 'Apple',
+          'deviceModel': 'iPhone16,2',
+          'osName': 'iPhone',
+          'osVersion': '18.3.2.22D82',
+          'platform': 'MOBILE',
+        }),
+        'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+        '5',
+        '20.10.4'),
+    // ANDROID_VR + ANDROID: muxed progressive backup (itag 18)
+    // when HLS is absent or the manifest host refuses the player.
+    player(
+        client('ANDROID_VR', '1.62.20', {
+          'deviceMake': 'Oculus',
+          'deviceModel': 'Quest 3',
+          'osName': 'Android',
+          'osVersion': '12L',
+          'androidSdkVersion': 32,
+          'platform': 'MOBILE',
+        }),
+        'com.google.android.apps.youtube.vr.oculus/1.62.20 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+        '28',
+        '1.62.20'),
+    player(
+        client('ANDROID', '20.10.38', {
+          'osName': 'Android',
+          'osVersion': '14',
+          'androidSdkVersion': 34,
+          'platform': 'MOBILE',
+        }),
+        'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+        '3',
+        '20.10.38'),
+  ].map((f) => f.timeout(const Duration(seconds: 12),
+      onTimeout: () => null)));
+
+  final hlsOut = <YtStream>[];
+  final muxed = <YtStream>[];
+  final seen = <String>{};
+  for (final reply in replies) {
+    final sd = reply?['streamingData'];
+    if (sd is! Map) continue;
+    final hls = _s(sd['hlsManifestUrl']);
+    if (_cleanStreamUrl(hls) && seen.add(hls)) {
+      var maxH = 0;
+      final adaptive = sd['adaptiveFormats'];
+      if (adaptive is List) {
+        for (final f in adaptive) {
+          if (f is Map && _n(f['height']) > maxH) maxH = _n(f['height']);
+        }
+      }
+      // Label carries the top height capped at the 1080p primary
+      // convention: a raw 2160p label made quality pickers (Drama
+      // Rush _pick) choose the 360p muxed file over this ladder
+      // for a 720p target. The player's track menu still offers
+      // every HLS variant.
+      hlsOut.add(YtStream(
+          hls, maxH > 0 ? '${maxH > 1080 ? 1080 : maxH}p' : 'Auto'));
+    }
+    final formats = sd['formats'];
+    if (formats is List) {
+      for (final f in formats) {
+        if (f is! Map) continue;
+        final url = _s(f['url']);
+        // formats are muxed by definition; a ciphered row has no
+        // plain url and is skipped, adaptive rows never read.
+        if (!_cleanStreamUrl(url) || !seen.add(url)) continue;
+        final h = _n(f['height']);
+        muxed.add(YtStream(url, h > 0 ? '${h}p' : 'Auto'));
+      }
+    }
+  }
+  // HLS first (adaptive quality in-player, live included), then
+  // the muxed file as the auto-next backup. One HLS entry is
+  // enough; a second manifest is the same ladder.
+  return [
+    if (hlsOut.isNotEmpty) hlsOut.first,
+    ...muxed,
+    if (hlsOut.length > 1) hlsOut[1],
+  ];
+}
+
+/// Quality order for extractor replies: one chip per height,
+/// auto-play <=1080p first, then step DOWN before ever jumping
+/// up to 1440/2160 (data), unknown height last.
+List<YtStream> _sortedYtStreams(List<YtStream> list, List<int> heights,
+    [List<int> bitrates = const []]) {
+  // Same height, several containers/bitrates: keep the highest
+  // bitrate, not whichever the instance listed first.
+  if (bitrates.length == list.length) {
+    final order0 = [for (var i = 0; i < list.length; i++) i]
+      ..sort((a, b) => bitrates[b].compareTo(bitrates[a]));
+    list = [for (final i in order0) list[i]];
+    heights = [for (final i in order0) heights[i]];
+  }
+  final seenH = <int>{};
+  final keep = <int>[
+    for (var i = 0; i < list.length; i++)
+      if (heights[i] <= 0 || seenH.add(heights[i])) i,
+  ];
+  list = [for (final i in keep) list[i]];
+  heights = [for (final i in keep) heights[i]];
+  final order = [for (var i = 0; i < list.length; i++) i]
+    ..sort((a, b) => heights[b].compareTo(heights[a]));
+  final primary =
+      order.indexWhere((i) => heights[i] > 0 && heights[i] <= 1080);
+  if (primary < 0) return [for (final i in order) list[i]];
+  final head = order[primary];
+  final rest = [for (final i in order) if (i != head) i]
+    ..sort((a, b) {
+      int rank(int h) => h <= 0 ? 2 : (h <= 1080 ? 0 : 1);
+      final r = rank(heights[a]).compareTo(rank(heights[b]));
+      if (r != 0) return r;
+      return rank(heights[a]) == 1
+          ? heights[a].compareTo(heights[b])
+          : heights[b].compareTo(heights[a]);
+    });
+  return [list[head], for (final i in rest) list[i]];
+}
+
+/// Piped /streams race: proxied muxed files (videoOnly == false)
+/// plus the HLS field for live. Adaptive video-only rows are
+/// never returned — silent picture is worse than a fallback.
+Future<List<YtStream>> _pipedStreams(String id) async {
+  try {
+    final j = await _firstOk(
+      [
+        for (final b in _pipedInstances)
+          _getJson('$b/streams/$id', limit: const Duration(seconds: 10))
+      ],
+      accept: (v) =>
+          v is Map &&
+          ((v['videoStreams'] is List &&
+                  (v['videoStreams'] as List).any((s) =>
+                      s is Map &&
+                      s['videoOnly'] != true &&
+                      _cleanStreamUrl(_s(s['url'])))) ||
+              _cleanStreamUrl(_s(v['hls']))),
+    );
+    if (j is! Map) return const [];
+    final streams = <YtStream>[];
+    final heights = <int>[];
+    final bitrates = <int>[];
+    final seenUrls = <String>{};
+    final rows = j['videoStreams'];
+    if (rows is List) {
+      for (final s in rows) {
+        if (s is! Map || s['videoOnly'] == true) continue;
+        if (!_cleanStreamUrl(_s(s['url'])) ||
+            !seenUrls.add(_s(s['url']))) {
+          continue;
+        }
+        final label = _s(s['quality']);
+        final height =
+            int.tryParse(RegExp(r'(\d{3,4})p').firstMatch(label)?.group(1) ??
+                    '') ??
+                0;
+        streams.add(YtStream(_s(s['url']), label.isEmpty ? 'Auto' : label));
+        heights.add(height);
+        bitrates.add(_n(s['bitrate']));
+      }
+    }
+    final hls = _s(j['hls']);
+    if (_cleanStreamUrl(hls) &&
+        (j['livestream'] == true || streams.isEmpty)) {
+      return [
+        YtStream(hls, j['livestream'] == true ? 'Live' : 'Auto'),
+        ..._sortedYtStreams(streams, heights, bitrates)
+      ];
+    }
+    return _sortedYtStreams(streams, heights, bitrates);
+  } catch (_) {
+    return const [];
+  }
+}
+
+/// Worker /yt/stream (merged route races Piped/Invidious/InnerTube
+/// server-side; until that deploy lands it 502s and loses fast).
+Future<List<YtStream>> _workerStreams(String id) async {
   try {
     final j = await _getJson('$_ytWorker/stream?id=$id',
         limit: const Duration(seconds: 8));
-    if (j is Map) {
-      final streams = <YtStream>[];
-      final heights = <int>[];
-      final bitrates = <int>[];
-      final seenUrls = <String>{};
-      void add(Map st) {
-        if (!_cleanStreamUrl(_s(st['url']))) return;
-        // Audio-only adaptive format: black screen with sound.
-        // Video-only adaptive is the mirror bug: picture, no sound.
-        final mime = _s(st['mimeType'] ?? st['mime']).toLowerCase();
-        final label = _s(st['label']).toLowerCase();
-        if (mime.startsWith('audio/') ||
-            label.contains('audio only') ||
-            label.contains('video only') ||
-            st['hasAudio'] == false ||
-            st['audio'] == false ||
-            st['hasVideo'] == false ||
-            st['video'] == false) {
-          return;
-        }
-        if (!seenUrls.add(_s(st['url']))) return; // duplicate chip
-        var height = _n(st['height']);
-        if (height <= 0) {
-          // Worker may send only label "720p": height 0 sorted last
-          // and 360p could auto-play over it.
-          height = int.tryParse(RegExp(r'(\d{3,4})p')
-                  .firstMatch(_s(st['label']))
-                  ?.group(1) ??
-              '') ??
-              0;
-        }
-        final rawHeaders = st['headers'];
-        streams.add(YtStream(
-          _s(st['url']),
-          _s(st['label']).isNotEmpty
-              ? _s(st['label'])
-              : height > 0
-                  ? '${height}p'
-                  : 'Auto',
-          rawHeaders is Map
-              ? {
-                  // Allowlist + canonical key + clean value: a
-                  // compromised Worker must not inject arbitrary
-                  // headers, duplicates (Referer+referer), or CRLF
-                  // into the player.
-                  for (final e in rawHeaders.entries)
-                    if (const {'referer', 'user-agent', 'origin'}
-                        .contains('${e.key}'.toLowerCase()))
-                      if (_cleanHeader('${e.value}').isNotEmpty)
-                        '${e.key}'.toLowerCase(): _cleanHeader('${e.value}')
-                }
-              : null,
-        ));
-        heights.add(height);
-        bitrates.add(_n(st['bitrate']));
+    if (j is! Map) return const [];
+    final streams = <YtStream>[];
+    final heights = <int>[];
+    final bitrates = <int>[];
+    final seenUrls = <String>{};
+    void add(Map st) {
+      if (!_cleanStreamUrl(_s(st['url']))) return;
+      // Audio-only adaptive format: black screen with sound.
+      // Video-only adaptive is the mirror bug: picture, no sound.
+      final mime = _s(st['mimeType'] ?? st['mime']).toLowerCase();
+      final label = _s(st['label']).toLowerCase();
+      if (mime.startsWith('audio/') ||
+          label.contains('audio only') ||
+          label.contains('video only') ||
+          st['hasAudio'] == false ||
+          st['audio'] == false ||
+          st['hasVideo'] == false ||
+          st['video'] == false) {
+        return;
       }
-
-      if (j['streams'] is List) {
-        for (final st in j['streams'] as List) {
-          if (st is Map) add(st);
-        }
-      } else if (_s(j['url']).startsWith('https://')) {
-        add(j);
+      if (!seenUrls.add(_s(st['url']))) return; // duplicate chip
+      var height = _n(st['height']);
+      if (height <= 0) {
+        height = int.tryParse(
+                RegExp(r'(\d{3,4})p').firstMatch(_s(st['label']))?.group(1) ??
+                    '') ??
+            0;
       }
-      if (streams.isNotEmpty) {
-        // Worker live: HLS 'Live' (height 0) is first; sorted()
-        // would bury it last and autoplay the ending muxed snapshot.
-        // Label is not always exactly 'Live' ('Live 720p', HLS mime
-        // with a quality label): an .m3u8 URL is the live route too.
-        final int liveAt = j['live'] == true
-            ? streams.indexWhere((YtStream s) =>
-                s.label.toLowerCase().contains('live') ||
-                s.url.toLowerCase().contains('.m3u8'))
-            : -1;
-        if (liveAt >= 0) {
-          // Live HLS need not be listed first; sorted() would bury
-          // it (height 0) and autoplay the ending muxed snapshot.
-          final List<YtStream> restS = <YtStream>[...streams]
-            ..removeAt(liveAt);
-          final List<int> restH = <int>[...heights]..removeAt(liveAt);
-          final List<int> restB = <int>[...bitrates]..removeAt(liveAt);
-          return [streams[liveAt], ...sorted(restS, restH, restB)];
-        }
-        return sorted(streams, heights, bitrates);
-      }
+      final rawHeaders = st['headers'];
+      streams.add(YtStream(
+        _s(st['url']),
+        _s(st['label']).isNotEmpty
+            ? _s(st['label'])
+            : height > 0
+                ? '${height}p'
+                : 'Auto',
+        rawHeaders is Map
+            ? {
+                // Allowlist + canonical key + clean value: a
+                // compromised Worker must not inject arbitrary
+                // headers, duplicates (Referer+referer), or CRLF
+                // into the player.
+                for (final e in rawHeaders.entries)
+                  if (const {'referer', 'user-agent', 'origin'}
+                      .contains('${e.key}'.toLowerCase()))
+                    if (_cleanHeader('${e.value}').isNotEmpty)
+                      '${e.key}'.toLowerCase(): _cleanHeader('${e.value}')
+              }
+            : null,
+      ));
+      heights.add(height);
+      bitrates.add(_n(st['bitrate']));
     }
-  } catch (_) {}
+
+    if (j['streams'] is List) {
+      for (final st in j['streams'] as List) {
+        if (st is Map) add(st);
+      }
+    } else if (_s(j['url']).startsWith('https://')) {
+      add(j);
+    }
+    if (streams.isEmpty) return const [];
+    // Worker live: HLS 'Live' (height 0) is first; sorting would
+    // bury it last and autoplay the ending muxed snapshot. Label
+    // is not always exactly 'Live' ('Live 720p', HLS mime with a
+    // quality label): an .m3u8 URL is the live route too.
+    final int liveAt = j['live'] == true
+        ? streams.indexWhere((YtStream s) =>
+            s.label.toLowerCase().contains('live') ||
+            s.url.toLowerCase().contains('.m3u8'))
+        : -1;
+    if (liveAt >= 0) {
+      final List<YtStream> restS = <YtStream>[...streams]..removeAt(liveAt);
+      final List<int> restH = <int>[...heights]..removeAt(liveAt);
+      final List<int> restB = <int>[...bitrates]..removeAt(liveAt);
+      return [streams[liveAt], ..._sortedYtStreams(restS, restH, restB)];
+    }
+    return _sortedYtStreams(streams, heights, bitrates);
+  } catch (_) {
+    return const [];
+  }
+}
+
+/// Invidious /videos race: muxed formatStreams + live hlsUrl.
+Future<List<YtStream>> _invidiousStreams(String id) async {
   try {
     final j = await _firstOk(
       [
@@ -459,64 +882,100 @@ Future<List<YtStream>> _extractYouTubeStreams(String id) async {
                   (v['formatStreams'] as List).isNotEmpty) ||
               _cleanStreamUrl(_s(v['hlsUrl']))),
     );
-    if (j is Map) {
-      final streams = <YtStream>[];
-      final heights = <int>[];
-      final bitrates = <int>[];
-      final formats = j['formatStreams'];
-      if (formats is List) {
-        final Set<String> seenUrls = <String>{};
-        for (final f in formats) {
-          if (f is! Map || !_cleanStreamUrl(_s(f['url']))) continue;
-          // Some instances list adaptive audio/video-only rows here
-          // too: black screen or silent picture, same as Worker side.
-          final mime = _s(f['type'] ?? f['mimeType']).toLowerCase();
-          if (mime.startsWith('audio/') ||
-              _s(f['qualityLabel']).toLowerCase().contains('audio only') ||
-              _s(f['qualityLabel']).toLowerCase().contains('video only')) {
-            continue;
-          }
-          // Duplicate URL at unknown height survived the height
-          // dedupe as several identical 'Auto' chips.
-          if (!seenUrls.add(_s(f['url']))) continue;
-          // Invidious formatStreams carries resolution ("1280x720") and
-          // qualityLabel ("720p"), not height: reading height alone
-          // left every stream 0 and 360p could auto-play first.
-          // qualityLabel first: portrait Shorts resolution is
-          // 720x1280, and reading the long side as height ranked a
-          // 720p short above 1080p landscape qualities.
-          var height = _n(f['height']);
-          if (height <= 0) {
-            final q = RegExp(r'(\d{3,4})p').firstMatch(_s(f['qualityLabel']));
-            height = int.tryParse(q?.group(1) ?? '') ?? 0;
-          }
-          if (height <= 0) {
-            final res = RegExp(r'x(\d{3,4})').firstMatch(_s(f['resolution']));
-            height = int.tryParse(res?.group(1) ?? '') ?? 0;
-          }
-          streams.add(YtStream(
-              _s(f['url']),
-              _s(f['qualityLabel']).isNotEmpty
-                  ? _s(f['qualityLabel'])
-                  : height > 0
-                      ? '${height}p'
-                      : 'Auto'));
-          heights.add(height);
-          bitrates.add(_n(f['bitrate']));
+    if (j is! Map) return const [];
+    final streams = <YtStream>[];
+    final heights = <int>[];
+    final bitrates = <int>[];
+    final formats = j['formatStreams'];
+    if (formats is List) {
+      final Set<String> seenUrls = <String>{};
+      for (final f in formats) {
+        if (f is! Map || !_cleanStreamUrl(_s(f['url']))) continue;
+        // Some instances list adaptive audio/video-only rows here
+        // too: black screen or silent picture, same as Worker side.
+        final mime = _s(f['type'] ?? f['mimeType']).toLowerCase();
+        if (mime.startsWith('audio/') ||
+            _s(f['qualityLabel']).toLowerCase().contains('audio only') ||
+            _s(f['qualityLabel']).toLowerCase().contains('video only')) {
+          continue;
         }
+        if (!seenUrls.add(_s(f['url']))) continue;
+        // Invidious formatStreams carries resolution ("1280x720")
+        // and qualityLabel ("720p"), not height. qualityLabel
+        // first: portrait Shorts resolution is 720x1280, and
+        // reading the long side as height ranked a 720p short
+        // above 1080p landscape qualities.
+        var height = _n(f['height']);
+        if (height <= 0) {
+          final q = RegExp(r'(\d{3,4})p').firstMatch(_s(f['qualityLabel']));
+          height = int.tryParse(q?.group(1) ?? '') ?? 0;
+        }
+        if (height <= 0) {
+          final res = RegExp(r'x(\d{3,4})').firstMatch(_s(f['resolution']));
+          height = int.tryParse(res?.group(1) ?? '') ?? 0;
+        }
+        streams.add(YtStream(
+            _s(f['url']),
+            _s(f['qualityLabel']).isNotEmpty
+                ? _s(f['qualityLabel'])
+                : height > 0
+                    ? '${height}p'
+                    : 'Auto'));
+        heights.add(height);
+        bitrates.add(_n(f['bitrate']));
       }
-      final hls = _s(j['hlsUrl']);
-      // Live: formatStreams is a low muxed snapshot that ends;
-      // HLS is the actual live ad-free route.
-      final live = j['liveNow'] == true || j['isLive'] == true;
-      if (live && _cleanStreamUrl(hls)) {
-        return [YtStream(hls, 'Live'), ...sorted(streams, heights, bitrates)];
-      }
-      if (streams.isNotEmpty) return sorted(streams, heights, bitrates);
-      if (_cleanStreamUrl(hls)) return [YtStream(hls, 'Live')];
     }
-  } catch (_) {}
-  return const [];
+    final hls = _s(j['hlsUrl']);
+    // Live: formatStreams is a low muxed snapshot that ends;
+    // HLS is the actual live ad-free route.
+    final live = j['liveNow'] == true || j['isLive'] == true;
+    if (live && _cleanStreamUrl(hls)) {
+      return [YtStream(hls, 'Live'), ..._sortedYtStreams(streams, heights, bitrates)];
+    }
+    if (streams.isNotEmpty) return _sortedYtStreams(streams, heights, bitrates);
+    if (_cleanStreamUrl(hls)) return [YtStream(hls, 'Live')];
+    return const [];
+  } catch (_) {
+    return const [];
+  }
+}
+
+/// First non-empty extractor reply wins; empty/error is a loss,
+/// never a result. All-fail answers [] (honest not-found).
+Future<List<YtStream>> _firstStreams(List<Future<List<YtStream>>> tries) {
+  final done = Completer<List<YtStream>>();
+  var left = tries.length;
+  if (left == 0) return Future.value(const []);
+  for (final t in tries) {
+    t.then((list) {
+      if (list.isNotEmpty && !done.isCompleted) {
+        done.complete(list);
+      } else if (--left == 0 && !done.isCompleted) {
+        done.complete(const []);
+      }
+    }, onError: (_) {
+      if (--left == 0 && !done.isCompleted) done.complete(const []);
+    });
+  }
+  return done.future;
+}
+
+Future<List<YtStream>> _extractYouTubeStreams(String id) async {
+  // Every family starts at once; InnerTube is awaited first
+  // because on-device extraction is the proven, IP-correct route
+  // (HLS ladder), while Piped/Worker/Invidious are already racing
+  // behind it if it is bot-walled. The old chain waited Worker
+  // 8 s, then Invidious 10 s, sequentially — with both families
+  // down that was an 18 s wait for a guaranteed failure.
+  final innerFuture = _innerTubeStreams(id);
+  final others = [
+    _pipedStreams(id),
+    _workerStreams(id),
+    _invidiousStreams(id),
+  ];
+  final inner = await innerFuture;
+  if (inner.isNotEmpty) return inner;
+  return _firstStreams(others);
 }
 
 /// Playlist videos (Invidious /playlists/{id} shape, Worker

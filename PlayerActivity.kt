@@ -155,7 +155,17 @@ class PlayerActivity : Activity() {
                 """dooood\.[a-z]+|myvidplay\.com|streamtape\.[a-z]+|voe\.[a-z]+|""" +
                 """earnvid\.[a-z]+|surrit\.[a-z]+|fc2stream\.tv|mostplayer\.com|""" +
                 """vidcloudz\.[a-z]+|mycloudz\.cc|savedvids\.com|vide0\.net|""" +
-                """streamhihi\.com|maxstream\.org|zumivids\.com|javhdz\.today)$""")
+                """streamhihi\.com|maxstream\.org|zumivids\.com|javhdz\.today|""" +
+                """supremejav\.com|evsishere\.xyz|playmogo\.com|ds2play\.[a-z]+|""" +
+                """f4s[a-z0-9-]*\.[a-z]+|f4jav\.xyz|sexjavhd\.online|""" +
+                """videplay\.us|streambeast\.upn\.one|javplayers\.com|""" +
+                """dooplayer\.com|vsembed\.[a-z]+|findjav\.com|javside\.[a-z]+|""" +
+                """emturbovid\.[a-z]+|emturbovip\.com|playmate\.to|mxdrop\.to|""" +
+                """mixdroop\.[a-z]+|asianembed\.[a-z]+|streamsb\.[a-z]+|""" +
+                """sbplay\.[a-z]+|goload\.[a-z]+|fembed\.[a-z]+|""" +
+                """streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|""" +
+                """megaplay\.buzz|rabbitstream\.net|dokicloud\.one|""" +
+                """vidcloud\.[a-z]+|javclan\.com|javship\.tv)$""")
                 .containsMatchIn(host)) {
             return true
         }
@@ -248,7 +258,7 @@ class PlayerActivity : Activity() {
         }
         val agent = ScopedHttpDataSourceFactory.cleanHeaderValue(
             prefStr(settings, "userAgent"))
-            .ifEmpty { "Mozilla/5.0 (Linux; Android 13) Chrome/120 Mobile Safari/537.36" }
+            .ifEmpty { "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36" }
         // Per-play headers (bridge) win over the global Referer
         // setting. Per-item referers (bridge `referers`, mixed-source
         // queues) win over the single queue referer and switch on
@@ -1233,6 +1243,10 @@ class PlayerActivity : Activity() {
         // come from the real stream, not the schedule estimate.
         p.setMediaItems(urls.mapIndexed { i, u ->
             MediaItem.Builder().setUri(u)
+                .apply {
+                    ScopedHttpDataSourceFactory.mediaMimeType(u)
+                        ?.let { setMimeType(it) }
+                }
                 .setMediaMetadata(MediaMetadata.Builder().setTitle(names[i]).build())
                 .build()
         }, startIndex, startPosMs)
@@ -2279,7 +2293,7 @@ internal class ScopedHttpDataSourceFactory(
             clean[name] = value
         }
         agent = ua.ifEmpty {
-            "Mozilla/5.0 (Linux; Android 13) Chrome/120 Mobile Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
         }
         base = clean
         scopeHosts = credentialHosts.mapNotNull { it.lowercase().ifEmpty { null } }.toSet()
@@ -2348,10 +2362,35 @@ internal class ScopedHttpDataSourceFactory(
                     .forEach { merged.remove(it) }
                 merged["Referer"] = ref
             }
+            // WebView cookies for exactly this stream URL (Verify
+            // clearance on CF-gated CDNs): the resolver fetched with
+            // them, the player must present the same session or the
+            // manifest/segments answer 403. Host-scoped by
+            // CookieManager itself; https only.
+            var jarCookie: String? = null
+            if (merged.keys.none { it.equals("Cookie", true) } &&
+                dataSpec.uri.scheme.equals("https", true)) {
+                try {
+                    jarCookie = android.webkit.CookieManager.getInstance()
+                        .getCookie(dataSpec.uri.toString())
+                        ?.takeIf { it.isNotBlank() }
+                } catch (e: Exception) { }
+            }
+            val props = LinkedHashMap(filter(dataSpec.uri, merged))
+            // Added after filter(): CookieManager already scoped
+            // this cookie to this exact URL's host, while filter's
+            // credential scope only knows the start/referer hosts
+            // and stripped segment-host clearance cookies.
+            jarCookie?.let { props["Cookie"] = it }
             val d = DefaultHttpDataSource.Factory()
                 .setUserAgent(agent)
                 .setAllowCrossProtocolRedirects(true)
-                .setDefaultRequestProperties(filter(dataSpec.uri, merged))
+                // Media3 defaults (8 s connect / 8 s read) killed
+                // slow BD/CDN segment fetches mid-play; old native
+                // player waited longer.
+                .setConnectTimeoutMs(15000)
+                .setReadTimeoutMs(20000)
+                .setDefaultRequestProperties(props)
                 .createDataSource()
             listeners.forEach { d.addTransferListener(it) }
             delegate = d
@@ -2418,6 +2457,36 @@ internal class ScopedHttpDataSourceFactory(
             val path = uri.encodedPath?.ifEmpty { "/" } ?: "/"
             val query = uri.encodedQuery?.let { "?$it" } ?: ""
             return "$scheme://$hostPart$port$path$query"
+        }
+
+        /**
+         * Mime type for extensionless adaptive manifests.
+         * DefaultMediaSourceFactory infers HLS/DASH only from a
+         * .m3u8/.mpd path extension; googlevideo HLS manifests
+         * (/api/manifest/hls_variant/...), tokenised CDN playlists
+         * and .txt HLS were fed to the progressive extractor and
+         * died with a parse error. Path-shape only, never query
+         * tokens; a real media extension always wins (null = let
+         * ExoPlayer infer as before).
+         */
+        internal fun mediaMimeType(url: String?): String? {
+            if (url.isNullOrBlank()) return null
+            val uri = try { Uri.parse(url.trim()) }
+                catch (e: Exception) { return null }
+            val path = (uri.path ?: "").lowercase()
+            if (Regex("""\.(mp4|mkv|webm|m4v|mov|ts|mp3|aac)$""")
+                    .containsMatchIn(path)) return null
+            if (path.endsWith(".m3u8") || path.contains("/hls") ||
+                path.contains("hls_") || path.contains("/manifest") ||
+                (path.endsWith(".txt") &&
+                    Regex("hls|playlist|index|stream")
+                        .containsMatchIn(path))) {
+                return androidx.media3.common.MimeTypes.APPLICATION_M3U8
+            }
+            if (path.endsWith(".mpd") || path.contains("/dash")) {
+                return androidx.media3.common.MimeTypes.APPLICATION_MPD
+            }
+            return null
         }
 
         internal fun hostOf(url: String?): String? {
