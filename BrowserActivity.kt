@@ -61,14 +61,18 @@ class BrowserActivity : Activity() {
     // old ucWipe() fallback path is used (shared profile while open).
     private var undercover = false
     // Written from shouldInterceptRequest (background threads) and
-    // read on close: synchronized set, snapshot before iterating.
-    private val ucHosts = java.util.Collections.synchronizedSet(HashSet<String>())
+    // read on close: concurrent set, snapshot before iterating.
+    // (A synchronized set put a monitor on every subresource
+    // request of an undercover page.)
+    private val ucHosts: MutableSet<String> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
     private var adsOn = true
     private var darkOn = false
     private var loading = false
     private var reloadBtn: Button? = null
     private var loadBar: ProgressBar? = null
     private var errorUrl: String? = null
+    private var cssForUrl: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -106,8 +110,10 @@ class BrowserActivity : Activity() {
         fun prefBool(k: String, def: Boolean = false) =
             try { prefs.getBoolean(k, def) }
             catch (e: Exception) { def }
-        // Adblocker ON by default (Ruposh); a saved OFF still wins.
-        adsOn = prefBool("ads", true)
+        // Adblocker ON by default, always (Ruposh): every tab
+        // starts with it on, whatever an older build saved. The
+        // menu/home toggle still turns it off for this tab only.
+        adsOn = true
         darkOn = prefBool("dark")
         // Browser-home toggles write string 1/0 to "onair" prefs
         // (browserAds/browserDark/browserDesktop); honour those too,
@@ -117,9 +123,15 @@ class BrowserActivity : Activity() {
             fun homeBool(k: String) = try {
                 home.getString(k, null) == "1"
             } catch (e: Exception) { false }
-            if (home.contains("browserAds")) adsOn = homeBool("browserAds")
+            // browserAds is written back ON below, not read: a
+            // stored OFF must not defeat the always-on default.
             if (home.contains("browserDark")) darkOn = homeBool("browserDark")
             if (home.contains("browserDesktop")) desktop = homeBool("browserDesktop")
+        } catch (e: Exception) { }
+        try {
+            prefs.edit().putBoolean("ads", true).apply()
+            getSharedPreferences("onair", MODE_PRIVATE).edit()
+                .putString("browserAds", "1").apply()
         } catch (e: Exception) { }
         title = if (undercover) "BrowsOn · Undercover" else "BrowsOn"
         if (undercover) {
@@ -172,6 +184,17 @@ class BrowserActivity : Activity() {
         // the next page visit.
         mirror("history", items("history"))
         mirror("bookmarks", items("bookmarks"))
+        // Hardware acceleration for this window + the WebView's
+        // own layer, explicit: the built manifest comes from a
+        // sed-patched template, so do not rely on it alone.
+        try {
+            window.setFlags(
+                android.view.WindowManager.LayoutParams
+                    .FLAG_HARDWARE_ACCELERATED,
+                android.view.WindowManager.LayoutParams
+                    .FLAG_HARDWARE_ACCELERATED)
+            web.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        } catch (e: Exception) { }
         web.settings.javaScriptEnabled = true
         // Old setupWeb settings, exactly: mixed content allowed
         // (http video embeds on https pages), wide viewport +
@@ -184,15 +207,39 @@ class BrowserActivity : Activity() {
         web.settings.setSupportZoom(true)
         web.settings.builtInZoomControls = true
         web.settings.displayZoomControls = false
+        // Cache/images/network explicit (old defaults, stated so a
+        // template or OEM default cannot quietly slow pages):
+        // normal HTTP cache, images load, nothing network-blocked.
+        web.settings.cacheMode = WebSettings.LOAD_DEFAULT
+        web.settings.loadsImagesAutomatically = true
+        web.settings.blockNetworkImage = false
+        web.settings.blockNetworkLoads = false
+        web.settings.databaseEnabled = true
+        // Pre-raster off-screen page content: flings scroll into
+        // already-drawn tiles instead of blank checkerboard.
+        try { web.settings.offscreenPreRaster = true }
+        catch (e: Exception) { }
+        // Keep the renderer at important priority while this tab
+        // exists; a waived renderer is throttled/reaped under the
+        // Flutter catalogue's memory pressure and pages stall.
+        if (Build.VERSION.SDK_INT >= 26) try {
+            web.setRendererPriorityPolicy(
+                WebView.RENDERER_PRIORITY_IMPORTANT, false)
+        } catch (e: Exception) { }
         try {
             CookieManager.getInstance()
                 .setAcceptThirdPartyCookies(web, true)
         } catch (e: Exception) { }
-        if (desktop) {
-            web.settings.userAgentString =
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
-        }
-        if (hideBar) web.settings.mediaPlaybackRequiresUserGesture = false
+        // Old realUa, exactly: the phone's real UA with the
+        // WebView markers ("; wv", "Version/4.0 ") stripped. The
+        // default UA advertises an in-app WebView, so sites serve
+        // app banners, lite pages and extra bot checks -- the old
+        // browser never sent it. Desktop = old DESKTOP_UA.
+        web.settings.userAgentString =
+            if (desktop) DESKTOP_UA else realUa()
+        // Old rule: normal browsing needs a tap to play media;
+        // the fullscreen embed (Kick/player) autoplays.
+        web.settings.mediaPlaybackRequiresUserGesture = !hideBar
         web.settings.domStorageEnabled = true
         // Popunders (window.open / target=_blank) must reach
         // onCreateWindow so Block ads can drop them; with multiple
@@ -216,8 +263,9 @@ class BrowserActivity : Activity() {
                     try { request.url.host?.let { ucHosts.add(it) } }
                     catch (e: Exception) { }
                 }
+                val reqHost = request.url.host ?: ""
                 if (adsOn && !request.isForMainFrame &&
-                    isAdHost(request.url.host ?: "")
+                    reqHost.isNotEmpty() && isAdHost(reqHost)
                 ) return WebResourceResponse(
                     "text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))
                 )
@@ -285,6 +333,7 @@ class BrowserActivity : Activity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                cssForUrl = null
                 if (url != errorUrl) errorUrl = null
                 // Do not overwrite an address the user is typing
                 // while the previous page is still loading.
@@ -304,6 +353,7 @@ class BrowserActivity : Activity() {
                 if (darkOn) applyDark()
                 if (adsOn) applyAdCss()
                 if (desktop) applyDesktopJs()
+                cssForUrl = url
             }
 
             // Sites that change the address without loading a new
@@ -321,9 +371,14 @@ class BrowserActivity : Activity() {
                 }
                 // No history write here (old rule): SPA address
                 // changes would flood history; onPageFinished
-                // records the page.
-                if (darkOn) applyDark()
-                if (adsOn) applyAdCss()
+                // records the page. Cosmetic layers only when the
+                // address actually changed: pushState spam from
+                // video pages re-injected JS many times a second.
+                if (u != cssForUrl) {
+                    if (darkOn) applyDark()
+                    if (adsOn) applyAdCss()
+                    cssForUrl = u
+                }
             }
 
             // Old error page: a failed main frame shows what failed
@@ -697,6 +752,14 @@ class BrowserActivity : Activity() {
 
     private var desktop = false
 
+    // Old MainActivity.realUa: real engine UA, WebView markers off.
+    private fun realUa(): String = try {
+        WebSettings.getDefaultUserAgent(this)
+            .replace("; wv", "").replace("Version/4.0 ", "")
+    } catch (e: Exception) {
+        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+    }
+
     private fun menu(anchor: View) {
         val popup = PopupMenu(this, anchor)
         // Screenshot 47-50 menu order; ✓ shows Block ads / Dark mode /
@@ -782,8 +845,7 @@ class BrowserActivity : Activity() {
             desktop = !desktop
             getSharedPreferences("onair", MODE_PRIVATE).edit().putString("browserDesktop", if (desktop) "1" else "0").apply()
             web.settings.userAgentString =
-                if (desktop) "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
-                else null
+                if (desktop) DESKTOP_UA else realUa()
             // Wide viewport/overview stay on either way (old
             // setupWeb); desktop adds the old width=1024 viewport
             // fix on page finish.
@@ -831,19 +893,27 @@ class BrowserActivity : Activity() {
     // Narrow selectors only -- players are never matched.
     private fun applyAdCss() {
         if (!::web.isInitialized || isDestroyed) return
+        // Idempotent: if the style is already in this document,
+        // touch nothing. Re-setting textContent (the old code)
+        // invalidated style for the whole page on every inject.
+        // Selectors stay element/class based: universal substring
+        // selectors ([id*=...], [class*=...], a[href*=...]) are
+        // matched against every element on every DOM change and
+        // made heavy pages scroll slowly; the old blocker had no
+        // cosmetic layer at all, host blocking does the work.
         try { web.evaluateJavascript(
             "(function(){try{" +
-            "var s=document.getElementById('onair-adcss');" +
-            "if(!s){s=document.createElement('style');s.id='onair-adcss';" +
-            "document.documentElement.appendChild(s);}" +
-            "s.textContent='ins.adsbygoogle,[id^=div-gpt-ad],[id*=google_ads]," +
-            "[class*=adsbygoogle],iframe[src*=doubleclick],iframe[src*=googlesyndication]," +
+            "if(document.getElementById('onair-adcss'))return;" +
+            "var s=document.createElement('style');s.id='onair-adcss';" +
+            "s.textContent='ins.adsbygoogle,.adsbygoogle,[id^=div-gpt-ad]," +
+            "iframe[src*=doubleclick],iframe[src*=googlesyndication]," +
             "iframe[src*=exoclick],iframe[src*=exosrv],iframe[src*=juicyads]," +
             "iframe[src*=trafficjunky],iframe[src*=adsterra],iframe[src*=hilltopads]," +
             "iframe[src*=clickadu],iframe[src*=propellerads],iframe[src*=monetag]," +
             "iframe[src*=popads],iframe[src*=popcash],iframe[src*=magsrv]," +
-            "iframe[src*=tsyndicate],[id*=popunder],[class*=popunder],"[class*=pop-under],[id*=pop-under],a[href*=popads],"a[href*=popcash],a[href*=onclickads],a[href*=hilltopads]" +
+            "iframe[src*=tsyndicate]" +
             "{display:none!important;visibility:hidden!important}';" +
+            "document.documentElement.appendChild(s);" +
             "}catch(e){}})()", null) } catch (e: Exception) { }
     }
 
@@ -856,11 +926,11 @@ class BrowserActivity : Activity() {
         if (!::web.isInitialized || isDestroyed) return
         try { web.evaluateJavascript(
             "(function(){try{" +
+            "if(document.getElementById('onair-dark'))return;" +
             "var bg=getComputedStyle(document.body).backgroundColor;" +
             "var m=bg.match(/\\d+/g);var lum=m?(+m[0]*299+ +m[1]*587+ +m[2]*114)/1000:255;" +
             "if(lum<128)return;" +
-            "var s=document.getElementById('onair-dark');" +
-            "if(!s){s=document.createElement('style');s.id='onair-dark';document.documentElement.appendChild(s);}" +
+            "var s=document.createElement('style');s.id='onair-dark';document.documentElement.appendChild(s);" +
             "s.textContent='html{filter:invert(1) hue-rotate(180deg);background:#111}" +
             "img,video,canvas,iframe{filter:invert(1) hue-rotate(180deg)}';" +
             "}catch(e){}})()", null) } catch (e: Exception) { }
@@ -872,7 +942,8 @@ class BrowserActivity : Activity() {
     private fun applyDesktopJs() {
         if (!::web.isInitialized || isDestroyed) return
         try { web.evaluateJavascript(
-            "(function(){try{if(navigator.userAgent.indexOf('X11; Linux x86_64')<0)return;" +
+            "(function(){try{if(window.__onairDesk)return;window.__onairDesk=1;" +
+            "if(navigator.userAgent.indexOf('X11; Linux x86_64')<0)return;" +
             "function fix(){var m=document.querySelector('meta[name=viewport]');" +
             "if(!m){m=document.createElement('meta');m.name='viewport';(document.head||document.documentElement).appendChild(m);}" +
             "if(m.content!=='width=1024')m.content='width=1024';}" +
@@ -893,7 +964,7 @@ class BrowserActivity : Activity() {
     private fun ucWipe() {
         try {
             val cm = CookieManager.getInstance()
-            for (h in synchronized(ucHosts) { ArrayList(ucHosts) }) {
+            for (h in ArrayList(ucHosts)) {
                 val raw = cm.getCookie("https://$h/") ?: ""
                 val names = raw.split(';')
                     .map { it.substringBefore('=').trim() }
@@ -1083,6 +1154,10 @@ class BrowserActivity : Activity() {
     }
 }
 
+// Old BrowserOverlay DESKTOP_UA, exact.
+private const val DESKTOP_UA =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
 // Well-known ad/tracking servers, exact list from old BrowserOverlay.kt.
 // Only used when "Block ads" is on; basic list, not every ad is caught.
 private val AD_HOSTS = listOf(
@@ -1111,10 +1186,16 @@ private val PUSH_HOSTS = listOf(
     "wa.me", "whatsapp.com", "instagram.com", "tiktok.com", "twitter.com", "x.com", "snapchat.com"
 )
 
+private val PUSH_HOST_SET = PUSH_HOSTS.toHashSet()
+
 private fun isPushHost(h: String): Boolean {
-    val host = h.lowercase()
-    for (d in PUSH_HOSTS) if (host == d || host.endsWith(".$d")) return true
-    return false
+    var host = h.lowercase()
+    while (true) {
+        if (host in PUSH_HOST_SET) return true
+        val dot = host.indexOf('.')
+        if (dot < 0) return false
+        host = host.substring(dot + 1)
+    }
 }
 
 // Registrable-ish site (m.example.com -> example.com), old siteOf.
@@ -1128,24 +1209,52 @@ private fun siteOf(h: String): String {
     else p.takeLast(2).joinToString(".")
 }
 
+private val AD_HOST_SET = AD_HOSTS.toHashSet()
+private val AD_LABELS = hashSetOf(
+    "ads", "adserver", "adservice", "popunder", "popads",
+    "adsterra", "exoclick", "juicyads", "trafficjunky",
+    "hilltopads", "clickadu", "propellerads", "monetag",
+    "trafficstars", "clickaine")
+private val AD_LABEL_PARTS = listOf(
+    "exoclick", "juicyads", "trafficjunky", "adsterra",
+    "hilltopads", "popunder")
+// Verdict per host, remembered: shouldInterceptRequest runs for
+// every subresource (every HLS segment too), and with Block ads
+// always on the old linear scan -- 91 endsWith + a ".$d" string
+// built per entry, plus a fresh label list per request -- taxed
+// every one of them. Same answers, O(labels) once per host.
+private val adVerdicts =
+    java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
 private fun isAdHost(h: String): Boolean {
+    if (h.isEmpty()) return false
     val host = h.lowercase()
-    for (d in AD_HOSTS) if (host == d || host.endsWith(".$d")) return true
+    adVerdicts[host]?.let { return it }
+    val verdict = computeAdHost(host)
+    if (adVerdicts.size > 4096) adVerdicts.clear()
+    adVerdicts[host] = verdict
+    return verdict
+}
+
+private fun computeAdHost(host: String): Boolean {
+    // Suffix walk against the set: a.b.doubleclick.net checks
+    // itself, then b.doubleclick.net, then doubleclick.net...
+    var suffix = host
+    while (true) {
+        if (suffix in AD_HOST_SET) return true
+        val dot = suffix.indexOf('.')
+        if (dot < 0) break
+        suffix = suffix.substring(dot + 1)
+    }
     // Rotating ad domains keep the network name, change the TLD /
     // prefix (exoclick-ads.example, juicyads2.example): match the
     // network label inside any host label, plus plain ad-server
     // subdomains. Subresource + cross-site nav only, so a video
     // CDN file is never touched by this.
-    val labels = host.split('.')
-    for (label in labels) {
-        if (label in listOf("ads", "adserver", "adservice", "popunder",
-                "popads", "adsterra", "exoclick", "juicyads",
-                "trafficjunky", "hilltopads", "clickadu", "propellerads",
-                "monetag", "trafficstars", "clickaine")) return true
-        if (label.contains("exoclick") || label.contains("juicyads") ||
-            label.contains("trafficjunky") || label.contains("adsterra") ||
-            label.contains("hilltopads") || label.contains("popunder"))
-            return true
+    for (label in host.split('.')) {
+        if (label in AD_LABELS) return true
+        for (part in AD_LABEL_PARTS)
+            if (label.contains(part)) return true
     }
     return false
 }

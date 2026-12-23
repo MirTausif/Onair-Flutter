@@ -218,40 +218,47 @@ Future<Set<String>> removedChannels() async {
 // endless response cannot OOM the phone (16k channels is a few MB).
 const _maxPlaylistBytes = 32 << 20;
 
+// Shared, never closed: a fresh HttpClient per playlist threw away
+// keep-alive, so reloading/retrying an imported playlist (and every
+// parallel playlist on the same host) paid a new TLS handshake each
+// time. HttpOverrides (main.dart) still caps connections per host
+// and idleTimeout reaps unused sockets.
+HttpClient? _playlistClient;
+HttpClient get _client => _playlistClient ??= HttpClient()
+  ..connectionTimeout = const Duration(seconds: 15);
+
+// Decode + parse both in the isolate: utf8.decode of a multi-MB
+// playlist ran on the UI thread before compute() even started,
+// freezing scroll/animation for the whole decode.
+List<Channel> _parseBytes(Uint8List bytes) =>
+    parseM3u(utf8.decode(bytes, allowMalformed: true));
+
 Future<List<Channel>> fetchPlaylist(String url) async {
   if (url.startsWith('file:')) {
     final file = File(url.substring(5));
     if (await file.length() > _maxPlaylistBytes) {
       throw const FormatException('Playlist too large');
     }
-    final text = utf8.decode(await file.readAsBytes(), allowMalformed: true);
-    final list = await compute(parseM3u, text);
+    final list = await compute(_parseBytes, await file.readAsBytes());
     if (list.isEmpty) throw const FormatException('No channels');
     return list;
   }
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
-  try {
-    final res = await (await client.getUrl(Uri.parse(url))).close();
-    if (res.statusCode != 200) throw HttpException('HTTP ${res.statusCode}');
-    // connectionTimeout only covers connecting; a stalled body would
-    // otherwise leave the library spinner up forever.
-    // BytesBuilder, not List.addAll: addAll re-copied the whole
-    // accumulated body per chunk (quadratic on a multi-MB playlist).
-    final body = BytesBuilder(copy: false);
-    await for (final chunk
-        in res.timeout(const Duration(seconds: 30))) {
-      body.add(chunk);
-      if (body.length > _maxPlaylistBytes) {
-        throw const FormatException('Playlist too large');
-      }
+  final res = await (await _client.getUrl(Uri.parse(url))).close();
+  if (res.statusCode != 200) throw HttpException('HTTP ${res.statusCode}');
+  // connectionTimeout only covers connecting; a stalled body would
+  // otherwise leave the library spinner up forever.
+  // BytesBuilder, not List.addAll: addAll re-copied the whole
+  // accumulated body per chunk (quadratic on a multi-MB playlist).
+  final body = BytesBuilder(copy: false);
+  await for (final chunk in res.timeout(const Duration(seconds: 30))) {
+    body.add(chunk);
+    if (body.length > _maxPlaylistBytes) {
+      throw const FormatException('Playlist too large');
     }
-    final text = utf8.decode(body.takeBytes(), allowMalformed: true);
-    final list = await compute(parseM3u, text);
-    if (list.isEmpty) throw const FormatException('No channels');
-    return list;
-  } finally {
-    client.close();
   }
+  final list = await compute(_parseBytes, body.takeBytes());
+  if (list.isEmpty) throw const FormatException('No channels');
+  return list;
 }
 
 List<Channel> _decode(Uint8List bytes) =>

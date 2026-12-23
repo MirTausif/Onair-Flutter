@@ -65,18 +65,36 @@ class OnairGlass {
         stops: const [0, .55, 1],
       );
 
-  static bool isMono(BuildContext context) {
-    final c = Theme.of(context).colorScheme;
-    return c.primary == accents['mono']![c.brightness == Brightness.dark ? 0 : 1];
-  }
+  static bool _isMono(ColorScheme c) =>
+      c.primary == accents['mono']![c.brightness == Brightness.dark ? 0 : 1];
+
+  static bool isMono(BuildContext context) =>
+      _isMono(Theme.of(context).colorScheme);
+
+  static Color _hueOf(ColorScheme c) => _isMono(c) ? violet : c.primary;
 
   /// Ambient hue: purple-blue for mono, the chosen accent otherwise.
   static Color hue(BuildContext context) =>
-      isMono(context) ? violet : Theme.of(context).colorScheme.primary;
+      _hueOf(Theme.of(context).colorScheme);
+
+  // Gradients/borders/shadows are immutable but were rebuilt (with
+  // fresh Color allocations) for every card on every scroll build.
+  // Memoized on their exact inputs, so the painted result is
+  // identical and repeat builds allocate nothing. Maps stay tiny:
+  // inputs are (dark, accent hue) / (style, gfx, scheme, radius).
+  static final _cardGradients = <(bool, Color), LinearGradient>{};
+  static final _heroGradients = <(bool, Color), LinearGradient>{};
+  static final _glowShadows = <(bool, Color, String, bool), List<BoxShadow>>{};
 
   static LinearGradient cardGradient(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final h = hue(context);
+    final scheme = Theme.of(context).colorScheme;
+    final dark = scheme.brightness == Brightness.dark;
+    final h = _hueOf(scheme);
+    return _cardGradients.putIfAbsent(
+        (dark, h), () => _cardGradient(dark, h));
+  }
+
+  static LinearGradient _cardGradient(bool dark, Color h) {
     return LinearGradient(
       begin: Alignment.topLeft,
       end: Alignment.bottomRight,
@@ -101,42 +119,54 @@ class OnairGlass {
   }
 
   static LinearGradient heroGradient(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final h = hue(context);
-    return LinearGradient(
-      begin: Alignment.topLeft,
-      end: Alignment.bottomRight,
-      colors: dark
-          ? [h.withValues(alpha: .16), indigo.withValues(alpha: .12), blue.withValues(alpha: .07)]
-          : [h.withValues(alpha: .30), indigo.withValues(alpha: .22), blue.withValues(alpha: .18)],
+    final scheme = Theme.of(context).colorScheme;
+    final dark = scheme.brightness == Brightness.dark;
+    final h = _hueOf(scheme);
+    return _heroGradients.putIfAbsent(
+      (dark, h),
+      () => LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: dark
+            ? [h.withValues(alpha: .16), indigo.withValues(alpha: .12), blue.withValues(alpha: .07)]
+            : [h.withValues(alpha: .30), indigo.withValues(alpha: .22), blue.withValues(alpha: .18)],
+      ),
     );
   }
 
-  static Border border(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    // Old --lg-edge: white .15 dark / .75 light.
-    return Border.all(
-        color: Colors.white.withValues(alpha: dark ? .15 : .75));
-  }
+  // Old --lg-edge: white .15 dark / .75 light.
+  static final _borderDark =
+      Border.all(color: Colors.white.withValues(alpha: .15));
+  static final _borderLight =
+      Border.all(color: Colors.white.withValues(alpha: .75));
+
+  static Border border(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+          ? _borderDark
+          : _borderLight;
 
   /// Coloured depth shadow. Lite graphics: none. Balanced: half blur.
   static List<BoxShadow> glowShadow(BuildContext context, {bool strong = false}) {
     final gfx = gfxOf(context);
     if (gfx == 'lite') return const [];
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final blur = (strong ? 34.0 : 22.0) / (gfx == 'balanced' ? 2 : 1);
-    return [
-      BoxShadow(
-          color: Colors.black.withValues(alpha: dark ? .48 : .16),
-          blurRadius: blur,
-          offset: const Offset(0, 10),
-          blurStyle: BlurStyle.outer),
-      BoxShadow(
-          color: hue(context).withValues(alpha: dark ? (strong ? .16 : .09) : .10),
-          blurRadius: blur + 8,
-          offset: const Offset(0, 6),
-          blurStyle: BlurStyle.outer),
-    ];
+    final scheme = Theme.of(context).colorScheme;
+    final dark = scheme.brightness == Brightness.dark;
+    final h = _hueOf(scheme);
+    return _glowShadows.putIfAbsent((dark, h, gfx, strong), () {
+      final blur = (strong ? 34.0 : 22.0) / (gfx == 'balanced' ? 2 : 1);
+      return [
+        BoxShadow(
+            color: Colors.black.withValues(alpha: dark ? .48 : .16),
+            blurRadius: blur,
+            offset: const Offset(0, 10),
+            blurStyle: BlurStyle.outer),
+        BoxShadow(
+            color: h.withValues(alpha: dark ? (strong ? .16 : .09) : .10),
+            blurRadius: blur + 8,
+            offset: const Offset(0, 6),
+            blurStyle: BlurStyle.outer),
+      ];
+    });
   }
 
   static BoxDecoration card(BuildContext context,
@@ -339,8 +369,33 @@ String styleOf(BuildContext context) =>
 String gfxOf(BuildContext context) =>
     Theme.of(context).extension<StyleX>()?.gfx ?? 'high';
 
-/// Card look for every style except Liquid Glass.
+/// Card look for every style except Liquid Glass. Memoized on its
+/// exact inputs (immutable decoration, identical paint): every
+/// scrolling card in glass/clay/neo/... rebuilt the decoration,
+/// gradient and shadow list on every build. Capped; radius varies
+/// per call site, so a full cache just resets.
+final _styleBoxes =
+    <(String, String, Brightness, Color, Color, Color, double), BoxDecoration>{};
+
 BoxDecoration styleBox(BuildContext context, double radius) {
+  final c = Theme.of(context).colorScheme;
+  final key = (
+    styleOf(context),
+    gfxOf(context),
+    c.brightness,
+    c.primary,
+    c.onSurface,
+    c.surface,
+    radius,
+  );
+  final hit = _styleBoxes[key];
+  if (hit != null) return hit;
+  final built = _styleBox(context, radius);
+  if (_styleBoxes.length >= 64) _styleBoxes.clear();
+  return _styleBoxes[key] = built;
+}
+
+BoxDecoration _styleBox(BuildContext context, double radius) {
   final c = Theme.of(context).colorScheme;
   final dark = c.brightness == Brightness.dark;
   final mono =
@@ -747,6 +802,8 @@ class _PickState<T> extends State<Pick<T>> {
           ),
           child: Builder(builder: (sheet) {
         final entries = items.entries.toList(growable: false);
+        // Hoisted: itemBuilder re-ran Theme.of per row per build.
+        final scheme = Theme.of(sheet).colorScheme;
         return SafeArea(
           // Cap the sheet: shrinkWrap alone overflowed short/landscape
           // screens with the 9-item Style list.
@@ -764,17 +821,15 @@ class _PickState<T> extends State<Pick<T>> {
                     padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
                     child: Text(title,
                         style: TextStyle(
-                            color: Theme.of(sheet).colorScheme.onSurface,
+                            color: scheme.onSurface,
                             fontWeight: FontWeight.w700)));
               }
               final e = entries[i - (title.isEmpty ? 0 : 1)];
               return ListTile(
                 shape: const StadiumBorder(),
                 selected: e.key == value,
-                selectedTileColor: Theme.of(sheet)
-                    .colorScheme
-                    .onSurface
-                    .withValues(alpha: .09),
+                selectedTileColor:
+                    scheme.onSurface.withValues(alpha: .09),
                 title: Text(e.value),
                 trailing: e.key == value ? const Icon(Icons.check) : null,
                 onTap: () => Navigator.pop(sheet, e.key),
@@ -880,21 +935,33 @@ class Glass extends StatefulWidget {
 }
 
 class _GlassState extends State<Glass> {
-  bool _down = false;
-  Alignment _at = Alignment.center;
+  // Press state in a notifier, not setState: setState rebuilt the
+  // whole card subtree (poster, texts, badges) on every tap down/up
+  // when only the scale + touch-glow change. The builder below
+  // receives widget.child untouched, so it is never rebuilt by a
+  // press. Same scale, glow, timing and semantics as before.
+  final _pressState =
+      ValueNotifier<(bool, Alignment)>((false, Alignment.center));
 
   void _press(TapDownDetails d) {
     final s = context.size;
     if (s == null || s.isEmpty) return;
-    setState(() {
-      _down = true;
-      _at = Alignment(d.localPosition.dx / s.width * 2 - 1,
-          d.localPosition.dy / s.height * 2 - 1);
-    });
+    _pressState.value = (
+      true,
+      Alignment(d.localPosition.dx / s.width * 2 - 1,
+          d.localPosition.dy / s.height * 2 - 1)
+    );
   }
 
   void _release() {
-    if (_down) setState(() => _down = false);
+    final (down, at) = _pressState.value;
+    if (down) _pressState.value = (false, at);
+  }
+
+  @override
+  void dispose() {
+    _pressState.dispose();
+    super.dispose();
   }
 
   @override
@@ -917,7 +984,7 @@ class _GlassState extends State<Glass> {
           on: widget.glow && const ['glass', 'spat'].contains(style)));
       // Static card: no gesture arena, no AnimatedScale ticker.
       if (!tappable) return card;
-      return _button(card);
+      return _button((_, child) => child, card);
     }
     final gfx = gfxOf(context);
     // Static liquid card (most settings/home cards): gradient + rim
@@ -947,52 +1014,70 @@ class _GlassState extends State<Glass> {
         ),
       );
     }
-    return _button(_frost(CustomPaint(
-          painter: gfx == 'high' ? GlassShine(widget.radius) : null,
-          // Lite draws no rim or shine; Balanced keeps the rim only.
-          foregroundPainter: gfx == 'lite'
-              ? null
-              : GlassEdge(widget.radius,
-                  simple: gfx == 'balanced', dark: dark),
-          child: DecoratedBox(
+    // Captured before the press builder so it needs no Theme
+    // lookup of its own; identical decoration to _frost's.
+    final shadow = widget.glow && gfx != 'lite'
+        ? OnairGlass.glowShadow(context)
+        : null;
+    final gradient = OnairGlass.cardGradient(context);
+    return _button((press, child) {
+      final (down, at) = press;
+      final body = CustomPaint(
+        painter: gfx == 'high' ? GlassShine(widget.radius) : null,
+        // Lite draws no rim or shine; Balanced keeps the rim only.
+        foregroundPainter: gfx == 'lite'
+            ? null
+            : GlassEdge(widget.radius,
+                simple: gfx == 'balanced', dark: dark),
+        child: DecoratedBox(
+          decoration: BoxDecoration(borderRadius: r, gradient: gradient),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 220),
+            padding: widget.padding,
             decoration: BoxDecoration(
               borderRadius: r,
-              gradient: OnairGlass.cardGradient(context),
+              gradient: RadialGradient(center: at, radius: 1.2, colors: [
+                c.primary.withValues(alpha: down ? .28 : 0),
+                c.primary.withValues(alpha: 0),
+              ]),
             ),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 220),
-              padding: widget.padding,
-              decoration: BoxDecoration(
-                borderRadius: r,
-                gradient: RadialGradient(center: _at, radius: 1.2, colors: [
-                  c.primary.withValues(alpha: _down ? .28 : 0),
-                  c.primary.withValues(alpha: 0),
-                ]),
-              ),
-              child: widget.child,
-            ),
+            child: child,
           ),
-        ), r, dark));
+        ),
+      );
+      return shadow == null
+          ? body
+          : DecoratedBox(
+              decoration: BoxDecoration(borderRadius: r, boxShadow: shadow),
+              child: body);
+    }, widget.child);
   }
 
   /// Central TalkBack fix: every tappable Glass is a real button
   /// semantics node. Without semanticLabel the label merges from
   /// the card's text; with one, child semantics are excluded so
   /// the title is announced exactly once.
-  Widget _button(Widget child) {
+  Widget _button(
+      Widget Function((bool, Alignment) press, Widget child) build,
+      Widget child) {
     final Widget gesture = GestureDetector(
       onTapDown: _press,
       onTapUp: (_) => _release(),
       onTapCancel: _release,
       onTap: widget.onTap,
-      child: AnimatedScale(
-        scale: _down ? 0.97 : 1,
-        duration: const Duration(milliseconds: 140),
-        curve: Curves.easeOut,
-        // Raster-cache the card: the press scale then transforms a
-        // cached layer instead of repainting gradient+rim+child
-        // (incl. poster) on every animation frame.
-        child: RepaintBoundary(child: child),
+      child: ValueListenableBuilder<(bool, Alignment)>(
+        valueListenable: _pressState,
+        // Passed through untouched: a press never rebuilds it.
+        child: child,
+        builder: (_, press, child) => AnimatedScale(
+          scale: press.$1 ? 0.97 : 1,
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOut,
+          // Raster-cache the card: the press scale then transforms a
+          // cached layer instead of repainting gradient+rim+child
+          // (incl. poster) on every animation frame.
+          child: RepaintBoundary(child: build(press, child!)),
+        ),
       ),
     );
     // An empty label must not exclude the child text and announce
@@ -1148,6 +1233,13 @@ class _MarqueeRowState extends State<MarqueeRow>
   Duration _last = Duration.zero;
   DateTime _holdUntil = DateTime.fromMillisecondsSinceEpoch(0);
   bool _seeded = false;
+  // Covered by a pushed page/dialog: the row is still "onscreen"
+  // geometrically, so the dy check below never paused it and it
+  // kept jumpTo-ing (layout+paint) under every detail page.
+  // Read in build (proper dependency), checked in _tick.
+  bool _covered = false;
+  bool _onscreen = true;
+  int _frame = 0;
 
   double get _setWidth => widget.itemCount * widget.itemWidth;
 
@@ -1156,25 +1248,48 @@ class _MarqueeRowState extends State<MarqueeRow>
     super.initState();
     _anim = AnimationController(
         vsync: this, duration: const Duration(days: 1))
-      ..addListener(_tick)
-      ..forward();
+      ..addListener(_tick);
+    if (widget.itemCount > 0) _anim.forward();
+  }
+
+  @override
+  void didUpdateWidget(MarqueeRow old) {
+    super.didUpdateWidget(old);
+    // Empty row: no ticker at all (it ticked forever doing
+    // nothing). Filled again: resume from the same offset.
+    if (widget.itemCount == 0) {
+      _anim.stop();
+    } else if (!_anim.isAnimating) {
+      _last = _anim.lastElapsedDuration ?? Duration.zero;
+      _anim.forward();
+    }
   }
 
   void _tick() {
     if (!_ctl.hasClients || widget.itemCount == 0) return;
+    if (_covered) {
+      _last = _anim.lastElapsedDuration ?? _last;
+      return;
+    }
     // Offscreen marquee (scrolled past / below the fold) must not
     // jumpTo every frame: two Show platform rows plus studio rows
     // elsewhere kept layout+paint scheduling alive while the user
     // was reading rows far below. Position resumes on return
-    // because _last still advances below.
-    final box = context.findRenderObject();
-    if (box is RenderBox && box.hasSize) {
-      final dy = box.localToGlobal(Offset.zero).dy;
-      final screenH = MediaQuery.sizeOf(context).height;
-      if (dy > screenH || dy + box.size.height < 0) {
-        _last = _anim.lastElapsedDuration ?? _last;
-        return;
+    // because _last still advances below. The geometry check
+    // (localToGlobal walk + MediaQuery) runs every 12th tick, not
+    // every frame: at 120Hz that is a 100ms pause/resume lag at
+    // the fold edge, invisible at marquee speed.
+    if (++_frame % 12 == 1) {
+      final box = context.findRenderObject();
+      if (box is RenderBox && box.hasSize) {
+        final dy = box.localToGlobal(Offset.zero).dy;
+        final screenH = MediaQuery.sizeOf(context).height;
+        _onscreen = dy <= screenH && dy + box.size.height >= 0;
       }
+    }
+    if (!_onscreen) {
+      _last = _anim.lastElapsedDuration ?? _last;
+      return;
     }
     final Duration now = _anim.lastElapsedDuration ?? Duration.zero;
     final double dt =
@@ -1206,6 +1321,7 @@ class _MarqueeRowState extends State<MarqueeRow>
 
   @override
   Widget build(BuildContext context) {
+    _covered = !(ModalRoute.of(context)?.isCurrent ?? true);
     if (widget.itemCount == 0) return SizedBox(height: widget.height);
     return SizedBox(
       height: widget.height,

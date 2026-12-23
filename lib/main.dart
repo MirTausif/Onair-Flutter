@@ -154,13 +154,47 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
       graphics.value = g == 'balanced' || g == 'lite' ? g! : 'high';
     }
     if (!mounted) return;
+    final nextMode =
+        _modeTouched ? mode : ThemeMode.values.asNameMap()[m] ?? ThemeMode.dark;
+    final nextAccent =
+        _accentTouched ? accent : accents.containsKey(a) ? a! : 'mono';
+    final nextStyle =
+        _styleTouched ? style : styles.containsKey(s) ? s! : 'liquid';
+    // Saved values equal the defaults (common case): setState
+    // anyway rebuilt MaterialApp + the whole Shell tree during
+    // the first frames for no visual change.
+    if (nextMode == mode && nextAccent == accent && nextStyle == style) {
+      return;
+    }
     setState(() {
-      if (!_modeTouched) {
-        mode = ThemeMode.values.asNameMap()[m] ?? ThemeMode.dark;
-      }
-      if (!_accentTouched) accent = accents.containsKey(a) ? a! : 'mono';
-      if (!_styleTouched) style = styles.containsKey(s) ? s! : 'liquid';
+      mode = nextMode;
+      accent = nextAccent;
+      style = nextStyle;
     });
+  }
+
+  // Stable identities: inline closures/a fresh observer list on
+  // every build made Shell's props (and its Settings-page cache
+  // key) miss on every language/graphics toggle, rebuilding the
+  // hidden Settings tree each time.
+  final _observers = [PushOnceObserver()];
+
+  void _onStyle(String s) {
+    _styleTouched = true;
+    setState(() => style = s);
+    setPref('style', s);
+  }
+
+  void _onMode(ThemeMode m) {
+    _modeTouched = true;
+    setState(() => mode = m);
+    setPref('theme', m.name);
+  }
+
+  void _onAccent(String a) {
+    _accentTouched = true;
+    setState(() => accent = a);
+    setPref('accent', a);
   }
 
   @override
@@ -186,7 +220,7 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
       debugShowCheckedModeBanner: false,
       scrollBehavior: const _OnairScroll(),
       // Clears the pushOnce double-tap window when its route pops.
-      navigatorObservers: [PushOnceObserver()],
+      navigatorObservers: _observers,
       // Cap system font scaling at 1.3: the dense poster grids and
       // fixed-height rows are laid out for ~1.0 (old HTML app used
       // fixed px), and beyond 1.3 they overflow/clip instead of
@@ -220,21 +254,9 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
         mode: mode,
         accent: accent,
         style: style,
-        onStyle: (s) {
-          _styleTouched = true;
-          setState(() => style = s);
-          setPref('style', s);
-        },
-        onMode: (m) {
-          _modeTouched = true;
-          setState(() => mode = m);
-          setPref('theme', m.name);
-        },
-        onAccent: (a) {
-          _accentTouched = true;
-          setState(() => accent = a);
-          setPref('accent', a);
-        },
+        onStyle: _onStyle,
+        onMode: _onMode,
+        onAccent: _onAccent,
               )
             : const _LoginScreen(),
         ),
@@ -258,6 +280,10 @@ class _SplashGate extends StatefulWidget {
 
 class _SplashGateState extends State<_SplashGate> {
   bool _done = false;
+  // After the fade, drop the splash from the tree entirely: at
+  // opacity 0 it still composited a full-screen background layer
+  // (gradient + glows + wordmark) over the app for its whole life.
+  bool _gone = false;
   Timer? _t;
 
   @override
@@ -278,13 +304,18 @@ class _SplashGateState extends State<_SplashGate> {
   }
 
   @override
-  Widget build(BuildContext context) => Stack(children: [
-        widget.child,
-        IgnorePointer(
-          ignoring: _done,
-          child: AnimatedOpacity(
-            opacity: _done ? 0 : 1,
-            duration: const Duration(milliseconds: 300),
+  Widget build(BuildContext context) => _gone
+      ? widget.child
+      : Stack(children: [
+          widget.child,
+          IgnorePointer(
+            ignoring: _done,
+            child: AnimatedOpacity(
+              opacity: _done ? 0 : 1,
+              duration: const Duration(milliseconds: 300),
+              onEnd: () {
+                if (_done && mounted) setState(() => _gone = true);
+              },
             child: const OnairBackground(
               brand: true,
               child: Center(

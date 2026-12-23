@@ -733,6 +733,8 @@ class _NavBarState extends State<_NavBar> {
     final dark = c.brightness == Brightness.dark;
     final r = BorderRadius.circular(26);
     final gfx = gfxOf(context);
+    // Hoisted: styleOf was re-run 5x per nav build.
+    final style = styleOf(context);
     final Widget items = LayoutBuilder(builder: (context, box) {
       // 5 visible (Ruposh 2026-12-23); the rest scroll sideways.
       final w = (box.maxWidth - 12) / 5; // old #nav padding 6
@@ -777,7 +779,7 @@ class _NavBarState extends State<_NavBar> {
       );
     });
     // Lite/Balanced: no backdrop blur at all, just a solid/translucent bar.
-    if (gfx != 'high' || styleOf(context) != 'liquid') {
+    if (gfx != 'high' || style != 'liquid') {
       return SafeArea(
         top: false,
         minimum: const EdgeInsets.only(bottom: 12),
@@ -786,9 +788,9 @@ class _NavBarState extends State<_NavBar> {
           child: DecoratedBox(
             decoration: BoxDecoration(
               borderRadius: r,
-              color: styleOf(context) == 'liquid'
+              color: style == 'liquid'
                   ? c.surface.withValues(alpha: .94)
-                  : (const ['glass', 'spat'].contains(styleOf(context))
+                  : (const ['glass', 'spat'].contains(style)
                       ? c.surface.withValues(alpha: .92)
                       : null),
             ),
@@ -799,7 +801,7 @@ class _NavBarState extends State<_NavBar> {
               borderRadius: r,
               child: CustomPaint(
                 foregroundPainter:
-                    styleOf(context) == 'liquid' && gfx != 'lite'
+                    style == 'liquid' && gfx != 'lite'
                         ? GlassEdge(26, simple: true, dark: dark)
                         : null,
                 child: Container(
@@ -809,7 +811,7 @@ class _NavBarState extends State<_NavBar> {
               // first/last tab. Now the edge gap is 6dp, same as
               // top/bottom, and the capsule stays fully inside.
               padding: const EdgeInsets.all(6),
-              decoration: styleOf(context) == 'liquid'
+              decoration: style == 'liquid'
                   ? BoxDecoration(
                       borderRadius: r,
                       gradient: LinearGradient(
@@ -988,17 +990,22 @@ class _NavButton extends StatefulWidget {
 }
 
 class _NavButtonState extends State<_NavButton> {
-  bool _down = false;
-  
+  // Notifier, not setState: a press only changes the scale, but
+  // setState rebuilt capsule + icon + label on every tap down/up.
+  final _down = ValueNotifier<bool>(false);
 
   void _press(TapDownDetails d) {
     final s = context.size;
     if (s == null || s.isEmpty) return;
-    setState(() => _down = true);
+    _down.value = true;
   }
 
-  void _release() {
-    if (_down) setState(() => _down = false);
+  void _release() => _down.value = false;
+
+  @override
+  void dispose() {
+    _down.dispose();
+    super.dispose();
   }
 
   @override
@@ -1021,9 +1028,9 @@ class _NavButtonState extends State<_NavButton> {
         onTapUp: (_) => _release(),
         onTapCancel: _release,
         onTap: widget.onTap,
-        child: AnimatedScale(
-          scale: _down ? .92 : 1,
-          duration: const Duration(milliseconds: 120),
+        child: ValueListenableBuilder<bool>(
+          valueListenable: _down,
+          // Passed through untouched: a press never rebuilds it.
           child: Stack(alignment: Alignment.center, children: [
             if (widget.active)
               Positioned.fill(
@@ -1055,6 +1062,11 @@ class _NavButtonState extends State<_NavButton> {
               ],
             ),
           ]),
+          builder: (_, down, child) => AnimatedScale(
+            scale: down ? .92 : 1,
+            duration: const Duration(milliseconds: 120),
+            child: child,
+          ),
         ),
       ),
     );

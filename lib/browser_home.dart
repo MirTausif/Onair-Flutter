@@ -30,6 +30,65 @@ String _toUrl(String t) {
   return 'https://www.google.com/search?q=${Uri.encodeQueryComponent(t)}';
 }
 
+/// One BrowsOn tab (old PageTab): only the open tab has a live
+/// native page; the rest keep url/title/undercover here and reopen
+/// through the existing native browser route when picked.
+class _Tab {
+  _Tab({this.url = '', this.title = '', this.undercover = false});
+  String url;
+  String title;
+  bool undercover;
+  String get label => title.isNotEmpty
+      ? title
+      : url.isEmpty
+          ? (undercover ? 'Undercover home' : 'BrowsOn home')
+          : (Uri.tryParse(url)?.host ?? url);
+}
+
+/// Shared plain fetch (Smart search engines + detected-video scan):
+/// old desktop UA, capped body, null on any failure — never faked.
+const _ua =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+Future<String?> _fetchText(String url,
+    {Map<String, String>? headers,
+    Duration timeout = const Duration(seconds: 8),
+    int cap = 1500000}) async {
+  final client = HttpClient()..connectionTimeout = timeout;
+  try {
+    final req = await client.getUrl(Uri.parse(url)).timeout(timeout);
+    req.headers.set(HttpHeaders.userAgentHeader, _ua);
+    req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
+    headers?.forEach(req.headers.set);
+    final res = await req.close().timeout(timeout);
+    if (res.statusCode < 200 || res.statusCode > 299) {
+      await res.drain<void>().catchError((_) {});
+      return null;
+    }
+    final buf = StringBuffer();
+    await for (final chunk in res.transform(utf8.decoder)) {
+      buf.write(chunk);
+      if (buf.length > cap) break;
+    }
+    return buf.toString();
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+String _cleanHtml(String h) => h
+    .replaceAll(RegExp(r'<[^>]*>'), ' ')
+    .replaceAll('&amp;', '&')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .replaceAll('&apos;', "'")
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&nbsp;', ' ')
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .trim();
+
 class BrowserHome extends StatefulWidget {
   const BrowserHome({super.key, this.onSettings});
   final VoidCallback? onSettings;
@@ -49,6 +108,16 @@ class _BrowserHomeState extends State<BrowserHome>
   // be overwritten by that load.
   final _touched = <String>{};
   String findQuery = '';
+  // Real multi-tab state (old tab wheel data): switcher sheet,
+  // badge count and reopen all read this list.
+  List<_Tab> tabs = [_Tab()];
+  int cur = 0;
+  _Tab get tab => tabs[cur.clamp(0, tabs.length - 1)];
+  // Detected videos for the current tab page (Dart-side scan;
+  // native BrowserActivity exposes no sniff API).
+  List<String> detected = [];
+  String _detectedFor = '';
+  bool _scanning = false;
 
   @override
   void initState() {
@@ -77,6 +146,245 @@ class _BrowserHomeState extends State<BrowserHome>
       }
     }).catchError((Object e) => debugPrint('Hidden shortcuts: $e'));
     _loadToggles();
+    _loadTabs();
+  }
+
+  void _loadTabs() {
+    _ch.invokeMethod<String>('get', {'key': 'browserTabs'}).then((s) {
+      if (s == null || !mounted) return;
+      try {
+        final o = jsonDecode(s) as Map;
+        final list = [
+          for (final t in o['tabs'] as List)
+            if (t is Map)
+              _Tab(url: '${t['u'] ?? ''}', title: '${t['t'] ?? ''}')
+        ];
+        if (list.isEmpty) return;
+        setState(() {
+          tabs = list;
+          cur = ((o['cur'] as num?)?.toInt() ?? 0)
+              .clamp(0, tabs.length - 1);
+        });
+        _scanDetected();
+      } catch (e) {
+        debugPrint('Tabs load failed: $e');
+      }
+    }).catchError((Object e) => debugPrint('Tabs failed: $e'));
+  }
+
+  /// Normal tabs persist; Undercover tabs never do (old wipe rule).
+  void _saveTabs() {
+    final normal = tabs.where((t) => !t.undercover).toList();
+    if (normal.isEmpty) return;
+    _ch.invokeMethod('set', {
+      'key': 'browserTabs',
+      'value': jsonEncode({
+        'cur': normal.indexOf(tab).clamp(0, normal.length - 1),
+        'tabs': [
+          for (final t in normal) {'u': t.url, 't': t.title}
+        ]
+      })
+    }).catchError((Object e) => debugPrint('Tabs save: $e'));
+  }
+
+  /// Open a page in the current tab (or a fresh Undercover tab when
+  /// the mode differs), recording url/title for the switcher.
+  void _browse(String url, {bool undercover = false}) {
+    if (url.startsWith('http')) {
+      setState(() {
+        if (tab.undercover != undercover) {
+          tabs.add(_Tab(undercover: undercover));
+          cur = tabs.length - 1;
+        }
+        tab.url = url;
+        tab.title = Uri.tryParse(url)?.host ?? url;
+        if (_detectedFor != url) detected = [];
+      });
+      _saveTabs();
+    }
+    browse(url, undercover: undercover);
+  }
+
+  void _newTab({bool undercover = false}) {
+    setState(() {
+      tabs.add(_Tab(undercover: undercover));
+      cur = tabs.length - 1;
+      bottom.clear();
+      smart.clear();
+      findQuery = '';
+      detected = [];
+      _detectedFor = '';
+    });
+    _saveTabs();
+    if (undercover) _browse('https://duckduckgo.com', undercover: true);
+  }
+
+  void _pickTab(int i) {
+    setState(() {
+      cur = i;
+      bottom.text = tab.url;
+      detected = [];
+      _detectedFor = '';
+    });
+    _saveTabs();
+    if (tab.url.startsWith('http')) {
+      browse(tab.url, undercover: tab.undercover);
+    } else {
+      _scanDetected();
+    }
+  }
+
+  void _closeTab(int i) {
+    setState(() {
+      tabs.removeAt(i);
+      if (tabs.isEmpty) tabs = [_Tab()];
+      if (i < cur) cur--;
+      if (cur >= tabs.length) cur = tabs.length - 1;
+      detected = [];
+      _detectedFor = '';
+    });
+    _saveTabs();
+    _scanDetected();
+  }
+
+  /// Real page titles from the native history mirror, so the
+  /// switcher shows page names, not just hosts.
+  void _refreshTabTitles() {
+    _ch.invokeMethod<String>('get', {'key': 'browserHistory'}).then((s) {
+      if (s == null || !mounted) return;
+      try {
+        final byUrl = <String, String>{
+          for (final l in jsonDecode(s) as List)
+            if (l is Map && '${l['t'] ?? ''}'.isNotEmpty)
+              '${l['u'] ?? ''}': '${l['t']}'
+        };
+        var changed = false;
+        for (final t in tabs) {
+          final title = byUrl[t.url];
+          if (title != null && title != t.title) {
+            t.title = title;
+            changed = true;
+          }
+        }
+        if (changed) {
+          setState(() {});
+          _saveTabs();
+        }
+      } catch (_) {}
+    }).catchError((Object e) => debugPrint('Tab titles: $e'));
+  }
+
+  /// Detected-videos scan of the current tab page: stream/file
+  /// links in the page HTML (m3u8/mpd first), ad streams dropped
+  /// by the bridge filter. JS-only players expose nothing here —
+  /// then no pill shows, honestly.
+  Future<void> _scanDetected({bool force = false}) async {
+    final url = tab.url;
+    if (!url.startsWith('http') || _scanning) return;
+    if (!force && _detectedFor == url) return;
+    _scanning = true;
+    final html = await _fetchText(url,
+        timeout: const Duration(seconds: 10), cap: 2000000);
+    _scanning = false;
+    if (!mounted || tab.url != url) return;
+    final found = <String>[];
+    if (html != null) {
+      final text = html.replaceAll(r'\/', '/').replaceAll('&amp;', '&');
+      final re = RegExp(
+          r'''https?://[^\s"'<>\\]+?\.(?:m3u8|mpd|mp4|webm|mkv|m4v)(?:\?[^\s"'<>\\]*)?''',
+          caseSensitive: false);
+      for (final m in re.allMatches(text)) {
+        var u = m.group(0)!;
+        while (u.endsWith(')') || u.endsWith(']') || u.endsWith(',')) {
+          u = u.substring(0, u.length - 1);
+        }
+        final host = Uri.tryParse(u)?.host ?? '';
+        if (!host.contains('.') || isHardAdStreamUrl(u)) continue;
+        if (!found.contains(u)) found.add(u);
+        if (found.length >= 80) break;
+      }
+      found.sort((a, b) {
+        int rank(String u) =>
+            u.contains('.m3u8') || u.contains('.mpd') ? 0 : 1;
+        return rank(a).compareTo(rank(b));
+      });
+    }
+    setState(() {
+      _detectedFor = url;
+      detected = found;
+    });
+  }
+
+  void _detectedSheet() {
+    final page = tab.url;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: OnairGlass.deepSolid,
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+      builder: (sheet) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const SizedBox(height: 10),
+          ListTile(
+            leading:
+                const Icon(Icons.play_circle_fill, color: Colors.white),
+            title: Text('${detected.length} videos found',
+                style: const TextStyle(
+                    color: Colors.white, fontWeight: FontWeight.w800)),
+            subtitle: Text(page,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white54)),
+            trailing: IconButton(
+              icon: const Icon(Icons.refresh, color: Colors.white),
+              tooltip: 'Scan again',
+              onPressed: () async {
+                Navigator.pop(sheet);
+                await _scanDetected(force: true);
+                if (mounted && detected.isNotEmpty) _detectedSheet();
+                if (mounted && detected.isEmpty) {
+                  _snack('No video found on this page');
+                }
+              },
+            ),
+          ),
+          Flexible(
+            child: ListView.builder(
+              shrinkWrap: true,
+              itemCount: detected.length,
+              itemBuilder: (_, i) {
+                final u = detected[i];
+                final kind = u.contains('.m3u8')
+                    ? 'HLS'
+                    : u.contains('.mpd')
+                        ? 'DASH'
+                        : 'Video';
+                return ListTile(
+                  leading: const Icon(Icons.play_arrow,
+                      color: Colors.white),
+                  title: Text('$kind · ${Uri.tryParse(u)?.host ?? u}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.white)),
+                  subtitle: Text(u,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.white54)),
+                  onTap: () {
+                    Navigator.pop(sheet);
+                    play(detected,
+                        List.filled(detected.length, tab.label), i,
+                        referer: page);
+                  },
+                );
+              },
+            ),
+          ),
+          const SizedBox(height: 10),
+        ]),
+      ),
+    );
   }
 
   // Coming back from a BrowsOn tab: its menu may have flipped
@@ -87,6 +395,8 @@ class _BrowserHomeState extends State<BrowserHome>
     if (state == AppLifecycleState.resumed) {
       _touched.clear();
       _loadToggles();
+      _refreshTabTitles();
+      _scanDetected(force: true);
     }
   }
 
@@ -158,7 +468,7 @@ class _BrowserHomeState extends State<BrowserHome>
                         borderRadius: BorderRadius.circular(3))),
                 row(Icons.visibility_off, 'New Undercover tab', () {
                   Navigator.pop(sheet);
-                  browse('https://duckduckgo.com', undercover: true);
+                  _newTab(undercover: true);
                 }),
                 row(Icons.star_border, 'Bookmarks', () {
                   Navigator.pop(sheet);
@@ -172,8 +482,7 @@ class _BrowserHomeState extends State<BrowserHome>
                 }),
                 row(Icons.download, 'Downloads', () {
                   Navigator.pop(sheet);
-                  _ch.invokeMethod('downloads').catchError(
-                      (Object e) => debugPrint('Downloads: $e'));
+                  _downloadsSheet();
                 }),
                 row(Icons.search, 'Find in page', () async {
                   Navigator.pop(sheet);
@@ -305,7 +614,7 @@ class _BrowserHomeState extends State<BrowserHome>
                     ),
                     onTap: () {
                       Navigator.pop(sheet);
-                      browse(l[1]);
+                      _browse(l[1]);
                     },
                   );
                 },
@@ -390,47 +699,144 @@ class _BrowserHomeState extends State<BrowserHome>
     if (findQuery.isNotEmpty) _snack('Showing matches for "$q"');
   }
 
+  /// Old tab switcher sheet: every tab (normal + Undercover),
+  /// tap to open it, x to close, new / undercover / close-all.
   void _tabs() {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: OnairGlass.deepSolid,
       shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
-      builder: (sheet) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const SizedBox(height: 10),
-          const ListTile(
-            leading: Icon(Icons.tab, color: Colors.white),
-            title: Text('1 tab · BrowsOn home',
-                style: TextStyle(color: Colors.white)),
-          ),
-          ListTile(
-            leading: const Icon(Icons.add, color: Colors.white),
-            title: const Text('New tab',
-                style: TextStyle(color: Colors.white)),
-            onTap: () {
-              Navigator.pop(sheet);
-              setState(() {
-                bottom.clear();
-                smart.clear();
-                findQuery = '';
-              });
-            },
-          ),
-          ListTile(
-            leading:
-                const Icon(Icons.visibility_off, color: Colors.white),
-            title: const Text('New undercover tab',
-                style: TextStyle(color: Colors.white)),
-            onTap: () {
-              Navigator.pop(sheet);
-              browse('https://duckduckgo.com', undercover: true);
-            },
-          ),
-          const SizedBox(height: 10),
-        ]),
+      builder: (sheet) => StatefulBuilder(
+        builder: (sheet, setSheet) => SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const SizedBox(height: 10),
+            ListTile(
+              leading: const Icon(Icons.tab, color: Colors.white),
+              title: Text(
+                  '${tabs.length} tab${tabs.length == 1 ? '' : 's'}',
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w800)),
+              trailing: tabs.length > 1
+                  ? TextButton(
+                      onPressed: () {
+                        setState(() {
+                          tabs = [_Tab()];
+                          cur = 0;
+                          detected = [];
+                          _detectedFor = '';
+                        });
+                        _saveTabs();
+                        Navigator.pop(sheet);
+                      },
+                      child: const Text('Close all tabs'))
+                  : null,
+            ),
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: tabs.length,
+                itemBuilder: (_, i) {
+                  final t = tabs[i];
+                  return ListTile(
+                    leading: t.undercover
+                        ? const Icon(Icons.visibility_off,
+                            color: Colors.white)
+                        : _favicon(t.label,
+                            t.url.isEmpty ? 'https://duckduckgo.com' : t.url),
+                    title: Text(t.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontWeight: i == cur
+                                ? FontWeight.w800
+                                : FontWeight.normal)),
+                    subtitle: Text(
+                        t.url.isEmpty
+                            ? (t.undercover
+                                ? 'Undercover tab'
+                                : 'BrowsOn home')
+                            : t.url,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style:
+                            const TextStyle(color: Colors.white54)),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.close,
+                          color: Colors.white54),
+                      tooltip: 'Close tab',
+                      onPressed: () {
+                        _closeTab(i);
+                        setSheet(() {});
+                      },
+                    ),
+                    onTap: () {
+                      Navigator.pop(sheet);
+                      _pickTab(i);
+                    },
+                  );
+                },
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.add, color: Colors.white),
+              title: const Text('New tab',
+                  style: TextStyle(color: Colors.white)),
+              onTap: () {
+                Navigator.pop(sheet);
+                _newTab();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.visibility_off,
+                  color: Colors.white),
+              title: const Text('New undercover tab',
+                  style: TextStyle(color: Colors.white)),
+              onTap: () {
+                Navigator.pop(sheet);
+                _newTab(undercover: true);
+              },
+            ),
+            const SizedBox(height: 10),
+          ]),
+        ),
       ),
     );
+  }
+
+  /// In-app Downloads sheet (old SM_DOWNLOADS) over the native
+  /// download engine via bridge dlList/dlAction; polls while open.
+  void _downloadsSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: OnairGlass.deepSolid,
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+      builder: (_) => _DownloadsSheet(
+        onSystem: () => _ch.invokeMethod('downloads').catchError(
+            (Object e) => debugPrint('Downloads: $e')),
+      ),
+    );
+  }
+
+  /// Smart search page (old onair.search): multi-engine merged.
+  void _smartGo(String text) {
+    final q = text.trim();
+    if (q.isEmpty) return;
+    if (RegExp(r'^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+([/?#]\S*)?$')
+        .hasMatch(q)) {
+      _browse('https://$q');
+      return;
+    }
+    pushOnce(
+        context,
+        MaterialPageRoute(
+            builder: (_) => _SmartSearch(
+                query: q, onOpen: (u) => _browse(u))));
   }
 
   void _speedTest() {
@@ -453,7 +859,7 @@ class _BrowserHomeState extends State<BrowserHome>
   }
 
   void _go(String text) {
-    if (text.trim().isNotEmpty) browse(_toUrl(text.trim()));
+    if (text.trim().isNotEmpty) _browse(_toUrl(text.trim()));
   }
 
   void _open(String url) {
@@ -461,7 +867,7 @@ class _BrowserHomeState extends State<BrowserHome>
       pushOnce(context,
           MaterialPageRoute(builder: (_) => const YouTubeScreen()));
     } else {
-      browse(url);
+      _browse(url);
     }
   }
 
@@ -527,7 +933,7 @@ class _BrowserHomeState extends State<BrowserHome>
   }
 
   Widget _field(TextEditingController c, String hint,
-          {bool mic = false}) =>
+          {bool mic = false, ValueChanged<String>? onSubmit}) =>
       Glass(
         radius: 30,
         padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -535,7 +941,7 @@ class _BrowserHomeState extends State<BrowserHome>
           controller: c,
           keyboardType: TextInputType.url,
           textInputAction: TextInputAction.go,
-          onSubmitted: _go,
+          onSubmitted: onSubmit ?? _go,
           decoration: InputDecoration(
               hintText: hint,
               icon: const Icon(Icons.search, size: 20),
@@ -633,12 +1039,12 @@ class _BrowserHomeState extends State<BrowserHome>
                       () => Navigator.pop(context), 'Back'),
                   const SizedBox(width: 8),
                   _round(
-                      const Stack(clipBehavior: Clip.none, children: [
-                        Icon(Icons.tab),
+                      Stack(clipBehavior: Clip.none, children: [
+                        const Icon(Icons.tab),
                         Positioned(
                           right: -6,
                           top: -6,
-                          child: Text('1',
+                          child: Text('${tabs.length}',
                               style: TextStyle(
                                   fontSize: 10,
                                   fontWeight: FontWeight.w800)),
@@ -667,11 +1073,7 @@ class _BrowserHomeState extends State<BrowserHome>
                     // New tab pill: fresh BrowsOn home (fields and
                     // find cleared), like the old new-tab button.
                     _round(const Icon(Icons.add), () {
-                      setState(() {
-                        bottom.clear();
-                        smart.clear();
-                        findQuery = '';
-                      });
+                      _newTab();
                       _snack('New tab');
                     }, 'New tab'),
                   ]),
@@ -691,8 +1093,7 @@ class _BrowserHomeState extends State<BrowserHome>
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 18),
                       child: Column(children: [
                         _rail(Icons.visibility_off, 'Undercover',
-                            () => browse('https://duckduckgo.com',
-                                undercover: true)),
+                            () => _newTab(undercover: true)),
                         const SizedBox(height: 20),
                         _rail(Icons.speed, 'Speed test', _speedTest),
                         const SizedBox(height: 20),
@@ -713,7 +1114,8 @@ class _BrowserHomeState extends State<BrowserHome>
                     Expanded(
                       child: Column(children: [
                         SizedBox(height: 220, width: double.infinity, child: CustomPaint(painter: _Orb())),
-                        _field(smart, 'Smart search', mic: true),
+                        _field(smart, 'Smart search',
+                            mic: true, onSubmit: _smartGo),
                       ]),
                     ),
                   ]),
@@ -769,6 +1171,27 @@ class _BrowserHomeState extends State<BrowserHome>
                   ),
                 ]),
               )),
+              if (detected.isNotEmpty)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 14,
+                  child: Center(
+                    child: Glass(
+                      radius: 30,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 18, vertical: 12),
+                      onTap: _detectedSheet,
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        const Icon(Icons.play_circle_fill, size: 20),
+                        const SizedBox(width: 8),
+                        Text('${detected.length} videos found',
+                            style: const TextStyle(
+                                fontWeight: FontWeight.w800)),
+                      ]),
+                    ),
+                  ),
+                ),
             ]),
           );
         }),
@@ -977,6 +1400,649 @@ class _SpeedTestState extends State<_SpeedTest> {
                 ),
               ),
             ]),
+          ]),
+        ),
+      );
+}
+
+/// In-app Downloads sheet: native engine rows (dlList), live poll,
+/// pause/resume/remove per row, pause-all/start-all/clear-finished,
+/// tap a finished file to play it. System Downloads stays as a
+/// fallback row (browser's own DownloadManager files live there).
+class _DownloadsSheet extends StatefulWidget {
+  const _DownloadsSheet({required this.onSystem});
+  final VoidCallback onSystem;
+  @override
+  State<_DownloadsSheet> createState() => _DownloadsSheetState();
+}
+
+class _DownloadsSheetState extends State<_DownloadsSheet> {
+  List<Map> rows = [];
+  bool loaded = false;
+  Timer? _poll;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+    _poll = Timer.periodic(const Duration(seconds: 1), (_) => _load());
+  }
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    final r = await dlList();
+    if (mounted) {
+      setState(() {
+        rows = r;
+        loaded = true;
+      });
+    }
+  }
+
+  String _size(num b) {
+    if (b <= 0) return '';
+    if (b < 1024 * 1024) return '${(b / 1024).toStringAsFixed(0)} KB';
+    if (b < 1024 * 1024 * 1024) {
+      return '${(b / 1048576).toStringAsFixed(1)} MB';
+    }
+    return '${(b / 1073741824).toStringAsFixed(2)} GB';
+  }
+
+  String _state(Map m) {
+    final st = '${m['state']}';
+    final done = (m['done'] as num?) ?? 0;
+    final total = (m['total'] as num?) ?? 0;
+    final speed = (m['speed'] as num?) ?? 0;
+    final pct = total > 0 ? ' ${(done * 100 / total).floor()}%' : '';
+    final size = total > 0
+        ? ' · ${_size(done)} / ${_size(total)}'
+        : done > 0
+            ? ' · ${_size(done)}'
+            : '';
+    return switch (st) {
+      'RUNNING' =>
+        'Downloading$pct$size${speed > 0 ? ' · ${_size(speed)}/s' : ''}',
+      'QUEUED' => 'Waiting$pct$size',
+      'SAVING' => 'Saving$size',
+      'WAITING_WIFI' => 'Waiting for Wi-Fi$pct$size',
+      'PAUSED' => 'Paused$pct$size',
+      'DONE' => 'Done$size',
+      'FAILED' => 'Failed${'${m['error']}'.isNotEmpty ? ' · ${m['error']}' : ''}',
+      _ => st,
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const SizedBox(height: 10),
+          ListTile(
+            leading: const Icon(Icons.download, color: Colors.white),
+            title: const Text('Downloads',
+                style: TextStyle(
+                    color: Colors.white, fontWeight: FontWeight.w800)),
+            trailing: rows.isEmpty
+                ? null
+                : PopupMenuButton<String>(
+                    icon: const Icon(Icons.more_vert, color: Colors.white),
+                    onSelected: (a) async {
+                      await dlAction(a);
+                      _load();
+                    },
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(
+                          value: 'pauseAll', child: Text('Pause all')),
+                      PopupMenuItem(
+                          value: 'startAll', child: Text('Start all')),
+                      PopupMenuItem(
+                          value: 'clearFinished',
+                          child: Text('Clear finished')),
+                    ],
+                  ),
+          ),
+          if (!loaded)
+            const Padding(
+                padding: EdgeInsets.all(24),
+                child: CircularProgressIndicator())
+          else if (rows.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(24),
+              child: Text('No downloads yet.',
+                  style: TextStyle(color: Colors.white54)),
+            )
+          else
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: rows.length,
+                itemBuilder: (_, i) {
+                  final m = rows[i];
+                  final id = (m['id'] as num?)?.toInt() ?? 0;
+                  final st = '${m['state']}';
+                  final prog = (m['progress'] as num?)?.toDouble() ?? -1;
+                  final out = '${m['out'] ?? ''}';
+                  final active = st == 'RUNNING' ||
+                      st == 'QUEUED' ||
+                      st == 'SAVING';
+                  return ListTile(
+                    leading: Icon(
+                        st == 'DONE'
+                            ? Icons.play_circle_fill
+                            : Icons.download,
+                        color: Colors.white),
+                    title: Text('${m['name'] ?? m['url'] ?? ''}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white)),
+                    subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(_state(m),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Colors.white54)),
+                          if (active && prog >= 0)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: LinearProgressIndicator(
+                                  value: prog.clamp(0, 1),
+                                  minHeight: 3),
+                            ),
+                        ]),
+                    trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                      if (active)
+                        IconButton(
+                          icon: const Icon(Icons.pause,
+                              color: Colors.white54),
+                          tooltip: 'Pause',
+                          onPressed: () async {
+                            await dlAction('pause', id);
+                            _load();
+                          },
+                        )
+                      else if (st == 'PAUSED' ||
+                          st == 'FAILED' ||
+                          st == 'WAITING_WIFI')
+                        IconButton(
+                          icon: const Icon(Icons.play_arrow,
+                              color: Colors.white54),
+                          tooltip: 'Resume',
+                          onPressed: () async {
+                            await dlAction('resume', id);
+                            _load();
+                          },
+                        ),
+                      IconButton(
+                        icon: const Icon(Icons.delete_outline,
+                            color: Colors.white54),
+                        tooltip: 'Remove',
+                        onPressed: () async {
+                          await dlAction('remove', id);
+                          _load();
+                        },
+                      ),
+                    ]),
+                    onTap: st == 'DONE' && out.isNotEmpty
+                        ? () {
+                            Navigator.pop(context);
+                            play([out], ['${m['name'] ?? 'Download'}'], 0);
+                          }
+                        : null,
+                  );
+                },
+              ),
+            ),
+          ListTile(
+            leading: const Icon(Icons.folder_open, color: Colors.white),
+            title: const Text('System Downloads',
+                style: TextStyle(color: Colors.white)),
+            onTap: () {
+              Navigator.pop(context);
+              widget.onSystem();
+            },
+          ),
+          const SizedBox(height: 10),
+        ]),
+      );
+}
+
+/// Onair Smart Search (old onair.search): asks the same six engines
+/// in the same order — DuckDuckGo, Bing, Brave, Marginalia, Google,
+/// Startpage — no safe search, merges answers: links found by more
+/// than one engine first, single-engine links after (old merge()).
+/// Engine chips say honestly which engines worked. Old Google/
+/// Startpage/Bing ran in a hidden WebView; here they are fetched
+/// directly, so a blocked engine shows as failed, never faked.
+class _SmartSearch extends StatefulWidget {
+  const _SmartSearch({required this.query, required this.onOpen});
+  final String query;
+  final ValueChanged<String> onOpen;
+  @override
+  State<_SmartSearch> createState() => _SmartSearchState();
+}
+
+class _Hit {
+  _Hit(this.title, this.url, this.snip, this.rank);
+  final String title, url, snip;
+  final int rank;
+}
+
+class _EngOut {
+  _EngOut(this.name, this.ok, this.err, this.hits);
+  final String name, err;
+  final bool ok;
+  final List<_Hit> hits;
+}
+
+class _Group {
+  _Group(this.title, this.url, this.snip, this.rankSum, this.engIdx);
+  String title, snip;
+  final String url;
+  int rankSum, count = 1;
+  final int engIdx;
+  final engines = <String>{};
+}
+
+class _SmartSearchState extends State<_SmartSearch> {
+  late final ctl = TextEditingController(text: widget.query);
+  List<_EngOut> outs = [];
+  List<_EngOut> _allOuts = [];
+  List<_Group> common = [], single = [];
+  bool loading = true;
+  int page = 1;
+  int _runId = 0;
+
+  static const _names = [
+    'DuckDuckGo',
+    'Bing',
+    'Brave',
+    'Marginalia',
+    'Google',
+    'Startpage'
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _run(widget.query, 1);
+  }
+
+  @override
+  void dispose() {
+    ctl.dispose();
+    super.dispose();
+  }
+
+  String _url(String name, String q, int p) {
+    final e = Uri.encodeQueryComponent(q);
+    return switch (name) {
+      'DuckDuckGo' =>
+        'https://html.duckduckgo.com/html/?q=$e&kl=wt-wt&kp=-2' +
+            (p > 1 ? '&s=${(p - 1) * 10}&dc=${(p - 1) * 10 + 1}' : ''),
+      'Bing' => 'https://www.bing.com/search?q=$e&adlt=off' +
+          (p > 1 ? '&first=${(p - 1) * 10 + 1}' : ''),
+      'Brave' => 'https://search.brave.com/search?q=$e&source=web' +
+          (p > 1 ? '&offset=${p - 1}' : ''),
+      'Marginalia' =>
+        'https://api2.marginalia-search.com/search?query=$e&count=20&nsfw=0&page=$p',
+      'Google' =>
+        'https://www.google.com/search?q=$e&safe=off&pws=0&udm=14&start=${(p - 1) * 10}',
+      _ =>
+        'https://www.startpage.com/sp/search?query=$e&cat=web&qadf=none&page=$p',
+    };
+  }
+
+  String? _plain(String h) {
+    final u = h.replaceAll('&amp;', '&');
+    return u.startsWith('http://') || u.startsWith('https://') ? u : null;
+  }
+
+  String? _ddgFix(String h) {
+    final u = h.replaceAll('&amp;', '&');
+    if (u.contains('y.js') ||
+        u.contains('ad_provider') ||
+        u.contains('ad_domain')) {
+      return null;
+    }
+    final i = u.indexOf('uddg=');
+    if (i >= 0) {
+      return _plain(Uri.decodeQueryComponent(
+          u.substring(i + 5).split('&').first));
+    }
+    return _plain(u);
+  }
+
+  String? _bingFix(String h) {
+    final u = _plain(h);
+    if (u == null) return null;
+    if (u.contains('bing.com/ck/a')) {
+      final m = RegExp(r'[?&]u=([^&]+)').firstMatch(u);
+      if (m == null) return null;
+      var s = Uri.decodeQueryComponent(m.group(1)!);
+      if (!s.startsWith('a1')) return null;
+      s = s.substring(2);
+      try {
+        return _plain(utf8.decode(
+            base64Url.decode(base64Url.normalize(s))));
+      } catch (_) {
+        return null;
+      }
+    }
+    return u;
+  }
+
+  String? _googleFix(String h) {
+    var u = h.replaceAll('&amp;', '&');
+    if (u.startsWith('/url?')) {
+      final q = Uri.tryParse('https://www.google.com$u')
+          ?.queryParameters;
+      u = q?['q'] ?? q?['url'] ?? '';
+    }
+    return _plain(u);
+  }
+
+  List<_Hit> _parseHtml(String name, String domain, String html,
+      RegExp split, RegExp link, RegExp snip,
+      String? Function(String) fix) {
+    final starts = [for (final m in split.allMatches(html)) m.start];
+    final out = <_Hit>[];
+    final seen = <String>{};
+    for (var i = 0; i < starts.length; i++) {
+      final end = i + 1 < starts.length
+          ? starts[i + 1]
+          : min(html.length, starts[i] + 8000);
+      final seg = html.substring(starts[i], end);
+      final m = link.firstMatch(seg);
+      if (m == null) continue;
+      final href = RegExp(r'\bhref\s*=\s*"([^"]*)"')
+          .firstMatch(m.group(1)!)
+          ?.group(1);
+      if (href == null) continue;
+      final url = fix(href);
+      if (url == null) continue;
+      final host = Uri.tryParse(url)?.host ?? '';
+      if (host.isEmpty || host.endsWith(domain)) continue;
+      var inner = m.group(2)!;
+      final tm = RegExp(r'class="[^"]*\btitle\b[^"]*"[^>]*>(.*?)</div>',
+              dotAll: true)
+          .firstMatch(inner);
+      if (tm != null) inner = tm.group(1)!;
+      final title = _cleanHtml(inner);
+      if (title.isEmpty || !seen.add(url)) continue;
+      final sn = snip.firstMatch(seg.substring(m.end))?.group(1) ?? '';
+      out.add(_Hit(
+          title.length > 160 ? title.substring(0, 160) : title,
+          url,
+          _cleanHtml(sn).length > 260
+              ? _cleanHtml(sn).substring(0, 260)
+              : _cleanHtml(sn),
+          out.length));
+    }
+    return out;
+  }
+
+  /// Generic heading-link parse for the old hidden-WebView engines
+  /// (Bing/Google/Startpage), mirroring old EXTRACT_JS.
+  List<_Hit> _parseGeneric(
+      String domain, String html, String? Function(String) fix) {
+    final out = <_Hit>[];
+    final seen = <String>{};
+    final re = RegExp(r'<a\b([^>]*)>(.*?)</a>', dotAll: true);
+    for (final m in re.allMatches(html)) {
+      final href = RegExp(r'\bhref\s*=\s*"([^"]*)"')
+          .firstMatch(m.group(1)!)
+          ?.group(1);
+      if (href == null) continue;
+      final url = fix(href);
+      if (url == null) continue;
+      final host = Uri.tryParse(url)?.host ?? '';
+      if (host.isEmpty || host.endsWith(domain)) continue;
+      final head = RegExp(r'<h[23]\b[^>]*>(.*?)</h[23]>', dotAll: true)
+          .firstMatch(m.group(2)!);
+      final title = _cleanHtml(head?.group(1) ?? m.group(2)!);
+      if (head == null && title.length < 15) continue;
+      if (title.isEmpty || title.length > 200 || !seen.add(url)) {
+        continue;
+      }
+      out.add(_Hit(title, url, '', out.length));
+      if (out.length >= 20) break;
+    }
+    return out;
+  }
+
+  Future<_EngOut> _fetchEng(String name, String q, int p) async {
+    final slow = name == 'Bing' || name == 'Google' || name == 'Startpage';
+    final body = await _fetchText(_url(name, q, p),
+        headers: name == 'Brave'
+            ? {'Cookie': 'safesearch=off; country=all; useLocation=0'}
+            : name == 'Marginalia'
+                ? {'API-Key': 'public'}
+                : null,
+        timeout: Duration(seconds: slow ? 12 : 8));
+    if (body == null) return _EngOut(name, false, 'failed', const []);
+    try {
+      final hits = switch (name) {
+        'DuckDuckGo' => _parseHtml(
+            name,
+            'duckduckgo.com',
+            body,
+            RegExp(r'class="[^"]*result__body[^"]*"'),
+            RegExp(r'<a\b([^>]*result__a[^>]*)>(.*?)</a>', dotAll: true),
+            RegExp(r'result__snippet[^>]*>(.*?)</(?:a|div|td)>',
+                dotAll: true),
+            _ddgFix),
+        'Brave' => _parseHtml(
+            name,
+            'brave.com',
+            body,
+            RegExp(r'data-type="web"'),
+            RegExp(r'<a\b([^>]*href="https?://[^"]*"[^>]*)>(.*?)</a>',
+                dotAll: true),
+            RegExp(
+                r'class="[^"]*(?:snippet-description|snippet-content)[^"]*"[^>]*>(.*?)</div>',
+                dotAll: true),
+            _plain),
+        'Marginalia' => _parseMarginalia(body),
+        'Bing' => _parseGeneric('bing.com', body, _bingFix),
+        'Google' => _parseGeneric('google.com', body, _googleFix),
+        _ => _parseGeneric('startpage.com', body, _plain),
+      };
+      return hits.isEmpty
+          ? _EngOut(name, false, 'no results', hits)
+          : _EngOut(name, true, '', hits);
+    } catch (_) {
+      return _EngOut(name, false, 'failed', const []);
+    }
+  }
+
+  List<_Hit> _parseMarginalia(String body) {
+    final arr = (jsonDecode(body) as Map)['results'] as List? ?? [];
+    final out = <_Hit>[];
+    final seen = <String>{};
+    for (final o in arr) {
+      if (o is! Map) continue;
+      final url = _plain('${o['url'] ?? ''}');
+      final title = _cleanHtml('${o['title'] ?? ''}');
+      if (url == null || title.isEmpty || !seen.add(url)) continue;
+      out.add(_Hit(title, url, _cleanHtml('${o['description'] ?? ''}'),
+          out.length));
+    }
+    return out;
+  }
+
+  String _norm(String u) => u
+      .replaceFirst(RegExp(r'^https?://(www\.)?'), '')
+      .replaceFirst(RegExp(r'/$'), '')
+      .toLowerCase();
+
+  Future<void> _run(String q, int p, {bool append = false}) async {
+    final id = ++_runId;
+    setState(() {
+      loading = true;
+      page = p;
+      if (!append) {
+        outs = [];
+        _allOuts = [];
+        common = [];
+        single = [];
+      }
+    });
+    // All six engines at once, exact old order.
+    final fresh = await Future.wait(
+        [for (final n in _names) _fetchEng(n, q, p)]);
+    if (!mounted || id != _runId) return;
+    final merged = append ? [..._allOuts, ...fresh] : fresh;
+    _allOuts = merged;
+    final groups = <String, _Group>{};
+    for (var idx = 0; idx < merged.length; idx++) {
+      final o = merged[idx];
+      for (final h in o.hits) {
+        final k = _norm(h.url);
+        final g = groups[k];
+        if (g == null) {
+          groups[k] = _Group(h.title, h.url, h.snip, h.rank, idx)
+            ..engines.add(o.name);
+        } else if (g.engines.add(o.name)) {
+          g.count++;
+          g.rankSum += h.rank;
+          if (h.snip.length > g.snip.length) g.snip = h.snip;
+        } else if (append) {
+          // Same engine, next page: keep first sighting only.
+          continue;
+        }
+      }
+    }
+    final all = groups.values.toList();
+    setState(() {
+      outs = fresh;
+      common = all.where((g) => g.engines.length >= 2).toList()
+        ..sort((a, b) {
+          final c = b.engines.length.compareTo(a.engines.length);
+          return c != 0
+              ? c
+              : (a.rankSum / a.count).compareTo(b.rankSum / b.count);
+        });
+      single = all.where((g) => g.engines.length < 2).toList()
+        ..sort((a, b) {
+          final c = a.rankSum.compareTo(b.rankSum);
+          return c != 0 ? c : a.engIdx.compareTo(b.engIdx);
+        });
+      loading = false;
+    });
+  }
+
+  Widget _row(_Group g) => ListTile(
+        leading: ClipOval(
+          child: Image.network(
+              'https://www.google.com/s2/favicons?sz=64&domain=${Uri.tryParse(g.url)?.host ?? ''}',
+              width: 28,
+              height: 28,
+              cacheWidth: 96,
+              errorBuilder: (_, __, ___) => const Icon(Icons.public)),
+        ),
+        title: Text(g.title,
+            maxLines: 2, overflow: TextOverflow.ellipsis),
+        subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(g.url,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white54, fontSize: 12)),
+          if (g.snip.isNotEmpty)
+            Text(g.snip,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white70)),
+          Text(g.engines.join(' · '),
+              style: const TextStyle(color: Colors.white38, fontSize: 11)),
+        ]),
+        onTap: () => widget.onOpen(g.url),
+      );
+
+  @override
+  Widget build(BuildContext context) => Theme(
+        data: _BrowserHomeState._theme,
+        child: Scaffold(
+          appBar: AppBar(
+            title: const Text('Smart search'),
+            backgroundColor: Colors.transparent,
+          ),
+          body: Column(children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Glass(
+                radius: 30,
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: TextField(
+                  controller: ctl,
+                  textInputAction: TextInputAction.search,
+                  onSubmitted: (v) {
+                    if (v.trim().isNotEmpty) _run(v.trim(), 1);
+                  },
+                  decoration: const InputDecoration(
+                      hintText: 'Smart search',
+                      icon: Icon(Icons.search, size: 20),
+                      border: InputBorder.none),
+                ),
+              ),
+            ),
+            if (outs.isNotEmpty)
+              SizedBox(
+                height: 36,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  children: [
+                    for (final o in outs)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: Chip(
+                          avatar: Icon(
+                              o.ok ? Icons.check : Icons.close,
+                              size: 14,
+                              color: o.ok ? Colors.greenAccent : Colors.redAccent),
+                          label: Text(o.ok
+                              ? '${o.name} ${o.hits.length}'
+                              : '${o.name} · ${o.err}'),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            Expanded(
+              child: loading && common.isEmpty && single.isEmpty
+                  ? const Center(child: CircularProgressIndicator())
+                  : ListView(children: [
+                      if (!loading && common.isEmpty && single.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text(
+                              'No results — every engine failed or found nothing. Check your internet and try again.',
+                              style: TextStyle(color: Colors.white54)),
+                        ),
+                      for (final g in common) _row(g),
+                      for (final g in single) _row(g),
+                      if (common.isNotEmpty || single.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: OutlinedButton(
+                            onPressed: loading
+                                ? null
+                                : () => _run(ctl.text.trim(), page + 1,
+                                    append: true),
+                            child: Text(loading
+                                ? 'Loading…'
+                                : 'More results (page ${page + 1})'),
+                          ),
+                        ),
+                    ]),
+            ),
           ]),
         ),
       );
