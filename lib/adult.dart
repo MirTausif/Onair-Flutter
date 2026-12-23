@@ -4447,7 +4447,11 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
     final List<String> referers = <String>[];
     for (final Map<String, dynamic> e in queue) {
       final String stream = '${e['streamUrl'] ?? ''}';
-      if (!stream.startsWith('http') || urls.contains(stream)) continue;
+      if (!stream.startsWith('http') ||
+          isHardAdStreamUrl(stream) ||
+          urls.contains(stream)) {
+        continue;
+      }
       urls.add(stream);
       final String t = '${e['title'] ?? e['creator'] ?? ''}';
       names.add(t.isEmpty ? 'Saved reel' : t);
@@ -4461,7 +4465,11 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
             await raceResolve(<JavSource>[JavSource('', page, 0)]);
         if (!mounted || !AdultGate.open) return;
         for (final AdultServer srv in servers) {
-          if (srv.status == 0 || srv.playUrl.isEmpty) continue;
+          if (srv.status == 0 ||
+              srv.playUrl.isEmpty ||
+              isAdStreamUrl(srv.playUrl, allowPreview: true)) {
+            continue;
+          }
           urls.add(srv.playUrl);
           names.add('${r['title'] ?? 'Saved reel'}');
           referers.add(srv.pageUrl);
@@ -4672,6 +4680,8 @@ List<AdultServer> _dedupeServers(List<AdultServer> list) {
   for (final AdultServer x in list) {
     final String name = x.name.trim();
     if (name.isEmpty || name.startsWith('http')) continue; // junk row
+    // Ad/preview server rows never show a dot or enter a queue.
+    if (isAdStreamUrl(x.streamUrl) || isAdStreamUrl(x.embedUrl)) continue;
     if (x.playUrl.startsWith('http')) {
       // Same file under another label/site is still one row.
       if (!seen.add(_rowUrlKey(x.playUrl))) {
@@ -4846,6 +4856,43 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     if (!AdultGate.open || _miniOpen) return;
     _miniOpen = true;
     final item = widget.item;
+    // Old pp-vf Verify rows inside the watch page: only sites
+    // the live merge proved blocked (_verify) and not already
+    // verified. Tap = the same flow as the detail Verify chips:
+    // first tap opens the site search page in the browser, a
+    // later tap rechecks; verified removes the row (and the
+    // detail chips auto-recheck on resume via _VerifyChips).
+    final Set<String> verifySeen = <String>{};
+    final List<MiniVerifySite> verifySites = <MiniVerifySite>[
+      for (final AdultSite site in _verify)
+        if (!_VerifyState.isOk(site.id) && verifySeen.add(site.id))
+          MiniVerifySite(
+            id: site.id,
+            name: site.name,
+            onVerify: () async {
+              if (!AdultGate.open) return false;
+              if (_VerifyState.isOk(site.id)) return true;
+              final bool wasOpened = _verifyOpened.contains(site.id) ||
+                  _VerifyState.opened.contains(site.id);
+              if (wasOpened) {
+                final bool ok =
+                    await _VerifyState.recheck(site, item.code);
+                if (ok) {
+                  _verifyOpened.remove(site.id);
+                  if (mounted) await _liveMerge();
+                }
+                return ok;
+              }
+              _verifyOpened.add(site.id);
+              _VerifyState.opened.add(site.id);
+              _VerifyState._bump();
+              await browse(item.code.isEmpty
+                  ? site.browseUrl()
+                  : site.searchUrl(item.code));
+              return _VerifyState.isOk(site.id);
+            },
+          ),
+    ];
     pushOnce(
         context,
         MaterialPageRoute<void>(
@@ -4863,6 +4910,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                         .replaceAll('{n}', '${_sources.length}'),
                   ].join(' · '),
                   emptyNote: tr('Stream not found — try Refresh / Verify'),
+                  verifySites: verifySites,
                   loadVariants: () => _miniVariants(first: first),
                   onRemoveAdmin: () => hidesSet(<Map>[
                     for (final JavSource s in _sources)
@@ -4899,7 +4947,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             : '');
     return <MiniVariant>[
       for (final AdultServer s in ordered)
-        if (urlOf(s).isNotEmpty && seenUrl.add(urlOf(s)))
+        if (urlOf(s).isNotEmpty &&
+            !isAdStreamUrl(urlOf(s)) &&
+            seenUrl.add(urlOf(s)))
           MiniVariant(
             url: urlOf(s),
             label: s.name,
@@ -4931,6 +4981,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
         final List<AdultServer> usableFresh = fresh
             .where((AdultServer s) =>
                 s.status != 0 &&
+                !isAdStreamUrl(s.playUrl) &&
                 (s.streamUrl.isNotEmpty ||
                     (s.embedUrl.isNotEmpty &&
                         !isLandingEmbedUrl(s.embedUrl))))
@@ -4966,6 +5017,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       // mini loader's own cap and returned empty).
       bool usable() => _servers.any((AdultServer s) =>
           s.status != 0 &&
+          !isAdStreamUrl(s.playUrl) &&
           (s.streamUrl.isNotEmpty ||
               (s.embedUrl.isNotEmpty && !isLandingEmbedUrl(s.embedUrl))));
       final watch = Stopwatch()..start();
@@ -5001,7 +5053,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     // auto-next could land on a yellow embed while a green stream
     // sat below.
     final List<AdultServer> usable = _servers
-        .where((AdultServer s) => s != first && s.status != 0)
+        .where((AdultServer s) =>
+            s != first && s.status != 0 && !isAdStreamUrl(s.playUrl))
         .toList()
       ..sort(_serverOrder);
     final List<AdultServer> ordered = first == null
@@ -8343,6 +8396,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     AdultServer? srv = _streams[i];
     // Proven-dead (status 0) cached stream was played as-is forever.
     if (srv != null && srv.status == 0) srv = null;
+    if (srv != null && isHardAdStreamUrl(srv.playUrl)) srv = null;
     srv ??= await resolveShortStream(tapped);
     if (srv != null && srv.status == 0) srv = null;
     if (!AdultGate.open || !mounted || gen != _loadGen) return;
@@ -8369,6 +8423,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
       if (n != null &&
           n.status != 0 &&
           n.playUrl.isNotEmpty &&
+          !isHardAdStreamUrl(n.playUrl) &&
           !urls.contains(n.playUrl)) {
         urls.add(n.playUrl);
         names.add('${_items[j].code} Short');
@@ -10168,6 +10223,7 @@ class _JavAirState extends State<JavAirScreen> with _GateLoad {
         // batch overshoot queued up to 13 instead of 8.
         if (srv != null &&
             srv.playUrl.isNotEmpty &&
+            !isAdStreamUrl(srv.playUrl) &&
             urls.length < 8 &&
             !urls.contains(srv.playUrl) &&
             !names.contains('${ch.name} · ${batch[j].code}')) {
@@ -10743,8 +10799,9 @@ class _CreatorScreen extends StatelessWidget {
                           final String u = _url(v);
                           final String path =
                               (Uri.tryParse(u)?.path ?? '').toLowerCase();
-                          if (path.endsWith('.mp4') ||
-                              path.endsWith('.m3u8')) {
+                          if ((path.endsWith('.mp4') ||
+                                  path.endsWith('.m3u8')) &&
+                              !isAdStreamUrl(u)) {
                             await play(<String>[u],
                                 <String>['${v['t'] ?? creator.name}'], 0);
                           } else if (u.startsWith('http')) {
@@ -10760,7 +10817,8 @@ class _CreatorScreen extends StatelessWidget {
                             final List<AdultServer> usable = servers
                                 .where((AdultServer srv) =>
                                     srv.status != 0 &&
-                                    srv.playUrl.isNotEmpty)
+                                    srv.playUrl.isNotEmpty &&
+                                    !isAdStreamUrl(srv.playUrl))
                                 .toList();
                             if (usable.isEmpty) {
                               ScaffoldMessenger.of(context).showSnackBar(
@@ -11068,7 +11126,9 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
       final List<ReelItem> q = _shown
           .skip(i)
           .where((ReelItem e) =>
-              e.streamUrl.startsWith('http') && seen.add(e.streamUrl))
+              e.streamUrl.startsWith('http') &&
+              !isHardAdStreamUrl(e.streamUrl) &&
+              seen.add(e.streamUrl))
           .take(20)
           .toList();
       if (q.isEmpty) return;

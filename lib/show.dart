@@ -1901,8 +1901,12 @@ List<StreamOption> _dedupeOptions(List<StreamOption> list) {
   final Set<String> seen = <String>{};
   return <StreamOption>[
     for (final StreamOption o in list)
+      // Ad/preview/guide rows never reach the server list (hard ads
+      // always; playable preview rows too, download packs stay).
       if (o.url.startsWith('http') &&
           !o.label.trim().startsWith('http') &&
+          !isHardAdStreamUrl(o.url) &&
+          (o.isDownload && !o.isDirect || !isAdStreamUrl(o.url)) &&
           seen.add(_showRowKey(o.url)))
         o,
   ];
@@ -2474,6 +2478,10 @@ class _ShowDetailState extends State<ShowDetail> {
   /// yellow until _readyVariants resolves them to a file.
   void _probeOptions(List<StreamOption> opts, ShowSource src) {
     for (final o in opts.take(16)) {
+      if (isAdStreamUrl(o.url)) {
+        o.status = 0; // ad/preview: red, never green
+        continue;
+      }
       if ((o.isDownload && !o.isDirect) || o.status != -1) continue;
       if (o.isLanding) {
         o.status = 1;
@@ -2528,6 +2536,57 @@ class _ShowDetailState extends State<ShowDetail> {
         if (websiteCount > 0) '$websiteCount ${tr('websites')}',
       ].join(' · ');
 
+  /// Episode-scoped admin hide key. Native hidesSet stores
+  /// only k/m for a hide (e/sn are dropped, doc id is a hash
+  /// of k), so the season/episode must live in k itself;
+  /// a fragment suffix keeps it distinct from the whole-title
+  /// hide (plain pageUrl) and isHiddenUrl's exact match can
+  /// never hide the whole series by accident.
+  static String _episodeHideKey(String pageUrl, int season, int ep) =>
+      '$pageUrl#onair-ep-s${season}e$ep';
+
+  bool _episodeHidden(List<ShowSource> list, int season, int ep) =>
+      list.any((ShowSource x) =>
+          x.pageUrl.startsWith('http') &&
+          isHiddenUrl(_episodeHideKey(x.pageUrl, season, ep)));
+
+  /// Admin "Remove this episode for everyone": hide this
+  /// season/episode on every catalogue source page of that
+  /// season (hidesSet, admin-gated in the mini UI, in
+  /// hidesSet and natively). Playback guards in _miniVariants
+  /// and _miniEpisode then return no servers for it, while
+  /// other episodes and the whole title stay untouched.
+  Future<bool> _removeEpisodeAdmin(int season, int ep) async {
+    if (!adminVerified.value || ep < 1) return false;
+    List<ShowSource> list = sources;
+    if (season != widget.item.season) {
+      final ShowCatalogue cat =
+          ShowCatalogue.loaded ?? await ShowCatalogue.load();
+      list = cat.sourcesFor(widget.item.title,
+          year: widget.item.year,
+          type: widget.item.type,
+          season: season,
+          preferredSite: widget.preferredSite,
+          deeptoPlay: widget.deeptoPlay);
+      if (!AdultGate.open) {
+        list = [for (final ShowSource x in list) if (!x.adult) x];
+      }
+      list = _dedupeShowSources(list);
+    }
+    final List<Map> rows = <Map>[
+      for (final ShowSource x in list)
+        if (x.pageUrl.startsWith('http') &&
+            _episodeHideKey(x.pageUrl, season, ep).length <= 400)
+          <String, String>{
+            'k': _episodeHideKey(x.pageUrl, season, ep),
+            'm': 'hide',
+            'sn': x.site,
+          },
+    ];
+    if (rows.isEmpty) return false;
+    return hidesSet(rows);
+  }
+
   void _openMini({StreamOption? first}) {
     if (_playing) return;
     _playing = true;
@@ -2575,6 +2634,9 @@ class _ShowDetailState extends State<ShowDetail> {
                           'sn': s.site,
                         },
                   ]),
+                  onRemoveEpisodeAdmin: widget.item.type == 'movie'
+                      ? null
+                      : (season, ep) => _removeEpisodeAdmin(season, ep),
                 ))).whenComplete(() => _playing = false);
   }
 
@@ -2615,6 +2677,13 @@ class _ShowDetailState extends State<ShowDetail> {
       final n = episodeCount(s, season: season);
       if (n > total) total = n;
     }
+    if (_episodeHidden(list, season, ep)) {
+      return MiniEpisodeData(
+        variants: const <MiniVariant>[],
+        episodeTotal: total,
+        meta: _miniMeta(season, ep, list.map((x) => x.site).toSet().length),
+      );
+    }
     // First 6 distinct websites in priority order, parallel.
     final jobs = <(ShowSource, Future<ResolveOutcome>)>[];
     final seenSites = <String>{};
@@ -2634,7 +2703,7 @@ class _ShowDetailState extends State<ShowDetail> {
     var pairs = <(ShowSource, StreamOption)>[
       for (var i = 0; i < jobs.length; i++)
         for (final o in outcomes[i].options)
-          if (o.isPlayable) (jobs[i].$1, o),
+          if (o.isPlayable && !isAdStreamUrl(o.url)) (jobs[i].$1, o),
     ];
     // Landing embeds resolve to their file or drop out.
     final capped = pairs.take(24).toList();
@@ -2651,7 +2720,9 @@ class _ShowDetailState extends State<ShowDetail> {
     final readyUrls = <String>{};
     for (var i = 0; i < readyLists.length; i++) {
       for (final x in readyLists[i]) {
-        if (readyUrls.add(x.url)) pairs.add((capped[i].$1, x));
+        if (!isAdStreamUrl(x.url) && readyUrls.add(x.url)) {
+          pairs.add((capped[i].$1, x));
+        }
       }
     }
     // Proven-playable first, same dot language as Play Now.
@@ -2811,6 +2882,10 @@ class _ShowDetailState extends State<ShowDetail> {
     if (!mounted) return const <MiniVariant>[];
     final s = selected;
     if (s == null) return const <MiniVariant>[];
+    if (widget.item.type != 'movie' &&
+        _episodeHidden(sources, widget.item.season, episode)) {
+      return const <MiniVariant>[];
+    }
     // Download-only but direct-file rows stream too (MLBD FSL).
     bool playable(StreamOption o) => o.isPlayable;
     final stream = options.where(playable).toList();
@@ -2909,6 +2984,7 @@ class _ShowDetailState extends State<ShowDetail> {
     final seenUrl = <String>{};
     void addVariant(ShowSource src, StreamOption x) {
       if ((x.isDownload && !x.isDirect) || variants.length >= 60) return;
+      if (isAdStreamUrl(x.url)) return; // ad/preview never queued
       if (!seenUrl.add(x.url)) return;
       variants.add((src, x));
     }
@@ -2948,7 +3024,9 @@ class _ShowDetailState extends State<ShowDetail> {
     final readyUrls = <String>{};
     for (var i = 0; i < variants.length; i++) {
       for (final x in readyLists[i]) {
-        if (readyUrls.add(x.url)) ready.add((variants[i].$1, x));
+        if (!isAdStreamUrl(x.url) && readyUrls.add(x.url)) {
+          ready.add((variants[i].$1, x));
+        }
       }
     }
     // Verify before Play Now starts: probe the queue head in

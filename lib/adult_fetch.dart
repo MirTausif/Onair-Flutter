@@ -24,7 +24,7 @@ import 'dart:typed_data' show BytesBuilder, Uint8List;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 
-import 'bridge.dart' show nativeHttpText;
+import 'bridge.dart' show isAdStreamUrl, isHardAdStreamUrl, nativeHttpText;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart'
     show extractDirectStream, isDirectStreamUrl, isLandingEmbedUrl,
@@ -2411,7 +2411,12 @@ String _serverLabel(String url, int index) {
 /// domain falls back to the site's backup domains (same title path)
 /// only when the main page yielded no server at all.
 Future<List<AdultServer>> resolveServers(JavSource source) async {
-  final List<AdultServer> main = await _resolveServersPage(source, source.url);
+  List<AdultServer> clean(List<AdultServer> rows) => rows
+      .where((AdultServer s) =>
+          !_isJunkStreamUrl(s.streamUrl) && !isAdStreamUrl(s.embedUrl))
+      .toList();
+  final List<AdultServer> main =
+      clean(await _resolveServersPage(source, source.url));
   if (main.isNotEmpty) return main;
   AdultSite? site;
   for (final AdultSite s in allAdultSites) {
@@ -2425,10 +2430,10 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
     final String url = '${b[0]}${uri.path}'
         '${uri.hasQuery ? '?${uri.query}' : ''}';
     if (url == source.url) continue;
-    final List<AdultServer> got = await _resolveServersPage(
+    final List<AdultServer> got = clean(await _resolveServersPage(
         JavSource(source.site, url, source.tier,
             proven: source.uncensored),
-        url);
+        url));
     if (got.isNotEmpty) return got;
   }
   return main;
@@ -2445,7 +2450,11 @@ final RegExp _junkStreamUrlRe = RegExp(
     r'/ads?/|adserver|doubleclick|googlesyndication|exoclick|popads',
     caseSensitive: false);
 
-bool _isJunkStreamUrl(String u) => _junkStreamUrlRe.hasMatch(u);
+/// Old junk list OR the central ad filter (bridge.dart): ad-network
+/// hosts (juicyads/trafficjunky/…), /ads/, preroll, MLBD guide and
+/// preview-token shapes the substring list missed.
+bool _isJunkStreamUrl(String u) =>
+    _junkStreamUrlRe.hasMatch(u) || isAdStreamUrl(u);
 
 /// KVS get_file (FullPorn/HQPorner): the page's
 /// /get_file/<id>/<hash>/.../<id>_720m.mp4/ URL only plays with
@@ -2466,6 +2475,7 @@ Future<String> _resolveKvsGetFile(String url, String pageUrl) async {
     final int status = (native?['status'] as num?)?.toInt() ?? 0;
     if ((status == 200 || status == 206) &&
         fin.startsWith('http') &&
+        !_isJunkStreamUrl(fin) &&
         !fin.contains('/get_file/')) {
       return fin;
     }
@@ -2479,6 +2489,7 @@ Future<List<AdultServer>> _resolveServersPage(
     JavSource source, String pageUrl) async {
   final List<AdultServer> out = <AdultServer>[];
   if (_streamRe.hasMatch(source.url) &&
+      !_isJunkStreamUrl(source.url) &&
       (source.url.contains('.m3u8') || source.url.contains('.mp4'))) {
     out.add(AdultServer(
         site: source.site,
@@ -2528,7 +2539,7 @@ Future<List<AdultServer>> _resolveServersPage(
       s.streamUrl = await _resolveKvsGetFile(s.streamUrl, pageUrl);
       seen.add(s.streamUrl);
     }));
-    out.addAll(kvs);
+    out.addAll(kvs.where((AdultServer s) => !_isJunkStreamUrl(s.streamUrl)));
   }
 
   // JSON quality ladders first: {"quality":"1080p","url":"..."} etc.
@@ -2594,9 +2605,12 @@ Future<List<AdultServer>> _resolveServersPage(
   for (final RegExpMatch m in _embedRe.allMatches(html)) {
     final String u = _abs(source.url, m.group(1) ?? '');
     if (u.isEmpty || !seen.add(u)) continue;
-    if (RegExp(r'ads|doubleclick|googlesyndication|facebook|twitter',
-            caseSensitive: false)
-        .hasMatch(u)) {
+    // Ad/preview iframe (exoclick/juicyads/trafficjunky/… or a
+    // preview-shaped embed) is not a server row.
+    if (isAdStreamUrl(u) ||
+        RegExp(r'ads|doubleclick|googlesyndication|facebook|twitter',
+                caseSensitive: false)
+            .hasMatch(u)) {
       continue;
     }
     out.add(AdultServer(
@@ -2776,6 +2790,7 @@ void _siteServers(JavSource source, String html, Set<String> seen,
     if (u.startsWith('//')) u = 'https:$u';
     if (u.startsWith('/')) u = _abs(source.url, u);
     if (!u.startsWith('http://') && !u.startsWith('https://')) return;
+    if (isAdStreamUrl(u, label: text)) return;
     if (!_serverHostRe.hasMatch(_hostOf(u))) return;
     if (!seen.add(u)) return;
     final String label = _jvmLabel(u, text);
@@ -2935,6 +2950,7 @@ void _siteServers(JavSource source, String html, Set<String> seen,
 Future<void> _resolveEmbedServer(AdultServer server) async {
   if (server.streamUrl.isNotEmpty || server.embedUrl.isEmpty) return;
   final String embed = server.embedUrl;
+  if (_isJunkStreamUrl(embed)) return; // ad/preview embed: no stream
   if (isDirectStreamUrl(embed)) {
     server.streamUrl = embed;
     return;
@@ -2946,10 +2962,15 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
     final AdultFetchResult r =
         await adultGet(pageUrl, timeoutSec: 12, referer: pageRef);
     if (!r.ok) return null;
-    // Redirect landed on the file itself.
-    if (isDirectStreamUrl(r.url)) return r.url;
+    // Redirect landed on the file itself (never an ad/preview file).
+    if (isDirectStreamUrl(r.url) && !_isJunkStreamUrl(r.url)) return r.url;
+    if (_isJunkStreamUrl(r.url)) return null;
     final String? direct = extractDirectStream(r.body, r.url);
-    if (direct != null && !isLandingEmbedUrl(direct)) return direct;
+    if (direct != null &&
+        !isLandingEmbedUrl(direct) &&
+        !_isJunkStreamUrl(direct)) {
+      return direct;
+    }
     if (depth >= 1) return null;
     // One nested iframe hop (embed-in-embed players).
     for (final RegExpMatch m in RegExp(
@@ -2960,9 +2981,10 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
       if (hop.startsWith('//')) hop = 'https:$hop';
       if (hop.startsWith('/')) hop = _abs(r.url, hop);
       if (!hop.startsWith('http') || !seen.add(hop)) continue;
-      if (RegExp(r'google|doubleclick|exoclick|popads|captcha|disqus',
-              caseSensitive: false)
-          .hasMatch(hop)) {
+      if (isAdStreamUrl(hop) ||
+          RegExp(r'google|doubleclick|exoclick|popads|captcha|disqus',
+                  caseSensitive: false)
+              .hasMatch(hop)) {
         continue;
       }
       final String? got = await fromPage(hop, r.url, depth + 1);
@@ -2985,17 +3007,29 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
 /// ftyp, TS sync, non-HTML video type). 404/410 = red (0).
 /// Anything else (timeout, embed-only, cookie-gated, unknown
 /// type) = yellow (1), never green.
-Future<int> probeStream(AdultServer server) async {
+Future<int> probeStream(AdultServer server,
+    {bool allowPreview = false}) async {
   if (server.streamUrl.isEmpty) {
     server.status = 1;
     return 1;
   }
+  // A preview/sample/ad file is real media and probes green, but it
+  // is not the full video: red (never green, never queued), not the
+  // old yellow demote that still let Play Now auto-next onto it.
+  // Shorts pass allowPreview (the short IS the clip); hard ads and
+  // the old junk list still go red there too.
+  if (_isJunkStreamUrl(server.streamUrl) &&
+      !(allowPreview &&
+          !isHardAdStreamUrl(server.streamUrl) &&
+          !_junkStreamUrlRe.hasMatch(server.streamUrl))) {
+    server.status = 0;
+    return 0;
+  }
   server.status = await probeStreamUrl(server.streamUrl,
-      referer: server.referer.isNotEmpty ? server.referer : server.pageUrl);
-  // A preview/sample file is real media and probes green, but it
-  // is not the full video: never green, never Play Now's first.
+      referer: server.referer.isNotEmpty ? server.referer : server.pageUrl,
+      allowPreview: allowPreview);
   if (server.status == 2 && _isJunkStreamUrl(server.streamUrl)) {
-    server.status = 1;
+    server.status = allowPreview ? 1 : 0;
   }
   return server.status;
 }
@@ -3060,6 +3094,10 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
     final List<AdultServer> fresh = <AdultServer>[];
     for (final AdultServer s in servers) {
       if (all.length + fresh.length >= 64) break;
+      // Ad/preview rows never enter the race (no dot, no queue).
+      if (_isJunkStreamUrl(s.streamUrl) || isAdStreamUrl(s.embedUrl)) {
+        continue;
+      }
       if (s.playUrl.isNotEmpty && !seenPlay.add(s.playUrl)) continue;
       fresh.add(s);
       if (onServer != null) onServer(s);
@@ -3067,6 +3105,10 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
     all.addAll(fresh);
     await Future.wait(fresh.map(probeGated));
   }));
+  // Embed resolve may have seated a stream after the fresh filter:
+  // drop anything that turned out ad/preview before sorting.
+  all.removeWhere((AdultServer s) =>
+      _isJunkStreamUrl(s.streamUrl) || isAdStreamUrl(s.embedUrl));
   all.sort((AdultServer a, AdultServer b) {
     if (a.status != b.status) return b.status.compareTo(a.status);
     final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
@@ -3496,8 +3538,10 @@ Future<({AdultServer? server, bool blocked})> resolveJavAirEntry(
   final JavItem? cat = JavCatalogue.instance.exact(entry.code);
   if (cat != null) sources.addAll(cat.sources);
   final List<AdultServer> servers = await raceResolve(sources);
-  final List<AdultServer> usable =
-      servers.where((AdultServer s) => s.status != 0).toList();
+  final List<AdultServer> usable = servers
+      .where((AdultServer s) =>
+          s.status != 0 && !isAdStreamUrl(s.playUrl))
+      .toList();
   if (usable.isNotEmpty) return (server: usable.first, blocked: false);
   // Only now spend a fetch on the Verify question (the old code fetched
   // the SupJav page, then raceResolve fetched it again). All-red also
@@ -4233,8 +4277,10 @@ Future<AdultServer?> resolveShortStream(JavItem item) async {
     if (s != null) return s;
   }
   final List<AdultServer> servers = await raceResolve(item.sources);
-  final List<AdultServer> usable =
-      servers.where((AdultServer s) => s.status != 0).toList();
+  final List<AdultServer> usable = servers
+      .where((AdultServer s) =>
+          s.status != 0 && !isHardAdStreamUrl(s.playUrl))
+      .toList();
   return usable.isNotEmpty ? usable.first : null;
 }
 
@@ -4317,7 +4363,9 @@ Future<AdultServer?> _javtifulStream(JavItem item) async {
             ? _asInt(e['size'])
             : _qualityOf('${e['label'] ?? ''}');
         final String stream = _abs('https://javtiful.com', '${e['src']}');
-        if (!stream.startsWith('https://')) continue;
+        if (!stream.startsWith('https://') || isHardAdStreamUrl(stream)) {
+          continue;
+        }
         out.add(AdultServer(
           site: 'javtiful',
           pageUrl: item.url,
@@ -4337,7 +4385,7 @@ Future<AdultServer?> _javtifulStream(JavItem item) async {
         ...out.where((AdultServer s) => s.quality == 0 || s.quality > 1080),
       ];
       for (final AdultServer s in ordered.take(3)) {
-        await probeStream(s);
+        await probeStream(s, allowPreview: true);
         if (s.status != 0) return s;
       }
       return null;
@@ -4517,7 +4565,9 @@ Future<List<ReelItem>> fetchWetreelReels(
       final String stream = '${urls['hd'] ?? urls['sd'] ?? ''}';
       // Empty id -> every such reel shares one pageUrl, so dedupe
       // and the saved/liked key collapse distinct reels into one.
-      if (!stream.startsWith('https://') || '${g['id'] ?? ''}'.isEmpty) {
+      if (!stream.startsWith('https://') ||
+          isHardAdStreamUrl(stream) ||
+          '${g['id'] ?? ''}'.isEmpty) {
         continue;
       }
       final String poster = '${urls['poster'] ?? urls['thumbnail'] ?? ''}';
@@ -4610,7 +4660,9 @@ Future<List<ReelItem>> fetchRedditReels(
       // No permalink -> pageUrl is the bare domain for every such
       // post: dedupe/saved keys collide across distinct reels.
       final String permalink = '${d['permalink'] ?? ''}';
-      if (!stream.startsWith('https://') || !permalink.startsWith('/')) {
+      if (!stream.startsWith('https://') ||
+          isHardAdStreamUrl(stream) ||
+          !permalink.startsWith('/')) {
         continue;
       }
       String poster = '${d['thumbnail'] ?? ''}';
@@ -4671,7 +4723,9 @@ ReelItem? _tikReel(dynamic e, Map<String, String> caps) {
   final String id = '${e['id'] ?? ''}';
   if (id.isEmpty) return null;
   final String stream = '${src['src']}';
-  if (!stream.startsWith('https://')) return null;
+  if (!stream.startsWith('https://') || isHardAdStreamUrl(stream)) {
+    return null;
+  }
   dynamic creator;
   if (e['creator'] is List && (e['creator'] as List).isNotEmpty) {
     creator = (e['creator'] as List).first;
@@ -4827,7 +4881,8 @@ List<ReelItem> _shortiesParse(String html, Set<String> seen) {
               .where((dynamic d) =>
                   d is Map &&
                   d['format'] == 'hls' &&
-                  '${d['videoUrl'] ?? ''}'.startsWith('https://'))
+                  '${d['videoUrl'] ?? ''}'.startsWith('https://') &&
+                  !isHardAdStreamUrl('${d['videoUrl']}'))
               .toList()
           : <dynamic>[];
       if (defs.isEmpty) continue;

@@ -51,6 +51,23 @@ class MiniEpisodeData {
   final String meta;
 }
 
+/// One Cloudflare-blocked website on the old pp-vf row:
+/// "Verification needed" + a Verify button per site. The detail
+/// screen supplies the sites and the verify action; empty (the
+/// default) = no Verify section is ever built.
+class MiniVerifySite {
+  const MiniVerifySite(
+      {required this.name, required this.onVerify, this.id = ''});
+  final String name;
+
+  /// Stable site id for removing this row once verified.
+  final String id;
+
+  /// Existing Verify flow: first tap opens the blocked site,
+  /// a later tap rechecks it. True = verified, row disappears.
+  final Future<bool> Function() onVerify;
+}
+
 /// Old watch page: small player on top; below it ONLY the old
 /// pp-body — Refresh / Download row, title + Info, meta line,
 /// description/storyline, the season/episode selector (series:
@@ -76,6 +93,8 @@ class MiniWatchScreen extends StatefulWidget {
     this.loadVariants,
     this.emptyNote = '',
     this.onRemoveAdmin,
+    this.onRemoveEpisodeAdmin,
+    this.verifySites = const <MiniVerifySite>[],
     this.seasons = const <int>[],
     this.season = 0,
     this.episode = 1,
@@ -97,6 +116,18 @@ class MiniWatchScreen extends StatefulWidget {
   /// removes this video for everyone (Firestore hides). Null =
   /// no Remove row is ever built.
   final Future<bool> Function()? onRemoveAdmin;
+
+  /// Old hidPPBar on a series: "Remove this episode for
+  /// everyone" beside "Remove whole video for everyone"
+  /// ([onRemoveAdmin]). Receives the season/episode currently
+  /// picked inside this player, never the detail's stale one.
+  /// Null = only the whole-video row.
+  final Future<bool> Function(int season, int episode)?
+      onRemoveEpisodeAdmin;
+
+  /// Old pp-vf Verify rows (blocked websites), between the meta
+  /// line and the storyline. Empty = no section.
+  final List<MiniVerifySite> verifySites;
 
   /// Series season/episode selector inside the mini player.
   /// [loadEpisode] resolves the picked season/episode's queue;
@@ -143,6 +174,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   int _loadGen = 0; // stale loader completion must not clobber Retry
   bool _info = false; // old pp-info: storyline 3 lines -> full
   bool _removing = false;
+  final Set<String> _verifyGone = <String>{};
   int _season = 0;
   int _episode = 1;
   int _epTotal = 0;
@@ -154,6 +186,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
   // page sat black forever (Naruto screenshot). ~4 s of playing
   // with videoWidth 0 = dead server, auto-next like an error.
   int _blackTicks = 0;
+  bool _muted = false; // old pp-mu
+  double _speed = 1; // old gear Play Speed (pp-sv)
+  int _videoH = 0; // decoded height for the pp-ql label
 
   MiniVariant? get _current =>
       _index >= 0 && _index < _variants.length ? _variants[_index] : null;
@@ -167,7 +202,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
     _season = widget.season;
     _episode = widget.episode < 1 ? 1 : widget.episode;
     _epTotal = widget.episodeTotal;
-    _epRangeStart = ((_episode - 1) ~/ 50) * 50 + 1;
+    _epRangeStart = ((_episode - 1) ~/ 100) * 100 + 1;
     _meta = widget.meta;
     _poll = Timer.periodic(const Duration(milliseconds: 400), (_) => _tick());
     if (widget.loadVariants != null) _load();
@@ -363,7 +398,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
     setState(() {
       _season = season;
       _episode = episode;
-      _epRangeStart = ((episode - 1) ~/ 50) * 50 + 1;
+      _epRangeStart = ((episode - 1) ~/ 100) * 100 + 1;
       _loading = true;
       _empty = false;
       _error = '';
@@ -418,7 +453,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// the playing file in Downloads with its referer.
   Future<void> _download(MiniVariant cur) async {
     await addDownload(DownloadEntry(
-      title: _decodeHtml(widget.title),
+      title: _decodeHtml(widget.title) +
+          (widget.loadEpisode != null && _epTotal > 0
+              ? '${_season > 0 ? ' S$_season' : ''} E$_episode'
+              : ''),
       label: cur.label,
       url: cur.url,
       site: cur.siteName,
@@ -435,13 +473,20 @@ class _MiniWatchState extends State<MiniWatchScreen>
       ));
   }
 
-  Future<void> _removeAdmin() async {
-    final remove = widget.onRemoveAdmin;
-    if (remove == null || _removing || !adminVerified.value) return;
+  Future<void> _removeAdmin({bool episodeOnly = false}) async {
+    final removeEpisode = widget.onRemoveEpisodeAdmin;
+    final removeWhole = widget.onRemoveAdmin;
+    if ((episodeOnly ? removeEpisode == null : removeWhole == null) ||
+        _removing ||
+        !adminVerified.value) {
+      return;
+    }
     final ok = await showDialog<bool>(
       context: context,
       builder: (dialog) => AlertDialog(
-        title: Text(tr('Remove this video for everyone?')),
+        title: Text(tr(episodeOnly
+            ? 'Remove this episode for everyone'
+            : 'Remove this video for everyone?')),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(dialog, false),
@@ -454,7 +499,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
     );
     if (ok != true || !mounted) return;
     setState(() => _removing = true);
-    final done = await remove();
+    final done = episodeOnly
+        ? await removeEpisode!(_season, _episode)
+        : await removeWhole!();
     if (!mounted) return;
     setState(() => _removing = false);
     ScaffoldMessenger.of(context)
@@ -583,6 +630,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
       // is a codec this phone cannot decode (audio-only black
       // screen, no ExoPlayer error). ~4 s then auto-next server.
       final videoW = st['videoWidth'];
+      final videoH = st['videoHeight'];
+      if (videoH is num && videoH.toInt() > 0) _videoH = videoH.toInt();
       if (err.isEmpty &&
           _playing &&
           !_buffering &&
@@ -657,6 +706,207 @@ class _MiniWatchState extends State<MiniWatchScreen>
     final target = (_posMs + deltaMs).clamp(0, _durMs > 0 ? _durMs : 1 << 30);
     setState(() => _posMs = target);
     _send('seekTo', {'positionMs': target});
+    _showControls();
+  }
+
+  void _toggleMute() {
+    setState(() => _muted = !_muted);
+    _send('setMuted', {'muted': _muted});
+    _showControls();
+  }
+
+  void _setSpeed(double speed) {
+    setState(() => _speed = speed);
+    _send('setSpeed', {'speed': speed});
+  }
+
+  /// Old ppQLabel: nearest standard height, e.g. 1072 -> 1080P.
+  static String _qLabel(int h) {
+    if (h <= 0) return '';
+    var best = 2160;
+    var diff = 1 << 30;
+    for (final t in const [2160, 1440, 1080, 720, 480, 360, 240]) {
+      final d = (h - t).abs();
+      if (d < diff) {
+        diff = d;
+        best = t;
+      }
+    }
+    return '${diff <= (best * .18 > 60 ? best * .18 : 60) ? best : h}P';
+  }
+
+  /// Best queue index matching [test]: current site first, then
+  /// unfailed in queue order (position preserved by _switchTo).
+  int _bestMatch(bool Function(MiniVariant) test) {
+    var fallback = -1;
+    for (var i = 0; i < _variants.length; i++) {
+      final v = _variants[i];
+      if (!test(v) || _failed.contains(v.url)) continue;
+      if (v.siteName == _current?.siteName) return i;
+      if (fallback < 0) fallback = i;
+    }
+    return fallback;
+  }
+
+  /// Old gear (pp-st / ppSetFill): Play Speed, Audio, Quality,
+  /// Source — inside the player only, never rows below it
+  /// (Ruposh 2026-12-24). Audio/Quality/Source switch to the
+  /// matching queue variant at the same position; Speed drives
+  /// the inline player. (Old Subtitles/Mirror rows need native
+  /// track/mirror support the inline view does not expose, so
+  /// they are not faked here; fullscreen keeps its own menus.)
+  Future<void> _gearMenu() async {
+    if (_variants.isEmpty) return;
+    _hideTimer?.cancel();
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheet) => StatefulBuilder(
+        builder: (sheet, setSheet) {
+          final cur = _current;
+          final audios = <String>{
+            for (final v in _variants)
+              if (v.audio.trim().isNotEmpty) v.audio.trim(),
+          }.toList()
+            ..sort();
+          final qualities = <int>{
+            for (final v in _variants)
+              if (v.quality > 0) v.quality,
+          }.toList()
+            ..sort((a, b) => b.compareTo(a));
+          Widget head(String t) => Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                child: Text(t,
+                    style: const TextStyle(
+                        fontSize: 13, fontWeight: FontWeight.w700)),
+              );
+          Widget row(String label,
+              {String sub = '',
+              bool selected = false,
+              VoidCallback? onTap}) {
+            return ListTile(
+              dense: true,
+              title: Text(label,
+                  maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: sub.isEmpty
+                  ? null
+                  : Text(sub, maxLines: 1, overflow: TextOverflow.ellipsis),
+              trailing: selected ? const Icon(Icons.check, size: 18) : null,
+              onTap: onTap,
+            );
+          }
+
+          final children = <Widget>[
+            head(tr('Play Speed')),
+            Wrap(spacing: 6, children: [
+              for (final sp in const [.5, .75, 1.0, 1.25, 1.5, 2.0])
+                ChoiceChip(
+                  label: Text(sp == 1 ? tr('Normal') : '${sp}x'),
+                  selected: _speed == sp,
+                  onSelected: (_) => setSheet(() => _setSpeed(sp)),
+                ),
+            ]),
+            head(tr('Audio')),
+            if (audios.isEmpty)
+              row(tr('No other audio'))
+            else
+              for (final a in audios)
+                row(a, selected: cur?.audio.trim() == a, onTap: () {
+                  final i = _bestMatch((v) => v.audio.trim() == a);
+                  Navigator.pop(sheet);
+                  if (i >= 0) _switchTo(i);
+                }),
+            head(tr('Quality')),
+            if (qualities.isEmpty)
+              row(_videoH > 0 ? _qLabel(_videoH) : tr('Auto'),
+                  selected: true)
+            else
+              for (final q in qualities)
+                row('${q}P', selected: cur?.quality == q, onTap: () {
+                  final i = _bestMatch((v) => v.quality == q);
+                  Navigator.pop(sheet);
+                  if (i >= 0) _switchTo(i);
+                }),
+            head(tr('Source')),
+            if (_loading && _variants.isEmpty)
+              row(tr('Searching…'))
+            else if (_variants.isEmpty)
+              row(tr('No source found yet')),
+          ];
+          String? lastSite;
+          for (var i = 0; i < _variants.length; i++) {
+            final v = _variants[i];
+            if (v.siteName != lastSite) {
+              lastSite = v.siteName;
+              children.add(Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+                child: Text(v.siteName,
+                    style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Theme.of(sheet).colorScheme.onSurfaceVariant)),
+              ));
+            }
+            final dot = switch (v.status) {
+              2 => const Color(0xFF2ECC71),
+              0 => const Color(0xFFE5484D),
+              1 => const Color(0xFFF5C518),
+              _ => null,
+            };
+            children.add(ListTile(
+              dense: true,
+              leading: v.uncensored
+                  ? const CircleAvatar(
+                      radius: 8,
+                      backgroundColor: Color(0xFF1DB866),
+                      child: Text('U',
+                          style: TextStyle(
+                              fontSize: 9,
+                              fontWeight: FontWeight.w900,
+                              color: Colors.white)))
+                  : null,
+              title: Text(
+                  _decodeHtml(v.label.trim().isEmpty ? v.siteName : v.label),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis),
+              subtitle: Text(
+                  <String>[
+                    if (v.quality > 0) '${v.quality}P',
+                    if (v.audio.trim().isNotEmpty) v.audio.trim(),
+                    if (_failed.contains(v.url)) tr('Not found'),
+                  ].join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis),
+              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                if (dot != null)
+                  Container(
+                      width: 8,
+                      height: 8,
+                      decoration:
+                          BoxDecoration(color: dot, shape: BoxShape.circle)),
+                if (i == _index) const Icon(Icons.check, size: 18),
+              ]),
+              onTap: () {
+                Navigator.pop(sheet);
+                if (i == _index) {
+                  _refresh();
+                } else {
+                  _failed.remove(v.url);
+                  _switchTo(i);
+                }
+              },
+            ));
+          }
+          return SafeArea(
+            child: ListView(
+              shrinkWrap: true,
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+              children: children,
+            ),
+          );
+        },
+      ),
+    );
     _showControls();
   }
 
@@ -738,6 +988,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       // Whole frame letterboxed in the 16:9 box,
                       // never the reel centre-crop.
                       _send('setAspect', {'mode': 'fit'});
+                      if (_muted) _send('setMuted', {'muted': true});
+                      if (_speed != 1) {
+                        _send('setSpeed', {'speed': _speed});
+                      }
                       if (!_wantPlay) _send('pause');
                       _tick();
                     },
@@ -796,17 +1050,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
                             textAlign: TextAlign.center,
                             style: const TextStyle(color: Colors.white)),
                         const SizedBox(height: 12),
-                        if (widget.loadVariants != null)
-                          FilledButton(
-                            onPressed: _loading
-                                ? null
-                                : () {
-                                    _failed.clear();
-                                    _resumeMs = _posMs;
-                                    _load();
-                                  },
-                            child: Text(tr('Retry')),
-                          ),
+                        FilledButton(
+                          onPressed: _loading ? null : _refresh,
+                          child: Text(tr('Retry')),
+                        ),
                       ]),
                     ),
                   ),
@@ -855,10 +1102,16 @@ class _MiniWatchState extends State<MiniWatchScreen>
             _roundBtn(Icons.forward_10, () => _seekBy(10000)),
           ]),
         const Spacer(),
-        if (cur != null)
+        if (cur != null || _variants.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 0, 4, 2),
             child: Row(children: [
+              IconButton(
+                tooltip: tr(_muted ? 'Unmute' : 'Mute'),
+                icon: Icon(_muted ? Icons.volume_off : Icons.volume_up,
+                    color: Colors.white, size: 20),
+                onPressed: cur == null ? null : _toggleMute,
+              ),
               Text(_clock(_posMs),
                   style: const TextStyle(color: Colors.white70, fontSize: 11)),
               Expanded(
@@ -891,6 +1144,21 @@ class _MiniWatchState extends State<MiniWatchScreen>
               ),
               Text(_clock(_durMs),
                   style: const TextStyle(color: Colors.white70, fontSize: 11)),
+              if (cur != null &&
+                  (cur.quality > 0 || _videoH > 0)) ...[
+                const SizedBox(width: 6),
+                Text(
+                    cur.quality > 0
+                        ? '${cur.quality}P'
+                        : _qLabel(_videoH),
+                    style:
+                        const TextStyle(color: Colors.white70, fontSize: 11)),
+              ],
+              IconButton(
+                tooltip: tr('Settings'),
+                icon: const Icon(Icons.settings, color: Colors.white),
+                onPressed: _variants.isEmpty ? null : _gearMenu,
+              ),
               IconButton(
                 tooltip: tr('Fullscreen'),
                 icon: const Icon(Icons.fullscreen, color: Colors.white),
@@ -937,7 +1205,27 @@ class _MiniWatchState extends State<MiniWatchScreen>
               child: _actBtn(
                   Icons.download_outlined,
                   tr('Download'),
-                  cur == null ? null : () => _download(cur))),
+                  // Old pp-dl: disabled until playback has started.
+                  cur == null || (_durMs <= 0 && !_playing)
+                      ? null
+                      : () => _download(cur))),
+          // Old pp-pv / pp-nx sit in this same action row.
+          if (widget.loadEpisode != null && _epTotal > 1) ...[
+            Expanded(
+                child: _actBtn(
+                    Icons.skip_previous,
+                    tr('Prev'),
+                    _episode > 1 && !_loading
+                        ? () => _pickEpisode(_season, _episode - 1)
+                        : null)),
+            Expanded(
+                child: _actBtn(
+                    Icons.skip_next,
+                    tr('Next'),
+                    _episode < _epTotal && !_loading
+                        ? () => _pickEpisode(_season, _episode + 1)
+                        : null)),
+          ],
         ]),
         const Divider(height: 25),
         InkWell(
@@ -967,6 +1255,40 @@ class _MiniWatchState extends State<MiniWatchScreen>
           Text(meta,
               style: TextStyle(fontSize: 13, color: c.onSurfaceVariant)),
         ],
+        if (widget.verifySites
+            .any((site) => !_verifyGone
+                .contains(site.id.isNotEmpty ? site.id : site.name))) ...[
+          const SizedBox(height: 12),
+          Text(tr('Verification needed'),
+              style:
+                  const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+          const SizedBox(height: 4),
+          Text(
+              tr('These websites ask you to prove you are human. Tap Verify, finish the check, then come back.'),
+              style: TextStyle(fontSize: 13, color: c.onSurfaceVariant)),
+          const SizedBox(height: 8),
+          for (final site in widget.verifySites)
+            if (!_verifyGone
+                .contains(site.id.isNotEmpty ? site.id : site.name))
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: OutlinedButton(
+                  onPressed: () async {
+                    final ok = await site.onVerify();
+                    if (ok && mounted) {
+                      setState(() => _verifyGone
+                          .add(site.id.isNotEmpty ? site.id : site.name));
+                    }
+                  },
+                  child: Row(children: [
+                    Expanded(
+                        child: Text(site.name,
+                            maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    Text(tr('Verify')),
+                  ]),
+                ),
+              ),
+        ],
         if (about.isNotEmpty) ...[
           const SizedBox(height: 10),
           InkWell(
@@ -988,17 +1310,37 @@ class _MiniWatchState extends State<MiniWatchScreen>
           _episodeSection(c),
         // Old admin bar at the foot of the watch page; guests
         // never see it (adminVerified is the verified-admin gate).
-        if (widget.onRemoveAdmin != null)
+        if (widget.onRemoveAdmin != null ||
+            widget.onRemoveEpisodeAdmin != null)
           ValueListenableBuilder<bool>(
             valueListenable: adminVerified,
             builder: (_, admin, __) => admin
                 ? Padding(
                     padding: const EdgeInsets.only(top: 22),
-                    child: OutlinedButton.icon(
-                      onPressed: _removing ? null : _removeAdmin,
-                      icon: const Icon(Icons.delete_outline, size: 18),
-                      label: Text(tr('Remove this video for everyone')),
-                    ),
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (widget.onRemoveEpisodeAdmin != null) ...[
+                            OutlinedButton.icon(
+                              onPressed: _removing
+                                  ? null
+                                  : () => _removeAdmin(episodeOnly: true),
+                              icon: const Icon(Icons.delete_outline, size: 18),
+                              label: Text(
+                                  tr('Remove this episode for everyone')),
+                            ),
+                            const SizedBox(height: 8),
+                          ],
+                          if (widget.onRemoveAdmin != null)
+                            OutlinedButton.icon(
+                              onPressed: _removing ? null : _removeAdmin,
+                              icon: const Icon(Icons.delete_outline, size: 18),
+                              label: Text(tr(
+                                  widget.onRemoveEpisodeAdmin != null
+                                      ? 'Remove whole video for everyone'
+                                      : 'Remove this video for everyone')),
+                            ),
+                        ]),
                   )
                 : const SizedBox.shrink(),
           ),
@@ -1088,66 +1430,43 @@ class _MiniWatchState extends State<MiniWatchScreen>
     final eps = _epTotal;
     final epStart = eps <= 0
         ? 1
-        : (_epRangeStart > eps ? ((eps - 1) ~/ 50) * 50 + 1 : _epRangeStart);
+        : (_epRangeStart > eps
+            ? ((eps - 1) ~/ 100) * 100 + 1
+            : _epRangeStart);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       const SizedBox(height: 22),
-      Row(children: [
-        Expanded(
-          child: Text(
-              eps > 1
-                  ? '${tr('Episodes')} ($eps) · ${tr('Ep {n}').replaceAll('{n}', '$_episode')}'
-                  : tr('Episodes'),
-              style:
-                  const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-        ),
-        if (widget.seasons.length > 1)
-          DropdownButton<int>(
-            value: widget.seasons.contains(_season)
-                ? _season
-                : widget.seasons.first,
-            underline: const SizedBox.shrink(),
-            items: [
-              for (final sn in widget.seasons)
-                DropdownMenuItem(
-                    value: sn,
-                    child: Text(
-                        tr('Season {n}').replaceAll('{n}', '$sn'))),
-            ],
-            onChanged: _loading
-                ? null
-                : (v) {
-                    if (v == null || v == _season) return;
-                    _pickEpisode(v, 1);
-                  },
-          ),
-        if (eps > 1) ...[
-          IconButton(
-            tooltip: tr('Previous episode'),
-            icon: const Icon(Icons.skip_previous),
-            onPressed: _episode > 1 && !_loading
-                ? () => _pickEpisode(_season, _episode - 1)
-                : null,
-          ),
-          IconButton(
-            tooltip: tr('Next episode'),
-            icon: const Icon(Icons.skip_next),
-            onPressed: _episode < eps && !_loading
-                ? () => _pickEpisode(_season, _episode + 1)
-                : null,
-          ),
-        ],
-      ]),
-      if (eps > 50) ...[
+      Text(
+          eps > 1
+              ? '${tr('Episodes')} ($eps) · ${tr('Ep {n}').replaceAll('{n}', '$_episode')}'
+              : tr('Episodes'),
+          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+      if (widget.seasons.length > 1) ...[
+        const SizedBox(height: 10),
+        Text(tr('Seasons'),
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 8),
+        Wrap(spacing: 6, runSpacing: 6, children: [
+          for (final sn in widget.seasons)
+            ChoiceChip(
+              label: Text(tr('Season {n}').replaceAll('{n}', '$sn')),
+              selected: sn == _season,
+              onSelected: _loading || sn == _season
+                  ? null
+                  : (_) => _pickEpisode(sn, 1),
+            ),
+        ]),
+      ],
+      if (eps > 100) ...[
         const SizedBox(height: 8),
         SizedBox(
           height: 40,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
-            itemCount: (eps + 49) ~/ 50,
+            itemCount: (eps + 99) ~/ 100,
             separatorBuilder: (_, __) => const SizedBox(width: 6),
             itemBuilder: (_, i) {
-              final start = i * 50 + 1;
-              final end = start + 49 > eps ? eps : start + 49;
+              final start = i * 100 + 1;
+              final end = start + 99 > eps ? eps : start + 99;
               return ChoiceChip(
                 label: Text('$start–$end'),
                 selected: epStart == start,
@@ -1162,7 +1481,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
         GridView.builder(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
-          itemCount: (epStart + 49 > eps ? eps : epStart + 49) - epStart + 1,
+          itemCount: (epStart + 99 > eps ? eps : epStart + 99) - epStart + 1,
           gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: 6,
               mainAxisSpacing: 8,
@@ -1172,7 +1491,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
             final e = epStart + i;
             return e == _episode
                 ? FilledButton(
-                    onPressed: () {},
+                    onPressed:
+                        _loading ? null : () => _pickEpisode(_season, e),
                     style: FilledButton.styleFrom(padding: EdgeInsets.zero),
                     child: Text('$e'))
                 : OutlinedButton(

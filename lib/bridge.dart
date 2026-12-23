@@ -498,6 +498,268 @@ bool _isWebUrl(String url) {
       uri.host.isNotEmpty;
 }
 
+/// ------------------------------------------------------------------
+/// Central ad / preview stream filter (all websites, Lane B).
+///
+/// Old build-91 filtered junk per extractor (javStreamIn:
+/// thumb|preview|trailer|teaser|paywall|vip-only|poster|banner|promo|
+/// sample|/ads/|adserver|doubleclick|googlesyndication|exoclick|popads;
+/// MLBD page scan + player gate: img.movielinkapp.com/vid/
+/// mlbd-1dm-guide.mp4; play gate: imdb videoembed / listads /
+/// pre-play). The Flutter port kept those lists inside Show/adult
+/// extractors only, so ad videos still reached the queue through
+/// catalogue spec rows, redirect finals, download-host resolves,
+/// KVS/Javtiful resolves, embed iframes and saved queues — maximum
+/// websites, especially JAV sites, plus the MovieLinkBD 1DM guide
+/// playing instead of the movie. This is the one shared helper every
+/// resolver / probe / queue path now calls.
+///
+/// Two tiers:
+///  - [isHardAdStreamUrl]: an ad-network host or an ad-shaped path.
+///    Never legit content on any surface (Shorts/reels included).
+///  - [isAdStreamUrl]: hard ad PLUS preview-class media (preview /
+///    trailer / teaser / sample / freepv / promo / banner / thumb /
+///    poster / paywall / guide). Blocked wherever a FULL video is
+///    expected (Show, JAV/western detail, JAVair, probe green).
+///    Callers whose item IS a short clip pass allowPreview: true
+///    (Shorts/reel queues, bridge shorts queue) so legit shorts and
+///    the western "Show trailers (0-3 min)" items are not killed by
+///    their own name; YouTube/googlevideo (Drama Rush, YouTube) is
+///    exempt outright, and local file/content URLs never match.
+/// Preview words match as a whole path segment or as a filename
+/// token at the end / beside a quality-number token, never as a
+/// substring of a title slug ("Trailer.Park.Boys.2024.1080p.mkv"
+/// and "The.Sample.2020.mkv" stay; "movie-trailer.mp4",
+/// "preview_480m.mp4", "/sample/…", "xxx_pv.mp4" go).
+/// ------------------------------------------------------------------
+
+final RegExp _adHostRe = RegExp(
+    r'(^|[.-])(exoclick|exosrv|juicyads|trafficjunky|trafficstars|'
+    r'trafficfactory|trafficgate|ero-advertising|plugrush|adsterra|'
+    r'clickadu|propellerads|hilltopads|popads|popcash|popunder|'
+    r'adcash|adnium|twinred|doubleclick|googlesyndication|'
+    r'googleadservices|adnxs|adsrvr|taboola|outbrain|mgid|'
+    r'revcontent|criteo|adform|smartadserver|rubiconproject|openx|'
+    r'pubmatic|amazon-adsystem|adblade|admaven|ad-maven|galaksion|'
+    r'clickaine|evadav|mondiad|richpush|datspush|a-ads|coinzilla|'
+    r'adnow|adpushup|adserver|adsystem|adnetwork|adtech|yieldmo|'
+    r'sharethrough|triplelift|indexexchange|casalemedia|lijit|'
+    r'sonobi|gumgum|33across|kargo|conversant|bidswitch|appnexus|'
+    r'contextweb|pulsepoint|sovrn|valueimpression|adthrive|'
+    r'mediavine|setupad|nitropay|snigel|venatus|primis|connatix|'
+    r'smartpop|hilltop|juicy|exo-click)([.-]|$)');
+
+const Set<String> _hardAdSegments = <String>{
+  'ad', 'ads', 'advert', 'adverts', 'advertisement', 'advertisements',
+  'preroll', 'pre-roll', 'pre_roll', 'vast', 'vmap', 'adserver',
+  'adstream', 'adbreak', 'ad-break', 'commercial', 'commercials',
+  'listads', 'pre-play',
+};
+
+const Set<String> _previewSegments = <String>{
+  'preview', 'previews', 'trailer', 'trailers', 'teaser', 'teasers',
+  'sample', 'samples', 'promo', 'promos', 'pv', 'freepv', 'thumb',
+  'thumbs', 'thumbnail', 'thumbnails', 'poster', 'posters', 'banner',
+  'banners', 'paywall', 'vip-only', 'vip_only',
+};
+
+const Set<String> _previewTokens = <String>{
+  'preview', 'trailer', 'teaser', 'sample', 'freepv', 'promo',
+  'banner', 'thumb', 'thumbnail', 'poster', 'paywall', 'advert',
+  'preroll',
+};
+
+bool _isQualityToken(String t) =>
+    RegExp(r'^(2160|1440|1080|720|540|480|360|240)[pm]?$').hasMatch(t) ||
+    RegExp(r'^\d{1,3}$').hasMatch(t) ||
+    t == 'official' ||
+    t == 'hd' ||
+    t == 'full' ||
+    t == 'm' ||
+    t == 'w';
+
+/// Hard ad only: ad-network host, ad-shaped path/query, the MLBD
+/// 1DM guide, IMDb ad placeholders, test/sample-video files.
+bool isHardAdStreamUrl(String url) {
+  final Uri? uri = Uri.tryParse(url.trim());
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty) {
+    return false;
+  }
+  final String host = uri.host.toLowerCase();
+  final String path = uri.path.toLowerCase();
+  if (RegExp(r'\.(jpg|jpeg|png|webp|gif|svg|ico)$').hasMatch(path)) {
+    return false; // an image is not an ad video
+  }
+  // MovieLinkBD 1DM download-guide ad (posters live at /poster_…,
+  // only the guide/promo videos live under movielinkapp /vid/).
+  if ((host == 'img.movielinkapp.com' || host.endsWith('.movielinkapp.com')) &&
+      path.startsWith('/vid/')) {
+    return true;
+  }
+  if (path.contains('1dm-guide') ||
+      path.contains('1dm_guide') ||
+      path.contains('mlbd-1dm') ||
+      path.contains('download-guide') ||
+      path.contains('download_guide')) {
+    return true;
+  }
+  if (_adHostRe.hasMatch(host) || host == 'media.net' ||
+      host.endsWith('.media.net')) {
+    return true;
+  }
+  for (final String label in host.split('.')) {
+    if (label == 'ad' ||
+        label == 'ads' ||
+        label.startsWith('ads-') ||
+        label.startsWith('ad-') ||
+        label.endsWith('-ads')) {
+      return true;
+    }
+  }
+  final List<String> segs =
+      path.split('/').where((String s) => s.isNotEmpty).toList();
+  for (final String seg in segs) {
+    if (_hardAdSegments.contains(seg)) return true;
+  }
+  if (path.contains('/videoembed') ||
+      path.contains('/listads') ||
+      path.contains('/pre-play') ||
+      path.contains('bigbuckbunny') ||
+      path.contains('test-videos') ||
+      path.contains('sample-videos')) {
+    return true;
+  }
+  // Filename token ad/ads/preroll/advert at the end or beside a
+  // quality token ("ad.mp4", "site-ad-720p.mp4", "preroll_1.mp4").
+  if (segs.isNotEmpty) {
+    final String stem = segs.last.replaceAll(
+        RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts|txt)$'), '');
+    final List<String> toks =
+        stem.split(RegExp(r'[^a-z0-9]+')).where((String t) => t.isNotEmpty).toList();
+    for (int i = 0; i < toks.length; i++) {
+      final String tok = toks[i].replaceAll(RegExp(r'\d+$'), '');
+      if (tok != 'ad' && tok != 'ads' && tok != 'advert' &&
+          tok != 'preroll') {
+        continue;
+      }
+      if (i == toks.length - 1 ||
+          toks.length <= 3 ||
+          (i + 1 < toks.length && _isQualityToken(toks[i + 1])) ||
+          (i > 0 && _isQualityToken(toks[i - 1]))) {
+        return true;
+      }
+    }
+  }
+  for (final MapEntry<String, String> q in uri.queryParameters.entries) {
+    final String k = q.key.toLowerCase();
+    final String v = q.value.toLowerCase();
+    if (k == 'ad' || k == 'ads' || k == 'preroll' || k == 'vast' ||
+        v == 'preroll' || v == 'advert' || v == 'ad') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Full filter for full-video surfaces. [allowPreview] keeps
+/// preview-class media (legit shorts / kept trailers) and blocks
+/// only hard ads. [label] is the server/button text when known: a
+/// row labelled Trailer/Preview/Sample/Promo/Guide is that media
+/// even when its URL is an opaque CDN hash.
+bool isAdStreamUrl(String url,
+    {bool allowPreview = false, String label = ''}) {
+  if (isHardAdStreamUrl(url)) return true;
+  if (allowPreview) return false;
+  final Uri? uri = Uri.tryParse(url.trim());
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty) {
+    return false;
+  }
+  final String host = uri.host.toLowerCase();
+  final String path = uri.path.toLowerCase();
+  if (RegExp(r'\.(jpg|jpeg|png|webp|gif|svg|ico)$').hasMatch(path)) {
+    return false; // an image is not a preview video
+  }
+  // YouTube / Drama Rush streams are the chosen video itself.
+  if (host.contains('googlevideo.') ||
+      host.contains('youtube.') ||
+      host.contains('ytimg.') ||
+      path.contains('/videoplayback')) {
+    return false;
+  }
+  if (label.isNotEmpty &&
+      RegExp(r'\b(trailer|teaser|preview|sample\s*video|promo\s*video|'
+              r'ad\s*video|download\s*guide|1dm)\b',
+              caseSensitive: false)
+          .hasMatch(label)) {
+    return true;
+  }
+  // DMM freepv samples + FullPorn cast preview CDN (old adult rule).
+  if (path.contains('freepv') ||
+      host.startsWith('cast.fullporn') ||
+      path.contains('_sm_w') ||
+      path.contains('_dmb') ||
+      (host.contains('dmm.') &&
+          (path.contains('sample') || path.contains('/pv/')))) {
+    return true;
+  }
+  final List<String> segs =
+      path.split('/').where((String s) => s.isNotEmpty).toList();
+  for (final String seg in segs) {
+    if (_previewSegments.contains(seg)) return true;
+  }
+  if (segs.isNotEmpty) {
+    final String stem = segs.last.replaceAll(
+        RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts|txt)$'), '');
+    if (stem.endsWith('_pv') ||
+        stem.endsWith('-pv') ||
+        stem.startsWith('pv_') ||
+        stem.startsWith('pv-') ||
+        stem.contains('audio-only') ||
+        stem.contains('audio_only') ||
+        stem.contains('vip-only') ||
+        stem.contains('vip_only')) {
+      return true;
+    }
+    final List<String> toks =
+        stem.split(RegExp(r'[^a-z0-9]+')).where((String t) => t.isNotEmpty).toList();
+    for (int i = 0; i < toks.length; i++) {
+      final String tok = toks[i].replaceAll(RegExp(r'\d+$'), '');
+      if (!_previewTokens.contains(tok) && tok != 'guide') continue;
+      // "guide" alone is a title word; only a guide beside a
+      // download/1dm/how token or as the whole filename is the
+      // MLBD-style guide ad.
+      if (tok == 'guide' &&
+          toks.length > 1 &&
+          !toks.contains('download') &&
+          !toks.contains('1dm') &&
+          !toks.contains('how')) {
+        continue;
+      }
+      if (i == toks.length - 1 ||
+          toks.length <= 3 ||
+          (i + 1 < toks.length && _isQualityToken(toks[i + 1])) ||
+          (i > 0 && _isQualityToken(toks[i - 1]))) {
+        return true;
+      }
+    }
+  }
+  for (final MapEntry<String, String> q in uri.queryParameters.entries) {
+    final String k = q.key.toLowerCase();
+    final String v = q.value.toLowerCase();
+    if (k == 'preview' || k == 'trailer' || k == 'sample' ||
+        v == 'preview' || v == 'trailer' || v == 'sample' ||
+        v == 'teaser' || v == 'promo') {
+      return true;
+    }
+  }
+  return false;
+}
+
+
 /// Landing/embed HTML (Vidara/LuluVid/FileMoon /e/… and the other
 /// known embed hosts, /e|embed|player/ pages, .html/.php pages) is
 /// never media: ExoPlayer answers it with
@@ -728,6 +990,14 @@ Future<void> play(List<String> urls, List<String> names, int index,
     // Landing/embed HTML never reaches ExoPlayer (parse error
     // dialog): drop it, the next real stream in the queue plays.
     if (_isLandingEmbedUrl(url)) continue;
+    // Ad/preview video never reaches ExoPlayer either (MLBD 1DM
+    // guide, JAV site ad mp4s): drop it, auto-next plays the real
+    // stream. Shorts queues keep preview-class clips (the short IS
+    // the clip) but hard ads still go; downloaded/local files and
+    // googlevideo are exempt inside the helper.
+    if (_isWebUrl(url) && isAdStreamUrl(url, allowPreview: shorts)) {
+      continue;
+    }
     if (keptIndex < 0 && i >= index) keptIndex = keptUrls.length;
     keptUrls.add(url);
     keptNames.add(i < names.length
@@ -742,7 +1012,11 @@ Future<void> play(List<String> urls, List<String> names, int index,
     final String audio = audioUrls != null && i < audioUrls.length
         ? audioUrls[i].trim()
         : '';
-    keptAudioUrls.add(audio.length <= 8192 && _isWebUrl(audio) ? audio : '');
+    keptAudioUrls.add(audio.length <= 8192 &&
+            _isWebUrl(audio) &&
+            !isHardAdStreamUrl(audio)
+        ? audio
+        : '');
     keptMetas.add(metas != null && i < metas.length
         ? (metas[i].length > 200 ? metas[i].substring(0, 200) : metas[i])
         : '');
@@ -926,6 +1200,20 @@ class _InlineReelVideoState extends State<InlineReelVideo>
 
   @override
   Widget build(BuildContext context) {
+    if (isHardAdStreamUrl(widget.url)) {
+      // Ad-network reel URL: never mount the player on it; the
+      // poster underneath stays, same honest chip as a failure.
+      return Align(
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: const EdgeInsets.only(top: 54),
+          child: Chip(
+            avatar: const Icon(Icons.error_outline, size: 16),
+            label: Text(tr('Inline did not play — tap Play')),
+          ),
+        ),
+      );
+    }
     if (_failed) {
       return Align(
         alignment: Alignment.topCenter,
@@ -1055,7 +1343,9 @@ Future<List<Map>> dlList() async {
 Future<Map> dlAdd(String url, String name, String ext,
     {String referer = ''}) async {
   final String cleanUrl = url.trim();
-  if (cleanUrl.length > 8192 || !_isWebUrl(cleanUrl)) {
+  if (cleanUrl.length > 8192 ||
+      !_isWebUrl(cleanUrl) ||
+      isHardAdStreamUrl(cleanUrl)) {
     return {'ok': false, 'error': tr('Not a direct download link')};
   }
   try {

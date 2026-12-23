@@ -191,7 +191,11 @@ class StreamOption {
   /// !isDownload alone, so an FSL-only MLBD title read "download
   /// pack only" and Play Now auto-nexted away from a file that
   /// would have streamed (screenshot 23:5x).
-  bool get isPlayable => !isDownload || isDirect;
+  // An ad/preview/guide row is never playable, whatever flag it
+  // arrived with (MLBD 1DM guide was a direct mp4 and Play Now
+  // played it as the movie).
+  bool get isPlayable =>
+      (!isDownload || isDirect) && !isAdStreamUrl(url);
 
   /// Not a direct file: an embed/landing page (Vidara/LuluVid/
   /// FileMoon /e/…), an episode/watch page, or an unknown-shape
@@ -307,15 +311,40 @@ bool isLandingEmbedUrl(String url) {
 /// Cookie-gated streams probe yellow (Dart has no CookieManager);
 /// the native player sends the jar cookie and may still play
 /// them — yellow is the honest claim, never a fake green.
-Future<int> probeStreamUrl(String url, {String referer = ''}) async {
+/// Total seconds of a finished VOD playlist (#EXT-X-ENDLIST), or
+/// null for live/master playlists. A <45 s VOD manifest on a
+/// full-video surface is a preview/ad clip: it may stay yellow
+/// (a kept western trailer can be that short) but never green.
+/// Live windows carry no ENDLIST and are untouched.
+double? _hlsVodSeconds(String text) {
+  if (!text.contains('#EXT-X-ENDLIST')) return null;
+  var total = 0.0;
+  var seen = false;
+  for (final m in RegExp(r'#EXTINF:([0-9.]+)').allMatches(text)) {
+    total += double.tryParse(m.group(1) ?? '') ?? 0;
+    seen = true;
+  }
+  return seen ? total : null;
+}
+
+Future<int> probeStreamUrl(String url,
+    {String referer = '', bool allowPreview = false}) async {
   if (!url.startsWith('http')) return 1;
+  // Ad/preview media is real media and probes green, but it is not
+  // the full video: red, so it never paints green or wins Play Now.
+  // Shorts pass allowPreview (the short IS the clip).
+  if (isAdStreamUrl(url, allowPreview: allowPreview)) return 0;
   final head = await _probeHead(url, referer, 65536);
   if (head == null) return 1; // timeout/transport != dead
   if (head.$1 == 404 || head.$1 == 410) return 0;
   if (head.$1 != 200 && head.$1 != 206) return 1;
+  // Redirect final landed on an ad/preview file: same red.
+  if (isAdStreamUrl(head.$4, allowPreview: allowPreview)) return 0;
   final bytes = head.$3;
   final text = String.fromCharCodes(bytes.take(65536));
   if (text.contains('#EXTM3U')) {
+    final vodSec = _hlsVodSeconds(text);
+    if (vodSec != null && vodSec < 45) return 1; // preview/ad clip
     // First media line: variant playlist (master) or segment.
     String? media;
     for (final line in text.split('\n')) {
@@ -336,6 +365,9 @@ Future<int> probeStreamUrl(String url, {String referer = ''}) async {
       }
       final vtext = String.fromCharCodes(variant.$3);
       if (!vtext.contains('#EXTM3U')) return 1;
+      final vVodSec = _hlsVodSeconds(vtext);
+      if (vVodSec != null && vVodSec < 45) return 1; // preview/ad
+      if (isAdStreamUrl(variant.$4, allowPreview: allowPreview)) return 0;
       String? seg;
       for (final line in vtext.split('\n')) {
         final t = line.trim();
@@ -347,6 +379,7 @@ Future<int> probeStreamUrl(String url, {String referer = ''}) async {
       target = _absProbe(variant.$4, seg);
       if (target == null) return 1;
     }
+    if (isHardAdStreamUrl(target)) return 0;
     final segHead = await _probeHead(target, referer, 2048);
     if (segHead == null) return 1;
     if (segHead.$1 == 404 || segHead.$1 == 410) return 0;
@@ -2629,7 +2662,15 @@ int qualityRank(int q) {
 }
 
 List<StreamOption> sortOptions(List<StreamOption> list) {
-  final out = List<StreamOption>.of(list);
+  // Central ad gate for every Show list (spec / extract / download
+  // resolve / MLBD worker / merged): hard ads always go, playable
+  // preview/guide rows go; a non-direct download pack keeps its
+  // row for Downloads even if its name carries a preview word.
+  final out = list
+      .where((o) =>
+          !isHardAdStreamUrl(o.url) &&
+          (o.isDownload && !o.isDirect || !isAdStreamUrl(o.url)))
+      .toList();
   out.sort((a, b) {
     if (a.isPlayable != b.isPlayable) return a.isPlayable ? -1 : 1;
     if (a.isDirect != b.isDirect) return a.isDirect ? -1 : 1;
@@ -2813,10 +2854,10 @@ List<StreamOption> specOptions(ShowSource s,
     }
     final cleanUrl = Uri.encodeFull(trimmed);
     if ((Uri.tryParse(cleanUrl)?.host ?? '').isEmpty) return;
-    // Guide/ad media is never a catalogue server row either.
-    if (RegExp(r'movielinkapp\.com/vid/|1dm[-_]?guide|mlbd[-_]?1dm',
-            caseSensitive: false)
-        .hasMatch(cleanUrl)) {
+    // Guide/ad/preview media is never a catalogue server row
+    // either (download packs keep preview-named rows, hard ads go).
+    if (isHardAdStreamUrl(cleanUrl) ||
+        (!download && isAdStreamUrl(cleanUrl, label: label))) {
       return;
     }
     if (out.any((o) => o.url == cleanUrl)) return;
@@ -3025,7 +3066,7 @@ List<StreamOption> specOptions(ShowSource s,
     }
     return sortOptions(out);
   }
-  return out;
+  return sortOptions(out);
 }
 
 // ---------------------------------------------------------------------------
@@ -3231,6 +3272,10 @@ final RegExp _junkStreamRe = RegExp(
     r'movielinkapp\.com/vid/|1dm[-_]?guide|mlbd[-_]?1dm',
     caseSensitive: false);
 
+/// Old junk list OR the central ad filter (bridge.dart): every
+/// extractor below asks this one question.
+bool _junkStream(String u) => _junkStreamRe.hasMatch(u) || isAdStreamUrl(u);
+
 String _unescapeEmbed(String html) => html
     .replaceAll(r'\/', '/')
     .replaceAll(r'\"', '"')
@@ -3317,7 +3362,7 @@ String? _voeIn(String text) {
     var u = v.replaceAll(r'\u0026', '&').replaceAll(r'\u002f', '/');
     if (u.startsWith('//')) u = 'https:$u';
     if (!u.startsWith('http')) return null;
-    return isDirectStreamUrl(u) && !_junkStreamRe.hasMatch(u) ? u : null;
+    return isDirectStreamUrl(u) && !_junkStream(u) ? u : null;
   }
 
   for (final m in RegExp(
@@ -3374,7 +3419,7 @@ String? _pickStream(String text, String ext) {
   final hits = <(int, String)>[];
   for (final m in re.allMatches(text)) {
     final u = m.group(0)!.replaceAll(RegExp(r'[),.;]+$'), '');
-    if (_junkStreamRe.hasMatch(u) || !seen.add(u)) continue;
+    if (_junkStream(u) || !seen.add(u)) continue;
     if (!isDirectStreamUrl(u)) continue;
     hits.add((m.start, u));
   }
@@ -3408,7 +3453,7 @@ String? extractDirectStream(String html, String pageUrl) {
           r'''hls3["']?\s*[:=]\s*["']((?:https?:)?//[^"'\s]+?\.txt(?:\?[^"'\s]*)?)["']''',
           caseSensitive: false)
       .firstMatch(text);
-  if (hlsTxt != null && !_junkStreamRe.hasMatch(hlsTxt.group(1)!)) {
+  if (hlsTxt != null && !_junkStream(hlsTxt.group(1)!)) {
     var u = hlsTxt.group(1)!;
     if (u.startsWith('//')) u = 'https:$u';
     if (isDirectStreamUrl(u)) return u;
@@ -3453,7 +3498,7 @@ String? extractDirectStream(String html, String pageUrl) {
     if (base != null && !u.startsWith('http')) {
       u = base.resolve(u).toString();
     }
-    if (_junkStreamRe.hasMatch(u) || isLandingEmbedUrl(u)) continue;
+    if (_junkStream(u) || isLandingEmbedUrl(u)) continue;
     if (isDirectStreamUrl(u)) return u;
     final path = Uri.tryParse(u)?.path.toLowerCase() ?? '';
     if (u.startsWith('http') &&
@@ -3473,7 +3518,7 @@ String? extractDirectStream(String html, String pageUrl) {
             caseSensitive: false)
         .allMatches(text)) {
       final rel = m.group(1)!;
-      if (_junkStreamRe.hasMatch(rel)) continue;
+      if (_junkStream(rel)) continue;
       final u = RegExp(r'^[^/]+\.[a-z]{2,}/', caseSensitive: false)
               .hasMatch(rel)
           ? 'https://$rel'
@@ -3509,6 +3554,7 @@ List<String> _embedHopCandidates(String html, String pageUrl) {
     final base = Uri.tryParse(pageUrl);
     if (base != null && u.startsWith('/')) u = base.resolve(u).toString();
     if (!u.startsWith('http') || !seen.add(u)) return;
+    if (isAdStreamUrl(u)) return; // ad/preview iframe is not a server
     if (RegExp(
             r'google|doubleclick|googlesyndication|exoclick|popads|'
             r'adserver|/ads?/|disqus|facebook|twitter|login|signin|register|'
@@ -3582,6 +3628,9 @@ Future<({String html, String direct})> _fetchEmbedPage(
     final finalUrl = '${native['url'] ?? url}';
     final type = '${native['contentType'] ?? ''}'.toLowerCase();
     if (status >= 200 && status < 400) {
+      if (isAdStreamUrl(finalUrl)) {
+        return (html: '', direct: ''); // redirect landed on ad media
+      }
       if (isDirectStreamUrl(finalUrl) ||
           type.startsWith('video/') ||
           type.contains('mpegurl') ||
@@ -3626,6 +3675,7 @@ Future<({String html, String direct})> _fetchEmbedPage(
         await res.drain<void>().timeout(const Duration(seconds: 3),
             onTimeout: () {});
         final next = uri.resolve(location).toString();
+        if (isAdStreamUrl(next)) return (html: '', direct: '');
         if (isDirectStreamUrl(next)) return (html: '', direct: next);
         ref = current;
         current = next;
@@ -3660,7 +3710,9 @@ Future<({String html, String direct})> _fetchEmbedPage(
           type.startsWith('video/') ||
           type.contains('mpegurl') ||
           type.contains('mp2t')) {
-        return (html: '', direct: current);
+        return isAdStreamUrl(current)
+            ? (html: '', direct: '')
+            : (html: '', direct: current);
       }
       if (_challengeRe.hasMatch(head)) return (html: '', direct: '');
       return (
@@ -3683,10 +3735,11 @@ final Map<String, (DateTime, String)> _embedCache = {};
 
 Future<String?> _resolveEmbedUrl(String url, String referer,
     {int depth = 0, Set<String>? seen}) async {
+  if (isAdStreamUrl(url)) return null;
   final hit = _embedCache[url];
   if (hit != null &&
       DateTime.now().difference(hit.$1) < const Duration(minutes: 10)) {
-    return hit.$2;
+    return isAdStreamUrl(hit.$2) ? null : hit.$2;
   }
   final visited = seen ?? <String>{};
   if (!visited.add(url) || visited.length > 8) return null;
@@ -3712,7 +3765,7 @@ Future<String?> _resolveEmbedUrl(String url, String referer,
       }
     }
   }
-  if (direct != null && !isLandingEmbedUrl(direct)) {
+  if (direct != null && !isLandingEmbedUrl(direct) && !isAdStreamUrl(direct)) {
     if (_embedCache.length >= 60) {
       _embedCache.remove(_embedCache.keys.first);
     }
@@ -3749,11 +3802,17 @@ Future<List<StreamOption>> resolveLandingOptions(
   for (var i = 0; i < options.length; i++) {
     final o = options[i];
     if (!o.isLanding) {
+      if (isHardAdStreamUrl(o.url) ||
+          ((!o.isDownload || o.isDirect) && isAdStreamUrl(o.url))) {
+        continue;
+      }
       if (seenUrls.add(o.url)) out.add(o);
       continue;
     }
     final direct = resolved[i];
-    if (direct == null || !seenUrls.add(direct)) continue;
+    if (direct == null || isAdStreamUrl(direct) || !seenUrls.add(direct)) {
+      continue;
+    }
     final origin = Uri.tryParse(o.url)?.origin ?? '';
     out.add(StreamOption(
         label: o.label,
@@ -3863,7 +3922,13 @@ List<StreamOption> extractOptions(String html, ShowSource s,
     if (junkHostRe.hasMatch(u)) return;
     // Trailer/preview/guide-ad media on the title page is never
     // this title's stream (MLBD 1DM guide mp4 played as the movie).
-    if (!download && (trailerRe.hasMatch(u) || _junkStreamRe.hasMatch(u))) {
+    // A direct file keeps no download-flag bypass: isPlayable would
+    // stream it. Non-direct download packs keep their row.
+    if (isHardAdStreamUrl(u) ||
+        ((!download || isDirectStreamUrl(u)) &&
+            (trailerRe.hasMatch(u) ||
+                _junkStream(u) ||
+                isAdStreamUrl(u, label: label)))) {
       return;
     }
     if (out.any((o) => o.url == u)) return;
@@ -4220,6 +4285,7 @@ String? _dlDirectUrl(String url) {
   if (pixel != null) {
     return 'https://pixeldrain.com/api/file/${pixel.group(1)}';
   }
+  if (isAdStreamUrl(u)) return null;
   return isDirectStreamUrl(u) ? u : null;
 }
 
@@ -4315,13 +4381,15 @@ Future<String?> _resolveDownloadUrl(String url, String referer,
             caseSensitive: false)
         .firstMatch(html.replaceAll(r'\/', '/'));
     if (bare != null) {
-      return bare.group(0)!.replaceAll(RegExp(r'''["']+$'''), '');
+      final bareUrl = bare.group(0)!.replaceAll(RegExp(r'''["']+$'''), '');
+      if (!isAdStreamUrl(bareUrl)) return bareUrl;
     }
     final anchors = _anchorsIn(html, pageUrl);
     int score(_Anchor a) {
       final label = a.label.toLowerCase();
       final host = Uri.tryParse(a.href)?.host.toLowerCase() ?? '';
       if (_archiveRe.hasMatch(a.href) ||
+          isAdStreamUrl(a.href, label: a.label) ||
           RegExp(r'\b(zip|rar|7z)\b').hasMatch(label)) {
         return 99;
       }
@@ -4437,7 +4505,9 @@ Future<List<StreamOption>> resolveDownloadOptions(
   final seenUrls = <String>{};
   for (var i = 0; i < packs.length; i++) {
     final direct = resolved[i];
-    if (direct == null || !seenUrls.add(direct)) continue;
+    if (direct == null || isAdStreamUrl(direct) || !seenUrls.add(direct)) {
+      continue;
+    }
     final q = packs[i].quality > 0 ? packs[i].quality : _qualityIn(direct);
     out.add(StreamOption(
         label: '${q > 0 ? '${q}p ' : ''}${s.siteName} stream',
@@ -4603,6 +4673,7 @@ Future<List<StreamOption>> _mlbdWorkerDownloads(ShowSource s,
     final result = <StreamOption>[];
     for (final e in rows) {
       final file = '${e['file'] ?? ''}'.trim();
+      if (isAdStreamUrl(file)) continue;
       final isFile = file.startsWith('/file/');
       if (!isFile && _dlDirectUrl(file) == null) continue;
       final rowSeason = int.tryParse('${e['season'] ?? ''}') ?? 0;
