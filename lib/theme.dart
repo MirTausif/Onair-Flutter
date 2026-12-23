@@ -1223,6 +1223,13 @@ class _MarqueeRowState extends State<MarqueeRow>
           scrollDirection: Axis.horizontal,
           padding: widget.padding,
           itemCount: widget.itemCount * 2,
+          // Pre-build a few slots ahead of the per-frame jumpTo so
+          // logo tiles are not built+decoded on the frame they
+          // slide in; manual RepaintBoundary below, so the list's
+          // own boundaries/keep-alives are pure overhead.
+          cacheExtent: widget.itemWidth * 4,
+          addAutomaticKeepAlives: false,
+          addRepaintBoundaries: false,
           itemBuilder: (BuildContext c, int i) => RepaintBoundary(
             child: SizedBox(
               width: widget.itemWidth,

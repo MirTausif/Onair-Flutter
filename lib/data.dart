@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
@@ -178,16 +179,21 @@ Future<void> loadLibrary() async {
     final seen = <String>{};
     void add(List<Channel> list) =>
         merged.addAll(list.where((c) => seen.add(c.url)));
-    for (final link in active) {
-      if (link == builtInPlaylist) {
-        add(await _builtInChannels());
-        continue;
-      }
-      try {
-        add(await fetchPlaylist(link));
-      } catch (e) {
-        debugPrint('Imported playlist failed: $e');
-      }
+    // Parallel, merged in ticked order: sequential awaits made
+    // startup wait for every imported playlist download one after
+    // another (built-in decode included) before any channel showed.
+    final lists = await Future.wait<List<Channel>>([
+      for (final link in active)
+        if (link == builtInPlaylist)
+          _builtInChannels()
+        else
+          fetchPlaylist(link).catchError((Object e) {
+            debugPrint('Imported playlist failed: $e');
+            return <Channel>[];
+          }),
+    ]);
+    for (final list in lists) {
+      add(list);
     }
     // Nothing ticked, or nothing could be loaded: use the built-in list.
     if (merged.isEmpty) add(await _builtInChannels());
@@ -229,15 +235,17 @@ Future<List<Channel>> fetchPlaylist(String url) async {
     if (res.statusCode != 200) throw HttpException('HTTP ${res.statusCode}');
     // connectionTimeout only covers connecting; a stalled body would
     // otherwise leave the library spinner up forever.
-    final bytes = <int>[];
+    // BytesBuilder, not List.addAll: addAll re-copied the whole
+    // accumulated body per chunk (quadratic on a multi-MB playlist).
+    final body = BytesBuilder(copy: false);
     await for (final chunk
         in res.timeout(const Duration(seconds: 30))) {
-      bytes.addAll(chunk);
-      if (bytes.length > _maxPlaylistBytes) {
+      body.add(chunk);
+      if (body.length > _maxPlaylistBytes) {
         throw const FormatException('Playlist too large');
       }
     }
-    final text = utf8.decode(bytes, allowMalformed: true);
+    final text = utf8.decode(body.takeBytes(), allowMalformed: true);
     final list = await compute(parseM3u, text);
     if (list.isEmpty) throw const FormatException('No channels');
     return list;
@@ -266,6 +274,8 @@ final _countries = {
 String countryName(String code) => _countries[code] ?? code.toUpperCase();
 
 final _attr = RegExp(r'([\w-]+)="([^"]*)"');
+final _nameBracket = RegExp(r'\([^)]*\)|\[[^\]]*\]');
+final _nameNonAlnum = RegExp(r'[^a-z0-9]');
 
 const _rules = {
   'Sports': r'sport',
@@ -332,10 +342,12 @@ List<Channel> parseM3u(String text) {
   // of them are the same channel (quality/country variant) as one
   // that does. Fill from the playlist itself before giving up to
   // a letter placeholder; never invent a logo URL.
+  // Hoisted patterns: key() runs twice per channel (~33k calls on
+  // the built-in list) and built two fresh RegExps every call.
   String key(String name) => name
       .toLowerCase()
-      .replaceAll(RegExp(r'\([^)]*\)|\[[^\]]*\]'), '')
-      .replaceAll(RegExp(r'[^a-z0-9]'), '');
+      .replaceAll(_nameBracket, '')
+      .replaceAll(_nameNonAlnum, '');
   final byName = <String, String>{};
   for (final c in out) {
     if (c.logo.startsWith('http')) byName.putIfAbsent(key(c.name), () => c.logo);

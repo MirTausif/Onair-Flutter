@@ -214,7 +214,7 @@ String normalizedSiteKey(String url) {
   String host = uri.host.toLowerCase();
   if (host.startsWith('www.')) host = host.substring(4);
   if (host.endsWith('.')) host = host.substring(0, host.length - 1);
-  String path = uri.path.toLowerCase().replaceAll(RegExp(r'/+'), '/');
+  String path = uri.path.toLowerCase().replaceAll(_slashRunRe, '/');
   while (path.length > 1 && path.endsWith('/')) {
     path = path.substring(0, path.length - 1);
   }
@@ -250,35 +250,86 @@ List<Map> builtInSharedSites(List<Map> sites) {
 /// episode renumber record. Applied in Show sourcesFor.
 final hides = ValueNotifier<List<Map>>([]);
 
+// Cached lookup set, rebuilt only when applyHides replaces the
+// list: the old linear scan (with a string interpolation per row)
+// ran per source row in Show/adult filtering, up to 5000 hides x
+// every candidate.
+List<Map>? _hideSetFor;
+Set<String> _hideSet = const <String>{};
+
 bool isHiddenUrl(String url) {
   if (url.isEmpty || hides.value.isEmpty) return false;
-  for (final h in hides.value) {
-    if (h['m'] != 'num' && '${h['k']}' == url) return true;
+  if (!identical(_hideSetFor, hides.value)) {
+    _hideSetFor = hides.value;
+    _hideSet = <String>{
+      for (final h in hides.value)
+        if (h['m'] != 'num') '${h['k']}',
+    };
   }
-  return false;
+  return _hideSet.contains(url);
+}
+
+// Generation guards: a big cached JSON string now decodes in an
+// isolate, so a slow cache restore must not land after (and
+// overwrite) a fresher native push; same for the cache re-encode.
+int _sharedGen = 0;
+int _hidesGen = 0;
+
+/// Re-encode the cache pref off the UI thread: jsonEncode of up to
+/// 2000/5000 rows ran synchronously on every Firestore push.
+void _cacheRows(String key, List<Map> rows, bool Function() stillCurrent) {
+  compute(jsonEncode, rows).then((encoded) {
+    if (stillCurrent()) setPref(key, encoded);
+  }).catchError((Object _) {
+    // Non-sendable row values: fall back to the old sync encode.
+    // Guarded: a non-JSON row value must not become an unhandled
+    // async error (the old sync encode threw into apply's catch).
+    try {
+      if (stillCurrent()) setPref(key, jsonEncode(rows));
+    } catch (_) {}
+  });
 }
 
 void applySharedSites(dynamic a) {
-  try {
-    final list = a is String ? jsonDecode(a) : a;
-    if (list is! List) return;
+  final gen = ++_sharedGen;
+  void applyList(dynamic list) {
+    if (gen != _sharedGen || list is! List) return;
     sharedSites.value = [
       for (final e in list.take(2000))
         if (e is Map && '${e['url'] ?? ''}'.startsWith('http')) e
     ];
-    setPref('sharedSitesCache', jsonEncode(sharedSites.value));
+    _cacheRows('sharedSitesCache', sharedSites.value,
+        () => gen == _sharedGen);
+  }
+
+  try {
+    // Startup cache restore can be hundreds of KB: decoding it on
+    // the UI thread stalled the first frames.
+    if (a is String && a.length > 32768) {
+      compute(jsonDecode, a).then(applyList).catchError((Object _) {});
+    } else {
+      applyList(a is String ? jsonDecode(a) : a);
+    }
   } catch (_) {}
 }
 
 void applyHides(dynamic a) {
-  try {
-    final list = a is String ? jsonDecode(a) : a;
-    if (list is! List) return;
+  final gen = ++_hidesGen;
+  void applyList(dynamic list) {
+    if (gen != _hidesGen || list is! List) return;
     hides.value = [
       for (final e in list.take(5000))
         if (e is Map && '${e['k'] ?? ''}'.startsWith('http')) e
     ];
-    setPref('hidesCache', jsonEncode(hides.value));
+    _cacheRows('hidesCache', hides.value, () => gen == _hidesGen);
+  }
+
+  try {
+    if (a is String && a.length > 32768) {
+      compute(jsonDecode, a).then(applyList).catchError((Object _) {});
+    } else {
+      applyList(a is String ? jsonDecode(a) : a);
+    }
   } catch (_) {}
 }
 
@@ -326,14 +377,22 @@ Future<void> startShared() async {
   _sharedStarted = true;
   installBridgeHandler();
   try {
-    final s = await getPref('sharedSitesCache');
-    if (s != null && sharedSites.value.isEmpty) applySharedSites(s);
-    final h = await getPref('hidesCache');
-    if (h != null && hides.value.isEmpty) applyHides(h);
+    // Parallel: two sequential pref round-trips delayed the cache
+    // restore (and the listener start behind it) on cold start.
+    final cached = await Future.wait<String?>([
+      getPref('sharedSitesCache'),
+      getPref('hidesCache'),
+    ]);
+    if (cached[0] != null && sharedSites.value.isEmpty) {
+      applySharedSites(cached[0]);
+    }
+    if (cached[1] != null && hides.value.isEmpty) applyHides(cached[1]);
   } catch (_) {}
   try {
-    await _ch.invokeMethod('sharedSitesStart');
-    await _ch.invokeMethod('hidesStart');
+    await Future.wait([
+      _ch.invokeMethod('sharedSitesStart'),
+      _ch.invokeMethod('hidesStart'),
+    ]);
   } catch (_) {}
 }
 
@@ -387,7 +446,7 @@ Future<bool> hidesDel(List<String> urls) async {
 Future<void> appStatsPing() async {
   try {
     var id = await getPref('installId') ?? '';
-    if (!RegExp(r'^[A-Za-z0-9]{12,40}$').hasMatch(id)) {
+    if (!_installIdRe.hasMatch(id)) {
       id = 'i${DateTime.now().millisecondsSinceEpoch}'
           '${Object().hashCode.abs()}';
       await setPref('installId', id);
@@ -533,6 +592,27 @@ bool _isWebUrl(String url) {
 /// "preview_480m.mp4", "/sample/…", "xxx_pv.mp4" go).
 /// ------------------------------------------------------------------
 
+// Hoisted patterns: these helpers run per candidate stream / queue
+// item (hundreds per search or play), and each call used to build
+// fresh RegExps -- including the ~50-host landing pattern below.
+final RegExp _imgExtRe = RegExp(r'\.(jpg|jpeg|png|webp|gif|svg|ico)$');
+final RegExp _mediaExtRe =
+    RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts|txt)$');
+final RegExp _tokenSplitRe = RegExp(r'[^a-z0-9]+');
+final RegExp _trailingDigitsRe = RegExp(r'\d+$');
+final RegExp _qualityTokRe =
+    RegExp(r'^(2160|1440|1080|720|540|480|360|240)[pm]?$');
+final RegExp _shortNumRe = RegExp(r'^\d{1,3}$');
+final RegExp _adLabelRe = RegExp(
+    r'\b(trailer|teaser|preview|sample\s*video|promo\s*video|'
+    r'ad\s*video|download\s*guide|1dm)\b',
+    caseSensitive: false);
+final RegExp _slashRunRe = RegExp(r'/+');
+final RegExp _installIdRe = RegExp(r'^[A-Za-z0-9]{12,40}$');
+final RegExp _refererBadRe = RegExp(r'[\s\x00-\x1f\x7f]');
+final RegExp _headerNameRe = RegExp(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$");
+final RegExp _headerValueBadRe = RegExp(r'[\r\n\x00-\x1f\x7f]');
+
 final RegExp _adHostRe = RegExp(
     r'(^|[.-])(exoclick|exosrv|juicyads|trafficjunky|trafficstars|'
     r'trafficfactory|trafficgate|ero-advertising|plugrush|adsterra|'
@@ -570,8 +650,8 @@ const Set<String> _previewTokens = <String>{
 };
 
 bool _isQualityToken(String t) =>
-    RegExp(r'^(2160|1440|1080|720|540|480|360|240)[pm]?$').hasMatch(t) ||
-    RegExp(r'^\d{1,3}$').hasMatch(t) ||
+    _qualityTokRe.hasMatch(t) ||
+    _shortNumRe.hasMatch(t) ||
     t == 'official' ||
     t == 'hd' ||
     t == 'full' ||
@@ -589,7 +669,7 @@ bool isHardAdStreamUrl(String url) {
   }
   final String host = uri.host.toLowerCase();
   final String path = uri.path.toLowerCase();
-  if (RegExp(r'\.(jpg|jpeg|png|webp|gif|svg|ico)$').hasMatch(path)) {
+  if (_imgExtRe.hasMatch(path)) {
     return false; // an image is not an ad video
   }
   // MovieLinkBD 1DM download-guide ad (posters live at /poster_…,
@@ -635,11 +715,11 @@ bool isHardAdStreamUrl(String url) {
   // quality token ("ad.mp4", "site-ad-720p.mp4", "preroll_1.mp4").
   if (segs.isNotEmpty) {
     final String stem = segs.last.replaceAll(
-        RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts|txt)$'), '');
+        _mediaExtRe, '');
     final List<String> toks =
-        stem.split(RegExp(r'[^a-z0-9]+')).where((String t) => t.isNotEmpty).toList();
+        stem.split(_tokenSplitRe).where((String t) => t.isNotEmpty).toList();
     for (int i = 0; i < toks.length; i++) {
-      final String tok = toks[i].replaceAll(RegExp(r'\d+$'), '');
+      final String tok = toks[i].replaceAll(_trailingDigitsRe, '');
       if (tok != 'ad' && tok != 'ads' && tok != 'advert' &&
           tok != 'preroll') {
         continue;
@@ -680,7 +760,7 @@ bool isAdStreamUrl(String url,
   }
   final String host = uri.host.toLowerCase();
   final String path = uri.path.toLowerCase();
-  if (RegExp(r'\.(jpg|jpeg|png|webp|gif|svg|ico)$').hasMatch(path)) {
+  if (_imgExtRe.hasMatch(path)) {
     return false; // an image is not a preview video
   }
   // YouTube / Drama Rush streams are the chosen video itself.
@@ -690,11 +770,7 @@ bool isAdStreamUrl(String url,
       path.contains('/videoplayback')) {
     return false;
   }
-  if (label.isNotEmpty &&
-      RegExp(r'\b(trailer|teaser|preview|sample\s*video|promo\s*video|'
-              r'ad\s*video|download\s*guide|1dm)\b',
-              caseSensitive: false)
-          .hasMatch(label)) {
+  if (label.isNotEmpty && _adLabelRe.hasMatch(label)) {
     return true;
   }
   // DMM freepv samples + FullPorn cast preview CDN (old adult rule).
@@ -713,7 +789,7 @@ bool isAdStreamUrl(String url,
   }
   if (segs.isNotEmpty) {
     final String stem = segs.last.replaceAll(
-        RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts|txt)$'), '');
+        _mediaExtRe, '');
     if (stem.endsWith('_pv') ||
         stem.endsWith('-pv') ||
         stem.startsWith('pv_') ||
@@ -725,9 +801,9 @@ bool isAdStreamUrl(String url,
       return true;
     }
     final List<String> toks =
-        stem.split(RegExp(r'[^a-z0-9]+')).where((String t) => t.isNotEmpty).toList();
+        stem.split(_tokenSplitRe).where((String t) => t.isNotEmpty).toList();
     for (int i = 0; i < toks.length; i++) {
-      final String tok = toks[i].replaceAll(RegExp(r'\d+$'), '');
+      final String tok = toks[i].replaceAll(_trailingDigitsRe, '');
       if (!_previewTokens.contains(tok) && tok != 'guide') continue;
       // "guide" alone is a title word; only a guide beside a
       // download/1dm/how token or as the whole filename is the
@@ -770,18 +846,7 @@ bool isAdStreamUrl(String url,
 /// and extension-less live/HLS URLs on unknown hosts stay (only
 /// known embed shapes are dropped). Keep in sync with show_fetch
 /// isLandingEmbedUrl and the PlayerActivity.kt gate.
-bool _isLandingEmbedUrl(String url) {
-  final Uri? uri = Uri.tryParse(url.trim());
-  if (uri == null || !_isWebUrl(url)) return false;
-  final String path = uri.path.toLowerCase();
-  if (RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts)$').hasMatch(path) ||
-      path.contains('/videoplayback') ||
-      (path.endsWith('/get_video') &&
-          RegExp(r'(^|\.)streamtape\.[a-z]+$')
-              .hasMatch(uri.host.toLowerCase()))) {
-    return false;
-  }
-  if (RegExp(
+final RegExp _landingHostRe = RegExp(
           r'(^|\.)(vidara\.[a-z]+|luluvid\.[a-z]+|lulustream\.[a-z]+|'
           r'filemoon\.[a-z]+|morencius\.com|vidhide[a-z]*\.[a-z]+|'
           r'streamwish\.[a-z]+|cloudwish\.[a-z]+|turbovidhls\.com|'
@@ -800,13 +865,30 @@ bool _isLandingEmbedUrl(String url) {
           r'sbplay\.[a-z]+|goload\.[a-z]+|fembed\.[a-z]+|'
           r'streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|'
           r'megaplay\.buzz|rabbitstream\.net|dokicloud\.one|'
-          r'vidcloud\.[a-z]+|javclan\.com|javship\.tv)$')
-      .hasMatch(uri.host.toLowerCase())) {
+          r'vidcloud\.[a-z]+|javclan\.com|javship\.tv)$');
+final RegExp _landingMediaRe =
+    RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts)$');
+final RegExp _streamtapeRe = RegExp(r'(^|\.)streamtape\.[a-z]+$');
+final RegExp _embedPathRe =
+    RegExp(r'/(e|embed|player|watch)/[a-z0-9._~%/-]+$');
+final RegExp _pageExtRe = RegExp(r'\.(html?|php|aspx|jsp)$');
+
+bool _isLandingEmbedUrl(String url) {
+  final Uri? uri = Uri.tryParse(url.trim());
+  if (uri == null || !_isWebUrl(url)) return false;
+  final String path = uri.path.toLowerCase();
+  if (_landingMediaRe.hasMatch(path) ||
+      path.contains('/videoplayback') ||
+      (path.endsWith('/get_video') &&
+_streamtapeRe.hasMatch(uri.host.toLowerCase()))) {
+    return false;
+  }
+  if (_landingHostRe.hasMatch(uri.host.toLowerCase())) {
     return true;
   }
-  return RegExp(r'/(e|embed|player|watch)/[a-z0-9._~%/-]+$').hasMatch(path) ||
+  return _embedPathRe.hasMatch(path) ||
       path.contains('/embed-') ||
-      RegExp(r'\.(html?|php|aspx|jsp)$').hasMatch(path);
+      _pageExtRe.hasMatch(path);
 }
 
 /// A referer is only ever a real web page URL: no CRLF/header
@@ -815,7 +897,7 @@ String _cleanReferer(String? referer) {
   final String value = (referer ?? '').trim();
   if (value.isEmpty ||
       value.length > 4096 ||
-      value.contains(RegExp(r'[\s\x00-\x1f\x7f]'))) {
+      value.contains(_refererBadRe)) {
     return '';
   }
   return _isWebUrl(value) ? value : '';
@@ -844,10 +926,10 @@ Map<String, String> _cleanHeaders(Map<String, String>? headers) {
   for (final MapEntry<String, String> e in headers.entries) {
     final String name = e.key.trim();
     // RFC token only; a name with ':'/CRLF could smuggle a header.
-    if (!RegExp(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$").hasMatch(name)) continue;
+    if (!_headerNameRe.hasMatch(name)) continue;
     if (_blockedHeaders.contains(name.toLowerCase())) continue;
     final String value =
-        e.value.replaceAll(RegExp(r'[\r\n\x00-\x1f\x7f]'), ' ').trim();
+        e.value.replaceAll(_headerValueBadRe, ' ').trim();
     if (value.isEmpty || value.length > 4096) continue;
     if (name.toLowerCase() == 'referer' && _cleanReferer(value).isEmpty) {
       continue;

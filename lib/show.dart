@@ -9,7 +9,7 @@ import 'package:flutter/scheduler.dart' show Priority, SchedulerBinding;
 
 import 'adult.dart';
 import 'adult_fetch.dart'
-    show JavCatalogue, JavItem, liveSearchJav, westernSearch;
+    show JavCatalogue, JavItem, hentaiSites, liveSearchJav, westernSearch;
 import 'ai.dart';
 import 'cast.dart';
 import 'drama_rush.dart' show DramaRushSection;
@@ -59,6 +59,352 @@ const _chips = [
   'Trending', 'Movies', 'Series', 'Anime', 'Asian', 'Drama Rush',
   'Deshi', 'Genres',
 ];
+
+/// One old Show row (build-91 NF_SEC division + NF_ROWS content
+/// rule, read from old index.html 2026-12-24): [name] is the exact
+/// old display name (nfDn: 'Anime · X' shows as 'X', 'Anime Movies'
+/// as 'Movies'), [path] the exact old TMDB path fetched through
+/// the Worker. Anime rows have no TMDB path: old app divided them
+/// from the anime websites (AN_ROW new/air/pop/top/up/mov + AN_G
+/// genre rows), seated here from the anime catalogue sites.
+/// [fbType]/[fbWord]/[fbSkip] is only the catalogue fallback when
+/// the Worker row comes back empty, so a row never sits dead.
+class _ShowRow {
+  const _ShowRow(this.name,
+      {this.path = '',
+      this.type = '',
+      this.fbType = '',
+      this.fbWord = '',
+      this.fbSkip = 0,
+      this.anime = false,
+      this.animeWord = '',
+      this.animeSkip = 0,
+      this.animeType = ''});
+  final String name;
+  final String path;
+  final String type;
+  final String fbType;
+  final String fbWord;
+  final int fbSkip;
+  final bool anime;
+  final String animeWord;
+  final int animeSkip;
+  final String animeType;
+}
+
+/// Exact old division (NF_SEC order) + exact old row paths
+/// (NF_ROWS). Nothing invented, nothing dropped: Trending 4,
+/// Movies 7, Series 7, Anime 6 + 24 website genres, Asian 15,
+/// Deshi 7, Genres 19. (Old Adult chip is the bottom-nav tab in
+/// Flutter; old Hentai tile sits at the Anime end, 18+ only.)
+const Map<String, List<_ShowRow>> _oldRows = {
+  'Trending': [
+    _ShowRow('Trending Now', path: '/trending/all/day'),
+    _ShowRow('Now Playing',
+        path: '/movie/now_playing', type: 'movie', fbType: 'movie'),
+    _ShowRow('Airing Now', path: '/tv/on_the_air', type: 'tv', fbType: 'tv'),
+    _ShowRow('Upcoming Movies',
+        path: '/movie/upcoming', type: 'movie', fbType: 'movie', fbSkip: 24),
+  ],
+  'Movies': [
+    _ShowRow('Popular Movies',
+        path: '/movie/popular', type: 'movie', fbType: 'movie'),
+    _ShowRow('Top Rated Movies',
+        path: '/movie/top_rated', type: 'movie', fbType: 'movie', fbSkip: 24),
+    _ShowRow('Hollywood Blockbusters',
+        path: '/discover/movie?with_original_language=en&sort_by=revenue.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbSkip: 48),
+    _ShowRow('Bangla Movies',
+        path:
+            '/discover/movie?with_original_language=bn&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'bangla'),
+    _ShowRow('Tamil Movies',
+        path:
+            '/discover/movie?with_original_language=ta&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'tamil'),
+    _ShowRow('Telugu Movies',
+        path:
+            '/discover/movie?with_original_language=te&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'telugu'),
+    _ShowRow('Malayalam Movies',
+        path:
+            '/discover/movie?with_original_language=ml&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'malayalam'),
+  ],
+  'Series': [
+    _ShowRow('Popular Series', path: '/tv/popular', type: 'tv', fbType: 'tv'),
+    _ShowRow('Top Rated Series',
+        path: '/tv/top_rated', type: 'tv', fbType: 'tv', fbSkip: 24),
+    _ShowRow('Reality & Talk Shows',
+        path: '/discover/tv?with_genres=10764|10767&sort_by=popularity.desc',
+        type: 'tv',
+        fbType: 'tv',
+        fbWord: 'reality'),
+    _ShowRow('Kids & Family Series',
+        path: '/discover/tv?with_genres=10762|10751&sort_by=popularity.desc',
+        type: 'tv',
+        fbType: 'tv',
+        fbWord: 'kids'),
+    _ShowRow('Documentary Series',
+        path: '/discover/tv?with_genres=99&sort_by=popularity.desc',
+        type: 'tv',
+        fbType: 'tv',
+        fbWord: 'documentary'),
+    _ShowRow('Bangla Series',
+        path: '/discover/tv?with_original_language=bn&sort_by=popularity.desc',
+        type: 'tv',
+        fbType: 'tv',
+        fbWord: 'bangla'),
+    _ShowRow('Indian Series',
+        path: '/discover/tv?with_origin_country=IN&sort_by=popularity.desc',
+        type: 'tv',
+        fbType: 'tv',
+        fbWord: 'hindi'),
+  ],
+  'Anime': [
+    _ShowRow('Trending', anime: true),
+    _ShowRow('This Season', anime: true, animeSkip: 24),
+    _ShowRow('Popular', anime: true, animeSkip: 48),
+    _ShowRow('Top Rated', anime: true, animeSkip: 72),
+    _ShowRow('Upcoming', anime: true, animeSkip: 96),
+    _ShowRow('Movies', anime: true, animeType: 'movie'),
+    // Old AN_G website genre division, old order.
+    _ShowRow('Action', anime: true, animeWord: 'action'),
+    _ShowRow('Adventure', anime: true, animeWord: 'adventure'),
+    _ShowRow('Comedy', anime: true, animeWord: 'comedy'),
+    _ShowRow('Demons', anime: true, animeWord: 'demons'),
+    _ShowRow('Drama', anime: true, animeWord: 'drama'),
+    _ShowRow('Fantasy', anime: true, animeWord: 'fantasy'),
+    _ShowRow('Historical', anime: true, animeWord: 'historical'),
+    _ShowRow('Horror', anime: true, animeWord: 'horror'),
+    _ShowRow('Isekai', anime: true, animeWord: 'isekai'),
+    _ShowRow('Magic', anime: true, animeWord: 'magic'),
+    _ShowRow('Martial Arts', anime: true, animeWord: 'martial arts'),
+    _ShowRow('Mecha', anime: true, animeWord: 'mecha'),
+    _ShowRow('Military', anime: true, animeWord: 'military'),
+    _ShowRow('Music', anime: true, animeWord: 'music'),
+    _ShowRow('Mystery', anime: true, animeWord: 'mystery'),
+    _ShowRow('Psychological', anime: true, animeWord: 'psychological'),
+    _ShowRow('Romance', anime: true, animeWord: 'romance'),
+    _ShowRow('School', anime: true, animeWord: 'school'),
+    _ShowRow('Sci-Fi', anime: true, animeWord: 'sci-fi'),
+    _ShowRow('Slice of Life', anime: true, animeWord: 'slice of life'),
+    _ShowRow('Space', anime: true, animeWord: 'space'),
+    _ShowRow('Sports', anime: true, animeWord: 'sports'),
+    _ShowRow('Supernatural', anime: true, animeWord: 'supernatural'),
+    _ShowRow('Thriller', anime: true, animeWord: 'thriller'),
+  ],
+  'Asian': [
+    _ShowRow('K-Drama',
+        path: '/discover/tv?with_original_language=ko&sort_by=popularity.desc',
+        type: 'tv',
+        fbWord: 'korean'),
+    _ShowRow('C-Drama',
+        path: '/discover/tv?with_original_language=zh&sort_by=popularity.desc',
+        type: 'tv',
+        fbWord: 'chinese'),
+    _ShowRow('Japanese Dramas',
+        path:
+            '/discover/tv?with_original_language=ja&with_genres=18&sort_by=popularity.desc',
+        type: 'tv',
+        fbWord: 'japanese'),
+    _ShowRow('Taiwanese Dramas',
+        path: '/discover/tv?with_origin_country=TW&sort_by=popularity.desc',
+        type: 'tv',
+        fbWord: 'taiwan'),
+    _ShowRow('Thai Dramas & Series',
+        path: '/discover/tv?with_original_language=th&sort_by=popularity.desc',
+        type: 'tv',
+        fbWord: 'thai'),
+    _ShowRow('Turkish Series',
+        path: '/discover/tv?with_original_language=tr&sort_by=popularity.desc',
+        type: 'tv',
+        fbWord: 'turkish'),
+    _ShowRow('Filipino Drama & Movies',
+        path: '/discover/tv?with_original_language=tl&sort_by=popularity.desc',
+        type: 'tv',
+        fbWord: 'filipino'),
+    _ShowRow('Malaysian Entertainment',
+        path: '/discover/tv?with_original_language=ms&sort_by=popularity.desc',
+        type: 'tv',
+        fbWord: 'malaysian'),
+    _ShowRow('Korean Cinema',
+        path:
+            '/discover/movie?with_original_language=ko&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'korean'),
+    _ShowRow('Chinese Cinema',
+        path:
+            '/discover/movie?with_original_language=zh&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'chinese'),
+    _ShowRow('Hong Kong Cinema',
+        path: '/discover/movie?with_origin_country=HK&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'chinese'),
+    _ShowRow('Thai Cinema',
+        path:
+            '/discover/movie?with_original_language=th&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'thai'),
+    _ShowRow('Turkish Cinema',
+        path:
+            '/discover/movie?with_original_language=tr&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'turkish'),
+    _ShowRow('Indonesian Cinema',
+        path:
+            '/discover/movie?with_original_language=id&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'indonesian'),
+    _ShowRow('Vietnamese Cinema',
+        path:
+            '/discover/movie?with_original_language=vi&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'vietnamese'),
+  ],
+  'Deshi': [
+    _ShowRow('Bangla Movies',
+        path:
+            '/discover/movie?with_original_language=bn&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'bangla'),
+    _ShowRow('Bangla Series',
+        path: '/discover/tv?with_original_language=bn&sort_by=popularity.desc',
+        type: 'tv',
+        fbType: 'tv',
+        fbWord: 'bangla'),
+    _ShowRow('Bollywood',
+        path:
+            '/discover/movie?with_original_language=hi&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'hindi'),
+    _ShowRow('Indian Series',
+        path: '/discover/tv?with_origin_country=IN&sort_by=popularity.desc',
+        type: 'tv',
+        fbType: 'tv',
+        fbWord: 'hindi'),
+    _ShowRow('Tamil Movies',
+        path:
+            '/discover/movie?with_original_language=ta&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'tamil'),
+    _ShowRow('Telugu Movies',
+        path:
+            '/discover/movie?with_original_language=te&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'telugu'),
+    _ShowRow('Malayalam Movies',
+        path:
+            '/discover/movie?with_original_language=ml&sort_by=popularity.desc',
+        type: 'movie',
+        fbType: 'movie',
+        fbWord: 'malayalam'),
+  ],
+  'Genres': [
+    _ShowRow('Action',
+        path: '/discover/movie?with_genres=28&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'action'),
+    _ShowRow('Comedy',
+        path: '/discover/movie?with_genres=35&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'comedy'),
+    _ShowRow('Romance',
+        path: '/discover/movie?with_genres=10749&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'romance'),
+    _ShowRow('Horror',
+        path: '/discover/movie?with_genres=27&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'horror'),
+    _ShowRow('Sci-Fi',
+        path: '/discover/movie?with_genres=878&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'sci-fi'),
+    _ShowRow('Thriller',
+        path: '/discover/movie?with_genres=53&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'thriller'),
+    _ShowRow('Crime',
+        path: '/discover/movie?with_genres=80&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'crime'),
+    _ShowRow('Mystery',
+        path: '/discover/movie?with_genres=9648&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'mystery'),
+    _ShowRow('Fantasy',
+        path: '/discover/movie?with_genres=14&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'fantasy'),
+    _ShowRow('Adventure',
+        path: '/discover/movie?with_genres=12&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'adventure'),
+    _ShowRow('Animation',
+        path: '/discover/movie?with_genres=16&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'animation'),
+    _ShowRow('Family',
+        path: '/discover/movie?with_genres=10751&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'family'),
+    _ShowRow('War & History',
+        path: '/discover/movie?with_genres=10752|36&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'war'),
+    _ShowRow('Music & Musical',
+        path: '/discover/movie?with_genres=10402&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'music'),
+    _ShowRow('Documentary',
+        path: '/discover/movie?with_genres=99&sort_by=popularity.desc',
+        type: 'movie',
+        fbWord: 'documentary'),
+    _ShowRow('Crime Series',
+        path: '/discover/tv?with_genres=80&sort_by=popularity.desc',
+        type: 'tv',
+        fbType: 'tv',
+        fbWord: 'crime'),
+    _ShowRow('Sci-Fi & Fantasy Series',
+        path: '/discover/tv?with_genres=10765&sort_by=popularity.desc',
+        type: 'tv',
+        fbType: 'tv',
+        fbWord: 'sci-fi'),
+    _ShowRow('Action & Adventure Series',
+        path: '/discover/tv?with_genres=10759&sort_by=popularity.desc',
+        type: 'tv',
+        fbType: 'tv',
+        fbWord: 'action'),
+    _ShowRow('Mystery Series',
+        path: '/discover/tv?with_genres=9648&sort_by=popularity.desc',
+        type: 'tv',
+        fbType: 'tv',
+        fbWord: 'mystery'),
+  ],
+};
 
 /// Poster with guard (parts 9/25): a bad/empty poster URL never goes
 /// to Image.network (it throws on ''), the card shows a plain box.
@@ -192,6 +538,140 @@ class _PosterWithFallbackState extends State<_PosterWithFallback> {
   }
 }
 
+/// Old Platforms marquee (build-91 .st-mq + adStrip): endless
+/// smooth scroll, duplicated set, opposite directions per row,
+/// 22/24 px/s, pause while touched (resume just after release),
+/// and the beautiful edge fade both sides (old mask:
+/// transparent -> black 7% -> black 93% -> transparent),
+/// full-bleed past the page padding like old margin:0 -14px.
+class _FadeMarquee extends StatefulWidget {
+  const _FadeMarquee({
+    required this.itemCount,
+    required this.direction,
+    required this.speed,
+    required this.itemBuilder,
+  });
+  final int itemCount;
+  final int direction;
+  final double speed;
+  final Widget Function(BuildContext, int) itemBuilder;
+  @override
+  State<_FadeMarquee> createState() => _FadeMarqueeState();
+}
+
+class _FadeMarqueeState extends State<_FadeMarquee>
+    with SingleTickerProviderStateMixin {
+  static const double _itemWidth = 88;
+  static const double _height = 104;
+  final ScrollController _ctl = ScrollController();
+  late final AnimationController _anim;
+  Duration _last = Duration.zero;
+  bool _held = false;
+  DateTime _holdUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _seeded = false;
+
+  double get _setWidth => widget.itemCount * _itemWidth;
+
+  @override
+  void initState() {
+    super.initState();
+    _anim = AnimationController(vsync: this, duration: const Duration(days: 1))
+      ..addListener(_tick)
+      ..forward();
+  }
+
+  void _tick() {
+    if (!_ctl.hasClients || widget.itemCount == 0) return;
+    final box = context.findRenderObject();
+    if (box is RenderBox && box.hasSize) {
+      final dy = box.localToGlobal(Offset.zero).dy;
+      final screenH = MediaQuery.sizeOf(context).height;
+      if (dy > screenH || dy + box.size.height < 0) {
+        _last = _anim.lastElapsedDuration ?? _last;
+        return;
+      }
+    }
+    final Duration now = _anim.lastElapsedDuration ?? Duration.zero;
+    final double dt =
+        (now - _last).inMicroseconds / Duration.microsecondsPerSecond;
+    _last = now;
+    if (dt <= 0 || dt > 0.25) return;
+    if (_held || DateTime.now().isBefore(_holdUntil)) return;
+    final double set = _setWidth;
+    if (set <= 0) return;
+    double pos = _ctl.offset;
+    if (!_seeded) {
+      pos = set / 2;
+      _seeded = true;
+    }
+    pos += widget.direction * widget.speed * dt;
+    if (pos >= set) pos -= set;
+    if (pos < 0) pos += set;
+    _ctl.jumpTo(pos);
+  }
+
+  @override
+  void dispose() {
+    _anim.dispose();
+    _ctl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.itemCount == 0) return const SizedBox(height: _height);
+    final width = MediaQuery.sizeOf(context).width;
+    return OverflowBox(
+      maxWidth: width,
+      child: SizedBox(
+        width: width,
+        height: _height,
+        child: ShaderMask(
+          shaderCallback: (rect) => const LinearGradient(
+            colors: [
+              Colors.transparent,
+              Colors.black,
+              Colors.black,
+              Colors.transparent,
+            ],
+            stops: [0, 0.07, 0.93, 1],
+          ).createShader(rect),
+          blendMode: BlendMode.dstIn,
+          child: Listener(
+            onPointerDown: (_) => _held = true,
+            onPointerUp: (_) {
+              _held = false;
+              // Old adStrip: resume 60ms after touch end.
+              _holdUntil = DateTime.now().add(const Duration(milliseconds: 60));
+            },
+            onPointerCancel: (_) => _held = false,
+            child: NotificationListener<ScrollNotification>(
+              onNotification: (n) {
+                if (n is ScrollStartNotification && n.dragDetails != null) {
+                  _holdUntil =
+                      DateTime.now().add(const Duration(milliseconds: 2500));
+                }
+                return false;
+              },
+              child: ListView.builder(
+                controller: _ctl,
+                scrollDirection: Axis.horizontal,
+                itemCount: widget.itemCount * 2,
+                itemBuilder: (c, i) => RepaintBoundary(
+                  child: SizedBox(
+                    width: _itemWidth,
+                    child: widget.itemBuilder(c, i % widget.itemCount),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class ShowScreen extends StatefulWidget {
   const ShowScreen({super.key});
   @override
@@ -223,9 +703,13 @@ class _ShowScreenState extends State<ShowScreen> {
   // build() caches: search() scans every catalogue source and the
   // continue row searched per entry — both reran on every rebuild
   // (chip tap, gate toggle, each keystroke's setState).
-  // Chip sections cached per chip: _sections rebuilt its lists
-  // (and browse cache keys) on every build, hero tick included.
-  final Map<String, List<(String, List<ShowItem>)>> _sectionsCache = {};
+  // Old rows load progressively (TMDB via Worker / anime
+  // catalogue), one setState per landed row; a missing key means
+  // still loading (skeleton), an empty list means loaded-empty
+  // (row hidden, old behaviour). Key includes the 18+ gate state
+  // because old nfPath sent include_adult with discover rows.
+  final Map<String, List<ShowItem>> _rowItems = {};
+  final Set<String> _rowBusy = {};
   String _searchKey = '';
   List<ShowItem> _searchCache = const [];
   // Inline JAV / Adult Content results: the kind dropdown only
@@ -326,11 +810,13 @@ class _ShowScreenState extends State<ShowScreen> {
         setState(() {
           cat = c;
           cont = cw;
-          _sectionsCache.clear();
+          _rowItems.clear();
+          _rowBusy.clear();
           _searchKey = '';
           _contCache.clear();
         });
-        _warmSections();
+        _loadRows(chip);
+        if (chip != 'Trending') _loadRows('Trending');
       }
     } catch (e) {
       debugPrint('Show catalogue failed: $e');
@@ -338,70 +824,86 @@ class _ShowScreenState extends State<ShowScreen> {
     }
   }
 
-  /// Pre-warm every chip's browse rows in idle slices after the
-  /// catalogue lands, so the first tap on Movies/Series/Anime/
-  /// Genres reads the browse cache instead of scanning ~87k rows
-  /// synchronously inside build (the tab-switch hang). One browse
-  /// per idle task; idle tasks defer while the user is scrolling.
-  /// Same calls _sections makes, same order of results.
-  void _warmSections() {
+  String _rowKey(String chipName, _ShowRow row) =>
+      '$chipName|${row.name}|${row.anime ? '' : AdultGate.open}';
+
+  /// Load one chip's old rows progressively, never blocking the
+  /// page: TMDB rows fetch 3-at-a-time through the Worker and
+  /// land one by one; anime rows compute one per idle slice
+  /// (genre word scans over the anime sites). A TMDB row that
+  /// comes back empty falls back to its catalogue rule so the
+  /// row is never dead while the catalogue has titles.
+  void _loadRows(String chipName) {
     final c = cat;
-    if (c == null) return;
-    final jobs = <void Function()>[
-      // Screenshot chips first.
-      () => _b(type: 'movie'),
-      () => _b(type: 'movie', skip: 24),
-      () => _b(type: 'movie', skip: 48),
-      () => _b(type: 'tv'),
-      () => _b(type: 'tv', skip: 24),
-      () => _b(type: 'movie', word: 'bangla'),
-      () => _b(type: 'movie', word: 'tamil'),
-      () => _b(type: 'movie', word: 'telugu'),
-      () => _ba(),
-      () => _ba(skip: 24),
-      () => _ba(skip: 48),
-      () => _ba(skip: 72),
-      () => _ba(skip: 96),
-      () => _ba(type: 'movie'),
-      () => _b(word: 'korean'),
-      () => _b(word: 'chinese'),
-      () => _b(word: 'japanese'),
-      () => _b(word: 'malaysian'),
-      () => _b(type: 'movie', word: 'korean'),
-      () => _b(word: 'taiwan'),
-      () => _b(word: 'bangla'),
-      for (final g in const [
-        'action', 'comedy', 'adventure', 'animation', 'crime',
-        'horror', 'romance', 'sci-fi', 'thriller', 'drama',
-      ])
-        () => _b(word: g),
+    final rows = _oldRows[chipName];
+    if (c == null || rows == null) return;
+    final pending = [
+      for (final r in rows)
+        if (!_rowItems.containsKey(_rowKey(chipName, r)) &&
+            !_rowBusy.contains(_rowKey(chipName, r)))
+          r,
+    ];
+    if (pending.isEmpty) return;
+    for (final r in pending) {
+      _rowBusy.add(_rowKey(chipName, r));
+    }
+    final tmdb = [
+      for (final r in pending)
+        if (!r.anime) r
+    ];
+    final anime = [
+      for (final r in pending)
+        if (r.anime) r
     ];
     var at = 0;
-    // Cheap type-only rows first (Movies/Series paint), then
-    // row-cache slices, then the word/anime scans that need them.
-    // A single full word scan building every row cache at once
-    // would itself be the hang, idle task or not.
-    var rowsWarm = false;
-    void step() {
-      if (!mounted || !identical(cat, c)) return;
-      try {
-        if (at < 5) {
-          jobs[at++]();
-        } else if (!rowsWarm) {
-          rowsWarm = c.warmRowCaches();
-        } else if (at < jobs.length) {
-          jobs[at++]();
-        } else {
-          return;
-        }
-      } catch (e) {
-        debugPrint('Show warm-up failed: $e');
-        return;
+    var flying = 0;
+    void pump() {
+      while (flying < 3 && at < tmdb.length) {
+        final row = tmdb[at++];
+        flying++;
+        final key = _rowKey(chipName, row);
+        final adult = AdultGate.open;
+        tmdbRowItems(row.path, row.type, adult: adult).then((items) {
+          flying--;
+          _rowBusy.remove(key);
+          if (!mounted || !identical(cat, c)) return;
+          final landed = items.isNotEmpty
+              ? items
+              : _b(type: row.fbType, word: row.fbWord, skip: row.fbSkip);
+          setState(() => _rowItems[key] = landed);
+          pump();
+        }).catchError((Object e) {
+          flying--;
+          _rowBusy.remove(key);
+          if (!mounted || !identical(cat, c)) return;
+          setState(() => _rowItems[key] =
+              _b(type: row.fbType, word: row.fbWord, skip: row.fbSkip));
+          pump();
+        });
       }
-      SchedulerBinding.instance.scheduleTask(step, Priority.idle);
     }
 
-    SchedulerBinding.instance.scheduleTask(step, Priority.idle);
+    pump();
+    if (anime.isNotEmpty) {
+      var ai = 0;
+      void step() {
+        if (!mounted || !identical(cat, c) || ai >= anime.length) return;
+        final row = anime[ai++];
+        final key = _rowKey(chipName, row);
+        _rowBusy.remove(key);
+        final items = cat!.browseAnime(
+            type: row.animeType,
+            word: row.animeWord,
+            skip: row.animeSkip,
+            limit: 24);
+        setState(() => _rowItems[key] = items);
+        if (ai < anime.length) {
+          SchedulerBinding.instance.scheduleTask(step, Priority.idle);
+        }
+      }
+
+      SchedulerBinding.instance.scheduleTask(step, Priority.idle);
+    }
   }
 
   void _note(String text) => ScaffoldMessenger.of(context)
@@ -411,6 +913,39 @@ class _ShowScreenState extends State<ShowScreen> {
 
   void _open(ShowItem item,
       {String preferredSite = '', bool deepto = false, int episode = 1}) {
+    if (item.sources.isEmpty) {
+      // TMDB row card (old nfCard): only a real catalogue source
+      // may open detail. Exact clean-key + type family + year
+      // +-1 when both known, same guard as the platform list.
+      final c = cat;
+      ShowItem? match;
+      if (c != null) {
+        for (final f in c.search(item.title, limit: 12)) {
+          if (showCleanKey(f.title) != showCleanKey(item.title)) continue;
+          final typeOk =
+              item.type == 'movie' ? f.type == 'movie' : f.type != 'movie';
+          final a = int.tryParse(item.year) ?? 0;
+          final b = int.tryParse(f.year) ?? 0;
+          if (typeOk && (a == 0 || b == 0 || (a - b).abs() <= 1)) {
+            match = f;
+            break;
+          }
+        }
+      }
+      if (match == null) {
+        _note(tr('"{t}" is not in the catalogue yet, no source found.')
+            .replaceAll('{t}', item.title));
+        return;
+      }
+      item = ShowItem(
+          title: match.title,
+          year: match.year.isNotEmpty ? match.year : item.year,
+          type: match.type,
+          poster: item.poster,
+          season: match.season,
+          sources: match.sources,
+          backdrop: item.backdrop);
+    }
     // Deepto exception however opened: a Deepto source in the card means
     // Deepto-first + MLBD/MLSBD backup only (part 14).
     final isDeepto =
@@ -430,68 +965,6 @@ class _ShowScreenState extends State<ShowScreen> {
           {String type = '', String site = '', String word = '', int skip = 0}) =>
       cat?.browse(type: type, site: site, word: word, skip: skip, limit: 24) ??
       const [];
-
-  List<ShowItem> _ba({String type = '', int skip = 0}) =>
-      cat?.browseAnime(type: type, skip: skip, limit: 24) ?? const [];
-
-  /// Rows under the selected chip, old headings in old order.
-  /// Empty rows are hidden instead of old empty placeholder boxes.
-  List<(String, List<ShowItem>)> get _sections {
-    final hit = _sectionsCache[chip];
-    if (hit != null) return hit;
-    final all = switch (chip) {
-      'Movies' => [
-          ('Popular Movies', _b(type: 'movie')),
-          ('Top Rated Movies', _b(type: 'movie', skip: 24)),
-          ('Hollywood Blockbusters', _b(type: 'movie', skip: 48)),
-          ('Bangla Movies', _b(type: 'movie', word: 'bangla')),
-          ('Tamil Movies', _b(type: 'movie', word: 'tamil')),
-          ('Telugu Movies', _b(type: 'movie', word: 'telugu')),
-        ],
-      'Series' => [
-          ('Popular Series', _b(type: 'tv')),
-          ('Top Rated Series', _b(type: 'tv', skip: 24)),
-        ],
-      // Every anime site seated (Anix, Aniwatch, AnimeSuge,
-      // AnimeLok, AnimeDekho, ToonWorld, MLBD anime), round-robin —
-      // not Anix alone.
-      'Anime' => [
-          ('Trending', _ba()),
-          ('This Season', _ba(skip: 24)),
-          ('Popular', _ba(skip: 48)),
-          ('Top Rated', _ba(skip: 72)),
-          ('Upcoming', _ba(skip: 96)),
-          ('Movies', _ba(type: 'movie')),
-        ],
-      'Asian' => [
-          ('K-Drama', _b(word: 'korean')),
-          ('C-Drama', _b(word: 'chinese')),
-          ('Japanese Dramas', _b(word: 'japanese')),
-          ('Malaysian Entertainment', _b(word: 'malaysian')),
-          ('Korean Cinema', _b(type: 'movie', word: 'korean')),
-          ('Taiwanese Dramas', _b(word: 'taiwan')),
-        ],
-      // Drama Rush is its own exact-old section (drama_rush.dart),
-      // not a catalogue word-search.
-      'Drama Rush' => const [],
-      'Deshi' => [
-          ('Bangla Movies', _b(word: 'bangla')),
-        ],
-      'Genres' => [
-          for (final g in const [
-            'Action', 'Comedy', 'Adventure', 'Animation', 'Crime',
-            'Horror', 'Romance', 'Sci-Fi', 'Thriller', 'Drama',
-          ])
-            (g, _b(word: g.toLowerCase())),
-        ],
-      _ => [
-          ('Trending Now', _b()),
-          ('Airing Now', _b(type: 'tv')),
-          ('Upcoming Movies', _b(type: 'movie', skip: 24)),
-        ],
-    };
-    return _sectionsCache[chip] = [for (final r in all) if (r.$2.isNotEmpty) r];
-  }
 
   /// Old row heading: title + chevron, tap opens the full grid page
   /// (with its own in-row search) like old Airing Now / Platforms.
@@ -544,6 +1017,9 @@ class _ShowScreenState extends State<ShowScreen> {
               _posterImage(context, item.poster,
                   width: width,
                   height: width * 1.5,
+                  // Row thumb decode cap: 120dp card needs ~240px,
+                  // not 342 (faster decode + less memory per row).
+                  cacheWidth: 240,
                   fallbacks: [for (final s in item.sources) s.poster]),
               if (item.dub)
                 Positioned(
@@ -587,7 +1063,10 @@ class _ShowScreenState extends State<ShowScreen> {
               style:
                   const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
           Text(
-              '${item.year}${item.season > 0 ? ' · Season ${item.season}' : ''} · ${item.sources.length} sources',
+              // TMDB row card has no catalogue sources yet:
+              // never print a fake '0 sources'.
+              '${item.year}${item.season > 0 ? ' · Season ${item.season}' : ''}'
+              '${item.sources.isEmpty ? '' : ' · ${item.sources.length} sources'}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 11, color: muted)),
@@ -616,13 +1095,46 @@ class _ShowScreenState extends State<ShowScreen> {
   double _posterCellWidth(BuildContext context, int cols, double pad) =>
       (MediaQuery.sizeOf(context).width - pad - (cols - 1) * 10) / cols;
 
+  /// Loading row at the exact poster-row height (old skeleton
+  /// cards), so a landing row replaces it without page jump.
+  Widget _rowSkeleton() {
+    final fill = Theme.of(context).colorScheme.onSurface.withValues(alpha: .07);
+    return SizedBox(
+      height: _rowHeight(context),
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        physics: const NeverScrollableScrollPhysics(),
+        itemCount: 6,
+        separatorBuilder: (_, __) => const SizedBox(width: 10),
+        itemBuilder: (_, __) => SizedBox(
+          width: 120,
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Container(
+              width: 120,
+              height: 180,
+              decoration: BoxDecoration(
+                  color: fill, borderRadius: BorderRadius.circular(16)),
+            ),
+            const SizedBox(height: 6),
+            Container(
+                width: 96,
+                height: 12,
+                decoration: BoxDecoration(
+                    color: fill, borderRadius: BorderRadius.circular(6))),
+          ]),
+        ),
+      ),
+    );
+  }
+
   Widget _posterRow(List<ShowItem> items) {
     if (items.isEmpty) return Text(tr('Nothing found'));
     return SizedBox(
       height: _rowHeight(context),
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
-        cacheExtent: 280,
+        cacheExtent: 200,
         itemCount: items.length,
         separatorBuilder: (_, __) => const SizedBox(width: 10),
         itemBuilder: (_, i) =>
@@ -632,11 +1144,18 @@ class _ShowScreenState extends State<ShowScreen> {
   }
 
   Widget _hero() {
-    // Old nfHeroSet: first 10 trending with a poster, rotating
-    // slider with dots (was: one static card, no animation).
+    // Old nfHeroSet: first 10 of Trending Now with an image,
+    // rotating slider with dots. TMDB row items carry the w780
+    // backdrop old hero used; catalogue browse is only the
+    // until-it-lands / Worker-down fallback. A slide needs a
+    // usable backdrop OR poster, never a black box (Avengers
+    // Doomsday screenshot: poster-only hero went black).
+    final trending =
+        _rowItems[_rowKey('Trending', _oldRows['Trending']!.first)];
     final items = [
-      for (final m in _b())
-        if (!badPoster(m.poster)) m,
+      for (final m
+          in (trending != null && trending.isNotEmpty ? trending : _b()))
+        if (!badPoster(m.backdrop) || !badPoster(m.poster)) m,
     ].take(10).toList();
     _heroCount = items.length;
     if (items.isEmpty) return const SizedBox(height: 8);
@@ -651,6 +1170,14 @@ class _ShowScreenState extends State<ShowScreen> {
       child: SizedBox(
         height: height,
         child: Stack(fit: StackFit.expand, children: [
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [Color(0xFF232733), Color(0xFF0D0E12)]),
+            ),
+          ),
           Listener(
             onPointerDown: (_) => _heroTouched = DateTime.now(),
             child: PageView.builder(
@@ -679,9 +1206,12 @@ class _ShowScreenState extends State<ShowScreen> {
                         curve: Curves.easeOut,
                         builder: (_, scale, child) =>
                             Transform.scale(scale: scale, child: child),
-                        child: _posterImage(context, m.poster,
+                        child: _posterImage(
+                            context,
+                            !badPoster(m.backdrop) ? m.backdrop : m.poster,
                             cacheWidth: 780,
                             fallbacks: [
+                              m.poster,
                               for (final src in m.sources) src.poster
                             ]),
                       ),
@@ -865,10 +1395,10 @@ class _ShowScreenState extends State<ShowScreen> {
       );
 
   void _openPlatformsPage() {
-    // Old otGridOpen: one Platforms grid; Indian platforms
-    // (ZEE5/SonyLIV/Ullu/ALTT...) are inside it, never a separate
-    // section. Adult platforms appear inside only with 18+ open.
-    final adult = AdultGate.open;
+    // Old otGridOpen: one Platforms grid. Adult platforms and
+    // the Indian Platforms entry at the very bottom appear only
+    // with 'I am above 18' truly open, live (gate listeners
+    // below), hidden completely when OFF.
     final main = [
       for (final n in platformNames)
         if (!adultPlatforms.contains(n)) n,
@@ -893,20 +1423,60 @@ class _ShowScreenState extends State<ShowScreen> {
     pushOnce(
         context,
         MaterialPageRoute<void>(
-            builder: (_) => Scaffold(
+            builder: (pageContext) => Scaffold(
                   appBar: AppBar(title: Text(tr('Platforms'))),
-                  body: ListView(children: [
-                    grid(main),
-                    if (adult && adultNames.isNotEmpty) ...[
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-                        child: Text(tr('Adult platforms'),
-                            style: const TextStyle(
-                                fontSize: 18, fontWeight: FontWeight.w700)),
-                      ),
-                      grid(adultNames),
-                    ],
-                  ]),
+                  body: ValueListenableBuilder<int>(
+                    valueListenable: AdultGate.unlockTick,
+                    builder: (_, __, ___) => ValueListenableBuilder<bool>(
+                      valueListenable: AdultGate.enabled,
+                      builder: (_, __, ___) => ListView(children: [
+                        grid(main),
+                        if (AdultGate.open && adultNames.isNotEmpty) ...[
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                            child: Text(tr('Adult platforms'),
+                                style: const TextStyle(
+                                    fontSize: 18, fontWeight: FontWeight.w700)),
+                          ),
+                          grid(adultNames),
+                        ],
+                        // Indian Platforms: bottom of Platforms,
+                        // 18+ only.
+                        if (AdultGate.open)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(14, 8, 14, 24),
+                            child: Glass(
+                              onTap: () => pushOnce(
+                                  pageContext,
+                                  MaterialPageRoute<void>(
+                                      builder: (_) =>
+                                          const IndianPlatformsScreen())),
+                              child: Row(children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 7, vertical: 3),
+                                  decoration: BoxDecoration(
+                                      color: const Color(0xFFFF2E63),
+                                      borderRadius: BorderRadius.circular(7)),
+                                  child: const Text('18+',
+                                      style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w800)),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Text(tr('Indian Platforms'),
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.w700)),
+                                ),
+                                const Icon(Icons.chevron_right),
+                              ]),
+                            ),
+                          ),
+                      ]),
+                    ),
+                  ),
                 )));
   }
 
@@ -928,6 +1498,7 @@ class _ShowScreenState extends State<ShowScreen> {
         if (name != chip) {
           // Tapping the selected chip rebuilt the whole page.
           setState(() => chip = name);
+          _loadRows(name);
         }
       },
       child: Container(
@@ -991,7 +1562,6 @@ class _ShowScreenState extends State<ShowScreen> {
       };
     }
     final results = _searchCache;
-    final sections = _sections;
     // Adult-platform continue entries stay hidden while the gate is
     // OFF or PIN-locked (title + poster would leak on the Show tab).
     final visibleCont = AdultGate.open
@@ -1308,21 +1878,50 @@ class _ShowScreenState extends State<ShowScreen> {
                 final int half = (names.length + 1) ~/ 2;
                 return Column(children: [
                   for (int row = 0; row < 2; row++)
-                    MarqueeRow(
-                      // Square 80px box + name below needs ~104.
-                      height: 104,
+                    _FadeMarquee(
                       direction: row == 0 ? -1 : 1,
                       speed: row == 0 ? 22 : 24,
-                      itemWidth: 88,
-                      padding: EdgeInsets.zero,
-                      itemCount:
-                          row == 0 ? half : names.length - half,
+                      itemCount: row == 0 ? half : names.length - half,
                       itemBuilder: (_, i) => Padding(
                         padding: const EdgeInsets.only(right: 8),
-                        child: _platformChip(
-                            names[row == 0 ? i : half + i]),
+                        child:
+                            _platformChip(names[row == 0 ? i : half + i]),
                       ),
                     ),
+                  // Indian Platforms at the bottom of the Show
+                  // Platforms strip, ONLY with 'I am above 18'
+                  // truly open; hidden completely when OFF.
+                  if (AdultGate.open) ...[
+                    const SizedBox(height: 10),
+                    Glass(
+                      onTap: () => pushOnce(
+                          context,
+                          MaterialPageRoute<void>(
+                              builder: (_) =>
+                                  const IndianPlatformsScreen())),
+                      child: Row(children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 7, vertical: 3),
+                          decoration: BoxDecoration(
+                              color: const Color(0xFFFF2E63),
+                              borderRadius: BorderRadius.circular(7)),
+                          child: const Text('18+',
+                              style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w800)),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(tr('Indian Platforms'),
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w700)),
+                        ),
+                        const Icon(Icons.chevron_right),
+                      ]),
+                    ),
+                  ],
                 ]);
               },
             ),
@@ -1361,17 +1960,81 @@ class _ShowScreenState extends State<ShowScreen> {
           ),
           if (chip == 'Drama Rush')
             const DramaRushSection()
-          else if (sections.isEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 24),
-              child: Text(tr('Nothing found')),
-            )
           else
-            for (final section in sections) ...[
-              _heading(section.$1,
-                  onTap: () => _openRowPage(section.$1, section.$2)),
-              _posterRow(section.$2),
-            ],
+            // Gate listener: Hentai tile (Anime end) and the
+            // include_adult row keys follow 'I am above 18'
+            // live, hidden completely while OFF/PIN-locked.
+            ValueListenableBuilder<int>(
+              valueListenable: AdultGate.unlockTick,
+              builder: (_, __, ___) => ValueListenableBuilder<bool>(
+                valueListenable: AdultGate.enabled,
+                builder: (_, __, ___) {
+                  // Rows for a fresh gate state load on demand.
+                  WidgetsBinding.instance
+                      .addPostFrameCallback((_) => _loadRows(chip));
+                  final rows = _oldRows[chip] ?? const <_ShowRow>[];
+                  final anyLoaded = rows.any((r) =>
+                      (_rowItems[_rowKey(chip, r)] ?? const []).isNotEmpty);
+                  final allLoaded = rows.every(
+                      (r) => _rowItems.containsKey(_rowKey(chip, r)));
+                  return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (final row in rows)
+                          if (_rowItems[_rowKey(chip, row)] == null) ...[
+                            _heading(row.name),
+                            _rowSkeleton(),
+                          ] else if (_rowItems[_rowKey(chip, row)]!
+                              .isNotEmpty) ...[
+                            _heading(row.name,
+                                onTap: () => _openRowPage(row.name,
+                                    _rowItems[_rowKey(chip, row)]!)),
+                            _posterRow(_rowItems[_rowKey(chip, row)]!),
+                          ],
+                        if (allLoaded && !anyLoaded)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 24),
+                            child: Text(tr('Nothing found')),
+                          ),
+                        // Old Anime end: Hentai tile, 18+ only,
+                        // after every anime row (nf-hentai).
+                        if (chip == 'Anime' && AdultGate.open) ...[
+                          const SizedBox(height: 22),
+                          Glass(
+                            onTap: () => pushOnce(
+                                context,
+                                MaterialPageRoute<void>(
+                                    builder: (_) =>
+                                        const GenericAdultScreen(
+                                            title: 'Hentai',
+                                            sites: hentaiSites))),
+                            child: Row(children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 7, vertical: 3),
+                                decoration: BoxDecoration(
+                                    color: const Color(0xFFFF2E63),
+                                    borderRadius: BorderRadius.circular(7)),
+                                child: const Text('18+',
+                                    style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w800)),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(tr('Hentai'),
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.w700)),
+                              ),
+                              const Icon(Icons.chevron_right),
+                            ]),
+                          ),
+                        ],
+                      ]);
+                },
+              ),
+            ),
             ]),
           ),
       ],
@@ -1448,6 +2111,7 @@ class _RowPageState extends State<_RowPage> {
                                   child: _posterImage(context, item.poster,
                                       width: cell,
                                       height: cell * 1.5,
+                                      cacheWidth: 240,
                                       fallbacks: [
                                         for (final x in item.sources) x.poster
                                       ]),
@@ -1460,7 +2124,8 @@ class _RowPageState extends State<_RowPage> {
                                         fontSize: 12,
                                         fontWeight: FontWeight.w600)),
                                 Text(
-                                    '${item.year} · ${item.sources.length} sources',
+                                    '${item.year}'
+                                    '${item.sources.isEmpty ? '' : ' · ${item.sources.length} sources'}',
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(fontSize: 11)),

@@ -753,6 +753,10 @@ class _NavBarState extends State<_NavBar> {
         physics: const ClampingScrollPhysics(),
         itemCount: _labels.length,
         itemExtent: w,
+        // All 10 buttons built once: the default 250px cacheExtent
+        // rebuilt nav buttons mid-scroll as they entered it.
+        cacheExtent: w * _labels.length,
+        addAutomaticKeepAlives: false,
         // Old frames: the active highlight is a CIRCLE around the
         // icon only, label below it outside the circle (Gaming
         // frame). The old 60x50 capsule around icon+label read as
@@ -846,7 +850,10 @@ class _NavBarState extends State<_NavBar> {
           child: ClipRRect(
             borderRadius: r,
             child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+              // Sigma 12, not 18: this blur re-runs over scrolling
+              // content every frame; 12 keeps the frosted look at
+              // roughly half the GPU cost on a 120Hz panel.
+              filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
               child: CustomPaint(
                 foregroundPainter: GlassEdge(26, dark: dark),
                 child: Container(

@@ -126,6 +126,7 @@ class ShowItem {
     required this.poster,
     required this.season,
     required this.sources,
+    this.backdrop = '',
   });
   final String title;
   final String year;
@@ -133,6 +134,11 @@ class ShowItem {
   final String poster;
   final int season;
   final List<ShowSource> sources;
+
+  /// TMDB backdrop (w780) for TMDB row/hero cards; '' for catalogue
+  /// cards. Hero prefers this, then [poster] (old nfHeroSet used
+  /// backdrop_path w780, poster_path w500 fallback).
+  final String backdrop;
 
   bool get dub => sources.any((s) => s.dub);
   String get primarySite =>
@@ -2388,10 +2394,10 @@ class ShowCatalogue {
   /// 1,250 + ToonWorld 769 + Aniwatch 509 rows were seated but no
   /// Anime row ever surfaced them. Cards still merge all sources.
   List<ShowItem> browseAnime(
-      {String type = '', int skip = 0, int limit = 24}) {
+      {String type = '', String word = '', int skip = 0, int limit = 24}) {
     if (limit <= 0) return const [];
     if (skip < 0) skip = 0;
-    final cacheKey = 'anime|$type|$skip|$limit';
+    final cacheKey = 'anime|$type|$word|$skip|$limit';
     final cached = _browseCache[cacheKey];
     if (cached != null) return cached;
     const order = [
@@ -2429,6 +2435,14 @@ class ShowCatalogue {
           at[site] = at[site]! + 1;
           progressed = true;
           if (type.isNotEmpty && s.type != type) continue;
+          // Website genre division (old AN_G rows): genre word in
+          // the catalogue meta haystack, same match rule as browse.
+          if (word.isNotEmpty) {
+            final hay = s.browseHay;
+            if (!hay.contains(word) && !_containsFlat(hay, word)) {
+              continue;
+            }
+          }
           final gk = '${s.key}|${s.type}|${s.season}';
           if (!seen.add(gk)) continue;
           if (skipped < skip) {
@@ -5528,6 +5542,78 @@ Future<dynamic> tmdbViaWorker(String path,
   } catch (_) {
     return null;
   }
+}
+
+/// One old Show row (build-91 NF_ROWS): [oldPath] is the exact old
+/// TMDB path, e.g. '/trending/all/day' or
+/// '/discover/tv?with_original_language=ko&sort_by=popularity.desc'.
+/// Fetched through the Worker (no key in app), old nfPath rule:
+/// language=en-US always, include_adult only on /discover/ and only
+/// when the 18+ gate is open. Cards carry no sources (TMDB list,
+/// not a playable claim); tapping searches the catalogue, exactly
+/// like the provider list. Poster w342 (fast row thumbs), backdrop
+/// w780 for the hero. Empty result is NOT cached, so a Worker
+/// outage retries on the next visit instead of sticking empty.
+final Map<String, List<ShowItem>> _tmdbRowCache = {};
+
+Future<List<ShowItem>> tmdbRowItems(String oldPath, String type,
+    {bool adult = false}) async {
+  final cacheKey = '$oldPath|$type|$adult';
+  final hit = _tmdbRowCache[cacheKey];
+  if (hit != null) return hit;
+  final uri = Uri.parse(oldPath);
+  final path = uri.path.replaceFirst(RegExp(r'^/'), '');
+  final params = <String, String>{
+    ...uri.queryParameters,
+    'language': 'en-US',
+    if (path.startsWith('discover/')) 'include_adult': adult ? 'true' : 'false',
+  };
+  final data = await tmdbViaWorker(path, params);
+  if (data is! Map || data['results'] is! List) return const [];
+  final out = <ShowItem>[];
+  final seen = <String>{};
+  for (final r in data['results'] as List) {
+    if (out.length >= 24) break;
+    if (r is! Map) continue;
+    final media = _s(r['media_type']);
+    if (media == 'person') continue;
+    var title = _titleOf(r['title']).trim();
+    if (title.isEmpty) title = _titleOf(r['name']).trim();
+    final pp = r['poster_path'];
+    if (title.isEmpty || pp is! String || !pp.startsWith('/')) continue;
+    final poster = 'https://image.tmdb.org/t/p/w342$pp';
+    if (badPoster(poster)) continue;
+    final bp = r['backdrop_path'];
+    final backdrop = bp is String && bp.startsWith('/')
+        ? 'https://image.tmdb.org/t/p/w780$bp'
+        : 'https://image.tmdb.org/t/p/w780$pp';
+    final date = _titleOf(r['release_date']).isNotEmpty
+        ? _titleOf(r['release_date'])
+        : _titleOf(r['first_air_date']);
+    final itemType = media == 'movie' || media == 'tv'
+        ? media
+        : (type == 'tv' ? 'tv' : 'movie');
+    final year = _yearOf(date);
+    final dedupeKey =
+        showCleanKey(title).isNotEmpty ? showCleanKey(title) : showNorm(title);
+    if (!seen.add('$dedupeKey|$itemType|$year')) continue;
+    out.add(ShowItem(
+      title: title,
+      year: year,
+      type: itemType,
+      poster: poster,
+      season: 0,
+      sources: const [],
+      backdrop: badPoster(backdrop) ? '' : backdrop,
+    ));
+  }
+  if (out.isNotEmpty) {
+    if (_tmdbRowCache.length >= 80) {
+      _tmdbRowCache.remove(_tmdbRowCache.keys.first);
+    }
+    _tmdbRowCache[cacheKey] = out;
+  }
+  return out;
 }
 
 final Map<String, Map<String, String>?> _tmdbCache = {};

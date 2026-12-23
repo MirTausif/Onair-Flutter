@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show HttpClient, HttpOverrides;
 import 'dart:math';
 import 'dart:ui';
 import 'i18n.dart';
@@ -15,28 +16,61 @@ import 'manga.dart';
 import 'playlists.dart' show authMode, chooseGuest, loadAuthMode;
 import 'theme.dart';
 
+/// One HTTP policy for every Dart HttpClient in the app (the shared
+/// NetworkImage client behind all Image.network thumbnails, plus the
+/// per-request fetch clients in show/adult/home/...). Dart defaults
+/// hurt thumbnails three ways: maxConnectionsPerHost is null =
+/// UNLIMITED, so a poster grid opened dozens of simultaneous TLS
+/// connections to one CDN host and they throttled each other;
+/// idleTimeout 15s dropped keep-alive between poster -> detail ->
+/// back, paying a fresh TLS handshake each time; connectionTimeout
+/// null left a dead host hanging for the OS timeout while its queue
+/// slot blocked the posters behind it. 12/host is browser-like
+/// parallelism without the storm; clients that set their own
+/// connectionTimeout after creation still win.
+class _OnairHttp extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(dynamic context) =>
+      super.createHttpClient(context)
+        ..maxConnectionsPerHost = 12
+        ..idleTimeout = const Duration(seconds: 90)
+        ..connectionTimeout = const Duration(seconds: 12)
+        ..autoUncompress = true;
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // Bounded image cache: enough posters to scroll back without re-decoding,
-  // small enough not to pressure a mid-range phone.
+  HttpOverrides.global = _OnairHttp();
+  // Bounded image cache: enough posters to scroll back / switch tab
+  // without re-downloading + re-decoding (there is no disk cache, so
+  // an evicted poster costs a full network fetch again). Posters
+  // decode at cacheWidth ~240-360 (0.3-0.8 MB each), so 450 entries
+  // under a 128 MB cap fits an 8 GB phone; memory pressure still
+  // sheds the whole cache in didHaveMemoryPressure below.
   PaintingBinding.instance.imageCache
-    ..maximumSize = 300
-    ..maximumSizeBytes = 80 << 20;
+    ..maximumSize = 450
+    ..maximumSizeBytes = 128 << 20;
   loadLibrary();
   loadScan();
   loadFavorites();
-  // Guest-read sharedSites/hides + anonymous appStats ping.
+  // Handler now (native pushes must not be missed), but the
+  // Firestore listeners + appStats ping wait for the first frame:
+  // they competed with Home's first thumbnails for radio/CPU on
+  // cold start and nothing on the first screen needs them.
   // Both no-op honestly until Firebase config exists.
-  startShared();
-  appStatsPing();
-  // Awaited: until the PIN is loaded hasPin reads false, so a fast tap
-  // on Adult could bypass the PIN (and the gate flashed OFF for users
-  // who left it ON). load() catches its own errors.
-  await AdultGate.load();
-  // Awaited like the PIN: until the saved choice lands authMode is
-  // '' and a returning guest would flash the login screen.
-  await loadAuthMode();
+  installBridgeHandler();
+  // Awaited, in parallel: until the PIN is loaded hasPin reads
+  // false, so a fast tap on Adult could bypass the PIN (and the
+  // gate flashed OFF for users who left it ON); until the saved
+  // auth choice lands authMode is '' and a returning guest would
+  // flash the login screen. Sequential awaits paid both pref
+  // round-trips back to back before the first frame.
+  await Future.wait([AdultGate.load(), loadAuthMode()]);
   runApp(const OnairApp());
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    startShared();
+    appStatsPing();
+  });
 }
 
 /// Bouncing physics everywhere, no overscroll glow repaint.
@@ -229,7 +263,10 @@ class _SplashGateState extends State<_SplashGate> {
   @override
   void initState() {
     super.initState();
-    _t = Timer(const Duration(milliseconds: 1100), () {
+    // 600ms brand beat (was 1100): the app already builds and
+    // loads behind the splash, so the extra half second was pure
+    // perceived loading before Home became touchable.
+    _t = Timer(const Duration(milliseconds: 600), () {
       if (mounted) setState(() => _done = true);
     });
   }
@@ -247,7 +284,7 @@ class _SplashGateState extends State<_SplashGate> {
           ignoring: _done,
           child: AnimatedOpacity(
             opacity: _done ? 0 : 1,
-            duration: const Duration(milliseconds: 450),
+            duration: const Duration(milliseconds: 300),
             child: const OnairBackground(
               brand: true,
               child: Center(
