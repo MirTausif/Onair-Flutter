@@ -334,13 +334,31 @@ double? _hlsVodSeconds(String text) {
 }
 
 Future<int> probeStreamUrl(String url,
-    {String referer = '', bool allowPreview = false}) async {
+    {String referer = '',
+    bool allowPreview = false,
+    Map<String, String> headers = const <String, String>{}}) async {
+  // Probe with the same UA/headers + referer the player will
+  // send: a UA/cookie-bound signed stream probed under a
+  // different UA painted green and 403'd in the player (and the
+  // reverse demoted playable rows to yellow).
+  Map<String, String> scoped(String target) {
+    final String th = Uri.tryParse(target)?.host.toLowerCase() ?? '';
+    final String uh = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+    if (th == uh) return headers;
+    // Credentials never cross hosts (variant/segment CDN hop).
+    return <String, String>{
+      for (final MapEntry<String, String> e in headers.entries)
+        if (!const <String>{'cookie', 'authorization'}
+            .contains(e.key.toLowerCase()))
+          e.key: e.value
+    };
+  }
   if (!url.startsWith('http')) return 1;
   // Ad/preview media is real media and probes green, but it is not
   // the full video: red, so it never paints green or wins Play Now.
   // Shorts pass allowPreview (the short IS the clip).
   if (isAdStreamUrl(url, allowPreview: allowPreview)) return 0;
-  final head = await _probeHead(url, referer, 65536);
+  final head = await _probeHead(url, referer, 65536, headers: headers);
   if (head == null) return 1; // timeout/transport != dead
   if (head.$1 == 404 || head.$1 == 410) return 0;
   if (head.$1 != 200 && head.$1 != 206) return 1;
@@ -364,7 +382,8 @@ Future<int> probeStreamUrl(String url,
     if (target == null) return 1;
     // Master -> variant playlist -> segment (one extra hop).
     if (text.contains('#EXT-X-STREAM-INF')) {
-      final variant = await _probeHead(target, referer, 65536);
+      final variant =
+          await _probeHead(target, referer, 65536, headers: scoped(target));
       if (variant == null ||
           (variant.$1 != 200 && variant.$1 != 206)) {
         return 1;
@@ -386,7 +405,8 @@ Future<int> probeStreamUrl(String url,
       if (target == null) return 1;
     }
     if (isHardAdStreamUrl(target)) return 0;
-    final segHead = await _probeHead(target, referer, 2048);
+    final segHead =
+        await _probeHead(target, referer, 2048, headers: scoped(target));
     if (segHead == null) return 1;
     if (segHead.$1 == 404 || segHead.$1 == 410) return 0;
     if (segHead.$1 != 200 && segHead.$1 != 206) return 1;
@@ -424,7 +444,8 @@ String? _absProbe(String base, String rel) {
 /// transport fail. finalUrl is post-redirect: relative HLS
 /// segment lines resolve against it, not the requested URL.
 Future<(int, String, List<int>, String)?> _probeHead(
-    String url, String referer, int cap) async {
+    String url, String referer, int cap,
+    {Map<String, String> headers = const <String, String>{}}) async {
   final client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 8)
     ..userAgent = _ua;
@@ -433,6 +454,12 @@ Future<(int, String, List<int>, String)?> _probeHead(
         .getUrl(Uri.parse(url))
         .timeout(const Duration(seconds: 8));
     req.headers.set(HttpHeaders.acceptHeader, '*/*');
+    headers.forEach((String k, String v) {
+      final String lk = k.toLowerCase();
+      if (lk != 'range' && lk != 'referer' && lk != 'host') {
+        req.headers.set(k, v);
+      }
+    });
     req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-${cap - 1}');
     if (referer.startsWith('http')) {
       req.headers.set(HttpHeaders.refererHeader, referer);

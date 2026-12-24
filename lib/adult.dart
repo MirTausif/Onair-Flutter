@@ -5288,6 +5288,11 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   final Set<String> _verifyOpened = <String>{};
   String _note = '';
   final Set<String> _selTags = <String>{};
+  // Live mini queue: servers resolving after the Play Now tap
+  // (background race tail, live-merged sources) stream into the
+  // open mini player instead of dying in the detail snapshot.
+  StreamController<List<MiniVariant>>? _miniFeed;
+  AdultServer? _miniFirst;
 
   @override
   void initState() {
@@ -5364,6 +5369,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     // Incremental: only the new live sources resolve; re-resolving
     // everything cleared proven green rows and re-probed the lot.
     if (added.isNotEmpty) _resolveSources(added);
+    _notifyMini();
   }
 
   Future<void> _resolveAll() => _resolveSources(_sources, replace: true);
@@ -5392,26 +5398,23 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     }
     try {
       final List<AdultServer> servers = await raceResolve(sources,
-          onServer: (AdultServer s) {
+          earlyGreen: true, onServer: (AdultServer s) {
         if (!mounted) return;
         setState(() {
           _servers = _dedupeServers(<AdultServer>[..._servers, s]);
         });
+        _notifyMini();
       });
       if (!mounted) return;
       setState(() {
+        // Keep _servers even on replace: it was cleared when this
+        // resolve started, and early-green background rows that
+        // landed through onServer after the snapshot returned are
+        // fresh, not stale — discarding them lost proven greens.
         _servers = _dedupeServers(<AdultServer>[
-          ...(replace ? const <AdultServer>[] : _servers),
+          ..._servers,
           ...servers,
-        ])
-          ..sort((AdultServer a, AdultServer b) {
-            if (a.status != b.status) return b.status.compareTo(a.status);
-            final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
-            final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
-            if (sa != sb) return sb.compareTo(sa);
-            if (a.rank != b.rank) return a.rank.compareTo(b.rank);
-            return b.quality.compareTo(a.quality);
-          });
+        ])..sort(adultServerOrder);
         _note = _servers.any((AdultServer s) => s.status == 2)
             ? ''
             : tr('No stream proven yet — yellow may still play, Verify blocked sites.');
@@ -5424,11 +5427,56 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       if (mounted) setState(() => _busy = _pendingSources.isNotEmpty);
       _busy = _pendingSources.isNotEmpty;
     }
+    _notifyMini();
     if (_pendingSources.isNotEmpty && mounted) {
       final List<JavSource> next = _pendingSources;
       _pendingSources = <JavSource>[];
       await _resolveSources(next);
     }
+  }
+
+  /// Push the current best-first queue into the open mini player
+  /// (no-op when none is open). The mini merges: playing stream
+  /// pinned, unfailed tail re-sorted, all-failed switches to the
+  /// first new usable server.
+  String _miniFeedSig = '';
+  void _notifyMini() {
+    final StreamController<List<MiniVariant>>? feed = _miniFeed;
+    if (feed == null || feed.isClosed) return;
+    final List<MiniVariant> variants =
+        _toVariants(_orderedServers(_miniFirst));
+    if (variants.isEmpty) return;
+    // onServer fires per probe; only a changed queue (new URL or
+    // a status flip) rebuilds the mini page.
+    final String sig = variants
+        .map((MiniVariant v) => '${v.url}#${v.status}')
+        .join('|');
+    if (sig == _miniFeedSig) return;
+    _miniFeedSig = sig;
+    feed.add(variants);
+  }
+
+  List<AdultServer> _orderedServers(AdultServer? first) {
+    final List<AdultServer> usable = _servers
+        .where((AdultServer s) =>
+            s != first && s.status != 0 && !isAdStreamUrl(s.playUrl))
+        .toList()
+      ..sort(_serverOrder);
+    if (first == null) {
+      return usable.isNotEmpty
+          ? usable
+          // Only red (probe-dead) rows left: still try natively,
+          // the probe can false-negative; never the website.
+          : (_servers
+              .where((AdultServer s) => s.playUrl.isNotEmpty)
+              .toList()
+            ..sort(_serverOrder));
+    }
+    // Green/yellow click plays THAT server first; a red click
+    // queues it last behind usable servers.
+    return first.status == 0
+        ? <AdultServer>[...usable, first]
+        : <AdultServer>[first, ...usable];
   }
 
   bool _miniOpen = false; // double-tap Play Now / server row
@@ -5484,6 +5532,11 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             },
           ),
     ];
+    _miniFirst = first;
+    _miniFeedSig = '';
+    final StreamController<List<MiniVariant>> feed =
+        StreamController<List<MiniVariant>>.broadcast();
+    _miniFeed = feed;
     pushOnce(
         context,
         MaterialPageRoute<void>(
@@ -5503,6 +5556,12 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                   emptyNote: tr('Stream not found — try Refresh / Verify'),
                   verifySites: verifySites,
                   loadVariants: () => _miniVariants(first: first),
+                  // Refresh / all-failed re-resolves from the
+                  // websites: expired signed URLs are never
+                  // replayed from the snapshot.
+                  refreshVariants: () =>
+                      _miniVariants(first: first, forceRefresh: true),
+                  variantUpdates: () => feed.stream,
                   onRemoveAdmin: () => hidesSet(<Map>[
                     for (final JavSource s in _sources)
                       if (s.url.startsWith('http'))
@@ -5512,17 +5571,16 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                           'sn': s.site,
                         },
                   ]),
-                ))).whenComplete(() => _miniOpen = false);
+                ))).whenComplete(() {
+      _miniOpen = false;
+      if (_miniFeed == feed) _miniFeed = null;
+      _miniFirst = null;
+      feed.close();
+    });
   }
 
-  static int _serverOrder(AdultServer a, AdultServer b) {
-    if (a.status != b.status) return b.status.compareTo(a.status);
-    final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
-    final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
-    if (sa != sb) return sb.compareTo(sa);
-    if (a.rank != b.rank) return a.rank.compareTo(b.rank);
-    return b.quality.compareTo(a.quality);
-  }
+  static int _serverOrder(AdultServer a, AdultServer b) =>
+      adultServerOrder(a, b);
 
   List<MiniVariant> _toVariants(List<AdultServer> ordered) {
     final Set<String> seenUrl = <String>{};
@@ -5552,14 +5610,69 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             referer: s.referer.isNotEmpty ? s.referer : s.pageUrl,
             status: s.status,
             uncensored: s.uncensored,
+            // Same UA/headers the probe proved with.
+            headers: s.headers,
           ),
     ];
   }
 
   /// Background resolve for the watch page (runs behind the mini
   /// player's loading state, never in front of Play Now).
-  Future<List<MiniVariant>> _miniVariants({AdultServer? first}) async {
+  Future<List<MiniVariant>> _miniVariants(
+      {AdultServer? first, bool forceRefresh = false}) async {
     if (!AdultGate.open) return const <MiniVariant>[];
+    if (forceRefresh) {
+      // Refresh re-resolves from the websites: the snapshot's
+      // signed URLs may be expired, and replaying them was a
+      // permanent failure loop. Wait out any running resolve
+      // (its replace flag would be lost in the pending queue),
+      // then replace-resolve every source + one live merge for
+      // sources the catalogue never had. Live-append keeps
+      // feeding the mini while this runs.
+      final Stopwatch watch = Stopwatch()..start();
+      while (_resolving && watch.elapsed < const Duration(seconds: 20)) {
+        await _resolveFuture?.timeout(const Duration(seconds: 5),
+            onTimeout: () {});
+      }
+      if (!mounted || !AdultGate.open) return const <MiniVariant>[];
+      _pendingSources = <JavSource>[];
+      await _resolveAll()
+          .timeout(const Duration(seconds: 35), onTimeout: () {});
+      if (!mounted || !AdultGate.open) return const <MiniVariant>[];
+      if (widget.item.code.isNotEmpty &&
+          !_servers.any((AdultServer s) => s.status == 2)) {
+        await _liveMerge()
+            .timeout(const Duration(seconds: 20), onTimeout: () {});
+        if (_busy) {
+          await _resolveFuture?.timeout(const Duration(seconds: 15),
+              onTimeout: () {});
+        }
+      }
+      if (!mounted || !AdultGate.open) return const <MiniVariant>[];
+      // The tapped server object is stale after a replace-resolve;
+      // its fresh twin (same site+name) leads, else best-first.
+      if (first != null) {
+        final AdultServer stale = first;
+        first = null;
+        for (final AdultServer s in _servers) {
+          if (s.site == stale.site &&
+              s.name == stale.name &&
+              s.status != 0 &&
+              s.streamUrl.isNotEmpty) {
+            first = s;
+            break;
+          }
+        }
+        _miniFirst = first;
+      }
+      final List<MiniVariant> fresh =
+          _toVariants(_orderedServers(first));
+      if (fresh.isEmpty && mounted) {
+        setState(
+            () => _note = tr('Stream not found — try Refresh / Verify'));
+      }
+      return fresh;
+    }
     if (first != null &&
         first.streamUrl.isEmpty &&
         (first.embedUrl.isEmpty || isLandingEmbedUrl(first.embedUrl))) {
@@ -5620,6 +5733,24 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       if (!usable() && _busy) {
         await _resolveFuture?.timeout(left(), onTimeout: () {});
       }
+      // Yellow-only snapshot while the race is still running:
+      // give the first green up to 5 s to land before starting
+      // playback on an unproven row (live-append still joins
+      // later greens to the queue either way).
+      if (usable() &&
+          _busy &&
+          !_servers.any((AdultServer s) => s.status == 2)) {
+        final Stopwatch greenWatch = Stopwatch()..start();
+        while (mounted &&
+            _busy &&
+            greenWatch.elapsed < const Duration(seconds: 5) &&
+            !_servers.any((AdultServer s) => s.status == 2)) {
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+        if (!mounted || !AdultGate.open) {
+          return const <MiniVariant>[];
+        }
+      }
       if (!mounted || !AdultGate.open) return const <MiniVariant>[];
       if (!usable() && _servers.isEmpty) {
         await _resolveAll().timeout(left(), onTimeout: () {});
@@ -5637,30 +5768,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       }
       if (!mounted || !AdultGate.open) return const <MiniVariant>[];
     }
-    // Green/yellow click plays THAT server first; a red (proven
-    // dead) click queues it last behind usable servers instead of
-    // first. Rest of queue best-first (green > yellow, stream >
-    // embed, quality): mid-resolve _servers is append order, so
-    // auto-next could land on a yellow embed while a green stream
-    // sat below.
-    final List<AdultServer> usable = _servers
-        .where((AdultServer s) =>
-            s != first && s.status != 0 && !isAdStreamUrl(s.playUrl))
-        .toList()
-      ..sort(_serverOrder);
-    final List<AdultServer> ordered = first == null
-        ? (usable.isNotEmpty
-            ? usable
-            // Only red (probe-dead) rows left: still try natively,
-            // the probe can false-negative; never the website.
-            : _servers
-                .where((AdultServer s) => s.playUrl.isNotEmpty)
-                .toList()
-              ..sort(_serverOrder))
-        : (first.status == 0
-            ? <AdultServer>[...usable, first]
-            : <AdultServer>[first, ...usable]);
-    final List<MiniVariant> variants = _toVariants(ordered);
+    final List<MiniVariant> variants =
+        _toVariants(_orderedServers(first));
     if (variants.isEmpty && mounted) {
       setState(() => _note = tr('Stream not found — try Refresh / Verify'));
     }

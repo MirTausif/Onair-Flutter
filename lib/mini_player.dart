@@ -97,6 +97,8 @@ class MiniWatchScreen extends StatefulWidget {
     this.meta = '',
     this.initialVariants = const <MiniVariant>[],
     this.loadVariants,
+    this.refreshVariants,
+    this.variantUpdates,
     this.emptyNote = '',
     this.onRemoveAdmin,
     this.onRemoveEpisodeAdmin,
@@ -116,6 +118,16 @@ class MiniWatchScreen extends StatefulWidget {
   /// Background resolve: returns the ready queue, best server
   /// first. Called once on open and again on Retry.
   final Future<List<MiniVariant>> Function()? loadVariants;
+
+  /// Refresh / all-failed re-resolve: must fetch fresh streams
+  /// from the websites, never replay the snapshot's (possibly
+  /// expired signed) URLs. Null = Refresh re-runs [loadVariants].
+  final Future<List<MiniVariant>> Function()? refreshVariants;
+
+  /// Live queue feed: servers resolving after Play Now join the
+  /// queue (playing stream pinned, unfailed tail re-sorted; an
+  /// all-failed page switches to the first new usable server).
+  final Stream<List<MiniVariant>> Function()? variantUpdates;
   final String emptyNote;
 
   /// Old watch page admin bar (hidPPBar): verified admins only,
@@ -178,6 +190,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
   int _stallTicks = 0;
   int _lastPosMs = -1;
   int _loadGen = 0; // stale loader completion must not clobber Retry
+  StreamSubscription<List<MiniVariant>>? _updatesSub;
+  bool _autoRefreshed = false; // one all-failed re-resolve per queue
   bool _info = false; // old pp-info: storyline 3 lines -> full
   bool _removing = false;
   final Set<String> _verifyGone = <String>{};
@@ -219,6 +233,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
     _epRangeStart = ((_episode - 1) ~/ 100) * 100 + 1;
     _meta = widget.meta;
     _poll = Timer.periodic(const Duration(milliseconds: 400), (_) => _tick());
+    if (widget.variantUpdates != null) {
+      _updatesSub = widget.variantUpdates!().listen(_mergeVariants,
+          onError: (Object _) {});
+    }
     if (widget.loadVariants != null) _load();
     _armHide();
   }
@@ -227,6 +245,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
+    _updatesSub?.cancel();
     _hideTimer?.cancel();
     _viewCh = null; // native side releases in PlatformView.dispose()
     super.dispose();
@@ -269,7 +288,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // host+path (query is signing/tracking noise) plus the row
     // identity, so a real quality/audio sibling on the same path
     // still survives. URL-shaped labels are junk, never shown.
-    final seen = <String>{};
+    final seen = <String, int>{};
     final out = <MiniVariant>[];
     for (final v in list) {
       if (!v.url.startsWith('http') || _isLanding(v.url)) continue;
@@ -287,8 +306,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
           : '${uri.host.toLowerCase()}${uri.path.toLowerCase()}';
       final key =
           '$hostPath|${v.siteName.toLowerCase()}|${v.label.trim().toLowerCase()}|${v.quality}|${v.audio.toLowerCase()}';
-      if (!seen.add(key)) continue;
-      out.add(v.label.trim().startsWith('http')
+      final MiniVariant row = v.label.trim().startsWith('http')
           ? MiniVariant(
               url: v.url,
               label: v.siteName,
@@ -300,13 +318,89 @@ class _MiniWatchState extends State<MiniWatchScreen>
               uncensored: v.uncensored,
               headers: v.headers,
             )
-          : v);
+          : v;
+      final int? prev = seen[key];
+      if (prev != null) {
+        // Same server re-signed / re-probed: the proven (green)
+        // or fresher row wins, an expired-token twin never
+        // shadows it. Equal status keeps the later (fresher) URL
+        // only when the old one already failed here.
+        final int prevStatus = out[prev].status ?? 1;
+        final int newStatus = row.status ?? 1;
+        if (newStatus > prevStatus ||
+            (newStatus == prevStatus &&
+                _failed.contains(out[prev].url) &&
+                !_failed.contains(row.url))) {
+          out[prev] = row;
+        }
+        continue;
+      }
+      seen[key] = out.length;
+      out.add(row);
     }
     return out;
   }
 
-  Future<void> _load() async {
-    final loader = widget.loadVariants;
+  static String _variantKey(MiniVariant v) {
+    final uri = Uri.tryParse(v.url);
+    final hostPath = uri == null
+        ? v.url
+        : '${uri.host.toLowerCase()}${uri.path.toLowerCase()}';
+    return '$hostPath|${v.siteName.toLowerCase()}|'
+        '${v.label.trim().toLowerCase()}|${v.quality}|'
+        '${v.audio.toLowerCase()}';
+  }
+
+  /// Live-append merge (see [MiniWatchScreen.variantUpdates]).
+  void _mergeVariants(List<MiniVariant> incoming) {
+    if (!mounted || incoming.isEmpty) return;
+    // Fresh rows first so a re-signed twin wins its dedupe key.
+    final List<MiniVariant> merged =
+        _dedupe(<MiniVariant>[...incoming, ..._variants]);
+    if (merged.isEmpty) return;
+    final MiniVariant? cur = _current;
+    final bool curFailed =
+        cur == null || _failed.contains(cur.url) || _error.isNotEmpty;
+    setState(() {
+      if (!curFailed) {
+        // Playing stream pinned at the head (no remount, exact
+        // position); the unfailed tail follows best-first, so
+        // auto-next lands on the best late server, not a stale
+        // snapshot row.
+        final String curKey = _variantKey(cur);
+        _variants = <MiniVariant>[
+          cur,
+          for (final MiniVariant v in merged)
+            if (_variantKey(v) != curKey && !_failed.contains(v.url)) v,
+          for (final MiniVariant v in merged)
+            if (_variantKey(v) != curKey && _failed.contains(v.url)) v,
+        ];
+        _index = 0;
+      } else {
+        _variants = merged;
+        final int next =
+            merged.indexWhere((MiniVariant v) => !_failed.contains(v.url));
+        if (next >= 0) {
+          _index = next;
+          _resumeMs = _posMs;
+          _nonce++;
+          _buffering = true;
+          _wantPlay = true;
+          _error = '';
+          _empty = false;
+          _loading = false;
+          _errTicks = 0;
+          _stallTicks = 0;
+          _lastPosMs = -1;
+        }
+      }
+    });
+  }
+
+  Future<void> _load({bool refresh = false}) async {
+    final loader = refresh
+        ? (widget.refreshVariants ?? widget.loadVariants)
+        : widget.loadVariants;
     if (loader == null || _loading) return;
     final gen = ++_loadGen;
     setState(() {
@@ -324,10 +418,24 @@ class _MiniWatchState extends State<MiniWatchScreen>
         _loading = false;
         if (list.isNotEmpty) {
           final playingUrl = _current?.url;
+          final bool wasFailed = playingUrl != null &&
+              (_failed.contains(playingUrl) || _error.isNotEmpty);
+          // A refresh queue is fresh-signed: failed marks on the
+          // old URLs must not block their fresh twins.
+          if (refresh) _failed.clear();
           _variants = list;
           final keep = list.indexWhere((v) => v.url == playingUrl);
-          if (keep >= 0) {
+          if (keep >= 0 && !(refresh && wasFailed)) {
             _index = keep; // same stream keeps playing, no remount
+          } else if (keep >= 0 && refresh && wasFailed) {
+            // Same URL re-resolved after failure: remount it at
+            // the saved position instead of leaving the dead
+            // native player on screen.
+            _index = keep;
+            _resumeMs = _posMs;
+            _nonce++;
+            _buffering = true;
+            _wantPlay = true;
           } else if (_index < 0 || playingUrl == null) {
             _index = 0;
             _nonce++;
@@ -382,14 +490,16 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// one the current stream simply remounts at the same spot.
   void _refresh() {
     _failed.clear();
+    _autoRefreshed = false;
     _error = '';
     _resumeMs = _posMs;
     if (widget.loadEpisode != null) {
       // Re-resolve the episode actually on screen (the selector
       // may have moved past the one Play Now opened with).
       _pickEpisode(_season, _episode, keepPosition: true);
-    } else if (widget.loadVariants != null) {
-      _load();
+    } else if (widget.loadVariants != null ||
+        widget.refreshVariants != null) {
+      _load(refresh: true);
     } else if (_current != null) {
       setState(() {
         _nonce++;
@@ -695,6 +805,20 @@ class _MiniWatchState extends State<MiniWatchScreen>
     }
     if (next >= 0) {
       _switchTo(next);
+    } else if (!_autoRefreshed &&
+        (widget.refreshVariants != null ||
+            widget.variantUpdates != null) &&
+        !_loading) {
+      // Every snapshot server failed: re-resolve fresh streams
+      // once (expired signed URLs) and keep waiting on the live
+      // feed instead of ending the page while the detail race
+      // may still prove a green server.
+      _autoRefreshed = true;
+      setState(() {
+        _buffering = true;
+        _error = '';
+      });
+      _load(refresh: true);
     } else if (mounted) {
       setState(() {
         _buffering = false;
