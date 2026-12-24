@@ -2,7 +2,6 @@ import 'i18n.dart';
 import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'adult.dart' show AdultGate, adultSettingsBuilder;
 import 'bridge.dart';
@@ -411,15 +410,6 @@ class _ShellState extends State<Shell> {
                       : const SizedBox(),
                 ]),
               ),
-              ValueListenableBuilder<bool>(
-                valueListenable: fpsMeterOn,
-                builder: (_, on, __) => on
-                    ? Positioned(
-                        top: MediaQuery.paddingOf(context).top + 6,
-                        right: 12,
-                        child: const _FpsMeter())
-                    : const SizedBox(),
-              ),
             ]),
           bottomNavigationBar: _NavBar(index: tab, onTap: _go),
         ),
@@ -615,71 +605,6 @@ class _GatedPageState extends State<_GatedPage> {
       },
     );
   }
-}
-
-/// Small FPS readout (Settings toggle). Updates twice a second from
-/// frame timings; removed entirely when the toggle is off.
-class _FpsMeter extends StatefulWidget {
-  const _FpsMeter();
-  @override
-  State<_FpsMeter> createState() => _FpsMeterState();
-}
-
-class _FpsMeterState extends State<_FpsMeter> {
-  double _fps = 0;
-  int _frames = 0;
-  final _watch = Stopwatch()..start();
-  Timer? _idle;
-
-  void _timings(List<FrameTiming> timings) {
-    // Wall-clock rate: summing totalSpan reported ~60 even when frames
-    // were sparse, hiding the very jank the meter exists to show.
-    _frames += timings.length;
-    final ms = _watch.elapsedMilliseconds;
-    if (ms >= 500) {
-      final fps = _frames * 1000 / ms;
-      _frames = 0;
-      _watch.reset();
-      if (mounted && (fps - _fps).abs() > 0.5) setState(() => _fps = fps);
-    }
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    SchedulerBinding.instance.addTimingsCallback(_timings);
-    // Timings only arrive with frames: on an idle screen the last
-    // value (e.g. 60) stayed up forever, hiding that nothing was
-    // rendering. Drop to 0 when no frame lands for a second.
-    _idle = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (_watch.elapsedMilliseconds >= 1000) {
-        _frames = 0;
-        _watch.reset();
-        if (mounted && _fps != 0) setState(() => _fps = 0);
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    _idle?.cancel();
-    SchedulerBinding.instance.removeTimingsCallback(_timings);
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => IgnorePointer(
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-          decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: .55),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: Colors.white24),
-          ),
-          child: Text('${_fps.toStringAsFixed(0)} FPS',
-              style: const TextStyle(color: Colors.white, fontSize: 11)),
-        ),
-      );
 }
 
 /// Floating liquid glass bar: scrolls sideways, exactly 5 tabs visible

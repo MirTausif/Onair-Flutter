@@ -8,6 +8,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'adult_fetch.dart';
 import 'bridge.dart';
 import 'data.dart';
+import 'fps_meter.dart';
 import 'scanner.dart';
 import 'shell.dart';
 import 'show_fetch.dart';
@@ -266,7 +267,14 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
               }
               return false;
             },
-            child: child ?? const SizedBox.shrink(),
+            child: Stack(fit: StackFit.expand, children: [
+              child ?? const SizedBox.shrink(),
+              ValueListenableBuilder<bool>(
+                valueListenable: fpsMeterOn,
+                builder: (_, on, __) => Stack(
+                    children: [if (on) const FpsMeter()]),
+              ),
+            ]),
           ),
         ),
       ),

@@ -712,6 +712,169 @@ List<dynamic> _parseCatalogueAssets(List<String> assets) {
   ];
 }
 
+typedef _Built = ({
+  List<dynamic> parsed,
+  Map<String, JavItem> byCode,
+  List<JavItem> items,
+  Map<String, List<JavItem>> byPrefix,
+  Map<String, List<JavItem>> byActress,
+  List<String> hay,
+});
+
+(Map<String, List<JavItem>>, Map<String, List<JavItem>>) _indexItems(
+    List<JavItem> items) {
+  final Map<String, List<JavItem>> byPrefix = <String, List<JavItem>>{};
+  final Map<String, List<JavItem>> byActress = <String, List<JavItem>>{};
+  for (final JavItem it in items) {
+    (byPrefix[it.prefix] ??= <JavItem>[]).add(it);
+    final String name = actressOfTitle(it.title);
+    if (name.isNotEmpty) {
+      (byActress[name.toLowerCase()] ??= <JavItem>[]).add(it);
+    }
+  }
+  return (byPrefix, byActress);
+}
+
+/// Runs in an isolate via compute().
+_Built _buildCatalogue(List<String> assets) {
+  final List<dynamic> parsed = _parseCatalogueAssets(assets);
+  final List<dynamic> rows =
+      parsed[0] is List ? parsed[0] as List<dynamic> : <dynamic>[];
+    final Map<String, JavItem> map = <String, JavItem>{};
+    for (final dynamic r in rows) {
+      if (r is! List || r.length < 7) continue;
+      // Catalogue code stored in the same shape exact() looks up:
+      // a row written "START - 255" / "start_255" was unreachable.
+      final String rawCode = _str(r[0]).trim().toUpperCase();
+      final String norm = normalizeCode(rawCode);
+      final String code = norm.isNotEmpty ? norm : rawCode;
+      if (code.isEmpty) continue;
+      final List<JavSource> srcs = <JavSource>[];
+      if (r.length > 7 && r[7] is List) {
+        for (final dynamic s in r[7] as List<dynamic>) {
+          if (s is List && s.length >= 2) {
+            final String u = _str(s[1]).trim();
+            // "httpjunk" is not a URL; require a real scheme.
+            if (!u.toLowerCase().startsWith('http://') &&
+                !u.toLowerCase().startsWith('https://')) {
+              continue;
+            }
+            srcs.add(JavSource(_str(s[0]), u,
+                s.length > 2 ? _asInt(s[2]) : -1,
+                proven: u == _str(r[4])
+                    ? hasUncensoredMarker('$code ${_str(r[2])} $u')
+                    : null));
+          }
+        }
+      }
+      if (srcs.isEmpty &&
+          (_str(r[4]).toLowerCase().startsWith('http://') ||
+              _str(r[4]).toLowerCase().startsWith('https://'))) {
+        // r[5] is the row unc flag, not a tier: tier unknown here.
+        srcs.add(JavSource(_str(r[1]), _str(r[4]), 0,
+            proven:
+                hasUncensoredMarker('$code ${_str(r[2])} ${_str(r[4])}')));
+      }
+      // One catalogue row carries 612 same-site sources (10MUSUME-10):
+      // keep at most 24, first source per site first, so Where/Source
+      // and the resolver never build hundreds of rows for one card.
+      if (srcs.length > 24) {
+        final Set<String> seenSite = <String>{};
+        final List<JavSource> capped = <JavSource>[
+          for (final JavSource s in srcs)
+            if (seenSite.add(s.site)) s,
+          for (final JavSource s in srcs)
+            s,
+        ];
+        final Set<String> seenUrl = <String>{};
+        srcs
+          ..clear()
+          ..addAll(capped
+              .where((JavSource s) => seenUrl.add(s.url))
+              .take(24));
+      }
+      final String title = r[2] is String || r[2] is num ? _str(r[2]) : '';
+      final String poster =
+          _str(r[3]).toLowerCase().startsWith('http://') ||
+                  _str(r[3]).toLowerCase().startsWith('https://')
+              ? _str(r[3]).trim()
+              : '';
+      final JavItem? old = map[code];
+      if (old != null) {
+        // Same video: keep every valid source, count the video once.
+        final Set<String> seen =
+            old.sources.map((JavSource s) => s.url).toSet();
+        for (final JavSource s in srcs) {
+          if (old.sources.length >= 24) break;
+          if (seen.add(s.url)) old.sources.add(s);
+        }
+        // First copy may be the malformed one (no poster/title/
+        // url); fill its blanks from the duplicate instead of
+        // showing a dead card forever. A duplicate poster on
+        // another host becomes posterAlt (card fallback chain),
+        // and a non-javtiful.com poster is promoted over a
+        // javtiful.com primary, which hotlink-blocks Image.network
+        // on the phone (blank placeholder cards, screenshot
+        // 1000628773) while the same video's other-source poster
+        // loads.
+        final bool promote = old.poster.contains('://javtiful.com/') &&
+            poster.isNotEmpty &&
+            !poster.contains('://javtiful.com/');
+        if (promote ||
+            old.poster.isEmpty && poster.isNotEmpty ||
+            old.title.isEmpty && title.isNotEmpty ||
+            old.url.isEmpty && _str(r[4]).isNotEmpty) {
+          final JavItem merged = JavItem(
+            code: code,
+            site: old.site.isNotEmpty ? old.site : _str(r[1]),
+            title: old.title.isNotEmpty ? old.title : title,
+            poster: promote
+                ? poster
+                : old.poster.isNotEmpty
+                    ? old.poster
+                    : poster,
+            url: old.url.isNotEmpty ? old.url : _str(r[4]),
+            siteName:
+                old.siteName.isNotEmpty ? old.siteName : _str(r[6]),
+            sources: old.sources,
+            durationSec: old.durationSec,
+          );
+          merged.javProven = true; // JAV catalogue row
+          merged.addPosterAlt(old.posterAlt);
+          merged.addPosterAlt(promote ? old.poster : poster);
+          map[code] = merged;
+        } else {
+          old.addPosterAlt(poster);
+        }
+        continue;
+      }
+      map[code] = JavItem(
+        code: code,
+        site: _str(r[1]),
+        title: title,
+        poster: poster,
+        url: _str(r[4]),
+        siteName: _str(r[6]),
+        sources: srcs,
+      )..javProven = true; // JAV catalogue row
+    }
+  final List<JavItem> items = map.values.toList();
+  final (Map<String, List<JavItem>>, Map<String, List<JavItem>>) index =
+      _indexItems(items);
+  parsed[0] = null; // raw rows are not needed on the main side
+  return (
+    parsed: parsed,
+    byCode: map,
+    items: items,
+    byPrefix: index.$1,
+    byActress: index.$2,
+    hay: <String>[
+      for (final JavItem it in items)
+        '${it.code} ${it.title} ${it.siteName}'.toLowerCase()
+    ],
+  );
+}
+
 class JavCatalogue {
   JavCatalogue._();
   static final JavCatalogue instance = JavCatalogue._();
@@ -730,6 +893,7 @@ class JavCatalogue {
   Map<String, String> javStudioLogos = <String, String>{};
   Map<String, String> javStudioLogoBg = <String, String>{};
   bool loaded = false;
+  int loadMs = 0;
 
   // Exact-logo lookup: exact key first, then a case/space/punct-
   // insensitive key ("PureTaboo" / "pure taboo" / "PURE TABOO" all
@@ -789,17 +953,10 @@ class JavCatalogue {
   List<String>? _hay; // lazy lowercase search text, parallel to items
 
   void _buildIndexes() {
-    final Map<String, List<JavItem>> byPrefix = <String, List<JavItem>>{};
-    final Map<String, List<JavItem>> byActress = <String, List<JavItem>>{};
-    for (final JavItem it in items) {
-      (byPrefix[it.prefix] ??= <JavItem>[]).add(it);
-      final String name = actressOfTitle(it.title);
-      if (name.isNotEmpty) {
-        (byActress[name.toLowerCase()] ??= <JavItem>[]).add(it);
-      }
-    }
-    _byPrefix = byPrefix;
-    _byActress = byActress;
+    final (Map<String, List<JavItem>>, Map<String, List<JavItem>>) r =
+        _indexItems(items);
+    _byPrefix = r.$1;
+    _byActress = r.$2;
   }
 
   Map<String, List<JavItem>> get _prefixIndex {
@@ -837,16 +994,17 @@ class JavCatalogue {
 
   Future<void> _load() async {
     loading = true;
+    final Stopwatch watch = Stopwatch()..start();
     try {
       final List<String> assets = await Future.wait(<Future<String>>[
         _loadParts('indian-logos.js', 3),
         _loadParts('newcat.js', 2),
         rootBundle.loadString('jav-studios.js'),
       ]);
-      final List<dynamic> parsed =
-          await compute(_parseCatalogueAssets, assets);
-      final List<dynamic> rows =
-          parsed[0] is List ? parsed[0] as List<dynamic> : <dynamic>[];
+      // Parsing, card objects, indexes and search text are all built in
+      // the background isolate, so the screen never stops for them.
+      final _Built built = await compute(_buildCatalogue, assets);
+      final List<dynamic> parsed = built.parsed;
       final Map<String, dynamic> logos = parsed[1] is Map
           ? Map<String, dynamic>.from(parsed[1] as Map<dynamic, dynamic>)
           : <String, dynamic>{};
@@ -892,136 +1050,14 @@ class JavCatalogue {
       _studioLogosNorm = null;
       _indianLogosNorm = null;
       _javStudioLogosNorm = null;
-      final Map<String, JavItem> map = <String, JavItem>{};
-      for (final dynamic r in rows) {
-        if (r is! List || r.length < 7) continue;
-        // Catalogue code stored in the same shape exact() looks up:
-        // a row written "START - 255" / "start_255" was unreachable.
-        final String rawCode = _str(r[0]).trim().toUpperCase();
-        final String norm = normalizeCode(rawCode);
-        final String code = norm.isNotEmpty ? norm : rawCode;
-        if (code.isEmpty) continue;
-        final List<JavSource> srcs = <JavSource>[];
-        if (r.length > 7 && r[7] is List) {
-          for (final dynamic s in r[7] as List<dynamic>) {
-            if (s is List && s.length >= 2) {
-              final String u = _str(s[1]).trim();
-              // "httpjunk" is not a URL; require a real scheme.
-              if (!u.toLowerCase().startsWith('http://') &&
-                  !u.toLowerCase().startsWith('https://')) {
-                continue;
-              }
-              srcs.add(JavSource(_str(s[0]), u,
-                  s.length > 2 ? _asInt(s[2]) : -1,
-                  proven: u == _str(r[4])
-                      ? hasUncensoredMarker('$code ${_str(r[2])} $u')
-                      : null));
-            }
-          }
-        }
-        if (srcs.isEmpty &&
-            (_str(r[4]).toLowerCase().startsWith('http://') ||
-                _str(r[4]).toLowerCase().startsWith('https://'))) {
-          // r[5] is the row unc flag, not a tier: tier unknown here.
-          srcs.add(JavSource(_str(r[1]), _str(r[4]), 0,
-              proven:
-                  hasUncensoredMarker('$code ${_str(r[2])} ${_str(r[4])}')));
-        }
-        // One catalogue row carries 612 same-site sources (10MUSUME-10):
-        // keep at most 24, first source per site first, so Where/Source
-        // and the resolver never build hundreds of rows for one card.
-        if (srcs.length > 24) {
-          final Set<String> seenSite = <String>{};
-          final List<JavSource> capped = <JavSource>[
-            for (final JavSource s in srcs)
-              if (seenSite.add(s.site)) s,
-            for (final JavSource s in srcs)
-              s,
-          ];
-          final Set<String> seenUrl = <String>{};
-          srcs
-            ..clear()
-            ..addAll(capped
-                .where((JavSource s) => seenUrl.add(s.url))
-                .take(24));
-        }
-        final String title = r[2] is String || r[2] is num ? _str(r[2]) : '';
-        final String poster =
-            _str(r[3]).toLowerCase().startsWith('http://') ||
-                    _str(r[3]).toLowerCase().startsWith('https://')
-                ? _str(r[3]).trim()
-                : '';
-        final JavItem? old = map[code];
-        if (old != null) {
-          // Same video: keep every valid source, count the video once.
-          final Set<String> seen =
-              old.sources.map((JavSource s) => s.url).toSet();
-          for (final JavSource s in srcs) {
-            if (old.sources.length >= 24) break;
-            if (seen.add(s.url)) old.sources.add(s);
-          }
-          // First copy may be the malformed one (no poster/title/
-          // url); fill its blanks from the duplicate instead of
-          // showing a dead card forever. A duplicate poster on
-          // another host becomes posterAlt (card fallback chain),
-          // and a non-javtiful.com poster is promoted over a
-          // javtiful.com primary, which hotlink-blocks Image.network
-          // on the phone (blank placeholder cards, screenshot
-          // 1000628773) while the same video's other-source poster
-          // loads.
-          final bool promote = old.poster.contains('://javtiful.com/') &&
-              poster.isNotEmpty &&
-              !poster.contains('://javtiful.com/');
-          if (promote ||
-              old.poster.isEmpty && poster.isNotEmpty ||
-              old.title.isEmpty && title.isNotEmpty ||
-              old.url.isEmpty && _str(r[4]).isNotEmpty) {
-            final JavItem merged = JavItem(
-              code: code,
-              site: old.site.isNotEmpty ? old.site : _str(r[1]),
-              title: old.title.isNotEmpty ? old.title : title,
-              poster: promote
-                  ? poster
-                  : old.poster.isNotEmpty
-                      ? old.poster
-                      : poster,
-              url: old.url.isNotEmpty ? old.url : _str(r[4]),
-              siteName:
-                  old.siteName.isNotEmpty ? old.siteName : _str(r[6]),
-              sources: old.sources,
-              durationSec: old.durationSec,
-            );
-            merged.javProven = true; // JAV catalogue row
-            merged.addPosterAlt(old.posterAlt);
-            merged.addPosterAlt(promote ? old.poster : poster);
-            map[code] = merged;
-          } else {
-            old.addPosterAlt(poster);
-          }
-          continue;
-        }
-        map[code] = JavItem(
-          code: code,
-          site: _str(r[1]),
-          title: title,
-          poster: poster,
-          url: _str(r[4]),
-          siteName: _str(r[6]),
-          sources: srcs,
-        )..javProven = true; // JAV catalogue row
-      }
-      byCode = map;
-      items = map.values.toList();
-      _buildIndexes();
+      byCode = built.byCode;
+      items = built.items;
+      _byPrefix = built.byPrefix;
+      _byActress = built.byActress;
       _studiosCache = null;
       _actressesCache = null;
-      // Search haystack built during load (spinner already showing),
-      // not on the first search tap where 86k lowercased strings
-      // froze the hub for a frame or more.
-      _hay = <String>[
-        for (final JavItem it in items)
-          '${it.code} ${it.title} ${it.siteName}'.toLowerCase()
-      ];
+      _hay = built.hay;
+      loadMs = watch.elapsedMilliseconds;
       loaded = items.isNotEmpty;
       error = !loaded
           ? 'Catalogue empty — assets missing in pubspec?'
@@ -2692,19 +2728,30 @@ Future<List<LiveSiteResult>> liveBrowseJav(
   final List<AdultSite> sites = javSites
       .where((AdultSite s) => enabled == null || enabled.contains(s.id))
       .toList();
-  final List<Future<LiveSiteResult>> jobs = sites.map((AdultSite s) async {
-    bool verify = false;
-    // Hard cap per site like live search: one hung site held
-    // _browseRunning (and hub refresh) hostage for minutes.
-    final List<JavItem> items = await genericAdultList(s, '',
-            page: page, onVerify: (AdultSite _) => verify = true)
-        .timeout(const Duration(seconds: 20),
-            onTimeout: () => <JavItem>[]);
-    final LiveSiteResult r = LiveSiteResult(s, items, verify, false);
-    if (onSite != null) onSite(r);
-    return r;
-  }).toList();
-  return Future.wait(jobs);
+  // 4 at a time: all 12 at once piled network + parsing work onto the
+  // hub while it was opening or scrolling.
+  final List<LiveSiteResult?> out =
+      List<LiveSiteResult?>.filled(sites.length, null);
+  int next = 0;
+  Future<void> worker() async {
+    while (next < sites.length) {
+      final int k = next++;
+      final AdultSite s = sites[k];
+      bool verify = false;
+      // Hard cap per site like live search: one hung site held
+      // _browseRunning (and hub refresh) hostage for minutes.
+      final List<JavItem> items = await genericAdultList(s, '',
+              page: page, onVerify: (AdultSite _) => verify = true)
+          .timeout(const Duration(seconds: 20),
+              onTimeout: () => <JavItem>[]);
+      final LiveSiteResult r = LiveSiteResult(s, items, verify, false);
+      out[k] = r;
+      if (onSite != null) onSite(r);
+    }
+  }
+
+  await Future.wait(<Future<void>>[for (int w = 0; w < 4; w++) worker()]);
+  return out.cast<LiveSiteResult>();
 }
 
 /// Western search with the trailer filter: 0-3 min items are dropped,

@@ -158,6 +158,7 @@ class DiskImage extends ImageProvider<DiskImage> {
   static const _maxQueuedPrefetch = 32;
   static const _prefetchQueueTtl = Duration(seconds: 20);
   static int _active = 0;
+  static String get loadStats => 'loading $_active   waiting ${_queue.length}';
   static final List<_Waiter> _queue = <_Waiter>[];
   static final Map<String, _Flight> _inflight = <String, _Flight>{};
   // Recently-failed links fail at once instead of another network

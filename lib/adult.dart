@@ -2228,10 +2228,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   /// source + poster into that card (never a duplicate, never
   /// fewer sources); live-only appends as its own card.
   /// Returns 1 when a new card landed, 0 when folded/duplicate.
-  int _mergeLiveItem(JavItem i) {
+  bool _foldLiveItem(JavItem i) {
     // JAV hub is the 12 javSites only: a western/adult item or
     // source (Sxyprn & co) never folds into a JAV card.
-    if (!isJavSiteId(i.site)) return 0;
+    if (!isJavSiteId(i.site)) return true;
     final JavItem? cat =
         i.code.isEmpty ? null : JavCatalogue.instance.exact(i.code);
     if (cat != null) {
@@ -2247,9 +2247,23 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         }
       }
       cat.addPosterAlt(i.poster);
-      return 0;
+      return true;
     }
-    return _appendHub(<JavItem>[i]);
+    return false;
+  }
+
+  /// Folds one site's whole batch, then copies the hub list only once.
+  /// Order matches the old one-by-one prepend (last item on top).
+  /// Returns the cards that landed, in arrival order.
+  List<JavItem> _mergeLiveItems(Iterable<JavItem> items) {
+    final List<JavItem> landed = <JavItem>[
+      for (final JavItem i in items)
+        if (!_foldLiveItem(i) && _hubSeen.add(_hubKeyOf(i))) i,
+    ];
+    if (landed.isNotEmpty) {
+      _hubItems = <JavItem>[...landed.reversed, ..._hubItems];
+    }
+    return landed;
   }
 
   /// Live browse-latest from all 12 JAV sites in parallel (hub
@@ -2284,26 +2298,27 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
           // fold + cache only, never append into the wrong grid.
           final bool hubIsBrowse = _query.isEmpty &&
               (_chip == 'Latest' || _chip == 'Uncensored' || _uncOnly);
-          for (final JavItem i in r.items) {
-            if (hubIsBrowse) {
-              if ((_uncOnly || _chip == 'Uncensored') &&
-                  !i.isUncensored) {
-                continue;
-              }
-              final int landed = _mergeLiveItem(i);
-              fresh += landed;
-              if (landed > 0 &&
-                  !_browseCache.any((JavItem x) => x.url == i.url)) {
-                _browseCache.add(i);
-              }
-            } else {
+          // One url set per site batch instead of a list scan per item.
+          final Set<String> cached = <String>{
+            for (final JavItem x in _browseCache) x.url
+          };
+          if (hubIsBrowse) {
+            final bool uncOnly = _uncOnly || _chip == 'Uncensored';
+            final List<JavItem> landed = _mergeLiveItems(uncOnly
+                ? r.items.where((JavItem i) => i.isUncensored)
+                : r.items);
+            fresh += landed.length;
+            for (final JavItem i in landed) {
+              if (cached.add(i.url)) _browseCache.add(i);
+            }
+          } else {
+            for (final JavItem i in r.items) {
               final JavItem? cat = i.code.isEmpty
                   ? null
                   : JavCatalogue.instance.exact(i.code);
               if (cat != null) {
                 cat.addPosterAlt(i.poster);
-              } else if (!_browseCache
-                  .any((JavItem x) => x.url == i.url)) {
+              } else if (cached.add(i.url)) {
                 _browseCache.add(i);
                 fresh++;
               }
@@ -2378,9 +2393,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         // Stale query results must not append under a newer query.
         if (!mounted || gen != _liveGen) return;
         raw += r.items.length;
-        for (final JavItem i in r.items) {
-          fresh += _mergeLiveItem(i);
-        }
+        fresh += _mergeLiveItems(r.items).length;
         if (!more &&
             r.verify &&
             !_verify.any((AdultSite s) => s.id == r.site.id)) {
