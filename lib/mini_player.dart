@@ -4,7 +4,7 @@ import 'net_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'bridge.dart' show adminVerified;
+import 'bridge.dart' show adminVerified, isAdStreamUrl;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart' show DownloadEntry, addDownload;
 
@@ -266,9 +266,25 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // identity, so a real quality/audio sibling on the same path
     // still survives. URL-shaped labels are junk, never shown.
     final seen = <String>{};
+    final seenRow = <String>{};
     final out = <MiniVariant>[];
     for (final v in list) {
       if (!v.url.startsWith('http') || _isLanding(v.url)) continue;
+      // Ad rows never enter Source: a one-letter label ("C" on
+      // Trexporn, all ads) or an ad-network/preview URL is junk,
+      // on every adult site. Real servers (lp224519…) stay.
+      final String lab = v.label.trim();
+      if (lab.length == 1 && RegExp(r'[A-Za-z]').hasMatch(lab)) {
+        continue;
+      }
+      if (isAdStreamUrl(v.url, label: lab)) continue;
+      // Identical real rows (same site+label+quality+audio, e.g.
+      // two lp224519 rows for one stream) show once, best first.
+      if (!seenRow.add(
+          '${v.siteName.toLowerCase()}|${lab.toLowerCase()}|'
+          '${v.quality}|${v.audio.toLowerCase()}')) {
+        continue;
+      }
       // MovieLinkBD's 1DM download-guide ad mp4 sits on the title
       // page and page scans handed it over as the movie stream
       // (Bonolota Express played the guide). Never a server.

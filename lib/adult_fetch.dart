@@ -29,7 +29,7 @@ import 'bridge.dart'
 import 'i18n.dart' show tr;
 import 'show_fetch.dart'
     show extractDirectStream, isDirectStreamUrl, isLandingEmbedUrl,
-        probeStreamUrl, resolveDoodPassMd5;
+        probeStreamUrl;
 
 /// Existing Onair Worker. Keys live in the Worker, never in the app.
 const String adultWorkerUrl = 'https://onair-ai.tausif01729.workers.dev';
@@ -2644,7 +2644,9 @@ String _serverLabel(String url, int index) {
 Future<List<AdultServer>> resolveServers(JavSource source) async {
   List<AdultServer> clean(List<AdultServer> rows) => rows
       .where((AdultServer s) =>
-          !_isJunkStreamUrl(s.streamUrl) && !isAdStreamUrl(s.embedUrl))
+          s.name.trim().length > 1 &&
+          !_isJunkStreamUrl(s.streamUrl) &&
+          !isAdStreamUrl(s.embedUrl, label: s.name))
       .toList();
   final List<AdultServer> main =
       clean(await _resolveServersPage(source, source.url));
@@ -2686,6 +2688,26 @@ final RegExp _junkStreamUrlRe = RegExp(
 /// preview-token shapes the substring list missed.
 bool _isJunkStreamUrl(String u) =>
     _junkStreamUrlRe.hasMatch(u) || isAdStreamUrl(u);
+
+/// Ad CDN hosts scraped from adult title pages: a one-letter first
+/// label ("C" rows, Trexporn) or a click/track/banner/pop host is
+/// an ad, never the video's server. Real tube CDNs carry a real
+/// name (lp224519…, cdn…, stream…), so they survive.
+bool _isJunkServerHost(String u) {
+  final String h = _hostOf(u);
+  if (h.isEmpty) return true;
+  final String first = h.split('.').first;
+  if (first.length < 2) return true;
+  const Set<String> junk = <String>{
+    'ad', 'ads', 'banner', 'click', 'track', 'go', 'pop', 'promo',
+    'redirect', 'popunder', 'campaign', 'affiliate',
+  };
+  return junk.contains(first) ||
+      first.startsWith('ads-') ||
+      first.startsWith('click-') ||
+      first.startsWith('track-') ||
+      first.startsWith('banner-');
+}
 
 /// KVS get_file (FullPorn/HQPorner): the page's
 /// /get_file/<id>/<hash>/.../<id>_720m.mp4/ URL only plays with
@@ -2797,7 +2819,8 @@ Future<List<AdultServer>> _resolveServersPage(
     if (u.startsWith('//')) u = 'https:$u';
     // KVS get_file is seated above with its slash + redirect
     // resolved; the slash-less regex twin here is a 404 duplicate.
-    if (u.isEmpty || _isJunkStreamUrl(u) || u.contains('/get_file/')) {
+    if (u.isEmpty || _isJunkStreamUrl(u) || _isJunkServerHost(u) ||
+        u.contains('/get_file/')) {
       continue;
     }
     // preview_480m.mp4.jpg: the regex matched the .mp4 inside an
@@ -2839,6 +2862,7 @@ Future<List<AdultServer>> _resolveServersPage(
     // Ad/preview iframe (exoclick/juicyads/trafficjunky/… or a
     // preview-shaped embed) is not a server row.
     if (isAdStreamUrl(u) ||
+        _isJunkServerHost(u) ||
         RegExp(r'ads|doubleclick|googlesyndication|facebook|twitter',
                 caseSensitive: false)
             .hasMatch(u)) {
@@ -2860,7 +2884,10 @@ Future<List<AdultServer>> _resolveServersPage(
           caseSensitive: false)
       .allMatches(html)) {
     final String u = _abs(source.url, m.group(1) ?? '');
-    if (u.isEmpty || _isJunkStreamUrl(u) || !seen.add(u)) continue;
+    if (u.isEmpty || _isJunkStreamUrl(u) || _isJunkServerHost(u) ||
+        !seen.add(u)) {
+      continue;
+    }
     final bool stream = _streamRe.hasMatch(u);
     out.add(AdultServer(
         site: source.site,
@@ -2882,8 +2909,12 @@ Future<List<AdultServer>> _resolveServersPage(
     // the page invented a bogus embed row that could never play.
     if (!rawBtn.contains('/') && !rawBtn.contains('.')) continue;
     final String u = _abs(source.url, rawBtn);
-    if (u.isEmpty || _isJunkStreamUrl(u) || !seen.add(u)) continue;
+    if (u.isEmpty || _isJunkStreamUrl(u) || _isJunkServerHost(u) ||
+        !seen.add(u)) {
+      continue;
+    }
     final String label = _stripTags(m.group(2) ?? '');
+    if (label.trim().length == 1) continue; // "C" ad row
     final bool stream = u.contains('.m3u8') || u.contains('.mp4');
     out.add(AdultServer(
         site: source.site,
@@ -3196,9 +3227,7 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
     // Redirect landed on the file itself (never an ad/preview file).
     if (isDirectStreamUrl(r.url) && !_isJunkStreamUrl(r.url)) return r.url;
     if (_isJunkStreamUrl(r.url)) return null;
-    String? direct = extractDirectStream(r.body, r.url);
-    // Doodstream family (xMovies dood rows): pass_md5 second call.
-    direct ??= await resolveDoodPassMd5(r.body, r.url);
+    final String? direct = extractDirectStream(r.body, r.url);
     if (direct != null &&
         !isLandingEmbedUrl(direct) &&
         !_isJunkStreamUrl(direct)) {
@@ -3226,22 +3255,7 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
     return null;
   }
 
-  String? direct = await fromPage(embed, ref, 0);
-  // JS-built embed players (xMovies dood/mixdrop/streamtape played
-  // in the browser, raw HTML carried no file): rendered page via
-  // the hidden browser (old hiddenPageText), then extract again.
-  if (direct == null && isLandingEmbedUrl(embed)) {
-    final String? rendered =
-        await nativeHiddenPage(embed, waitFor: 'video', timeoutSec: 14);
-    if (rendered != null && rendered.isNotEmpty) {
-      direct = extractDirectStream(rendered, embed);
-      direct ??= await resolveDoodPassMd5(rendered, embed);
-      if (direct != null &&
-          (isLandingEmbedUrl(direct) || _isJunkStreamUrl(direct))) {
-        direct = null;
-      }
-    }
-  }
+  final String? direct = await fromPage(embed, ref, 0);
   if (direct == null) return;
   server.streamUrl = direct;
   if (!_hostOf(embed).contains('javhdz')) {

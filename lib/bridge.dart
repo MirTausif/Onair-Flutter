@@ -717,13 +717,18 @@ final RegExp _adHostRe = RegExp(
     r'sonobi|gumgum|33across|kargo|conversant|bidswitch|appnexus|'
     r'contextweb|pulsepoint|sovrn|valueimpression|adthrive|'
     r'mediavine|setupad|nitropay|snigel|venatus|primis|connatix|'
-    r'smartpop|hilltop|juicy|exo-click)([.-]|$)');
+    r'smartpop|hilltop|juicy|exo-click|monetag|yllix|adverten|'
+    r'clickadilla|trafficshop|adspyglass|propeller|clickserve|'
+    r'adtelligent|pushground|highperformanceformat|'
+    r'effectivegatecpm|profitablecpmrate|revenuecpmgate|'
+    r'adspy|clickbank|trafficforce|ad-center|adcenter)([.-]|$)');
 
 const Set<String> _hardAdSegments = <String>{
   'ad', 'ads', 'advert', 'adverts', 'advertisement', 'advertisements',
   'preroll', 'pre-roll', 'pre_roll', 'vast', 'vmap', 'adserver',
   'adstream', 'adbreak', 'ad-break', 'commercial', 'commercials',
-  'listads', 'pre-play',
+  'listads', 'pre-play', 'click', 'redirect', 'campaign',
+  'affiliate', 'popunder', 'tracker', 'tracking', 'banner-ads',
 };
 
 const Set<String> _previewSegments = <String>{
@@ -782,8 +787,17 @@ bool isHardAdStreamUrl(String url) {
   for (final String label in host.split('.')) {
     if (label == 'ad' ||
         label == 'ads' ||
+        label == 'click' ||
+        label == 'track' ||
+        label == 'banner' ||
+        label == 'promo' ||
+        label == 'popunder' ||
         label.startsWith('ads-') ||
         label.startsWith('ad-') ||
+        label.startsWith('click-') ||
+        label.startsWith('track-') ||
+        label.startsWith('banner-') ||
+        label.startsWith('promo-') ||
         label.endsWith('-ads')) {
       return true;
     }
@@ -826,6 +840,9 @@ bool isHardAdStreamUrl(String url) {
     final String k = q.key.toLowerCase();
     final String v = q.value.toLowerCase();
     if (k == 'ad' || k == 'ads' || k == 'preroll' || k == 'vast' ||
+        k == 'zoneid' || k == 'campaignid' || k == 'campaign_id' ||
+        k == 'clickid' || k == 'click_id' || k == 'subid' ||
+        k == 'affid' || k == 'aff_id' ||
         v == 'preroll' || v == 'advert' || v == 'ad') {
       return true;
     }
@@ -861,6 +878,13 @@ bool isAdStreamUrl(String url,
     return false;
   }
   if (label.isNotEmpty && _adLabelRe.hasMatch(label)) {
+    return true;
+  }
+  // A one-letter server label ("C" rows on Trexporn, Ruposh
+  // 2026-12-24) is an ad CDN host scraped as a server, never a
+  // real named server (TV/ST/EVS are two-plus letters).
+  final String lab = label.trim();
+  if (lab.length == 1 && RegExp(r'[A-Za-z]').hasMatch(lab)) {
     return true;
   }
   // DMM freepv samples + FullPorn cast preview CDN (old adult rule).
