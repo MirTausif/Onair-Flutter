@@ -313,18 +313,23 @@ class _SearchScreenState extends State<SearchScreen> {
                           title: Text(item.title,
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis),
-                          subtitle: Text(
-                              // Year/site can be empty: join only the
-                              // parts that exist (no leading ' · ').
-                              [
-                                if (item.year.isNotEmpty) item.year,
-                                if (item.primarySite.isNotEmpty)
-                                  item.primarySite,
-                                '${item.sources.length} sources',
-                                if (item.dub) 'DUB',
-                              ].join(' · '),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis),
+                          // Poster source name is admin-only
+                          // everywhere (old srcNameOk): this row
+                          // printed it for every user.
+                          subtitle: ValueListenableBuilder<bool>(
+                            valueListenable: adminVerified,
+                            builder: (_, bool admin, __) => Text(
+                                [
+                                  if (item.year.isNotEmpty) item.year,
+                                  if (admin &&
+                                      item.primarySite.isNotEmpty)
+                                    item.primarySite,
+                                  '${item.sources.length} sources',
+                                  if (item.dub) 'DUB',
+                                ].join(' · '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis),
+                          ),
                           trailing: const Icon(Icons.chevron_right),
                           onTap: () {
                             _saveRecent(input.text.trim())

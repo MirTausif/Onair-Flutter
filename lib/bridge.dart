@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'i18n.dart' show tr;
+import 'net_image.dart';
 
 /// Dart side of the Kotlin bridge (MainActivity.kt).
 const _ch = MethodChannel('onair');
@@ -1368,9 +1369,16 @@ class InlineReelVideo extends StatefulWidget {
       this.referer = '',
       this.cacheMedia = false,
       this.onDoubleTapLike,
-      this.tapToMute = false});
+      this.tapToMute = false,
+      this.posterUrl = ''});
   final String url;
   final String referer;
+  // Real short thumbnail shown OVER the native surface until the
+  // first frame is actually playing: the AndroidView is opaque
+  // black while buffering, so the poster underneath never showed
+  // and every swipe landed on a black frame + spinner (video
+  // 2026-12-24 22:36). Fades out once playing, never a fake frame.
+  final String posterUrl;
   // Old reel: double-tap = like ON (never un-like) + heart burst.
   // Null (Wetreel) = burst only, no like state touched here.
   final VoidCallback? onDoubleTapLike;
@@ -1622,6 +1630,29 @@ class _InlineReelVideoState extends State<InlineReelVideo>
             _tick();
           },
         ),
+        if (widget.posterUrl.isNotEmpty &&
+            !_userPaused &&
+            _posMs == 0 &&
+            !(_playing && _durMs > 0))
+          Positioned.fill(
+            child: IgnorePointer(
+              // Racing provider: one transient retry inside, so a
+              // single dropped thumbnail download does not leave
+              // the black native surface bare while buffering.
+              child: Image(
+                  image: ResizeImage(
+                      RacingDiskImage(<DiskImage>[
+                        DiskImage(widget.posterUrl,
+                            headers: const <String, String>{
+                              'Referer': 'https://javtiful.com/shorts'
+                            }),
+                      ]),
+                      width: 720),
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) =>
+                      const SizedBox.shrink()),
+            ),
+          ),
         // Old reel gestures: single tap play/pause (flash icon),
         // double-tap like-ON + heart burst, long-press 2x speed.
         // Tap recognizers only, so vertical PageView swipe still

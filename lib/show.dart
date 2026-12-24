@@ -15,7 +15,9 @@ import 'adult_fetch.dart'
         JavItem,
         PordaxPost,
         hentaiSites,
+        imageHeadersFor,
         liveSearchJav,
+        workerImgProxy,
         pordaxSearch,
         webSeriesSearch,
         westernSearch;
@@ -490,18 +492,42 @@ class _PosterWithFallback extends StatefulWidget {
 }
 
 class _PosterWithFallbackState extends State<_PosterWithFallback> {
-  int _index = 0;
-  bool _advancing = false;
+  // Transient failure (queue drop/timeout/5xx) retries the WHOLE
+  // race with backoff instead of leaving a clapper: before, one
+  // busy moment burned every fallback and the card stayed blank
+  // for the whole session on screen. Bounded (3 retries) so a
+  // really-dead poster still settles on the plain box.
+  int _attempt = 0;
+  bool _retryArmed = false;
+  Timer? _retryTimer;
+
+  @override
+  void dispose() {
+    _retryTimer?.cancel();
+    super.dispose();
+  }
   // Cached: the getter rebuilt a Set+list on every build of every
   // poster card (scroll rebuilds included).
   late List<String> _candidates = _compute();
 
   List<String> _compute() {
     final seen = <String>{};
-    return [
+    final List<String> out = [
       for (final u in [widget.url, ...widget.fallbacks])
         if (!badPoster(u) && seen.add(u)) u,
     ];
+    // Last chance: Worker /img proxy of the first non-TMDB
+    // poster (catalogue hosts hotlink-gate the phone; TMDB
+    // never needs it). Only reached after every direct
+    // candidate really failed.
+    for (final String u in out) {
+      if (!u.contains('image.tmdb.org')) {
+        final String proxy = workerImgProxy(u);
+        if (seen.add(proxy)) out.add(proxy);
+        break;
+      }
+    }
+    return out;
   }
 
   @override
@@ -523,7 +549,9 @@ class _PosterWithFallbackState extends State<_PosterWithFallback> {
       }
     }
     if (old.url != widget.url || !sameFallbacks) {
-      _index = 0;
+      _attempt = 0;
+      _retryArmed = false;
+      _retryTimer?.cancel();
       _candidates = _compute();
     }
   }
@@ -539,27 +567,71 @@ class _PosterWithFallbackState extends State<_PosterWithFallback> {
               Theme.of(context).colorScheme.onSurface.withValues(alpha: .07),
           child: const Icon(Icons.movie_outlined, size: 36),
         );
-    if (_index >= candidates.length) return box();
-    return CachedImage(_sizedPoster(candidates[_index], widget.cacheWidth),
+    if (candidates.isEmpty) return box();
+    // Race, never serial: pair 1 = primary vs first website
+    // fallback (hedge 1200ms: 600 doubled most row posters'
+    // downloads, loser bytes starving blank cards), pair 2 =
+    // Worker proxy of primary vs
+    // next fallback, then remaining fallbacks. A slow/dead TMDB
+    // or hotlink-gated host no longer blanks the card for its full
+    // 9s deadline while a working poster sits one step away
+    // (Show rows all blank clapper, video 2026-12-24 22:36).
+    // Candidates are capped at 4 so one card cannot flood the
+    // shared download queue with every source poster.
+    final List<DiskImage> race = <DiskImage>[];
+    final Set<String> raceSeen = <String>{};
+    void addRace(String u, {bool proxy = false}) {
+      final String url =
+          proxy ? workerImgProxy(u) : _sizedPoster(u, widget.cacheWidth);
+      if (!raceSeen.add(url)) return;
+      race.add(DiskImage(url,
+          headers: proxy ? null : imageHeadersFor(url)));
+    }
+
+    addRace(candidates[0]);
+    if (candidates.length > 1) addRace(candidates[1]);
+    // TMDB never needs the Worker proxy (and _compute already
+    // appended a proxy of the first non-TMDB candidate, deduped
+    // by raceSeen when it is the primary).
+    if (!candidates[0].contains('image.tmdb.org')) {
+      addRace(candidates[0], proxy: true);
+    }
+    if (candidates.length > 2) addRace(candidates[2]);
+    if (candidates.length > 3) addRace(candidates[3]);
+    return Image(
+        // Attempt in the key: a retry remounts and re-runs the
+        // race instead of reusing the errored stream.
+        key: ValueKey<int>(_attempt),
+        image: ResizeImage(RacingDiskImage(race,
+            hedge: const Duration(milliseconds: 1200)),
+            width: widget.cacheWidth),
         width: widget.width,
         height: widget.height,
-        cacheWidth: widget.cacheWidth,
         fit: BoxFit.cover,
-        // Keep the last good frame while the next candidate loads
-        // (fallback advance / TMDB swap flashed a blank box), and
-        // show the plain box instead of empty space while the
-        // first poster is still downloading on a recycled card.
         gaplessPlayback: true,
         frameBuilder: (_, child, frame, __) =>
             frame == null ? box() : child,
-        errorBuilder: (_, __, ___) {
-          // Advance after this frame: setState inside errorBuilder
-          // (called during build) would throw.
-          if (!_advancing) {
-            _advancing = true;
+        errorBuilder: (_, Object e, ___) {
+          // Every candidate in the race failed. Retry the race
+          // with backoff (transient queue/timeout/5xx, or a 403
+          // burst whose dead-set TTL expires) instead of a
+          // permanent clapper while the card is on screen.
+          if (_attempt < 4 && !_retryArmed) {
+            _retryArmed = true;
+            final Duration delay = <Duration>[
+              const Duration(seconds: 2),
+              const Duration(seconds: 5),
+              const Duration(seconds: 10),
+              // Past the 20s 403 dead-set TTL: a hotlink burst
+              // that dead-marked every candidate can still fill.
+              const Duration(seconds: 20),
+            ][_attempt];
             WidgetsBinding.instance.addPostFrameCallback((_) {
-              _advancing = false;
-              if (mounted) setState(() => _index++);
+              _retryTimer?.cancel();
+              _retryTimer = Timer(delay, () {
+                _retryArmed = false;
+                if (mounted) setState(() => _attempt++);
+              });
             });
           }
           return box();
@@ -786,6 +858,9 @@ class _ShowScreenState extends State<ShowScreen> {
   // disk cache per call, so never ask twice for the same URL).
   static final Set<String> _prefetched = <String>{};
   void _prefetchPosters(List<ShowItem> items, int from) {
+    // Prefetch must never compete with the posters on screen:
+    // while the page is scrolling, visible cards own the slots.
+    if (verticalScrollingNow) return;
     // Called from itemBuilder (every card built while scrolling):
     // if the first candidate is already warmed, the rest of this
     // window was warmed with it — skip the loop + allocations.
@@ -795,7 +870,7 @@ class _ShowScreenState extends State<ShowScreen> {
       return;
     }
     final urls = <String>[];
-    for (var i = from; i < items.length && urls.length < 8; i++) {
+    for (var i = from; i < items.length && urls.length < 6; i++) {
       final p = items[i].poster;
       if (badPoster(p)) continue;
       // Same sized URL the card loads, else the disk-cache file
@@ -850,12 +925,32 @@ class _ShowScreenState extends State<ShowScreen> {
           if (!mounted || gen != _adultGen) return;
           final seen = <String>{};
           final merged = <JavItem>[];
+          final byCode = <String, JavItem>{};
           void addAll(List<JavItem> items) {
             for (final it in items) {
               final k = it.code.isNotEmpty
                   ? it.code.toUpperCase()
                   : it.url;
-              if (seen.add(k)) merged.add(it);
+              if (seen.add(k)) {
+                merged.add(it);
+                if (it.code.isNotEmpty) byCode[k] = it;
+              } else if (it.code.isNotEmpty && byCode[k] != null) {
+                // Same code from another site: fold its sources
+                // into the card (hub _mergeLiveItem parity) —
+                // dropping them made Show search carry fewer
+                // sources than JAV search for the same code.
+                final JavItem card = byCode[k]!;
+                final have = card.sources
+                    .map((s) => '${s.site.toLowerCase()}|${s.url}')
+                    .toSet();
+                for (final s in it.sources) {
+                  if (card.sources.length < 40 &&
+                      have.add('${s.site.toLowerCase()}|${s.url}')) {
+                    card.sources.add(s);
+                  }
+                }
+                card.addPosterAlt(it.poster);
+              }
             }
           }
           addAll(JavCatalogue.instance.search(q));
@@ -1268,22 +1363,30 @@ class _ShowScreenState extends State<ShowScreen> {
                             fontWeight: FontWeight.w800)),
                   ),
                 ),
-              // Poster source name is admin-only (old app srcNameOk).
-              if (adminVerified.value)
-                Positioned(
-                  left: 6,
-                  bottom: 6,
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                        color: Colors.black54,
-                        borderRadius: BorderRadius.circular(6)),
-                    child: Text(item.primarySite,
-                        style: const TextStyle(
-                            color: Colors.white, fontSize: 10)),
-                  ),
+              // Poster source name is admin-only (old app
+              // srcNameOk), live-gated: a plain .value read left
+              // the pill on cards built while admin after sign-out
+              // (and off after sign-in) until the row rebuilt.
+              Positioned(
+                left: 6,
+                bottom: 6,
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: adminVerified,
+                  builder: (_, bool admin, __) =>
+                      admin && item.primarySite.isNotEmpty
+                          ? Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                  color: Colors.black54,
+                                  borderRadius: BorderRadius.circular(6)),
+                              child: Text(item.primarySite,
+                                  style: const TextStyle(
+                                      color: Colors.white, fontSize: 10)),
+                            )
+                          : const SizedBox.shrink(),
                 ),
+              ),
             ]),
           ),
           const SizedBox(height: 6),
@@ -1478,12 +1581,15 @@ class _ShowScreenState extends State<ShowScreen> {
                           children: [
                             // Old nfSlide small line: MOVIE · year.
                             // Poster source name stays admin-only.
-                            Text(
-                                '${m.type == 'tv' ? 'SERIES' : 'MOVIE'}'
-                                '${m.year.isEmpty ? '' : ' · ${m.year}'}'
-                                '${adminVerified.value && m.primarySite.isNotEmpty ? ' · ${m.primarySite}' : ''}',
-                                style: const TextStyle(
-                                    color: Colors.white70, fontSize: 12)),
+                            ValueListenableBuilder<bool>(
+                              valueListenable: adminVerified,
+                              builder: (_, bool admin, __) => Text(
+                                  '${m.type == 'tv' ? 'SERIES' : 'MOVIE'}'
+                                  '${m.year.isEmpty ? '' : ' · ${m.year}'}'
+                                  '${admin && m.primarySite.isNotEmpty ? ' · ${m.primarySite}' : ''}',
+                                  style: const TextStyle(
+                                      color: Colors.white70, fontSize: 12)),
+                            ),
                             const SizedBox(height: 4),
                             Text(m.title,
                                 maxLines: 2,
@@ -1607,6 +1713,28 @@ class _ShowScreenState extends State<ShowScreen> {
         data = JavCatalogue.instance.indianLogoFor('VivaMax.net');
       }
     }
+    // Exact logo seated as an http URL (not data:): the data-only
+    // branch lettered Vivamax/TBONX forever even with the logo
+    // present. Direct -> Worker proxy chain, letter only on fail.
+    if (data.startsWith('http')) {
+      return Image(
+        image: ResizeImage(
+          RacingDiskImage(<DiskImage>[
+            DiskImage(data, headers: imageHeadersFor(data)),
+            DiskImage(workerImgProxy(data)),
+          ]),
+          width: 240,
+        ),
+        width: double.infinity,
+        height: double.infinity,
+        fit: BoxFit.cover,
+        alignment: Alignment.center,
+        errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+            Center(child: Text(name[0].toUpperCase(),
+                style: const TextStyle(
+                    fontSize: 24, fontWeight: FontWeight.w800))),
+      );
+    }
     final int comma = data.indexOf(',');
     if (data.startsWith('data:') && comma > 0) {
       try {
@@ -1673,8 +1801,10 @@ class _ShowScreenState extends State<ShowScreen> {
     ];
     // Vivamax, TBONX, Ullu, ALTT, Kooku, PrimeShots (exact order).
     const adultNames = _adultPlatformOrder;
-    // Exact Vivamax/TBONX logos live in indian-logos.js.
-    JavCatalogue.instance.load();
+    // Exact Vivamax/TBONX logos live in indian-logos.js. The grid
+    // built before the catalogue finished loading kept the V/T
+    // letter tiles forever: rebuild the route when load lands.
+    bool logoWait = false;
     Widget grid(List<String> names) => GridView.builder(
           addAutomaticKeepAlives: false,
           shrinkWrap: true,
@@ -1694,7 +1824,15 @@ class _ShowScreenState extends State<ShowScreen> {
         MaterialPageRoute<void>(
             builder: (pageContext) => Scaffold(
                   appBar: AppBar(title: Text(tr('Platforms'))),
-                  body: ValueListenableBuilder<int>(
+                  body: StatefulBuilder(
+                      builder: (BuildContext routeCtx, StateSetter setRoute) {
+                    if (!logoWait) {
+                      logoWait = true;
+                      JavCatalogue.instance.load().then((_) {
+                        if (routeCtx.mounted) setRoute(() {});
+                      });
+                    }
+                    return ValueListenableBuilder<int>(
                     valueListenable: AdultGate.unlockTick,
                     builder: (_, __, ___) => ValueListenableBuilder<bool>(
                       valueListenable: AdultGate.enabled,
@@ -1745,7 +1883,8 @@ class _ShowScreenState extends State<ShowScreen> {
                           ),
                       ]),
                     ),
-                  ),
+                    );
+                  }),
                 )));
   }
 
@@ -2272,25 +2411,40 @@ class _ShowScreenState extends State<ShowScreen> {
                     (_rowItems[_rowKey(chip, r)] ?? const []).isNotEmpty);
                 final allLoaded = rows.every(
                     (r) => _rowItems.containsKey(_rowKey(chip, r)));
-                final List<Widget> parts = <Widget>[
+                // Visible rows only, built lazily by index: the
+                // old parts list constructed EVERY row widget
+                // (each with its horizontal ListView) on every
+                // rebuild, so a row landing / gate tick rebuilt
+                // 20+ rows and scroll frames stuck (video jank).
+                final List<_ShowRow> visibleRows = <_ShowRow>[
                   for (final row in rows)
-                    if (_rowItems[_rowKey(chip, row)] == null)
-                      Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            _heading(row.name),
-                            _rowSkeleton(),
-                          ])
-                    else if (_rowItems[_rowKey(chip, row)]!.isNotEmpty)
-                      Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            _heading(row.name,
-                                onTap: () => _openRowPage(row.name,
-                                    _rowItems[_rowKey(chip, row)]!)),
-                            _posterRow(_rowItems[_rowKey(chip, row)]!,
-                                'showrow:$chip:${row.name}'),
-                          ]),
+                    if (_rowItems[_rowKey(chip, row)] == null ||
+                        _rowItems[_rowKey(chip, row)]!.isNotEmpty)
+                      row,
+                ];
+                Widget rowWidget(_ShowRow row) {
+                  final List<ShowItem>? items =
+                      _rowItems[_rowKey(chip, row)];
+                  if (items == null) {
+                    return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _heading(row.name),
+                          _rowSkeleton(),
+                        ]);
+                  }
+                  return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _heading(row.name,
+                            onTap: () =>
+                                _openRowPage(row.name, items)),
+                        _posterRow(
+                            items, 'showrow:$chip:${row.name}'),
+                      ]);
+                }
+
+                final List<Widget> tail = <Widget>[
                   if (allLoaded && !anyLoaded)
                     Padding(
                       padding: const EdgeInsets.only(top: 24),
@@ -2339,8 +2493,16 @@ class _ShowScreenState extends State<ShowScreen> {
                   padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
                   sliver: SliverList.builder(
                     addAutomaticKeepAlives: false,
-                    itemCount: parts.length,
-                    itemBuilder: (_, i) => parts[i],
+                    itemCount: visibleRows.length + tail.length,
+                    // Keyed by row identity: a row that loads
+                    // empty leaves the list and must not hand its
+                    // horizontal scroll state to the next row.
+                    itemBuilder: (_, i) => i < visibleRows.length
+                        ? KeyedSubtree(
+                            key: ValueKey<String>(
+                                'showrow:$chip:${visibleRows[i].name}'),
+                            child: rowWidget(visibleRows[i]))
+                        : tail[i - visibleRows.length],
                   ),
                 );
               },
@@ -3626,6 +3788,32 @@ class _ShowDetailState extends State<ShowDetail> {
                       : (sn, ep) => _miniEpisode(sn, ep),
                   loadVariants: () =>
                       _miniVariants(first: first, firstSource: selected),
+                  // Refresh re-resolves fresh (expired signed URLs
+                  // must not replay from cache); report lists
+                  // every Where website, not only queued rows.
+                  refreshVariants: () async {
+                    _optsCache.clear();
+                    await _resolve()
+                        .timeout(const Duration(seconds: 18),
+                            onTimeout: () {});
+                    return _miniVariants(firstSource: selected);
+                  },
+                  reportSources: () => <MiniReportSource>[
+                    for (final s in sources)
+                      MiniReportSource(
+                        name: s.siteName,
+                        title: s.title,
+                        url: s.pageUrl,
+                        streamUrl:
+                            (_optsCache[_optKey(s)] ?? const <StreamOption>[])
+                                    .where((o) => o.isPlayable)
+                                    .firstOrNull
+                                    ?.url ??
+                                '',
+                        failed: false,
+                        best: identical(s, selected),
+                      ),
+                  ],
                   // Old admin Remove: hide every catalogue source
                   // page of this title for everyone (hidesSet;
                   // sourcesFor already drops hidden pageUrls).

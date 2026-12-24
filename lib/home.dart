@@ -124,7 +124,7 @@ class HomeScreen extends StatelessWidget {
           _prefetchedRows.remove(_prefetchedRows.first);
         }
         DiskImage.prefetch([
-          for (final ch in list.skip(6).take(18))
+          for (final ch in list.skip(6).take(10))
             if (ch.logo.startsWith('http')) ch.logo,
         ]);
       }

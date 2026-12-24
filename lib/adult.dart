@@ -23,7 +23,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import 'adult_fetch.dart';
-import 'show_fetch.dart' show isLandingEmbedUrl, showNorm, tmdbViaWorker;
+import 'show_fetch.dart'
+    show isLandingEmbedUrl, probeStreamUrl, showNorm, tmdbViaWorker;
 import 'jav_hub_assets.dart';
 import 'i18n.dart' show tr;
 import 'bridge.dart';
@@ -1225,18 +1226,53 @@ class _ChainImage extends StatefulWidget {
       {super.key,
       required this.candidates,
       required this.placeholder,
-      this.cacheWidth = 360});
+      this.cacheWidth = 360,
+      this.fit = BoxFit.cover});
   // (url, headers) as (direct, proxy) pairs in try order;
   // placeholder(loading: true) shows until the first frame,
   // placeholder(loading: false) when every candidate failed.
   final List<(String, Map<String, String>)> candidates;
   final Widget Function(BuildContext, bool loading) placeholder;
   final int cacheWidth;
+  final BoxFit fit;
   @override
   State<_ChainImage> createState() => _ChainImageState();
 }
 
 class _ChainImageState extends State<_ChainImage> {
+  // A failed chain used to stay placeholder forever while the
+  // card was on screen (queue drop / one timeout / 403 burst =
+  // blank card that never fills, Ruposh 2026-12-24). Retry the
+  // whole chain with backoff while mounted; the placeholder
+  // keeps shimmering so it never looks dead.
+  int _attempt = 0;
+  bool _retryArmed = false;
+  Timer? _retryTimer;
+
+  @override
+  void dispose() {
+    _retryTimer?.cancel();
+    super.dispose();
+  }
+
+  void _armRetry() {
+    if (_retryArmed || _attempt >= 4 || _hasFrame) return;
+    _retryArmed = true;
+    final Duration delay = <Duration>[
+      const Duration(seconds: 2),
+      const Duration(seconds: 5),
+      const Duration(seconds: 10),
+      const Duration(seconds: 20),
+    ][_attempt];
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _retryTimer?.cancel();
+      _retryTimer = Timer(delay, () {
+        _retryArmed = false;
+        if (mounted && !_hasFrame) setState(() => _attempt++);
+      });
+    });
+  }
+
   // Candidates actually being loaded/shown. Kept in state so a
   // rebuild that merely APPENDS a candidate (live merge filling
   // posterAlt) does not restart the chain or drop the frame
@@ -1261,6 +1297,9 @@ class _ChainImageState extends State<_ChainImage> {
       // previous item's frame.
       _active = widget.candidates;
       _hasFrame = false;
+      _attempt = 0;
+      _retryArmed = false;
+      _retryTimer?.cancel();
     } else if (!_hasFrame) {
       // Same poster, more candidates than before: adopt the
       // longer chain. RacingDiskImage dedupes in-flight
@@ -1276,6 +1315,10 @@ class _ChainImageState extends State<_ChainImage> {
   Widget build(BuildContext context) {
     if (_active.isEmpty) return widget.placeholder(context, false);
     return Image(
+      // Attempt in the key: bumping it remounts the Image state
+      // so a retry really re-runs the chain instead of reusing
+      // the errored stream.
+      key: ValueKey<int>(_attempt),
       image: ResizeImage(
         RacingDiskImage(<DiskImage>[
           for (final (String url, Map<String, String> headers) in _active)
@@ -1283,7 +1326,7 @@ class _ChainImageState extends State<_ChainImage> {
         ]),
         width: widget.cacheWidth,
       ),
-      fit: BoxFit.cover,
+      fit: widget.fit,
       width: double.infinity,
       height: double.infinity,
       // A provider swap keeps the previous frame instead of
@@ -1318,10 +1361,29 @@ class _ChainImageState extends State<_ChainImage> {
           ],
         );
       },
-      errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-          widget.placeholder(c, false),
+      errorBuilder: (BuildContext c, Object e, StackTrace? st) {
+        _armRetry();
+        return widget.placeholder(c, _attempt < 4);
+      },
     );
   }
+}
+
+/// Direct (browser UA + Referer) -> Worker proxy candidates for a
+/// single photo/poster URL. Bare CachedImage (no headers, no
+/// proxy, broken-image icon) blanked Photos/gallery/profile
+/// images on hotlink-guarded hosts.
+List<(String, Map<String, String>)> _photoCandidates(String url,
+    {String referer = ''}) {
+  if (url.isEmpty) return const <(String, Map<String, String>)>[];
+  final Map<String, String> headers = <String, String>{
+    ...imageHeadersFor(url),
+    if (referer.isNotEmpty) 'Referer': referer,
+  };
+  return <(String, Map<String, String>)>[
+    (url, headers),
+    (workerImgProxy(url), const <String, String>{}),
+  ];
 }
 
 List<(String, Map<String, String>)> _posterCandidates(JavItem item) {
@@ -1352,9 +1414,15 @@ Widget _itemPoster(JavItem item, {int cacheWidth = 360}) => _ChainImage(
       key: ValueKey<String>('poster:${item.code}:${item.url}'),
       candidates: _posterCandidates(item),
       cacheWidth: cacheWidth,
-      placeholder: (BuildContext c, bool loading) => _posterPlaceholder(
-          c, item.siteName.isNotEmpty ? item.siteName : item.code,
-          loading: loading),
+      // Poster source name admin-only: placeholder label is the
+      // code for normal users, site name only for verified admin.
+      placeholder: (BuildContext c, bool loading) =>
+          ValueListenableBuilder<bool>(
+        valueListenable: adminVerified,
+        builder: (_, bool admin, __) => _posterPlaceholder(
+            c, admin && item.siteName.isNotEmpty ? item.siteName : item.code,
+            loading: loading),
+      ),
     );
 
 /// Letter placeholder for a star with no real photo — never a
@@ -1530,7 +1598,7 @@ void _prefetchGridPosters(List<JavItem> items, int from) {
   if (from % 4 != 0) return;
   final List<(String, Map<String, String>)> entries =
       <(String, Map<String, String>)>[];
-  for (int i = from + 8; i < items.length && entries.length < 16; i++) {
+  for (int i = from + 8; i < items.length && entries.length < 8; i++) {
     final JavItem it = items[i];
     if (!isRealPosterUrl(it.poster)) continue;
     if (_gridPrefetched.add(it.poster)) {
@@ -1898,6 +1966,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     _search.text = _query;
     _liveBusy = _query.isNotEmpty;
     _hubScroll.addListener(_onHubScroll);
+    _VerifyState.load();
     javSaved.load();
     fetchStars().then((List<StarItem> r) {
       if (mounted) {
@@ -2616,32 +2685,53 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                 ),
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-              child: InkWell(
-                onTap: () async {
-                  if (!AdultGate.open) return;
-                  if (_verifyChecked) {
-                    setState(() => _verifyChecked = false);
-                  } else {
-                    setState(() => _verifyChecked = true);
-                    await browse('https://supjav.com/');
-                  }
-                },
-                child: Row(children: <Widget>[
-                  Checkbox(
-                    value: _verifyChecked,
-                    onChanged: (bool? v) async {
-                      if (!AdultGate.open) return;
-                      setState(() => _verifyChecked = v ?? false);
-                      if (v == true) await browse('https://supjav.com/');
-                    },
+            // SupJav Verify row ONLY when SupJav truly answered
+            // blocked and is not already verified, and never
+            // duplicated beside its Verify chip. It used to render
+            // unconditionally forever (sthayi chip, video 22:36),
+            // never rechecked after the browser, so it could
+            // never disappear. After Verify: recheck; reachable
+            // clears it everywhere (persisted) + live refresh.
+            ValueListenableBuilder<int>(
+              valueListenable: _VerifyState.rev,
+              builder: (BuildContext c, int rev, Widget? w) {
+                final bool show = _VerifyState.blocked
+                        .containsKey('supjav') &&
+                    !_VerifyState.isOk('supjav') &&
+                    !_verify.any((AdultSite s) => s.id == 'supjav');
+                if (!show) return const SizedBox.shrink();
+                Future<void> verifySupJav() async {
+                  if (!AdultGate.open || _verifyChecked) return;
+                  setState(() => _verifyChecked = true);
+                  _VerifyState.opened.add('supjav');
+                  await browse('https://supjav.com/');
+                  if (!mounted) return;
+                  final AdultSite site = javSites.firstWhere(
+                      (AdultSite s) => s.id == 'supjav');
+                  final bool ok =
+                      await _VerifyState.recheck(site, '');
+                  if (!mounted) return;
+                  setState(() => _verifyChecked = false);
+                  if (ok) _runBrowseLive(refresh: true);
+                }
+
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                  child: InkWell(
+                    onTap: verifySupJav,
+                    child: Row(children: <Widget>[
+                      Checkbox(
+                        value: _verifyChecked,
+                        onChanged: (bool? v) => verifySupJav(),
+                      ),
+                      Expanded(child: Text(
+                          tr('Please complete the human verification to get started') +
+                              ' — ' +
+                              tr('Verify · SupJav'))),
+                    ]),
                   ),
-                  Expanded(child: Text(
-                    tr('Please complete the human verification to get started') +
-                        ' — ' + tr('Verify · SupJav'))),
-                ]),
-              ),
+                );
+              },
             ),
           ],
           if (actressHit.isNotEmpty)
@@ -2670,7 +2760,11 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             }
           }),
             ])),
-          if (!cat.loaded && cat.error.isEmpty)
+          // Catalogue still parsing: Studios/Actresses/Shorts do
+          // not need it, so the whole hub must not sit behind one
+          // big spinner (video: banner+AI+Verify, then spinner,
+          // rows nowhere). Only the videos grid waits, below.
+          if (_query.isNotEmpty && !cat.loaded && items.isEmpty)
             const SliverFillRemaining(
                 hasScrollBody: false,
                 child: Center(child: CircularProgressIndicator()))
@@ -2708,9 +2802,17 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               KeyedSubtree(
                   key: _browseKey, child: _categoryChips(context)),
             ])),
-            _gridSliver(context, _shownItems(items),
-                wide: true, prefiltered: true),
-            _hubFooter(),
+            if (!cat.loaded && items.isEmpty)
+              const SliverToBoxAdapter(
+                  child: Padding(
+                      padding: EdgeInsets.symmetric(vertical: 36),
+                      child: Center(
+                          child: CircularProgressIndicator())))
+            else ...<Widget>[
+              _gridSliver(context, _shownItems(items),
+                  wide: true, prefiltered: true),
+              _hubFooter(),
+            ],
           ],
         ],
         ),
@@ -2872,9 +2974,13 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     final List<String> tiles =
         JavCatalogue.instance.javStudios.take(24).toList();
     if (tiles.isEmpty) {
-      return const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 14),
-          child: Text('…'));
+      return const SizedBox(
+          height: 92,
+          child: Center(
+              child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2.4))));
     }
     // Old JAV hub marquee: single row, right-to-left, 24px/s
     // (data-d=1, data-v=24), looping with duplicated tiles.
@@ -2910,12 +3016,18 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // when the feed failed; an honest loading label instead.
     final List<List<String>> tiles = <List<String>>[
       for (final StarItem st in _hubStars)
-        <String>[st.name, st.photo.isEmpty ? st.photoFallback : st.photo],
+        <String>[st.name, st.photo, st.photoFallback],
     ];
     if (tiles.isEmpty) {
-      return const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 14),
-          child: Text('Actresses loading…'));
+      // Same height as the loaded row: no layout jump when the
+      // stars feed lands.
+      return const SizedBox(
+          height: 104,
+          child: Padding(
+              padding: EdgeInsets.symmetric(horizontal: 14),
+              child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('Actresses loading…'))));
     }
     return SizedBox(
       height: 104,
@@ -2925,7 +3037,6 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         itemCount: tiles.length,
         itemBuilder: (BuildContext c, int i) {
           final String name = tiles[i][0];
-          final String photo = tiles[i][1];
           final StarItem star = _hubStars[i];
           return Padding(
             padding: const EdgeInsets.only(right: 12),
@@ -2941,18 +3052,21 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                       border: Border.all(
                           color: const Color(0xFFFF2FB3), width: 2),
                     ),
-                    child: CircleAvatar(
-                    radius: 32,
-                    backgroundImage:
-                        photo.isEmpty
-                            ? null
-                            : ResizeImage(DiskImage(photo), width: 192),
-                    onBackgroundImageError: (Object e, StackTrace? s) {},
-                    child: photo.isEmpty
-                        ? Text(name.isEmpty ? '?' : name[0].toUpperCase(),
-                            style: const TextStyle(
-                                fontSize: 24, fontWeight: FontWeight.w900))
-                        : null,
+                    // Real DP chain over the letter disc:
+                    // _starPhoto = photo -> fallback (each direct
+                    // Referer+UA -> proxy) + TMDB when seed empty,
+                    // with _ChainImage retry; bare CircleAvatar
+                    // showed a sada/white circle while loading or
+                    // on a hotlink 403. Key forces a fresh state
+                    // when the row element is reused for another
+                    // actress (no stale photo/TMDB lookup).
+                    child: ClipOval(
+                      key: ValueKey<String>('hubact:$name'),
+                      child: SizedBox(
+                        width: 64,
+                        height: 64,
+                        child: _starPhoto(star),
+                      ),
                     ),
                   ),
                   const SizedBox(height: 4),
@@ -3872,18 +3986,34 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
                                         children: <Widget>[
                                           _itemPoster(it, cacheWidth: 320),
                                           _durationBadge(it.durationSec),
+                                          // Poster source name is
+                                          // admin-only everywhere.
                                           Positioned(
                                             left: 6,
                                             bottom: 5,
-                                            child: Text(it.siteName,
-                                                style: const TextStyle(
-                                                    color: Colors.white,
-                                                    fontSize: 10,
-                                                    fontWeight:
-                                                        FontWeight.w700,
-                                                    shadows: <Shadow>[
-                                                      Shadow(blurRadius: 4)
-                                                    ])),
+                                            child:
+                                                ValueListenableBuilder<bool>(
+                                              valueListenable: adminVerified,
+                                              builder: (_, bool admin, __) =>
+                                                  admin
+                                                      ? Text(it.siteName,
+                                                          style:
+                                                              const TextStyle(
+                                                                  color: Colors
+                                                                      .white,
+                                                                  fontSize: 10,
+                                                                  fontWeight:
+                                                                      FontWeight
+                                                                          .w700,
+                                                                  shadows: <
+                                                                      Shadow>[
+                                                                    Shadow(
+                                                                        blurRadius:
+                                                                            4)
+                                                                  ]))
+                                                      : const SizedBox
+                                                          .shrink(),
+                                            ),
                                           ),
                                         ],
                                       ),
@@ -4956,11 +5086,12 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                               if (card.thumb.isEmpty)
                                 _letterPlaceholder(c, card.title)
                               else
-                                CachedImage(card.thumb,
-                                    fit: BoxFit.cover,
+                                _ChainImage(
+                                    candidates:
+                                        _photoCandidates(card.thumb),
                                     cacheWidth: 320,
-                                    errorBuilder: (BuildContext cc, Object e,
-                                            StackTrace? st) =>
+                                    placeholder: (BuildContext cc,
+                                            bool loading) =>
                                         _letterPlaceholder(cc, card.title)),
                               Positioned(
                                 left: 8,
@@ -5014,16 +5145,29 @@ class _StarGalleryCard extends StatelessWidget {
           fit: StackFit.expand,
           children: <Widget>[
             if (g.cover.isNotEmpty)
-              CachedImage(g.cover,
-                  fit: BoxFit.cover,
+              // Chain direct (site Referer+UA) -> Worker proxy,
+              // then the preloaded second photo + its proxy:
+              // single direct load blanked every cover on
+              // hotlink-gated photo hosts (26 galleries, all
+              // blank image-icon cards in the video).
+              _ChainImage(
+                  key: ValueKey<String>('gal:${g.url}'),
+                  candidates: <(String, Map<String, String>)>[
+                    ..._photoCandidates(g.cover,
+                        referer: g.base.isEmpty ? '' : '${g.base}/'),
+                    if (g.preloaded.length > 1) ...<
+                        (String, Map<String, String>)>[
+                      (
+                        g.preloaded[1],
+                        imageHeadersFor(g.preloaded[1])
+                      ),
+                      (workerImgProxy(g.preloaded[1]),
+                          const <String, String>{}),
+                    ],
+                  ],
                   cacheWidth: 360,
-                  headers: g.base.isEmpty
-                      ? null
-                      : <String, String>{'Referer': '${g.base}/'},
-                  errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-                      const Center(
-                          child: Icon(Icons.photo_library_outlined,
-                              size: 36)))
+                  placeholder: (BuildContext c, bool loading) =>
+                      _posterPlaceholder(c, '', loading: loading))
             else
               const Center(child: Icon(Icons.photo_library_outlined, size: 36)),
             Positioned(
@@ -5131,12 +5275,15 @@ class _GalleryScreen extends StatelessWidget {
                           title: title,
                           galleryUrl: url,
                           source: source))),
-              child: CachedImage(photos[i],
-                  fit: BoxFit.cover,
+              // Same chain as the cover: direct -> proxy, real
+              // placeholder while loading (78-photo grid was
+              // mostly blank icons trickling in the video).
+              child: _ChainImage(
+                  key: ValueKey<String>('gpic:${photos[i]}'),
+                  candidates: _photoCandidates(photos[i]),
                   cacheWidth: 360,
-                  errorBuilder: (BuildContext cc, Object e,
-                          StackTrace? st) =>
-                      const Icon(Icons.broken_image)),
+                  placeholder: (BuildContext cc, bool loading) =>
+                      _posterPlaceholder(cc, '', loading: loading)),
             ),
           ),
         ));
@@ -5239,12 +5386,11 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
             Container(
                 color: Theme.of(c).colorScheme.surfaceContainerHighest),
             if (thumb.startsWith('http'))
-              CachedImage(thumb,
-                  fit: BoxFit.cover,
+              _ChainImage(
+                  candidates: _photoCandidates(thumb),
                   cacheWidth: 420,
-                  errorBuilder: (BuildContext cc, Object e,
-                          StackTrace? st) =>
-                      const Center(child: Icon(Icons.broken_image)))
+                  placeholder: (BuildContext cc, bool loading) =>
+                      _posterPlaceholder(cc, '', loading: loading))
             else
               const Center(child: Icon(Icons.photo_library, size: 40)),
             Positioned(
@@ -5512,12 +5658,10 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
                       borderRadius: BorderRadius.circular(10),
                       child: poster.isEmpty
                           ? const Center(child: Icon(Icons.movie))
-                          : CachedImage(poster,
-                              fit: BoxFit.cover,
-                              width: double.infinity,
+                          : _ChainImage(
+                              candidates: _photoCandidates(poster),
                               cacheWidth: 360,
-                              errorBuilder: (BuildContext cc, Object e,
-                                      StackTrace? st) =>
+                              placeholder: (BuildContext cc, bool loading) =>
                                   const Center(child: Icon(Icons.movie))),
                     ),
                     Positioned(
@@ -5741,7 +5885,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
         .toList());
     gateLoad(() => _afterRoute(() {
       _resolveAll();
-      if (widget.item.code.isNotEmpty) _liveMerge();
+      // JAV merges by code; adult/western has no code, so it never
+      // merged and sat on 1 source. Title merge below fixes that.
+      if (widget.item.code.isNotEmpty || _kind == 'adult') _liveMerge();
     }));
   }
 
@@ -5832,15 +5978,61 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             onSite: (LiveSiteResult r) => fold(
                 r.items, r.verify ? <AdultSite>[r.site] : <AdultSite>[]));
       } else if (kind == 'adult') {
-        final List<JavItem> items = await westernSearch(widget.item.code,
-            enabled: AdultGate.enabledSiteIds);
-        fold(
-            items
-                .where((JavItem it) =>
-                    normalizeCode(it.code) ==
-                    normalizeCode(widget.item.code))
-                .toList(),
-            <AdultSite>[]);
+        // Live web is the main source for adult: every enabled
+        // western site searched separately by title, exact-ish
+        // title + duration match only (a wrong video is worse
+        // than one source), own site excluded (already resolving),
+        // max 2 rows per site so Where stays readable. Catalogue
+        // rows already on the card stay as the fast first paint.
+        String flat(String v) =>
+            v.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
+        final List<String> want = flat(widget.item.title)
+            .split(' ')
+            .where((String w) => w.length >= 3)
+            .toSet()
+            .toList();
+        if (want.isEmpty) return;
+        final String query = want.take(6).join(' ');
+        final Map<String, int> perSite = <String, int>{};
+        bool titleMatch(JavItem it) {
+          if (canonicalSiteId(it.site) ==
+              canonicalSiteId(widget.item.site)) {
+            // xMovies exception: a live card carries only the title
+            // page, the catalogue row for the SAME slug carries the
+            // proven embed servers (dood/mixdrop/streamtape). Fold
+            // that exact-slug row only; every other own-site row is
+            // still a duplicate of the card already resolving.
+            String slugOf(String u) =>
+                (Uri.tryParse(u)?.pathSegments ?? const <String>[])
+                    .where((String e) => e.isNotEmpty)
+                    .join('/');
+            return it.site == 'xmovies' &&
+                slugOf(it.url).isNotEmpty &&
+                slugOf(it.url) == slugOf(widget.item.url) &&
+                (perSite[it.site] = (perSite[it.site] ?? 0) + 1) <= 2;
+          }
+          // Whole-word match: substring let 'love' hit 'glove'
+          // and seat a wrong video as a source.
+          final Set<String> hay = flat(it.title).split(' ').toSet();
+          final int hit = want.where(hay.contains).length;
+          if (hit * 10 < want.length * 7) return false;
+          final int a = widget.item.durationSec;
+          final int b = it.durationSec;
+          if (a > 0 && b > 0 && (a - b).abs() > 180 && (a - b).abs() * 5 > a) {
+            return false;
+          }
+          return (perSite[it.site] = (perSite[it.site] ?? 0) + 1) <= 2;
+        }
+
+        await westernSearch(query,
+            enabled: AdultGate.enabledSiteIds,
+            onItems: (List<JavItem> items) =>
+                fold(items.where(titleMatch).toList(), <AdultSite>[]),
+            onVerify: (AdultSite site) {
+              if (!mounted || !AdultGate.open) return;
+              if (_verify.any((AdultSite x) => x.id == site.id)) return;
+              setState(() => _verify = <AdultSite>[..._verify, site]);
+            });
       }
     } finally {
       _liveMerging = false;
@@ -6071,7 +6263,12 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     // resolve stays a yellow detail row, never a mini variant.
     String urlOf(AdultServer s) => s.streamUrl.isNotEmpty
         ? s.streamUrl
-        : (s.embedUrl.isNotEmpty && !isLandingEmbedUrl(s.embedUrl)
+        : (s.embedUrl.isNotEmpty &&
+                !isLandingEmbedUrl(s.embedUrl) &&
+                // JavGuru searcho player shell is landing HTML
+                // isLandingEmbedUrl does not know: seating it
+                // queued a web page as a "stream".
+                !s.embedUrl.contains('/searcho/')
             ? s.embedUrl
             : '');
     return <MiniVariant>[
@@ -6168,7 +6365,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       // _toVariants then dropped every landing embed = empty
       // queue, poster only (MLMM-066 JavMost/nJAV/GIGA).
       if (!usable() &&
-          widget.item.code.isNotEmpty &&
+          (widget.item.code.isNotEmpty || _kind == 'adult') &&
           watch.elapsed < const Duration(seconds: 25)) {
         // One live-merge + re-resolve retry instead of dumping
         // the user into the source website.
@@ -6809,6 +7006,7 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
     final int gen = ++_searchGen;
     setState(() {
       _busy = true;
+      _moreBusy = false;
       _searched = false;
       _page = 1;
       _moreEnd = false;
@@ -7891,9 +8089,13 @@ Future<String> _starTmdbPic(StarItem st) async {
       'query': st.name,
     }).timeout(const Duration(seconds: 6),
         onTimeout: () => null);
-    final List<dynamic> results =
-        (data is Map ? data['results'] as List<dynamic>? : null) ??
-            <dynamic>[];
+    // Negative-cache poison: a timeout / Worker error used to
+    // cache '' in prefs forever, so that actress stayed a
+    // letter/white circle on every future visit. Only a real
+    // TMDB answer (Map with a results list) may be cached,
+    // including a real empty result.
+    if (data is! Map || data['results'] is! List) return '';
+    final List<dynamic> results = data['results'] as List<dynamic>;
     for (final dynamic r in results) {
       if (r is Map &&
           '${r['profile_path'] ?? ''}'.isNotEmpty &&
@@ -7909,7 +8111,7 @@ Future<String> _starTmdbPic(StarItem st) async {
 }
 
 class _StarPhoto extends StatefulWidget {
-  const _StarPhoto(this.st);
+  const _StarPhoto(this.st, {super.key});
   final StarItem st;
   @override
   State<_StarPhoto> createState() => _StarPhotoState();
@@ -7918,16 +8120,43 @@ class _StarPhoto extends StatefulWidget {
 class _StarPhotoState extends State<_StarPhoto> {
   String _tmdb = '';
 
+  void _queueTmdb() {
+    final StarItem st = widget.st;
+    // TMDB is the last candidate, so look it up whenever the
+    // seed chain has a single point of failure (no photo, or
+    // photo with no fallback): a dead seed photo used to end
+    // at the letter circle even though TMDB had her DP.
+    if (st.id.isEmpty ||
+        (st.photo.isNotEmpty && st.photoFallback.isNotEmpty)) {
+      return;
+    }
+    _starImgQueue.add(() async {
+      final String u = await _starTmdbPic(st);
+      if (mounted && u.isNotEmpty && widget.st.id == st.id) {
+        setState(() => _tmdb = u);
+      }
+    });
+    _starImgPump();
+  }
+
   @override
   void initState() {
     super.initState();
-    final StarItem st = widget.st;
-    if (st.photo.isEmpty && st.id.isNotEmpty) {
-      _starImgQueue.add(() async {
-        final String u = await _starTmdbPic(st);
-        if (mounted && u.isNotEmpty) setState(() => _tmdb = u);
-      });
-      _starImgPump();
+    _queueTmdb();
+  }
+
+  @override
+  void didUpdateWidget(_StarPhoto old) {
+    super.didUpdateWidget(old);
+    // Stars grid has no per-item key: element reuse handed the
+    // next actress the previous one's _tmdb (wrong photo) and
+    // never queued her own lookup (white/letter circle).
+    if (old.st.id != widget.st.id ||
+        old.st.name != widget.st.name ||
+        old.st.photo != widget.st.photo ||
+        old.st.photoFallback != widget.st.photoFallback) {
+      _tmdb = '';
+      _queueTmdb();
     }
   }
 
@@ -7950,8 +8179,8 @@ class _StarPhotoState extends State<_StarPhoto> {
     }
 
     add(st.photo);
-    if (st.photo.isEmpty) add(_tmdb);
     add(st.photoFallback);
+    add(_tmdb);
     return _ChainImage(
       key: ValueKey<String>('star:${st.id}:${st.photo}:${st.photoFallback}'),
       candidates: cands,
@@ -7962,7 +8191,9 @@ class _StarPhotoState extends State<_StarPhoto> {
   }
 }
 
-Widget _starPhoto(StarItem st) => _StarPhoto(st);
+Widget _starPhoto(StarItem st) => _StarPhoto(st,
+    key: ValueKey<String>(
+        'starphoto:${st.id}:${st.name}:${st.photo}:${st.photoFallback}'));
 
 /// Old SO_SVG / SO_NAME / SO_ORDER / SO_ALIAS (build-91 index),
 /// verbatim: 58 real brand icons, not generic camera/@/music.
@@ -8201,9 +8432,16 @@ String _soUrl(String key, String handle) {
 
 class ActressProfileScreen extends StatefulWidget {
   const ActressProfileScreen(
-      {super.key, required this.name, this.star, this.javTheme = false});
+      {super.key,
+      required this.name,
+      this.star,
+      this.javTheme = false,
+      this.photo = ''});
   final String name;
   final StarItem? star;
+  // Known real photo from the caller (Shorts profile/reel avatar):
+  // header candidate before letter fallback, never dropped.
+  final String photo;
   // Opened from a JAV context (hub actress, JAV Actresses page,
   // Shorts Visit profile): dark purple/pink JAV theme, never the
   // generic Stars theme (Ruposh 2026-12-24).
@@ -8811,19 +9049,76 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                               )
                             : null,
                         child: ClipOval(
-                          child: st != null
-                              ? _starPhoto(st)
-                              : photos.isEmpty
-                                  ? const Center(
-                                      child: Icon(Icons.person, size: 44))
-                                  : CachedImage(photos.first,
-                                      fit: BoxFit.cover,
-                                      cacheWidth: 300,
-                                      errorBuilder: (BuildContext c,
-                                              Object e, StackTrace? s) =>
-                                          const Center(
-                                              child: Icon(Icons.person,
-                                                  size: 44))),
+                          // Caller photo first, then star DP/fallback
+                          // (via _starPhoto when no caller photo),
+                          // then gallery seed: chain direct->proxy
+                          // over the letter, never a bare letter
+                          // disc while a real photo is known.
+                          child: widget.photo.isNotEmpty
+                              ? _ChainImage(
+                                  key: ValueKey<String>(
+                                      'prof:${widget.name}'),
+                                  candidates: <
+                                      (String, Map<String, String>)>[
+                                    (
+                                      widget.photo,
+                                      imageHeadersFor(widget.photo)
+                                    ),
+                                    (
+                                      workerImgProxy(widget.photo),
+                                      const <String, String>{}
+                                    ),
+                                    // Star DP + its fallback too:
+                                    // caller photo dead must not
+                                    // end at the letter while a
+                                    // known fallback exists.
+                                    for (final String u in <String>[
+                                      if (st != null) st.photo,
+                                      if (st != null) st.photoFallback,
+                                    ])
+                                      if (u.isNotEmpty &&
+                                          u != widget.photo) ...<
+                                          (String,
+                                              Map<String, String>)>[
+                                        (u, imageHeadersFor(u)),
+                                        (
+                                          workerImgProxy(u),
+                                          const <String, String>{}
+                                        ),
+                                      ],
+                                  ],
+                                  cacheWidth: 300,
+                                  placeholder: (BuildContext c,
+                                          bool loading) =>
+                                      _letterPlaceholder(
+                                          c, widget.name),
+                                )
+                              : st != null
+                                  ? _starPhoto(st)
+                                  : photos.isEmpty
+                                      ? _letterPlaceholder(
+                                          context, widget.name)
+                                      : _ChainImage(
+                                          candidates: <
+                                              (String,
+                                                  Map<String, String>)>[
+                                            (
+                                              photos.first,
+                                              imageHeadersFor(
+                                                  photos.first)
+                                            ),
+                                            (
+                                              workerImgProxy(
+                                                  photos.first),
+                                              const <String, String>{}
+                                            ),
+                                          ],
+                                          cacheWidth: 300,
+                                          placeholder: (BuildContext c,
+                                                  bool loading) =>
+                                              _letterPlaceholder(
+                                                  c, widget.name),
+                                        ),
                         ),
                       ),
                       const SizedBox(width: 12),
@@ -9078,6 +9373,8 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                       itemCount: _vids.length,
                       itemBuilder: (BuildContext c, int i) =>
                           RepaintBoundary(
+                              key: ValueKey<String>(
+                                  '${_vids[i].code}|${_vids[i].url}'),
                               child: JavCard(item: _vids[i], wide: true)),
                     ),
                   )
@@ -9102,6 +9399,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                       itemCount: gals.length,
                       itemBuilder: (BuildContext c, int i) =>
                           RepaintBoundary(
+                              key: ValueKey<String>(gals[i].url),
                               child: _StarGalleryCard(
                                   gallery: gals[i],
                                   onTap: () => _openGallery(gals[i]))),
@@ -9638,13 +9936,17 @@ class _PhotoViewerState extends State<_PhotoViewer>
                             image: enhanced,
                             fit: BoxFit.contain,
                           )
-                        : CachedImage(photos[i],
-                            fit: BoxFit.contain,
+                        : _ChainImage(
+                            candidates: _photoCandidates(photos[i]),
                             cacheWidth: 1600,
-                            errorBuilder: (BuildContext c, Object e,
-                                    StackTrace? s) =>
-                                const Icon(Icons.broken_image,
-                                    color: Colors.white)),
+                            fit: BoxFit.contain,
+                            placeholder: (BuildContext c, bool loading) =>
+                                loading
+                                    ? const Center(
+                                        child: CircularProgressIndicator(
+                                            color: Colors.white))
+                                    : const Icon(Icons.broken_image,
+                                        color: Colors.white)),
                   ),
                   ),
                 );
@@ -9818,22 +10120,22 @@ Widget _shortAvatar(String url, String name, double radius,
         // letter even though the Javtiful avatar was fine.
         if (url.isNotEmpty || fallback.isNotEmpty)
           ClipOval(
-            child: CachedImage(url.isNotEmpty ? url : fallback,
-                width: radius * 2,
-                height: radius * 2,
-                fit: BoxFit.cover,
+            child: SizedBox(
+              width: radius * 2,
+              height: radius * 2,
+              // Direct (Referer+UA) -> proxy for BOTH urls, retry
+              // included; bare CachedImage 403'd on hotlink hosts
+              // and left the letter disc. Letter stays under.
+              child: _ChainImage(
+                candidates: <(String, Map<String, String>)>[
+                  ..._photoCandidates(url),
+                  if (fallback != url) ..._photoCandidates(fallback),
+                ],
                 cacheWidth: (radius * 4).round(),
-                errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
-                    (fallback.isNotEmpty && fallback != url)
-                        ? CachedImage(fallback,
-                            width: radius * 2,
-                            height: radius * 2,
-                            fit: BoxFit.cover,
-                            cacheWidth: (radius * 4).round(),
-                            errorBuilder:
-                                (BuildContext c2, Object e2, StackTrace? s2) =>
-                                    const SizedBox.shrink())
-                        : const SizedBox.shrink()),
+                placeholder: (BuildContext c, bool loading) =>
+                    const SizedBox.shrink(),
+              ),
+            ),
           ),
       ]),
     );
@@ -9872,7 +10174,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
       PageController(initialPage: widget.startIndex);
   bool _busy = true;
   int _page = 0;
-  bool _autoplay = false; // until pref read; default ON (see initState)
+  bool _autoplay = true; // default ON from frame 1; pref read below only turns it OFF (was false until pref: play-icon flash, video 22:36)
   Timer? _settle; // legacy hook; inline view mounts on rebuild
   bool _launching = false;
   bool _growingShorts = false;
@@ -9999,7 +10301,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     // instead of buffering (Ruposh 2026-12-24). shortMedia is
     // known from the API, no resolve wait.
     preloadReels(<String>[
-      for (final int j in <int>[i + 1, i + 2, i + 3])
+      for (final int j in <int>[i, i + 1, i + 2, i + 3])
         if (j >= 0 && j < _items.length && _items[j].shortMedia.isNotEmpty)
           _items[j].shortMedia,
     ], referer: 'https://javtiful.com/shorts');
@@ -10525,8 +10827,17 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
           _prefetch(i);
           for (final int j in <int>[i + 1, i + 2, i + 3]) {
             if (j < _items.length && _items[j].poster.isNotEmpty) {
+              // Same Referer the reel overlay loads with:
+              // headerless precache 403'd on javtiful and warmed
+              // nothing (disk file is URL-keyed, so a success
+              // here is an overlay disk hit).
               precacheImage(
-                      ResizeImage(DiskImage(_items[j].poster), width: 720),
+                      ResizeImage(
+                          DiskImage(_items[j].poster,
+                              headers: const <String, String>{
+                                'Referer': 'https://javtiful.com/shorts'
+                              }),
+                          width: 720),
                       context)
                   .catchError((Object _) {});
             }
@@ -10604,6 +10915,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                                 url: srv.streamUrl,
                                 referer: srv.pageUrl,
                                 cacheMedia: true,
+                                posterUrl: item.poster,
                                 onDoubleTapLike: () => _likeOn(item)),
                           const Positioned(
                             left: 0,
@@ -11165,13 +11477,23 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
                   const SizedBox(height: 12),
                   // Real API total when given; else the honest
                   // loaded count — never a fake growing "N+".
-                  Text(
-                      (_busy && _total == 0 && _items.isEmpty)
-                          ? '…'
-                          : _compactViews(
-                              _total > _items.length ? _total : _items.length),
-                      style: const TextStyle(
-                          fontSize: 21, fontWeight: FontWeight.w900)),
+                  if (_busy && _total == 0 && _items.isEmpty)
+                    const SizedBox(
+                        height: 25,
+                        child: Center(
+                            child: SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2.4,
+                                    color: Colors.white))))
+                  else
+                    Text(
+                        _compactViews(_total > _items.length
+                            ? _total
+                            : _items.length),
+                        style: const TextStyle(
+                            fontSize: 21, fontWeight: FontWeight.w900)),
                   const Text('SHORTS',
                       style: TextStyle(
                           color: Color(0xFF9A9A9A),
@@ -11192,7 +11514,15 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
                         context,
                         MaterialPageRoute<void>(
                             builder: (_) => ActressProfileScreen(
-                                name: widget.name, javTheme: true))),
+                                name: widget.name,
+                                javTheme: true,
+                                // The photo this profile already
+                                // shows: dropping it made the star
+                                // profile open on a letter disc
+                                // ("O" for Ono Yuuko, video 22:36).
+                                photo: _apiPhoto.isNotEmpty
+                                    ? _apiPhoto
+                                    : widget.photo))),
                     child: const Text('Visit profile ›',
                         style: TextStyle(
                             fontSize: 16, fontWeight: FontWeight.w800)),
@@ -13188,8 +13518,15 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                           childAspectRatio: 1.18,
                         ),
                         itemCount: _pordaxItems.length,
-                        itemBuilder: (BuildContext context, int i) =>
-                            PordaxCard(post: _pordaxItems[i]),
+                        itemBuilder: (BuildContext context, int i) {
+                          if (i > _pordaxItems.length - 6 &&
+                              !_pordaxBusy &&
+                              !_pordaxMoreEnd) {
+                            WidgetsBinding.instance
+                                .addPostFrameCallback((_) => _morePordax());
+                          }
+                          return PordaxCard(post: _pordaxItems[i]);
+                        },
                       ))
                 : _items.isEmpty && !_busy
                 ? Center(
@@ -13223,13 +13560,14 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                   )
                 : _grid(context, _items),
           ),
-          if (widget.title == 'Hentai' && _pordaxFilter.isNotEmpty)
-            if (_pordaxItems.isNotEmpty && !_pordaxMoreEnd)
-              TextButton(
-                  onPressed: _pordaxBusy ? null : _morePordax,
-                  child: Text(_pordaxBusy ? 'Loading…' : 'Load more'))
-            else
-              const SizedBox.shrink()
+          if (widget.title == 'Hentai' &&
+              _pordaxFilter.isNotEmpty &&
+              _pordaxBusy &&
+              _pordaxItems.isNotEmpty)
+            const Padding(
+              padding: EdgeInsets.all(12),
+              child: Center(child: CircularProgressIndicator()),
+            )
           else if (_items.isNotEmpty && !_moreEnd && !_busy)
             TextButton(
                 onPressed: _moreBusy ? null : _more,
@@ -13309,14 +13647,12 @@ class _IndianPlatformsState extends State<IndianPlatformsScreen>
                     borderRadius: BorderRadius.circular(18),
                     child: logo.isEmpty
                         ? _posterPlaceholder(context, p.name)
-                        : CachedImage(logo,
-                            fit: BoxFit.cover,
-                            width: double.infinity,
-                            height: double.infinity,
+                        : _ChainImage(
+                            candidates: _photoCandidates(logo),
                             cacheWidth: 240,
-                            errorBuilder: (BuildContext c, Object e,
-                                    StackTrace? s) =>
-                                _posterPlaceholder(c, p.name)),
+                            placeholder: (BuildContext c, bool loading) =>
+                                _posterPlaceholder(c, p.name,
+                                    loading: loading)),
                   ),
                 ),
                 const SizedBox(height: 4),
@@ -13365,13 +13701,12 @@ class PordaxCard extends StatelessWidget {
               borderRadius: BorderRadius.circular(12),
               child: post.image.isEmpty
                   ? _posterPlaceholder(context, post.title)
-                  : CachedImage(post.image,
-                      fit: BoxFit.cover,
-                      width: double.infinity,
+                  : _ChainImage(
+                      candidates: _photoCandidates(post.image),
                       cacheWidth: 480,
-                      errorBuilder: (BuildContext c, Object e,
-                              StackTrace? s) =>
-                          _posterPlaceholder(c, post.title)),
+                      placeholder: (BuildContext c, bool loading) =>
+                          _posterPlaceholder(c, post.title,
+                              loading: loading)),
             ),
           ),
           const SizedBox(height: 4),
@@ -13412,6 +13747,7 @@ class PordaxTitlesScreen extends StatefulWidget {
 
 class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
   final TextEditingController _box = TextEditingController();
+  final ScrollController _scroll = ScrollController();
   List<PordaxPost> _items = <PordaxPost>[];
   bool _busy = true;
   bool _moreBusy = false;
@@ -13423,6 +13759,15 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
   @override
   void initState() {
     super.initState();
+    // Infinite scroll (Load more button was the complaint): next
+    // page loads as the grid nears its end, no tap needed.
+    _scroll.addListener(() {
+      if (_scroll.hasClients &&
+          _scroll.position.pixels >
+              _scroll.position.maxScrollExtent - 600) {
+        _more();
+      }
+    });
     gateLoad(() => _load());
   }
 
@@ -13474,7 +13819,31 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
                   widget.platform ||
               e.title.toLowerCase().contains(want))
           .toList();
-      if (mine.isNotEmpty) r = mine;
+      // Same title/episode from another provider is a backup
+      // source, not another platform's junk: dropping it left
+      // Lady Conductor on one dead host. Keep exact-episode
+      // matches behind this platform's own rows, labelled by
+      // their provider in the card sub-line.
+      String core(String t) => t
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
+          // Episode markers differ per provider (E6 vs Episode 6
+          // vs S01E06): unstripped, the same episode's backup
+          // never core-matched and was dropped.
+          .replaceAll(
+              RegExp(r'\b(s\d{1,2} ?e\d{1,3}|episode \d{1,3}|ep ?\d{1,3}|e\d{1,3})\b'),
+              ' ')
+          .replaceAll(
+              RegExp(r'\b(202\d|hindi|xxx|web|series|originals|ullu|chill)\b'),
+              ' ')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      final Set<String> cores = mine.map((PordaxPost e) => core(e.title)).toSet();
+      final List<PordaxPost> backups = r
+          .where((PordaxPost e) =>
+              !mine.contains(e) && cores.contains(core(e.title)))
+          .toList();
+      if (mine.isNotEmpty) r = <PordaxPost>[...mine, ...backups];
     }
     setState(() {
       _items = r;
@@ -13492,7 +13861,14 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
         platform: widget.platform,
         filter: widget.filter,
         page: _page + 1);
-    if (!mounted || gen != _gen) return;
+    // Search/load bumped the gen mid-page: _moreBusy must still
+    // clear, or infinite scroll + the footer spinner died for
+    // the rest of the screen's life.
+    if (!mounted) return;
+    if (gen != _gen) {
+      setState(() => _moreBusy = false);
+      return;
+    }
     final Set<String> seen =
         _items.map((PordaxPost p) => '${p.provider}|${p.link}').toSet();
     final List<PordaxPost> fresh = r
@@ -13509,6 +13885,7 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
   @override
   void dispose() {
     _box.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
@@ -13554,6 +13931,7 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
                     ),
                   )
                 : GridView.builder(
+                    controller: _scroll,
                     padding: const EdgeInsets.all(10),
                     gridDelegate:
                         const SliverGridDelegateWithFixedCrossAxisCount(
@@ -13567,10 +13945,11 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
                         PordaxCard(post: _items[i]),
                   ),
           ),
-          if (_items.isNotEmpty && !_moreEnd && !_busy)
-            TextButton(
-                onPressed: _moreBusy ? null : _more,
-                child: Text(_moreBusy ? 'Loading…' : 'Load more')),
+          if (_moreBusy)
+            const Padding(
+              padding: EdgeInsets.all(12),
+              child: Center(child: CircularProgressIndicator()),
+            ),
         ],
       ),
     );
@@ -13629,59 +14008,219 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
 
   String get _type => _meta?.type ?? 'series';
 
-  /// Stream variants for one playable link (directLink/episode/post
-  /// link): Worker stream servers best-first; a direct media link
-  /// itself only when the Worker returned no server for it.
-  Future<List<MiniVariant>> _variantsFor(String link) async {
-    if (!AdultGate.open) return const <MiniVariant>[];
-    List<PordaxStream> streams =
-        await pordaxStream(widget.post.provider, link, _type);
-    if (streams.isEmpty && _meta == null) {
-      // Meta failed, type unknown: try the other type once.
-      streams = await pordaxStream(widget.post.provider, link,
-          _type == 'movie' ? 'series' : 'movie');
-    }
-    final Set<String> seen = <String>{};
-    final List<MiniVariant> out = <MiniVariant>[
-      for (final PordaxStream s in streams)
-        if (seen.add(s.link))
-          MiniVariant(
-            url: s.link,
-            label: <String>[
-              if (s.server.isNotEmpty) s.server,
-              if (s.quality.isNotEmpty) s.quality,
-              if (s.subs.isNotEmpty)
-                '${s.subs.length} subs',
-            ].join(' · '),
-            siteName: widget.post.platform.isNotEmpty
-                ? widget.post.platform
-                : widget.post.provider,
-            quality:
-                int.tryParse(s.quality.replaceAll(RegExp(r'[^0-9]'), '')) ??
-                    0,
-            // Yellow until the mini player actually plays it:
-            // green means stream-proven, a Worker listing alone
-            // is not proof (dead titles listed streams too).
-            status: 1,
-          ),
-    ];
-    if (out.isEmpty &&
-        (link.contains('.mp4') || link.contains('.m3u8'))) {
-      out.add(MiniVariant(
-        url: link,
-        label: 'Direct',
-        siteName: widget.post.platform.isNotEmpty
-            ? widget.post.platform
-            : widget.post.provider,
-        status: 1,
-      ));
-    }
-    return out;
+  /// Source name is the platform (Vivamax/TBONX/Ullu/Chill), never
+  /// the provider slug (moviekhhd leaked into Source gear).
+  String get _siteName => widget.post.platform.isNotEmpty
+      ? widget.post.platform
+      : (pordaxSectionName(widget.post.section).isNotEmpty
+          ? pordaxSectionName(widget.post.section)
+          : 'Pordax');
+
+  List<MiniVariant> _lastQueue = const <MiniVariant>[];
+
+  /// Episode number the title itself carries (E6 / Episode 5):
+  /// single-episode posts opened as Ep 1 in the mini player.
+  int get _titleEpisode => _epOf(widget.post.title) ?? 1;
+
+  /// Episode number a title carries (S01E06 / Episode 5 / E6), or
+  /// null when it carries none. SxxExx has no word boundary before
+  /// the E, so the plain \be pattern missed it (opened as Ep 1).
+  static int? _epOf(String t) {
+    final RegExpMatch? m = RegExp(
+            r'(?:\bs\d{1,2}\s*e|\b(?:episode|ep|e)\s*)0*(\d{1,3})\b',
+            caseSensitive: false)
+        .firstMatch(t);
+    return m == null ? null : int.tryParse(m.group(1)!);
   }
 
-  void _play(String link, {int episode = 1}) {
+  String _coreTitle(String t) => t
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
+      // Episode markers differ per provider (E6 vs Episode 6 vs
+      // S01E06): unstripped, the same episode's other-provider
+      // backup never core-matched (Lady Conductor class).
+      .replaceAll(
+          RegExp(
+              r'\b(s\d{1,2} ?e\d{1,3}|episode \d{1,3}|ep ?\d{1,3}|e\d{1,3})\b'),
+          ' ')
+      .replaceAll(
+          RegExp(
+              r'\b(202\d|hindi|xxx|web|series|originals|ullu|chill|episode|ep)\b'),
+          ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+
+  /// Stream variants for playable links: every direct link of the
+  /// title (not only the first), proxy + raw file as separate
+  /// auto-next rows, probed before queueing so green means proven
+  /// and a dead first host auto-nexts instead of black-buffering.
+  Future<List<MiniVariant>> _variantsFor(String link,
+      {String provider = '',
+      String site = '',
+      List<String> also = const <String>[]}) async {
+    if (!AdultGate.open) return const <MiniVariant>[];
+    final String prov = provider.isEmpty ? widget.post.provider : provider;
+    final String siteName = site.isEmpty ? _siteName : site;
+    final List<String> links = <String>{
+      link,
+      ...also.where((String e) => e.isNotEmpty),
+    }.toList();
+    List<PordaxStream> streams = <PordaxStream>[
+      for (final List<PordaxStream> r in await Future.wait(
+          links.map((String l) => pordaxStream(prov, l, _type))))
+        ...r,
+    ];
+    if (streams.isEmpty) {
+      // Type in meta is a claim (Lady Conductor: movie/series flip
+      // returned 0): try the other type before giving up.
+      streams = <PordaxStream>[
+        for (final List<PordaxStream> r in await Future.wait(links.map(
+            (String l) => pordaxStream(
+                prov, l, _type == 'movie' ? 'series' : 'movie'))))
+          ...r,
+      ];
+    }
+    final Set<String> seen = <String>{};
+    final List<MiniVariant> rows = <MiniVariant>[];
+    void addRow(String url, PordaxStream s, String suffix) {
+      if (url.isEmpty || !seen.add(url)) return;
+      // "English Sub" server with no subtitle track is a false
+      // claim: name it plainly; real tracks ride in subs.
+      String server = s.server.trim();
+      if (server.toLowerCase().contains('sub') && s.subs.isEmpty) {
+        server = 'Server';
+      }
+      rows.add(MiniVariant(
+        url: url,
+        label: <String>[
+          if (server.isNotEmpty) server,
+          if (suffix.isNotEmpty) suffix,
+          if (s.subs.isNotEmpty) '${s.subs.length} subs',
+        ].join(' · '),
+        siteName: siteName,
+        quality:
+            int.tryParse(s.quality.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0,
+        status: 1,
+        subs: <MiniSub>[
+          for (final PordaxSub x in s.subs) MiniSub(x.label, x.url),
+        ],
+      ));
+    }
+
+    for (final PordaxStream s in streams) {
+      addRow(s.link, s, '');
+      if (s.directUrl.isNotEmpty && s.directUrl != s.link) {
+        addRow(s.directUrl, s, 'Direct');
+      }
+    }
+    if (rows.isEmpty) {
+      for (final String l in links) {
+        if ((l.contains('.mp4') || l.contains('.m3u8')) && seen.add(l)) {
+          rows.add(MiniVariant(
+              url: l, label: 'Direct', siteName: siteName, status: 1));
+        }
+      }
+    }
+    // Probe in parallel, bounded to the first 12 rows (the rest
+    // stay honest yellow): green proven only, red last. Probing
+    // every link of every group unbounded delayed first play.
+    final List<int> statuses = await Future.wait(<Future<int>>[
+      for (int i = 0; i < rows.length; i++)
+        if (i < 12)
+          probeStreamUrl(rows[i].url)
+              .timeout(const Duration(seconds: 7), onTimeout: () => 1)
+        else
+          Future<int>.value(1),
+    ]);
+    final List<MiniVariant> probed = <MiniVariant>[
+      for (int i = 0; i < rows.length; i++)
+        MiniVariant(
+          url: rows[i].url,
+          label: rows[i].label,
+          siteName: rows[i].siteName,
+          quality: rows[i].quality,
+          status: statuses[i],
+          subs: rows[i].subs,
+        ),
+    ];
+    int capQ(MiniVariant v) => v.quality > 1080 ? 1080 : v.quality;
+    probed.sort((MiniVariant a, MiniVariant b) {
+      final int st = (b.status ?? 1).compareTo(a.status ?? 1);
+      if (st != 0) return st;
+      final int q = capQ(b).compareTo(capQ(a));
+      if (q != 0) return q;
+      return a.quality.compareTo(b.quality);
+    });
+    return probed;
+  }
+
+  /// Full queue: this title's own links first, then the same
+  /// title+episode from other Pordax providers as separate backup
+  /// rows (webseries lane). One dead host must not end playback
+  /// while another site carries the same episode.
+  Future<List<MiniVariant>> _queueFor(String link,
+      {List<String> also = const <String>[], int episode = 1}) async {
+    final Future<List<MiniVariant>> ownF =
+        _variantsFor(link, also: also);
+    Future<List<MiniVariant>> backupsF() async {
+      // Every Pordax section (Vivamax/TBONX/anime too), not only
+      // webseries: one dead host must not end playback while
+      // another provider in the same section carries the title.
+      final String core = _coreTitle(widget.post.title);
+      if (core.isEmpty) return const <MiniVariant>[];
+      final List<PordaxPost> found =
+          await pordaxSearch(core, section: widget.post.section);
+      final List<PordaxPost> others = found
+          .where((PordaxPost e) =>
+              e.provider != widget.post.provider &&
+              _coreTitle(e.title) == core)
+          .take(3)
+          .toList();
+      final List<List<MiniVariant>> all =
+          await Future.wait(others.map((PordaxPost e) async {
+        final PordaxMeta? meta = await pordaxMeta(e.provider, e.link);
+        // Episode guard: when the backup meta's groups/links carry
+        // episode numbers, keep only THIS episode's links — a
+        // series-page backup must not auto-next into a wrong
+        // episode. No markers anywhere = server groups, keep all.
+        final List<(int?, String)> tagged = <(int?, String)>[
+          if (meta != null)
+            for (final PordaxLinkGroup g in meta.linkList)
+              for (final PordaxDirectLink d in g.directLinks) ...<
+                  (int?, String)>[
+                (_epOf(d.title) ?? _epOf(g.title), d.link),
+                if (d.playUrl.isNotEmpty)
+                  (_epOf(d.title) ?? _epOf(g.title), d.playUrl),
+              ],
+        ];
+        final bool marked = tagged.any(((int?, String) x) => x.$1 != null);
+        final List<String> links = <String>[
+          for (final (int?, String) x in tagged)
+            if (!marked || x.$1 == episode) x.$2,
+        ];
+        return _variantsFor(links.isEmpty ? e.link : links.first,
+            provider: e.provider,
+            // Backup row, never the provider slug as site name.
+            site: '$_siteName · backup',
+            also: links.skip(1).toList());
+      }));
+      return <MiniVariant>[for (final List<MiniVariant> r in all) ...r];
+    }
+
+    final List<List<MiniVariant>> both =
+        await Future.wait(<Future<List<MiniVariant>>>[ownF, backupsF()]);
+    final Set<String> seen = <String>{};
+    _lastQueue = <MiniVariant>[
+      for (final MiniVariant v in <MiniVariant>[...both[0], ...both[1]])
+        if (seen.add(v.url)) v,
+    ];
+    return _lastQueue;
+  }
+
+  void _play(String link, {int episode = 1, List<String> also = const <String>[]}) {
     if (!AdultGate.open) return;
     final PordaxPost post = widget.post;
+    final int ep = _episodes.isEmpty ? _titleEpisode : episode;
     pushOnce(
         context,
         MaterialPageRoute<void>(
@@ -13695,15 +14234,34 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
                   about: _meta?.synopsis ?? '',
                   meta: <String>[
                     tr('ADULT 18+'),
-                    if (post.platform.isNotEmpty) post.platform,
-                    if (post.language.isNotEmpty) post.language,
+                    _siteName,
+                    // No language/sub claim here: _lastQueue is
+                    // empty (or stale from a previous title) when
+                    // this meta line is built, before variants
+                    // resolve. Proven tracks show in the gear.
                     if (post.pill.isNotEmpty) post.pill,
                   ].join(' · '),
                   emptyNote: tr('Stream not found — try Refresh / Verify'),
-                  loadVariants: () => _variantsFor(link),
+                  loadVariants: () => _queueFor(link, also: also, episode: ep),
+                  // Refresh re-resolves fresh (own + backups), and
+                  // the old report lists every row tried after ALL
+                  // sources fail — both were missing on this lane.
+                  refreshVariants: () => _queueFor(link, also: also, episode: ep),
+                  reportSources: () => <MiniReportSource>[
+                    for (final MiniVariant v in _lastQueue)
+                      MiniReportSource(
+                        name: v.siteName,
+                        title: v.label,
+                        url: post.link,
+                        streamUrl: v.url,
+                        failed: v.status == 0,
+                        best: _lastQueue.isNotEmpty &&
+                            v.url == _lastQueue.first.url,
+                      ),
+                  ],
                   seasons: _episodes.isEmpty ? const <int>[] : const <int>[1],
                   season: _episodes.isEmpty ? 0 : 1,
-                  episode: episode,
+                  episode: ep,
                   episodeTotal: _episodes.length,
                   loadEpisode: _episodes.isEmpty
                       ? null
@@ -13715,7 +14273,7 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
                           }
                           return MiniEpisodeData(
                             variants:
-                                await _variantsFor(_episodes[i].link),
+                                await _queueFor(_episodes[i].link, episode: ep),
                             episodeTotal: _episodes.length,
                           );
                         },
@@ -13747,13 +14305,12 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
               borderRadius: BorderRadius.circular(12),
               child: poster.isEmpty
                   ? _posterPlaceholder(context, post.title)
-                  : CachedImage(poster,
-                      fit: BoxFit.cover,
-                      width: double.infinity,
+                  : _ChainImage(
+                      candidates: _photoCandidates(poster),
                       cacheWidth: 720,
-                      errorBuilder: (BuildContext c, Object e,
-                              StackTrace? s) =>
-                          _posterPlaceholder(c, post.title)),
+                      placeholder: (BuildContext c, bool loading) =>
+                          _posterPlaceholder(c, post.title,
+                              loading: loading)),
             ),
           ),
           const SizedBox(height: 10),
@@ -13791,7 +14348,12 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
               ),
           ] else if (direct.isNotEmpty) ...<Widget>[
             FilledButton.icon(
-              onPressed: () => _play(direct.first.link),
+              onPressed: () => _play(direct.first.link, also: <String>[
+                for (final PordaxDirectLink d in direct) ...<String>[
+                  d.link,
+                  if (d.playUrl.isNotEmpty) d.playUrl,
+                ],
+              ]),
               icon: const Icon(Icons.play_arrow),
               label: Text(tr('Play Now')),
             ),
@@ -13801,7 +14363,12 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
                   dense: true,
                   leading: const Icon(Icons.play_circle_outline),
                   title: Text(d.title.isEmpty ? 'Server' : d.title),
-                  onTap: () => _play(d.link),
+                  onTap: () => _play(d.link, also: <String>[
+                    for (final PordaxDirectLink x in direct) ...<String>[
+                      x.link,
+                      if (x.playUrl.isNotEmpty) x.playUrl,
+                    ],
+                  ]),
                 ),
           ] else if (!_busy) ...<Widget>[
             // Meta carried no playable group (or failed): one honest
@@ -13966,13 +14533,16 @@ class _AdultCollectState extends State<AdultCollectScreen> with _GateLoad {
   }
 
   @override
-  Widget build(BuildContext context) => !adminVerified.value
-      ? Scaffold(
-          appBar: AppBar(title: const Text('Collect (admin)')),
-          body: const Center(
-              child: Text('Admins only. Sign in with a verified '
-                  'admin account.')))
-      : _gateGuard(() => _buildOpen(context));
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
+        valueListenable: adminVerified,
+        builder: (_, bool admin, __) => !admin
+            ? Scaffold(
+                appBar: AppBar(title: const Text('Collect (admin)')),
+                body: const Center(
+                    child: Text('Admins only. Sign in with a verified '
+                        'admin account.')))
+            : _gateGuard(() => _buildOpen(context)),
+      );
 
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
@@ -14691,16 +15261,15 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                                         ? const Center(
                                             child:
                                                 Icon(Icons.person, size: 44))
-                                        : CachedImage(img,
-                                            fit: BoxFit.cover,
-                                            width: double.infinity,
+                                        : _ChainImage(
+                                            candidates:
+                                                _photoCandidates(img),
                                             cacheWidth: 300,
-                                            errorBuilder:
-                                                (BuildContext ctx, Object e,
-                                                        StackTrace? s) =>
-                                                    const Center(
-                                                        child: Icon(
-                                                            Icons.person))),
+                                            placeholder: (BuildContext ctx,
+                                                    bool loading) =>
+                                                const Center(
+                                                    child: Icon(
+                                                        Icons.person))),
                                   ),
                                   Positioned(
                                     right: 0,
@@ -14836,12 +15405,13 @@ class _CreatorScreen extends StatelessWidget {
                                   },
                                   child: img.isEmpty
                                       ? const Icon(Icons.photo)
-                                      : CachedImage(img,
-                                          fit: BoxFit.cover,
+                                      : _ChainImage(
+                                          candidates: _photoCandidates(img),
                                           cacheWidth: 360,
-                                          errorBuilder: (BuildContext c,
-                                                  Object e, StackTrace? s) =>
-                                              const Icon(Icons.broken_image)),
+                                          placeholder: (BuildContext c,
+                                                  bool loading) =>
+                                              _posterPlaceholder(c, '',
+                                                  loading: loading)),
                                 ),
                                 Positioned(
                                   right: 0,
@@ -14866,14 +15436,15 @@ class _CreatorScreen extends StatelessWidget {
                       return ListTile(
                         leading: img.isEmpty
                             ? const Icon(Icons.movie)
-                            : CachedImage(img,
+                            : SizedBox(
                                 width: 72,
                                 height: 48,
-                                fit: BoxFit.cover,
-                                cacheWidth: 240,
-                                errorBuilder: (BuildContext c, Object e,
-                                        StackTrace? s) =>
-                                    const Icon(Icons.movie)),
+                                child: _ChainImage(
+                                    candidates: _photoCandidates(img),
+                                    cacheWidth: 240,
+                                    placeholder: (BuildContext c,
+                                            bool loading) =>
+                                        const Icon(Icons.movie))),
                         title: Text('${v['t'] ?? v['title'] ?? creator.name}',
                             maxLines: 2, overflow: TextOverflow.ellipsis),
                         subtitle: Text(
@@ -15417,11 +15988,10 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
                       fit: StackFit.expand,
                       children: <Widget>[
                         if (r.poster.isNotEmpty)
-                          CachedImage(r.poster,
-                              fit: BoxFit.cover,
+                          _ChainImage(
+                              candidates: _photoCandidates(r.poster),
                               cacheWidth: 720,
-                              errorBuilder: (BuildContext c, Object e,
-                                      StackTrace? s) =>
+                              placeholder: (BuildContext c, bool loading) =>
                                   const SizedBox.shrink()),
                         if (i == _page &&
                             _autoplay &&

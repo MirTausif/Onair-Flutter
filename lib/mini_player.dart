@@ -1,5 +1,6 @@
 import 'dart:async';
-import 'dart:io' show Platform;
+import 'dart:convert' show utf8;
+import 'dart:io' show HttpClient, Platform;
 
 import 'net_image.dart';
 import 'package:flutter/material.dart';
@@ -8,6 +9,16 @@ import 'package:flutter/services.dart';
 import 'bridge.dart' show adminVerified, miniPlaybackActive, play;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart' show DownloadEntry, addDownload;
+
+/// One external subtitle track a resolver proved exists (label +
+/// SRT/VTT URL). Carried on the variant so the gear menu can offer
+/// it and the overlay can render cues; a server merely NAMED
+/// "English Sub" with no track is never claimed as subtitled.
+class MiniSub {
+  const MiniSub(this.label, this.url);
+  final String label;
+  final String url;
+}
 
 /// One playable server on the mini-player / watch page. The detail
 /// screens (Show, JAV/adult) resolve their catalogue sources into
@@ -23,6 +34,7 @@ class MiniVariant {
     this.status,
     this.uncensored = false,
     this.headers = const <String, String>{},
+    this.subs = const <MiniSub>[],
   });
   final String url;
   final String label;
@@ -37,6 +49,7 @@ class MiniVariant {
   // Per-stream headers (UA/Cookie the resolver proved with);
   // native scopes credentials to the stream/referer hosts.
   final Map<String, String> headers;
+  final List<MiniSub> subs;
 }
 
 /// Result of picking another season/episode inside the mini
@@ -235,6 +248,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   // never sit selected not playing), ~10 s mid-play on a proven
   // server so a brief dip does not throw it away. Was 15 s flat.
   int _stallTicks = 0;
+  int _noFrameTicks = 0; // absolute: never-started, buffer growth or not
   int _lastPosMs = -1;
   int _lastBufferedMs = -1;
   bool _everPlayed = false; // this server produced a frame/position
@@ -264,6 +278,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
   String _tab = '';
   bool _mirror = false;
   String _sub = 'Off';
+  // External SRT cues for the selected MiniSub, rendered over the
+  // mini player (native text tracks only cover embedded subs; the
+  // Pordax English track was dropped before it reached here).
+  List<(int, int, String)> _cues = const <(int, int, String)>[];
+  String _cueUrl = '';
   Map<dynamic, dynamic> _tracks = const {};
   List<String> _found = const <String>[];
 
@@ -378,6 +397,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
               status: v.status,
               uncensored: v.uncensored,
               headers: v.headers,
+              subs: v.subs,
             )
           : v;
       final int? prev = seen[key];
@@ -503,6 +523,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       final List<MiniVariant> list = refresh
           ? loaded
           : _dedupe(<MiniVariant>[...loaded, ..._variants]);
+      bool onlyDead = false;
       setState(() {
         _loading = false;
         if (list.isNotEmpty) {
@@ -511,7 +532,14 @@ class _MiniWatchState extends State<MiniWatchScreen>
               (_failed.contains(playingUrl) || _error.isNotEmpty);
           // A refresh queue is fresh-signed: failed marks on the
           // old URLs must not block their fresh twins.
-          if (refresh) _failed.clear();
+          // Refresh that only re-offers URLs already proven dead
+          // here must end in the all-sources report, not remount
+          // the same dead stream for another black stall cycle
+          // (Lady Conductor: could-not-play, no auto-next/report).
+          onlyDead = refresh &&
+              list.isNotEmpty &&
+              list.every((v) => _failed.contains(v.url));
+          if (refresh && !onlyDead) _failed.clear();
           _variants = list;
           final keep = list.indexWhere((v) => v.url == playingUrl);
           if (keep >= 0 && !(refresh && wasFailed)) {
@@ -540,6 +568,16 @@ class _MiniWatchState extends State<MiniWatchScreen>
             _resumeMs = _posMs;
             _nonce++;
             _buffering = true;
+          }
+        }
+        if (onlyDead) {
+          _error = tr(
+              'This video could not be played. Try another source.');
+          if (!_reportShown) {
+            _reportShown = true;
+            Future<void>.delayed(const Duration(milliseconds: 500), () {
+              if (mounted && _error.isNotEmpty) _showReport();
+            });
           }
         }
         _empty = _variants.isEmpty;
@@ -596,6 +634,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       _error = '';
       _errTicks = 0;
       _stallTicks = 0;
+      _noFrameTicks = 0;
       _lastPosMs = -1;
       _wantPlay = true;
     });
@@ -606,8 +645,17 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// re-resolved (failed marks cleared, position kept); without
   /// one the current stream simply remounts at the same spot.
   void _refresh() {
-    _failed.clear();
-    _siteReports.clear();
+    // Loader paths keep _failed/_siteReports: clearing them here
+    // made _load's onlyDead check (refresh re-offered only proven
+    // -dead URLs -> all-sources report) unreachable from the
+    // Refresh button, remounting the same dead stream instead.
+    // _load clears the marks itself when fresh rows arrive.
+    if (widget.loadEpisode == null &&
+        widget.loadVariants == null &&
+        widget.refreshVariants == null) {
+      _failed.clear();
+      _siteReports.clear();
+    }
     _trace.clear();
     _traceUrl = '';
     _reportShown = false;
@@ -670,14 +718,32 @@ class _MiniWatchState extends State<MiniWatchScreen>
         if (data.meta.isNotEmpty) _meta = data.meta;
         if (list.isNotEmpty) {
           _variants = list;
-          _index = 0;
-          _nonce++;
-          _buffering = true;
-          _wantPlay = true;
-          _blackTicks = 0;
-          _stallTicks = 0;
-          _lastPosMs = -1;
-          if (!keepPosition) _resumeMs = 0;
+          // Refresh (keepPosition) re-offering only proven-dead
+          // URLs: report, never remount row 0 dead. A fresh
+          // episode pick cleared _failed, so it starts at 0.
+          final int alive =
+              list.indexWhere((v) => !_failed.contains(v.url));
+          if (keepPosition && alive < 0) {
+            _error = tr(
+                'This video could not be played. Try another source.');
+            if (!_reportShown) {
+              _reportShown = true;
+              Future<void>.delayed(const Duration(milliseconds: 500),
+                  () {
+                if (mounted && _error.isNotEmpty) _showReport();
+              });
+            }
+          } else {
+            if (keepPosition) _failed.clear();
+            _index = alive >= 0 ? alive : 0;
+            _nonce++;
+            _buffering = true;
+            _wantPlay = true;
+            _blackTicks = 0;
+            _stallTicks = 0;
+            _lastPosMs = -1;
+            if (!keepPosition) _resumeMs = 0;
+          }
         }
         _empty = _variants.isEmpty;
         if (list.isEmpty) {
@@ -946,6 +1012,24 @@ class _MiniWatchState extends State<MiniWatchScreen>
         }
       } else {
         _stallTicks = 0;
+      }
+      // Absolute no-frame budget (~12 s): a drip-feeding CDN kept
+      // bufferedMs growing, reset the stall watchdog every poll,
+      // and sat black/buffering forever with no auto-next (Pordax
+      // Ullu/Chill). Buffer growth is not a picture.
+      if (err.isEmpty &&
+          neverStarted &&
+          _wantPlay &&
+          !_lifecyclePaused &&
+          !_covered &&
+          _error.isEmpty) {
+        if (++_noFrameTicks >= 30) {
+          _noFrameTicks = 0;
+          _onStreamError('PLAYER STUCK no first frame for 12s on '
+              '${_current?.siteName ?? ''}');
+        }
+      } else {
+        _noFrameTicks = 0;
       }
       // Black video: playing, position past 3 s, not buffering,
       // yet no video frame size ever reported — the chosen track
@@ -1392,6 +1476,89 @@ class _MiniWatchState extends State<MiniWatchScreen>
     });
   }
 
+  /// Fetch + parse one external SRT/VTT track; cues render in the
+  /// overlay synced to the polled position. Failure keeps the
+  /// honest Off state, never a claimed-but-absent subtitle.
+  Future<void> _loadCues(MiniSub ms) async {
+    if (_cueUrl == ms.url && _cues.isNotEmpty) {
+      setState(() => _sub = ms.label);
+      return;
+    }
+    final HttpClient client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final req = await client
+          .getUrl(Uri.parse(ms.url))
+          .timeout(const Duration(seconds: 10));
+      final res = await req.close().timeout(const Duration(seconds: 10));
+      if (res.statusCode != 200) return;
+      final List<int> bytes = <int>[];
+      await for (final List<int> chunk
+          in res.timeout(const Duration(seconds: 10))) {
+        bytes.addAll(chunk);
+        if (bytes.length > 2 * 1024 * 1024) break;
+      }
+      final List<(int, int, String)> cues =
+          _parseCues(utf8.decode(bytes, allowMalformed: true));
+      // Stale-fetch guard: the user may have switched server or
+      // episode while this track downloaded; cues for a variant
+      // no longer current must not render over the new video.
+      if (!mounted || cues.isEmpty) return;
+      if (!(_current?.subs.any((MiniSub x) => x.url == ms.url) ??
+          false)) {
+        return;
+      }
+      setState(() {
+        _cues = cues;
+        _cueUrl = ms.url;
+        _sub = ms.label;
+      });
+    } catch (_) {
+      // Subtitle fetch failed: stay Off, playback untouched.
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static List<(int, int, String)> _parseCues(String body) {
+    int stamp(String t) {
+      final RegExpMatch? m =
+          RegExp(r'(\d+):(\d{2}):(\d{2})[,.](\d{1,3})').firstMatch(t);
+      if (m == null) return -1;
+      return ((int.parse(m.group(1)!) * 60 + int.parse(m.group(2)!)) * 60 +
+                  int.parse(m.group(3)!)) *
+              1000 +
+          int.parse(m.group(4)!.padRight(3, '0'));
+    }
+
+    final List<(int, int, String)> out = <(int, int, String)>[];
+    for (final String block in body.replaceAll('\r', '').split('\n\n')) {
+      final List<String> lines = block.split('\n');
+      final int ti = lines.indexWhere((String l) => l.contains('-->'));
+      if (ti < 0) continue;
+      final List<String> span = lines[ti].split('-->');
+      if (span.length < 2) continue;
+      final int a = stamp(span[0]);
+      final int b = stamp(span[1]);
+      final String text = lines
+          .sublist(ti + 1)
+          .join('\n')
+          .replaceAll(RegExp(r'<[^>]+>'), '')
+          .trim();
+      if (a >= 0 && b > a && text.isNotEmpty) out.add((a, b, text));
+    }
+    return out;
+  }
+
+  String get _cueNow {
+    if (_sub == 'Off' || _cues.isEmpty) return '';
+    for (final (int, int, String) c in _cues) {
+      if (_posMs >= c.$1 && _posMs <= c.$2) return c.$3;
+      if (c.$1 > _posMs) break;
+    }
+    return '';
+  }
+
   Future<void> _searchSubs() async {
     _closeMenu();
     final resume = _wantPlay;
@@ -1512,8 +1679,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
       ..sort((a, b) => (b['height'] as int).compareTo(a['height'] as int));
     final textTracks = _trackList('text');
     final auto = _tracks['videoAuto'] != false;
-    final quality = (cur?.quality ?? 0) > 0 && qualities.length > 1
-        ? '${cur!.quality}P'
+    // A metadata claim of 1440/2160 is not proof (upscale labels):
+    // show the decoded height, or Auto until a frame proves it.
+    final int claimed = cur?.quality ?? 0;
+    final quality = claimed > 0 && claimed <= 1080 && qualities.length > 1
+        ? '${claimed}P'
         : '${auto ? '${tr('Auto')} ' : ''}${_qLabel(_videoH)}';
     String audioNow = cur?.audio.trim() ?? '';
     for (final t in audioTracks) {
@@ -1550,10 +1720,20 @@ class _MiniWatchState extends State<MiniWatchScreen>
         if (rows.isEmpty) rows.add(_mRow(tr('No other audio')));
       case 'Subtitles':
         rows.add(_mRow(tr('Off'), selected: _sub == 'Off', onTap: () {
-          setState(() => _sub = 'Off');
+          setState(() {
+            _sub = 'Off';
+            _cues = const <(int, int, String)>[];
+            _cueUrl = '';
+          });
           _closeMenu();
           _send('subOff');
         }));
+        for (final MiniSub ms in cur?.subs ?? const <MiniSub>[]) {
+          rows.add(_mRow(ms.label, selected: _sub == ms.label, onTap: () {
+            _closeMenu();
+            _loadCues(ms);
+          }));
+        }
         for (final e in const {'bn': 'Bangla', 'ja': 'Japanese'}.entries) {
           rows.add(_mRow(tr('Translate to ${e.value}'),
               selected: _sub == e.value, onTap: () {
@@ -1582,7 +1762,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
       case 'Quality':
         if (qualities.length > 1) {
           for (final q in qualities) {
-            rows.add(_mRow('${q}P', selected: cur?.quality == q, onTap: () {
+            rows.add(_mRow(q > 1080 ? '${q}P?' : '${q}P',
+                selected: cur?.quality == q, onTap: () {
               _closeMenu();
               final i = _bestMatch((v) => v.quality == q);
               if (i >= 0) _switchTo(i);
@@ -1638,7 +1819,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
               _decodeHtml(v.label.trim().isEmpty ? v.siteName : v.label),
               value: [
                 if (v.uncensored) 'U',
-                if (v.quality > 0) '${v.quality}P',
+                if (v.quality > 0 && v.quality <= 1080) '${v.quality}P',
                 if (i == visible.first) tr('Best match'),
               ].join(' · '),
               selected: i == _index,
@@ -1852,8 +2033,20 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       }
                       if (!_wantPlay) _send('pause');
                       if (_mirror) _send('setMirror', {'on': true});
-                      _sub = 'Off';
                       _tracks = const {};
+                      // Proven English track auto-on (the server
+                      // claimed English Sub while gear said Off);
+                      // no track = honest Off.
+                      final List<MiniSub> subs =
+                          _current?.subs ?? const <MiniSub>[];
+                      final MiniSub? en = subs
+                          .where((MiniSub x) => x.label == 'English')
+                          .firstOrNull;
+                      if (en != null) {
+                        _loadCues(en);
+                      } else if (_cueUrl.isEmpty) {
+                        _sub = 'Off';
+                      }
                       _tick();
                     },
                   )
@@ -1920,6 +2113,26 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       ]),
                     ),
                   ),
+                if (_cueNow.isNotEmpty)
+                  Positioned(
+                    left: 16,
+                    right: 16,
+                    bottom: 54,
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: Colors.black87,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(_cueNow,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 14)),
+                      ),
+                    ),
+                  ),
                 if (_controls || _error.isNotEmpty || cur == null)
                   _overlay(cur),
                 if (_menu && _variants.isNotEmpty)
@@ -1948,7 +2161,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
           icon: Icon(icon, color: white, size: 22),
           onPressed: onTap,
         );
-    final q = (cur?.quality ?? 0) > 0 ? '${cur!.quality}P' : _qLabel(_videoH);
+    final int claimedQ = cur?.quality ?? 0;
+    final q = _videoH > 0
+        ? _qLabel(_videoH)
+        : (claimedQ > 0 && claimedQ <= 1080 ? '${claimedQ}P' : '');
     return Positioned.fill(
       child: Column(children: [
         Align(

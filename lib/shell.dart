@@ -535,7 +535,10 @@ class _GatedPageState extends State<_GatedPage> {
         },
       ),
     );
-    input.dispose();
+    // Dialog exit animation still rebuilds the TextField after
+    // the future completes; disposing now crashed it (adult.dart
+    // _askPin pattern).
+    Future<void>.delayed(const Duration(milliseconds: 400), input.dispose);
     if (ok == true && mounted) setState(() {});
   }
 
@@ -769,7 +772,7 @@ class _NavBarState extends State<_NavBar> {
     final style = styleOf(context);
     final Widget items = LayoutBuilder(builder: (context, box) {
       // 5 visible (Ruposh 2026-12-23); the rest scroll sideways.
-      final w = (box.maxWidth - 12) / 5; // old #nav padding 6
+      final w = box.maxWidth / 5; // box is inside the 6dp padding: 5 fill exactly, capsule centred (the old -12 left a 12px right gap)
       // First layout (process-death restore can land on Settings/
       // Cast with the bar still scrolled to Home) and rotation/
       // resize: the px scroll offset points at other tabs and the

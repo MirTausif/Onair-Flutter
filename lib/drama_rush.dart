@@ -7,6 +7,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'adult_fetch.dart' show imageHeadersFor, workerImgProxy;
 import 'bridge.dart' show adminVerified, browse;
 import 'i18n.dart' show tr;
 import 'theme.dart' show pushOnce;
@@ -156,11 +157,29 @@ class _DramaPoster extends StatefulWidget {
 
 class _DramaPosterState extends State<_DramaPoster> {
   bool _posterFailed = false;
+  // Transient poster failure retries instead of permanently
+  // dropping to the thumb/box for the card's life on screen.
+  int _attempt = 0;
+  bool _retryArmed = false;
+  Timer? _retryTimer;
+
+  @override
+  void dispose() {
+    _retryTimer?.cancel();
+    super.dispose();
+  }
 
   @override
   void didUpdateWidget(_DramaPoster old) {
     super.didUpdateWidget(old);
-    if (old.item.id != widget.item.id) _posterFailed = false;
+    if (old.item.id != widget.item.id ||
+        old.item.poster != widget.item.poster ||
+        old.item.thumb != widget.item.thumb) {
+      _posterFailed = false;
+      _attempt = 0;
+      _retryArmed = false;
+      _retryTimer?.cancel();
+    }
   }
 
   @override
@@ -185,18 +204,56 @@ class _DramaPosterState extends State<_DramaPoster> {
         Center(child: thumb(fit: BoxFit.contain)),
       ]);
     }
-    return Stack(fit: StackFit.expand, children: [
-      thumb(),
-      CachedImage(item.poster,
-          fit: BoxFit.cover,
-          alignment: widget.alignment,
-          cacheWidth: widget.cacheWidth, errorBuilder: (_, __, ___) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) setState(() => _posterFailed = true);
-        });
-        return const SizedBox.expand();
-      }),
-    ]);
+    // Poster ONLY while it can still load: downloading the
+    // YouTube thumb under every poster doubled DramaRush's
+    // image-queue pressure and both halves trickled. The thumb
+    // stack above remains the real-failure fallback (old dr-nf).
+    // Direct -> Worker proxy race: embedded posters are
+    // 95-258KB (one 1.9MB PNG) on slow hosts; live probe
+    // 2026-12-24 the proxy copy was ~half the bytes and faster
+    // on 3/4 hosts, 502 on one — so race, never proxy-only.
+    // A 403 direct used to drop straight to the thumb forever.
+    return Image(
+        key: ValueKey<int>(_attempt),
+        image: ResizeImage(
+            RacingDiskImage(<DiskImage>[
+              DiskImage(item.poster, headers: imageHeadersFor(item.poster)),
+              DiskImage(workerImgProxy(item.poster)),
+            ]),
+            width: widget.cacheWidth),
+        fit: BoxFit.cover,
+        alignment: widget.alignment,
+        gaplessPlayback: true,
+        frameBuilder: (_, Widget child, int? frame, __) =>
+            frame == null ? box : child,
+        errorBuilder: (_, Object e, ___) {
+      if ((isTransientImageError(e) ||
+              (e is NetworkImageLoadException &&
+                  (e.statusCode == 403 || e.statusCode == 429))) &&
+          _attempt < 3) {
+        if (!_retryArmed) {
+          _retryArmed = true;
+          final Duration delay = <Duration>[
+            const Duration(seconds: 2),
+            const Duration(seconds: 5),
+            // Past the 20s 403 dead-set TTL.
+            const Duration(seconds: 20),
+          ][_attempt];
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _retryTimer?.cancel();
+            _retryTimer = Timer(delay, () {
+              _retryArmed = false;
+              if (mounted) setState(() => _attempt++);
+            });
+          });
+        }
+        return box;
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() => _posterFailed = true);
+      });
+      return box;
+    });
   }
 }
 

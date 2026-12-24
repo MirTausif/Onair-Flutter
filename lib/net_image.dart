@@ -54,17 +54,46 @@ class CachedImage extends Image {
                         ? (width * 3).round()
                         : null),
                 cacheHeight,
-                DiskImage(_sized(url, width), headers: headers)));
+                DiskImage(
+                    _sized(url,
+                        width ?? (cacheWidth == null ? null : cacheWidth / 3)),
+                    headers: headers)));
 }
 
 /// One queued download. Waiters carry their enqueue time so stale
 /// work (cards flung past seconds ago) can be dropped instead of
 /// consuming slots ahead of the cards now on screen.
 class _Waiter {
-  _Waiter(this.prefetch) : enqueued = DateTime.now();
+  _Waiter(this.prefetch, {this.abandoned, this.hedge = false})
+      : enqueued = DateTime.now();
   final Completer<void> completer = Completer<void>();
   final bool prefetch;
+
+  /// Second candidate of a racing pair. Admitted after direct
+  /// waiters, and only after a short grace (see _wakeNext).
+  final bool hedge;
   final DateTime enqueued;
+  DateTime? graceUntil;
+
+  /// True when every caller waiting on this download no longer
+  /// needs it (a racing pair's other candidate already won).
+  /// Such a waiter is dropped from the queue instead of
+  /// downloading a full loser poster nobody will show: with a
+  /// 700ms hedge most cards doubled their downloads, and the
+  /// loser bytes (often the larger Worker-proxy copy) stole
+  /// bandwidth from the cards still blank — the endless
+  /// one-by-one trickle in Ruposh's 2026-12-24 videos.
+  final bool Function()? abandoned;
+}
+
+/// One in-flight download plus every caller's interest in it.
+/// The download is abandoned only when ALL interests are gone,
+/// so a second card sharing the same poster URL keeps it alive.
+class _Flight {
+  final List<bool Function()> interests = <bool Function()>[];
+  late final Future<Uint8List> future;
+  bool get abandoned =>
+      interests.isNotEmpty && interests.every((bool Function() f) => f());
 }
 
 /// A queued load dropped as stale/overflow. Callers treat it like
@@ -76,6 +105,20 @@ class _StaleLoad implements Exception {
   String toString() => 'stale image load dropped';
 }
 
+/// True when retrying the SAME candidate can succeed: queue drop,
+/// timeout, socket drop, 429/5xx. 403/404 are real answers for
+/// that candidate — the chain should move on, not retry it.
+/// Widgets use this so a transient failure never burns every
+/// fallback in one frame and leaves a permanent clapper card
+/// (Ruposh videos 2026-12-24: blank cards that never filled).
+bool isTransientImageError(Object e) =>
+    e is _StaleLoad ||
+    e is TimeoutException ||
+    e is SocketException ||
+    e is HttpException ||
+    (e is NetworkImageLoadException &&
+        (e.statusCode == 429 || e.statusCode >= 500));
+
 @immutable
 class DiskImage extends ImageProvider<DiskImage> {
   const DiskImage(this.url, {this.headers});
@@ -86,33 +129,37 @@ class DiskImage extends ImageProvider<DiskImage> {
   static const _maxBytes = 400 << 20;
   static final HttpClient _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 3)
-    ..maxConnectionsPerHost = 16;
+    // Matches _maxActive: at 24, eight admitted same-host
+    // downloads (TMDB / javtiful grids) sat blocked inside
+    // HttpClient holding queue slots other hosts could use.
+    ..maxConnectionsPerHost = 32;
   // Download concurrency cap + in-flight dedupe: a fling used to
   // spawn unbounded parallel downloads/decodes, and the same URL
   // at 300/360/420 cacheWidth downloaded 3x before the first save.
-  // Visible loads may use all slots and jump the queue (newest
-  // first — the cards just scrolled to); prefetch only ever uses
-  // spare capacity and queues last.
-  //
-  // 18, not the old 12: the JAV hub builds ~16-24 cards at once
-  // (2-col grid + cacheExtent) and each card may hedge a second
-  // candidate (RacingDiskImage), so 12 slots left on-screen cards
-  // queued — with no timeout on the queue wait itself — behind
-  // downloads for cards already scrolled past. The queue is now
-  // bounded as well: overflow drops the OLDEST waiters, and any
-  // waiter older than its TTL is dropped, so a fling can no
-  // longer build an unbounded backlog that starves the visible
-  // cards for many seconds (the pure-black hub thumbnails).
-  static const _maxActive = 18;
-  static const _prefetchBelow = 8;
-  static const _maxQueuedVisible = 48;
-  static const _maxQueuedPrefetch = 48;
-  static const _visibleQueueTtl = Duration(seconds: 10);
+  // Visible loads may use all slots, oldest first (FIFO);
+  // prefetch only ever uses spare capacity and queues last.
+  // 32, not 18: at 43Mbps a 50KB poster is ~10ms of bandwidth;
+  // the cap was the bottleneck, not the line. One Show page
+  // builds ~100 row cards + JAV grids hedge a proxy each, so 18
+  // slots + a 48-deep queue meant most on-screen cards waited
+  // >10s, got dropped as stale, and stayed clapper forever
+  // (no widget retry). Visible waiters are now NEVER dropped:
+  // a card on screen must eventually load. Only prefetch
+  // (off-screen warming) may be dropped, and it may only use
+  // truly spare capacity (<4 active, no visible queue), so it
+  // can no longer starve the cards Ruposh is looking at.
+  static const _maxActive = 32;
+  // Prefetch may use spare capacity only while NO visible load
+  // is queued. At <4 it effectively never ran during a scroll
+  // (visible active stayed >=4 until the queue expired), so
+  // warming did nothing; at <10 it still leaves 22 slots for
+  // visible cards the moment they arrive.
+  static const _prefetchBelow = 10;
+  static const _maxQueuedPrefetch = 32;
   static const _prefetchQueueTtl = Duration(seconds: 20);
   static int _active = 0;
   static final List<_Waiter> _queue = <_Waiter>[];
-  static final Map<String, Future<Uint8List>> _inflight =
-      <String, Future<Uint8List>>{};
+  static final Map<String, _Flight> _inflight = <String, _Flight>{};
   // Recently-failed links fail at once instead of another network
   // round trip — but only for a short TTL and only for the exact
   // header set that failed. The old session-permanent, URL-only
@@ -131,9 +178,9 @@ class DiskImage extends ImageProvider<DiskImage> {
     if (_cacheConfigured) return;
     _cacheConfigured = true;
     final ImageCache cache = PaintingBinding.instance.imageCache;
-    if (cache.maximumSize < 1500) cache.maximumSize = 1500;
-    if (cache.maximumSizeBytes < (160 << 20)) {
-      cache.maximumSizeBytes = 160 << 20;
+    if (cache.maximumSize < 2500) cache.maximumSize = 2500;
+    if (cache.maximumSizeBytes < (256 << 20)) {
+      cache.maximumSizeBytes = 256 << 20;
     }
   }
 
@@ -201,9 +248,9 @@ class DiskImage extends ImageProvider<DiskImage> {
     // retry soon. 404/410 are really gone: back off longer, but
     // still not for the whole session — CDNs do come back.
     final Duration ttl = switch (code) {
-      403 => const Duration(seconds: 90),
-      429 => const Duration(seconds: 60),
-      404 || 410 => const Duration(minutes: 20),
+      403 => const Duration(seconds: 20),
+      429 => const Duration(seconds: 30),
+      404 || 410 => const Duration(minutes: 10),
       _ => Duration.zero,
     };
     if (ttl == Duration.zero) return;
@@ -298,8 +345,53 @@ class DiskImage extends ImageProvider<DiskImage> {
     try {
       final ui.Codec? fromDisk = await _codecFromDisk(decode);
       if (fromDisk != null) return fromDisk;
-      final Uint8List bytes = await _bytes(chunks);
-      return await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
+      // Bare CachedImage surfaces (Live/Home ChannelLogo, Drama
+      // thumb, platform/creator logos, mini poster) have no
+      // widget retry and no proxy chain: one transient drop or
+      // one 403 burst left the letter/blank tile for the whole
+      // time the card stayed on screen. Retry here, bounded:
+      // transient twice, 403/429 (or joining during their
+      // dead-set window) once after the TTL, jittered by URL
+      // so a burst of logos does not retry in lockstep.
+      // 404/decode/not-image stay final. RacingDiskImage does
+      // not use this path (it calls _bytes directly), so pair
+      // failover to the proxy is not delayed by these retries.
+      int transientRetries = 0;
+      bool deadRetried = false;
+      while (true) {
+        try {
+          final Uint8List bytes = await _bytes(chunks);
+          return await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
+        } catch (e) {
+          if (isTransientImageError(e) && transientRetries < 2) {
+            transientRetries++;
+            await Future<void>.delayed(Duration(
+                milliseconds: transientRetries == 1 ? 900 : 3000));
+            continue;
+          }
+          final int? code =
+              e is NetworkImageLoadException ? e.statusCode : null;
+          final DateTime? until = _deadUntil[_flightKey];
+          final bool deadWindow = e is StateError &&
+              until != null &&
+              DateTime.now().isBefore(until);
+          if (!deadRetried && (code == 403 || code == 429 || deadWindow)) {
+            deadRetried = true;
+            Duration wait = until == null
+                ? const Duration(seconds: 21)
+                : until.difference(DateTime.now()) +
+                    const Duration(seconds: 1);
+            if (wait < const Duration(seconds: 2)) {
+              wait = const Duration(seconds: 2);
+            }
+            wait += Duration(milliseconds: url.hashCode.abs() % 4000);
+            if (wait > const Duration(seconds: 40)) rethrow;
+            await Future<void>.delayed(wait);
+            continue;
+          }
+          rethrow;
+        }
+      }
     } catch (_) {
       scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(this));
       rethrow;
@@ -335,34 +427,69 @@ class DiskImage extends ImageProvider<DiskImage> {
   /// is deleted by _codecFromDisk on its next read. Saving here
   /// (not after decode) also lets a race loser warm the cache.
   Future<Uint8List> _bytes(StreamController<ImageChunkEvent> chunks,
-      {bool prefetch = false}) async {
+      {bool prefetch = false,
+      void Function()? onStart,
+      bool hedge = false,
+      bool Function()? abandoned}) async {
     final String flightKey = _flightKey;
-    final Future<Uint8List> flight = _inflight.putIfAbsent(
-        flightKey, () => _downloadCapped(chunks, prefetch: prefetch));
-    final Uint8List bytes;
-    try {
-      bytes = await flight;
-    } finally {
-      if (identical(_inflight[flightKey], flight)) {
-        _inflight.remove(flightKey);
+    final bool Function() interest = abandoned ?? () => false;
+    // A flight dropped as abandoned just before this caller
+    // joined errors with _StaleLoad even though THIS caller
+    // still needs the poster: rejoin once as a fresh flight
+    // instead of failing the card.
+    for (int attempt = 0; attempt < 2; attempt++) {
+      _Flight? flight = _inflight[flightKey];
+      if (flight == null) {
+        flight = _Flight();
+        flight.interests.add(interest);
+        _inflight[flightKey] = flight;
+        final _Flight f = flight;
+        f.future = _downloadCapped(chunks,
+            prefetch: prefetch,
+            onStart: onStart,
+            hedge: hedge,
+            abandoned: () => f.abandoned);
+      } else {
+        flight.interests.add(interest);
+        onStart?.call();
       }
-    }
-    unawaited(() async {
+      final Uint8List bytes;
       try {
-        await _save(File('${(await _dir).path}/${_name(url)}'), bytes);
-      } catch (_) {}
-    }());
-    return bytes;
+        bytes = await flight.future;
+      } on _StaleLoad {
+        if (attempt == 0 && !interest()) continue;
+        rethrow;
+      } finally {
+        if (identical(_inflight[flightKey], flight)) {
+          _inflight.remove(flightKey);
+        }
+      }
+      unawaited(() async {
+        try {
+          await _save(File('${(await _dir).path}/${_name(url)}'), bytes);
+        } catch (_) {}
+      }());
+      return bytes;
+    }
+    throw const _StaleLoad();
   }
 
   Future<Uint8List> _downloadCapped(
       StreamController<ImageChunkEvent> chunks,
-      {bool prefetch = false}) async {
+      {bool prefetch = false,
+      void Function()? onStart,
+      bool hedge = false,
+      bool Function()? abandoned}) async {
+    // Fail fast to the next candidate (proxy) instead of queueing
+    // a known-dead URL behind 100 visible cards first.
+    if (_isDead) throw StateError('dead image: $url');
+    if (abandoned != null && abandoned()) throw const _StaleLoad();
     _pruneQueue();
     final int limit = prefetch ? _prefetchBelow : _maxActive;
     final bool visibleWaiting = _queue.any((_Waiter w) => !w.prefetch);
     if (_active >= limit || (prefetch && visibleWaiting)) {
-      final _Waiter wait = _Waiter(prefetch);
+      final _Waiter wait =
+          _Waiter(prefetch, abandoned: abandoned, hedge: hedge);
       _queue.add(wait);
       _pruneQueue(keep: wait);
       // The waker counts this slot in _active before completing
@@ -371,8 +498,12 @@ class DiskImage extends ImageProvider<DiskImage> {
     } else {
       _active++;
     }
+    onStart?.call();
     try {
-      return await _download(chunks);
+      // Won/lost while queued: never spend a slot or bandwidth
+      // downloading a poster nobody will show.
+      if (abandoned != null && abandoned()) throw const _StaleLoad();
+      return await _download(chunks, abandoned: abandoned);
     } finally {
       _active--;
       _wakeNext();
@@ -385,28 +516,29 @@ class DiskImage extends ImageProvider<DiskImage> {
   static void _pruneQueue({_Waiter? keep}) {
     if (_queue.isEmpty) return;
     final DateTime now = DateTime.now();
-    int visible = 0;
     int prefetch = 0;
     for (final _Waiter w in _queue) {
-      if (w.prefetch) {
-        prefetch++;
-      } else {
-        visible++;
-      }
+      if (w.prefetch) prefetch++;
     }
     _queue.removeWhere((_Waiter w) {
-      if (identical(w, keep)) return false;
-      final Duration ttl = w.prefetch ? _prefetchQueueTtl : _visibleQueueTtl;
-      final bool expired = now.difference(w.enqueued) > ttl;
-      final bool overflow = w.prefetch
-          ? prefetch > _maxQueuedPrefetch
-          : visible > _maxQueuedVisible;
-      if (!expired && !overflow) return false;
-      if (w.prefetch) {
-        prefetch--;
-      } else {
-        visible--;
+      // Abandoned waiters (racing loser, every interested caller
+      // already has a frame) are dropped even when visible:
+      // they are not a card waiting for a poster any more.
+      if (!identical(w, keep) && (w.abandoned?.call() ?? false)) {
+        if (!w.completer.isCompleted) {
+          w.completer.completeError(const _StaleLoad());
+        }
+        if (w.prefetch) prefetch--;
+        return true;
       }
+      // Visible waiters are never dropped (see _maxActive note):
+      // dropping one left a permanent clapper on screen.
+      if (!w.prefetch || identical(w, keep)) return false;
+      final bool expired =
+          now.difference(w.enqueued) > _prefetchQueueTtl;
+      final bool overflow = prefetch > _maxQueuedPrefetch;
+      if (!expired && !overflow) return false;
+      prefetch--;
       if (!w.completer.isCompleted) {
         w.completer.completeError(const _StaleLoad());
       }
@@ -414,20 +546,38 @@ class DiskImage extends ImageProvider<DiskImage> {
     });
   }
 
-  /// Wake every waiter that now fits: newest visible loads first
-  /// (the cards just scrolled to), prefetch only when no visible
-  /// load is waiting and spare capacity exists.
+  /// Wake every waiter that now fits: OLDEST visible first
+  /// (FIFO). Newest-first starved the first rows for as long as
+  /// Ruposh kept scrolling — each new card jumped ahead of the
+  /// blank ones already on screen, so posters trickled in
+  /// one-by-one and never finished. Prefetch only when no
+  /// visible load is waiting and spare capacity exists.
   static void _wakeNext() {
     _pruneQueue();
     while (_active < _maxActive) {
-      int idx = -1;
-      for (var i = _queue.length - 1; i >= 0; i--) {
-        if (!_queue[i].prefetch) {
-          idx = i;
+      // Direct waiters before hedge waiters (FIFO within each):
+      // a queued card's own poster beats another card's backup.
+      int idx =
+          _queue.indexWhere((_Waiter w) => !w.prefetch && !w.hedge);
+      if (idx < 0) {
+        idx = _queue.indexWhere((_Waiter w) => !w.prefetch);
+        if (idx < 0) break;
+        // Hedge grace: the slot usually freed because the
+        // pair's direct download just finished; its decode
+        // completes the race a few ms later, making this
+        // waiter abandoned. Admitting it instantly downloaded
+        // the loser anyway (unit test: 32/40 proxies hit).
+        // Wait 40ms once, then prune/admit for real. A hanging
+        // direct's rescue is delayed by only that grace.
+        final _Waiter h = _queue[idx];
+        final DateTime now = DateTime.now();
+        if (h.graceUntil == null) {
+          h.graceUntil = now.add(const Duration(milliseconds: 40));
+          Timer(const Duration(milliseconds: 45), _wakeNext);
           break;
         }
+        if (now.isBefore(h.graceUntil!)) break;
       }
-      if (idx < 0) break;
       final _Waiter w = _queue.removeAt(idx);
       _active++;
       w.completer.complete();
@@ -442,15 +592,15 @@ class DiskImage extends ImageProvider<DiskImage> {
     }
   }
 
-  Future<Uint8List> _download(
-      StreamController<ImageChunkEvent> chunks) async {
+  Future<Uint8List> _download(StreamController<ImageChunkEvent> chunks,
+      {bool Function()? abandoned}) async {
     if (_isDead) throw StateError('dead image: $url');
     // One overall deadline, not 7s per stage: the old chain could
     // spend getUrl 7s + close 7s + body-idle 7s on the direct URL
     // before even trying the proxy — ~21s of black card per
     // candidate. Headers must land in 4s, the body may idle 3s
     // between chunks, and the whole download caps at 9s.
-    final DateTime deadline = DateTime.now().add(const Duration(seconds: 9));
+    final DateTime deadline = DateTime.now().add(const Duration(seconds: 7));
     Duration remaining(Duration cap) {
       final Duration left = deadline.difference(DateTime.now());
       if (left <= Duration.zero) throw TimeoutException('image: $url');
@@ -461,16 +611,21 @@ class DiskImage extends ImageProvider<DiskImage> {
         .getUrl(Uri.base.resolve(url))
         .timeout(remaining(const Duration(seconds: 4)));
     request.headers.set(HttpHeaders.acceptHeader, 'image/webp,image/*,*/*;q=0.8');
-    // Javtiful/avtik hotlink-gate bare Dart-UA image requests
-    // (avatar/poster answered 403 -> letter avatar): send a
-    // browser UA + site Referer for those hosts only.
-    final String host = Uri.tryParse(url)?.host ?? '';
+    // Browser UA + own-origin Referer by DEFAULT for every host:
+    // the old app's <img> always sent a browser UA, and many
+    // poster CDNs 403 the bare Dart UA (javtiful/avtik proven;
+    // Show/Drama/photo hosts loaded headerless and blanked the
+    // same way). Caller headers still override both.
+    final Uri? uri = Uri.tryParse(url);
+    final String host = uri?.host ?? '';
+    request.headers.set(HttpHeaders.userAgentHeader,
+        'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36');
     if (host.endsWith('javtiful.com') || host.endsWith('avtik.com')) {
-      request.headers.set(HttpHeaders.userAgentHeader,
-          'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
-          '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36');
       request.headers.set(
           HttpHeaders.refererHeader, 'https://javtiful.com/shorts');
+    } else if (uri != null && host.isNotEmpty) {
+      request.headers.set(HttpHeaders.refererHeader, '${uri.origin}/');
     }
     headers?.forEach((k, v) => request.headers.set(k, v));
     final HttpClientResponse response;
@@ -482,6 +637,10 @@ class DiskImage extends ImageProvider<DiskImage> {
       request.abort();
       rethrow;
     }
+    if (abandoned != null && abandoned()) {
+      request.abort();
+      throw const _StaleLoad();
+    }
     final code = response.statusCode;
     if (code != HttpStatus.ok) {
       _markDead(code);
@@ -492,10 +651,16 @@ class DiskImage extends ImageProvider<DiskImage> {
     // error) is not a poster: fail now so the chain races the
     // next candidate instead of downloading and failing decode.
     final String? mime = response.headers.contentType?.mimeType;
+    // SVG/AVIF pass the image/ test but Flutter cannot decode
+    // them here: they downloaded, failed decode, and the bytes
+    // were disk-cached to fail again on the next visit. Fail
+    // now so the chain tries the proxy (which may transcode).
     if (mime != null &&
-        !mime.startsWith('image/') &&
-        mime != 'application/octet-stream' &&
-        mime != 'binary/octet-stream') {
+        ((!mime.startsWith('image/') &&
+                mime != 'application/octet-stream' &&
+                mime != 'binary/octet-stream') ||
+            mime == 'image/svg+xml' ||
+            mime == 'image/avif')) {
       unawaited(response.drain<void>().catchError((_) {}));
       throw StateError('not an image ($mime): $url');
     }
@@ -504,6 +669,10 @@ class DiskImage extends ImageProvider<DiskImage> {
     int emitted = 0;
     await for (final part
         in response.timeout(const Duration(seconds: 3))) {
+      if (abandoned != null && abandoned()) {
+        request.abort();
+        throw const _StaleLoad();
+      }
       if (DateTime.now().isAfter(deadline)) {
         throw TimeoutException('image: $url');
       }
@@ -566,8 +735,13 @@ class DiskImage extends ImageProvider<DiskImage> {
 /// one download per card instead of two.
 @immutable
 class RacingDiskImage extends ImageProvider<RacingDiskImage> {
+  // 1400ms, not 700: a normal poster on Ruposh's line often
+  // lands in 0.7-1.4s, so the old hedge doubled most cards'
+  // downloads (loser bytes stealing bandwidth from blank
+  // cards). A fast failure (403/timeout) still launches the
+  // proxy at once; only a hanging direct waits the hedge.
   const RacingDiskImage(this.candidates,
-      {this.hedge = const Duration(milliseconds: 700)});
+      {this.hedge = const Duration(milliseconds: 1400)});
   final List<DiskImage> candidates;
   final Duration hedge;
 
@@ -600,15 +774,24 @@ class RacingDiskImage extends ImageProvider<RacingDiskImage> {
         if (fromDisk != null) return fromDisk;
       }
       Object? lastError;
-      for (var i = 0; i < candidates.length; i += 2) {
-        final int end =
-            i + 2 <= candidates.length ? i + 2 : candidates.length;
-        try {
-          return await _racePair(
-              candidates.sublist(i, end), decode, chunks);
-        } catch (e) {
-          lastError = e;
+      for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+          await Future<void>.delayed(const Duration(seconds: 1));
         }
+        for (var i = 0; i < candidates.length; i += 2) {
+          final int end =
+              i + 2 <= candidates.length ? i + 2 : candidates.length;
+          try {
+            return await _racePair(
+                candidates.sublist(i, end), decode, chunks);
+          } catch (e) {
+            lastError = e;
+          }
+        }
+        // Only a transient failure earns the second pass; a real
+        // 403/404 chain answer goes to the placeholder at once
+        // (the widget retries later with backoff).
+        if (lastError == null || !isTransientImageError(lastError)) break;
       }
       throw lastError ?? StateError('image load failed');
     } catch (_) {
@@ -628,10 +811,26 @@ class RacingDiskImage extends ImageProvider<RacingDiskImage> {
     Timer? hedgeTimer;
 
     void launch(DiskImage c) {
+      final bool isFirst = launched == 0;
       launched++;
       unawaited(() async {
         try {
-          final Uint8List bytes = await c._bytes(chunks);
+          final Uint8List bytes = await c._bytes(chunks,
+              hedge: !isFirst,
+              abandoned: () => done.isCompleted, onStart: () {
+            // Hedge clock starts when the direct download really
+            // starts, not while it is still queued: before, every
+            // queued card also queued its proxy after 700ms,
+            // doubling queue pressure exactly when the queue was
+            // the problem.
+            if (isFirst && pair.length > 1 && hedgeTimer == null) {
+              hedgeTimer = Timer(hedge, () {
+                if (!done.isCompleted && launched < pair.length) {
+                  launch(pair[launched]);
+                }
+              });
+            }
+          });
           // The other candidate already won: skip the decode.
           // Its bytes are saved to disk by _bytes either way.
           if (done.isCompleted) return;
@@ -661,13 +860,6 @@ class RacingDiskImage extends ImageProvider<RacingDiskImage> {
     }
 
     launch(pair.first);
-    if (pair.length > 1) {
-      hedgeTimer = Timer(hedge, () {
-        if (!done.isCompleted && launched < pair.length) {
-          launch(pair[launched]);
-        }
-      });
-    }
     return done.future;
   }
 
