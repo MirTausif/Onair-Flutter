@@ -1283,6 +1283,25 @@ Future<bool> play(List<String> urls, List<String> names, int index,
   }
 }
 
+final Set<String> _reelPreloaded = <String>{};
+
+/// Warm the native reel disk cache with the next reels' HLS
+/// manifest + first segments, so swiping to them plays at once
+/// instead of buffering (Ruposh 2026-12-24, JAV Shorts).
+/// Fire-and-forget, deduped per session, native caps the work.
+void preloadReels(List<String> urls, {String referer = ''}) {
+  final List<String> fresh = <String>[
+    for (final String u in urls)
+      if (u.startsWith('http') && _reelPreloaded.add(u)) u,
+  ];
+  if (fresh.isEmpty) return;
+  if (_reelPreloaded.length > 300) _reelPreloaded.clear();
+  _ch.invokeMethod<void>('reelPreload', <String, dynamic>{
+    'urls': fresh.take(4).toList(),
+    'referer': referer,
+  }).catchError((Object _) {});
+}
+
 /// Inline reel video (86 Shorts / 92 Wetreel-Reddit): native ExoPlayer
 /// platform view ('onair/inline', MainActivity.kt) inside the PageView.
 /// Autoplays muted + loops; tap toggles sound; thin seek slider +
@@ -1292,9 +1311,16 @@ Future<bool> play(List<String> urls, List<String> names, int index,
 /// poster underneath stays visible with an honest chip — no silent
 /// jump to the browser/native player.
 class InlineReelVideo extends StatefulWidget {
-  const InlineReelVideo({super.key, required this.url, this.referer = ''});
+  const InlineReelVideo(
+      {super.key,
+      required this.url,
+      this.referer = '',
+      this.cacheMedia = false});
   final String url;
   final String referer;
+  // JAV Shorts: play through the native reel disk cache that
+  // preloadReels() warms for the next reels (no swipe buffering).
+  final bool cacheMedia;
   @override
   State<InlineReelVideo> createState() => _InlineReelVideoState();
 }
@@ -1472,6 +1498,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
             'referer': _cleanReferer(widget.referer),
             'muted': reelMuted.value,
             'loop': true,
+            'reelCache': widget.cacheMedia,
           },
           creationParamsCodec: const StandardMessageCodec(),
           onPlatformViewCreated: (int id) {

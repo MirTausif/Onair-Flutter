@@ -107,6 +107,11 @@ class JavItem {
   // and the actress slug, '' for every other item.
   String shortMedia = '';
   String actSlug = '';
+  // Real actress name from the Shorts API (actress.name). The reel
+  // profile chip must use this, never guess from the caption:
+  // "MOON-044 Hayama Sayuri Part 2" tail-guessing lost the name
+  // and the whole chip vanished (Ruposh 2026-12-24).
+  String actName = '';
   // Javtiful Shorts API extras for the reel UI (0/'' = unknown).
   String actAvatar = '';
   int likes = 0;
@@ -1273,6 +1278,10 @@ bool isLikelyActressName(String name, {bool derived = false}) {
 String actressOfTitle(String title) {
   String t = title
       .replaceAll(RegExp(r'\(Blu-ray Disc\)', caseSensitive: false), '')
+      // Shorts captions end "… Name Part 2": strip the part tail
+      // or the two-word tail is "Sayuri Part" and no name is found.
+      .replaceAll(
+          RegExp(r'\s+Part\s*#?\s*\d{1,3}\s*$', caseSensitive: false), '')
       .trim();
   final List<String> words = t.split(RegExp(r'\s+'));
   if (words.length < 3) return '';
@@ -4651,6 +4660,7 @@ JavItem? _shortFromApi(dynamic raw, String actressSlug) {
   );
   out.shortMedia = media;
   out.actSlug = slug;
+  out.actName = name;
   out.actAvatar = avatar;
   out.likes = _shInt(
       it['likes'] ?? it['like_count'] ?? it['likes_count'] ?? it['likeCount']);
@@ -5525,6 +5535,14 @@ bool _sgJunk(String u) {
       low.contains('icon') ||
       low.contains('1px') ||
       low.contains('-800x445') ||
+      // Video thumbnails are not photos (Ruposh 2026-12-24:
+      // Photos tab showed video covers): Shorts/Javtiful covers
+      // and generic poster/cover art never enter a gallery.
+      low.contains('avtik.com') ||
+      low.contains('shorts/playback') ||
+      low.contains('/cover.') ||
+      low.contains('cover.jpg') ||
+      low.contains('/poster') ||
       low.startsWith('data:') ||
       !isRealPosterUrl(u);
 }
@@ -5779,18 +5797,10 @@ Future<List<StarGallery>> fetchStarGalleries(String name, List<String> aliases,
       'Mitaku',
       filterByName: true,
     ),
-    source(
-      <String>[
-        for (final String n in names)
-          'https://www.eropuru.com/search/?q=${Uri.encodeQueryComponent(n)}',
-      ],
-      'https://www.eropuru.com',
-      RegExp(
-          r'eropuru\.com/(okini|zyoyu|sirizu|tag|ymd|kantoku|janru|maker|package)/',
-          caseSensitive: false),
-      'ep',
-      'EroPuru',
-    ),
+    // EroPuru removed here: its search hits are video package
+    // pages, so Photos showed video covers, not photos
+    // (Ruposh 2026-12-24). Real photo sites above only:
+    // JavPics/PornPics, Babepedia, Freeones, Mitaku.
   ]);
   if (all.isNotEmpty) {
     if (_starGalCache.length > 40) _starGalCache.clear();

@@ -19,7 +19,14 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -126,6 +133,18 @@ class MainActivity : FlutterActivity() {
                             } catch (_: Throwable) { emptyList() }
                             runOnUiThread { result.success(out) }
                         }
+                    }
+                    // JAV Shorts preload (Ruposh 2026-12-24): warm
+                    // the reel disk cache with the next reels so a
+                    // swipe plays at once instead of buffering.
+                    "reelPreload" -> {
+                        val urls = (call.argument<List<*>>("urls") ?: emptyList<Any>())
+                            .mapNotNull { it as? String }
+                            .filter { it.startsWith("http") }
+                            .take(4)
+                        ReelCache.preload(this, urls,
+                            call.argument<String>("referer") ?: "")
+                        result.success(null)
                     }
                     // getString throws ClassCastException on a key the
                     // native side stored as Int/Long (playerRestore*);
@@ -974,6 +993,116 @@ object SharedMiniPlayer {
 }
 
 /**
+ * Reel disk cache + preloader (JAV Shorts, Ruposh 2026-12-24):
+ * the next 2-3 reels' HLS manifest + first segments are written
+ * into a shared SimpleCache before the swipe, and the inline
+ * player reads through the same cache — swipe = instant play,
+ * no buffering spinner. Cache is size-capped LRU, app cache dir.
+ */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+object ReelCache {
+    @Volatile private var cache: SimpleCache? = null
+    private val inFlight = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val exec = java.util.concurrent.Executors.newFixedThreadPool(2)
+
+    fun get(context: Context): SimpleCache =
+        cache ?: synchronized(this) {
+            cache ?: SimpleCache(
+                java.io.File(context.cacheDir, "reel_cache"),
+                LeastRecentlyUsedCacheEvictor(300L * 1024 * 1024),
+                androidx.media3.database.StandaloneDatabaseProvider(context)
+            ).also { cache = it }
+        }
+
+    /** DataSource factory reading/writing the reel cache. */
+    fun factory(context: Context, upstream: DataSource.Factory): DataSource.Factory =
+        CacheDataSource.Factory()
+            .setCache(get(context))
+            .setUpstreamDataSourceFactory(upstream)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+
+    fun preload(context: Context, urls: List<String>, referer: String) {
+        val app = context.applicationContext
+        for (url in urls) {
+            if (!inFlight.add(url)) continue
+            exec.execute {
+                try { warm(app, url, referer) }
+                catch (_: Exception) { }
+                finally { inFlight.remove(url) }
+            }
+        }
+    }
+
+    private fun httpFactory(referer: String, url: String): DataSource.Factory {
+        val clean = ScopedHttpDataSourceFactory.cleanReferer(referer)
+        return ScopedHttpDataSourceFactory(
+            "Mozilla/5.0 (Linux; Android 13; RMX3363) " +
+                "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/124.0 Mobile Safari/537.36",
+            if (clean != null) mapOf("Referer" to clean) else emptyMap(),
+            setOfNotNull(ScopedHttpDataSourceFactory.hostOf(url),
+                ScopedHttpDataSourceFactory.hostOf(clean)))
+    }
+
+    private fun cacheOne(context: Context, url: String, referer: String) {
+        val ds = factory(context, httpFactory(referer, url)).createDataSource()
+        CacheWriter(ds, DataSpec(android.net.Uri.parse(url)), ByteArray(128 * 1024), null)
+            .cache()
+    }
+
+    private fun fetchText(url: String, referer: String): String {
+        val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        conn.connectTimeout = 8000
+        conn.readTimeout = 8000
+        conn.setRequestProperty("User-Agent",
+            "Mozilla/5.0 (Linux; Android 13; RMX3363) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36")
+        if (referer.isNotEmpty()) conn.setRequestProperty("Referer", referer)
+        return conn.inputStream.bufferedReader().use { it.readText() }
+    }
+
+    private fun warm(context: Context, url: String, referer: String) {
+        if (!url.contains(".m3u8")) { cacheOne(context, url, referer); return }
+        // Cache the manifest itself, then the first segments of
+        // the highest-bandwidth variant (first ~30s of the reel).
+        cacheOne(context, url, referer)
+        var playlistUrl = url
+        var body = fetchText(url, referer)
+        if (body.contains("#EXT-X-STREAM-INF")) {
+            var bestBw = -1L
+            var best: String? = null
+            var pendingBw = 0L
+            for (line in body.lines()) {
+                val t = line.trim()
+                if (t.startsWith("#EXT-X-STREAM-INF")) {
+                    pendingBw = Regex("BANDWIDTH=(\\d+)").find(t)
+                        ?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                } else if (t.isNotEmpty() && !t.startsWith("#")) {
+                    if (pendingBw >= bestBw) { bestBw = pendingBw; best = t }
+                    pendingBw = 0L
+                }
+            }
+            if (best != null) {
+                playlistUrl = java.net.URL(java.net.URL(url), best).toString()
+                cacheOne(context, playlistUrl, referer)
+                body = fetchText(playlistUrl, referer)
+            }
+        }
+        var n = 0
+        for (line in body.lines()) {
+            val t = line.trim()
+            if (t.isEmpty() || t.startsWith("#")) continue
+            if (n >= 8) break
+            n++
+            try {
+                cacheOne(context,
+                    java.net.URL(java.net.URL(playlistUrl), t).toString(), referer)
+            } catch (_: Exception) { }
+        }
+    }
+}
+
+/**
  * Inline reel video factory (86 JAV Shorts / 92 Wetreel-Reddit).
  * Creation params: url, referer, muted, loop. Per-view channel
  * "onair/inline_<id>": play / pause / setMuted / seekTo / state
@@ -1080,6 +1209,15 @@ class InlineVideoView(
                 else emptyMap()) + extraHeaders,
                 setOfNotNull(ScopedHttpDataSourceFactory.hostOf(url),
                     ScopedHttpDataSourceFactory.hostOf(cleanReferer)))
+            // JAV Shorts: read through the preloaded reel cache
+            // and start on a small buffer (fast first frame, deep
+            // buffer behind it) so swipes do not buffer.
+            val reelCache = params["reelCache"] as? Boolean ?: false
+            val dsFactory: DataSource.Factory = if (reelCache) {
+                ReelCache.factory(context, DefaultDataSource.Factory(context, http))
+            } else {
+                DefaultDataSource.Factory(context, http)
+            }
             val p = ExoPlayer.Builder(context)
                 // Decoder fallback: first-choice decoder failing
                 // (HEVC profile this phone rejects) left audio
@@ -1087,8 +1225,16 @@ class InlineVideoView(
                 .setRenderersFactory(
                     DefaultRenderersFactory(context)
                         .setEnableDecoderFallback(true))
+                .setLoadControl(
+                    DefaultLoadControl.Builder()
+                        .setBufferDurationsMs(
+                            if (reelCache) 30000 else 50000,
+                            if (reelCache) 60000 else 50000,
+                            if (reelCache) 1000 else 2500,
+                            if (reelCache) 2000 else 5000)
+                        .build())
                 .setMediaSourceFactory(
-                    DefaultMediaSourceFactory(DefaultDataSource.Factory(context, http)))
+                    DefaultMediaSourceFactory(dsFactory))
                 .build()
             player = p
             if (sharedMini) {

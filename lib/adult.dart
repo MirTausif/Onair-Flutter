@@ -679,6 +679,7 @@ class ShortsMeta {
       'poster': item.poster,
       'media': item.shortMedia,
       'slug': item.actSlug,
+      'actName': item.actName,
       'avatar': item.actAvatar,
       'views': item.views,
       'likes': item.likes,
@@ -737,6 +738,7 @@ class ShortsMeta {
     );
     out.shortMedia = media;
     out.actSlug = '${m['slug'] ?? ''}';
+    out.actName = '${m['actName'] ?? ''}';
     out.actAvatar = '${m['avatar'] ?? ''}';
     out.likes = (m['likes'] as num?)?.toInt() ?? 0;
     out.comments = (m['comments'] as num?)?.toInt() ?? 0;
@@ -3243,7 +3245,8 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                                             name: name,
                                             domain: strip[idx][1])),
                                     const SizedBox(height: 3),
-                                    Text(name,
+                                    Text(
+                                        name.isEmpty ? 'Javtiful' : name,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(fontSize: 10)),
@@ -7801,6 +7804,17 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     if (st != null) {
       final Set<String> seen = <String>{};
       for (final String u in st.gallery) {
+        // Seed "gallery" rows can carry video posters/covers;
+        // Photos = real photos only (Ruposh 2026-12-24).
+        final String low = u.toLowerCase();
+        if (low.contains('avtik.com') ||
+            low.contains('shorts/playback') ||
+            low.contains('/cover.') ||
+            low.contains('cover.jpg') ||
+            low.contains('/poster') ||
+            low.contains('javtiful.com')) {
+          continue;
+        }
         if (isRealPosterUrl(u) && seen.add(u)) seed.add(u);
       }
     }
@@ -9318,6 +9332,15 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
 
   void _prefetch(int i) {
     final int gen = _loadGen;
+    // Preload next 3 reels' media into the native disk cache
+    // (manifest + first segments) so a swipe starts instantly
+    // instead of buffering (Ruposh 2026-12-24). shortMedia is
+    // known from the API, no resolve wait.
+    preloadReels(<String>[
+      for (final int j in <int>[i + 1, i + 2, i + 3])
+        if (j >= 0 && j < _items.length && _items[j].shortMedia.isNotEmpty)
+          _items[j].shortMedia,
+    ], referer: 'https://javtiful.com/shorts');
     // Infinite reel: resolved-stream cache must not grow forever.
     _streams.removeWhere((int k, AdultServer? v) => k < i - 2 || k > i + 8);
     for (final int j in <int>[i - 1, i, i + 1, i + 2, i + 3]) {
@@ -9410,6 +9433,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
   }
 
   void _openProfile(String name, String photo) {
+    if (name.trim().isEmpty) return;
     pushOnce(
         context,
         MaterialPageRoute<void>(
@@ -9796,7 +9820,19 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
         },
         itemBuilder: (BuildContext context, int i) {
           final JavItem item = _items[i];
-          final String name = actressOfTitle(item.title);
+          // Real API name first, slug second, caption guess last.
+          // Caption-only guessing lost "… Part 2" reels and the
+          // profile chip vanished (Ruposh 2026-12-24).
+          final String name = item.actName.isNotEmpty
+              ? item.actName
+              : item.actSlug.isNotEmpty
+                  ? item.actSlug
+                      .split('-')
+                      .map((String w) => w.isEmpty
+                          ? w
+                          : '${w[0].toUpperCase()}${w.substring(1)}')
+                      .join(' ')
+                  : actressOfTitle(item.title);
           final AdultServer? srv = _streams[i];
           final bool resolving = _resolving.contains(i);
           final String photo =
@@ -9842,7 +9878,8 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                             InlineReelVideo(
                                 key: ValueKey<String>(srv.streamUrl),
                                 url: srv.streamUrl,
-                                referer: srv.pageUrl),
+                                referer: srv.pageUrl,
+                                cacheMedia: true),
                           const Positioned(
                             left: 0,
                             right: 0,
@@ -9971,8 +10008,10 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        if (name.isNotEmpty)
-                          Row(children: <Widget>[
+                        // Profile chip ALWAYS visible (old reel):
+                        // avatar + name/@handle + Follow, tap =
+                        // Shorts profile. Never gated on a guess.
+                        Row(children: <Widget>[
                             InkWell(
                               customBorder: const CircleBorder(),
                               onTap: () => _openProfile(name, avatarUrl),
@@ -9993,7 +10032,10 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                                           ? null
                                           : (Object e, StackTrace? st) {},
                                   child: avatarUrl.isEmpty
-                                      ? Text(name[0].toUpperCase(),
+                                      ? Text(
+                                          name.isEmpty
+                                              ? 'J'
+                                              : name[0].toUpperCase(),
                                           style: const TextStyle(
                                               color: Colors.white,
                                               fontWeight: FontWeight.w800))
