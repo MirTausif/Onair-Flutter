@@ -284,7 +284,8 @@ final RegExp _embedHostRe = RegExp(
     r'sbplay\.[a-z]+|goload\.[a-z]+|fembed\.[a-z]+|'
     r'streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|'
     r'megaplay\.buzz|rabbitstream\.net|dokicloud\.one|'
-    r'vidcloud\.[a-z]+|javclan\.com|javship\.tv)$');
+    r'vidcloud\.[a-z]+|javclan\.com|javship\.tv|1anime\.site|'
+    r'vidup\.site|flixcloud\.[a-z]+)$');
 
 /// Landing/embed HTML, not media: a known embed host (Vidara,
 /// LuluVid, FileMoon, VidHide, StreamWish, TurboVid, Vidmoly,
@@ -301,8 +302,26 @@ bool isLandingEmbedUrl(String url) {
     return false;
   }
   if (isDirectStreamUrl(url)) return false;
-  if (_embedHostRe.hasMatch(uri.host.toLowerCase())) return true;
+  final host = uri.host.toLowerCase();
+  if (_embedHostRe.hasMatch(host)) return true;
   final path = uri.path.toLowerCase();
+  // Anime episode/watch pages are landing pages, never files: the
+  // per-site resolvers below turn them into embed options, and when
+  // those fail the hidden-browser fallback must still trigger for
+  // them (AnimeSuge/Aniwatch/AnimeDekho/AnimeLok were missing here,
+  // so their episode HTML was dropped with no fallback at all).
+  if ((host == 'anix.com.co' || host == 'animesuge.cz') &&
+      (path.contains('/ep-') || path.startsWith('/watch/') ||
+          path.startsWith('/anime/'))) {
+    return true;
+  }
+  if (host == 'aniwatch.co.at' && path.contains('-episode-')) return true;
+  if ((host == 'animedekho.tv' || host.endsWith('.animedekho.tv')) &&
+      (path.startsWith('/episode/') || path.startsWith('/series/') ||
+          path.startsWith('/movie/'))) {
+    return true;
+  }
+  if (host == 'animelok.cc' && path.startsWith('/watch/')) return true;
   if (RegExp(r'/(e|embed|player|watch)/[a-z0-9._~%/-]+$').hasMatch(path) ||
       path.contains('/embed-')) {
     return true;
@@ -3790,6 +3809,49 @@ String? extractDirectStream(String html, String pageUrl) {
   return null;
 }
 
+/// player.php?url=<embed> (and nested) unwrap; null when [url] is
+/// not such a wrapper. The inner embed keeps its own origin as the
+/// player referer, so the wrapper must never reach the player.
+String? _playerPhpUnwrap(String url) {
+  var current = url.trim();
+  var unwrapped = false;
+  for (var i = 0; i < 3; i++) {
+    final uri = Uri.tryParse(current);
+    if (uri == null || !uri.path.toLowerCase().endsWith('/player.php')) {
+      break;
+    }
+    final inner = uri.queryParameters['url'] ?? '';
+    if (!inner.startsWith('http')) break;
+    current = inner;
+    unwrapped = true;
+  }
+  return unwrapped ? current : null;
+}
+
+/// Anime landing/embed URL (episode page or its embed hosts): gets
+/// the longer resolve cap + hidden fallback at any hop depth,
+/// because MegaPlay's stream only exists after JS (getSources enc)
+/// and 1anime -> megaplay is already hop depth 1.
+bool _isAnimeLandingUrl(String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null) return false;
+  final host = uri.host.toLowerCase();
+  return host == 'anix.com.co' ||
+      host == 'animesuge.cz' ||
+      host == 'aniwatch.co.at' ||
+      host == 'animedekho.tv' ||
+      host.endsWith('.animedekho.tv') ||
+      host == 'animelok.cc' ||
+      host == 'megaplay.buzz' ||
+      host.endsWith('.megaplay.buzz') ||
+      host == '1anime.site' ||
+      host.endsWith('.1anime.site') ||
+      host == 'vidup.site' ||
+      host.startsWith('flixcloud.') ||
+      uri.path.toLowerCase().endsWith('/gogo-player.php') ||
+      uri.path.toLowerCase().endsWith('/play2.php');
+}
+
 /// Nested embed pages inside an embed page (old javEmbedHop, bounded):
 /// iframe src, data-embed(s) base64, quoted known-embed URLs.
 List<String> _embedHopCandidates(String html, String pageUrl) {
@@ -3798,6 +3860,10 @@ List<String> _embedHopCandidates(String html, String pageUrl) {
   final seen = <String>{pageUrl};
   void add(String raw, {bool iframe = false}) {
     var u = raw.trim();
+    // player.php?url=<embed> wrapper (AnimeDekho sources): the real
+    // embed is the inner URL, never the wrapper page.
+    final wrapped = _playerPhpUnwrap(u);
+    if (wrapped != null) u = wrapped;
     if (u.startsWith('//')) u = 'https:$u';
     final base = Uri.tryParse(pageUrl);
     if (base != null && u.startsWith('/')) u = base.resolve(u).toString();
@@ -3842,6 +3908,20 @@ List<String> _embedHopCandidates(String html, String pageUrl) {
       add(latin1.decode(base64Decode(_b64Norm(m.group(1)!))));
     } catch (_) {
       // Ignore a malformed data-embed payload.
+    }
+  }
+  // Aniwatch episode posts: embeds are base64 in data-hash
+  // (1anime.site/megaplay, megaplay.buzz, vidup.site). Only
+  // data-embed was decoded before, so Aniwatch never resolved.
+  for (final m in RegExp(r'''data-hash\s*=\s*["']([A-Za-z0-9+/=_-]{20,})["']''',
+          caseSensitive: false)
+      .allMatches(text)) {
+    try {
+      final decoded =
+          latin1.decode(base64Decode(_b64Norm(m.group(1)!))).trim();
+      if (decoded.startsWith('http')) add(decoded, iframe: true);
+    } catch (_) {
+      // Ignore a malformed data-hash payload.
     }
   }
   for (final m in RegExp(
@@ -3985,20 +4065,32 @@ Future<({String html, String direct})> _fetchEmbedPage(
 /// Positive-only embed resolution cache (10 min, old CG_PRE): a
 /// verified file is reused; a failure is never cached, so a retry
 /// after Verify / a transient timeout resolves fresh.
-final Map<String, (DateTime, String)> _embedCache = {};
+final Map<String, (DateTime, String, String)> _embedCache = {};
 
-Future<String?> _resolveEmbedUrl(String url, String referer,
+/// Resolves one embed/landing URL to (direct file, embed URL the
+/// file was found on). The embed URL matters: the player referer
+/// must be the EMBED origin (MegaPlay master m3u8 403s without
+/// Referer https://megaplay.buzz/), not the episode-page origin
+/// the option started from.
+Future<(String, String)?> _resolveEmbedUrl(String url, String referer,
     {int depth = 0, Set<String>? seen}) async {
   if (isAdStreamUrl(url)) return null;
+  final unwrapped = _playerPhpUnwrap(url);
+  if (unwrapped != null) {
+    final origin = Uri.tryParse(url)?.origin ?? '';
+    return _resolveEmbedUrl(unwrapped, origin.isEmpty ? referer : '$origin/',
+        depth: depth, seen: seen);
+  }
   final hit = _embedCache[url];
   if (hit != null &&
       DateTime.now().difference(hit.$1) < const Duration(minutes: 10)) {
-    return isAdStreamUrl(hit.$2) ? null : hit.$2;
+    return isAdStreamUrl(hit.$2) ? null : (hit.$2, hit.$3);
   }
   final visited = seen ?? <String>{};
   if (!visited.add(url) || visited.length > 8) return null;
   final page = await _fetchEmbedPage(url, referer);
   String? direct = page.direct.isNotEmpty ? page.direct : null;
+  var embedUrl = url;
   if (direct == null && page.html.isNotEmpty) {
     direct = extractDirectStream(page.html, url);
     // Doodstream family: file only exists after the pass_md5 call.
@@ -4014,31 +4106,55 @@ Future<String?> _resolveEmbedUrl(String url, String referer,
         ]);
         for (final t in tries) {
           if (t != null) {
-            direct = t;
+            direct = t.$1;
+            embedUrl = t.$2;
             break;
           }
         }
       }
     }
   }
-  // JS-built embed players (xMovies dood/mixdrop/streamtape rows
-  // played in the browser but never resolved from raw HTML): read
-  // the rendered page in the hidden browser (old hiddenPageText)
-  // and extract from that. Known embed hosts only, depth 0.
-  if (direct == null && depth == 0 && isLandingEmbedUrl(url)) {
+  // JS-built embed players (xMovies dood/mixdrop/streamtape rows,
+  // MegaPlay getSources-enc, FlixCloud): read the rendered page in
+  // the hidden browser (old hiddenPageText) and extract from that.
+  // Anime embeds reach here at hop depth 1+ (Aniwatch data-hash ->
+  // 1anime -> megaplay), so the old depth-0-only gate meant the
+  // fallback never fired for them; anime landing URLs fire at any
+  // depth, other known embed hosts stay depth 0.
+  if (direct == null &&
+      isLandingEmbedUrl(url) &&
+      (depth == 0 || _isAnimeLandingUrl(url))) {
     final String? rendered =
-        await nativeHiddenPage(url, waitFor: 'video', timeoutSec: 14);
+        await nativeHiddenPage(url,
+        // Anime embeds: wait for the actual manifest in the DOM,
+        // not the word 'video' (present in scripts before
+        // getSources returns); timeout still returns last HTML.
+        waitFor: _isAnimeLandingUrl(url) ? '.m3u8' : 'video',
+        timeoutSec: 12);
     if (rendered != null && rendered.isNotEmpty) {
       direct = extractDirectStream(rendered, url);
       direct ??= await resolveDoodPassMd5(rendered, url);
+      if (direct == null && depth < 2) {
+        // Rendered page may only reveal the nested embed iframe
+        // (1anime shell -> megaplay): hop once from the render.
+        for (final hop in _embedHopCandidates(rendered, url)) {
+          final t = await _resolveEmbedUrl(hop, url,
+              depth: depth + 1, seen: {...visited});
+          if (t != null) {
+            direct = t.$1;
+            embedUrl = t.$2;
+            break;
+          }
+        }
+      }
     }
   }
   if (direct != null && !isLandingEmbedUrl(direct) && !isAdStreamUrl(direct)) {
     if (_embedCache.length >= 60) {
       _embedCache.remove(_embedCache.keys.first);
     }
-    _embedCache[url] = (DateTime.now(), direct);
-    return direct;
+    _embedCache[url] = (DateTime.now(), direct, embedUrl);
+    return (direct, embedUrl);
   }
   return null;
 }
@@ -4054,15 +4170,18 @@ Future<List<StreamOption>> resolveLandingOptions(
     List<StreamOption> options) async {
   if (!options.any((o) => o.isLanding)) return options;
   var landingSeen = 0;
-  final jobs = <Future<String?>>[
+  final jobs = <Future<(String, String)?>>[
     for (final o in options)
       if (o.isLanding && ++landingSeen <= 8)
-        // One hung embed host must not hold every other server:
-        // 16s cap, that row drops and auto-next plays the rest.
-        _resolveEmbedUrl(o.url, o.referer)
-            .timeout(const Duration(seconds: 12), onTimeout: () => null)
+        // One hung embed host must not hold every other server.
+        // Anime embeds need fetch + hop + hidden render (12s), so
+        // their cap is 28s; the old flat 12s cap killed the hidden
+        // fallback (14s) before it could ever return. Others 16s.
+        _resolveEmbedUrl(o.url, o.referer).timeout(
+            Duration(seconds: _isAnimeLandingUrl(o.url) ? 28 : 16),
+            onTimeout: () => null)
       else
-        Future<String?>.value(null)
+        Future<(String, String)?>.value(null)
   ];
   final resolved = await Future.wait(jobs);
   final out = <StreamOption>[];
@@ -4077,11 +4196,14 @@ Future<List<StreamOption>> resolveLandingOptions(
       if (seenUrls.add(o.url)) out.add(o);
       continue;
     }
-    final direct = resolved[i];
-    if (direct == null || isAdStreamUrl(direct) || !seenUrls.add(direct)) {
+    final hit = resolved[i];
+    if (hit == null || isAdStreamUrl(hit.$1) || !seenUrls.add(hit.$1)) {
       continue;
     }
-    final origin = Uri.tryParse(o.url)?.origin ?? '';
+    final direct = hit.$1;
+    // Embed origin, not episode origin: MegaPlay's master m3u8
+    // answers 403 without Referer https://megaplay.buzz/.
+    final origin = Uri.tryParse(hit.$2)?.origin ?? '';
     out.add(StreamOption(
         label: o.label,
         url: direct,
@@ -5317,6 +5439,672 @@ Future<List<StreamOption>> _mlbdWorkerDownloads(ShowSource s,
   }
 }
 
+/// ------------------------------------------------------------------
+/// Anime per-site playback resolvers (2026-12-24).
+///
+/// specOptions only builds the episode-page URL for anime sites and
+/// the generic landing regex finds no stream on those pages (AJAX /
+/// API / base64 / gated-watch shapes), so every anime source dropped
+/// and auto-next starved. These are the old app / collector routes:
+///  - Anix / AnimeSuge: title data-id -> /ajax/episode/list/{id}
+///    (data-ids) -> /ajax/server/list?servers= -> /ajax/server?get=
+///    (megaplay.buzz/stream/s-2/{id}/{sub|dub}, gogo-player.php…)
+///  - AnimeLok: /api/servers?id={anilistId}&ep={n} (the watch page
+///    itself is a Cloudflare SPA shell); Hindi/Multi audio first.
+///  - Aniwatch: episode post data-hash base64 embeds
+///    (1anime.site/megaplay -> megaplay.buzz, vidup.site).
+///  - AnimeDekho: episode data-title/data-term + nonce ->
+///    POST wp-json/dgt/v1/watch -> embed sources by rank, Hindi
+///    first; NeoCDN play2.php -> fetch.php JSON, Ravok/VidStream
+///    getVideo, player.php?url= unwrap. A gated watch answer is
+///    honoured (no gate bypass): empty here, caller falls through.
+/// Returned rows are embed options (referer = episode page) or, for
+/// Dekho Neo/Ravok, direct files (referer = embed). The caller runs
+/// resolveLandingOptions, which stamps the EMBED origin as referer.
+/// ------------------------------------------------------------------
+
+/// Bounded anime API/AJAX fetch: native first (WebView cookies/UA,
+/// method/body/headers for Dekho watch + AJAX header), Dart fallback
+/// only when native is unavailable. Null on any non-2xx/3xx.
+Future<String?> _animeFetch(String url, String referer,
+    {String method = 'GET',
+    String body = '',
+    Map<String, String> headers = const <String, String>{}}) async {
+  final native = await nativeHttpText(url,
+      referer: referer,
+      method: method,
+      body: body,
+      headers: headers,
+      timeoutSec: 8);
+  if (native != null) {
+    final status = (native['status'] as num).toInt();
+    final text = '${native['body'] ?? ''}';
+    if (status >= 200 && status < 400 && text.isNotEmpty) return text;
+    if (status >= 400 && status < 500) return null;
+    // 5xx / empty: Dart retry below.
+  }
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+  try {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.host.isEmpty) return null;
+    final req = await client
+        .openUrl(method, uri)
+        .timeout(const Duration(seconds: 6));
+    req.headers.set(HttpHeaders.userAgentHeader, _ua);
+    req.headers.set(HttpHeaders.acceptHeader,
+        'text/html,application/xhtml+xml,application/json');
+    if (referer.isNotEmpty) {
+      req.headers.set(HttpHeaders.refererHeader, referer);
+    }
+    headers.forEach((k, v) => req.headers.set(k, v));
+    if (body.isNotEmpty) req.write(body);
+    final res = await req.close().timeout(const Duration(seconds: 8));
+    if (res.statusCode < 200 || res.statusCode >= 400) {
+      await res.drain<void>().timeout(const Duration(seconds: 3),
+          onTimeout: () {});
+      return null;
+    }
+    final buf = StringBuffer();
+    var bytes = 0;
+    await for (final chunk in res
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .timeout(const Duration(seconds: 8))) {
+      bytes += chunk.length;
+      if (bytes > 4 * 1024 * 1024) return null;
+      buf.write(chunk);
+    }
+    final text = buf.toString();
+    return text.isEmpty ? null : text;
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+const Map<String, String> _ajaxHeaders = {
+  'X-Requested-With': 'XMLHttpRequest',
+};
+
+String _animeAttr(String tag, String name) {
+  final m = RegExp('$name\\s*=\\s*["\']([^"\']*)["\']', caseSensitive: false)
+      .firstMatch(tag);
+  return (m?.group(1) ?? '').replaceAll('&amp;', '&').trim();
+}
+
+/// Anix / AnimeSuge AJAX chain -> embed options, sub servers first
+/// then dub (both kept; a dub-only episode still plays).
+Future<List<StreamOption>> _anixSugeOptions(
+    ShowSource s, int episode, int season) async {
+  final page = s.pageUrl.replaceAll(RegExp(r'/$'), '');
+  final epUrl = '$page/ep-$episode';
+  final titleHtml = await _animeFetch(s.pageUrl, '${s.origin}/');
+  if (titleHtml == null) return const [];
+  final mid = RegExp(r'data-(?:manga-)?id="(\d+)"').firstMatch(titleHtml);
+  if (mid == null) return const [];
+  final epList = await _animeFetch(
+      '${s.origin}/ajax/episode/list/${mid.group(1)}', epUrl,
+      headers: _ajaxHeaders);
+  if (epList == null) return const [];
+  String epHtml = epList;
+  try {
+    final j = jsonDecode(epList);
+    if (j is Map && j['result'] is String) epHtml = j['result'] as String;
+  } catch (_) {
+    // Raw HTML answer: parse it as-is.
+  }
+  String? ids;
+  for (final m
+      in RegExp(r'<a [^>]*>', caseSensitive: false).allMatches(epHtml)) {
+    final tag = m.group(0)!;
+    if (_animeAttr(tag, 'data-slug') == '$episode') {
+      ids = _animeAttr(tag, 'data-ids');
+      break;
+    }
+  }
+  if (ids == null || ids.isEmpty) return const [];
+  final srvList = await _animeFetch(
+      '${s.origin}/ajax/server/list?servers=${Uri.encodeQueryComponent(ids)}',
+      epUrl,
+      headers: _ajaxHeaders);
+  if (srvList == null) return const [];
+  String srvHtml = srvList;
+  try {
+    final j = jsonDecode(srvList);
+    if (j is Map && j['result'] is String) srvHtml = j['result'] as String;
+  } catch (_) {
+    // Raw HTML answer: parse it as-is.
+  }
+  // (type, name, linkId) in page order; Anix ani-server-type,
+  // AnimeSuge server-type (collector-proven shapes).
+  final servers = <(String, String, String)>[];
+  for (final block
+      in srvHtml.split(RegExp(r'(?:ani-)?server-type type')).skip(1)) {
+    final type = _animeAttr(block, 'data-type').toLowerCase();
+    for (final m in RegExp(
+            r'class="server"[^>]*data-link-id="([^"]+)"[^>]*>\s*<div><span>([^<]*)</span>',
+            caseSensitive: false)
+        .allMatches(block)) {
+      servers.add((type, m.group(2)!.trim(), m.group(1)!));
+    }
+  }
+  if (servers.isEmpty) return const [];
+  int rank(String t) => t == 'sub' ? 0 : (t == 'dub' ? 1 : 2);
+  final ordered = [...servers]
+    ..sort((a, b) => rank(a.$1).compareTo(rank(b.$1)));
+  final picked = ordered.take(6).toList();
+  final embeds = await Future.wait([
+    for (final sv in picked)
+      _animeFetch(
+          '${s.origin}/ajax/server?get=${Uri.encodeQueryComponent(sv.$3)}',
+          epUrl,
+          headers: _ajaxHeaders)
+  ]);
+  final out = <StreamOption>[];
+  for (var i = 0; i < picked.length; i++) {
+    final body = embeds[i];
+    if (body == null) continue;
+    var url = '';
+    try {
+      final j = jsonDecode(body);
+      if (j is Map && j['result'] is Map) {
+        url = '${(j['result'] as Map)['url'] ?? ''}'.trim();
+      }
+    } catch (_) {
+      // Non-JSON answer: no embed to trust.
+    }
+    if (url.startsWith('//')) url = 'https:$url';
+    if (url.startsWith('/')) url = '${s.origin}$url';
+    url = _playerPhpUnwrap(url) ?? url;
+    if (!url.startsWith('http') || isAdStreamUrl(url)) continue;
+    if (out.any((o) => o.url == url)) continue;
+    final type = picked[i].$1;
+    final name = picked[i].$2.isEmpty ? 'Server' : picked[i].$2;
+    out.add(StreamOption(
+        label:
+            '$name${type.isEmpty ? '' : ' · ${type[0].toUpperCase()}${type.substring(1)}'} · ${s.siteName}',
+        url: url,
+        server: name,
+        referer: epUrl,
+        episode: episode,
+        season: season));
+  }
+  return out;
+}
+
+/// AnimeLok /api/servers -> embed options. Hindi/Multi audio rows
+/// first (catalogue preference), then dub, then sub; MegaPlay
+/// before FlixCloud inside one audio tier (MegaPlay extraction is
+/// proven, FlixCloud relies on the hidden fallback).
+Future<List<StreamOption>> _animeLokOptions(
+    ShowSource s, int episode, int season) async {
+  final parts =
+      Uri.tryParse(s.pageUrl)?.path.split('/').where((e) => e.isNotEmpty);
+  final id = (parts == null || parts.isEmpty) ? '' : parts.last;
+  if (!RegExp(r'^\d+$').hasMatch(id)) return const [];
+  final watchUrl = '${s.origin}/watch/$id?ep=$episode';
+  final body = await _animeFetch(
+      '${s.origin}/api/servers?id=$id&ep=$episode', watchUrl);
+  if (body == null) return const [];
+  List<dynamic> rows = const [];
+  try {
+    final j = jsonDecode(body);
+    if (j is Map && j['servers'] is List) rows = j['servers'] as List;
+  } catch (_) {
+    return const [];
+  }
+  int score(Map r) {
+    final langs = <String>[
+      '${r['language'] ?? ''}',
+      if (r['languages'] is List)
+        for (final l in r['languages'] as List) '$l',
+      if (r['tracks'] is List)
+        for (final t in r['tracks'] as List)
+          if (t is Map) '${t['language'] ?? t['lang'] ?? ''}',
+    ].join(' ').toLowerCase();
+    final type = '${r['type'] ?? ''}'.toLowerCase();
+    if (langs.contains('hindi')) return 0;
+    if (langs.contains('multi')) return 1;
+    if (type == 'dub') return 2;
+    return 3;
+  }
+
+  String langLabel(Map r) {
+    final langs = <String>[
+      '${r['language'] ?? ''}',
+      if (r['languages'] is List)
+        for (final l in r['languages'] as List) '$l',
+    ].where((e) => e.trim().isNotEmpty).toList();
+    if (langs.isEmpty) return '';
+    final l = langs.first.trim();
+    return '${l[0].toUpperCase()}${l.substring(1)} ';
+  }
+
+  final maps = rows.whereType<Map>().toList();
+  final indexed = [for (var i = 0; i < maps.length; i++) (i, maps[i])]
+    ..sort((a, b) {
+      final byScore = score(a.$2).compareTo(score(b.$2));
+      if (byScore != 0) return byScore;
+      final aMega = '${a.$2['url'] ?? ''}'.contains('megaplay') ? 0 : 1;
+      final bMega = '${b.$2['url'] ?? ''}'.contains('megaplay') ? 0 : 1;
+      if (aMega != bMega) return aMega.compareTo(bMega);
+      return a.$1.compareTo(b.$1);
+    });
+  final out = <StreamOption>[];
+  for (final (_, r) in indexed) {
+    var url = '${r['url'] ?? ''}'.trim();
+    url = _playerPhpUnwrap(url) ?? url;
+    if (!url.startsWith('http') || isAdStreamUrl(url)) continue;
+    if (out.any((o) => o.url == url)) continue;
+    final name = '${r['server'] ?? 'Server'}'.trim();
+    final type = '${r['type'] ?? ''}'.trim().toLowerCase();
+    out.add(StreamOption(
+        label:
+            '$name · ${langLabel(r)}${type.isEmpty ? '' : '${type[0].toUpperCase()}${type.substring(1)} · '}AnimeLok',
+        url: url,
+        server: name.isEmpty ? 'AnimeLok' : name,
+        referer: watchUrl,
+        episode: episode,
+        season: season));
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+/// Aniwatch episode post -> data-hash embed options. The audio the
+/// catalogue spec proves (sub/dub letter) goes first, the other
+/// kept after it.
+Future<List<StreamOption>> _aniwatchOptions(
+    ShowSource s, int episode, int season) async {
+  final spec = specOptions(s, episode: episode, season: season);
+  final epUrl = spec.isNotEmpty
+      ? spec.first.url
+      : '${s.origin}/${s.pageUrl.replaceAll(RegExp(r'/$'), '').split('/').last}-episode-$episode-english-subbed/';
+  final html = await _animeFetch(epUrl, s.pageUrl);
+  if (html == null) return const [];
+  var wantDub = epUrl.contains('dub');
+  for (final part in s.spec.split(';')) {
+    final m = RegExp(r'^(\d+)(?:-(\d+))?([bsduv])$').firstMatch(part);
+    if (m != null &&
+        episode >= (int.tryParse(m.group(1)!) ?? 0) &&
+        episode <= (int.tryParse(m.group(2) ?? m.group(1)!) ?? 0)) {
+      wantDub = m.group(3) == 'd' || m.group(3) == 'v';
+    }
+  }
+  final embeds = <String>[];
+  for (final m
+      in RegExp(r'''data-hash\s*=\s*["']([A-Za-z0-9+/=_-]{20,})["']''')
+          .allMatches(html)) {
+    try {
+      final decoded =
+          latin1.decode(base64Decode(_b64Norm(m.group(1)!))).trim();
+      if (decoded.startsWith('http') &&
+          !isAdStreamUrl(decoded) &&
+          !embeds.contains(decoded)) {
+        embeds.add(decoded);
+      }
+    } catch (_) {
+      // Malformed data-hash: skip that server only.
+    }
+  }
+  if (embeds.isEmpty) {
+    embeds.addAll(_embedHopCandidates(html, epUrl));
+  }
+  int rank(String u) {
+    final dub = RegExp(r'/dub([/?#]|$)').hasMatch(u);
+    final sub = RegExp(r'/sub([/?#]|$)').hasMatch(u);
+    if (wantDub) return dub ? 0 : (sub ? 1 : 2);
+    return sub ? 0 : (dub ? 1 : 2);
+  }
+
+  embeds.sort((a, b) => rank(a).compareTo(rank(b)));
+  return [
+    for (final u in embeds.take(4))
+      StreamOption(
+          label:
+              'Aniwatch${RegExp(r'/dub([/?#]|$)').hasMatch(u) ? ' · Dub' : (RegExp(r'/sub([/?#]|$)').hasMatch(u) ? ' · Sub' : '')}',
+          url: _playerPhpUnwrap(u) ?? u,
+          server: 'Aniwatch',
+          referer: epUrl,
+          episode: episode,
+          season: season)
+  ];
+}
+
+/// NeoCDN play2.php -> fetch.php JSON -> direct files by quality
+/// (old adkNeo). Empty when the shape does not answer.
+Future<List<StreamOption>> _dekhoNeoOptions(
+    String embed, String epUrl, int episode, int season) async {
+  final uri = Uri.tryParse(embed);
+  if (uri == null || !uri.path.toLowerCase().endsWith('/play2.php')) {
+    return const [];
+  }
+  var fetchUrl =
+      '${uri.origin}${uri.path.replaceAll(RegExp(r'play2\.php$', caseSensitive: false), 'fetch.php')}${uri.hasQuery ? '?${uri.query}' : ''}';
+  var worker = '';
+  final page = await _animeFetch(embed, epUrl);
+  if (page != null) {
+    final fm = RegExp(r'''fetch\(\s*["']([^"']*fetch\.php[^"']*)["']\s*\)''')
+        .firstMatch(page);
+    if (fm != null) {
+      fetchUrl = uri.resolve(fm.group(1)!.replaceAll('&amp;', '&')).toString();
+    }
+    final wm = RegExp(r'''(?:const|let|var)\s+worker\s*=\s*["'`]([^"'`]+)["'`]''')
+        .firstMatch(page);
+    if (wm != null && wm.group(1)!.startsWith('http')) worker = wm.group(1)!;
+  }
+  final body = await _animeFetch(fetchUrl, embed);
+  if (body == null) return const [];
+  dynamic decoded;
+  try {
+    decoded = jsonDecode(body);
+  } catch (_) {
+    return const [];
+  }
+  final found = <(int, String)>[];
+  final seen = <String>{};
+  void addUrl(String raw, String hint, bool qualityTyped) {
+    var u = raw.replaceAll(r'\/', '/').replaceAll('&amp;', '&').trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    if (!u.startsWith('http')) return;
+    final isFile =
+        RegExp(r'\.(mp4|m3u8|mkv|webm)(\?|#|$)', caseSensitive: false)
+            .hasMatch(u);
+    if (!isFile && !qualityTyped) return;
+    if (!isFile && worker.isEmpty) return;
+    if (worker.isNotEmpty &&
+        qualityTyped &&
+        !u.startsWith(worker) &&
+        !RegExp(r'\.m3u8(\?|#|$)', caseSensitive: false).hasMatch(u)) {
+      u = '$worker${Uri.encodeComponent(u)}';
+    }
+    if (_junkStream(u) || !seen.add(u)) return;
+    found.add((_qualityIn('$hint $u'), u));
+  }
+
+  void walk(dynamic node, String hint, int depth) {
+    if (node == null || depth > 6) return;
+    if (node is List) {
+      for (final e in node.take(60)) {
+        walk(e, hint, depth + 1);
+      }
+      return;
+    }
+    if (node is! Map) return;
+    final label =
+        '${node['quality'] ?? node['label'] ?? node['name'] ?? node['height'] ?? node['resolution'] ?? node['type'] ?? hint}';
+    final qualityTyped = RegExp(r'(2160|1440|1080|720|480|360)p',
+            caseSensitive: false)
+        .hasMatch('${node['type'] ?? node['quality'] ?? ''}');
+    for (final key in const ['url', 'file', 'src', 'stream_url', 'mp4', 'hls']) {
+      final v = node[key];
+      if (v is String) addUrl(v, label, qualityTyped);
+    }
+    for (final e in node.entries.take(60)) {
+      final v = e.value;
+      if (v is Map || v is List) {
+        walk(v, _qualityIn('${e.key}') > 0 ? '${e.key}' : label, depth + 1);
+      } else if (v is String && _qualityIn('${e.key}') > 0) {
+        addUrl(v, '${e.key}', false);
+      }
+    }
+  }
+
+  walk(decoded, '', 0);
+  found.sort((a, b) => b.$1.compareTo(a.$1));
+  final qualities = <int>{};
+  final out = <StreamOption>[];
+  for (final (q, u) in found) {
+    if (q > 0 && !qualities.add(q)) continue;
+    out.add(StreamOption(
+        label: '${q > 0 ? '${q}p · ' : ''}NeoCDN · AnimeDekho',
+        url: u,
+        quality: q,
+        server: 'NeoCDN',
+        referer: embed,
+        episode: episode,
+        season: season));
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+/// Ravok / VidStream embed -> getVideo direct file (old adkRavok).
+Future<List<StreamOption>> _dekhoRavokOptions(
+    String embed, String epUrl, int episode, int season) async {
+  final page = await _animeFetch(embed, epUrl);
+  if (page == null) return const [];
+  var direct = extractDirectStream(page, embed);
+  var hopUrl = embed;
+  if (direct == null) {
+    final iframes = [
+      for (final m in RegExp(
+              r'''<iframe[^>]+(?:src|data-src)\s*=\s*["']([^"']+)["']''',
+              caseSensitive: false)
+          .allMatches(page))
+        m.group(1)!.replaceAll('&amp;', '&')
+    ];
+    final pick = iframes.firstWhere(
+        (u) => RegExp(r'ravok|as-cdn|/video/', caseSensitive: false)
+            .hasMatch(u),
+        orElse: () => iframes.isEmpty ? '' : iframes.first);
+    if (pick.isNotEmpty) {
+      final resolved = Uri.tryParse(embed)?.resolve(pick).toString() ?? '';
+      if (resolved.startsWith('https://')) hopUrl = resolved;
+    }
+    final hop = Uri.tryParse(hopUrl);
+    final id = hop == null || hop.pathSegments.isEmpty
+        ? ''
+        : hop.pathSegments.last.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '');
+    if (hop != null &&
+        id.length >= 8 &&
+        (RegExp(r'ravok|as-cdn', caseSensitive: false).hasMatch(hop.host) ||
+            hop.path.contains('/video/'))) {
+      final body = await _animeFetch(
+          '${hop.origin}/player/index.php?data=${Uri.encodeQueryComponent(id)}&do=getVideo',
+          hopUrl,
+          method: 'POST',
+          body: 'hash=${Uri.encodeQueryComponent(id)}',
+          headers: const {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'X-Requested-With': 'XMLHttpRequest',
+          });
+      if (body != null) {
+        try {
+          final j = jsonDecode(body);
+          if (j is Map) {
+            for (final key in const [
+              'securedLink',
+              'videoSource',
+              'file',
+              'url',
+              'stream_url'
+            ]) {
+              final v = '${j[key] ?? ''}'.replaceAll(r'\/', '/').trim();
+              if (v.startsWith('http') && isDirectStreamUrl(v)) {
+                direct = v;
+                break;
+              }
+            }
+          }
+        } catch (_) {
+          // Fall through to raw extraction below.
+        }
+        direct ??= extractDirectStream(body, hopUrl);
+      }
+    }
+  }
+  if (direct == null || _junkStream(direct)) return const [];
+  return [
+    StreamOption(
+        label: 'VidStream · AnimeDekho',
+        url: direct,
+        quality: _qualityIn(direct),
+        server: 'VidStream',
+        referer: hopUrl,
+        episode: episode,
+        season: season)
+  ];
+}
+
+/// AnimeDekho wp-json watch -> sources (Hindi first, then NeoCDN,
+/// then Ravok/VidStream, rank_embed inside a tier). Gated/unreleased
+/// answers return empty — the guest gate is never bypassed here.
+Future<List<StreamOption>> _animeDekhoOptions(
+    ShowSource s, int episode, int season) async {
+  final sn = season > 0 ? season : 1;
+  final spec = specOptions(s, episode: episode, season: sn);
+  var epUrl = spec.isNotEmpty ? spec.first.url : '';
+  String? epHtml;
+  if (epUrl.isNotEmpty) epHtml = await _animeFetch(epUrl, s.pageUrl);
+  if (epHtml == null ||
+      !epHtml.contains('data-title')) {
+    // Constructed episode URL missed: ask the site episode API for
+    // the exact episode URL (old adkEpisodeUrl), once.
+    final titleHtml = await _animeFetch(s.pageUrl, '${s.origin}/');
+    final sid = titleHtml == null
+        ? null
+        : RegExp(r'data-series="(\d+)"').firstMatch(titleHtml);
+    if (sid != null) {
+      final body = await _animeFetch(
+          '${s.origin}/wp-json/dgt/v1/episodes?series=${sid.group(1)}&season=$sn',
+          s.pageUrl);
+      if (body != null) {
+        try {
+          final j = jsonDecode(body);
+          final eps = j is Map && j['episodes'] is List
+              ? j['episodes'] as List
+              : const [];
+          for (final e in eps.whereType<Map>()) {
+            if ((int.tryParse('${e['episode'] ?? ''}') ?? 0) == episode &&
+                '${e['url'] ?? ''}'.startsWith('http')) {
+              epUrl = '${e['url']}';
+              break;
+            }
+          }
+        } catch (_) {
+          // Keep the constructed URL.
+        }
+      }
+    }
+    if (epUrl.isEmpty) return const [];
+    epHtml = await _animeFetch(epUrl, s.pageUrl);
+    if (epHtml == null) return const [];
+  }
+  final postId =
+      int.tryParse(RegExp(r'data-title="(\d+)"').firstMatch(epHtml)?.group(1) ?? '') ??
+          0;
+  final termId =
+      int.tryParse(RegExp(r'data-term="(\d+)"').firstMatch(epHtml)?.group(1) ?? '') ??
+          0;
+  final nonce =
+      RegExp(r'"nonce":"([^"]+)"').firstMatch(epHtml)?.group(1) ?? '';
+  if (postId == 0) return const [];
+  Future<Map?> watch(String n) async {
+    final body = await _animeFetch(
+        '${s.origin}/wp-json/dgt/v1/watch', epUrl,
+        method: 'POST',
+        body: jsonEncode({'post_id': postId, 'episode_id': termId}),
+        headers: {
+          'Content-Type': 'application/json',
+          if (n.isNotEmpty) 'X-WP-Nonce': n,
+        });
+    if (body == null) return null;
+    try {
+      final j = jsonDecode(body);
+      return j is Map ? j : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  var answer = await watch(nonce);
+  if (answer != null && answer['code'] == 'rest_cookie_invalid_nonce') {
+    answer = await watch('');
+  }
+  if (answer == null || answer['gated'] == true || answer['unreleased'] == true) {
+    return const [];
+  }
+  final sources = (answer['sources'] is List ? answer['sources'] as List : const [])
+      .whereType<Map>()
+      .where((e) =>
+          e['kind'] == 'embed' &&
+          e['show_embed'] != false &&
+          '${e['embed'] ?? ''}'.startsWith('https://'))
+      .toList();
+  int tier(Map e) {
+    final text =
+        '${e['server'] ?? ''} ${e['language'] ?? ''} ${e['lang'] ?? ''} ${e['audio'] ?? ''} ${e['embed'] ?? ''}'
+            .toLowerCase();
+    if (text.contains('hindi')) return 0;
+    if (text.contains('neocdn') || text.contains('/play2.php')) return 1;
+    if (text.contains('vidstream') || text.contains('ravok')) return 2;
+    return 3;
+  }
+
+  final indexed = [for (var i = 0; i < sources.length; i++) (i, sources[i])]
+    ..sort((a, b) {
+      final byTier = tier(a.$2).compareTo(tier(b.$2));
+      if (byTier != 0) return byTier;
+      final ra = (a.$2['rank_embed'] as num?)?.toInt() ?? 9999;
+      final rb = (b.$2['rank_embed'] as num?)?.toInt() ?? 9999;
+      if (ra != rb) return ra.compareTo(rb);
+      return a.$1.compareTo(b.$1);
+    });
+  final out = <StreamOption>[];
+  for (final (_, src) in indexed.take(4)) {
+    var embed = '${src['embed']}'.trim();
+    embed = _playerPhpUnwrap(embed) ?? embed;
+    if (isAdStreamUrl(embed) || out.any((o) => o.url == embed)) continue;
+    final serverName = '${src['server'] ?? 'AnimeDekho'}'.trim();
+    var direct = await _dekhoNeoOptions(embed, epUrl, episode, sn);
+    if (direct.isEmpty) {
+      direct = await _dekhoRavokOptions(embed, epUrl, episode, sn);
+    }
+    if (direct.isNotEmpty) {
+      for (final o in direct) {
+        if (!out.any((x) => x.url == o.url)) out.add(o);
+      }
+    } else {
+      // Keep the embed row: generic landing + hidden fallback may
+      // still resolve it; dropping it would lose the server.
+      out.add(StreamOption(
+          label: '$serverName · AnimeDekho',
+          url: embed,
+          server: serverName.isEmpty ? 'AnimeDekho' : serverName,
+          referer: epUrl,
+          episode: episode,
+          season: sn));
+    }
+    if (out.length >= 6) break;
+  }
+  return out.take(6).toList();
+}
+
+/// Anime source -> embed/direct options via its site route above.
+/// Empty = route failed/gated; caller falls through to the generic
+/// spec/page flow (hidden fallback included), never a dead row.
+Future<List<StreamOption>> _resolveAnimeOptions(
+    ShowSource s, int episode, int season) async {
+  try {
+    switch (s.site) {
+      case 'anix':
+      case 'animesuge':
+        return await _anixSugeOptions(s, episode, season);
+      case 'animelok':
+        return await _animeLokOptions(s, episode, season);
+      case 'aniwatch':
+        return await _aniwatchOptions(s, episode, season);
+      case 'animedekho':
+        return await _animeDekhoOptions(s, episode, season);
+      default:
+        return const [];
+    }
+  } catch (_) {
+    return const [];
+  }
+}
+
 Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
     {int episode = 1, int season = 0, bool allowSearchFallback = true}) {
   // Backstop cap: internal stage deadlines below normally finish
@@ -5327,7 +6115,20 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
           episode: episode,
           season: season,
           allowSearchFallback: allowSearchFallback)
-      .timeout(const Duration(seconds: 35),
+      // Anime chain + embed hop + hidden render legitimately runs
+      // longer than a catalogue embed resolve; 35s cut it mid-chain
+      // and returned empty. Other sites keep the 35s backstop.
+      .timeout(
+          Duration(
+              seconds: const {
+                        'anix',
+                        'animesuge',
+                        'aniwatch',
+                        'animedekho',
+                        'animelok'
+                      }.contains(s.site)
+                  ? 55
+                  : 35),
           onTimeout: () => ResolveOutcome(const [],
               note: fetchErrorNote('timeout', s.siteName),
               episodeTotal: episodeCount(s, season: season)));
@@ -5339,6 +6140,32 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   bool within(int sec) => watch.elapsed < Duration(seconds: sec);
   final effSeason = season > 0 ? season : s.season;
   var spec = specOptions(s, episode: episode, season: effSeason);
+  // Anime sites first through their real route (AJAX/API/data-hash/
+  // wp-json watch): specOptions only builds the episode-page URL
+  // and the generic landing regex finds no stream on it. Exact-spec
+  // gate still applies; a failed/gated route falls through to the
+  // generic spec/page flow below, hidden fallback included.
+  if (const {'anix', 'animesuge', 'aniwatch', 'animedekho', 'animelok'}
+      .contains(s.site)) {
+    final exactGate = specEpisodeSet(s, season: effSeason);
+    final gatedOut = s.type != 'movie' &&
+        exactGate != null &&
+        !exactGate.contains(episode);
+    if (!gatedOut) {
+      final anime = await _resolveAnimeOptions(s, episode, effSeason)
+          .timeout(const Duration(seconds: 20),
+              onTimeout: () => const <StreamOption>[]);
+      if (anime.isNotEmpty) {
+        final resolvedAnime = await resolveLandingOptions(anime);
+        if (resolvedAnime.any((o) => o.isReadyStream)) {
+          // Order is the resolver's (Hindi/sub preference first);
+          // sortOptions would bury it under quality/label order.
+          return ResolveOutcome(resolvedAnime,
+              episodeTotal: episodeCount(s, season: effSeason));
+        }
+      }
+    }
+  }
   // Catalogue spec servers are often embed pages, not files (Rtally
   // Vidara/LuluVid/FileMoon…): resolve each to its actual stream
   // before anything reaches the player. One that will not resolve
@@ -5590,7 +6417,7 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   // the actual file or drop, same as catalogue embeds above. Past
   // the budget, direct rows still show; landing rows drop rather
   // than holding the whole server list hostage.
-  final foundResolved = within(20)
+  final foundResolved = within(animeSites.contains(s.site) ? 40 : 20)
       ? await resolveLandingOptions(found)
       : found.where((o) => o.isDownload || o.isDirect).toList();
   if (foundResolved.length < found.length) droppedLanding = true;

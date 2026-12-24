@@ -1003,7 +1003,7 @@ object SharedMiniPlayer {
 object ReelCache {
     @Volatile private var cache: SimpleCache? = null
     private val inFlight = java.util.Collections.synchronizedSet(HashSet<String>())
-    private val exec = java.util.concurrent.Executors.newFixedThreadPool(2)
+    private val exec = java.util.concurrent.Executors.newFixedThreadPool(3)
 
     fun get(context: Context): SimpleCache =
         cache ?: synchronized(this) {
@@ -1015,7 +1015,7 @@ object ReelCache {
         }
 
     /** DataSource factory reading/writing the reel cache. */
-    fun factory(context: Context, upstream: DataSource.Factory): DataSource.Factory =
+    fun factory(context: Context, upstream: DataSource.Factory): CacheDataSource.Factory =
         CacheDataSource.Factory()
             .setCache(get(context))
             .setUpstreamDataSourceFactory(upstream)
@@ -1092,7 +1092,7 @@ object ReelCache {
         for (line in body.lines()) {
             val t = line.trim()
             if (t.isEmpty() || t.startsWith("#")) continue
-            if (n >= 8) break
+            if (n >= 12) break
             n++
             try {
                 cacheOne(context,

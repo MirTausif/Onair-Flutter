@@ -694,6 +694,38 @@ class _NavBarState extends State<_NavBar> {
   double _itemW = 0;
   bool _revealQueued = false;
 
+  // Button widgets cached per tab: every shell rebuild (each tab
+  // tap) recreated all 10 buttons, so the ListView rebuilt every
+  // icon/label/capsule even though only two buttons change their
+  // active state. Returning the identical widget lets the element
+  // skip the rebuild. The cache key carries everything the button
+  // reads that is NOT an InheritedWidget: active, dark, and the
+  // UI language (tr() reads a global notifier, not the tree).
+  // Theme/MediaQuery reads inside _NavButton still rebuild via
+  // their inherited dependencies when those change. The onTap
+  // closure reads widget.onTap at tap time, so a cached button
+  // never calls a stale callback.
+  final _btnCache = <int, (bool, bool, String, Widget)>{};
+
+  Widget _button(int i, bool dark) {
+    final active = i == widget.index;
+    final lang = language.value;
+    final hit = _btnCache[i];
+    if (hit != null && hit.$1 == active && hit.$2 == dark && hit.$3 == lang) {
+      return hit.$4;
+    }
+    final w = _NavButton(
+      label: tr(_labels[i]),
+      path: _paths[i],
+      filled: i == 4,
+      active: active,
+      dark: dark,
+      onTap: () => widget.onTap(i),
+    );
+    _btnCache[i] = (active, dark, lang, w);
+    return w;
+  }
+
   @override
   void dispose() {
     _scroll.dispose();
@@ -768,14 +800,7 @@ class _NavBarState extends State<_NavBar> {
         // icon only, label below it outside the circle (Gaming
         // frame). The old 60x50 capsule around icon+label read as
         // a rounded rectangle and crowded the neighbour label.
-        itemBuilder: (_, i) => _NavButton(
-          label: tr(_labels[i]),
-          path: _paths[i],
-          filled: i == 4,
-          active: i == widget.index,
-          dark: dark,
-          onTap: () => widget.onTap(i),
-        ),
+        itemBuilder: (_, i) => _button(i, dark),
       );
     });
     // Lite/Balanced: no backdrop blur at all, just a solid/translucent bar.

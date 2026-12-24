@@ -116,6 +116,11 @@ class JavItem {
   String actAvatar = '';
   int likes = 0;
   int comments = 0;
+  // Real Javtiful Shorts caption + hashtags (old reel "more..."
+  // expands these). ''/empty for every non-Shorts item; the card
+  // title stays the CODE Name Part N label.
+  String shortCaption = '';
+  List<String> shortTags = <String>[];
   void addPosterAlt(String url) {
     final String u = url.trim();
     if (u.isEmpty || u == poster || u == posterAlt) return;
@@ -162,8 +167,7 @@ class AdultServer {
     this.uncensored = false,
     this.rank = 50,
     this.referer = '',
-    Map<String, String> headers = const <String, String>{},
-  }) : headers = Map<String, String>.of(headers);
+  });
   final String site;
   final String pageUrl;
   final String name;
@@ -177,37 +181,11 @@ class AdultServer {
   // Referer the stream/embed host demands (javhdz.today needs the
   // JavHD/JavSeen title page); '' = use pageUrl.
   String referer;
-  // Headers the stream was resolved/probed with (User-Agent; a
-  // Cookie only when a resolver actually proved one). Threaded
-  // AdultServer -> MiniVariant -> player so probe and player send
-  // the same UA/referer pair a signed CDN was minted for.
-  Map<String, String> headers;
   // -1 unknown/checking, 0 proven dead (red), 1 unknown/slow (yellow),
   // 2 stream-proven playable (green). Green is ONLY set by probeStream().
   int status = -1;
   String get playUrl => streamUrl.isNotEmpty ? streamUrl : embedUrl;
 }
-
-/// Best-first server order everywhere (detail dots, mini queue,
-/// race result): proven status, stream over embed, uncensored
-/// before censored within the same status/stream tier (old
-/// uncensored/superfast-first rule), then old server rank, then
-/// quality. Green is still only ever set by probeStream().
-int adultServerOrder(AdultServer a, AdultServer b) {
-  if (a.status != b.status) return b.status.compareTo(a.status);
-  final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
-  final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
-  if (sa != sb) return sb.compareTo(sa);
-  if (a.uncensored != b.uncensored) return a.uncensored ? -1 : 1;
-  if (a.rank != b.rank) return a.rank.compareTo(b.rank);
-  return b.quality.compareTo(a.quality);
-}
-
-/// UA every adult resolver/probe/player row carries, so a signed
-/// stream minted for one UA is not probed green under another and
-/// 403 in the player (or the reverse).
-Map<String, String> adultStreamHeaders() =>
-    <String, String>{'User-Agent': _ua};
 
 class AdultSite {
   const AdultSite(this.id, this.name, this.base, this.searchPath, this.tag,
@@ -1334,24 +1312,13 @@ class AdultFetchResult {
   final String body;
   final String url;
   bool get ok => status >= 200 && status < 400 && body.isNotEmpty;
-  bool get blocked {
-    if (status == 403 || status == 503) return true;
-    // Challenge phrases anywhere in the head of the page, any case:
-    // JavGG.net answers its own 63 KB "Checking Browser" page (no
-    // Cloudflare phrases), MissAV/BestJavPorn/SupJav answer the CF
-    // "Just a moment" shell. A 200 check page must still surface
-    // Verify / trigger the backup domain, never parse as a listing.
-    final String head =
-        (body.length > 65536 ? body.substring(0, 65536) : body)
-            .toLowerCase();
-    return head.contains('just a moment') ||
-        head.contains('checking browser') ||
-        head.contains('checking your browser') ||
-        head.contains('cf-chl') ||
-        head.contains('attention required') ||
-        head.contains('verify you are human') ||
-        head.contains('enable javascript and cookies to continue');
-  }
+  bool get blocked =>
+      status == 403 ||
+      status == 503 ||
+      body.contains('Just a moment') ||
+      body.contains('cf-chl') ||
+      body.contains('Attention Required') ||
+      body.contains('Verify you are human');
 }
 
 Future<AdultFetchResult> adultGet(String url,
@@ -1497,69 +1464,6 @@ Future<(int, String)> _postJson(String url, Object payload,
   } catch (e) {
     debugPrint('POST $url failed: $e');
     return (0, '');
-  } finally {
-    client.close(force: true);
-  }
-}
-
-/// Form POST for site playback APIs (Javtiful ticket, JavPlayers
-/// getVideo, JavMost select_part): native first so the session
-/// cookie/UA that fetched the title page carries over, Dart
-/// fallback with the same X-Requested-With the site JS sends
-/// (a cookieless/headerless POST was answered 403/409 forever).
-Future<AdultFetchResult> _adultPostForm(
-    String url, Map<String, String> fields,
-    {String referer = '', int timeoutSec = 10}) async {
-  final String body = fields.entries
-      .map((MapEntry<String, String> e) =>
-          '${Uri.encodeQueryComponent(e.key)}='
-          '${Uri.encodeQueryComponent(e.value)}')
-      .join('&');
-  const Map<String, String> headers = <String, String>{
-    'Content-Type': 'application/x-www-form-urlencoded',
-    'X-Requested-With': 'XMLHttpRequest',
-  };
-  final Map<dynamic, dynamic>? native = await nativeHttpText(url,
-      referer: referer,
-      method: 'POST',
-      body: body,
-      headers: headers,
-      timeoutSec: timeoutSec);
-  if (native != null) {
-    final int status = (native['status'] as num).toInt();
-    final String text = '${native['body'] ?? ''}';
-    if (status < 500 && (text.isNotEmpty || status >= 400)) {
-      return AdultFetchResult(status, text, '${native['url'] ?? url}');
-    }
-  }
-  final HttpClient client = HttpClient()
-    ..connectionTimeout = Duration(seconds: timeoutSec)
-    ..userAgent = _ua;
-  try {
-    final HttpClientRequest req = await client
-        .postUrl(Uri.parse(url))
-        .timeout(Duration(seconds: timeoutSec));
-    req.followRedirects = false;
-    req.headers.contentType =
-        ContentType('application', 'x-www-form-urlencoded');
-    req.headers.set('X-Requested-With', 'XMLHttpRequest');
-    if (referer.isNotEmpty) {
-      req.headers.set(HttpHeaders.refererHeader, referer);
-    }
-    req.add(utf8.encode(body));
-    final HttpClientResponse res =
-        await req.close().timeout(Duration(seconds: timeoutSec));
-    final BytesBuilder bytes = BytesBuilder(copy: false);
-    await for (final List<int> chunk
-        in res.timeout(Duration(seconds: timeoutSec))) {
-      bytes.add(chunk);
-      if (bytes.length > 2 * 1024 * 1024) break;
-    }
-    return AdultFetchResult(res.statusCode,
-        utf8.decode(bytes.takeBytes(), allowMalformed: true), url);
-  } catch (e) {
-    debugPrint('form POST $url failed: $e');
-    return AdultFetchResult(0, '', url);
   } finally {
     client.close(force: true);
   }
@@ -2751,8 +2655,7 @@ String _serverLabel(String url, int index) {
 /// Landing HTML is never returned as a stream. A blocked/dead main
 /// domain falls back to the site's backup domains (same title path)
 /// only when the main page yielded no server at all.
-Future<List<AdultServer>> resolveServers(JavSource source,
-    {int pageTimeoutSec = 14}) async {
+Future<List<AdultServer>> resolveServers(JavSource source) async {
   List<AdultServer> clean(List<AdultServer> rows) => rows
       .where((AdultServer s) =>
           s.name.trim().length > 1 &&
@@ -2760,30 +2663,11 @@ Future<List<AdultServer>> resolveServers(JavSource source,
           !isAdStreamUrl(s.embedUrl, label: s.name))
       .toList();
   final List<AdultServer> main =
-      clean(await _resolveServersPage(source, source.url,
-          pageTimeoutSec: pageTimeoutSec));
+      clean(await _resolveServersPage(source, source.url));
   if (main.isNotEmpty) return main;
   AdultSite? site;
   for (final AdultSite s in allAdultSites) {
     if (s.id == source.site) site = s;
-  }
-  // JS-built / obfuscated title pages (BestJavPorn.me box-server,
-  // JavMost buttons) seat nothing from static HTML: one rendered
-  // hidden-browser pass, parsed by the same extractors. Only on
-  // empty, so a working static resolve never pays for it; other
-  // sources in the race still green first in the background.
-  if (site != null &&
-      const <String>{'bestjavporn', 'javmost', 'javguru', 'javgiga',
-              'njav', 'javtiful', 'javgg'}
-          .contains(site.id)) {
-    final String? rendered = await nativeHiddenPage(source.url,
-        waitFor: 'video', timeoutSec: 14);
-    if (rendered != null && rendered.isNotEmpty) {
-      final List<AdultServer> got = clean(await _resolveServersPage(
-          source, source.url,
-          pageTimeoutSec: pageTimeoutSec, htmlOverride: rendered));
-      if (got.isNotEmpty) return got;
-    }
   }
   if (site == null || site.backups.isEmpty) return main;
   final Uri? uri = Uri.tryParse(source.url);
@@ -2796,33 +2680,8 @@ Future<List<AdultServer>> resolveServers(JavSource source,
     final List<AdultServer> got = clean(await _resolveServersPage(
         JavSource(source.site, url, source.tier,
             proven: source.uncensored),
-        url,
-        pageTimeoutSec: pageTimeoutSec));
+        url));
     if (got.isNotEmpty) return got;
-  }
-  // Same-path backup is a 404 when the mirror uses a different
-  // slug shape (JavGG.net checking page -> JavGG.com /video/<id>/,
-  // BestJavPorn.com CF -> .me /<code>): search the backup domain
-  // by the code in the catalogue URL and resolve that title page.
-  final String code = codeInText(uri.path);
-  if (code.isNotEmpty && code.contains('-')) {
-    try {
-      final LiveSiteResult r = await liveSearchSite(site, code)
-          .timeout(const Duration(seconds: 14),
-              onTimeout: () =>
-                  LiveSiteResult(site!, <JavItem>[], false, false));
-      for (final JavItem item in r.items.take(3)) {
-        if (item.url == source.url) continue;
-        final List<AdultServer> got = clean(await _resolveServersPage(
-            JavSource(source.site, item.url, source.tier,
-                proven: source.uncensored),
-            item.url,
-            pageTimeoutSec: pageTimeoutSec));
-        if (got.isNotEmpty) return got;
-      }
-    } catch (e) {
-      debugPrint('backup search resolve failed: $e');
-    }
   }
   return main;
 }
@@ -2832,26 +2691,17 @@ Future<List<AdultServer>> resolveServers(JavSource source,
 /// (_sm_w/_dmb_w sample mp4s carry no junk word) and FullPorn's
 /// cast preview CDN. A 9 s trailer probing green used to outrank
 /// the real (yellow) embed servers and Play Now played only it.
-/// Hard junk shapes only, matched against scheme+host+path —
-/// never the query/fragment: a signed token that merely contains
-/// the substring sample/promo/thumb used to kill the real stream,
-/// and a blanket dmm.co.jp ban dropped legit DMM files. Preview
-/// words are judged token/segment-wise by the central filter
-/// (bridge isAdStreamUrl), which keeps hard ad/preview path rules
-/// (/sample/…, movie-trailer.mp4, freepv, _sm_w/_dmb, cast
-/// preview CDN) without substring false positives.
 final RegExp _junkStreamUrlRe = RegExp(
-    r'freepv|/pv/|_pv[._]|_sm_w|_dmb|cast\.fullporn|favicon|'
+    r'preview|trailer|teaser|sample|promo|thumb|poster|banner|'
+    r'freepv|/pv/|_pv[._]|_sm_w|_dmb|dmm\.co\.jp|cast\.fullporn|favicon|'
     r'/ads?/|adserver|doubleclick|googlesyndication|exoclick|popads',
     caseSensitive: false);
 
-String _urlNoQuery(String u) {
-  final int q = u.indexOf(RegExp(r'[?#]'));
-  return q < 0 ? u : u.substring(0, q);
-}
-
+/// Old junk list OR the central ad filter (bridge.dart): ad-network
+/// hosts (juicyads/trafficjunky/…), /ads/, preroll, MLBD guide and
+/// preview-token shapes the substring list missed.
 bool _isJunkStreamUrl(String u) =>
-    _junkStreamUrlRe.hasMatch(_urlNoQuery(u)) || isAdStreamUrl(u);
+    _junkStreamUrlRe.hasMatch(u) || isAdStreamUrl(u);
 
 /// Ad CDN hosts scraped from adult title pages: a one-letter first
 /// label ("C" rows, Trexporn) or a click/track/banner/pop host is
@@ -2903,8 +2753,7 @@ Future<String> _resolveKvsGetFile(String url, String pageUrl) async {
 }
 
 Future<List<AdultServer>> _resolveServersPage(
-    JavSource source, String pageUrl,
-    {int pageTimeoutSec = 14, String htmlOverride = ''}) async {
+    JavSource source, String pageUrl) async {
   final List<AdultServer> out = <AdultServer>[];
   if (_streamRe.hasMatch(source.url) &&
       !_isJunkStreamUrl(source.url) &&
@@ -2915,22 +2764,12 @@ Future<List<AdultServer>> _resolveServersPage(
         name: source.name,
         streamUrl: source.url,
         quality: _qualityOf(source.url),
-        uncensored: source.uncensored,
-        referer: source.url,
-        headers: adultStreamHeaders()));
+        uncensored: source.uncensored));
     return out;
   }
-  final AdultFetchResult r = htmlOverride.isNotEmpty
-      ? AdultFetchResult(200, htmlOverride, pageUrl)
-      : await adultGet(pageUrl,
-          timeoutSec: pageTimeoutSec, referer: pageUrl);
-  if (!r.ok || r.blocked) return out;
-  // Final URL after redirects (MissAV ws->ai, www/mirror hops):
-  // relative streams/embeds and the Referer belong to THIS page,
-  // not the stale catalogue URL (wrong-host relative HLS and a
-  // dead-mirror Referer were CDN 403s).
-  final String base =
-      r.url.startsWith('http') ? r.url : pageUrl;
+  final AdultFetchResult r =
+      await adultGet(pageUrl, timeoutSec: 14, referer: pageUrl);
+  if (!r.ok) return out;
   final String html = _unescape(r.body);
   final Set<String> seen = <String>{};
 
@@ -2938,59 +2777,33 @@ Future<List<AdultServer>> _resolveServersPage(
   // are the site's own named servers, ranked old order, ahead of the
   // generic stream/embed scrape below.
   if (javSites.any((AdultSite s) => s.id == source.site)) {
-    _siteServers(source, html, seen, out, base);
-    _inlineStreams(source, html, seen, out, base);
-    // Playback-API sites (Javtiful ticket, JavMost select_part):
-    // the stream/embed list only exists behind their POST.
-    await _siteApiServers(source, html, seen, out, base);
+    _siteServers(source, html, seen, out);
   }
 
   // KVS get_file rows (FullPorn/HQPorner) before the generic
   // scrape, slash preserved, download=true dup skipped, redirect
   // resolved to the signed CDN file (see _resolveKvsGetFile).
   final List<AdultServer> kvs = <AdultServer>[];
-  // Plain get_file URLs with or without the trailing slash
-  // (JavGG.com seats .../get_file/5/<hash>/0/<id>/<id>_720p.mp4
-  // with no slash; KissJav/FullPorn carry the slash), plus the
-  // base64 flashvars video_url KissJav hides it in. This IS the
-  // full file (live-proven 206 ftyp), never the sample mp4 the
-  // generic scrape drops beside embeds.
-  final List<String> kvsUrls = <String>[
-    for (final RegExpMatch m in RegExp(
-            r'''https?://[^\s"'<>\\]+?/get_file/[^\s"'<>\\]+?\.(?:mp4|m3u8)/?(?:\?[^\s"'<>\\]*)?''',
-            caseSensitive: false)
-        .allMatches(html))
-      m.group(0) ?? '',
-  ];
   for (final RegExpMatch m in RegExp(
-          r'''video_url["']?\s*[:=]\s*["']([A-Za-z0-9+/=]{20,})["']''')
+          r'''https?://[^\s"'<>\\]+?/get_file/[^\s"'<>\\]+?\.(?:mp4|m3u8)/''',
+          caseSensitive: false)
       .allMatches(html)) {
-    try {
-      final String dec = utf8.decode(base64Decode(m.group(1) ?? ''));
-      if (dec.contains('/get_file/')) kvsUrls.add(_abs(base, dec.trim()));
-    } catch (e) {
-      // Not base64: no row, never a guessed file.
-    }
-  }
-  for (final String rawU in kvsUrls) {
-    final String u = rawU.replaceAll(RegExp(r'[),.;]+$'), '');
+    final String u = m.group(0) ?? '';
     if (u.contains('download=true') || _isJunkStreamUrl(u)) continue;
     if (!seen.add(u)) continue;
     kvs.add(AdultServer(
         site: source.site,
-        pageUrl: base,
+        pageUrl: source.url,
         name: '${source.name} ${_qualityOf(u)}p',
         streamUrl: u,
         quality: _qualityOf(u),
         uncensored: source.uncensored,
-        rank: 5,
-        referer: base,
-        headers: adultStreamHeaders()));
+        rank: 5));
     if (kvs.length >= 3) break;
   }
   if (kvs.isNotEmpty) {
     await Future.wait(kvs.map((AdultServer s) async {
-      s.streamUrl = await _resolveKvsGetFile(s.streamUrl, base);
+      s.streamUrl = await _resolveKvsGetFile(s.streamUrl, pageUrl);
       seen.add(s.streamUrl);
     }));
     out.addAll(kvs.where((AdultServer s) => !_isJunkStreamUrl(s.streamUrl)));
@@ -3001,21 +2814,19 @@ Future<List<AdultServer>> _resolveServersPage(
       r'"(?:quality|label|res)"\s*:\s*"?(\d{3,4})p?"?[^}]{0,200}?"(?:url|file|src)"\s*:\s*"([^"]+)"',
       caseSensitive: false);
   for (final RegExpMatch m in ladder.allMatches(html)) {
-    final String u = _abs(base, m.group(2) ?? '');
+    final String u = _abs(source.url, m.group(2) ?? '');
     if (u.isEmpty || _isJunkStreamUrl(u) || !seen.add(u)) continue;
     // A ladder entry pointing at an embed page is not a stream: feeding
     // it to the player as streamUrl was a dead green/yellow row.
     final bool stream = _streamRe.hasMatch(u);
     out.add(AdultServer(
         site: source.site,
-        pageUrl: base,
+        pageUrl: source.url,
         name: '${source.name} ${m.group(1)}p',
         streamUrl: stream ? u : '',
         embedUrl: stream ? '' : u,
         quality: int.tryParse(m.group(1) ?? '0') ?? 0,
-        uncensored: source.uncensored,
-        referer: base,
-        headers: adultStreamHeaders()));
+        uncensored: source.uncensored));
   }
   for (final RegExpMatch m in _streamRe.allMatches(html)) {
     String u = m.group(0) ?? '';
@@ -3049,28 +2860,18 @@ Future<List<AdultServer>> _resolveServersPage(
     if (!seen.add(u)) continue;
     out.add(AdultServer(
         site: source.site,
-        pageUrl: base,
+        pageUrl: source.url,
         name: _serverLabel(u, out.length),
         streamUrl: u,
         quality: _qualityOf(u),
         uncensored: source.uncensored,
-        referer: base,
-        headers: adultStreamHeaders(),
         // Generic scrape ranks below every named server: a title
         // page's own mp4 is usually the sample, the named embeds
         // are the full video (old javServers-first rule).
         rank: 60));
   }
   for (final RegExpMatch m in _embedRe.allMatches(html)) {
-    final String rawEmbed = (m.group(1) ?? '').trim();
-    // JS template binding, not a URL (nJAV :src="currentEpisode?.url"
-    // resolved against the page seated a 404 server row).
-    if (rawEmbed.contains('?.') ||
-        rawEmbed.contains('{{') ||
-        rawEmbed.startsWith('about:')) {
-      continue;
-    }
-    final String u = _abs(base, rawEmbed);
+    final String u = _abs(source.url, m.group(1) ?? '');
     if (u.isEmpty || !seen.add(u)) continue;
     // Ad/preview iframe (exoclick/juicyads/trafficjunky/… or a
     // preview-shaped embed) is not a server row.
@@ -3083,13 +2884,11 @@ Future<List<AdultServer>> _resolveServersPage(
     }
     out.add(AdultServer(
         site: source.site,
-        pageUrl: base,
+        pageUrl: source.url,
         name: _serverLabel(u, out.length),
         embedUrl: u,
         quality: _qualityOf(u),
-        uncensored: source.uncensored,
-        referer: base,
-        headers: adultStreamHeaders()));
+        uncensored: source.uncensored));
   }
   // <video src> / <source src> players (western/hentai pages): the
   // stream regex only catches .m3u8/.mp4, tokenised CDN URLs with
@@ -3098,7 +2897,7 @@ Future<List<AdultServer>> _resolveServersPage(
           r'''(?:video|source)[^>]*(?:src|data-src)=["']([^"']+)["']''',
           caseSensitive: false)
       .allMatches(html)) {
-    final String u = _abs(base, m.group(1) ?? '');
+    final String u = _abs(source.url, m.group(1) ?? '');
     if (u.isEmpty || _isJunkStreamUrl(u) || _isJunkServerHost(u) ||
         !seen.add(u)) {
       continue;
@@ -3106,15 +2905,13 @@ Future<List<AdultServer>> _resolveServersPage(
     final bool stream = _streamRe.hasMatch(u);
     out.add(AdultServer(
         site: source.site,
-        pageUrl: base,
+        pageUrl: source.url,
         name: _serverLabel(u, out.length),
         streamUrl: stream ? u : '',
         embedUrl: stream ? '' : u,
         quality: _qualityOf(u),
         uncensored: source.uncensored,
-        rank: 60,
-        referer: base,
-        headers: adultStreamHeaders()));
+        rank: 60));
   }
   // data-server / server button links (SupJav EVS/VAS/ST..., JavGG hosts)
   final RegExp btn = RegExp(
@@ -3125,7 +2922,7 @@ Future<List<AdultServer>> _resolveServersPage(
     // data-server="1" is a server id, not a URL: resolving it against
     // the page invented a bogus embed row that could never play.
     if (!rawBtn.contains('/') && !rawBtn.contains('.')) continue;
-    final String u = _abs(base, rawBtn);
+    final String u = _abs(source.url, rawBtn);
     if (u.isEmpty || _isJunkStreamUrl(u) || _isJunkServerHost(u) ||
         !seen.add(u)) {
       continue;
@@ -3135,14 +2932,12 @@ Future<List<AdultServer>> _resolveServersPage(
     final bool stream = u.contains('.m3u8') || u.contains('.mp4');
     out.add(AdultServer(
         site: source.site,
-        pageUrl: base,
+        pageUrl: source.url,
         name: label.isEmpty ? _serverLabel(u, out.length) : label,
         streamUrl: stream ? u : '',
         embedUrl: stream ? '' : u,
         quality: _qualityOf(u),
-        uncensored: source.uncensored,
-        referer: base,
-        headers: adultStreamHeaders()));
+        uncensored: source.uncensored));
   }
   // JAV title pages: the full video is HLS or a named embed; a
   // generic-scraped mp4 beside either is the sample/trailer
@@ -3160,7 +2955,13 @@ Future<List<AdultServer>> _resolveServersPage(
           !s.streamUrl.contains('.m3u8'));
     }
   }
-  out.sort(adultServerOrder);
+  out.sort((AdultServer a, AdultServer b) {
+    final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
+    final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
+    if (sa != sb) return sb.compareTo(sa);
+    if (a.rank != b.rank) return a.rank.compareTo(b.rank);
+    return b.quality.compareTo(a.quality);
+  });
   return out.take(24).toList();
 }
 
@@ -3180,13 +2981,7 @@ final RegExp _serverHostRe = RegExp(
     r'emturbovid\.[a-z]+|emturbovip\.com|fc2stream\.tv|savedvids\.com|'
     r'vide0\.net|streamhihi\.com|javclan\.com|javship\.tv|maxstream\.org|'
     r'vidcloudz\.[a-z]+|vsembed\.[a-z]+|findjav\.com|missav\.guide|'
-    r'javside\.[a-z]+|vidmoly\.[a-z]+|abyss\.[a-z]+|zumivids\.com|'
-    r'sadie-shop\.site|javseen\.tv|javhd\.today|javdoe\.sh|'
-    r'bestjavporn\.[a-z]+|javgg\.[a-z]+|embedorigin\.[a-z]+|'
-    r'dooplayer\.com|avgle\.com|asianclub\.tv|streamsb\.[a-z]+|'
-    r'fembed\.com|ninjastream\.[a-z]+|vide0\.net|maxstream\.org|'
-    r'jav\.guru|javtiful\.com|kissjav\.[a-z]+|javgiga\.[a-z]+|'
-    r'missav\.[a-z]+|123av\.com)$',
+    r'javside\.[a-z]+|vidmoly\.[a-z]+|abyss\.[a-z]+|zumivids\.com)$',
     caseSensitive: false);
 
 String _hostOf(String url) {
@@ -3206,7 +3001,6 @@ String _jvmLabel(String url, String text) {
     'TOPSERVER', 'BPSERVER', 'LIMECLOUD', 'MANGOCLOUD', 'MYCLOUDZ',
     'LULUSTREAM', 'CLOUDWISH', 'DOOD', 'F4SCOM', 'VIDARA', 'FILEMOON',
     'MIXDROP', 'MAXSTREAM', 'EVS', 'VAS', 'VOE', 'LUC', 'FST', 'TV', 'ST',
-    'DD', 'SL', 'MAX', 'SP', 'VH', 'DO',
   ];
   for (final String k in known) {
     if (RegExp('(^|[^A-Z])$k([^A-Z]|\$)').hasMatch(up)) return k;
@@ -3246,60 +3040,15 @@ String _jvmLabel(String url, String text) {
   if (h.contains('evsishere')) return 'EVS';
   if (h.contains('supremejav')) return 'SUPJAV';
   if (h.startsWith('voe.')) return 'VOE';
-  if (h.contains('sadie-shop')) return 'NJAV';
-  if (h.contains('javplayers')) return 'GIGA';
-  if (h.contains('mycloudz')) return 'MYCLOUDZ';
-  if (h.contains('cloudwish')) return 'CLOUDWISH';
-  if (h.contains('savedvids')) return 'SAVEDVIDS';
-  if (h.contains('sexjavhd')) return 'SEXJAVHD';
-  if (h.contains('findjav')) return 'FINDJAV';
-  if (h.contains('avgle')) return 'AVGLE';
-  if (h.contains('emturbovid')) return 'TV';
-  if (h.contains('dooplayer')) return 'DOOPLAYER';
-  if (h == 'jav.guru') return 'JAVGURU';
-  if (h.contains('javtiful')) return 'JAVTIFUL';
-  if (h.contains('kissjav')) return 'KISSJAV';
-  if (h.contains('javgiga')) return 'GIGA';
-  if (h.contains('missav')) return 'MISSAV';
-  if (h == '123av.com') return 'NJAV';
   final String t = _stripTags(text).trim();
   return t.isNotEmpty && t.length <= 24 ? t.toUpperCase() : 'SERVER';
 }
 
-int _jvmRank(String label, {String url = '', String site = ''}) {
-  final String h = _hostOf(url);
-  if (h.contains('mycloudz')) return 1;
-  if (h.contains('cloudwish')) return 2;
-  if (h.contains('sadie-shop')) return 1;
-  if (h.contains('javplayers')) return 1;
-  if (h.contains('findjav')) return 3;
-  if (h.contains('avgle')) return 4;
-  if (h.contains('emturbovid')) return 5;
-  if (site == 'javseen' || site == 'javhd') {
-    if (h.contains('lulustream') ||
-        h.contains('vidcloudz') ||
-        h.contains('vsembed') ||
-        h.contains('embedorigin')) {
-      return 4;
-    }
-    if (h.contains('turbocloud')) return 6;
-    if (h.contains('streamtape')) return 18;
-    if (h.contains('dood')) return 19;
-    if (h.contains('javhdz') || h.contains('savedvids')) return 25;
-  }
-  if (h.contains('sexjavhd')) return 26;
+int _jvmRank(String label) {
   const Map<String, int> dr = <String, int>{
     'EVS': 0, 'VAS': 1, 'LUC': 2, 'ST': 3, 'STREAMTAPE': 3, 'VOE': 4,
     'FST': 5, 'TV': 6, 'MYFAST': 7, 'VIDHIDE': 8, 'STREAMWISH': 9,
     'DOOD': 10, 'FILEMOON': 11, 'MIXDROP': 12, 'VIDARA': 13,
-    'DD': 14, 'DDSERVER': 14, 'SL': 15, 'SLSERVER': 15, 'MAX': 16,
-    'MAXSERVER': 16, 'SP': 17, 'VH': 18, 'DO': 19, 'STSERVER': 3,
-    'PLAYMOGO': 8, 'STREAMBEAST': 9, 'LULUSTREAM': 11,
-    'CLOUDWISH': 9, 'MYCLOUDZ': 8, 'F4SCOM': 10, 'MYSERVER': 14,
-    'TOPSERVER': 14, 'BPSERVER': 15, 'LIMECLOUD': 15, 'MANGOCLOUD': 15,
-    'JAVGURU': 6, 'JAVTIFUL': 6, 'KISSJAV': 12, 'GIGA': 12,
-    'NJAV': 1, 'FINDJAV': 3, 'AVGLE': 4, 'DOOPLAYER': 10,
-    'SAVEDVIDS': 25, 'SEXJAVHD': 26,
   };
   return dr[label] ?? 20;
 }
@@ -3311,172 +3060,29 @@ int _jvmRank(String label, {String url = '', String site = ''}) {
 /// links. javhdz.today rows carry the title page as Referer (old
 /// rule: javhdz links need site Referer/iframe).
 void _siteServers(JavSource source, String html, Set<String> seen,
-    List<AdultServer> out, String base) {
-  void add(String raw, String text,
-      {int? rankOverride, bool allowUnknownHost = false}) {
+    List<AdultServer> out) {
+  void add(String raw, String text) {
     String u = raw.replaceAll('&amp;', '&').trim();
-    // JS template binding / placeholder, never a server.
-    if (u.contains('?.') || u.contains('{{') || u.startsWith('about:')) {
-      return;
-    }
     if (u.startsWith('//')) u = 'https:$u';
-    if (u.startsWith('/')) u = _abs(base, u);
+    if (u.startsWith('/')) u = _abs(source.url, u);
     if (!u.startsWith('http://') && !u.startsWith('https://')) return;
-    // Ad label check on the button NAME only: whole-button HTML
-    // mentioning Sample/Trailer elsewhere killed real servers.
-    final String labelText = _stripTags(text).trim();
-    if (isAdStreamUrl(u,
-        label: labelText.length <= 40 ? labelText : '')) {
-      return;
-    }
-    final String host = _hostOf(u);
-    if (!allowUnknownHost && !_serverHostRe.hasMatch(host)) return;
-    if (allowUnknownHost &&
-        (_isJunkStreamUrl(u) || _isJunkServerHost(u))) {
-      return;
-    }
-    // Same-site hosts are only servers on their player paths —
-    // nav/category links on jav.guru/javtiful/kissjav/giga must
-    // never seat as server rows.
-    final String path = (Uri.tryParse(u)?.path ?? '').toLowerCase();
-    final bool streamPath =
-        path.contains('.m3u8') || path.contains('.mp4');
-    if (host == 'jav.guru' && !path.contains('/searcho')) return;
-    if (host.contains('javtiful') &&
-        !path.contains('/embed') &&
-        !streamPath) {
-      return;
-    }
-    if ((host.contains('kissjav') || host.contains('javgiga')) &&
-        !streamPath &&
-        !RegExp(r'/(embed|player|server|watch|video)/').hasMatch(path)) {
-      return;
-    }
-    if ((host.contains('missav') || host == '123av.com') && !streamPath) {
-      return;
-    }
-    // Own-site embed pages only (JavSeen/JavHD/javdoe iframe):
-    // nav/title links on those hosts are not servers.
-    if ((host == 'javseen.tv' ||
-            host == 'javhd.today' ||
-            host == 'javdoe.sh') &&
-        !path.contains('/embed')) {
-      return;
-    }
-    if ((host.contains('bestjavporn') || host.contains('javgg')) &&
-        !streamPath &&
-        !RegExp(r'/(embed|player|server|watch|video)/').hasMatch(path)) {
-      return;
-    }
+    if (isAdStreamUrl(u, label: text)) return;
+    if (!_serverHostRe.hasMatch(_hostOf(u))) return;
     if (!seen.add(u)) return;
     final String label = _jvmLabel(u, text);
-    final bool stream = streamPath;
+    final bool stream = u.contains('.m3u8') || u.contains('.mp4');
     out.add(AdultServer(
       site: source.site,
-      pageUrl: base,
+      pageUrl: source.url,
       name: label,
       streamUrl: stream ? u : '',
       embedUrl: stream ? '' : u,
       quality: _qualityOf(u),
       uncensored: source.uncensored,
-      rank: rankOverride ?? _jvmRank(label, url: u, site: source.site),
-      // javhdz.today refuses without the JavHD/JavSeen title-page
-      // Referer (final redirected page); every other row carries
-      // the title page until embed resolve replaces it with the
-      // embed page itself.
-      referer: base,
-      headers: adultStreamHeaders(),
+      rank: _jvmRank(label),
+      // javhdz.today refuses without the JavHD/JavSeen page Referer.
+      referer: _hostOf(u).contains('javhdz') ? source.url : '',
     ));
-  }
-
-  // nJAV (123av): episodes JSON in the Alpine x-data, escaped as
-  // player(JSON.parse('[{\\u0022url\\u0022:\\u0022https:\\/\\/
-  // sadie-shop.site\\/e\\/<hash>?poster=...\\u0022}]')). The static
-  // iframe is the template currentEpisode?.url (404 if fetched);
-  // the real embed is the sadie-shop /e/<hash> episode URL, which
-  // _resolveEmbedServer turns into /stream?id=<hash> JSON.
-  if (source.site == 'njav' || _hostOf(base) == '123av.com') {
-    final String flat = html
-        .replaceAll(r'\\u0022', '"')
-        .replaceAll(r'\u0022', '"')
-        .replaceAll(r'\\/', '/')
-        .replaceAll(r'\/', '/');
-    for (final RegExpMatch m in RegExp(
-            r'https?://sadie-shop\.site/e/[A-Za-z0-9_-]+(?:\?[^\s"<>\\]*)?')
-        .allMatches(flat)) {
-      add(m.group(0) ?? '', 'NJAV', rankOverride: 1);
-    }
-  }
-
-  // JavGuru: player buttons are JSON with a base64 iframe_url
-  // (jav.guru/searcho/?hd=... / ?od=...); the only static iframe
-  // is an ad. Seat both gateway rows; _resolveEmbedServer follows
-  // the gateway reversal to vide0/maxstream. HD row first.
-  if (source.site == 'javguru' || _hostOf(base) == 'jav.guru') {
-    for (final RegExpMatch m in RegExp(
-            r'''iframe_url["']?\s*:\s*["']([A-Za-z0-9+/=]{20,})["']''')
-        .allMatches(html)) {
-      try {
-        final String dec = utf8.decode(base64Decode(m.group(1) ?? ''));
-        if (dec.contains('/searcho')) {
-          add(dec.trim(), 'JAVGURU',
-              rankOverride: dec.contains('?hd=') ? 2 : 3);
-        }
-      } catch (e) {
-        // Not base64: no row, never a guessed gateway.
-      }
-    }
-  }
-
-  // BestJavPorn (.me): .box-server[data-server-urls] JSON and
-  // a[datalink] server anchors, filled by obfuscated JS on some
-  // titles and server-side on others; the player script is a
-  // base64 data: blob carrying var defaultUrl. Seat whatever is
-  // really there (empty [] / placeholder text seats nothing, the
-  // rendered-page fallback in resolveServers covers the rest).
-  if (source.site == 'bestjavporn' ||
-      _hostOf(base).contains('bestjavporn')) {
-    for (final RegExpMatch m in RegExp(
-            r'''data-server-urls\s*=\s*["'](\[[^"']*\])["']''')
-        .allMatches(html)) {
-      try {
-        final dynamic arr = jsonDecode(
-            (m.group(1) ?? '[]').replaceAll('&quot;', '"'));
-        if (arr is List) {
-          for (final dynamic e in arr) {
-            final String u =
-                e is Map ? '${e['url'] ?? e['src'] ?? ''}' : '$e';
-            if (u.startsWith('http')) {
-              add(u, '', allowUnknownHost: true);
-            }
-          }
-        }
-      } catch (e) {
-        // Malformed server list: no row, never a guess.
-      }
-    }
-    for (final RegExpMatch m in RegExp(
-            r'''<a[^>]*datalink\s*=\s*["']([^"']+)["'][^>]*>([\s\S]{0,200}?)</a>''',
-            caseSensitive: false)
-        .allMatches(html)) {
-      final String u = (m.group(1) ?? '').trim();
-      if (u.startsWith('http')) {
-        add(u, m.group(2) ?? '', allowUnknownHost: true);
-      }
-    }
-    for (final RegExpMatch m
-        in RegExp(r'data:text/javascript;base64,([A-Za-z0-9+/=]{40,})')
-            .allMatches(html)) {
-      try {
-        final String dec = utf8.decode(base64Decode(m.group(1) ?? ''));
-        final String? du = RegExp(r'''defaultUrl\s*=\s*["'](https?://[^"']+)["']''')
-            .firstMatch(dec)
-            ?.group(1);
-        if (du != null) add(du, '', allowUnknownHost: true);
-      } catch (e) {
-        // Not a player script blob.
-      }
-    }
   }
 
   // SupJav: btn-server data-link hex, reversed (old javServers).
@@ -3557,7 +3163,7 @@ void _siteServers(JavSource source, String html, Set<String> seen,
                 .firstMatch(tag)
                 ?.group(1) ??
             '';
-    final String text = name;
+    final String text = '$name $tag';
     final String? de =
         RegExp(r'''data-embeds\s*=\s*["']([A-Za-z0-9+/=]{20,})["']''',
                 caseSensitive: false)
@@ -3604,563 +3210,6 @@ void _siteServers(JavSource source, String html, Set<String> seen,
       .allMatches(html)) {
     add(m.group(1) ?? '', '');
   }
-  // Known-host player URLs anywhere else (onclick handlers, JSON
-  // blobs, KissJav/GIGA buttons): JavGuru searcho, Javtiful embed
-  // and generic embed/player paths on allowlisted hosts. add()
-  // path guards keep nav/poster links out.
-  for (final RegExpMatch m
-      in RegExp(r'''https?://[^\s"'<>\\]+''').allMatches(html)) {
-    final String u = m.group(0) ?? '';
-    if (!_serverHostRe.hasMatch(_hostOf(u))) continue;
-    final String path = (Uri.tryParse(u)?.path ?? '').toLowerCase();
-    if (path.contains('/searcho') ||
-        path.contains('/embed') ||
-        path.contains('/player/') ||
-        path.contains('.m3u8') ||
-        path.contains('.mp4')) {
-      add(u, '');
-    }
-    if (out.length >= 24) break;
-  }
-}
-
-/// MissAV / nJAV (123av) / Javtiful single-inline players: the
-/// m3u8 (surrit etc.) sits in packed JS, split-string joins or
-/// escaped JSON, so the plain stream regex saw zero servers.
-/// Candidates: extractDirectStream (packed-JS unpack), stream
-/// regex over de-escaped / string-joined variants, and base64
-/// blobs that decode to an m3u8. HLS only, junk-filtered, seated
-/// as the site's primary row; probe still decides green.
-void _inlineStreams(JavSource source, String html, Set<String> seen,
-    List<AdultServer> out, String base) {
-  final String host = _hostOf(base);
-  final bool inlineSite = source.site == 'missav' ||
-      source.site == 'njav' ||
-      source.site == 'javtiful' ||
-      host.contains('missav') ||
-      host == '123av.com' ||
-      host.contains('javtiful');
-  if (!inlineSite) return;
-  final Set<String> cands = <String>{};
-  final String? direct = extractDirectStream(html, base);
-  if (direct != null && direct.contains('.m3u8')) cands.add(direct);
-  final String joined = html
-      .replaceAll(r'\/', '/')
-      .replaceAll(RegExp(r'\\u002[fF]'), '/')
-      .replaceAll(RegExp(r'''['"]\s*\+\s*['"]'''), '');
-  for (final RegExpMatch m in _streamRe.allMatches(joined)) {
-    String u = m.group(0) ?? '';
-    if (u.startsWith('//')) u = 'https:$u';
-    if (u.contains('.m3u8')) cands.add(u);
-  }
-  int blobTries = 0;
-  for (final RegExpMatch m
-      in RegExp(r'[A-Za-z0-9+/]{40,}={0,2}').allMatches(html)) {
-    if (++blobTries > 200) break;
-    final String blob = m.group(0) ?? '';
-    if (blob.length % 4 != 0) continue;
-    try {
-      final String dec = utf8.decode(base64Decode(blob));
-      for (final RegExpMatch u in _streamRe.allMatches(dec)) {
-        final String v = u.group(0) ?? '';
-        if (v.contains('.m3u8')) {
-          cands.add(v.startsWith('//') ? 'https:$v' : v);
-        }
-      }
-    } catch (e) {
-      // Not a base64 stream blob: no row, never a guess.
-    }
-    if (cands.length >= 4) break;
-  }
-  for (final String u in cands) {
-    if (_isJunkStreamUrl(u) || _isJunkServerHost(u)) continue;
-    if (!seen.add(u)) continue;
-    out.add(AdultServer(
-      site: source.site,
-      pageUrl: base,
-      name: source.name,
-      streamUrl: u,
-      quality: _qualityOf(u),
-      uncensored: source.uncensored,
-      rank: 2,
-      referer: base,
-      headers: adultStreamHeaders(),
-    ));
-    if (out.length >= 24) break;
-  }
-}
-
-/// Playback-API servers that static HTML cannot seat:
-/// - Javtiful: #watch-config ticket -> POST /video/<id>/playback
-///   (live-proven 206 mp4; detail page, not only Shorts).
-/// - JavMost: select_part buttons carry triple-base64 codes; the
-///   page JS POSTs them to <origin>/ri3123o235r/ and gets
-///   {status, data:[embedUrl]} back (live-proven dooplayer embed).
-Future<void> _siteApiServers(JavSource source, String html,
-    Set<String> seen, List<AdultServer> out, String base) async {
-  final String host = _hostOf(base);
-  if (source.site == 'javtiful' || host.contains('javtiful')) {
-    final List<AdultServer> rows = await _javtifulPlaybackServers(
-        base, html, source.uncensored);
-    for (final AdultServer s in rows) {
-      if (seen.add(s.streamUrl)) out.add(s);
-    }
-    return;
-  }
-  if (source.site != 'javmost' && !host.contains('javmost')) return;
-  // Page-global vars: YREdIr = origin, YWRzMQo = value token, the
-  // rest are the init codes. Names rotate, shapes do not.
-  final Map<String, String> vars = <String, String>{};
-  for (final RegExpMatch m in RegExp(r"var\s+(\w+)\s*=\s*'([^']+)'")
-      .allMatches(html)) {
-    vars[m.group(1) ?? ''] = m.group(2) ?? '';
-  }
-  String origin = vars.values.firstWhere(
-      (String v) => v.startsWith('https://') && v.contains('javmost'),
-      orElse: () => '');
-  if (origin.isEmpty) {
-    final Uri? u = Uri.tryParse(base);
-    if (u == null) return;
-    origin = '${u.scheme}://${u.host}/';
-  }
-  if (!origin.endsWith('/')) origin = '$origin/';
-  final String path = RegExp(r"url_source\s*=\s*\w+\s*\+\s*'([^']+)'")
-          .firstMatch(html)
-          ?.group(1) ??
-      'ri3123o235r/';
-  final List<List<String>> buttons = <List<String>>[];
-  final Set<String> buttonSeen = <String>{};
-  for (final RegExpMatch m in RegExp(
-          r"select_part\('(\d+)','(\d+)',this,'(parent|child)','([^']+)','([^']+)','([^']+)'\)")
-      .allMatches(html)) {
-    final String key = '${m.group(2)}/${m.group(1)}';
-    // Parent tab and child part button are the same server/part;
-    // prefer the child (part) codes, one POST per group+part.
-    if (m.group(3) == 'parent' && buttonSeen.contains(key)) continue;
-    if (m.group(3) == 'child') {
-      buttons.removeWhere((List<String> b) => '${b[1]}/${b[0]}' == key);
-    }
-    if (!buttonSeen.add(key) && m.group(3) == 'parent') continue;
-    buttons.add(<String>[
-      m.group(1) ?? '',
-      m.group(2) ?? '',
-      m.group(4) ?? '',
-      m.group(5) ?? '',
-      m.group(6) ?? '',
-    ]);
-    if (buttons.length >= 6) break;
-  }
-  if (buttons.isEmpty) return;
-  final Set<String> codes = <String>{
-    for (final List<String> b in buttons) ...b.sublist(2),
-  };
-  // The ajax data names the value var ('value':YWRzMQo); fall
-  // back to the first VTJG var that is not a button code.
-  final String valueName =
-      RegExp(r"'value'\s*:\s*(\w+)").firstMatch(html)?.group(1) ?? '';
-  final String value = vars[valueName] ??
-      vars.values.firstWhere(
-          (String v) => v.startsWith('VTJG') && !codes.contains(v),
-          orElse: () => '');
-  if (value.isEmpty) return;
-  int order = 0;
-  for (final List<String> b in buttons) {
-    order++;
-    final AdultFetchResult r = await _adultPostForm(
-        '$origin$path',
-        <String, String>{
-          'group': b[1],
-          'part': b[0],
-          'code': b[2],
-          'code2': b[3],
-          'code3': b[4],
-          'value': value,
-          'sound': 'av',
-        },
-        referer: base,
-        timeoutSec: 8);
-    if (!r.ok) continue;
-    try {
-      final dynamic j = jsonDecode(r.body);
-      if (j is! Map || j['data'] is! List) continue;
-      for (final dynamic e in j['data'] as List<dynamic>) {
-        final String u = '$e'.trim();
-        if (!u.startsWith('http') || _isJunkStreamUrl(u)) continue;
-        if (!seen.add(u)) continue;
-        final bool stream = isDirectStreamUrl(u);
-        final String label = _jvmLabel(u, '');
-        out.add(AdultServer(
-          site: source.site,
-          pageUrl: base,
-          name: b[0] == '1' ? label : '$label part ${b[0]}',
-          streamUrl: stream ? u : '',
-          embedUrl: stream ? '' : u,
-          quality: _qualityOf(u),
-          uncensored: source.uncensored,
-          rank: _jvmRank(label, url: u, site: source.site) + order,
-          referer: base,
-          headers: adultStreamHeaders(),
-        ));
-      }
-    } catch (e) {
-      debugPrint('javmost select_part parse failed: $e');
-    }
-  }
-}
-
-/// Javtiful playback API rows from an already-fetched detail page:
-/// ticket from #watch-config, POST with X-Requested-With, sources
-/// sorted highest quality first. Empty on any miss, never guessed.
-Future<List<AdultServer>> _javtifulPlaybackServers(
-    String pageUrl, String html, bool uncensored) async {
-  String videoId =
-      RegExp(r'''videoId["']?\s*:\s*"?(\d+)''').firstMatch(html)?.group(1) ??
-          '';
-  if (videoId.isEmpty) {
-    videoId = RegExp(r'javtiful\.com/(?:[a-z]{2}/)?video/(\d+)')
-            .firstMatch(pageUrl)
-            ?.group(1) ??
-        '';
-  }
-  String ticket =
-      RegExp(r'''ticket["']?\s*:\s*["']([^"']+)["']''')
-              .firstMatch(html)
-              ?.group(1) ??
-          '';
-  if (videoId.isEmpty || ticket.isEmpty) return <AdultServer>[];
-  for (int attempt = 0; attempt < 2; attempt++) {
-    final AdultFetchResult r = await _adultPostForm(
-        'https://javtiful.com/video/$videoId/playback',
-        <String, String>{'ticket': ticket},
-        referer: pageUrl,
-        timeoutSec: 8);
-    try {
-      final dynamic j = jsonDecode(r.body);
-      if (r.status == 409 && j is Map && j['renewTicket'] != null) {
-        ticket = '${j['renewTicket']}';
-        continue;
-      }
-      final List<dynamic> sources =
-          (j is Map ? j['sources'] as List<dynamic>? : null) ??
-              <dynamic>[];
-      final List<AdultServer> out = <AdultServer>[];
-      for (final dynamic e in sources) {
-        if (e is! Map || '${e['src'] ?? ''}'.isEmpty) continue;
-        final int h = _asInt(e['size']) > 0
-            ? _asInt(e['size'])
-            : _qualityOf('${e['label'] ?? ''}');
-        final String stream = _abs('https://javtiful.com', '${e['src']}');
-        if (!stream.startsWith('https://') || isHardAdStreamUrl(stream)) {
-          continue;
-        }
-        out.add(AdultServer(
-          site: 'javtiful',
-          pageUrl: pageUrl,
-          name: h > 0 ? 'Javtiful ${h}p' : 'Javtiful',
-          streamUrl: stream,
-          quality: h,
-          uncensored: uncensored,
-          rank: 1,
-          referer: pageUrl,
-          headers: adultStreamHeaders(),
-        ));
-      }
-      out.sort((AdultServer a, AdultServer b) =>
-          b.quality.compareTo(a.quality));
-      return out;
-    } catch (e) {
-      debugPrint('javtiful playback failed: $e');
-      return <AdultServer>[];
-    }
-  }
-  return <AdultServer>[];
-}
-
-// ------------------------------------------------ CryptoJS AES (pure Dart)
-// No crypto package in the app. FirePlayer's non-HLS branch and
-// JavMost-style payloads are CryptoJS-AES passphrase ciphertexts
-// (EVP_BytesToKey/MD5, AES-256-CBC). Only ever used to recover a
-// stream URL the page itself hands the browser; plaintext that is
-// not a URL is rejected by the caller.
-
-List<int> _md5(List<int> input) {
-  const List<int> s = <int>[
-    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-  ];
-  const List<int> k = <int>[
-    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf,
-    0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af,
-    0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e,
-    0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
-    0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6,
-    0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8,
-    0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
-    0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039,
-    0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244, 0x432aff97,
-    0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d,
-    0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
-    0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-  ];
-  final List<int> msg = List<int>.of(input);
-  final int bitLen = input.length * 8;
-  msg.add(0x80);
-  while (msg.length % 64 != 56) {
-    msg.add(0);
-  }
-  for (int i = 0; i < 8; i++) {
-    msg.add((bitLen >> (8 * i)) & 0xff);
-  }
-  int a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
-  int rot(int x, int n) =>
-      ((x << n) | (x >> (32 - n))) & 0xffffffff;
-  for (int off = 0; off < msg.length; off += 64) {
-    final List<int> w = List<int>.generate(16, (int i) {
-      final int j = off + i * 4;
-      return msg[j] |
-          (msg[j + 1] << 8) |
-          (msg[j + 2] << 16) |
-          (msg[j + 3] << 24);
-    });
-    int a = a0, b = b0, c = c0, d = d0;
-    for (int i = 0; i < 64; i++) {
-      int f;
-      int g;
-      if (i < 16) {
-        f = (b & c) | (~b & d);
-        g = i;
-      } else if (i < 32) {
-        f = (d & b) | (~d & c);
-        g = (5 * i + 1) % 16;
-      } else if (i < 48) {
-        f = b ^ c ^ d;
-        g = (3 * i + 5) % 16;
-      } else {
-        f = c ^ (b | ~d);
-        g = (7 * i) % 16;
-      }
-      f = (f + a + k[i] + w[g]) & 0xffffffff;
-      a = d;
-      d = c;
-      c = b;
-      b = (b + rot(f, s[i])) & 0xffffffff;
-    }
-    a0 = (a0 + a) & 0xffffffff;
-    b0 = (b0 + b) & 0xffffffff;
-    c0 = (c0 + c) & 0xffffffff;
-    d0 = (d0 + d) & 0xffffffff;
-  }
-  final List<int> out = <int>[];
-  for (final int v in <int>[a0, b0, c0, d0]) {
-    for (int i = 0; i < 4; i++) {
-      out.add((v >> (8 * i)) & 0xff);
-    }
-  }
-  return out;
-}
-
-List<int>? _aesDecryptCbc(List<int> data, List<int> key, List<int> iv) {
-  if (data.isEmpty || data.length % 16 != 0) return null;
-  if (key.length != 16 && key.length != 24 && key.length != 32) {
-    return null;
-  }
-  // Inverse S-box generated from GF(2^8) inverse + affine inverse.
-  int gfMul(int a, int b) {
-    int r = 0;
-    while (b != 0) {
-      if (b & 1 != 0) r ^= a;
-      a = ((a << 1) ^ ((a & 0x80) != 0 ? 0x11b : 0)) & 0xff;
-      b >>= 1;
-    }
-    return r;
-  }
-
-  int gfPow(int a, int e) {
-    int r = 1;
-    while (e != 0) {
-      if (e & 1 != 0) r = gfMul(r, a);
-      a = gfMul(a, a);
-      e >>= 1;
-    }
-    return r;
-  }
-
-  final List<int> sbox = List<int>.generate(256, (int i) {
-    final int inv = i == 0 ? 0 : gfPow(i, 254);
-    int s = inv;
-    for (int n = 1; n <= 4; n++) {
-      s ^= ((inv << n) | (inv >> (8 - n))) & 0xff;
-    }
-    return (s ^ 0x63) & 0xff;
-  });
-  final List<int> invSbox = List<int>.filled(256, 0);
-  for (int i = 0; i < 256; i++) {
-    invSbox[sbox[i]] = i;
-  }
-  const List<int> rcon = <int>[
-    1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 108, 216, 171, 77,
-  ];
-  final int nk = key.length ~/ 4;
-  final int nr = nk + 6;
-  final List<List<int>> w = List<List<int>>.generate(
-      4 * (nr + 1), (_) => List<int>.filled(4, 0));
-  for (int i = 0; i < nk; i++) {
-    w[i] = key.sublist(i * 4, i * 4 + 4);
-  }
-  for (int i = nk; i < w.length; i++) {
-    List<int> t = List<int>.of(w[i - 1]);
-    if (i % nk == 0) {
-      t = <int>[
-        sbox[t[1]] ^ rcon[i ~/ nk - 1],
-        sbox[t[2]],
-        sbox[t[3]],
-        sbox[t[0]],
-      ];
-    } else if (nk > 6 && i % nk == 4) {
-      t = t.map((int x) => sbox[x]).toList();
-    }
-    w[i] = List<int>.generate(4, (int j) => w[i - nk][j] ^ t[j]);
-  }
-  List<int> decryptBlock(List<int> block) {
-    final List<int> st = List<int>.of(block);
-    void addRoundKey(int round) {
-      for (int c = 0; c < 4; c++) {
-        for (int r = 0; r < 4; r++) {
-          st[c * 4 + r] ^= w[round * 4 + c][r];
-        }
-      }
-    }
-
-    addRoundKey(nr);
-    for (int round = nr - 1; round >= 1; round--) {
-      // InvShiftRows + InvSubBytes
-      final List<int> t = List<int>.of(st);
-      for (int r = 0; r < 4; r++) {
-        for (int c = 0; c < 4; c++) {
-          st[c * 4 + r] = invSbox[t[((c - r) % 4) * 4 + r]];
-        }
-      }
-      addRoundKey(round);
-      // InvMixColumns
-      for (int c = 0; c < 4; c++) {
-        final List<int> col = st.sublist(c * 4, c * 4 + 4);
-        st[c * 4] = gfMul(col[0], 14) ^
-            gfMul(col[1], 11) ^
-            gfMul(col[2], 13) ^
-            gfMul(col[3], 9);
-        st[c * 4 + 1] = gfMul(col[0], 9) ^
-            gfMul(col[1], 14) ^
-            gfMul(col[2], 11) ^
-            gfMul(col[3], 13);
-        st[c * 4 + 2] = gfMul(col[0], 13) ^
-            gfMul(col[1], 9) ^
-            gfMul(col[2], 14) ^
-            gfMul(col[3], 11);
-        st[c * 4 + 3] = gfMul(col[0], 11) ^
-            gfMul(col[1], 13) ^
-            gfMul(col[2], 9) ^
-            gfMul(col[3], 14);
-      }
-    }
-    final List<int> t = List<int>.of(st);
-    for (int r = 0; r < 4; r++) {
-      for (int c = 0; c < 4; c++) {
-        st[c * 4 + r] = invSbox[t[((c - r) % 4) * 4 + r]];
-      }
-    }
-    addRoundKey(0);
-    return st;
-  }
-
-  final List<int> out = <int>[];
-  List<int> prev = iv;
-  for (int off = 0; off < data.length; off += 16) {
-    final List<int> block = data.sublist(off, off + 16);
-    final List<int> dec = decryptBlock(block);
-    for (int i = 0; i < 16; i++) {
-      out.add(dec[i] ^ prev[i]);
-    }
-    prev = block;
-  }
-  final int pad = out.isEmpty ? 0 : out.last;
-  if (pad < 1 || pad > 16 || pad > out.length) return null;
-  for (int i = out.length - pad; i < out.length; i++) {
-    if (out[i] != pad) return null;
-  }
-  return out.sublist(0, out.length - pad);
-}
-
-/// CryptoJS passphrase AES decrypt. [payload] is either the
-/// CryptoJSAesJson shape {"ct":b64,"iv":hex,"s":hex}, an OpenSSL
-/// Salted__ base64 blob, or base64 layers wrapping either
-/// (JavMost triple-b64). Returns plaintext or null.
-String? _cryptoJsAesDecrypt(String payload, String passphrase) {
-  List<int> evp(String pass, List<int> salt, int need) {
-    final List<int> out = <int>[];
-    List<int> prev = <int>[];
-    while (out.length < need) {
-      prev = _md5(<int>[...prev, ...utf8.encode(pass), ...salt]);
-      out.addAll(prev);
-    }
-    return out.sublist(0, need);
-  }
-
-  String? tryDecrypt(List<int> ct, List<int> salt, List<int>? iv) {
-    final List<int> keyIv = evp(passphrase, salt, 48);
-    final List<int>? plain =
-        _aesDecryptCbc(ct, keyIv.sublist(0, 32), iv ?? keyIv.sublist(32));
-    if (plain == null) return null;
-    try {
-      final String text = utf8.decode(plain);
-      return text.contains(RegExp(r'[\x00-\x08\x0e-\x1f]')) ? null : text;
-    } catch (e) {
-      return null;
-    }
-  }
-
-  List<int>? hexBytes(String h) {
-    if (h.length % 2 != 0) return null;
-    final List<int> out = <int>[];
-    for (int i = 0; i < h.length; i += 2) {
-      final int? v = int.tryParse(h.substring(i, i + 2), radix: 16);
-      if (v == null) return null;
-      out.add(v);
-    }
-    return out;
-  }
-
-  String current = payload.trim();
-  for (int layer = 0; layer < 4; layer++) {
-    try {
-      final dynamic j = jsonDecode(current);
-      if (j is Map && j['ct'] != null) {
-        final List<int> ct = base64Decode('${j['ct']}');
-        final List<int> salt =
-            hexBytes('${j['s'] ?? ''}') ?? <int>[];
-        final List<int> ivBytes = hexBytes('${j['iv'] ?? ''}') ?? <int>[];
-        final List<int>? iv = ivBytes.length == 16 ? ivBytes : null;
-        return tryDecrypt(ct, salt, iv);
-      }
-    } catch (e) {
-      // Not JSON: fall through to base64 layers.
-    }
-    try {
-      final List<int> raw = base64Decode(current);
-      if (raw.length > 16 &&
-          utf8.decode(raw.sublist(0, 8), allowMalformed: true) ==
-              'Salted__') {
-        return tryDecrypt(
-            raw.sublist(16), raw.sublist(8, 16), null);
-      }
-      current = utf8.decode(raw).trim();
-    } catch (e) {
-      return null;
-    }
-  }
-  return null;
 }
 
 /// Resolve one embed-only server to its actual file (old
@@ -4185,150 +3234,12 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   final String ref =
       server.referer.isNotEmpty ? server.referer : server.pageUrl;
   final Set<String> seen = <String>{embed};
-  final String embedHost = _hostOf(embed);
-  // nJAV sadie-shop embed JS app: GET /stream?id=<hash> (poster
-  // params copied, exactly as its embed-dev JS builds it) returns
-  // {media:{stream:<master m3u8>}} — live-proven #EXTM3U.
-  if (embedHost.contains('sadie-shop')) {
-    final Uri? u = Uri.tryParse(embed);
-    final String hash =
-        RegExp(r'/e/([A-Za-z0-9_-]+)').firstMatch(embed)?.group(1) ?? '';
-    if (u != null && hash.isNotEmpty) {
-      final Uri api = Uri(
-          scheme: u.scheme,
-          host: u.host,
-          path: '/stream',
-          queryParameters: <String, String>{
-            ...u.queryParameters,
-            'id': hash,
-          });
-      final AdultFetchResult r =
-          await adultGet(api.toString(), timeoutSec: 8, referer: embed);
-      if (r.ok) {
-        try {
-          final dynamic j = jsonDecode(r.body);
-          final String stream =
-              j is Map && j['media'] is Map ? '${j['media']['stream'] ?? ''}' : '';
-          if (stream.startsWith('http') && !_isJunkStreamUrl(stream)) {
-            server.streamUrl = stream;
-            server.referer = embed;
-            if (server.headers.isEmpty) {
-              server.headers = adultStreamHeaders();
-            }
-            return;
-          }
-        } catch (e) {
-          debugPrint('sadie stream parse failed: $e');
-        }
-      }
-    }
-  }
-  // GIGA javplayers FirePlayer: packed config carries no source;
-  // its player JS POSTs /player/index.php?data=<hash>&do=getVideo
-  // {hash, r:<detail referer>} and gets {hls, videoSource
-  // master.txt} or {videoSources:[{file:CryptoJSAesJson}], ck}.
-  if (embedHost.contains('javplayers')) {
-    final String hash =
-        RegExp(r'/video/([A-Za-z0-9]+)').firstMatch(embed)?.group(1) ?? '';
-    if (hash.isNotEmpty) {
-      final AdultFetchResult r = await _adultPostForm(
-          'https://javplayers.com/player/index.php?data=$hash&do=getVideo',
-          <String, String>{'hash': hash, 'r': ref},
-          referer: embed,
-          timeoutSec: 10);
-      if (r.ok) {
-        try {
-          final dynamic j = jsonDecode(r.body);
-          if (j is Map) {
-            String stream = '${j['videoSource'] ?? ''}';
-            if (!stream.startsWith('http')) {
-              stream = '${j['securedLink'] ?? ''}';
-            }
-            if (!stream.startsWith('http') && j['videoSources'] is List) {
-              final String ck = '${j['ck'] ?? ''}';
-              // ck arrives \x-escaped base64 of a hex string; try
-              // every form the browser could hand CryptoJS.
-              final String unhex = ck.replaceAllMapped(
-                  RegExp(r'\\x([0-9a-fA-F]{2})'),
-                  (Match m) => String.fromCharCode(
-                      int.parse(m.group(1)!, radix: 16)));
-              final List<String> passes = <String>[ck, unhex];
-              try {
-                passes.add(utf8.decode(base64Decode(unhex)));
-              } catch (e) {
-                // ck was not base64 after unescaping.
-              }
-              for (final dynamic e in j['videoSources'] as List<dynamic>) {
-                if (e is! Map) continue;
-                for (final String pass in passes) {
-                  final String? plain =
-                      _cryptoJsAesDecrypt('${e['file'] ?? ''}', pass);
-                  if (plain != null && plain.startsWith('http')) {
-                    stream = plain;
-                    break;
-                  }
-                }
-                if (stream.startsWith('http')) break;
-              }
-            }
-            if (stream.startsWith('http') && !_isJunkStreamUrl(stream)) {
-              server.streamUrl = stream;
-              server.referer = embed;
-              if (server.headers.isEmpty) {
-                server.headers = adultStreamHeaders();
-              }
-              return;
-            }
-          }
-        } catch (e) {
-          debugPrint('javplayers getVideo parse failed: $e');
-        }
-      }
-    }
-  }
-  // JavGuru searcho gateway: hd/od token reversed is the real
-  // gateway key (?hr=/?or=), which redirects to the vide0 /
-  // maxstream embed. Fetching ?hd= itself only returns the
-  // click-to-play shell with an about:blank iframe.
-  String startEmbed = embed;
-  if (embedHost == 'jav.guru' && embed.contains('/searcho')) {
-    final Uri? u = Uri.tryParse(embed);
-    final String hd = u?.queryParameters['hd'] ?? '';
-    final String od = u?.queryParameters['od'] ?? '';
-    if (hd.isNotEmpty) {
-      startEmbed =
-          'https://jav.guru/searcho/?hr=${hd.split('').reversed.join()}';
-    } else if (od.isNotEmpty) {
-      startEmbed =
-          'https://jav.guru/searcho/?or=${od.split('').reversed.join()}';
-    }
-  }
-  // (stream, final embed page URL): the CDN referer check wants
-  // the embed PAGE that minted the stream, not just its origin.
-  Future<(String, String)?> fromPage(
-      String pageUrl, String pageRef, int depth) async {
+  Future<String?> fromPage(String pageUrl, String pageRef, int depth) async {
     final AdultFetchResult r =
-        await adultGet(pageUrl, timeoutSec: 8, referer: pageRef);
-    if (!r.ok) {
-      // Proven-dead embed (GIGA.com sexjavhd 404/dead text): red,
-      // never a yellow row Play Now auto-nexts onto. A 403/block
-      // is Verify territory, not dead.
-      if (r.status == 404 || r.status == 410) server.status = 0;
-      return null;
-    }
-    final String lower = r.body.toLowerCase();
-    if (lower.contains('file no longer available') ||
-        lower.contains('file was deleted') ||
-        lower.contains('video not found') ||
-        lower.contains('this file was removed')) {
-      server.status = 0;
-      return null;
-    }
-    final String finalPage = r.url.startsWith('http') ? r.url : pageUrl;
+        await adultGet(pageUrl, timeoutSec: 12, referer: pageRef);
+    if (!r.ok) return null;
     // Redirect landed on the file itself (never an ad/preview file).
-    if (isDirectStreamUrl(r.url) && !_isJunkStreamUrl(r.url)) {
-      return (r.url, finalPage);
-    }
+    if (isDirectStreamUrl(r.url) && !_isJunkStreamUrl(r.url)) return r.url;
     if (_isJunkStreamUrl(r.url)) return null;
     String? direct = extractDirectStream(r.body, r.url);
     // Doodstream family (xMovies dood rows): pass_md5 second call.
@@ -4336,103 +3247,52 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
     if (direct != null &&
         !isLandingEmbedUrl(direct) &&
         !_isJunkStreamUrl(direct)) {
-      return (direct, finalPage);
+      return direct;
     }
-    if (depth >= 2) return null;
-    // Nested embed hops: iframe srcs plus the base64
-    // data-embed(s) server lists JavSeen/JavHD/javdoe embed pages
-    // carry (mycloudz/cloudwish packed -> master m3u8 first;
-    // stream*.javhdz/savedvids/streamtape/dood proven dead or
-    // 403 from VM, ranked last). Ad iframe never hops.
-    final List<String> hops = <String>[];
-    void addHop(String raw) {
-      String hop = raw.trim();
-      if (hop.startsWith('//')) hop = 'https:$hop';
-      if (hop.startsWith('/')) hop = _abs(r.url, hop);
-      if (!hop.startsWith('http') || hop.contains('?.')) return;
-      if (isAdStreamUrl(hop) ||
-          RegExp(
-                  r'google|doubleclick|exoclick|popads|captcha|disqus|mayzaent|smartpop',
-                  caseSensitive: false)
-              .hasMatch(hop)) {
-        return;
-      }
-      if (seen.add(hop)) hops.add(hop);
-    }
-
-    final String flatBody = r.body.replaceAll(r'\/', '/');
-    for (final RegExpMatch m in RegExp(
-            r'''data-embeds\s*=\s*["']([A-Za-z0-9+/=]{20,})["']''',
-            caseSensitive: false)
-        .allMatches(flatBody)) {
-      try {
-        final dynamic arr =
-            jsonDecode(utf8.decode(base64Decode(m.group(1) ?? '')));
-        if (arr is List) {
-          for (final dynamic e in arr) {
-            addHop(e is Map ? '${e['url'] ?? ''}' : '$e');
-          }
-        }
-      } catch (e) {
-        // Not a base64 server list.
-      }
-    }
-    for (final RegExpMatch m in RegExp(
-            r'''data-embed\s*=\s*["']([A-Za-z0-9+/=]{20,})["']''',
-            caseSensitive: false)
-        .allMatches(flatBody)) {
-      try {
-        addHop(utf8.decode(base64Decode(m.group(1) ?? '')).trim());
-      } catch (e) {
-        // Not a base64 embed URL.
-      }
-    }
+    if (depth >= 1) return null;
+    // One nested iframe hop (embed-in-embed players).
     for (final RegExpMatch m in RegExp(
             r'''<iframe[^>]+(?:src|data-src|data-lazy-src)\s*=\s*["']([^"'\s<>]+)["']''',
             caseSensitive: false)
-        .allMatches(flatBody)) {
-      addHop(m.group(1) ?? '');
-    }
-    hops.sort((String a, String b) =>
-        _jvmRank(_jvmLabel(a, ''), url: a, site: server.site)
-            .compareTo(
-                _jvmRank(_jvmLabel(b, ''), url: b, site: server.site)));
-    for (final String hop in hops.take(4)) {
-      final (String, String)? got = await fromPage(hop, r.url, depth + 1);
+        .allMatches(r.body.replaceAll(r'\/', '/'))) {
+      String hop = (m.group(1) ?? '').trim();
+      if (hop.startsWith('//')) hop = 'https:$hop';
+      if (hop.startsWith('/')) hop = _abs(r.url, hop);
+      if (!hop.startsWith('http') || !seen.add(hop)) continue;
+      if (isAdStreamUrl(hop) ||
+          RegExp(r'google|doubleclick|exoclick|popads|captcha|disqus',
+                  caseSensitive: false)
+              .hasMatch(hop)) {
+        continue;
+      }
+      final String? got = await fromPage(hop, r.url, depth + 1);
       if (got != null) return got;
     }
     return null;
   }
 
-  final (String, String)? found = await fromPage(startEmbed, ref, 0);
-  String? direct = found?.$1;
-  String embedPage = found?.$2 ?? embed;
+  String? direct = await fromPage(embed, ref, 0);
   // JS-built embed players (xMovies dood/mixdrop/streamtape played
   // in the browser, raw HTML carried no file): rendered page via
   // the hidden browser (old hiddenPageText), then extract again.
-  if (direct == null &&
-      (isLandingEmbedUrl(embed) || embed.contains('/searcho'))) {
-    final String? rendered = await nativeHiddenPage(startEmbed,
-        waitFor: 'video', timeoutSec: 14);
+  if (direct == null && isLandingEmbedUrl(embed)) {
+    final String? rendered =
+        await nativeHiddenPage(embed, waitFor: 'video', timeoutSec: 14);
     if (rendered != null && rendered.isNotEmpty) {
-      direct = extractDirectStream(rendered, startEmbed);
-      direct ??= await resolveDoodPassMd5(rendered, startEmbed);
+      direct = extractDirectStream(rendered, embed);
+      direct ??= await resolveDoodPassMd5(rendered, embed);
       if (direct != null &&
           (isLandingEmbedUrl(direct) || _isJunkStreamUrl(direct))) {
         direct = null;
       }
-      if (direct != null) embedPage = embed;
     }
   }
   if (direct == null) return;
   server.streamUrl = direct;
-  // Full embed-page referer for the final stream; javhdz rows
-  // keep the title-page Referer rule (old javhdz links need the
-  // JavHD/JavSeen site page, never the embed page).
-  if (!_hostOf(embed).contains('javhdz') && embedPage.startsWith('http')) {
-    server.referer = embedPage;
+  if (!_hostOf(embed).contains('javhdz')) {
+    final String origin = Uri.tryParse(embed)?.origin ?? '';
+    if (origin.isNotEmpty) server.referer = '$origin/';
   }
-  if (server.headers.isEmpty) server.headers = adultStreamHeaders();
 }
 
 /// Probe a stream URL. Green (2) ONLY on real media evidence
@@ -4443,9 +3303,8 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
 Future<int> probeStream(AdultServer server,
     {bool allowPreview = false}) async {
   if (server.streamUrl.isEmpty) {
-    // Proven-dead embed stays red; unknown embed stays yellow.
-    if (server.status != 0) server.status = 1;
-    return server.status;
+    server.status = 1;
+    return 1;
   }
   // A preview/sample/ad file is real media and probes green, but it
   // is not the full video: red (never green, never queued), not the
@@ -4455,117 +3314,76 @@ Future<int> probeStream(AdultServer server,
   if (_isJunkStreamUrl(server.streamUrl) &&
       !(allowPreview &&
           !isHardAdStreamUrl(server.streamUrl) &&
-          !_junkStreamUrlRe.hasMatch(_urlNoQuery(server.streamUrl)))) {
+          !_junkStreamUrlRe.hasMatch(server.streamUrl))) {
     server.status = 0;
     return 0;
   }
-  if (server.headers.isEmpty) server.headers = adultStreamHeaders();
   server.status = await probeStreamUrl(server.streamUrl,
       referer: server.referer.isNotEmpty ? server.referer : server.pageUrl,
-      allowPreview: allowPreview,
-      headers: server.headers);
+      allowPreview: allowPreview);
   if (server.status == 2 && _isJunkStreamUrl(server.streamUrl)) {
     server.status = allowPreview ? 1 : 0;
   }
   return server.status;
 }
 
-/// Global probe gate shared by every race: early-green returns
-/// leave background probes running, and a second race (live-merge
-/// sources, Refresh) must not double the socket storm.
-int _probeSlots = 12;
-final List<Completer<void>> _probeWaiters = <Completer<void>>[];
-
-Future<void> _probeGated(AdultServer s,
-    void Function(AdultServer)? onServer) async {
-  if (_probeSlots <= 0) {
-    final Completer<void> c = Completer<void>();
-    _probeWaiters.add(c);
-    await c.future;
-  } else {
-    _probeSlots--;
-  }
-  try {
-    // Embed-only row: resolve to the actual file first, then
-    // probe that file — green must mean the stream plays, and
-    // the play queue must never carry landing HTML.
-    await _resolveEmbedServer(s);
-    await probeStream(s);
-    if (onServer != null) onServer(s);
-  } finally {
-    if (_probeWaiters.isNotEmpty) {
-      _probeWaiters.removeAt(0).complete();
-    } else {
-      _probeSlots++;
-    }
-  }
-}
-
 /// Parallel race: resolve+probe up to 24 sources at once, first
 /// stream-proven (green) server wins. onServer reports every server as
 /// it is found/probed so dots can paint spinner -> green/yellow/red.
 /// Returns servers best-first (green, then yellow; red last).
-///
-/// [earlyGreen] (detail/Play path): return shortly after the
-/// first green instead of waiting for the slowest dead site of
-/// 24; remaining sources/servers keep resolving in the
-/// background and still report through onServer, so dots and the
-/// mini queue live-append them. Per-source page deadline ~8 s,
-/// only the top 3 servers per source probe first (the rest in
-/// later batches), probes capped by the global 12-wide gate.
 Future<List<AdultServer>> raceResolve(List<JavSource> sources,
-    {void Function(AdultServer)? onServer,
-    bool earlyGreen = false}) async {
+    {void Function(AdultServer)? onServer}) async {
   final List<AdultServer> all = <AdultServer>[];
   final Set<String> seenSource = <String>{};
   final List<JavSource> unique = sources
       .where((JavSource s) => s.url.startsWith('http') && seenSource.add(s.url))
       .toList();
-  // Uncensored + best proof tier first (stable by catalogue
-  // order), so the 24 cap and the first probes spend themselves
-  // on the rows Play Now should prefer.
-  final List<(int, JavSource)> indexed = <(int, JavSource)>[
-    for (int i = 0; i < unique.length; i++) (i, unique[i])
-  ]..sort(((int, JavSource) a, (int, JavSource) b) {
-      if (a.$2.uncensored != b.$2.uncensored) {
-        return a.$2.uncensored ? -1 : 1;
-      }
-      final int ta = a.$2.tier <= 0 ? 9 : a.$2.tier;
-      final int tb = b.$2.tier <= 0 ? 9 : b.$2.tier;
-      if (ta != tb) return ta.compareTo(tb);
-      return a.$1.compareTo(b.$1);
-    });
-  final List<JavSource> ordered =
-      indexed.map(((int, JavSource) e) => e.$2).toList();
   // Site-first within the 24 cap: catalogue rows can carry many
   // same-site sources, and plain take(24) pushed live-merged sites
   // (SupJav/MissAV, absent from the catalogue) out of Source while
   // Where still listed them. Every site gets its first source in,
   // then the rest fill the cap.
   final Set<String> seenSite = <String>{};
-  final Set<String> picked = <String>{};
   final List<JavSource> jobs = <JavSource>[
-    for (final JavSource s in ordered)
-      if (seenSite.add(s.site) && picked.add(s.url)) s,
-    for (final JavSource s in ordered)
-      if (picked.add(s.url)) s,
-  ].take(24).toList();
+    for (final JavSource s in unique)
+      if (seenSite.add(s.site)) s,
+    for (final JavSource s in unique) s,
+  ].where((JavSource s) => seenSource.remove(s.url)).take(24).toList();
   final Set<String> seenPlay = <String>{};
-  final Completer<void> firstGreen = Completer<void>();
-  void note(AdultServer s) {
-    if (s.status == 2) {
-      if (!firstGreen.isCompleted) firstGreen.complete();
+  // True parallel race (superfast rule): all 24 sources resolve at
+  // once and each server probes the moment its page lands — the old
+  // 6-at-a-time batches made a green server in batch 4 wait behind
+  // three dead batches. Probes share a 24-wide semaphore so 24
+  // sources x 24 servers cannot storm sockets; rows capped at 64,
+  // same stream/embed URL from several sites shown once.
+  int probeSlots = 24;
+  final List<Completer<void>> probeWaiters = <Completer<void>>[];
+  Future<void> probeGated(AdultServer s) async {
+    if (probeSlots <= 0) {
+      final Completer<void> c = Completer<void>();
+      probeWaiters.add(c);
+      await c.future;
+    } else {
+      probeSlots--;
     }
-    if (onServer != null) onServer(s);
+    try {
+      // Embed-only row: resolve to the actual file first, then
+      // probe that file — green must mean the stream plays, and
+      // the play queue must never carry landing HTML.
+      await _resolveEmbedServer(s);
+      await probeStream(s);
+      if (onServer != null) onServer(s);
+    } finally {
+      if (probeWaiters.isNotEmpty) {
+        probeWaiters.removeAt(0).complete();
+      } else {
+        probeSlots++;
+      }
+    }
   }
 
-  Future<void> job(JavSource src) async {
-    List<AdultServer> servers;
-    try {
-      servers = await resolveServers(src, pageTimeoutSec: 8);
-    } catch (e) {
-      return;
-    }
+  await Future.wait(jobs.map((JavSource src) async {
+    final List<AdultServer> servers = await resolveServers(src);
     final List<AdultServer> fresh = <AdultServer>[];
     for (final AdultServer s in servers) {
       if (all.length + fresh.length >= 64) break;
@@ -4578,55 +3396,21 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
       if (onServer != null) onServer(s);
     }
     all.addAll(fresh);
-    // Top servers first, in batches of 3: a source with 24 rows
-    // no longer fires 24 embed fetches+probes before its best
-    // server is even checked. Later batches still run (dots
-    // complete) but never gate an early-green return.
-    final int batchSize = earlyGreen ? 3 : 8;
-    for (int i = 0; i < fresh.length; i += batchSize) {
-      final List<AdultServer> batch =
-          fresh.sublist(i, (i + batchSize).clamp(0, fresh.length));
-      await Future.wait(
-          batch.map((AdultServer s) => _probeGated(s, note)));
-      // A green from this source is enough for the queue; the
-      // remaining rows probe in the background for dots/Source.
-      if (earlyGreen && batch.any((AdultServer s) => s.status == 2)) {
-        final List<AdultServer> rest = fresh.sublist(
-            (i + batchSize).clamp(0, fresh.length));
-        if (rest.isNotEmpty) {
-          unawaited(Future.wait(
-              rest.map((AdultServer s) => _probeGated(s, note))));
-        }
-        return;
-      }
-    }
-  }
-
-  final Future<void> allJobs = Future.wait(jobs.map(job));
-  if (earlyGreen && jobs.isNotEmpty) {
-    // First green + short grace to collect sibling greens, or
-    // everything done, or a hard cap — never the slowest site.
-    await Future.any(<Future<void>>[
-      allJobs,
-      firstGreen.future
-          .then((_) => Future<void>.delayed(
-              const Duration(milliseconds: 1200))),
-      Future<void>.delayed(const Duration(seconds: 30)),
-    ]);
-    // Background jobs keep reporting through onServer; a late
-    // failure there must not surface as an unhandled error.
-    unawaited(allJobs.then((_) {}, onError: (Object _) {}));
-  } else {
-    await allJobs;
-  }
+    await Future.wait(fresh.map(probeGated));
+  }));
   // Embed resolve may have seated a stream after the fresh filter:
   // drop anything that turned out ad/preview before sorting.
-  final List<AdultServer> out = all
-      .where((AdultServer s) =>
-          !_isJunkStreamUrl(s.streamUrl) && !isAdStreamUrl(s.embedUrl))
-      .toList()
-    ..sort(adultServerOrder);
-  return out;
+  all.removeWhere((AdultServer s) =>
+      _isJunkStreamUrl(s.streamUrl) || isAdStreamUrl(s.embedUrl));
+  all.sort((AdultServer a, AdultServer b) {
+    if (a.status != b.status) return b.status.compareTo(a.status);
+    final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
+    final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
+    if (sa != sb) return sb.compareTo(sa);
+    if (a.rank != b.rank) return a.rank.compareTo(b.rank);
+    return b.quality.compareTo(a.quality);
+  });
+  return all;
 }
 
 // ---------------------------------------------------------------- JAV AI
@@ -5842,7 +4626,8 @@ JavItem? _shortFromApi(dynamic raw, String actressSlug) {
       _shAbs(it['poster'] ?? it['thumbnail'] ?? it['thumb']);
   if (poster.isEmpty) poster = avatar;
   if (media.isEmpty || poster.isEmpty) return null;
-  final String cap = '${it['caption'] ?? it['title'] ?? 'Short'}';
+  final String capRaw = '${it['caption'] ?? it['title'] ?? ''}'.trim();
+  final String cap = capRaw.isEmpty ? 'Short' : capRaw;
   String code = '${it['code'] ?? it['product_code'] ?? it['productCode'] ?? ''}'
       .toUpperCase();
   if (code.isEmpty) {
@@ -5883,6 +4668,42 @@ JavItem? _shortFromApi(dynamic raw, String actressSlug) {
   out.actSlug = slug;
   out.actName = name;
   out.actAvatar = avatar;
+  // Keep the real caption + hashtags through fetch (old reel
+  // expand); tags come from the API field and/or #tags in caption.
+  out.shortCaption =
+      capRaw.replaceAll(RegExp(r'\s+'), ' ').trim();
+  final Set<String> tagSeen = <String>{};
+  void addTag(String t) {
+    final String clean = t
+        .replaceFirst(RegExp(r'^#+'), '')
+        .replaceAll(RegExp(r'[^\p{L}\p{N}_-]+$', unicode: true), '')
+        .trim();
+    if (clean.isNotEmpty && tagSeen.add(clean.toLowerCase())) {
+      out.shortTags.add(clean);
+    }
+  }
+
+  final dynamic rawTags = it['tags'] ?? it['hashtags'] ?? it['tag'];
+  if (rawTags is List) {
+    for (final dynamic t in rawTags) {
+      if (t is Map) {
+        addTag('${t['name'] ?? t['slug'] ?? t['tag'] ?? ''}');
+      } else {
+        addTag('$t');
+      }
+    }
+  } else if (rawTags is String) {
+    for (final String t in rawTags.split(RegExp(r'[\s,]+'))) {
+      addTag(t);
+    }
+  }
+  for (final RegExpMatch m
+      in RegExp(r'#([^\s#]+)').allMatches(capRaw)) {
+    addTag(m.group(1)!);
+  }
+  if (out.shortTags.length > 12) {
+    out.shortTags = out.shortTags.sublist(0, 12);
+  }
   out.likes = _shInt(
       it['likes'] ?? it['like_count'] ?? it['likes_count'] ?? it['likeCount']);
   final dynamic cm = it['comments'] ?? it['comment_count'] ?? it['comments_count'];
@@ -5896,21 +4717,57 @@ String _shActressSlug(String name) => name
     .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
     .replaceAll(RegExp(r'^-+|-+$'), '');
 
+/// [sort] is the actress-profile order (latest|popular) sent to
+/// the API — Popular refetches `sort=popular`, never a local
+/// re-sort of loaded pages. [onTotal] receives her real API total
+/// when the payload carries one (0/absent = unknown, caller shows
+/// the honest loaded count instead of a fake growing N+).
 Future<List<JavItem>> fetchJavShorts(
-    {String actress = '', int page = 1}) async {
+    {String actress = '',
+    int page = 1,
+    String sort = 'latest',
+    void Function(int total)? onTotal}) async {
   final List<dynamic> raw = <dynamic>[];
   String slug = '';
+  final String sortQ = sort == 'popular' ? 'popular' : 'latest';
   if (actress.trim().isNotEmpty) {
     slug = _shActressSlug(actress);
     if (slug.isEmpty) return <JavItem>[];
-    final Map<String, dynamic>? d = await _shortsJson(
+    Future<Map<String, dynamic>?> actressPage(String s) => _shortsJson(
         'https://javtiful.com/shorts/api/actresses/'
-        '${Uri.encodeComponent(slug)}?page=$page&sort=latest',
+        '${Uri.encodeComponent(slug)}?page=$page&sort=$s',
         page == 1 ? 25 : 18);
-    final dynamic data = d == null ? null : d['data'];
-    final dynamic listing = data is Map ? data['listing'] : null;
-    final dynamic items = listing is Map ? listing['items'] : null;
+    Map<String, dynamic>? d = await actressPage(sortQ);
+    dynamic data = d == null ? null : d['data'];
+    dynamic listing = data is Map ? data['listing'] : null;
+    dynamic items = listing is Map ? listing['items'] : null;
+    // Old fallback: a rejected sort retries latest, then the
+    // no-query actress URL shape is left to the caller's retry.
+    if (page == 1 && (items is! List || items.isEmpty) && sortQ != 'latest') {
+      d = await actressPage('latest');
+      data = d == null ? null : d['data'];
+      listing = data is Map ? data['listing'] : null;
+      items = listing is Map ? listing['items'] : null;
+    }
     if (items is List) raw.addAll(items);
+    if (onTotal != null) {
+      final dynamic act = data is Map ? data['actress'] : null;
+      int total = 0;
+      for (final dynamic src in <dynamic>[listing, data, act, d]) {
+        if (src is! Map) continue;
+        total = _shInt(src['total'] ??
+            src['total_items'] ??
+            src['totalItems'] ??
+            src['total_count'] ??
+            src['count'] ??
+            src['shorts_count'] ??
+            src['shortsCount'] ??
+            src['total_shorts'] ??
+            src['shorts_total']);
+        if (total > 0) break;
+      }
+      if (total > 0) onTotal(total);
+    }
   } else {
     Map<String, dynamic>? f;
     if (page > 1 && _shCursor.isNotEmpty) {
@@ -5970,16 +4827,109 @@ Future<AdultServer?> resolveShortStream(JavItem item) async {
 Future<AdultServer?> _javtifulStream(JavItem item) async {
   final AdultFetchResult page = await adultGet(item.url, timeoutSec: 14);
   if (!page.ok) return null;
-  final List<AdultServer> out = await _javtifulPlaybackServers(
-      item.url,
-      page.body,
-      hasUncensoredMarker('${item.code} ${item.title} ${item.url}'));
-  if (out.isEmpty) return null;
-  // Highest quality first; probe in that order so a dead top
-  // quality falls through instead of playing dead.
-  for (final AdultServer s in out.take(4)) {
-    await probeStream(s, allowPreview: true);
-    if (s.status != 0) return s;
+  String videoId =
+      RegExp(r'''videoId["']?\s*:\s*"?(\d+)''').firstMatch(page.body)?.group(1) ??
+          '';
+  if (videoId.isEmpty) {
+    videoId =
+        RegExp(r'javtiful\.com/(?:[a-z]{2}/)?video/(\d+)')
+                .firstMatch(item.url)
+                ?.group(1) ??
+            '';
+  }
+  String ticket =
+      RegExp(r'''ticket["']?\s*:\s*["']([^"']+)["']''')
+              .firstMatch(page.body)
+              ?.group(1) ??
+          '';
+  if (videoId.isEmpty || ticket.isEmpty) return null;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    try {
+      // Native POST first: ticket is bound to the page session
+      // cookie/UA that adultGet (native) just used; a cookieless
+      // Dart POST was answered 403/409-forever.
+      int statusCode = 0;
+      String body = '';
+      final Map<dynamic, dynamic>? native = await nativeHttpText(
+          'https://javtiful.com/video/$videoId/playback',
+          referer: item.url,
+          method: 'POST',
+          body: 'ticket=${Uri.encodeComponent(ticket)}',
+          headers: const <String, String>{
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          timeoutSec: 10);
+      if (native != null) {
+        statusCode = (native['status'] as num).toInt();
+        body = '${native['body'] ?? ''}';
+      } else {
+        final HttpClient client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 10)
+          ..userAgent = _ua;
+        try {
+          final HttpClientRequest req = await client.postUrl(
+              Uri.parse('https://javtiful.com/video/$videoId/playback'));
+          req.followRedirects = false;
+          req.headers.contentType =
+              ContentType('application', 'x-www-form-urlencoded');
+          req.headers.set(HttpHeaders.refererHeader, item.url);
+          req.add(utf8.encode('ticket=${Uri.encodeComponent(ticket)}'));
+          final HttpClientResponse res =
+              await req.close().timeout(const Duration(seconds: 10));
+          statusCode = res.statusCode;
+          final List<int> raw = <int>[];
+          await for (final List<int> chunk
+              in res.timeout(const Duration(seconds: 10))) {
+            raw.addAll(chunk);
+            if (raw.length > 1024 * 1024) break;
+          }
+          body = utf8.decode(raw, allowMalformed: true);
+        } finally {
+          client.close(force: true);
+        }
+      }
+      final dynamic j = jsonDecode(body);
+      if (statusCode == 409 && j is Map && j['renewTicket'] != null) {
+        ticket = '${j['renewTicket']}';
+        continue;
+      }
+      final List<dynamic> sources =
+          (j is Map ? j['sources'] as List<dynamic>? : null) ?? <dynamic>[];
+      final List<AdultServer> out = <AdultServer>[];
+      for (final dynamic e in sources) {
+        if (e is! Map || '${e['src'] ?? ''}'.isEmpty) continue;
+        final int h = _asInt(e['size']) > 0
+            ? _asInt(e['size'])
+            : _qualityOf('${e['label'] ?? ''}');
+        final String stream = _abs('https://javtiful.com', '${e['src']}');
+        if (!stream.startsWith('https://') || isHardAdStreamUrl(stream)) {
+          continue;
+        }
+        out.add(AdultServer(
+          site: 'javtiful',
+          pageUrl: item.url,
+          name: h > 0 ? 'Javtiful ${h}p' : 'Javtiful',
+          streamUrl: stream,
+          quality: h,
+          uncensored: hasUncensoredMarker('${item.code} ${item.title} ${item.url}'),
+        ));
+      }
+      if (out.isEmpty) return null;
+      out.sort((AdultServer a, AdultServer b) =>
+          b.quality.compareTo(a.quality));
+      // Highest quality stream available first (Ruposh 2026-12-24);
+      // probe in that order so a dead top quality falls through to
+      // the next server instead of playing dead.
+      for (final AdultServer s in out.take(4)) {
+        await probeStream(s, allowPreview: true);
+        if (s.status != 0) return s;
+      }
+      return null;
+    } catch (e) {
+      debugPrint('javtiful playback failed: $e');
+      return null;
+    }
   }
   return null;
 }

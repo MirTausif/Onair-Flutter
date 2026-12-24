@@ -1371,6 +1371,10 @@ class _MarqueeRowState extends State<MarqueeRow>
           scrollDirection: Axis.horizontal,
           padding: widget.padding,
           itemCount: widget.itemCount * 2,
+          // Every slot is exactly itemWidth (SizedBox below):
+          // fixed extent makes the per-frame jumpTo layout O(1)
+          // instead of measuring children to find the offset.
+          itemExtent: widget.itemWidth,
           // Pre-build a few slots ahead of the per-frame jumpTo so
           // logo tiles are not built+decoded on the frame they
           // slide in; manual RepaintBoundary below, so the list's

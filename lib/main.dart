@@ -50,8 +50,12 @@ Future<void> main() async {
   PaintingBinding.instance.imageCache
     ..maximumSize = 450
     ..maximumSizeBytes = 128 << 20;
-  loadLibrary();
-  loadScan();
+  // Favorites stay pre-frame (cheap pref read, Home-visible row);
+  // the playlist decode (asset read + isolate spawn for ~16k
+  // channels) and the channel-scanner state are NOT needed by
+  // the first frame — Home already shows its loading state
+  // until the library lands — so they start after it instead
+  // of competing with splash/Home for CPU and radio.
   loadFavorites();
   // Handler now (native pushes must not be missed), but the
   // Firestore listeners + appStats ping wait for the first frame:
@@ -68,6 +72,8 @@ Future<void> main() async {
   await Future.wait([AdultGate.load(), loadAuthMode()]);
   runApp(const OnairApp());
   WidgetsBinding.instance.addPostFrameCallback((_) {
+    loadLibrary();
+    loadScan();
     startShared();
     appStatsPing();
   });

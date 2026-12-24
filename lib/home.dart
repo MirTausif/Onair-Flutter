@@ -7,6 +7,7 @@ import 'bridge.dart';
 import 'channel.dart' show ChannelLogo;
 import 'data.dart';
 import 'icons.dart';
+import 'net_image.dart' show DiskImage;
 import 'shows.dart';
 import 'wrapped.dart';
 import 'playlists.dart' show showImportPlaylistSheet, showPlayStreamLinkSheet;
@@ -55,8 +56,9 @@ List<Channel> _visibleRecent(List<Channel> list, bool gateOn) => gateOn
       ];
 
 /// 16545 -> 16,545 (old Home count style).
-String _comma(int n) => n.toString().replaceAllMapped(
-    RegExp(r'\B(?=(\d{3})+(?!\d))'), (_) => ',');
+final _commaRe = RegExp(r'\B(?=(\d{3})+(?!\d))');
+String _comma(int n) =>
+    n.toString().replaceAllMapped(_commaRe, (_) => ',');
 
 /// Home screen.
 class HomeScreen extends StatelessWidget {
@@ -104,7 +106,29 @@ class HomeScreen extends StatelessWidget {
     }
   }
 
+  // Last row identity prefetched: _cards rebuilds on every Home
+  // rebuild, and re-prefetching would re-stat the same logo files.
+  static final _prefetchedRows = <String>{};
+
   Widget _cards(BuildContext context, List<Channel> list) {
+    // Warm the disk cache for logos past the row's cacheExtent
+    // (400px ≈ 2 cards): a fling through Favorites/Recent used to
+    // start each logo download only as its card was built, so
+    // cards slid in blank. Guarded by row identity (length +
+    // first/last url) so rebuilds do not repeat the work; the
+    // downloads themselves are capped/deduped in DiskImage.
+    if (list.length > 6) {
+      final key = '${list.length}|${list.first.url}|${list.last.url}';
+      if (_prefetchedRows.add(key)) {
+        if (_prefetchedRows.length > 8) {
+          _prefetchedRows.remove(_prefetchedRows.first);
+        }
+        DiskImage.prefetch([
+          for (final ch in list.skip(6).take(18))
+            if (ch.logo.startsWith('http')) ch.logo,
+        ]);
+      }
+    }
     // Duplicate urls (same stream in two playlists, both favourited)
     // gave duplicate ValueKeys and crashed the row. Key by url plus
     // its occurrence number: stable across unfavourite shifts for

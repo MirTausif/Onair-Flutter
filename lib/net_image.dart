@@ -7,12 +7,15 @@ import 'package:flutter/widgets.dart';
 
 /// Image.network with a disk cache: a poster is downloaded once, then
 /// read from storage (also after an app restart).
+// Hoisted: _sized runs in every CachedImage constructor (every
+// poster card build) and compiled a fresh RegExp each time.
+final _tmdbSize =
+    RegExp(r'(image\.tmdb\.org/t/p/)(?:original|w780|w500|w342)');
+
 String _sized(String url, double? width) {
   if (width == null || !width.isFinite || width > 220) return url;
   final String want = width <= 130 ? 'w342' : 'w500';
-  return url.replaceFirst(
-      RegExp(r'(image\.tmdb\.org/t/p/)(?:original|w780|w500|w342)'),
-      '\$1$want');
+  return url.replaceFirst(_tmdbSize, '\$1$want');
 }
 
 class CachedImage extends Image {
@@ -81,13 +84,22 @@ class DiskImage extends ImageProvider<DiskImage> {
 
   static Future<void> _trim(Directory dir) async {
     try {
+      final found = <File>[
+        await for (final f in dir.list())
+          if (f is File) f,
+      ];
+      // Stat in batches: one awaited stat per file serialised
+      // thousands of platform round-trips on the UI isolate 20s
+      // after the first poster (a visible hitch while scrolling).
       final files = <(File, FileStat)>[];
       var total = 0;
-      await for (final f in dir.list()) {
-        if (f is! File) continue;
-        final s = await f.stat();
-        files.add((f, s));
-        total += s.size;
+      for (var i = 0; i < found.length; i += 64) {
+        final batch = found.sublist(i, (i + 64).clamp(0, found.length));
+        final stats = await Future.wait([for (final f in batch) f.stat()]);
+        for (var j = 0; j < batch.length; j++) {
+          files.add((batch[j], stats[j]));
+          total += stats[j].size;
+        }
       }
       files.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
       for (final (f, s) in files) {
@@ -99,18 +111,35 @@ class DiskImage extends ImageProvider<DiskImage> {
   }
 
   static void prefetch(Iterable<String> urls) {
+    final seen = <String>{};
     for (final u in urls.take(24)) {
-      if (u.isEmpty || _dead.contains(u)) continue;
+      if (u.isEmpty || _dead.contains(u) || !seen.add(u)) continue;
+      // Already downloading (visible card or an earlier prefetch):
+      // spawning another waiter only added a file-exists check and
+      // a second save of the same bytes.
+      if (_inflight.containsKey('$u|0')) continue;
       unawaited(() async {
+        // Closed after use: the unlistened controller buffered
+        // every chunk event for the life of the download.
+        final chunks = StreamController<ImageChunkEvent>();
         try {
           final f = File('${(await _dir).path}/${_name(u)}');
           if (await f.exists()) return;
-          final bytes = await _inflight.putIfAbsent(
-              '$u|0',
-              () => DiskImage(u)
-                  ._downloadCapped(StreamController<ImageChunkEvent>()));
-          await _save(f, bytes);
-        } catch (_) {}
+          final flight = _inflight.putIfAbsent(
+              '$u|0', () => DiskImage(u)._downloadCapped(chunks));
+          try {
+            await _save(f, await flight);
+          } finally {
+            // The completed future retained its bytes in the map
+            // for the whole session (one poster per prefetch).
+            if (identical(_inflight['$u|0'], flight)) {
+              _inflight.remove('$u|0');
+            }
+          }
+        } catch (_) {
+        } finally {
+          unawaited(chunks.close());
+        }
       }());
     }
   }

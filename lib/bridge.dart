@@ -9,8 +9,39 @@ import 'i18n.dart' show tr;
 const _ch = MethodChannel('onair');
 
 /// Sound state of the inline Shorts reel (true = muted). Shared so the
-/// reel's right-rail Mute/Unmute button and tap-on-video stay in sync.
-final ValueNotifier<bool> reelMuted = ValueNotifier<bool>(true);
+/// reel's right-rail Mute/Unmute button stays in sync with the player.
+/// Old app persisted this (`onairJavShortsMute`): the choice survives
+/// an app restart instead of resetting to muted every launch.
+class _ReelMuted extends ValueNotifier<bool> {
+  _ReelMuted() : super(true);
+  bool _loaded = false;
+  bool _touched = false;
+  @override
+  set value(bool v) {
+    _touched = true;
+    if (v == super.value) return;
+    super.value = v;
+    if (_loaded) setPref('onairJavShortsMute', v ? '1' : '0');
+  }
+
+  Future<void> load() async {
+    if (_loaded) return;
+    final String? v = await getPref('onairJavShortsMute');
+    _loaded = true;
+    // A toggle made before the pref arrived wins and is persisted.
+    if (_touched) {
+      setPref('onairJavShortsMute', super.value ? '1' : '0');
+    } else if (v != null) {
+      super.value = v == '1';
+    }
+  }
+}
+
+final _ReelMuted reelMuted = _ReelMuted();
+
+/// Restore the persisted reel mute choice (call on reel entry; the
+/// inline player also calls it, so the rail label is right at once).
+Future<void> loadReelMuted() => reelMuted.load();
 
 final favorites = ValueNotifier<Set<String>>({});
 
@@ -779,15 +810,6 @@ bool isHardAdStreamUrl(String url) {
       host.endsWith('.media.net')) {
     return true;
   }
-  // Rtally download-page popunders (live trace 2026-12-24):
-  // directyp.org/4/{hex} and arwf.org/4/{hex} are ad redirects,
-  // never a mirror/server row.
-  if (host == 'directyp.org' ||
-      host.endsWith('.directyp.org') ||
-      host == 'arwf.org' ||
-      host.endsWith('.arwf.org')) {
-    return true;
-  }
   for (final String label in host.split('.')) {
     if (label == 'ad' ||
         label == 'ads' ||
@@ -1324,9 +1346,17 @@ class InlineReelVideo extends StatefulWidget {
       {super.key,
       required this.url,
       this.referer = '',
-      this.cacheMedia = false});
+      this.cacheMedia = false,
+      this.onDoubleTapLike,
+      this.tapToMute = false});
   final String url;
   final String referer;
+  // Old reel: double-tap = like ON (never un-like) + heart burst.
+  // Null (Wetreel) = burst only, no like state touched here.
+  final VoidCallback? onDoubleTapLike;
+  // Wetreel neighbour keeps its old tap = mute (it has no rail
+  // mute button); Shorts tap = play/pause like the old reel.
+  final bool tapToMute;
   // JAV Shorts: play through the native reel disk cache that
   // preloadReels() warms for the next reels (no swipe buffering).
   final bool cacheMedia;
@@ -1342,6 +1372,12 @@ class _InlineReelVideoState extends State<InlineReelVideo>
   bool _failed = false;
   bool _dragging = false;
   bool _pausedAway = false; // route covered / app backgrounded
+  bool _userPaused = false; // single-tap pause (old reel gesture)
+  IconData? _flashIcon; // centre play/pause flash, 450ms (old reel)
+  Timer? _flashTimer;
+  bool _burst = false; // double-tap heart burst, 650ms (old reel)
+  Timer? _burstTimer;
+  bool _fast = false; // long-press 2x held (old reel)
   int _posMs = 0;
   int _durMs = 0;
 
@@ -1351,6 +1387,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
     WidgetsBinding.instance.addObserver(this);
     _poll = Timer.periodic(const Duration(milliseconds: 500), (_) => _tick());
     reelMuted.addListener(_onMuteChanged);
+    loadReelMuted();
   }
 
   void _onMuteChanged() {
@@ -1378,6 +1415,10 @@ class _InlineReelVideoState extends State<InlineReelVideo>
       _posMs = 0;
       _durMs = 0;
       _pausedAway = false;
+      _userPaused = false;
+      _flashIcon = null;
+      _burst = false;
+      _fast = false; // new native player starts at 1x
     }
   }
 
@@ -1390,7 +1431,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
       final bool current = ModalRoute.of(context)?.isCurrent ?? true;
       if (_pausedAway && current) {
         _pausedAway = false;
-        _send('play');
+        if (!_userPaused) _send('play');
       }
     } else if (!_pausedAway) {
       _pausedAway = true;
@@ -1426,7 +1467,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
     }
     if (current && _pausedAway) {
       _pausedAway = false;
-      await _send('play');
+      if (!_userPaused) await _send('play');
     }
     if (!mounted) return;
     try {
@@ -1452,11 +1493,53 @@ class _InlineReelVideoState extends State<InlineReelVideo>
     }
   }
 
+  void _flash(IconData icon) {
+    _flashTimer?.cancel();
+    setState(() => _flashIcon = icon);
+    _flashTimer = Timer(const Duration(milliseconds: 450), () {
+      if (mounted) setState(() => _flashIcon = null);
+    });
+  }
+
+  // Old reel single tap = play/pause (mute is the rail button only).
+  void _togglePlay() {
+    if (_userPaused) {
+      _userPaused = false;
+      _send('play');
+      _flash(Icons.play_arrow);
+    } else {
+      _userPaused = true;
+      _send('pause');
+      _flash(Icons.pause);
+    }
+  }
+
+  void _doubleTapLike() {
+    widget.onDoubleTapLike?.call();
+    _burstTimer?.cancel();
+    setState(() => _burst = true);
+    _burstTimer = Timer(const Duration(milliseconds: 650), () {
+      if (mounted) setState(() => _burst = false);
+    });
+  }
+
+  // Old reel long-press while playing = 2x; release restores 1x.
+  void _setFast(bool on) {
+    if (on == _fast) return;
+    if (on && _userPaused) return;
+    _fast = on;
+    _send('setSpeed', {'speed': on ? 2.0 : 1.0});
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
     reelMuted.removeListener(_onMuteChanged);
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
+    _flashTimer?.cancel();
+    _burstTimer?.cancel();
+    if (_fast) _send('setSpeed', {'speed': 1.0});
     _viewCh = null; // native side releases in PlatformView.dispose()
     super.dispose();
   }
@@ -1513,19 +1596,70 @@ class _InlineReelVideoState extends State<InlineReelVideo>
           onPlatformViewCreated: (int id) {
             _viewCh = MethodChannel('onair/inline_$id');
             _send('setMuted', {'muted': reelMuted.value});
+            // Tap-pause before the platform view existed must not
+            // desync: native autoplay would play under a pause flash.
+            if (_userPaused) _send('pause');
             _tick();
           },
         ),
-        // Tap = sound on/off. Tap-only recognizer, so vertical
-        // PageView swipe still wins the gesture arena.
+        // Old reel gestures: single tap play/pause (flash icon),
+        // double-tap like-ON + heart burst, long-press 2x speed.
+        // Tap recognizers only, so vertical PageView swipe still
+        // wins the gesture arena; a moving long-press cancels to
+        // the swipe instead of holding 2x.
         Positioned.fill(
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: () => reelMuted.value = !reelMuted.value,
+            onTap: widget.tapToMute
+                ? () => reelMuted.value = !reelMuted.value
+                : _togglePlay,
+            onDoubleTap: _doubleTapLike,
+            onLongPressStart: (_) => _setFast(true),
+            onLongPressEnd: (_) => _setFast(false),
+            onLongPressCancel: () => _setFast(false),
             child: const SizedBox.expand(),
           ),
         ),
-        if (!_playing)
+        if (_flashIcon != null)
+          Center(
+            child: Container(
+              width: 76,
+              height: 76,
+              decoration: const BoxDecoration(
+                  color: Colors.black45, shape: BoxShape.circle),
+              child: Icon(_flashIcon, color: Colors.white, size: 44),
+            ),
+          ),
+        if (_burst)
+          const Center(
+            child: Icon(Icons.favorite,
+                color: Color(0xFFFF2436),
+                size: 96,
+                shadows: <Shadow>[
+                  Shadow(color: Colors.black54, blurRadius: 18)
+                ]),
+          ),
+        if (_fast)
+          Positioned(
+            top: MediaQuery.of(context).padding.top + 54,
+            left: 0,
+            right: 0,
+            child: Center(
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+                decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(99)),
+                child: const Text('2×',
+                    style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w900)),
+              ),
+            ),
+          ),
+        if (!_playing && !_userPaused)
           const Center(
             child: SizedBox(
               width: 34,

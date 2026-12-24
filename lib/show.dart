@@ -750,6 +750,43 @@ class _ShowScreenState extends State<ShowScreen> {
   // poster row underneath.
   final ValueNotifier<int> _heroTick = ValueNotifier<int>(0);
   int _heroCount = 0;
+  // Shell keeps visited tabs alive under IndexedStack with
+  // TickerMode off for hidden ones; the hero Timer still fired
+  // there (ModalRoute is current for the whole shell), advancing
+  // slides nobody saw. Captured in build, checked by the timer.
+  bool _tabVisible = true;
+  // Row landings / live-search sites each setState()d the whole
+  // Show page; coalesce those rebuilds into one per 90ms window
+  // (mutations are immediate, finally/first-paint still flush).
+  Timer? _rebuildTimer;
+  void _scheduleRebuild() {
+    if (_rebuildTimer != null) return;
+    _rebuildTimer = Timer(const Duration(milliseconds: 90), () {
+      _rebuildTimer = null;
+      if (mounted) setState(() {});
+    });
+  }
+
+  // Poster prefetch dedupe (DiskImage.prefetch itself re-stats the
+  // disk cache per call, so never ask twice for the same URL).
+  static final Set<String> _prefetched = <String>{};
+  void _prefetchPosters(List<ShowItem> items, int from) {
+    final urls = <String>[];
+    for (var i = from; i < items.length && urls.length < 8; i++) {
+      final p = items[i].poster;
+      if (badPoster(p)) continue;
+      // Same sized URL the card loads, else the disk-cache file
+      // name differs and the prefetch warms nothing. Show posters
+      // load headerless by design, so headerless prefetch cannot
+      // poison DiskImage's dead-set the way a Referer-guarded
+      // JAV poster could.
+      final u = _sizedPoster(p, 240);
+      if (_prefetched.add(u)) urls.add(u);
+    }
+    if (urls.isEmpty) return;
+    if (_prefetched.length > 3000) _prefetched.clear();
+    DiskImage.prefetch(urls);
+  }
   DateTime _heroTouched = DateTime.fromMillisecondsSinceEpoch(0);
   // build() caches: search() scans every catalogue source and the
   // continue row searched per entry — both reran on every rebuild
@@ -805,7 +842,8 @@ class _ShowScreenState extends State<ShowScreen> {
           await liveSearchJav(q, onSite: (r) {
             if (!mounted || gen != _adultGen) return;
             addAll(r.items);
-            setState(() => _adultResults = List.of(merged));
+            _adultResults = List.of(merged);
+            _scheduleRebuild();
           });
         } else if (kind == 'Adult Web Series') {
           if (!AdultGate.open) return;
@@ -822,7 +860,8 @@ class _ShowScreenState extends State<ShowScreen> {
             for (final it in items) {
               if (seen.add(it.url)) merged.add(it);
             }
-            setState(() => _adultResults = List.of(merged));
+            _adultResults = List.of(merged);
+            _scheduleRebuild();
           });
         }
       } catch (_) {
@@ -842,7 +881,12 @@ class _ShowScreenState extends State<ShowScreen> {
     super.initState();
     loadPlatformLogos().then((_) { if (mounted) setState(() {}); });
     _heroTimer = Timer.periodic(const Duration(seconds: 4), (_) {
-      if (!mounted || _heroCount < 2 || !_heroPage.hasClients) return;
+      if (!mounted ||
+          !_tabVisible ||
+          _heroCount < 2 ||
+          !_heroPage.hasClients) {
+        return;
+      }
       if (ModalRoute.of(context)?.isCurrent != true) return;
       if (DateTime.now().difference(_heroTouched).inSeconds < 5) return;
       final next = (_heroIndex + 1) % _heroCount;
@@ -856,6 +900,7 @@ class _ShowScreenState extends State<ShowScreen> {
   @override
   void dispose() {
     _searchDebounce?.cancel();
+    _rebuildTimer?.cancel();
     _heroTimer?.cancel();
     _heroTick.dispose();
     _heroPage.dispose();
@@ -932,14 +977,16 @@ class _ShowScreenState extends State<ShowScreen> {
           final landed = items.isNotEmpty
               ? items
               : _b(type: row.fbType, word: row.fbWord, skip: row.fbSkip);
-          setState(() => _rowItems[key] = landed);
+          _rowItems[key] = landed;
+          _scheduleRebuild();
           pump();
         }).catchError((Object e) {
           flying--;
           _rowBusy.remove(key);
           if (!mounted || !identical(cat, c)) return;
-          setState(() => _rowItems[key] =
-              _b(type: row.fbType, word: row.fbWord, skip: row.fbSkip));
+          _rowItems[key] =
+              _b(type: row.fbType, word: row.fbWord, skip: row.fbSkip);
+          _scheduleRebuild();
           pump();
         });
       }
@@ -958,7 +1005,8 @@ class _ShowScreenState extends State<ShowScreen> {
             word: row.animeWord,
             skip: row.animeSkip,
             limit: 24);
-        setState(() => _rowItems[key] = items);
+        _rowItems[key] = items;
+        _scheduleRebuild();
         if (ai < anime.length) {
           SchedulerBinding.instance.scheduleTask(step, Priority.idle);
         }
@@ -1200,8 +1248,12 @@ class _ShowScreenState extends State<ShowScreen> {
         cacheExtent: 200,
         itemCount: items.length,
         separatorBuilder: (_, __) => const SizedBox(width: 10),
-        itemBuilder: (_, i) =>
-            RepaintBoundary(child: _posterCard(items[i])),
+        itemBuilder: (_, i) {
+          // Warm the next posters' disk cache while these show,
+          // so a row swipe hits disk instead of the network.
+          _prefetchPosters(items, i + 4);
+          return RepaintBoundary(child: _posterCard(items[i]));
+        },
       ),
     );
   }
@@ -1614,6 +1666,7 @@ class _ShowScreenState extends State<ShowScreen> {
 
   @override
   Widget build(BuildContext context) {
+    _tabVisible = TickerMode.valuesOf(context).enabled;
     final pad = MediaQuery.paddingOf(context);
     if (error != null) {
       return Center(
@@ -1887,10 +1940,13 @@ class _ShowScreenState extends State<ShowScreen> {
                     childAspectRatio: _posterAspect(
                         context, gridCols(context, target: 115), 28)),
                 delegate: SliverChildBuilderDelegate(
-                  (_, i) => RepaintBoundary(
-                      child: _posterCard(results[i],
-                          width: _posterCellWidth(
-                              context, gridCols(context, target: 115), 28))),
+                  (_, i) {
+                    _prefetchPosters(results, i + 9);
+                    return RepaintBoundary(
+                        child: _posterCard(results[i],
+                            width: _posterCellWidth(
+                                context, gridCols(context, target: 115), 28)));
+                  },
                   childCount: results.length,
                 ),
               ),

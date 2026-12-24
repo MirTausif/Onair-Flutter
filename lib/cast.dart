@@ -943,24 +943,29 @@ class _PersonPageState extends State<_PersonPage> {
 
   /// Old work grid (cp-gg): 3 cols (4 wide), poster, title 2
   /// lines, year · role · episodes; 40 at a time, Show more.
-  Widget _workGrid(String group, bool acting, List<_Work> rows) {
+  /// Slivers, not a shrinkWrap GridView inside a ListView: the
+  /// shrinkWrap grid built + laid out + image-loaded ALL 40
+  /// cards of EVERY department group before the profile's first
+  /// frame, however far below the fold. As a SliverGrid only
+  /// the visible rows (plus cacheExtent) build; same delegate,
+  /// spacing and card body, so layout is unchanged.
+  List<Widget> _workSlivers(String group, bool acting, List<_Work> rows) {
     final shown = _shown[group] ?? 40;
     final c = Theme.of(context).colorScheme;
     final wide = MediaQuery.sizeOf(context).width >= 560;
-    final visible = rows.take(shown).toList();
-    return Column(children: [
-      GridView.builder(
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
+    return [
+      SliverPadding(
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        sliver: SliverGrid.builder(
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: wide ? 4 : 3,
           mainAxisSpacing: 16,
           crossAxisSpacing: 10,
           childAspectRatio: 0.58 / fontGrow(context),
         ),
-        itemCount: visible.length,
+        itemCount: shown.clamp(0, rows.length),
         itemBuilder: (_, i) {
-          final w = visible[i];
+          final w = rows[i];
           final r = w.m;
           final title = '${r['title'] ?? r['name'] ?? ''}';
           final year =
@@ -1026,19 +1031,25 @@ class _PersonPageState extends State<_PersonPage> {
                 ]),
           );
         },
+        ),
       ),
       if (rows.length > shown)
-        Padding(
-          padding: const EdgeInsets.only(top: 8),
-          child: Glass(
-            radius: 14,
-            padding:
-                const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-            onTap: () => setState(() => _shown[group] = shown + 40),
-            child: Text(tr('Show more')),
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+          sliver: SliverToBoxAdapter(
+            // Centred like the old Column child (crossAxis center).
+            child: Align(
+              child: Glass(
+                radius: 14,
+                padding: const EdgeInsets.symmetric(
+                    horizontal: 18, vertical: 10),
+                onTap: () => setState(() => _shown[group] = shown + 40),
+                child: Text(tr('Show more')),
+              ),
+            ),
           ),
         ),
-    ]);
+    ];
   }
 
   /// Old spInfo rows for the Stars crossover section.
@@ -1213,10 +1224,23 @@ class _PersonPageState extends State<_PersonPage> {
         Expanded(
           child: !_loaded
               ? Center(child: Text(tr('Loading…')))
-              : ListView(
+              // Slivers: the old ListView(children:) built the
+              // whole profile eagerly, including every shrinkWrap
+              // work grid below the fold (40 cards x each group,
+              // with poster loads) before the first frame. Header
+              // blocks stay one box adapter; work grids are lazy
+              // slivers. Same paddings/spacings/order as before.
+              : CustomScrollView(
                   physics: const BouncingScrollPhysics(),
-                  padding: const EdgeInsets.fromLTRB(14, 6, 14, 40),
-                  children: [
+                  cacheExtent: 400,
+                  slivers: [
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(14, 6, 14, 0),
+                      sliver: SliverToBoxAdapter(
+                        child: Column(
+                          crossAxisAlignment:
+                              CrossAxisAlignment.stretch,
+                          children: [
                     Row(children: [
                       CircleAvatar(
                         radius: 48,
@@ -1331,6 +1355,9 @@ class _PersonPageState extends State<_PersonPage> {
                         height: 156,
                         child: ListView.separated(
                           scrollDirection: Axis.horizontal,
+                          // ~3 posters ahead: built+decoded before
+                          // they slide in, not on the arrival frame.
+                          cacheExtent: 360,
                           itemCount: _knownFor().length,
                           separatorBuilder: (_, __) =>
                               const SizedBox(width: 10),
@@ -1349,6 +1376,7 @@ class _PersonPageState extends State<_PersonPage> {
                         height: 170,
                         child: ListView.separated(
                           scrollDirection: Axis.horizontal,
+                          cacheExtent: 360,
                           itemCount: _photos.length,
                           separatorBuilder: (_, __) =>
                               const SizedBox(width: 10),
@@ -1369,21 +1397,32 @@ class _PersonPageState extends State<_PersonPage> {
                       Text(tr('No works found.'),
                           style: TextStyle(color: c.onSurfaceVariant)),
                     ],
+                          ],
+                        ),
+                      ),
+                    ),
                     for (final (group, acting, rows) in groups) ...[
-                      const SizedBox(height: 20),
-                      Row(children: [
-                        Text(tr(group),
-                            style: const TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w800)),
-                        const SizedBox(width: 6),
-                        Text('${rows.length}',
-                            style: TextStyle(
-                                fontSize: 12, color: c.onSurfaceVariant)),
-                      ]),
-                      const SizedBox(height: 8),
-                      _workGrid(group, acting, rows),
+                      SliverPadding(
+                        padding:
+                            const EdgeInsets.fromLTRB(14, 20, 14, 8),
+                        sliver: SliverToBoxAdapter(
+                          child: Row(children: [
+                            Text(tr(group),
+                                style: const TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w800)),
+                            const SizedBox(width: 6),
+                            Text('${rows.length}',
+                                style: TextStyle(
+                                    fontSize: 12,
+                                    color: c.onSurfaceVariant)),
+                          ]),
+                        ),
+                      ),
+                      ..._workSlivers(group, acting, rows),
                     ],
+                    const SliverToBoxAdapter(
+                        child: SizedBox(height: 40)),
                   ],
                 ),
         ),
@@ -1769,6 +1808,7 @@ class _TmdbTitlePageState extends State<_TmdbTitlePage> {
                             height: 132,
                             child: ListView.separated(
                               scrollDirection: Axis.horizontal,
+                              cacheExtent: 300,
                               itemCount: castRows.length,
                               separatorBuilder: (_, __) =>
                                   const SizedBox(width: 12),

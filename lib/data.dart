@@ -333,6 +333,10 @@ List<Channel> parseM3u(String text) {
   if (text.startsWith('\uFEFF')) text = text.substring(1);
   final out = <Channel>[];
   final seen = <String>{};
+  // Group titles repeat across thousands of channels; categoryOf
+  // ran up to 17 regexes per channel. Memoised per parse (the
+  // compute isolate is one-shot, so the cache dies with it).
+  final catCache = <String, String>{};
   String? info;
   String extGroup = '';
   for (final raw in const LineSplitter().convert(text)) {
@@ -353,7 +357,11 @@ List<Channel> parseM3u(String text) {
           !_blocked.hasMatch('$name $group $line') &&
           seen.add(line)) {
         final code = _country.firstMatch(a['tvg-id'] ?? '')?[1] ?? '';
-        out.add(Channel(name, line, group, categoryOf(group),
+        out.add(Channel(
+            name,
+            line,
+            group,
+            catCache.putIfAbsent(group, () => categoryOf(group)),
             (a['tvg-logo'] ?? '').trim(), code.toLowerCase(),
             (a['tvg-id'] ?? '').trim()));
       }
@@ -366,10 +374,15 @@ List<Channel> parseM3u(String text) {
   // a letter placeholder; never invent a logo URL.
   // Hoisted patterns: key() runs twice per channel (~33k calls on
   // the built-in list) and built two fresh RegExps every call.
-  String key(String name) => name
-      .toLowerCase()
-      .replaceAll(_nameBracket, '')
-      .replaceAll(_nameNonAlnum, '');
+  // Channel names repeat across quality/country variants; the
+  // two regex passes ran twice per channel (~33k calls).
+  final keyCache = <String, String>{};
+  String key(String name) => keyCache.putIfAbsent(
+      name,
+      () => name
+          .toLowerCase()
+          .replaceAll(_nameBracket, '')
+          .replaceAll(_nameNonAlnum, ''));
   final byName = <String, String>{};
   for (final c in out) {
     if (c.logo.startsWith('http')) byName.putIfAbsent(key(c.name), () => c.logo);
