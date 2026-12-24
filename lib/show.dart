@@ -3176,7 +3176,7 @@ class _ShowDetailState extends State<ShowDetail> {
       for (final candidate in sources) {
         if (identical(candidate, s)) continue;
         final cached = _optsCache[_optKey(candidate)] ?? const [];
-        if (cached.any((o) => o.isPlayable)) {
+        if (cached.any((o) => o.isReadyStream)) {
           outcome = ResolveOutcome(cached,
               note: tr('No direct stream on {a}, will play from {b}.')
                   .replaceAll('{a}', s.siteName)
@@ -3608,8 +3608,10 @@ class _ShowDetailState extends State<ShowDetail> {
       ShowSource? exclude) async {
     for (final candidate in sources) {
       if (identical(candidate, exclude)) continue;
+      // Ready only: a landing-only cache row must not block the
+      // auto-next race to a website with an actual file.
       final hit = (_optsCache[_optKey(candidate)] ?? const <StreamOption>[])
-          .where((o) => o.isPlayable)
+          .where((o) => o.isReadyStream)
           .firstOrNull;
       if (hit != null) return (candidate, hit);
     }
@@ -3658,13 +3660,13 @@ class _ShowDetailState extends State<ShowDetail> {
     await done.future.timeout(const Duration(seconds: 14), onTimeout: () {});
     for (var i = 0; i < next.length; i++) {
       final hit =
-          tries[i]?.options.where((o) => o.isPlayable).firstOrNull;
+          tries[i]?.options.where((o) => o.isReadyStream).firstOrNull;
       if (hit != null) return (next[i], hit);
     }
     // Late finishers may have landed in cache during the timeout.
     for (final candidate in next) {
       final hit = (_optsCache[_optKey(candidate)] ?? const <StreamOption>[])
-          .where((o) => o.isPlayable)
+          .where((o) => o.isReadyStream)
           .firstOrNull;
       if (hit != null) return (candidate, hit);
     }

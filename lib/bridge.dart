@@ -779,6 +779,15 @@ bool isHardAdStreamUrl(String url) {
       host.endsWith('.media.net')) {
     return true;
   }
+  // Rtally download-page popunders (live trace 2026-12-24):
+  // directyp.org/4/{hex} and arwf.org/4/{hex} are ad redirects,
+  // never a mirror/server row.
+  if (host == 'directyp.org' ||
+      host.endsWith('.directyp.org') ||
+      host == 'arwf.org' ||
+      host.endsWith('.arwf.org')) {
+    return true;
+  }
   for (final String label in host.split('.')) {
     if (label == 'ad' ||
         label == 'ads' ||
