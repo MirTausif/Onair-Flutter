@@ -46,13 +46,13 @@ class OnairGlass {
   // (solid scaffoldBackgroundColor) sits invisibly on the same
   // navy as a page showing the full gradient. Light mode is the
   // same navy washed pale, never a different hue.
-  static const navyTop = Color(0xFF09122A);
-  static const deepBase = Color(0xFF050A16);
-  static const navyBottom = Color(0xFF02050B);
-  static const deepSolid = Color(0xFF0B1428);
-  static const paleTop = Color(0xFFF5F8FE);
-  static const paleBase = Color(0xFFE9EEF8);
-  static const paleBottom = Color(0xFFDEE7F5);
+  static const navyTop = Color(0xFF111111);
+  static const deepBase = Color(0xFF080808);
+  static const navyBottom = Color(0xFF050505);
+  static const deepSolid = Color(0xFF111111);
+  static const paleTop = Color(0xFFFAF9F6);
+  static const paleBase = Color(0xFFF2F0EB);
+  static const paleBottom = Color(0xFFE4E1D9);
 
   /// The one background gradient (loading screen = app theme).
   static LinearGradient appGradient({required bool dark}) =>
@@ -71,7 +71,7 @@ class OnairGlass {
   static bool isMono(BuildContext context) =>
       _isMono(Theme.of(context).colorScheme);
 
-  static Color _hueOf(ColorScheme c) => _isMono(c) ? violet : c.primary;
+  static Color _hueOf(ColorScheme c) => c.primary;
 
   /// Ambient hue: purple-blue for mono, the chosen accent otherwise.
   static Color hue(BuildContext context) =>
@@ -104,7 +104,7 @@ class OnairGlass {
               // faint blue wash (.12) at the top-left only. Cards
               // stay near-black and transparent; the opaque
               // hue-over-white blend read as flat grey-teal.
-              Color.alphaBlend(const Color(0xFF6C96FF).withValues(alpha: .10),
+              Color.alphaBlend(h.withValues(alpha: .08),
                   Colors.white.withValues(alpha: .09)),
               Colors.white.withValues(alpha: .045),
               Colors.white.withValues(alpha: .022),
@@ -112,7 +112,7 @@ class OnairGlass {
           : [
               Colors.white.withValues(alpha: .88),
               Color.alphaBlend(h.withValues(alpha: .10), Colors.white.withValues(alpha: .62)),
-              blue.withValues(alpha: .16),
+              h.withValues(alpha: .10),
             ],
       stops: const [0, .48, 1],
     );
@@ -128,8 +128,8 @@ class OnairGlass {
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
         colors: dark
-            ? [h.withValues(alpha: .16), indigo.withValues(alpha: .12), blue.withValues(alpha: .07)]
-            : [h.withValues(alpha: .30), indigo.withValues(alpha: .22), blue.withValues(alpha: .18)],
+            ? [h.withValues(alpha: .16), h.withValues(alpha: .09), h.withValues(alpha: .04)]
+            : [h.withValues(alpha: .18), h.withValues(alpha: .10), h.withValues(alpha: .06)],
       ),
     );
   }
@@ -199,50 +199,72 @@ class OnairBackground extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark =
         brand || (dark ?? Theme.of(context).brightness == Brightness.dark);
+    final accent = Theme.of(context).colorScheme.primary;
+    final mono = accent == accents['mono']![0] || accent == accents['mono']![1];
     return Stack(fit: StackFit.expand, children: [
       // One repaint-boundary painter for gradient + glows: it
       // never repaints while content scrolls over it.
       RepaintBoundary(
-          child: CustomPaint(painter: _AppBackgroundPainter(isDark))),
+          child: CustomPaint(
+              painter: _AppBackgroundPainter(isDark,
+                  brand || mono ? null : accent,
+                  brand ? 'liquid' : styleOf(context)))),
       child,
     ]);
   }
 }
 
+/// Old app body backgrounds (index.html), per style and color.
 class _AppBackgroundPainter extends CustomPainter {
-  const _AppBackgroundPainter(this.dark);
+  const _AppBackgroundPainter(this.dark, this.accent, this.style);
   final bool dark;
+  final Color? accent; // null = mono
+  final String style;
 
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
-    canvas.drawRect(
-        rect,
-        Paint()
-          ..shader =
-              OnairGlass.appGradient(dark: dark).createShader(rect));
-    // Old liquid aurora, kept faint and navy-family in every
-    // accent: blue top-left, violet top-right, soft lift below.
-    final radius =
-        .85 * (size.width < size.height ? size.width : size.height);
-    final glows = <(Alignment, Color)>[
-      (
-        const Alignment(-.8, -1),
-        const Color(0xFF6C96FF).withValues(alpha: dark ? .09 : .12)
-      ),
-      (
-        const Alignment(.85, -.75),
-        const Color(0xFFB884FF).withValues(alpha: dark ? .05 : .07)
-      ),
-      (
-        const Alignment(1, 1),
-        (dark ? Colors.white : const Color(0xFF6C96FF))
-            .withValues(alpha: dark ? .04 : .06)
-      ),
-    ];
-    for (final (at, color) in glows) {
-      final center = Offset(
-          (at.x + 1) / 2 * size.width, (at.y + 1) / 2 * size.height);
+    final base = dark ? const Color(0xFF080808) : const Color(0xFFF2F0EB);
+    canvas.drawRect(rect, Paint()..color = base);
+    if (style == 'neo') {
+      canvas.drawRect(rect,
+          Paint()..color = Color(dark ? 0xFF1C1C1C : 0xFFE6E3DC));
+      return;
+    }
+    if (style == 'skeu') {
+      canvas.drawRect(
+          rect,
+          Paint()
+            ..shader = LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: dark
+                        ? const [Color(0xFF171717), Color(0xFF0B0B0B)]
+                        : const [Color(0xFFE9E6DF), Color(0xFFD3D0C8)])
+                .createShader(rect));
+      return;
+    }
+    if (style == 'mini' || style == 'brut' || style == 'clay') return;
+    if (style == 'maxi') {
+      final dot = Paint()
+        ..color = (dark ? Colors.white : Colors.black)
+            .withValues(alpha: dark ? .10 : .14);
+      for (var y = 7.0; y < size.height; y += 14) {
+        for (var x = 7.0; x < size.width; x += 14) {
+          canvas.drawCircle(Offset(x, y), 1.2, dot);
+        }
+      }
+      return;
+    }
+    final top = accent?.withValues(alpha: .16) ??
+        (dark ? const Color(0xFF272727) : Colors.white);
+    final bottom = accent?.withValues(alpha: .09) ??
+        Color(dark ? 0xFF1B1B1B : 0xFFE4E1D9);
+    final radius = 1.1 * size.width;
+    for (final (center, color) in [
+      (Offset(size.width * .1, -size.height * .05), top),
+      (Offset(size.width, size.height), bottom),
+    ]) {
       canvas.drawRect(
         rect,
         Paint()
@@ -254,7 +276,8 @@ class _AppBackgroundPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_AppBackgroundPainter old) => old.dark != dark;
+  bool shouldRepaint(_AppBackgroundPainter old) =>
+      old.dark != dark || old.accent != accent || old.style != style;
 }
 
 /// 'high', 'balanced' or 'lite'.
@@ -530,14 +553,14 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
   final on = dark || ac.computeLuminance() > .19
       ? const Color(0xFF111111)
       : Colors.white;
-  final solid = dark ? const Color(0xFF0E1B36) : const Color(0xFFF7F9FE);
+  final solid = dark ? const Color(0xFF111111) : const Color(0xFFF7F5F0);
   // Frosted tint for sheets/dialogs/menus: content glows through
   // faintly like the old app instead of a flat solid slab. Kept
   // >=.90 alpha so text stays readable even where no real
   // BackdropFilter wraps the surface (Pick/login/PIN add one).
   final frost = dark
       ? OnairGlass.deepSolid.withValues(alpha: .92)
-      : const Color(0xFFF7F9FE).withValues(alpha: .90);
+      : const Color(0xFFF7F5F0).withValues(alpha: .90);
   // Every container colour is set here, so no olive seed tint is left.
   final scheme = ColorScheme.fromSeed(seedColor: ac, brightness: b).copyWith(
     primary: ac,
@@ -557,7 +580,7 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
     surfaceContainerHigh: solid,
     surfaceContainerHighest: solid,
     onSurface: tx,
-    onSurfaceVariant: dark ? const Color(0xFFA9B4CC) : const Color(0xFF5B6B8C),
+    onSurfaceVariant: dark ? const Color(0xFFA29F97) : const Color(0xFF6B6860),
     outline: rim,
     outlineVariant: rim,
   );

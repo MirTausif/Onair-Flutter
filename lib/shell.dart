@@ -820,11 +820,11 @@ class _NavBarState extends State<_NavBar> {
                         colors: dark
                             ? [
                                 Colors.white.withValues(alpha: .10),
-                                const Color(0xFF6C96FF).withValues(alpha: .05),
+                                const Color(0xFFFFFFFF).withValues(alpha: .05),
                               ]
                             : [
                                 Colors.white.withValues(alpha: .75),
-                                OnairGlass.blue.withValues(alpha: .18),
+                                Colors.white.withValues(alpha: .18),
                               ],
                       ))
                   : styleBox(context, 26),
@@ -849,7 +849,7 @@ class _NavBarState extends State<_NavBar> {
                 blurRadius: 18,
                 blurStyle: BlurStyle.outer),
             BoxShadow(
-                color: const Color(0xFF6C96FF).withValues(alpha: dark ? .14 : .10),
+                color: const Color(0xFFFFFFFF).withValues(alpha: dark ? .14 : .10),
                 blurRadius: 26,
                 offset: const Offset(0, 6),
                 blurStyle: BlurStyle.outer),
@@ -873,12 +873,12 @@ class _NavBarState extends State<_NavBar> {
                           ? [
                               Colors.white.withValues(alpha: .11),
                               Colors.white.withValues(alpha: .05),
-                              const Color(0xFF6C96FF).withValues(alpha: .06),
+                              const Color(0xFFFFFFFF).withValues(alpha: .06),
                             ]
                           : [
                               Colors.white.withValues(alpha: .62),
-                              OnairGlass.violet.withValues(alpha: .12),
-                              OnairGlass.blue.withValues(alpha: .16),
+                              Colors.white.withValues(alpha: .12),
+                              Colors.white.withValues(alpha: .16),
                             ],
                     ),
                   ),

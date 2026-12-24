@@ -935,26 +935,7 @@ class _SettingsState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // Old app Settings: dark navy list in every theme.
-    final base = Theme.of(context);
-    return Theme(
-      data: base.copyWith(
-        brightness: Brightness.dark,
-        colorScheme: const ColorScheme.dark(
-          surface: Color(0xFF0B1428),
-          onSurface: Color(0xFFF2F5FF),
-          onSurfaceVariant: Color(0xFFA9B4CC),
-          primary: Color(0xFFF2F5FF),
-          onPrimary: Color(0xFF070D1F),
-        ),
-      ),
-      child: Builder(
-        builder: (context) => OnairBackground(
-          brand: true,
-          child: _buildSettings(context),
-        ),
-      ),
-    );
+    return _buildSettings(context);
   }
 
   Widget _buildSettings(BuildContext context) {
@@ -1013,8 +994,11 @@ class _SettingsState extends State<SettingsScreen> {
                                   : tr('Guest'),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                  fontSize: 12, color: Colors.white54)),
+                              style: TextStyle(
+                                  fontSize: 12,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant)),
                         ],
                       ),
                     ),

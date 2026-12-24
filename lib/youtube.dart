@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'bridge.dart';
 import 'theme.dart';
 import 'i18n.dart' show tr;
@@ -1028,7 +1029,39 @@ Future<List<YtStream>> _firstStreams(List<Future<List<YtStream>>> tries) {
   return done.future;
 }
 
+/// Video title for a pasted YouTube link. Empty on failure.
+Future<String> youTubeTitle(String link) async {
+  try {
+    final j = await _getJson(
+        'https://www.youtube.com/oembed?format=json&url='
+        '${Uri.encodeComponent(link)}',
+        limit: const Duration(seconds: 6));
+    return j is Map ? '${j['title'] ?? ''}'.trim() : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+/// Old app's native engine (YouTubeNative.kt). Empty on failure.
+Future<List<Map>> _nativeYt(String method, String id) async {
+  try {
+    final r = await const MethodChannel('onair')
+        .invokeListMethod<Map>(method, {'id': id}).timeout(
+            const Duration(seconds: 30));
+    return r ?? const [];
+  } catch (_) {
+    return const [];
+  }
+}
+
 Future<List<YtStream>> _extractYouTubeStreams(String id) async {
+  final native = await _nativeYt('ytExtract', id);
+  if (native.isNotEmpty) {
+    return [
+      for (final m in native)
+        YtStream('${m['url']}', '${m['label']}', null, m['audioUrl'] as String?)
+    ];
+  }
   // Every family starts at once; InnerTube is awaited first
   // because on-device extraction is the proven, IP-correct route
   // (HLS ladder), while Piped/Worker/Invidious are already racing
@@ -1051,6 +1084,8 @@ Future<List<YtStream>> _extractYouTubeStreams(String id) async {
 /// callers say so honestly, never invent a pool.
 Future<List<Map>> fetchYouTubePlaylist(String playlistId) async {
   if (!RegExp(r'^[A-Za-z0-9_-]{10,}$').hasMatch(playlistId)) return const [];
+  final native = await _nativeYt('ytPlaylist', playlistId);
+  if (native.isNotEmpty) return native;
   try {
     final j = await _yt('/playlists/${Uri.encodeComponent(playlistId)}');
     if (j is Map && j['videos'] is List) {

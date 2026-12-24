@@ -988,17 +988,16 @@ Future<List<YtStream>> _dramaStreamsForInner(String id) async {
   // search even started, so a bot-walled title spun ~a minute
   // then dead-ended. Main wins when it answers (HLS ladder);
   // extra clients are already done by then when it does not.
-  final results = await Future.wait([
-    extractYouTubeStreams(id)
-        .timeout(const Duration(seconds: 20),
-            onTimeout: () => const <YtStream>[])
-        .catchError((Object _) => const <YtStream>[]),
-    _dramaExtraStreams(id)
-        .timeout(const Duration(seconds: 16),
-            onTimeout: () => const <YtStream>[])
-        .catchError((Object _) => const <YtStream>[]),
-  ]);
-  return results[0].isNotEmpty ? results[0] : results[1];
+  final extra = _dramaExtraStreams(id)
+      .timeout(const Duration(seconds: 16),
+          onTimeout: () => const <YtStream>[])
+      .catchError((Object _) => const <YtStream>[]);
+  // Old-app engine first: play at once when it answers.
+  final main = await extractYouTubeStreams(id)
+      .timeout(const Duration(seconds: 32),
+          onTimeout: () => const <YtStream>[])
+      .catchError((Object _) => const <YtStream>[]);
+  return main.isNotEmpty ? main : await extra;
 }
 
 Set<String> _dramaTokens(String text) => text

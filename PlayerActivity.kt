@@ -313,6 +313,8 @@ class PlayerActivity : Activity() {
         // Cap names: a huge title was toasted whole on every
         // transition and stored whole as a Wrapped-stats key.
         val names = keptIndices.map { (rawNames.getOrNull(it) ?: "").take(300) }
+        val rawSubs = intent.getStringArrayListExtra("subs") ?: arrayListOf<String>()
+        val chInfo = keptIndices.map { rawSubs.getOrNull(it) ?: "" }
         val settings = getSharedPreferences("onair", Context.MODE_PRIVATE)
         queueKey = try {
             java.security.MessageDigest.getInstance("SHA-256")
@@ -576,10 +578,20 @@ class PlayerActivity : Activity() {
         // row below for dual-audio files / HLS variants.
         fun metaParts(i: Int): List<String> =
             (metas.getOrNull(i) ?: "").split('|')
+        fun baseName(i: Int): String = (names.getOrNull(i) ?: "")
+            .replace(Regex("\\s*[\\(\\[][^\\)\\]]*[\\)\\]]"), "").trim().lowercase()
+        fun sameName(cur: Int): List<Int> {
+            val n = baseName(cur)
+            return if (n.isEmpty()) emptyList() else urls.indices.filter { baseName(it) == n }
+        }
+        fun sourceCount(cur: Int): Int {
+            val tagged = urls.indices.count { !metaParts(it).getOrNull(0).isNullOrEmpty() }
+            return if (tagged > 0) tagged else sameName(cur).size
+        }
         fun switchVariant(idx: Int) {
             if (idx !in urls.indices) return
             if (idx == p.currentMediaItemIndex) return
-            val pos = if (p.isCurrentMediaItemLive) 0L
+            val pos = if (p.isCurrentMediaItemLive) C.TIME_UNSET
                 else p.currentPosition.coerceAtLeast(0L)
             val wasPlaying = p.playWhenReady
             p.seekTo(idx, pos)
@@ -603,6 +615,10 @@ class PlayerActivity : Activity() {
                         entries.add(i to
                             if (extra.isEmpty()) m[0]
                             else "${m[0]} — $extra")
+                    }
+                    val same = sameName(cur)
+                    if (entries.isEmpty() && same.size > 1) same.forEachIndexed { n, i ->
+                        entries.add(i to "Source ${n + 1} · ${names[i]}")
                     }
                 }
                 "aud" -> {
@@ -741,7 +757,7 @@ class PlayerActivity : Activity() {
         var loopBtn: ImageView? = null
         actions["mute"] = {
             p.volume = if (p.volume > 0f) 0f else 1f
-            muteBtn?.setImageDrawable(iconDrawable(if (p.volume > 0f) "vol" else "mute", 20))
+            muteBtn?.setImageDrawable(iconDrawable(if (p.volume > 0f) "vol" else "mute", 17))
             toast(if (p.volume > 0f) "Sound on" else "Muted")
         }
         actions["mir"] = {
@@ -799,12 +815,44 @@ class PlayerActivity : Activity() {
 
         /** Glass icon button; every press re-shows the UI first. */
         fun ib(iconKey: String, label: String, key: String = iconKey): ImageView =
-            glassIcon(iconKey, 40, 20, label) { showUi(); actions[key]?.invoke() }
+            glassIcon(iconKey, 32, 17, label) { showUi(); actions[key]?.invoke() }
 
         // ---- Top glass bar ----
+        val srcTop = TextView(this).apply {
+            text = "Source"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), 0, dp(12), 0)
+            isClickable = true
+            background = glassBg(false, false, 16)
+            setOnClickListener { showUi(); actions["src"]?.invoke() }
+        }
+        val subLine = TextView(this).apply {
+            setTextColor(Color.argb(170, 255, 255, 255))
+            textSize = 10.5f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setShadowLayer(6f, 0f, 1f, Color.BLACK)
+        }
+        fun refreshSrc() {
+            val line = chInfo.getOrNull(p.currentMediaItemIndex) ?: ""
+            subLine.text = line
+            subLine.visibility = if (line.isEmpty()) View.GONE else View.VISIBLE
+            srcTop.visibility =
+                if (sourceCount(p.currentMediaItemIndex) > 1) View.VISIBLE else View.GONE
+        }
+        refreshSrc()
+        srcTop.visibility = if (sourceCount(startIndex) > 1) View.VISIBLE else View.GONE
+        p.addListener(object : androidx.media3.common.Player.Listener {
+            override fun onMediaItemTransition(item: androidx.media3.common.MediaItem?, reason: Int) {
+                refreshSrc()
+            }
+        })
         val name = TextView(this).apply {
             setTextColor(Color.WHITE)
-            textSize = 15f
+            textSize = 13.5f
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setShadowLayer(6f, 0f, 1f, Color.BLACK)
@@ -814,15 +862,23 @@ class PlayerActivity : Activity() {
         val infoB = ib("info", "Stream details")
         val head = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            background = glassBg(false, false, 28)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            addView(glassCircle("‹", 40, 20f) { finish() }
+            background = glassBg(false, false, 21)
+            setPadding(dp(5), dp(5), dp(5), dp(5))
+            addView(glassCircle("‹", 32, 17f) { finish() }
                 .also { it.contentDescription = "Back" },
-                LinearLayout.LayoutParams(dp(40), dp(40)))
-            addView(name, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                LinearLayout.LayoutParams(dp(32), dp(32)))
+            val titles = LinearLayout(this@PlayerActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(name)
+                addView(subLine)
+            }
+            addView(titles, LinearLayout.LayoutParams(0, -2, 1f).apply {
                 setMargins(dp(10), 0, dp(10), 0)
             })
-            addView(infoB, LinearLayout.LayoutParams(dp(40), dp(40)))
+            addView(srcTop, LinearLayout.LayoutParams(-2, dp(32)).apply {
+                setMargins(0, 0, dp(6), 0)
+            })
+            addView(infoB, LinearLayout.LayoutParams(dp(32), dp(32)))
         }
 
         // ---- Centre: previous | play/pause | next ----
@@ -832,7 +888,7 @@ class PlayerActivity : Activity() {
                 LinearLayout.LayoutParams(dp(size), dp(size)).apply {
                     setMargins(dp(8), 0, dp(8), 0)
                 })
-            prevButton = glassIcon("prev", 60, 26, "Previous") {
+            prevButton = glassIcon("prev", 46, 20, "Previous") {
                 if (hasMetas && p.currentMediaItemIndex > 0) {
                     val pos = p.currentPosition.coerceAtLeast(0L)
                     p.seekTo(p.currentMediaItemIndex - 1, pos); p.play()
@@ -840,10 +896,10 @@ class PlayerActivity : Activity() {
                     p.seekToPreviousMediaItem(); p.play()
                 }
                 showUi()
-            }.also { add(it, 60) }
-            playButton = glassIcon("pause", 76, 34, "Play or pause") { togglePlay() }
-                .also { add(it, 76) }
-            nextButton = glassIcon("next", 60, 26, "Next") {
+            }.also { add(it, 46) }
+            playButton = glassIcon("pause", 58, 26, "Play or pause") { togglePlay() }
+                .also { add(it, 58) }
+            nextButton = glassIcon("next", 46, 20, "Next") {
                 if (hasMetas &&
                     p.currentMediaItemIndex + 1 < p.mediaItemCount) {
                     val pos = p.currentPosition.coerceAtLeast(0L)
@@ -852,7 +908,7 @@ class PlayerActivity : Activity() {
                     p.seekToNextMediaItem(); p.play()
                 }
                 showUi()
-            }.also { add(it, 60) }
+            }.also { add(it, 46) }
         }
         centreCluster = centre
 
@@ -899,7 +955,7 @@ class PlayerActivity : Activity() {
             }
             thumbOffset = dp(6)
             splitTrack = false
-            setPadding(dp(6), dp(10), dp(6), dp(10))
+            setPadding(dp(6), dp(8), dp(6), dp(8))
             setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: android.widget.SeekBar, v: Int, user: Boolean) {
                     if (user && p.duration > 0) {
@@ -924,7 +980,7 @@ class PlayerActivity : Activity() {
         }
         seekBar = seek
 
-        fun gap(b: View, w: Int = 40) = LinearLayout.LayoutParams(dp(w), dp(40)).apply {
+        fun gap(b: View, w: Int = 32) = LinearLayout.LayoutParams(dp(w), dp(32)).apply {
             setMargins(dp(4), 0, dp(4), 0)
         }
         // Collapsed tail (right of LIVE): ...  speed  quality  aspect
@@ -947,13 +1003,13 @@ class PlayerActivity : Activity() {
         moreSetter = { setMore(it) }
 
         val moreB = ImageView(this).apply {
-            setImageDrawable(iconDrawable("more", 20))
+            setImageDrawable(iconDrawable("more", 17))
             scaleType = ImageView.ScaleType.CENTER
             contentDescription = "More controls"
             isClickable = true
             setOnClickListener { setMore(true); showUi() }
         }
-        tail.addView(moreB, LinearLayout.LayoutParams(dp(34), dp(40)))
+        tail.addView(moreB, LinearLayout.LayoutParams(dp(30), dp(32)))
         fun trio(): List<ImageView> = listOf(
             ib("opt", "Playback speed"), ib("qual", "Quality"), ib("asp", "Aspect ratio"))
         trio().forEach { tail.addView(it, gap(it)) }
@@ -996,8 +1052,8 @@ class PlayerActivity : Activity() {
         }
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = glassBg(false, false, 28)
-            setPadding(dp(14), dp(6), dp(10), dp(6))
+            background = glassBg(false, false, 19)
+            setPadding(dp(12), dp(3), dp(5), dp(3))
             addView(rowA, LinearLayout.LayoutParams(-1, -2))
             addView(rowBScroll, LinearLayout.LayoutParams(-1, -2))
         }
@@ -1087,7 +1143,7 @@ class PlayerActivity : Activity() {
         errorText = message
         spinner = BufferRing(this).apply { visibility = View.GONE }
         // Old frames: a spinning ring around the play button.
-        root.addView(spinner, FrameLayout.LayoutParams(dp(76), dp(76), Gravity.CENTER))
+        root.addView(spinner, FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER))
         root.addView(box, FrameLayout.LayoutParams(dp(360), -2, Gravity.CENTER))
         // Old-player swipe indicator (gShow): centre pill with %.
         swipeLabel = TextView(this).apply {
@@ -1466,9 +1522,9 @@ class PlayerActivity : Activity() {
     private fun glassBg(active: Boolean, oval: Boolean, radiusDp: Int = 22): GradientDrawable =
         GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
             if (active) intArrayOf(Color.argb(245, 255, 255, 255), Color.argb(228, 212, 212, 220))
-            else intArrayOf(Color.argb(72, 255, 255, 255), Color.argb(80, 14, 14, 20))).apply {
+            else intArrayOf(Color.argb(28, 255, 255, 255), Color.argb(6, 255, 255, 255), Color.argb(30, 0, 0, 0))).apply {
             if (oval) shape = GradientDrawable.OVAL else cornerRadius = dp(radiusDp).toFloat()
-            setStroke(dp(1), Color.argb(if (active) 235 else 115, 255, 255, 255))
+            setStroke(dp(1), Color.argb(if (active) 235 else 60, 255, 255, 255))
         }
 
     /** Round glass icon button with a small press-scale (tactile feedback). */
@@ -1499,7 +1555,7 @@ class PlayerActivity : Activity() {
     private fun setActive(button: ImageView?, key: String, on: Boolean) {
         button ?: return
         button.background = glassBg(on, true)
-        button.setImageDrawable(iconDrawable(key, 20,
+        button.setImageDrawable(iconDrawable(key, 17,
             if (on) Color.rgb(18, 18, 22) else Color.WHITE))
     }
 
@@ -1627,8 +1683,8 @@ class PlayerActivity : Activity() {
             // Translucent dark glass (old frames): video shows
             // through the circle, bright rim keeps it readable
             // over bright scenes. 150 alpha read as solid black.
-            setColor(Color.argb(115, 12, 12, 18))
-            setStroke(dp(1), Color.argb(150, 255, 255, 255))
+            setColor(Color.argb(22, 255, 255, 255))
+            setStroke(dp(1), Color.argb(60, 255, 255, 255))
         }
         setOnClickListener { action() }
     }
@@ -2273,7 +2329,7 @@ class PlayerActivity : Activity() {
         val showPause = p.playWhenReady && p.playbackState != Player.STATE_ENDED
         if (playShown != showPause) {
             playShown = showPause
-            playButton?.setImageDrawable(iconDrawable(if (showPause) "pause" else "play", 34))
+            playButton?.setImageDrawable(iconDrawable(if (showPause) "pause" else "play", 26))
         }
         val queue = p.mediaItemCount > 1
         lastBtn?.visibility = if (queue) View.VISIBLE else View.GONE
@@ -3028,7 +3084,7 @@ internal class ScopedHttpDataSourceFactory(
         itemReferer = cleanReferer(referer)
     }
 
-    override fun createDataSource(): DataSource = ScopedDataSource()
+    override fun createDataSource(): DataSource = YouTubeRangeDataSource(ScopedDataSource())
 
     private fun inScope(host: String?): Boolean {
         if (host.isNullOrEmpty()) return false

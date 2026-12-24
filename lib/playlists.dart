@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 import 'bridge.dart';
 import 'data.dart';
 import 'theme.dart';
-import 'youtube.dart' show extractYouTubeStreams;
+import 'youtube.dart' show extractYouTubeStreams, youTubeTitle;
 import 'i18n.dart' show tr;
 
 // ---------------------------------------------------------------- account
@@ -362,9 +362,10 @@ class _PlayStreamState extends State<_PlayStreamSheet> {
       if (saveFav != favorites.value.contains(link)) {
         await toggleFavorite(link);
       }
-      final label =
-          name.text.trim().isEmpty ? 'Direct stream' : name.text.trim();
-      if (name.text.trim().isNotEmpty) {
+      var title = name.text.trim();
+      if (title.isEmpty && _isYouTube(uri)) title = await youTubeTitle(link);
+      final label = title.isEmpty ? 'Direct stream' : title;
+      if (title.isNotEmpty) {
         Map<String, String> names = {};
         try {
           final decoded = jsonDecode(await getPref('streamNames') ?? '{}');

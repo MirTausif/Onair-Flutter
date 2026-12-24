@@ -1123,6 +1123,7 @@ Future<void> play(List<String> urls, List<String> names, int index,
         List<String>? referers,
         List<String>? audioUrls,
         List<String>? metas,
+        List<String>? subs,
         bool shorts = false,
         int startSec = 0,
         int maxFallbacks = -1,
@@ -1140,6 +1141,7 @@ Future<void> play(List<String> urls, List<String> names, int index,
   final List<String> keptReferers = <String>[];
   final List<String> keptAudioUrls = <String>[];
   final List<String> keptMetas = <String>[];
+  final List<String> keptSubs = <String>[];
   final List<String> keptOvTitles = <String>[];
   final List<String> keptOvCredits = <String>[];
   int keptIndex = -1;
@@ -1191,6 +1193,7 @@ Future<void> play(List<String> urls, List<String> names, int index,
     keptMetas.add(metas != null && i < metas.length
         ? (metas[i].length > 200 ? metas[i].substring(0, 200) : metas[i])
         : '');
+    keptSubs.add(subs != null && i < subs.length ? subs[i] : '');
     // Overlay title/credit stay aligned through the same filter.
     keptOvTitles.add(overlayTitles != null && i < overlayTitles.length
         ? (overlayTitles[i].length > 200
@@ -1223,6 +1226,7 @@ Future<void> play(List<String> urls, List<String> names, int index,
       if (keptAudioUrls.any((String r) => r.isNotEmpty))
         'audioUrls': keptAudioUrls,
       if (keptMetas.any((String m) => m.isNotEmpty)) 'metas': keptMetas,
+      if (keptSubs.any((String s) => s.isNotEmpty)) 'subs': keptSubs,
       if (shorts) 'shorts': true,
       if (startSec > 0) 'startSec': startSec,
       // -1 = native default (every queue item once). Live channel

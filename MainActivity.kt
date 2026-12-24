@@ -32,6 +32,7 @@ import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
 
 class MainActivity : FlutterActivity() {
+    private val ytExec = java.util.concurrent.Executors.newFixedThreadPool(4)
     private var chat: Chat? = null
     private var fileText: String? = null
     private var fileResult: MethodChannel.Result? = null
@@ -116,6 +117,16 @@ class MainActivity : FlutterActivity() {
         val c = Chat(this, channel).also { chat = it }
         channel.setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "ytExtract", "ytPlaylist" -> {
+                        val id = call.argument<String>("id") ?: ""
+                        val list = call.method == "ytPlaylist"
+                        ytExec.execute {
+                            val out = try {
+                                if (list) YouTubeNative.playlist(id) else YouTubeNative.streams(id)
+                            } catch (_: Throwable) { emptyList() }
+                            runOnUiThread { result.success(out) }
+                        }
+                    }
                     // getString throws ClassCastException on a key the
                     // native side stored as Int/Long (playerRestore*);
                     // a Dart read of such a key must reply, not crash.
@@ -393,6 +404,9 @@ class MainActivity : FlutterActivity() {
                                     ?: emptyList()))
                             .putStringArrayListExtra("metas",
                                 ArrayList(call.argument<List<String>>("metas")
+                                    ?: emptyList()))
+                            .putStringArrayListExtra("subs",
+                                ArrayList(call.argument<List<String>>("subs")
                                     ?: emptyList()))
                             // Adaptive YouTube rows: separate audio
                             // track per queue item (PlayerActivity

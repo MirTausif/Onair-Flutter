@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'bridge.dart';
+import 'epg.dart' show nowTitleFor, nextTitleFor;
 import 'show_fetch.dart';
 
 /// Show catalogue (mlcat/sitecat/newcat/newcat2) loads lazily on first
@@ -106,6 +107,18 @@ Future<void> loadRecent() async {
   }
 }
 
+/// Small line under the channel name in the player (old pgText).
+String _programmeLine(Channel c) {
+  final now = nowTitleFor(c);
+  final next = nextTitleFor(c);
+  final line = [
+    if (c.group.isNotEmpty) c.group,
+    if (now != null) 'Now: $now',
+    if (next != null) 'Next: $next',
+  ].join(' · ');
+  return line.length > 200 ? line.substring(0, 200) : line;
+}
+
 /// Opens the player and remembers the channel. Returns false when offline.
 Future<bool> playChannel(List<Channel> list, int i) async {
   if (i < 0 || i >= list.length) return false;
@@ -131,7 +144,9 @@ Future<bool> playChannel(List<Channel> list, int i) async {
     if (!isLandingEmbedUrl(list[j].url.trim())) backups++;
   }
   await play([for (final c in near) c.url], [for (final c in near) c.name],
-      i - from, maxFallbacks: backups);
+      i - from,
+      maxFallbacks: backups,
+      subs: [for (final c in near) _programmeLine(c)]);
   final ch = list[i];
   recent.value = [ch, ...recent.value.where((c) => c.url != ch.url)]
       .take(20)
