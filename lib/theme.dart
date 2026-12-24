@@ -1064,7 +1064,9 @@ class _GlassState extends State<Glass> {
                 c.primary.withValues(alpha: 0),
               ]),
             ),
-            child: child,
+            // Inner boundary: the 220ms glow tween repaints only
+            // the gradient, not the poster/text inside.
+            child: RepaintBoundary(child: child),
           ),
         ),
       );
@@ -1315,6 +1317,10 @@ class _MarqueeRowState extends State<MarqueeRow>
       return;
     }
     final Duration now = _anim.lastElapsedDuration ?? Duration.zero;
+    // 30Hz cap: at 120Hz the row moved 0.2px/frame but paid a
+    // layout+paint every vsync. Skipping without advancing _last
+    // accumulates dt, so speed is identical in ~0.8px steps.
+    if ((now - _last).inMilliseconds < 33 && _seeded) return;
     final double dt =
         (now - _last).inMicroseconds / Duration.microsecondsPerSecond;
     _last = now;

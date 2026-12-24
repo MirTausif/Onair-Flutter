@@ -26,8 +26,19 @@ class CachedImage extends Image {
     super.loadingBuilder,
     super.errorBuilder,
   }) : super(
+            // No explicit decode size + finite display width: decode
+            // at 3x display width, never full-resolution (a 104dp
+            // poster decoded at source size = huge GPU texture
+            // scaled down every scroll frame). Visuals identical.
             image: ResizeImage.resizeIfNeeded(
-                cacheWidth, cacheHeight, DiskImage(url, headers: headers)));
+                cacheWidth ??
+                    (cacheHeight == null &&
+                            width != null &&
+                            width.isFinite
+                        ? (width * 3).round()
+                        : null),
+                cacheHeight,
+                DiskImage(url, headers: headers)));
 }
 
 @immutable
@@ -38,7 +49,16 @@ class DiskImage extends ImageProvider<DiskImage> {
 
   static const _maxAge = Duration(days: 7);
   static const _maxBytes = 200 << 20;
-  static final HttpClient _client = HttpClient();
+  static final HttpClient _client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 8)
+    ..maxConnectionsPerHost = 8;
+  // Download concurrency cap + in-flight dedupe: a fling used to
+  // spawn unbounded parallel downloads/decodes, and the same URL
+  // at 300/360/420 cacheWidth downloaded 3x before the first save.
+  static int _active = 0;
+  static final List<Completer<void>> _queue = <Completer<void>>[];
+  static final Map<String, Future<Uint8List>> _inflight =
+      <String, Future<Uint8List>>{};
   // Dead links (403/404/410) fail at once for this session, so the
   // fallback poster shows without another network round trip.
   static final Set<String> _dead = <String>{};
@@ -103,12 +123,22 @@ class DiskImage extends ImageProvider<DiskImage> {
         if (stat.type == FileSystemEntityType.file &&
             DateTime.now().difference(stat.modified) < _maxAge) {
           return await decode(
-              await ui.ImmutableBuffer.fromUint8List(await file.readAsBytes()));
+              await ui.ImmutableBuffer.fromFilePath(file.path));
         }
       } catch (_) {
         // Unreadable or broken cache file: download again.
       }
-      final bytes = await _download(chunks);
+      final String flightKey = '$url|${headers?.length ?? 0}';
+      final Future<Uint8List> flight = _inflight.putIfAbsent(
+          flightKey, () => _downloadCapped(chunks));
+      final Uint8List bytes;
+      try {
+        bytes = await flight;
+      } finally {
+        if (identical(_inflight[flightKey], flight)) {
+          _inflight.remove(flightKey);
+        }
+      }
       final codec =
           await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
       // Saved only after a good decode; not awaited, so it shows sooner.
@@ -119,6 +149,22 @@ class DiskImage extends ImageProvider<DiskImage> {
       rethrow;
     } finally {
       unawaited(chunks.close());
+    }
+  }
+
+  Future<Uint8List> _downloadCapped(
+      StreamController<ImageChunkEvent> chunks) async {
+    if (_active >= 8) {
+      final Completer<void> wait = Completer<void>();
+      _queue.add(wait);
+      await wait.future;
+    }
+    _active++;
+    try {
+      return await _download(chunks);
+    } finally {
+      _active--;
+      if (_queue.isNotEmpty) _queue.removeAt(0).complete();
     }
   }
 
@@ -137,10 +183,18 @@ class DiskImage extends ImageProvider<DiskImage> {
     }
     final data = BytesBuilder(copy: false);
     final total = response.contentLength < 0 ? null : response.contentLength;
+    int emitted = 0;
     await for (final part in response.timeout(limit)) {
       data.add(part);
-      chunks.add(ImageChunkEvent(
-          cumulativeBytesLoaded: data.length, expectedTotalBytes: total));
+      // Per-chunk events rebuilt every loading placeholder on
+      // every network chunk (hundreds of rebuilds/sec while
+      // scrolling); 64KB steps keep progress smooth, rebuilds ~0.
+      if (data.length - emitted >= 65536) {
+        emitted = data.length;
+        chunks.add(ImageChunkEvent(
+            cumulativeBytesLoaded: data.length,
+            expectedTotalBytes: total));
+      }
     }
     if (data.isEmpty) throw StateError('empty image: $url');
     return data.takeBytes();

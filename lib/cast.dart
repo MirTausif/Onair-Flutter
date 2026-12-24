@@ -767,8 +767,26 @@ class _PersonPageState extends State<_PersonPage> {
     } catch (_) {}
   }
 
+  // Memoized: _knownFor/_groups merge+sort all credits; they ran
+  // on every build and per horizontal item (profile opener hitch).
+  List<Map>? _knownForCache;
+  List<(String, bool, List<_Work>)>? _groupsCache;
+  int _memoKey = -1;
+  void _memoCheck() {
+    final int k = Object.hash(_cast.length, _crew.length,
+        _cast.isEmpty ? 0 : identityHashCode(_cast.first),
+        _crew.isEmpty ? 0 : identityHashCode(_crew.first));
+    if (k != _memoKey) {
+      _memoKey = k;
+      _knownForCache = null;
+      _groupsCache = null;
+    }
+  }
+
   /// Old Known-for: poster required, deduped, top 14 popularity.
   List<Map> _knownFor() {
+    _memoCheck();
+    if (_knownForCache != null) return _knownForCache!;
     final seen = <String>{};
     final rows = [
       for (final r in [..._cast, ..._crew])
@@ -777,12 +795,14 @@ class _PersonPageState extends State<_PersonPage> {
           r
     ]..sort((a, b) => ((b['popularity'] as num?) ?? 0)
         .compareTo((a['popularity'] as num?) ?? 0));
-    return rows.take(14).toList();
+    return _knownForCache = rows.take(14).toList();
   }
 
   /// Old work grouping: Acting first, crew departments by size,
   /// rows deduped with merged roles, date desc then popularity.
   List<(String, bool, List<_Work>)> _groups() {
+    _memoCheck();
+    if (_groupsCache != null) return _groupsCache!;
     List<_Work> merge(List<Map> rows, bool acting) {
       final byKey = <String, _Work>{};
       for (final r in rows) {
@@ -822,7 +842,7 @@ class _PersonPageState extends State<_PersonPage> {
     for (final d in depts) {
       out.add((d, false, merge(byDept[d]!, false)));
     }
-    return out;
+    return _groupsCache = out;
   }
 
   /// Exact age (old): birthday not yet reached this year = -1;
@@ -968,6 +988,7 @@ class _PersonPageState extends State<_PersonPage> {
                       child: '${r['poster_path'] ?? ''}'.isNotEmpty
                           ? CachedImage(
                               'https://image.tmdb.org/t/p/w342${r['poster_path']}',
+                              cacheWidth: 342,
                               width: double.infinity,
                               fit: BoxFit.cover,
                               errorBuilder: (_, __, ___) => Container(
@@ -1657,6 +1678,7 @@ class _TmdbTitlePageState extends State<_TmdbTitlePage> {
                             borderRadius: BorderRadius.circular(16),
                             child: CachedImage(
                                 'https://image.tmdb.org/t/p/w780$backdrop',
+                                cacheWidth: 1080,
                                 fit: BoxFit.cover,
                                 errorBuilder: (_, __, ___) =>
                                     const SizedBox.shrink()),
