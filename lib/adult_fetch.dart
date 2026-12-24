@@ -1628,7 +1628,8 @@ String _cleanListingTitle(String raw, {String siteName = ''}) {
 }
 
 const Set<String> _junkSegments = <String>{
-  'search', 'category', 'categories', 'tag', 'tags', 'genre',
+  'search', 'category', 'categories', 'cat', 'cats', 'tag', 'tags',
+  'genre',
   'genres', 'page', 'login', 'signup', 'sign-up', 'register',
   'logout', 'account', 'profile', 'settings', 'language', 'lang',
   'country', 'models', 'model', 'pornstars', 'pornstar', 'stars',
@@ -1987,6 +1988,52 @@ Future<LiveSiteResult> liveSearchSite(AdultSite site, String query,
       onTimeout: () => LiveSiteResult(site, <JavItem>[], false, false));
 }
 
+/// Eporner official API search. The HTML search page's category
+/// chrome (/cat/japanese/, /cat/anal/ tiles titled "Japanese Porn",
+/// "Anal Porn") was parsed as video cards, so every Adult hub
+/// category row showed the same two Eporner category tiles. The API
+/// returns this query's real videos only; HTML stays the fallback.
+Future<List<JavItem>> _epornerApiSearch(String query, int page) async {
+  final String url = 'https://www.eporner.com/api/v2/video/search/'
+      '?query=${Uri.encodeQueryComponent(query)}&per_page=30'
+      '&page=$page&thumbsize=big&order=latest&gay=0&lq=0&format=json';
+  final AdultFetchResult r = await adultGet(url);
+  if (!r.ok) return <JavItem>[];
+  try {
+    final dynamic data = jsonDecode(r.body);
+    if (data is! Map || data['videos'] is! List) return <JavItem>[];
+    final List<JavItem> out = <JavItem>[];
+    for (final dynamic v in data['videos'] as List<dynamic>) {
+      if (v is! Map) continue;
+      final String title = '${v['title'] ?? ''}'.trim();
+      final String vurl = '${v['url'] ?? ''}'.trim();
+      String poster = '';
+      final dynamic thumb = v['default_thumb'];
+      if (thumb is Map) poster = '${thumb['src'] ?? ''}'.trim();
+      if (title.isEmpty || vurl.isEmpty || !isRealPosterUrl(poster)) {
+        continue;
+      }
+      final int dur = (v['length_sec'] as num?)?.toInt() ??
+          ((v['length_min'] as num?)?.toInt() ?? 0) * 60;
+      out.add(JavItem(
+        code: codeInText(title),
+        site: 'eporner',
+        title: title,
+        poster: poster,
+        url: vurl,
+        siteName: 'Eporner',
+        sources: <JavSource>[JavSource('eporner', vurl, 0)],
+        durationSec: dur,
+        views: (v['views'] as num?)?.toInt() ?? 0,
+      ));
+    }
+    return out;
+  } catch (e) {
+    debugPrint('eporner api search failed: $e');
+    return <JavItem>[];
+  }
+}
+
 Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
     {int page = 1}) async {
   final String code = normalizeCode(query);
@@ -1994,6 +2041,10 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
   // one returns empty (never refetch page 1 as fake page 2).
   if (page > 1 && site.pagePath.isEmpty) {
     return LiveSiteResult(site, <JavItem>[], false, false);
+  }
+  if (site.id == 'eporner') {
+    final List<JavItem> api = await _epornerApiSearch(query, page);
+    if (api.isNotEmpty) return LiveSiteResult(site, api, false, false);
   }
   AdultFetchResult r = await adultGet(site.searchUrl(query, page: page));
   // A search that redirected to the site/language home did not
