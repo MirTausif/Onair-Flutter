@@ -560,6 +560,35 @@ class DiskImage extends ImageProvider<DiskImage> {
     // Fail fast to the next candidate (proxy) instead of queueing
     // a known-dead URL behind 100 visible cards first.
     if (_isDead) throw StateError('dead image: $url');
+    // Catalogue/website poster URL must not probe loopback or the
+    // cloud-metadata host (bridge.dart guard, inlined: bridge
+    // imports this file). Private LAN stays allowed (own IPTV).
+    final Uri? _guardUri = Uri.tryParse(url);
+    final String _guardHost = (_guardUri?.host ?? '').toLowerCase();
+    if (_guardUri == null ||
+        (_guardUri.scheme != 'http' && _guardUri.scheme != 'https') ||
+        _guardHost.isEmpty ||
+        _guardHost == 'localhost' ||
+        _guardHost.endsWith('.localhost') ||
+        _guardHost == 'metadata.google.internal' ||
+        _guardHost == '::1' ||
+        _guardHost == '::' ||
+        RegExp(r'^(0{1,4}:){7}0{0,3}[01]$').hasMatch(_guardHost) ||
+        (_guardHost.contains(':') &&
+            (_guardHost.startsWith('fe8') ||
+                _guardHost.startsWith('fe9') ||
+                _guardHost.startsWith('fea') ||
+                _guardHost.startsWith('feb'))) ||
+        RegExp(r'^(0x[0-9a-f]+|\d+)$').hasMatch(_guardHost) ||
+        _guardHost.startsWith('0x') ||
+        _guardHost.contains('.0x') ||
+        _guardHost.startsWith('127.') ||
+        _guardHost == '127' ||
+        _guardHost.startsWith('0.') ||
+        _guardHost.startsWith('169.254.') ||
+        _guardHost.contains('127.0.0.1')) {
+      throw StateError('blocked image host: $url');
+    }
     if (abandoned != null && abandoned()) throw const _StaleLoad();
     _pruneQueue();
     final int limit = prefetch ? _prefetchBelow : _maxActive;

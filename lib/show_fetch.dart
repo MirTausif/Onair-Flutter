@@ -430,6 +430,15 @@ Future<int> probeStreamUrl(String url,
     };
   }
   if (!url.startsWith('http')) return 1;
+  // An image file is never a stream (Part8 Sxyprn small.jpg):
+  // red without a fetch, so it never paints green/yellow or
+  // queues. Path extension only; a poster name in a signed
+  // mp4 query does not kill the real file.
+  bool imagePath(String u) => RegExp(
+          r'\.(?:jpe?g|png|gif|webp|avif|svg|ico|bmp)$',
+          caseSensitive: false)
+      .hasMatch((Uri.tryParse(u.trim())?.path ?? '').toLowerCase());
+  if (imagePath(url)) return 0;
   // Ad/preview media is real media and probes green, but it is not
   // the full video: red, so it never paints green or wins Play Now.
   // Shorts pass allowPreview (the short IS the clip).
@@ -438,6 +447,21 @@ Future<int> probeStreamUrl(String url,
   if (head == null) return 1; // timeout/transport != dead
   if (head.$1 == 404 || head.$1 == 410) return 0;
   if (head.$1 != 200 && head.$1 != 206) return 1;
+  // Redirect landed on a thumbnail/image (Sxyprn .vid ->
+  // trafficdeposit small.jpg) or the body IS an image whatever
+  // the URL claims: proven not-the-video, red — never yellow
+  // queue fodder for ExoPlayer's container parser.
+  final List<int> hb = head.$3;
+  final bool imageMagic = hb.length > 3 &&
+      ((hb[0] == 0xFF && hb[1] == 0xD8 && hb[2] == 0xFF) || // JPEG
+          (hb[0] == 0x89 && hb[1] == 0x50 && hb[2] == 0x4E) || // PNG
+          (hb[0] == 0x47 && hb[1] == 0x49 && hb[2] == 0x46) || // GIF
+          (hb.length > 11 &&
+              String.fromCharCodes(hb.sublist(0, 4)) == 'RIFF' &&
+              String.fromCharCodes(hb.sublist(8, 12)) == 'WEBP'));
+  if (imagePath(head.$4) || head.$2.startsWith('image/') || imageMagic) {
+    return 0;
+  }
   // Redirect final landed on an ad/preview file: same red.
   if (isAdStreamUrl(head.$4, allowPreview: allowPreview)) return 0;
   final bytes = head.$3;
