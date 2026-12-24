@@ -3211,7 +3211,7 @@ Future<FetchOutcome> _fetchTextDetailedInner(String url,
     }
     if (status >= 200 && status < 400) {
       if (_challengeRe.hasMatch(
-          text.length > 20000 ? text.substring(0, 20000) : text)) {
+          text.length > 65536 ? text.substring(0, 65536) : text)) {
         return FetchOutcome(null, 'challenge', status);
       }
       if (text.isNotEmpty) return FetchOutcome(text, '', status);
@@ -3282,7 +3282,7 @@ Future<FetchOutcome> _fetchTextDetailedInner(String url,
       // A 200 Cloudflare challenge page is not a title page: treating
       // it as one produced empty/garbage servers with no explanation.
       if (_challengeRe.hasMatch(
-          text.length > 20000 ? text.substring(0, 20000) : text)) {
+          text.length > 65536 ? text.substring(0, 65536) : text)) {
         return FetchOutcome(null, 'challenge', status);
       }
       return FetchOutcome(text, '', status);
@@ -3892,8 +3892,8 @@ Future<({String html, String direct})> _fetchEmbedPage(
               body.trimLeft().startsWith('#EXTM3U'))) {
         return (html: '', direct: finalUrl);
       }
-      if (body.isNotEmpty && !_challengeRe.hasMatch(body.length > 20000
-          ? body.substring(0, 20000)
+      if (body.isNotEmpty && !_challengeRe.hasMatch(body.length > 65536
+          ? body.substring(0, 65536)
           : body)) {
         return (html: body, direct: '');
       }
