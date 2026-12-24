@@ -4041,7 +4041,15 @@ List<StreamOption> extractOptions(String html, ShowSource s,
       final path = route.split('?').first.split('#').first;
       if (ownPath.isNotEmpty &&
           !ownPath.startsWith('/search') &&
-          (path == ownPath || path == '$ownPath/')) {
+          (path == ownPath ||
+              path == '$ownPath/' ||
+              // Episode/season sub-routes of this exact page are
+              // this title's own: Deepto slugs them with extra
+              // suffixes (ananta-bhalobasha-l-episode-1,
+              // bokulpur-season-2-eid-special-ep-01), so slug
+              // equality alone rejected every episode manifest
+              // and Deepto series never played (2026-12-24).
+              path.startsWith('$ownPath/'))) {
         return true;
       }
       final slug = path.split('/').where((x) => x.isNotEmpty).isEmpty
@@ -4076,7 +4084,7 @@ List<StreamOption> extractOptions(String html, ShowSource s,
       final window = text.substring(routes[i].end, end);
       final mm = manifestRe.firstMatch(window);
       if (mm == null) continue;
-      final epM = RegExp(r'-episode-(\d+)/?(?:\?[^\"]*)?$')
+      final epM = RegExp(r'-(?:episode|ep)-0*(\d+)/?(?:\?[^\"]*)?$')
           .firstMatch(route);
       if (s.type != 'movie' && epM != null) {
         final n = int.tryParse(epM.group(1)!) ?? -1;
@@ -4832,7 +4840,9 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
         if ((int.tryParse(m.group(3)!) ?? -1) != episode) continue;
         final base = (m.group(2) ?? '')
             .replaceAll(RegExp(r'-(season-\d{1,2}|s\d{1,2})$'), '');
-        if (base.isNotEmpty && (base == ownSlug || base == titleSlug)) {
+        if ((ownPath.isNotEmpty &&
+                (m.group(1) ?? '').startsWith('$ownPath/episode/')) ||
+            (base.isNotEmpty && (base == ownSlug || base == titleSlug))) {
           epRoute = m;
           break;
         }
