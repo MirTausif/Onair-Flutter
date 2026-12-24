@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'net_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -1204,7 +1205,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                     },
                   )
                 else if (widget.poster.isNotEmpty)
-                  Image.network(widget.poster,
+                  CachedImage(widget.poster,
                       fit: BoxFit.cover,
                       cacheWidth: 780,
                       errorBuilder: (_, __, ___) => const SizedBox.expand()),

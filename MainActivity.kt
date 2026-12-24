@@ -445,6 +445,7 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "httpText" -> httpText(call, result)
+                    "hiddenPage" -> hiddenPage(call, result)
                     else -> result.notImplemented()
                 }
             }
@@ -700,6 +701,176 @@ class MainActivity : FlutterActivity() {
             }
             runOnUiThread { reply(out) }
         }.start()
+    }
+
+    // ---- Hidden browser page (old build-91 hiddenPageText) ----------
+    // Hanime / HentaiHaven answer a plain HTTP request with a
+    // Cloudflare check or an empty JS shell. The old app then opened
+    // the page in a hidden WebView and read the rendered HTML; the
+    // Flutter port lost that fallback, so the Hentai list stayed
+    // blank. Max 3 pages at once, queue of 20, never shown.
+    private class HpJob(
+        val url: String,
+        val waitFor: String,
+        val limitMs: Long,
+        val cb: (String?) -> Unit
+    )
+
+    private val hpQueue = java.util.ArrayDeque<HpJob>()
+    private var hpActive = 0
+    private val hpUi = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private fun hiddenPage(call: io.flutter.plugin.common.MethodCall,
+                           result: MethodChannel.Result) {
+        val url = (call.argument<String>("url") ?: "").trim().take(8192)
+        if (!url.startsWith("http://", true) &&
+            !url.startsWith("https://", true)) {
+            result.success(null); return
+        }
+        val waitFor = (call.argument<String>("waitFor") ?: "").take(200)
+        val limitMs = ((call.argument<Number>("timeoutSec")?.toInt() ?: 18)
+            .coerceIn(5, 40)) * 1000L
+        var replied = false
+        val cb: (String?) -> Unit = { t ->
+            if (!replied) {
+                replied = true
+                try { result.success(t) } catch (e: Exception) { }
+            }
+        }
+        runOnUiThread {
+            if (hpQueue.size >= 20) {
+                cb(null)
+            } else {
+                hpQueue.add(HpJob(url, waitFor, limitMs, cb))
+                hpPump()
+            }
+        }
+    }
+
+    private fun hpPump() {
+        while (hpActive < 3) {
+            val job = hpQueue.poll() ?: return
+            hpActive++
+            hpRun(job) { t ->
+                hpActive--
+                try { job.cb(t) } catch (e: Exception) { }
+                hpPump()
+            }
+        }
+    }
+
+    @android.annotation.SuppressLint("SetJavaScriptEnabled")
+    private fun hpRun(job: HpJob, fin: (String?) -> Unit) {
+        var w: android.webkit.WebView? = null
+        var done = false
+        val born = System.currentTimeMillis()
+        var lastLen = -1
+        var stable = 0
+        var lastHtml: String? = null
+        fun end(t: String?) {
+            if (done) return
+            done = true
+            try { (w?.parent as? android.view.ViewGroup)?.removeView(w) } catch (e: Exception) { }
+            try { w?.stopLoading(); w?.destroy() } catch (e: Exception) { }
+            w = null
+            fin(t)
+        }
+        try {
+            val v = android.webkit.WebView(this)
+            w = v
+            // A page that is not on a window counts as hidden for
+            // Cloudflare and its check never finishes: it is put on the
+            // window, far outside the visible area.
+            try {
+                v.translationX = -6000f
+                v.isClickable = false
+                v.isFocusable = false
+                (window.decorView as android.view.ViewGroup)
+                    .addView(v, FrameLayout.LayoutParams(1080, 1920))
+            } catch (e: Exception) {
+                try { v.layout(0, 0, 1080, 1920) } catch (e2: Exception) { }
+            }
+            val ua = try {
+                android.webkit.WebSettings.getDefaultUserAgent(this)
+            } catch (e: Exception) { "" }.ifBlank {
+                "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+            }
+            v.settings.javaScriptEnabled = true
+            v.settings.domStorageEnabled = true
+            v.settings.userAgentString = ua
+            v.settings.blockNetworkImage = true
+            v.settings.mediaPlaybackRequiresUserGesture = true
+            v.settings.javaScriptCanOpenWindowsAutomatically = false
+            v.settings.setSupportMultipleWindows(false)
+            v.settings.allowFileAccess = false
+            v.settings.allowContentAccess = false
+            try {
+                android.webkit.CookieManager.getInstance()
+                    .setAcceptThirdPartyCookies(v, true)
+            } catch (e: Exception) { }
+            v.webViewClient = object : android.webkit.WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: android.webkit.WebView,
+                    request: android.webkit.WebResourceRequest
+                ): Boolean {
+                    val sc = request.url.scheme ?: ""
+                    return !(sc == "http" || sc == "https")
+                }
+            }
+            val chalTitle = Regex("(?i)^(just a moment|attention required|" +
+                "checking your browser|verify you are human|security check|" +
+                "are you human)")
+            val chalBody = Regex("(?i)cf-challenge-running|id=\"challenge-form\"")
+            val probe = "(function(){try{var t=document.title||'';" +
+                "var r=document.readyState;" +
+                "if(r!=='complete'||/^(just a moment|attention required|" +
+                "checking your browser|verify you are human|security check|" +
+                "are you human)/i.test(t.trim())){" +
+                "return JSON.stringify({r:r,t:t,n:0,h:''})}" +
+                "var h=document.documentElement?" +
+                "document.documentElement.outerHTML:'';" +
+                "return JSON.stringify({r:r,t:t,n:h.length,h:h})}" +
+                "catch(e){return ''}})()"
+            fun poll() {
+                if (done) return
+                if (System.currentTimeMillis() - born > job.limitMs) {
+                    end(lastHtml); return
+                }
+                try {
+                    v.evaluateJavascript(probe) { raw ->
+                        try {
+                            val str = org.json.JSONTokener(raw ?: "null")
+                                .nextValue() as? String
+                            val o = if (str.isNullOrEmpty()) null
+                                else org.json.JSONObject(str)
+                            if (o != null) {
+                                val title = o.optString("t")
+                                val html = o.optString("h")
+                                val chal = chalTitle.containsMatchIn(title.trim()) ||
+                                    chalBody.containsMatchIn(html.take(20000))
+                                val n = o.optInt("n")
+                                if (!chal && o.optString("r") == "complete" &&
+                                    n > 3000) {
+                                    lastHtml = html
+                                    if (n == lastLen) stable++
+                                    else { stable = 0; lastLen = n }
+                                    val ready = job.waitFor.isEmpty() ||
+                                        html.contains(job.waitFor)
+                                    if (ready && stable >= 1) {
+                                        end(html)
+                                        return@evaluateJavascript
+                                    }
+                                }
+                            }
+                        } catch (e: Exception) { }
+                        hpUi.postDelayed({ poll() }, 700L)
+                    }
+                } catch (e: Exception) { end(null) }
+            }
+            v.loadUrl(job.url)
+            hpUi.postDelayed({ poll() }, 1200L)
+        } catch (e: Exception) { end(null) }
     }
 
     private fun netType(): String {

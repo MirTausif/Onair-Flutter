@@ -1,0 +1,165 @@
+import 'dart:async';
+import 'dart:convert' show utf8;
+import 'dart:io';
+import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
+
+/// Image.network with a disk cache: a poster is downloaded once, then
+/// read from storage (also after an app restart).
+class CachedImage extends Image {
+  CachedImage(
+    String url, {
+    super.key,
+    Map<String, String>? headers,
+    int? cacheWidth,
+    int? cacheHeight,
+    super.width,
+    super.height,
+    super.fit,
+    super.alignment,
+    super.color,
+    super.colorBlendMode,
+    super.filterQuality,
+    super.gaplessPlayback,
+    super.frameBuilder,
+    super.loadingBuilder,
+    super.errorBuilder,
+  }) : super(
+            image: ResizeImage.resizeIfNeeded(
+                cacheWidth, cacheHeight, DiskImage(url, headers: headers)));
+}
+
+@immutable
+class DiskImage extends ImageProvider<DiskImage> {
+  const DiskImage(this.url, {this.headers});
+  final String url;
+  final Map<String, String>? headers;
+
+  static const _maxAge = Duration(days: 7);
+  static const _maxBytes = 200 << 20;
+  static final HttpClient _client = HttpClient();
+  // Dead links (403/404/410) fail at once for this session, so the
+  // fallback poster shows without another network round trip.
+  static final Set<String> _dead = <String>{};
+  static final Future<Directory> _dir = _openDir();
+
+  static Future<Directory> _openDir() async {
+    final dir = Directory('${Directory.systemTemp.path}/onair_img');
+    await dir.create(recursive: true);
+    Timer(const Duration(seconds: 20), () => _trim(dir));
+    return dir;
+  }
+
+  static Future<void> _trim(Directory dir) async {
+    try {
+      final files = <(File, FileStat)>[];
+      var total = 0;
+      await for (final f in dir.list()) {
+        if (f is! File) continue;
+        final s = await f.stat();
+        files.add((f, s));
+        total += s.size;
+      }
+      files.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
+      for (final (f, s) in files) {
+        if (total <= _maxBytes) break;
+        await f.delete();
+        total -= s.size;
+      }
+    } catch (_) {}
+  }
+
+  static String _name(String url) {
+    var a = 0xcbf29ce484222325, b = 0x84222325cbf29ce4;
+    for (final c in utf8.encode(url)) {
+      a = (a ^ c) * 0x100000001b3;
+      b = (b * 0x100000001b3) ^ c;
+    }
+    return '${a.toRadixString(36)}_${b.toRadixString(36)}_${url.length}';
+  }
+
+  @override
+  Future<DiskImage> obtainKey(ImageConfiguration configuration) =>
+      SynchronousFuture<DiskImage>(this);
+
+  @override
+  ImageStreamCompleter loadImage(DiskImage key, ImageDecoderCallback decode) {
+    final chunks = StreamController<ImageChunkEvent>();
+    return MultiFrameImageStreamCompleter(
+      codec: _load(key, decode, chunks),
+      chunkEvents: chunks.stream,
+      scale: 1,
+    );
+  }
+
+  Future<ui.Codec> _load(DiskImage key, ImageDecoderCallback decode,
+      StreamController<ImageChunkEvent> chunks) async {
+    try {
+      File? file;
+      try {
+        file = File('${(await _dir).path}/${_name(url)}');
+        final stat = await file.stat();
+        if (stat.type == FileSystemEntityType.file &&
+            DateTime.now().difference(stat.modified) < _maxAge) {
+          return await decode(
+              await ui.ImmutableBuffer.fromUint8List(await file.readAsBytes()));
+        }
+      } catch (_) {
+        // Unreadable or broken cache file: download again.
+      }
+      final bytes = await _download(chunks);
+      final codec =
+          await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
+      // Saved only after a good decode; not awaited, so it shows sooner.
+      if (file != null) unawaited(_save(file, bytes));
+      return codec;
+    } catch (_) {
+      scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));
+      rethrow;
+    } finally {
+      unawaited(chunks.close());
+    }
+  }
+
+  Future<Uint8List> _download(
+      StreamController<ImageChunkEvent> chunks) async {
+    if (_dead.contains(url)) throw StateError('dead image: $url');
+    const limit = Duration(seconds: 12);
+    final request = await _client.getUrl(Uri.base.resolve(url)).timeout(limit);
+    headers?.forEach((k, v) => request.headers.set(k, v));
+    final response = await request.close().timeout(limit);
+    final code = response.statusCode;
+    if (code != HttpStatus.ok) {
+      if (code == 403 || code == 404 || code == 410) _dead.add(url);
+      unawaited(response.drain<void>().catchError((_) {}));
+      throw NetworkImageLoadException(statusCode: code, uri: Uri.parse(url));
+    }
+    final data = BytesBuilder(copy: false);
+    final total = response.contentLength < 0 ? null : response.contentLength;
+    await for (final part in response.timeout(limit)) {
+      data.add(part);
+      chunks.add(ImageChunkEvent(
+          cumulativeBytesLoaded: data.length, expectedTotalBytes: total));
+    }
+    if (data.isEmpty) throw StateError('empty image: $url');
+    return data.takeBytes();
+  }
+
+  static Future<void> _save(File file, Uint8List bytes) async {
+    try {
+      final tmp = File('${file.path}.${identityHashCode(bytes)}.tmp');
+      await tmp.writeAsBytes(bytes);
+      await tmp.rename(file.path);
+    } catch (_) {}
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is DiskImage &&
+      other.url == url &&
+      mapEquals(other.headers, headers);
+
+  @override
+  int get hashCode => Object.hash(url, headers?.length);
+}

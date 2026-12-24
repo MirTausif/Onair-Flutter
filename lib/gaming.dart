@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'net_image.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data' show BytesBuilder;
@@ -543,7 +544,7 @@ class _GamingState extends State<GamingScreen> {
 
   Widget _picture(String url, IconData fallback, {int cacheWidth = 500}) =>
       url.startsWith('https://')
-          ? Image.network(url,
+          ? CachedImage(url,
               fit: BoxFit.cover,
               cacheWidth: cacheWidth,
               errorBuilder: (_, __, ___) => Icon(fallback))

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'net_image.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -254,7 +255,7 @@ class ChannelLogo extends StatelessWidget {
       child: SizedBox(
         width: size,
         height: size,
-        child: Image.network(
+        child: CachedImage(
           url,
           fit: BoxFit.contain,
           // Decode near display size: full-size logos in a long
@@ -613,7 +614,7 @@ class _ChannelState extends State<ChannelPage> {
 
   Widget _image(String url, {double? height, int cacheWidth = 720}) =>
       url.startsWith('http')
-          ? Image.network(url,
+          ? CachedImage(url,
               height: height,
               width: double.infinity,
               fit: BoxFit.cover,
@@ -709,7 +710,7 @@ class _ChannelState extends State<ChannelPage> {
               width: 128,
               height: 72,
               child: !saver && thumb.startsWith('http')
-                  ? Image.network(thumb,
+                  ? CachedImage(thumb,
                       fit: BoxFit.cover,
                       cacheWidth: 360,
                       gaplessPlayback: true,

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'net_image.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -172,7 +173,7 @@ class _DramaPosterState extends State<_DramaPoster> {
     );
     Widget thumb({BoxFit fit = BoxFit.cover}) => item.thumb.isEmpty
         ? box
-        : Image.network(item.thumb,
+        : CachedImage(item.thumb,
             fit: fit,
             cacheWidth: widget.cacheWidth,
             errorBuilder: (_, __, ___) => box);
@@ -186,7 +187,7 @@ class _DramaPosterState extends State<_DramaPoster> {
     }
     return Stack(fit: StackFit.expand, children: [
       thumb(),
-      Image.network(item.poster,
+      CachedImage(item.poster,
           fit: BoxFit.cover,
           alignment: widget.alignment,
           cacheWidth: widget.cacheWidth, errorBuilder: (_, __, ___) {
@@ -1442,7 +1443,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
         if (item.thumb.isNotEmpty)
           Transform.scale(
             scale: 1.2,
-            child: Image.network(item.thumb,
+            child: CachedImage(item.thumb,
                 fit: BoxFit.cover,
                 cacheWidth: 400,
                 errorBuilder: (_, __, ___) => const SizedBox.expand()),

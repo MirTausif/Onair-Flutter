@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'net_image.dart';
 import 'package:flutter/material.dart';
 import 'bridge.dart';
 import 'show.dart' show getJson;
@@ -415,7 +416,7 @@ class _SportsScreenState extends State<SportsScreen> {
         final logo = _s(c['l']).isEmpty ? _s(c['logo']) : _s(c['l']);
         return ListTile(
           leading: logo.startsWith('http')
-              ? Image.network(logo,
+              ? CachedImage(logo,
                   width: 44,
                   height: 44,
                   cacheWidth: 140,

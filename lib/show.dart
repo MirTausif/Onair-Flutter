@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'net_image.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data' show Uint8List;
@@ -511,7 +512,7 @@ class _PosterWithFallbackState extends State<_PosterWithFallback> {
           child: const Icon(Icons.movie_outlined, size: 36),
         );
     if (_index >= candidates.length) return box();
-    return Image.network(_sizedPoster(candidates[_index], widget.cacheWidth),
+    return CachedImage(_sizedPoster(candidates[_index], widget.cacheWidth),
         width: widget.width,
         height: widget.height,
         cacheWidth: widget.cacheWidth,
@@ -567,6 +568,9 @@ class _FadeMarqueeState extends State<_FadeMarquee>
   late final AnimationController _anim;
   Duration _last = Duration.zero;
   bool _held = false;
+  bool _covered = false;
+  bool _onscreen = true;
+  int _frame = 0;
   DateTime _holdUntil = DateTime.fromMillisecondsSinceEpoch(0);
   bool _seeded = false;
 
@@ -582,14 +586,24 @@ class _FadeMarqueeState extends State<_FadeMarquee>
 
   void _tick() {
     if (!_ctl.hasClients || widget.itemCount == 0) return;
-    final box = context.findRenderObject();
-    if (box is RenderBox && box.hasSize) {
-      final dy = box.localToGlobal(Offset.zero).dy;
-      final screenH = MediaQuery.sizeOf(context).height;
-      if (dy > screenH || dy + box.size.height < 0) {
-        _last = _anim.lastElapsedDuration ?? _last;
-        return;
+    // Covered by another page: stand still (it kept scrolling and
+    // repainting under every opened page).
+    if (_covered) {
+      _last = _anim.lastElapsedDuration ?? _last;
+      return;
+    }
+    // Geometry check every 12th frame, not every frame.
+    if (++_frame % 12 == 1) {
+      final box = context.findRenderObject();
+      if (box is RenderBox && box.hasSize) {
+        final dy = box.localToGlobal(Offset.zero).dy;
+        final screenH = MediaQuery.sizeOf(context).height;
+        _onscreen = !(dy > screenH || dy + box.size.height < 0);
       }
+    }
+    if (!_onscreen) {
+      _last = _anim.lastElapsedDuration ?? _last;
+      return;
     }
     final Duration now = _anim.lastElapsedDuration ?? Duration.zero;
     final double dt =
@@ -619,12 +633,13 @@ class _FadeMarqueeState extends State<_FadeMarquee>
 
   @override
   Widget build(BuildContext context) {
+    _covered = !(ModalRoute.of(context)?.isCurrent ?? true);
     if (widget.itemCount == 0) return const SizedBox(height: _height);
     final width = MediaQuery.sizeOf(context).width;
     // Fixed height + tight width: a bare OverflowBox collapsed to 0
     // height inside the page Column, so both rows drew on top of
     // each other and the page below went blank.
-    return SizedBox(
+    return RepaintBoundary(child: SizedBox(
       height: _height,
       child: OverflowBox(
         minWidth: width,
@@ -677,7 +692,7 @@ class _FadeMarqueeState extends State<_FadeMarquee>
         ),
       ),
       ),
-    );
+    ));
   }
 }
 
@@ -1137,11 +1152,12 @@ class _ShowScreenState extends State<ShowScreen> {
     );
   }
 
-  Widget _posterRow(List<ShowItem> items) {
+  Widget _posterRow(List<ShowItem> items, [String? storeKey]) {
     if (items.isEmpty) return Text(tr('Nothing found'));
     return SizedBox(
       height: _rowHeight(context),
       child: ListView.separated(
+        key: storeKey == null ? null : PageStorageKey<String>(storeKey),
         scrollDirection: Axis.horizontal,
         cacheExtent: 200,
         itemCount: items.length,
@@ -1172,7 +1188,7 @@ class _ShowScreenState extends State<ShowScreen> {
     final width = MediaQuery.sizeOf(context).width;
     // Old .nf-hero aspect-ratio 16/10, radius 24; cap on wide screens.
     final height = width > 600 ? 220.0 : (width - 28) * 10 / 16;
-    return ValueListenableBuilder<int>(
+    return RepaintBoundary(child: ValueListenableBuilder<int>(
       valueListenable: _heroTick,
       builder: (_, __, ___) => ClipRRect(
       borderRadius: BorderRadius.circular(24),
@@ -1306,7 +1322,7 @@ class _ShowScreenState extends State<ShowScreen> {
         ]),
       ),
       ),
-    );
+    ));
   }
 
   Future<void> _openPlatform(String name) async {
@@ -1585,6 +1601,7 @@ class _ShowScreenState extends State<ShowScreen> {
     // shrinkWrap inside a ListView, building all 60 poster cards
     // (and decoding 60 posters) on every keystroke.
     return CustomScrollView(
+      cacheExtent: 600,
       slivers: [
         SliverPadding(
           padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, 0),
@@ -1811,9 +1828,9 @@ class _ShowScreenState extends State<ShowScreen> {
                 ),
               ),
             ),
-        ] else
+        ] else ...[
           SliverPadding(
-            padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 0),
             sliver: SliverList.list(children: [
           const SizedBox(height: 12),
           _hero(),
@@ -1967,47 +1984,64 @@ class _ShowScreenState extends State<ShowScreen> {
                 ),
             ]),
           ),
+            ]),
+          ),
           if (chip == 'Drama Rush')
-            const DramaRushSection()
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
+              sliver: const SliverToBoxAdapter(child: DramaRushSection()),
+            )
           else
             // Gate listener: Hentai tile (Anime end) and the
             // include_adult row keys follow 'I am above 18'
             // live, hidden completely while OFF/PIN-locked.
-            ValueListenableBuilder<int>(
-              valueListenable: AdultGate.unlockTick,
-              builder: (_, __, ___) => ValueListenableBuilder<bool>(
-                valueListenable: AdultGate.enabled,
-                builder: (_, __, ___) {
-                  // Rows for a fresh gate state load on demand.
-                  WidgetsBinding.instance
-                      .addPostFrameCallback((_) => _loadRows(chip));
-                  final rows = _oldRows[chip] ?? const <_ShowRow>[];
-                  final anyLoaded = rows.any((r) =>
-                      (_rowItems[_rowKey(chip, r)] ?? const []).isNotEmpty);
-                  final allLoaded = rows.every(
-                      (r) => _rowItems.containsKey(_rowKey(chip, r)));
-                  return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        for (final row in rows)
-                          if (_rowItems[_rowKey(chip, row)] == null) ...[
+            // Rows are a lazy sliver list: the old single Column
+            // built every poster row of the chip at once (slow
+            // chip switch, janky scroll on long pages).
+            ListenableBuilder(
+              listenable: Listenable.merge(<Listenable>[
+                AdultGate.unlockTick,
+                AdultGate.enabled,
+              ]),
+              builder: (_, __) {
+                // Rows for a fresh gate state load on demand.
+                WidgetsBinding.instance
+                    .addPostFrameCallback((_) => _loadRows(chip));
+                final rows = _oldRows[chip] ?? const <_ShowRow>[];
+                final anyLoaded = rows.any((r) =>
+                    (_rowItems[_rowKey(chip, r)] ?? const []).isNotEmpty);
+                final allLoaded = rows.every(
+                    (r) => _rowItems.containsKey(_rowKey(chip, r)));
+                final List<Widget> parts = <Widget>[
+                  for (final row in rows)
+                    if (_rowItems[_rowKey(chip, row)] == null)
+                      Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
                             _heading(row.name),
                             _rowSkeleton(),
-                          ] else if (_rowItems[_rowKey(chip, row)]!
-                              .isNotEmpty) ...[
+                          ])
+                    else if (_rowItems[_rowKey(chip, row)]!.isNotEmpty)
+                      Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
                             _heading(row.name,
                                 onTap: () => _openRowPage(row.name,
                                     _rowItems[_rowKey(chip, row)]!)),
-                            _posterRow(_rowItems[_rowKey(chip, row)]!),
-                          ],
-                        if (allLoaded && !anyLoaded)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 24),
-                            child: Text(tr('Nothing found')),
-                          ),
-                        // Old Anime end: Hentai tile, 18+ only,
-                        // after every anime row (nf-hentai).
-                        if (chip == 'Anime' && AdultGate.open) ...[
+                            _posterRow(_rowItems[_rowKey(chip, row)]!,
+                                'showrow:$chip:${row.name}'),
+                          ]),
+                  if (allLoaded && !anyLoaded)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 24),
+                      child: Text(tr('Nothing found')),
+                    ),
+                  // Old Anime end: Hentai tile, 18+ only,
+                  // after every anime row (nf-hentai).
+                  if (chip == 'Anime' && AdultGate.open)
+                    Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
                           const SizedBox(height: 22),
                           Glass(
                             onTap: () => pushOnce(
@@ -2039,13 +2073,18 @@ class _ShowScreenState extends State<ShowScreen> {
                               const Icon(Icons.chevron_right),
                             ]),
                           ),
-                        ],
-                      ]);
-                },
-              ),
+                        ]),
+                ];
+                return SliverPadding(
+                  padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
+                  sliver: SliverList.builder(
+                    itemCount: parts.length,
+                    itemBuilder: (_, i) => parts[i],
+                  ),
+                );
+              },
             ),
-            ]),
-          ),
+        ],
       ],
     );
   }
@@ -3836,7 +3875,7 @@ class _ShowDetailState extends State<ShowDetail> {
     if (host.isEmpty) return letter();
     return ClipRRect(
       borderRadius: BorderRadius.circular(10),
-      child: Image.network(
+      child: CachedImage(
         'https://www.google.com/s2/favicons?sz=64&domain=$host',
         width: 38,
         height: 38,
@@ -4042,7 +4081,7 @@ class _ShowDetailState extends State<ShowDetail> {
                             child: Column(children: [
                               ClipOval(
                                 child: photo is String && photo.isNotEmpty
-                                    ? Image.network(
+                                    ? CachedImage(
                                         'https://image.tmdb.org/t/p/w185$photo',
                                         width: 68,
                                         height: 68,

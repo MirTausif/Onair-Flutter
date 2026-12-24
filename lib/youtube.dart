@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'net_image.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -1425,7 +1426,7 @@ class _YouTubeState extends State<YouTubeScreen> {
 
   Widget _picture(String url, int cacheWidth, IconData fallback) =>
       url.startsWith('http')
-          ? Image.network(url,
+          ? CachedImage(url,
               fit: BoxFit.cover,
               cacheWidth: cacheWidth,
               errorBuilder: (_, __, ___) => Center(child: Icon(fallback)))
@@ -1436,7 +1437,7 @@ class _YouTubeState extends State<YouTubeScreen> {
     return CircleAvatar(
       radius: radius,
       backgroundImage: url.startsWith('http')
-          ? ResizeImage(NetworkImage(url), width: (radius * 4).round())
+          ? ResizeImage(DiskImage(url), width: (radius * 4).round())
           : null,
       onBackgroundImageError: url.startsWith('http') ? (_, __) {} : null,
       child: url.startsWith('http')
@@ -2049,7 +2050,7 @@ class _VideoPageState extends State<_VideoPage> {
                 aspectRatio: widget.shorts ? 9 / 16 : 16 / 9,
                 child: Stack(fit: StackFit.expand, children: [
                   if (_thumb(v, big: true).startsWith('http'))
-                    Image.network(_thumb(v, big: true),
+                    CachedImage(_thumb(v, big: true),
                         fit: BoxFit.cover,
                         cacheWidth: 800,
                         errorBuilder: (_, __, ___) =>
@@ -2118,7 +2119,7 @@ class _VideoPageState extends State<_VideoPage> {
             contentPadding: EdgeInsets.zero,
             leading: CircleAvatar(
               backgroundImage: _avatar(v).startsWith('http')
-                  ? ResizeImage(NetworkImage(_avatar(v)), width: 96)
+                  ? ResizeImage(DiskImage(_avatar(v)), width: 96)
                   : null,
               onBackgroundImageError:
                   _avatar(v).startsWith('http') ? (_, __) {} : null,
@@ -2185,7 +2186,7 @@ class _VideoPageState extends State<_VideoPage> {
                   width: 120,
                   height: 68,
                   child: _thumb(r).startsWith('http')
-                      ? Image.network(_thumb(r),
+                      ? CachedImage(_thumb(r),
                           fit: BoxFit.cover,
                           cacheWidth: 320,
                           errorBuilder: (_, __, ___) =>
@@ -2223,7 +2224,7 @@ class _VideoPageState extends State<_VideoPage> {
             leading: CircleAvatar(
               radius: 16,
               backgroundImage: _avatar(c).startsWith('http')
-                  ? ResizeImage(NetworkImage(_avatar(c)), width: 96)
+                  ? ResizeImage(DiskImage(_avatar(c)), width: 96)
                   : null,
               onBackgroundImageError:
                   _avatar(c).startsWith('http') ? (_, __) {} : null,

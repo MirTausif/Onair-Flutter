@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'net_image.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -903,7 +904,7 @@ class _CommunityState extends State<CommunityScreen> {
         builder: (d) => GestureDetector(
           onTap: () => Navigator.pop(d),
           child: InteractiveViewer(
-              child: Image.network(url,
+              child: CachedImage(url,
                   cacheWidth: 1080,
                   errorBuilder: (_, __, ___) => Center(
                       child: Text(tr('Could not load image'),
@@ -1336,7 +1337,7 @@ class _CommunityState extends State<CommunityScreen> {
                                 },
                                 child: ClipRRect(
                                   borderRadius: BorderRadius.circular(14),
-                                  child: Image.network(items![i].preview,
+                                  child: CachedImage(items![i].preview,
                                       fit: BoxFit.cover,
                                       cacheWidth: 360,
                                       errorBuilder: (_, __, ___) =>
@@ -1397,7 +1398,7 @@ class _CommunityState extends State<CommunityScreen> {
       onLongPress: () => _messageMenu(m),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(14),
-        child: Image.network(url,
+        child: CachedImage(url,
             width: w,
             // Decode near display size, not full resolution: scroll stays smooth.
             cacheWidth: (w * MediaQuery.devicePixelRatioOf(context))

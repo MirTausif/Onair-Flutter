@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'net_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'bridge.dart';
@@ -930,7 +931,7 @@ class _ShowsState extends State<ShowsScreen> {
       height: height,
       child: posterUrl.isEmpty
           ? letter
-          : Image.network(posterUrl,
+          : CachedImage(posterUrl,
               cacheWidth: 154,
               fit: BoxFit.cover,
               errorBuilder: (_, __, ___) => letter),
@@ -1202,7 +1203,7 @@ class _ShowsState extends State<ShowsScreen> {
               height: 70,
               child: poster.isEmpty
                   ? _poster(m, 48, 70)
-                  : Image.network(poster,
+                  : CachedImage(poster,
                       fit: BoxFit.cover,
                       cacheWidth: 154,
                       gaplessPlayback: true,

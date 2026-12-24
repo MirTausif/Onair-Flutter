@@ -8,6 +8,10 @@ import 'i18n.dart' show tr;
 /// Dart side of the Kotlin bridge (MainActivity.kt).
 const _ch = MethodChannel('onair');
 
+/// Sound state of the inline Shorts reel (true = muted). Shared so the
+/// reel's right-rail Mute/Unmute button and tap-on-video stay in sync.
+final ValueNotifier<bool> reelMuted = ValueNotifier<bool>(true);
+
 final favorites = ValueNotifier<Set<String>>({});
 
 /// Account state. Lives in bridge.dart (playlists.dart re-exports
@@ -612,6 +616,25 @@ Future<Map<dynamic, dynamic>?> nativeHttpText(String url,
     }).timeout(Duration(seconds: timeoutSec + 10));
     if (r == null || r['status'] is! num) return null;
     return r;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Hidden browser page (old hiddenPageText): the rendered HTML of a
+/// page that a plain HTTP request cannot read (Cloudflare check or a
+/// JS-built list). [waitFor] = text that must be in the HTML before it
+/// is returned (the list cards). null = no page.
+Future<String?> nativeHiddenPage(String url,
+    {String waitFor = '', int timeoutSec = 18}) async {
+  if (url.length > 8192 || !_isWebUrl(url)) return null;
+  try {
+    final String? r = await _ch.invokeMethod<String>('hiddenPage', {
+      'url': url,
+      'waitFor': waitFor,
+      'timeoutSec': timeoutSec,
+    }).timeout(Duration(seconds: timeoutSec + 15));
+    return (r == null || r.isEmpty) ? null : r;
   } catch (_) {
     return null;
   }
@@ -1272,7 +1295,6 @@ class _InlineReelVideoState extends State<InlineReelVideo>
     with WidgetsBindingObserver {
   MethodChannel? _viewCh;
   Timer? _poll;
-  bool _muted = true;
   bool _playing = false;
   bool _failed = false;
   bool _dragging = false;
@@ -1285,6 +1307,11 @@ class _InlineReelVideoState extends State<InlineReelVideo>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _poll = Timer.periodic(const Duration(milliseconds: 500), (_) => _tick());
+    reelMuted.addListener(_onMuteChanged);
+  }
+
+  void _onMuteChanged() {
+    _send('setMuted', {'muted': reelMuted.value});
   }
 
   Future<void> _send(String method, [Map<String, dynamic>? args]) async {
@@ -1384,6 +1411,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
 
   @override
   void dispose() {
+    reelMuted.removeListener(_onMuteChanged);
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
     _viewCh = null; // native side releases in PlatformView.dispose()
@@ -1434,12 +1462,13 @@ class _InlineReelVideoState extends State<InlineReelVideo>
           creationParams: <String, dynamic>{
             'url': widget.url,
             'referer': _cleanReferer(widget.referer),
-            'muted': true,
+            'muted': reelMuted.value,
             'loop': true,
           },
           creationParamsCodec: const StandardMessageCodec(),
           onPlatformViewCreated: (int id) {
             _viewCh = MethodChannel('onair/inline_$id');
+            _send('setMuted', {'muted': reelMuted.value});
             _tick();
           },
         ),
@@ -1448,18 +1477,9 @@ class _InlineReelVideoState extends State<InlineReelVideo>
         Positioned.fill(
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: () {
-              setState(() => _muted = !_muted);
-              _send('setMuted', {'muted': _muted});
-            },
+            onTap: () => reelMuted.value = !reelMuted.value,
             child: const SizedBox.expand(),
           ),
-        ),
-        Positioned(
-          right: 12,
-          top: 44,
-          child: Icon(_muted ? Icons.volume_off : Icons.volume_up,
-              color: Colors.white, size: 26),
         ),
         if (!_playing)
           const Center(
@@ -1474,7 +1494,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
           Positioned(
             left: 10,
             right: 10,
-            bottom: 0,
+            bottom: MediaQuery.of(context).padding.bottom,
             child: Row(
               children: <Widget>[
                 Text(_fmt(_posMs),
@@ -1483,7 +1503,10 @@ class _InlineReelVideoState extends State<InlineReelVideo>
                 Expanded(
                   child: SliderTheme(
                     data: SliderTheme.of(context).copyWith(
-                      trackHeight: 2.5,
+                      trackHeight: 3,
+                      activeTrackColor: const Color(0xFFE50914),
+                      inactiveTrackColor: Colors.white30,
+                      thumbColor: const Color(0xFFE50914),
                       thumbShape:
                           const RoundSliderThumbShape(enabledThumbRadius: 6),
                       overlayShape:

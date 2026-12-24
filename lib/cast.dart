@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'net_image.dart';
 import 'dart:convert';
 
 import 'i18n.dart';
@@ -543,7 +544,7 @@ class _CastScreenState extends State<CastScreen> {
                               child: ClipOval(
                                 child: photo is String &&
                                         photo.isNotEmpty
-                                    ? Image.network(
+                                    ? CachedImage(
                                         'https://image.tmdb.org/t/p/w185$photo',
                                         fit: BoxFit.cover,
                                         errorBuilder:
@@ -879,13 +880,13 @@ class _PersonPageState extends State<_PersonPage> {
           ClipRRect(
             borderRadius: BorderRadius.circular(14),
             child: poster.isNotEmpty
-                ? Image.network(poster,
+                ? CachedImage(poster,
                     width: width,
                     height: width * 1.5,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) => tmdbPoster.isNotEmpty &&
                             poster != tmdbPoster
-                        ? Image.network(tmdbPoster,
+                        ? CachedImage(tmdbPoster,
                             width: width,
                             height: width * 1.5,
                             fit: BoxFit.cover,
@@ -965,7 +966,7 @@ class _PersonPageState extends State<_PersonPage> {
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(12),
                       child: '${r['poster_path'] ?? ''}'.isNotEmpty
-                          ? Image.network(
+                          ? CachedImage(
                               'https://image.tmdb.org/t/p/w342${r['poster_path']}',
                               width: double.infinity,
                               fit: BoxFit.cover,
@@ -1200,7 +1201,7 @@ class _PersonPageState extends State<_PersonPage> {
                         radius: 48,
                         backgroundImage:
                             photo is String && photo.isNotEmpty
-                                ? NetworkImage(
+                                ? DiskImage(
                                     'https://image.tmdb.org/t/p/w185$photo')
                                 : null,
                         child: photo is String && photo.isNotEmpty
@@ -1332,7 +1333,7 @@ class _PersonPageState extends State<_PersonPage> {
                               const SizedBox(width: 10),
                           itemBuilder: (_, i) => ClipRRect(
                             borderRadius: BorderRadius.circular(12),
-                            child: Image.network(
+                            child: CachedImage(
                                 'https://image.tmdb.org/t/p/w342${_photos[i]}',
                                 height: 170,
                                 fit: BoxFit.cover,
@@ -1654,7 +1655,7 @@ class _TmdbTitlePageState extends State<_TmdbTitlePage> {
                         if (backdrop.isNotEmpty)
                           ClipRRect(
                             borderRadius: BorderRadius.circular(16),
-                            child: Image.network(
+                            child: CachedImage(
                                 'https://image.tmdb.org/t/p/w780$backdrop',
                                 fit: BoxFit.cover,
                                 errorBuilder: (_, __, ___) =>
@@ -1667,7 +1668,7 @@ class _TmdbTitlePageState extends State<_TmdbTitlePage> {
                               if (poster.isNotEmpty)
                                 ClipRRect(
                                   borderRadius: BorderRadius.circular(12),
-                                  child: Image.network(
+                                  child: CachedImage(
                                       'https://image.tmdb.org/t/p/w342$poster',
                                       width: 96,
                                       height: 144,
@@ -1767,7 +1768,7 @@ class _TmdbTitlePageState extends State<_TmdbTitlePage> {
                                       CircleAvatar(
                                         radius: 34,
                                         backgroundImage: ph.isNotEmpty
-                                            ? NetworkImage(
+                                            ? DiskImage(
                                                 'https://image.tmdb.org/t/p/w185$ph')
                                             : null,
                                         child: ph.isNotEmpty

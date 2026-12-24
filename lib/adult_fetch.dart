@@ -24,7 +24,8 @@ import 'dart:typed_data' show BytesBuilder, Uint8List;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 
-import 'bridge.dart' show isAdStreamUrl, isHardAdStreamUrl, nativeHttpText;
+import 'bridge.dart'
+    show isAdStreamUrl, isHardAdStreamUrl, nativeHiddenPage, nativeHttpText;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart'
     show extractDirectStream, isDirectStreamUrl, isLandingEmbedUrl,
@@ -106,6 +107,10 @@ class JavItem {
   // and the actress slug, '' for every other item.
   String shortMedia = '';
   String actSlug = '';
+  // Javtiful Shorts API extras for the reel UI (0/'' = unknown).
+  String actAvatar = '';
+  int likes = 0;
+  int comments = 0;
   void addPosterAlt(String url) {
     final String u = url.trim();
     if (u.isEmpty || u == poster || u == posterAlt) return;
@@ -2362,6 +2367,121 @@ Future<List<JavItem>> xmSearch(String query, {int page = 1}) async {
   return out;
 }
 
+
+/// Short per-site note about the last Hentai list load (shown on the
+/// empty screen so a blocked / changed site can be seen, not guessed).
+final Map<String, String> adultDiag = <String, String>{};
+
+/// Sites whose plain HTTP page is useless (Cloudflare / JS shell) but
+/// whose hidden-browser page worked: later loads go there directly.
+final Set<String> _needsBrowser = <String>{};
+
+class _HAnchor {
+  _HAnchor(this.href, this.start, this.end, this.tag, this.inner);
+  final String href;
+  final int start;
+  final int end;
+  final String tag;
+  final String inner;
+}
+
+/// Hanime / HentaiHaven list parser (old HT_SITES rule): a link is a
+/// video only when its path has the site's video-page shape. The card
+/// area is the HTML between the neighbouring cards, so the poster and
+/// title may sit outside the anchor. Title falls back to the address.
+List<JavItem> parseHentaiListing(String html, AdultSite site, String pageUrl,
+    {int limit = 80}) {
+  final RegExp pathRe = site.id == 'hanime'
+      ? RegExp(r'^/videos/hentai/[^/?#]+/?$')
+      : RegExp(r'^/watch/[^/?#]+(?:/episode-\d+)?/?$');
+  final String host =
+      (Uri.tryParse(site.base)?.host ?? '').replaceAll('www.', '');
+  final List<_HAnchor> occ = <_HAnchor>[];
+  for (final RegExpMatch m in RegExp(
+          r"""<a\b([^>]*)href=["']([^"']+)["']([^>]*)>(.*?)</a>""",
+          caseSensitive: false,
+          dotAll: true)
+      .allMatches(html)) {
+    final String abs = _abs(pageUrl, m.group(2) ?? '');
+    final Uri? u = Uri.tryParse(abs);
+    if (u == null || u.host.replaceAll('www.', '') != host) continue;
+    if (!pathRe.hasMatch(u.path)) continue;
+    final String key = '${u.scheme}://${u.host}${u.path}';
+    occ.add(_HAnchor(key, m.start, m.end,
+        '${m.group(1) ?? ''} ${m.group(3) ?? ''}', m.group(4) ?? ''));
+  }
+  final List<JavItem> out = <JavItem>[];
+  final Set<String> seen = <String>{};
+  for (int i = 0; i < occ.length && out.length < limit; i++) {
+    final _HAnchor a = occ[i];
+    if (!seen.add(a.href)) continue;
+    int last = i;
+    while (last + 1 < occ.length && occ[last + 1].href == a.href) {
+      last++;
+    }
+    int from = a.start - 2500;
+    if (from < 0) from = 0;
+    if (i > 0 && occ[i - 1].end > from) from = occ[i - 1].end;
+    int to = occ[last].end + 2500;
+    if (to > html.length) to = html.length;
+    if (last + 1 < occ.length && occ[last + 1].start < to) {
+      to = occ[last + 1].start;
+    }
+    if (to < from) to = from;
+    final String region = html.substring(from, to);
+    final List<String> cands = <String>[];
+    for (int k = i; k <= last; k++) {
+      final RegExpMatch? t = RegExp(r"""title=["']([^"']+)["']""",
+              caseSensitive: false)
+          .firstMatch(occ[k].tag);
+      if (t != null) cands.add(t.group(1) ?? '');
+      cands.add(occ[k].inner);
+    }
+    final RegExpMatch? h = RegExp(r'<h[1-4][^>]*>(.*?)</h[1-4]>',
+            caseSensitive: false, dotAll: true)
+        .firstMatch(region);
+    if (h != null) cands.add(h.group(1) ?? '');
+    for (final RegExpMatch im in RegExp(r"""alt=["']([^"']+)["']""",
+            caseSensitive: false)
+        .allMatches(region)) {
+      cands.add(im.group(1) ?? '');
+    }
+    String title = '';
+    for (final String c in cands) {
+      final String t = cleanListingTitle(c, siteName: site.name);
+      if (t.length > title.length && t.length <= 160) title = t;
+    }
+    if (title.isEmpty) {
+      final List<String> segs = Uri.parse(a.href)
+          .pathSegments
+          .where((String e) => e.isNotEmpty)
+          .toList();
+      final String slug = segs.isEmpty ? '' : segs.last;
+      title = slug
+          .replaceAll(RegExp(r'[-_]+'), ' ')
+          .trim()
+          .split(' ')
+          .map((String w) =>
+              w.isEmpty ? w : w[0].toUpperCase() + w.substring(1))
+          .join(' ');
+    }
+    if (title.isEmpty) continue;
+    final String poster = _posterFromHtml(region, pageUrl);
+    out.add(JavItem(
+      code: '',
+      site: site.id,
+      title: title,
+      poster: poster,
+      url: a.href,
+      siteName: site.name,
+      sources: <JavSource>[JavSource(site.id, a.href, 0)],
+      durationSec: _durationOf(region),
+      views: _viewsOf(region),
+    ));
+  }
+  return out;
+}
+
 /// Exclusive / Wetreel / Reddit / hentai browse-or-search list.
 Future<List<JavItem>> genericAdultList(AdultSite site, String query,
     {void Function(AdultSite)? onVerify, int page = 1}) async {
@@ -2375,11 +2495,43 @@ Future<List<JavItem>> genericAdultList(AdultSite site, String query,
   final String url = query.trim().isEmpty
       ? site.browseUrl(page: page)
       : site.searchUrl(query, page: page);
-  AdultFetchResult r = await adultGet(url);
+  final bool hentai = site.tag == 'hentai';
+  final String waitFor = site.id == 'hanime' ? '/videos/hentai/' : '/watch/';
+  AdultFetchResult r = (hentai && _needsBrowser.contains(site.id))
+      ? AdultFetchResult(0, '', url)
+      : await adultGet(url);
   List<JavItem> items =
       r.ok ? parseListing(r.body, site, r.url, limit: 80) : <JavItem>[];
+  // Hanime / HentaiHaven: their own list shape when the generic
+  // parser finds no card in a page that did load.
+  if (hentai && items.isEmpty && r.ok && !r.blocked) {
+    items = parseHentaiListing(r.body, site, r.url);
+  }
   bool reachable = r.ok && !r.blocked;
   bool blocked = r.blocked;
+  String diag = '${site.name}: '
+      '${r.status == 0 ? 'no direct answer' : 'HTTP ${r.status}'}, '
+      '${r.body.length} bytes, ${items.length} cards';
+  // Plain request gave nothing (Cloudflare check / JS-built list):
+  // open the page in a hidden browser and read the rendered HTML
+  // (old hiddenPageText fallback).
+  if (hentai && items.isEmpty) {
+    final String? hp = await nativeHiddenPage(url,
+        waitFor: waitFor, timeoutSec: 20);
+    if (hp != null) {
+      items = parseHentaiListing(hp, site, url);
+      if (items.isEmpty) items = parseListing(hp, site, url, limit: 80);
+      diag += ' · browser: ${hp.length} bytes, ${items.length} cards';
+      if (items.isNotEmpty) {
+        reachable = true;
+        blocked = false;
+        _needsBrowser.add(site.id);
+      }
+    } else {
+      diag += ' · browser: no page';
+    }
+  }
+  if (hentai) adultDiag[site.id] = diag;
   if (items.isEmpty && page <= 1) {
     for (final List<String> b in site.backups) {
       if (b.length < 2) continue;
@@ -4400,6 +4552,11 @@ JavItem? _shortFromApi(dynamic raw, String actressSlug) {
   );
   out.shortMedia = media;
   out.actSlug = slug;
+  out.actAvatar = avatar;
+  out.likes = _shInt(
+      it['likes'] ?? it['like_count'] ?? it['likes_count'] ?? it['likeCount']);
+  final dynamic cm = it['comments'] ?? it['comment_count'] ?? it['comments_count'];
+  out.comments = cm is List ? cm.length : _shInt(cm);
   return out;
 }
 
@@ -5218,4 +5375,345 @@ Future<List<MangaOcrLine>> workerMangaOcrBangla(String imageUrl,
     debugPrint('manga OCR worker failed: $e');
   }
   return <MangaOcrLine>[];
+}
+
+// ---------------------------------------------------------------
+// Star photo GALLERIES (old phxStarLoad way): the Photos tab lists
+// gallery folders (cover + title); a gallery's real photos are
+// fetched only when it is opened, never all 876 at once.
+class StarGallery {
+  const StarGallery(
+      {required this.url,
+      required this.cover,
+      required this.title,
+      required this.source,
+      required this.base,
+      this.kind = '',
+      this.preloaded = const <String>[]});
+  final String url;
+  final String cover;
+  final String title;
+  final String source;
+  final String base;
+  final String kind;
+  // Photos already known (listing page carried them inline).
+  final List<String> preloaded;
+}
+
+final Map<String, List<StarGallery>> _starGalCache =
+    <String, List<StarGallery>>{};
+
+String _sgAbs(String u, String base) {
+  String v = u.replaceAll('&amp;', '&').trim();
+  if (v.startsWith('//')) v = 'https:$v';
+  if (v.startsWith('/')) v = '$base$v';
+  return v;
+}
+
+String _sgSlug(String q) => q
+    .toLowerCase()
+    .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+    .replaceAll(RegExp(r'^-+|-+$'), '');
+
+String _sgFlat(String q) =>
+    q.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '');
+
+bool _sgJunk(String u) {
+  final String low = u.toLowerCase();
+  return !u.startsWith('http') ||
+      low.contains('logo') ||
+      low.contains('avatar') ||
+      low.contains('icon') ||
+      low.contains('1px') ||
+      low.contains('-800x445') ||
+      low.startsWith('data:') ||
+      !isRealPosterUrl(u);
+}
+
+bool Function(String)? _sgKeep(String kind) {
+  if (kind == 'pp') {
+    return (String u) =>
+        u.contains('cdni.pornpics.com') &&
+        !u.contains('/models/') &&
+        !u.contains('/av/');
+  }
+  if (kind == 'jp') return (String u) => u.contains('javpics');
+  return null;
+}
+
+/// Photos inside one gallery page. Full-size hrefs win; img srcs
+/// are used only when the page has no full-size links (so a thumb
+/// and its full size never both show).
+List<String> _sgPicsOf(String html, String base,
+    {bool Function(String)? keep, int max = 300}) {
+  List<String> collect(RegExp re) {
+    final List<String> out = <String>[];
+    final Set<String> seen = <String>{};
+    for (final RegExpMatch m in re.allMatches(html)) {
+      final String u = _sgAbs(m.group(1) ?? '', base);
+      if (_sgJunk(u) || !seen.add(u)) continue;
+      if (keep != null && !keep(u)) continue;
+      out.add(u);
+      if (out.length >= max) break;
+    }
+    return out;
+  }
+
+  final List<String> full = collect(RegExp(
+      r'''href=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
+      caseSensitive: false));
+  if (full.length >= 4) return full;
+  final List<String> srcs = collect(RegExp(
+      r'''(?:data-src|data-lazy-src|data-original|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
+      caseSensitive: false));
+  return full.length >= srcs.length ? full : srcs;
+}
+
+List<StarGallery> _sgParse(String html, String base, RegExp hrefRe,
+    String kind, String source, bool Function(String label)? nameOk) {
+  final List<StarGallery> out = <StarGallery>[];
+  final Set<String> seen = <String>{};
+  for (final RegExpMatch m in RegExp(
+          r'''<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]{0,1200}?)</a>''',
+          caseSensitive: false)
+      .allMatches(html)) {
+    final String href = _sgAbs(m.group(1) ?? '', base);
+    if (!hrefRe.hasMatch(href) || !seen.add(href)) continue;
+    final String inner = m.group(2) ?? '';
+    final RegExpMatch? im = RegExp(
+            r'''(?:data-src|data-lazy-src|src)=["']([^"']+)["']''',
+            caseSensitive: false)
+        .firstMatch(inner);
+    String cover = im == null ? '' : _sgAbs(im.group(1) ?? '', base);
+    if (_sgJunk(cover)) cover = '';
+    final RegExpMatch? am = RegExp(
+            r'''(?:alt|title)=["']([^"']{3,120})["']''',
+            caseSensitive: false)
+        .firstMatch(m.group(0) ?? '');
+    final String text = inner
+        .replaceAll(RegExp(r'<[^>]+>'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    String title = (am?.group(1) ?? '').trim();
+    if (title.isEmpty || RegExp(r'^(image|photo|thumb)', caseSensitive: false).hasMatch(title)) {
+      title = text;
+    }
+    if (title.isEmpty) {
+      final List<String> segs = Uri.parse(href)
+          .pathSegments
+          .where((String s) => s.isNotEmpty && !RegExp(r'^\d+$').hasMatch(s))
+          .toList();
+      title = segs.isEmpty
+          ? source
+          : segs.last.replaceAll(RegExp(r'[-_]+'), ' ').trim();
+    }
+    if (title.length > 90) title = '${title.substring(0, 90)}…';
+    String label = href;
+    try {
+      label = Uri.decodeComponent(href);
+    } catch (_) {}
+    if (nameOk != null && !nameOk('$label $text ${am?.group(1) ?? ''}')) {
+      continue;
+    }
+    out.add(StarGallery(
+        url: href,
+        cover: cover,
+        title: title,
+        source: source,
+        base: base,
+        kind: kind));
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+Future<List<StarGallery>> fetchStarGalleries(String name, List<String> aliases,
+    {required bool jav,
+    void Function(List<StarGallery>)? onGalleries}) async {
+  final String cacheKey =
+      '${jav ? 'jv' : 'ws'}|${name.trim().toLowerCase()}';
+  final List<StarGallery>? hit = _starGalCache[cacheKey];
+  if (hit != null && hit.isNotEmpty) {
+    if (onGalleries != null) onGalleries(hit);
+    return hit;
+  }
+  final List<String> names = <String>[];
+  final Set<String> seenName = <String>{};
+  for (final String n in <String>[name, ...aliases]) {
+    final String t = n.trim();
+    if (t.isNotEmpty && seenName.add(t.toLowerCase())) names.add(t);
+    if (names.length >= 4) break;
+  }
+  final Set<String> wantFlat = names.map(_sgFlat).toSet();
+  bool nameHit(String label) {
+    final String f = _sgFlat(label);
+    return f.isNotEmpty &&
+        wantFlat.any((String w) => w.length >= 5 && f.contains(w));
+  }
+
+  final List<StarGallery> all = <StarGallery>[];
+  final Set<String> seenUrl = <String>{};
+  void emit(List<StarGallery> fresh) {
+    final List<StarGallery> f =
+        fresh.where((StarGallery g) => seenUrl.add(g.url)).toList();
+    if (f.isEmpty) return;
+    all.addAll(f);
+    if (onGalleries != null) onGalleries(f);
+  }
+
+  Future<void> source(List<String> urls, String base, RegExp hrefRe,
+      String kind, String label,
+      {bool filterByName = false}) async {
+    for (final String url in urls) {
+      try {
+        final AdultFetchResult r = await adultGet(url,
+                timeoutSec: 10, referer: '$base/')
+            .timeout(const Duration(seconds: 12),
+                onTimeout: () => AdultFetchResult(0, '', url));
+        if (!r.ok) continue;
+        List<StarGallery> gals =
+            _sgParse(r.body, base, hrefRe, kind, label, null);
+        if (filterByName) {
+          final List<StarGallery> matched = _sgParse(
+              r.body, base, hrefRe, kind, label, nameHit);
+          if (matched.isNotEmpty) gals = matched;
+        }
+        if (gals.isEmpty) {
+          // Listing page itself carries the photos (no folders).
+          final List<String> inline =
+              _sgPicsOf(r.body, base, keep: _sgKeep(kind), max: 120);
+          if (inline.length >= 4) {
+            emit(<StarGallery>[
+              StarGallery(
+                  url: url,
+                  cover: inline.first,
+                  title: '$label photos',
+                  source: label,
+                  base: base,
+                  kind: kind,
+                  preloaded: inline)
+            ]);
+            return;
+          }
+          continue;
+        }
+        emit(gals);
+        return;
+      } catch (e) {
+        debugPrint('star galleries $url failed: $e');
+      }
+    }
+  }
+
+  String babeName(String n, {bool reversed = false}) {
+    List<String> parts = n
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((String e) => e.isNotEmpty)
+        .toList();
+    if (reversed) parts = parts.reversed.toList();
+    return parts
+        .map((String e) => e[0].toUpperCase() + e.substring(1).toLowerCase())
+        .join('_');
+  }
+
+  await Future.wait(<Future<void>>[
+    if (jav)
+      source(
+        <String>[
+          for (final String n in names) ...<String>[
+            'https://javpics.com/porn/${_sgSlug(n)}',
+            if (n.split(RegExp(r'\s+')).length > 1)
+              'https://javpics.com/porn/${_sgSlug(n.split(RegExp(r'\s+')).reversed.join(' '))}',
+          ],
+        ],
+        'https://javpics.com',
+        RegExp(r'javpics\.com/porn/[^/]+/?$', caseSensitive: false),
+        'jp',
+        'JavPics',
+        filterByName: true,
+      )
+    else
+      source(
+        <String>[
+          for (final String n in names)
+            'https://www.pornpics.com/pornstars/${_sgSlug(n)}/',
+        ],
+        'https://www.pornpics.com',
+        RegExp(r'pornpics\.com/galleries/', caseSensitive: false),
+        'pp',
+        'PornPics',
+      ),
+    source(
+      <String>[
+        for (final String n in names) ...<String>[
+          'https://www.babepedia.com/babe/${Uri.encodeComponent(babeName(n))}',
+          if (n.split(RegExp(r'\s+')).length > 1)
+            'https://www.babepedia.com/babe/${Uri.encodeComponent(babeName(n, reversed: true))}',
+        ],
+      ],
+      'https://www.babepedia.com',
+      RegExp(r'babepedia\.com/gallery/[^/]+/\d+', caseSensitive: false),
+      'bp',
+      'Babepedia',
+      filterByName: true,
+    ),
+    source(
+      <String>[
+        for (final String n in names)
+          'https://www.freeones.com/?s=${Uri.encodeQueryComponent(n)}',
+      ],
+      'https://www.freeones.com',
+      RegExp(r'freeones\.com/photos/[a-z0-9-]+/', caseSensitive: false),
+      'fo',
+      'Freeones',
+      filterByName: true,
+    ),
+    source(
+      <String>[
+        for (final String n in names)
+          'https://kiutaku.com/?search=${Uri.encodeQueryComponent(n)}',
+      ],
+      'https://kiutaku.com',
+      RegExp(r'(kiutaku\.com|mitaku\.net)/\d+/?$', caseSensitive: false),
+      'mk',
+      'Mitaku',
+      filterByName: true,
+    ),
+    source(
+      <String>[
+        for (final String n in names)
+          'https://www.eropuru.com/search/?q=${Uri.encodeQueryComponent(n)}',
+      ],
+      'https://www.eropuru.com',
+      RegExp(
+          r'eropuru\.com/(okini|zyoyu|sirizu|tag|ymd|kantoku|janru|maker|package)/',
+          caseSensitive: false),
+      'ep',
+      'EroPuru',
+    ),
+  ]);
+  if (all.isNotEmpty) {
+    if (_starGalCache.length > 40) _starGalCache.clear();
+    _starGalCache[cacheKey] = all;
+  }
+  return all;
+}
+
+/// Real photos of ONE gallery, fetched when the folder is opened.
+Future<List<String>> fetchGalleryPics(StarGallery g) async {
+  if (g.preloaded.isNotEmpty) return g.preloaded;
+  try {
+    final AdultFetchResult r = await adultGet(g.url,
+            timeoutSec: 12, referer: '${g.base}/')
+        .timeout(const Duration(seconds: 15),
+            onTimeout: () => AdultFetchResult(0, '', g.url));
+    final List<String> pics = r.ok
+        ? _sgPicsOf(r.body, g.base, keep: _sgKeep(g.kind))
+        : <String>[];
+    if (pics.isNotEmpty) return pics;
+  } catch (e) {
+    debugPrint('gallery ${g.url} failed: $e');
+  }
+  return g.cover.isNotEmpty ? <String>[g.cover] : <String>[];
 }

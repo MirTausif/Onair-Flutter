@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'net_image.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -965,7 +966,7 @@ class _BrowserHomeState extends State<BrowserHome>
     final host = Uri.tryParse(url)?.host ?? '';
     if (host.isEmpty) return letter;
     return ClipOval(
-      child: Image.network(
+      child: CachedImage(
           'https://www.google.com/s2/favicons?sz=64&domain=$host',
           width: 28,
           height: 28,
@@ -1939,7 +1940,7 @@ class _SmartSearchState extends State<_SmartSearch> {
 
   Widget _row(_Group g) => ListTile(
         leading: ClipOval(
-          child: Image.network(
+          child: CachedImage(
               'https://www.google.com/s2/favicons?sz=64&domain=${Uri.tryParse(g.url)?.host ?? ''}',
               width: 28,
               height: 28,

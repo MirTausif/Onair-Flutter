@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'net_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 
@@ -421,7 +422,7 @@ class _AiState extends State<AiScreen> {
                                   ClipRRect(
                                     borderRadius: BorderRadius.circular(14),
                                     child: item.poster.startsWith('http')
-                                        ? Image.network(item.poster,
+                                        ? CachedImage(item.poster,
                                             width: 104,
                                             height: 140,
                                             cacheWidth: 342,

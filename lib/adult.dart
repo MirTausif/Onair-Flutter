@@ -8,6 +8,7 @@
 //   JavAiScreen(), AdultCollectScreen()
 //   adultSettingsBuilder = (_) => SettingsScreen(...)  // shell wires
 // Nothing adult renders while the 18+ gate is OFF.
+import 'net_image.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show HttpClient, HttpClientRequest, HttpClientResponse;
@@ -611,6 +612,161 @@ final LocalMarks actressSaved = LocalMarks('actressSaved');
 final LocalMarks javSaved = LocalMarks('javSaved');
 final LocalMarks shortLiked = LocalMarks('shortLiked');
 final LocalMarks shortSaved = LocalMarks('shortSaved');
+
+/// Shorts library metadata (Following / Saved / Liked): the marks
+/// above store only ids (actress name / short URL), so the real
+/// poster/title/counts/avatar/handle persist beside them in bridge
+/// prefs — the lists still render and replay after a restart, with
+/// no fake data. Legacy id-only marks show honestly (letter avatar /
+/// reconstructed Javtiful media when the uid allows it).
+class ShortsMeta {
+  ShortsMeta._();
+  static final ValueNotifier<int> tick = ValueNotifier<int>(0);
+  static final Map<String, Map<String, dynamic>> items =
+      <String, Map<String, dynamic>>{};
+  static final Map<String, Map<String, dynamic>> following =
+      <String, Map<String, dynamic>>{};
+  static Future<void>? _loading;
+  static Future<void> _chain = Future<void>.value();
+
+  static Future<void> load() {
+    return _loading ??= () async {
+      await Future.wait(<Future<void>>[
+        shortLiked.load(),
+        shortSaved.load(),
+        actressSaved.load(),
+      ]);
+      Future<void> read(
+          String key, Map<String, Map<String, dynamic>> into) async {
+        try {
+          final String? raw = await getPref(key);
+          if (raw == null || raw.isEmpty) return;
+          final dynamic j = jsonDecode(raw);
+          if (j is! Map) return;
+          for (final MapEntry<dynamic, dynamic> e in j.entries) {
+            if (e.value is Map) {
+              into['${e.key}'] = Map<String, dynamic>.from(
+                  e.value as Map<dynamic, dynamic>);
+            }
+          }
+        } catch (e) {
+          debugPrint('shorts meta $key load failed: $e');
+        }
+      }
+
+      await read('shortMeta', items);
+      await read('shortFollowingMeta', following);
+      tick.value++;
+    }();
+  }
+
+  static Future<void> _persist() {
+    _chain = _chain.then((_) async {
+      try {
+        await setPref('shortMeta', jsonEncode(items));
+        await setPref('shortFollowingMeta', jsonEncode(following));
+      } catch (e) {
+        debugPrint('shorts meta persist failed: $e');
+      }
+      tick.value++;
+    });
+    return _chain;
+  }
+
+  /// Remember a short when it is liked/saved (drop the metadata
+  /// only when it is neither, so Saved and Liked share one entry).
+  static Future<void> rememberItem(JavItem item) async {
+    await load();
+    if (!shortLiked.has(item.url) && !shortSaved.has(item.url)) {
+      if (items.remove(item.url) != null) await _persist();
+      return;
+    }
+    items[item.url] = <String, dynamic>{
+      'title': item.title,
+      'code': item.code,
+      'poster': item.poster,
+      'media': item.shortMedia,
+      'slug': item.actSlug,
+      'avatar': item.actAvatar,
+      'views': item.views,
+      'likes': item.likes,
+      'comments': item.comments,
+      'duration': item.durationSec,
+      'at': DateTime.now().millisecondsSinceEpoch,
+    };
+    // Cap: one entry per liked/saved short, newest kept.
+    if (items.length > 400) {
+      final List<String> keys = items.keys.toList()
+        ..sort((String a, String b) => ((items[a]?['at'] as num?) ?? 0)
+            .compareTo((items[b]?['at'] as num?) ?? 0));
+      for (final String k in keys.take(items.length - 400)) {
+        items.remove(k);
+      }
+    }
+    await _persist();
+  }
+
+  static Future<void> rememberFollowing(
+      String name, String photo, String handle) async {
+    await load();
+    if (!actressSaved.has(name)) {
+      if (following.remove(name) != null) await _persist();
+      return;
+    }
+    following[name] = <String, dynamic>{
+      'photo': photo,
+      'handle': handle,
+      'at': DateTime.now().millisecondsSinceEpoch,
+    };
+    await _persist();
+  }
+
+  /// Rebuild a playable JavItem from persisted metadata (or, for a
+  /// legacy URL-only mark, from the Javtiful uid in the URL).
+  static JavItem itemFor(String url) {
+    final Map<String, dynamic> m = items[url] ?? <String, dynamic>{};
+    String media = '${m['media'] ?? ''}';
+    if (media.isEmpty) {
+      final String uid = url.split('/').last;
+      if (RegExp(r'^[0-9a-f]{32}$').hasMatch(uid)) {
+        media = 'https://shorts.avtik.com/shorts/playback/$uid/v1/v720.m3u8';
+      }
+    }
+    final JavItem out = JavItem(
+      code: '${m['code'] ?? ''}',
+      site: 'javtiful',
+      title: '${m['title'] ?? ''}'.isEmpty ? 'Short' : '${m['title']}',
+      poster: '${m['poster'] ?? ''}',
+      url: url,
+      siteName: 'Javtiful',
+      sources: <JavSource>[JavSource('javtiful', url, 1)],
+      durationSec: (m['duration'] as num?)?.toInt() ?? 0,
+      views: (m['views'] as num?)?.toInt() ?? 0,
+    );
+    out.shortMedia = media;
+    out.actSlug = '${m['slug'] ?? ''}';
+    out.actAvatar = '${m['avatar'] ?? ''}';
+    out.likes = (m['likes'] as num?)?.toInt() ?? 0;
+    out.comments = (m['comments'] as num?)?.toInt() ?? 0;
+    return out;
+  }
+
+  /// Clear-all: drop in-memory metadata too, or the next toggle
+  /// would re-persist the wiped lists (marks pattern in settings).
+  static void clearMemory() {
+    items.clear();
+    following.clear();
+    tick.value++;
+  }
+
+  /// Liked/saved shorts, newest first.
+  static List<JavItem> listFor(LocalMarks marks) {
+    final List<String> urls = marks.ids.value.toList()
+      ..sort((String a, String b) => ((items[b]?['at'] as num?) ?? 0)
+          .compareTo((items[a]?['at'] as num?) ?? 0));
+    return <JavItem>[for (final String u in urls) itemFor(u)];
+  }
+}
 /// Cum Vault pics (old VLT.p): photo urls hearted in the viewer.
 final LocalMarks vaultPics = LocalMarks('cumVaultPics');
 final LocalMarks vaultGalleries = LocalMarks('cumVaultGalleries');
@@ -1029,7 +1185,7 @@ class _ChainImageState extends State<_ChainImage> {
     }
     final (String url, Map<String, String> headers) =
         widget.candidates[_idx];
-    return Image.network(
+    return CachedImage(
       url,
       fit: BoxFit.cover,
       width: double.infinity,
@@ -1257,12 +1413,14 @@ Widget _grid(BuildContext context, List<JavItem> items,
 /// Lazy sliver twin of [_grid] for the JAV hub CustomScrollView:
 /// header scrolls away with the page, cards still build lazily.
 Widget _gridSliver(BuildContext context, List<JavItem> items,
-    {bool wide = false}) {
-  final List<JavItem> shown = items
-      .where((JavItem it) =>
-          (it.code.isNotEmpty || _cardTitle(it).isNotEmpty) &&
-          !_itemHidden(it))
-      .toList();
+    {bool wide = false, bool prefiltered = false}) {
+  final List<JavItem> shown = prefiltered
+      ? items
+      : items
+          .where((JavItem it) =>
+              (it.code.isNotEmpty || _cardTitle(it).isNotEmpty) &&
+              !_itemHidden(it))
+          .toList();
   return SliverPadding(
     padding: const EdgeInsets.all(10),
     sliver: SliverGrid.builder(
@@ -1507,7 +1665,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   bool _hubShortsBusy = true;
   bool _verifyChecked = false;
   bool _uncOnly = false;
-  int _aiLine = 0;
+  final ValueNotifier<int> _aiLine = ValueNotifier<int>(0);
   Timer? _aiTimer;
   // Infinite hub: one append-only merged list. Catalogue paging and
   // live website pages (browse latest / search) both append here,
@@ -1541,8 +1699,12 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             r.where((StarItem st) => st.cat == 'jv' && (st.photo.isNotEmpty || st.photoFallback.isNotEmpty)).take(18).toList());
       }
     }).catchError((Object e) => debugPrint('hub stars failed: $e'));
+    // Only the AI line itself rebuilds (it used to setState the whole
+    // hub every 4s: banner, rows, every grid card).
     _aiTimer = Timer.periodic(const Duration(seconds: 4), (_) {
-      if (mounted) setState(() => _aiLine = (_aiLine + 1) % 4);
+      if (!mounted) return;
+      if (ModalRoute.of(context)?.isCurrent != true) return;
+      _aiLine.value = (_aiLine.value + 1) % 4;
     });
     gateLoad(() {
       _loadHubShorts();
@@ -1566,6 +1728,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     _liveGen++;
     _debounce?.cancel();
     _aiTimer?.cancel();
+    _aiLine.dispose();
     _hubScroll.removeListener(_onHubScroll);
     _hubScroll.dispose();
     _search.dispose();
@@ -1878,6 +2041,28 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     pushOnce(context, MaterialPageRoute<void>(builder: (_) => w));
   }
 
+  // Visible-card list, rebuilt only when the hub list (or the admin
+  // hide list) changes — not on every setState / live-site result.
+  List<JavItem>? _shownSrc;
+  int _shownLen = -1;
+  Object? _shownHides;
+  List<JavItem> _shownCache = const <JavItem>[];
+  List<JavItem> _shownItems(List<JavItem> items) {
+    if (identical(items, _shownSrc) &&
+        items.length == _shownLen &&
+        identical(_shownHides, hides.value)) {
+      return _shownCache;
+    }
+    _shownSrc = items;
+    _shownLen = items.length;
+    _shownHides = hides.value;
+    return _shownCache = items
+        .where((JavItem it) =>
+            (it.code.isNotEmpty || _cardTitle(it).isNotEmpty) &&
+            !_itemHidden(it))
+        .toList();
+  }
+
   @override
   Widget build(BuildContext context) =>
       _gateGuard(() => _buildOpen(context));
@@ -2096,7 +2281,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     ),
                     const SizedBox(width: 12),
                     Expanded(
-                        child: AnimatedSwitcher(
+                        child: ValueListenableBuilder<int>(
+                      valueListenable: _aiLine,
+                      builder: (BuildContext c, int line, Widget? w) =>
+                          AnimatedSwitcher(
                       duration: const Duration(milliseconds: 400),
                       child: Text(
                         tr(const <String>[
@@ -2104,14 +2292,14 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                           'Tell me the story, I will find the code',
                           'Uncensored, amateur, married wife — whatever you want, just say it',
                           'Ask me — chat to find your video',
-                        ][_aiLine]),
-                        key: ValueKey<int>(_aiLine),
+                        ][line]),
+                        key: ValueKey<int>(line),
                         style: const TextStyle(
                             color: Colors.white,
                             fontSize: 15,
                             fontWeight: FontWeight.w700),
                       ),
-                    )),
+                    ))),
                     const Icon(Icons.chevron_right, color: Colors.white70),
                   ]),
                 ),
@@ -2190,7 +2378,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                           )
                         : Text(tr('Not found') + ': "$_query"')))
           else if (_query.isNotEmpty) ...<Widget>[
-            _gridSliver(context, items),
+            _gridSliver(context, _shownItems(items), prefiltered: true),
             _hubFooter(),
           ] else ...<Widget>[
             SliverToBoxAdapter(
@@ -2209,7 +2397,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               _sortTabs(context),
               _categoryChips(context),
             ])),
-            _gridSliver(context, items, wide: true),
+            _gridSliver(context, _shownItems(items),
+                wide: true, prefiltered: true),
             _hubFooter(),
           ],
         ],
@@ -2298,10 +2487,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                 const SizedBox(width: 8),
                 if (title == tr('Shorts')) ...<Widget>[
                   Container(
-                    width: 26, height: 26,
+                    width: 24, height: 24,
                     decoration: BoxDecoration(
-                        color: Colors.red,
-                        borderRadius: BorderRadius.circular(7)),
+                        color: const Color(0xFFE50914),
+                        borderRadius: BorderRadius.circular(6)),
                     child: const Icon(Icons.play_arrow,
                         color: Colors.white, size: 17),
                   ),
@@ -2313,12 +2502,13 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                         color: Colors.white))),
                 TextButton(
                     onPressed: onSeeAll,
-                    child: Text(seeAll,
+                    child: Text(seeAll == 'VIEW ALL' ? 'VIEW ALL →' : seeAll,
                         style: TextStyle(
                             color: seeAll == 'VIEW ALL'
-                                ? Colors.redAccent
+                                ? const Color(0xFFFF3B47)
                                 : const Color(0xFFFF8AD8),
-                            fontSize: 13,
+                            letterSpacing: seeAll == 'VIEW ALL' ? 0.5 : 0,
+                            fontSize: seeAll == 'VIEW ALL' ? 12.5 : 13,
                             fontWeight: seeAll == 'VIEW ALL'
                                 ? FontWeight.w800
                                 : FontWeight.w400))),
@@ -2441,7 +2631,9 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     child: CircleAvatar(
                     radius: 32,
                     backgroundImage:
-                        photo.isEmpty ? null : NetworkImage(photo),
+                        photo.isEmpty
+                            ? null
+                            : ResizeImage(DiskImage(photo), width: 192),
                     onBackgroundImageError: (Object e, StackTrace? s) {},
                     child: photo.isEmpty
                         ? Text(name.isEmpty ? '?' : name[0].toUpperCase(),
@@ -2489,47 +2681,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       );
     }
     final List<JavItem> shown = _hubShorts.take(20).toList();
-    return SizedBox(
-      height: 168,
-      child: ListView.builder(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 14),
-        itemCount: shown.length,
-        itemBuilder: (BuildContext c, int i) => Padding(
-          padding: const EdgeInsets.only(right: 10),
-          child: InkWell(
-            onTap: () => _push(const JavShortsScreen()),
-            child: SizedBox(
-              width: 92,
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Expanded(
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(10),
-                        child: Stack(fit: StackFit.expand, children: <Widget>[
-                          _itemPoster(shown[i], cacheWidth: 240),
-                          const Center(
-                            child: Icon(Icons.play_circle_fill,
-                                color: Colors.white70, size: 30),
-                          ),
-                        ]),
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                        shown[i].code.isNotEmpty
-                            ? shown[i].code
-                            : shown[i].title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            fontSize: 11, fontWeight: FontWeight.w700)),
-                  ]),
-            ),
-          ),
-        ),
-      ),
+    return _HubShortsRow(
+      items: shown,
+      onOpen: (int i) =>
+          _push(JavShortsScreen(initialItems: shown, startIndex: i)),
     );
   }
 
@@ -4439,7 +4594,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                                     child: Icon(Icons.photo_library,
                                         size: 40))
                               else
-                                Image.network(card.thumb,
+                                CachedImage(card.thumb,
                                     fit: BoxFit.cover,
                                     cacheWidth: 320,
                                     errorBuilder: (BuildContext cc, Object e,
@@ -4478,6 +4633,78 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
 
 /// Gallery page (old ph-gal): title + count + heart (Cum Vault),
 /// 3-col square grid, tap = photo viewer.
+/// Gallery folder card for the Stars Photos tab: cover, title and
+/// source overlaid at the bottom (old gallery-folder look).
+class _StarGalleryCard extends StatelessWidget {
+  const _StarGalleryCard({required this.gallery, required this.onTap});
+  final StarGallery gallery;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final StarGallery g = gallery;
+    return Material(
+      color: cs.surfaceContainerHighest,
+      borderRadius: BorderRadius.circular(16),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            if (g.cover.isNotEmpty)
+              CachedImage(g.cover,
+                  fit: BoxFit.cover,
+                  cacheWidth: 360,
+                  headers: g.base.isEmpty
+                      ? null
+                      : <String, String>{'Referer': '${g.base}/'},
+                  errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+                      const Center(
+                          child: Icon(Icons.photo_library_outlined,
+                              size: 36)))
+            else
+              const Center(child: Icon(Icons.photo_library_outlined, size: 36)),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: Container(
+                padding: const EdgeInsets.fromLTRB(10, 22, 10, 10),
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: <Color>[Colors.transparent, Color(0xCC000000)],
+                  ),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(g.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 2),
+                    Text(g.source,
+                        style: const TextStyle(
+                            color: Colors.white70, fontSize: 11)),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _GalleryScreen extends StatelessWidget {
   const _GalleryScreen(
       {required this.title,
@@ -4544,7 +4771,7 @@ class _GalleryScreen extends StatelessWidget {
                           title: title,
                           galleryUrl: url,
                           source: source))),
-              child: Image.network(photos[i],
+              child: CachedImage(photos[i],
                   fit: BoxFit.cover,
                   cacheWidth: 360,
                   errorBuilder: (BuildContext cc, Object e,
@@ -4652,7 +4879,7 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
             Container(
                 color: Theme.of(c).colorScheme.surfaceContainerHighest),
             if (thumb.startsWith('http'))
-              Image.network(thumb,
+              CachedImage(thumb,
                   fit: BoxFit.cover,
                   cacheWidth: 420,
                   errorBuilder: (BuildContext cc, Object e,
@@ -4925,7 +5152,7 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
                       borderRadius: BorderRadius.circular(10),
                       child: poster.isEmpty
                           ? const Center(child: Icon(Icons.movie))
-                          : Image.network(poster,
+                          : CachedImage(poster,
                               fit: BoxFit.cover,
                               width: double.infinity,
                               cacheWidth: 360,
@@ -5060,9 +5287,34 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     _sources = _dedupeSources(widget.item.sources
         .where((JavSource s) => AdultGate.siteOn(s.site))
         .toList());
-    gateLoad(() {
+    gateLoad(() => _afterRoute(() {
       _resolveAll();
       if (widget.item.code.isNotEmpty) _liveMerge();
+    }));
+  }
+
+  /// Runs [run] once the page-open animation has finished: the 12-site
+  /// search + stream resolve started inside the transition and made
+  /// opening a video card stutter.
+  void _afterRoute(VoidCallback run) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final Animation<double>? a = ModalRoute.of(context)?.animation;
+      if (a == null ||
+          a.status == AnimationStatus.completed ||
+          a.status == AnimationStatus.dismissed) {
+        run();
+        return;
+      }
+      late AnimationStatusListener l;
+      l = (AnimationStatus st) {
+        if (st == AnimationStatus.completed ||
+            st == AnimationStatus.dismissed) {
+          a.removeStatusListener(l);
+          if (mounted) run();
+        }
+      };
+      a.addStatusListener(l);
     });
   }
 
@@ -5441,7 +5693,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     if (host.isEmpty) return letter();
     return ClipRRect(
       borderRadius: BorderRadius.circular(10),
-      child: Image.network(
+      child: CachedImage(
         'https://www.google.com/s2/favicons?sz=64&domain=$host',
         width: 38,
         height: 38,
@@ -7373,12 +7625,9 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
   final Set<String> _verifyOpened = <String>{};
   int _catShown = 0; // catalogue rows paged in so far
   int _catTotal = 0;
-  List<String>? _photosCache;
-  Object? _photosSrc;
-  int _photosLiveLen = -1;
   // Live gallery photos (old phxStarLoad sources), merged as each
   // source lands; seed photo alone showed "1 photo".
-  List<String> _livePhotos = <String>[];
+  List<StarGallery> _galleries = <StarGallery>[];
   bool _photosBusy = false;
   // Star row resolved by name when the caller had none (Shorts
   // Visit profile, hub search hit): chips/facts/photo/socials
@@ -7458,13 +7707,14 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     // Catalogue rows stay first, no dup urls. Photos fetch in
     // parallel (old phxStarLoad), merged per source.
     final bool jav = _jav || _star == null || _star!.cat == 'jv';
-    fetchStarPhotos(widget.name, _star?.aliases ?? <String>[],
-        jav: jav, onPhotos: (List<String> fresh) {
+    fetchStarGalleries(widget.name, _star?.aliases ?? <String>[],
+        jav: jav, onGalleries: (List<StarGallery> fresh) {
       if (!mounted || !AdultGate.open) return;
-      final Set<String> seen = _livePhotos.toSet();
-      setState(() => _livePhotos = <String>[
-            ..._livePhotos,
-            ...fresh.where(seen.add),
+      final Set<String> seen =
+          _galleries.map((StarGallery g) => g.url).toSet();
+      setState(() => _galleries = <StarGallery>[
+            ..._galleries,
+            ...fresh.where((StarGallery g) => seen.add(g.url)),
           ]);
     }).then((_) {
       if (mounted) setState(() => _photosBusy = false);
@@ -7550,38 +7800,58 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     });
   }
 
-  /// Photos: real gallery photos only (old phxStarLoad 5 photo
-  /// websites + Worker gallery). Video posters / the seed
-  /// profile pic are NOT photos-tab content (old renderPhotos
-  /// disabled that fallback: "real photos only").
-  List<String> get _photos {
-    // Cached by _vids identity + live-photo count.
-    if (identical(_photosSrc, _vids) &&
-        _photosLiveLen == _livePhotos.length &&
-        _photosCache != null) {
-      return _photosCache!;
-    }
+  /// Photos tab = gallery folders (old phxStarLoad): the seed
+  /// profile photos first as one folder, then every website
+  /// gallery found. Photos of a folder load only when opened.
+  List<StarGallery> get _galleryList {
     final StarItem? st = _star;
-    final List<String> out = <String>[];
-    final Set<String> seen = <String>{};
-    void add(String u) {
-      if (isRealPosterUrl(u) && seen.add(u)) out.add(u);
+    final List<String> seed = <String>[];
+    if (st != null) {
+      final Set<String> seen = <String>{};
+      for (final String u in st.gallery) {
+        if (isRealPosterUrl(u) && seen.add(u)) seed.add(u);
+      }
     }
-
-    _livePhotos.forEach(add);
-    if (st != null) st.gallery.forEach(add);
-    _photosSrc = _vids;
-    _photosLiveLen = _livePhotos.length;
-    return _photosCache = out;
+    return <StarGallery>[
+      if (seed.isNotEmpty)
+        StarGallery(
+            url: 'seed:${widget.name}',
+            cover: seed.first,
+            title: 'Profile photos',
+            source: 'Stars',
+            base: '',
+            preloaded: seed),
+      ..._galleries,
+    ];
   }
 
-  void _openPhoto(int i) {
-    final List<String> photos = _photos;
+  Future<void> _openGallery(StarGallery g) async {
+    if (!AdultGate.open) return;
+    List<String> photos = g.preloaded;
+    if (photos.isEmpty) {
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => const Center(child: CircularProgressIndicator()),
+      );
+      photos = await fetchGalleryPics(g);
+      if (!mounted) return;
+      Navigator.of(context).pop();
+    }
+    if (photos.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(tr('Gallery photos could not be loaded')),
+      ));
+      return;
+    }
     pushOnce(
         context,
         MaterialPageRoute<void>(
-            builder: (_) => _PhotoViewer(
-                photos: photos, start: i, title: widget.name, source: 'Stars')));
+            builder: (_) => _GalleryScreen(
+                title: g.title,
+                photos: photos,
+                url: g.url.startsWith('http') ? g.url : '',
+                source: g.source)));
   }
 
   bool _photosTab = false;
@@ -7833,7 +8103,12 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
 
   Widget _buildOpen(BuildContext context) {
     final StarItem? st = _star;
-    final List<String> photos = _photos;
+    final List<StarGallery> gals = _galleryList;
+    // Header photo when no star row resolved: the seed profile
+    // photos already in the gallery list (was undefined `photos`).
+    final List<String> photos = <String>[
+      for (final StarGallery g in gals) ...g.preloaded,
+    ];
     final List<List<String>> facts = _facts();
     final String bio =
         _raw('bio').isNotEmpty ? _raw('bio') : _raw('about');
@@ -7931,7 +8206,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                               : photos.isEmpty
                                   ? const Center(
                                       child: Icon(Icons.person, size: 44))
-                                  : Image.network(photos.first,
+                                  : CachedImage(photos.first,
                                       fit: BoxFit.cover,
                                       cacheWidth: 300,
                                       errorBuilder: (BuildContext c,
@@ -7992,7 +8267,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                             Padding(
                               padding: const EdgeInsets.only(top: 4),
                               child: Text(
-                                  '${_vids.length} videos · ${photos.length} photos'
+                                  '${_vids.length} videos · ${gals.length} galleries'
                                   '${_liveBusy ? ' · ' + tr('searching live…') : ''}',
                                   style: const TextStyle(fontSize: 12)),
                             ),
@@ -8077,15 +8352,17 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                             backgroundColor: !_photosTab
                                 ? (_jav
                                     ? const Color(0xFFFF2FB3)
-                                    : const Color(0xFF2D4BFF))
+                                    : Theme.of(context).colorScheme.primary)
                                 : _jav
                                     ? const Color(0xFF2A0A2E)
                                     : Theme.of(context)
                                         .colorScheme
                                         .surfaceContainerHighest,
-                            foregroundColor: !_photosTab || _jav
+                            foregroundColor: _jav
                                 ? Colors.white
-                                : null,
+                                : !_photosTab
+                                    ? Theme.of(context).colorScheme.onPrimary
+                                    : Theme.of(context).colorScheme.onSurface,
                             shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(22)),
                           ),
@@ -8101,15 +8378,17 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                             backgroundColor: _photosTab
                                 ? (_jav
                                     ? const Color(0xFFFF2FB3)
-                                    : const Color(0xFF2D4BFF))
+                                    : Theme.of(context).colorScheme.primary)
                                 : _jav
                                     ? const Color(0xFF2A0A2E)
                                     : Theme.of(context)
                                         .colorScheme
                                         .surfaceContainerHighest,
-                            foregroundColor: _photosTab || _jav
+                            foregroundColor: _jav
                                 ? Colors.white
-                                : null,
+                                : _photosTab
+                                    ? Theme.of(context).colorScheme.onPrimary
+                                    : Theme.of(context).colorScheme.onSurface,
                             shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(22)),
                           ),
@@ -8132,7 +8411,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                                 style: const TextStyle(
                                     fontWeight: FontWeight.w700)),
                           ),
-                          Text('${photos.length} photos'),
+                          Text('${gals.length} galleries'),
                           ListenableBuilder(
                             listenable: actressSaved.ids,
                             builder: (BuildContext c, Widget? child) =>
@@ -8193,7 +8472,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                     ),
                   )
           else
-            photos.isEmpty
+            gals.isEmpty
                 ? SliverFillRemaining(
                     child: Center(
                         child: Text(_photosBusy
@@ -8201,26 +8480,28 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                             : 'No photos yet')),
                   )
                 : SliverPadding(
-                    padding: const EdgeInsets.all(6),
+                    padding: const EdgeInsets.all(10),
                     sliver: SliverGrid.builder(
                       gridDelegate:
-                          SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: gridCols(context, target: 115),
-                        crossAxisSpacing: 6,
-                        mainAxisSpacing: 6,
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: 2,
+                        crossAxisSpacing: 10,
+                        mainAxisSpacing: 10,
+                        childAspectRatio: 0.8,
                       ),
-                      itemCount: photos.length,
-                      itemBuilder: (BuildContext c, int i) => InkWell(
-                        onTap: () => _openPhoto(i),
-                        child: Image.network(photos[i],
-                            fit: BoxFit.cover,
-                            cacheWidth: 360,
-                            errorBuilder: (BuildContext cc, Object e,
-                                    StackTrace? s) =>
-                                const Icon(Icons.broken_image)),
-                      ),
+                      itemCount: gals.length,
+                      itemBuilder: (BuildContext c, int i) =>
+                          RepaintBoundary(
+                              child: _StarGalleryCard(
+                                  gallery: gals[i],
+                                  onTap: () => _openGallery(gals[i]))),
                     ),
                   ),
+          if (_photosTab && _photosBusy && gals.isNotEmpty)
+            const SliverToBoxAdapter(
+                child: Padding(
+                    padding: EdgeInsets.all(12),
+                    child: LinearProgressIndicator())),
           if (_verify.isNotEmpty)
             SliverToBoxAdapter(
                 child:
@@ -8747,7 +9028,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                             image: enhanced,
                             fit: BoxFit.contain,
                           )
-                        : Image.network(photos[i],
+                        : CachedImage(photos[i],
                             fit: BoxFit.contain,
                             cacheWidth: 1600,
                             errorBuilder: (BuildContext c, Object e,
@@ -8955,6 +9236,20 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
         }
       });
     }).catchError((Object e) => debugPrint('shorts stars failed: $e'));
+    getPref('javShortsComments').then((String? v) {
+      if (v == null || v.isEmpty) return;
+      try {
+        final dynamic d = jsonDecode(v);
+        if (d is Map) {
+          d.forEach((dynamic k, dynamic val) {
+            if (val is List) {
+              _localComments['$k'] = val.map((dynamic e) => '$e').toList();
+            }
+          });
+          if (mounted) setState(() {});
+        }
+      } catch (_) {}
+    });
     getPref('javShortsAutoplay').then((String? v) {
       if (!mounted) return;
       setState(() => _autoplay = v == null || v == '1');
@@ -9098,6 +9393,277 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     }
   }
 
+  // ---------------- old-app reel UI helpers (red Javtiful look) ----------------
+  static const Color _red = Color(0xFFE50914);
+  final Map<String, List<String>> _localComments = <String, List<String>>{};
+
+  String _fmtCount(int n) {
+    if (n >= 1000000) {
+      return '${(n / 1000000).toStringAsFixed(n >= 10000000 ? 0 : 1)}M'
+          .replaceAll('.0M', 'M');
+    }
+    if (n >= 1000) {
+      return '${(n / 1000).toStringAsFixed(n >= 10000 ? 0 : 1)}K'
+          .replaceAll('.0K', 'K');
+    }
+    return '$n';
+  }
+
+  String _handleOf(JavItem item, String name) {
+    if (item.actSlug.isNotEmpty) return item.actSlug;
+    return name
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+  }
+
+  void _openProfile(String name, String photo) {
+    pushOnce(
+        context,
+        MaterialPageRoute<void>(
+            builder: (_) => JavShortsProfileScreen(name: name, photo: photo)));
+  }
+
+  Future<void> _sheet(WidgetBuilder b) => showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: const Color(0xFF141414),
+        shape: const RoundedRectangleBorder(
+            borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
+        builder: b,
+      );
+
+  Widget _sheetRow(BuildContext c, IconData icon, String label,
+          VoidCallback onTap) =>
+      ListTile(
+        leading: Icon(icon, color: Colors.white),
+        title: Text(label,
+            style: const TextStyle(
+                color: Colors.white,
+                fontSize: 15.5,
+                fontWeight: FontWeight.w600)),
+        onTap: () {
+          Navigator.of(c).pop();
+          onTap();
+        },
+      );
+
+  Future<void> _toggleShortLike(JavItem item) async {
+    await shortLiked.toggle(item.url);
+    await ShortsMeta.rememberItem(item);
+  }
+
+  Future<void> _toggleShortSave(JavItem item) async {
+    await shortSaved.toggle(item.url);
+    await ShortsMeta.rememberItem(item);
+  }
+
+  Future<void> _toggleFollow(
+      String name, String photo, String handle) async {
+    await actressSaved.toggle(name);
+    await ShortsMeta.rememberFollowing(name, photo, handle);
+  }
+
+  void _openLibrary(String tab) {
+    pushOnce(
+        context,
+        MaterialPageRoute<void>(
+            builder: (_) => JavShortsLibraryScreen(initialTab: tab)));
+  }
+
+  void _menuSheet() {
+    _sheet((BuildContext c) => SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
+            const SizedBox(height: 8),
+            _sheetRow(c, Icons.arrow_back, 'Back',
+                () => Navigator.of(context).maybePop()),
+            _sheetRow(c, Icons.person_add_alt_1_outlined, 'Following',
+                () => _openLibrary('following')),
+            _sheetRow(c, Icons.bookmark_border, 'Saved',
+                () => _openLibrary('saved')),
+            _sheetRow(c, Icons.favorite_border, 'Liked',
+                () => _openLibrary('liked')),
+            _sheetRow(
+                c,
+                _autoplay ? Icons.play_circle : Icons.play_circle_outline,
+                _autoplay ? 'Autoplay: ON' : 'Autoplay: OFF', () {
+              setState(() => _autoplay = !_autoplay);
+              setPref('javShortsAutoplay', _autoplay ? '1' : '0');
+              _armAutoplay(_page);
+            }),
+            _sheetRow(c, Icons.search, 'Search', _searchDialog),
+            const SizedBox(height: 8),
+          ]),
+        ));
+  }
+
+  void _dotsSheet(JavItem item, String name, String photo) {
+    _sheet((BuildContext c) => SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
+            const SizedBox(height: 8),
+            _sheetRow(c, Icons.link, 'Copy link', () {
+              Clipboard.setData(ClipboardData(text: item.url));
+              ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                  const SnackBar(content: Text('Link copied')));
+            }),
+            _sheetRow(
+                c,
+                shortSaved.has(item.url)
+                    ? Icons.bookmark
+                    : Icons.bookmark_border,
+                shortSaved.has(item.url) ? 'Saved' : 'Save',
+                () => _toggleShortSave(item)),
+            if (name.isNotEmpty)
+              _sheetRow(c, Icons.person_outline, 'Visit full profile',
+                  () => _openProfile(name, photo)),
+            const SizedBox(height: 8),
+          ]),
+        ));
+  }
+
+  void _commentsSheet(JavItem item) {
+    final TextEditingController tc = TextEditingController();
+    _sheet((BuildContext c) => StatefulBuilder(
+          builder: (BuildContext c, StateSetter setSheet) {
+            final List<String> list =
+                _localComments[item.url] ?? <String>[];
+            return Padding(
+              padding: EdgeInsets.fromLTRB(
+                  16, 16, 16, MediaQuery.of(c).viewInsets.bottom + 16),
+              child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text('Comments ${_fmtCount(item.comments + list.length)}',
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 4),
+                    const Text(
+                        'Local comments — saved on this phone only, not posted to Javtiful.',
+                        style: TextStyle(
+                            color: Color(0xFF9A9A9A), fontSize: 12.5)),
+                    const SizedBox(height: 10),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 220),
+                      child: list.isEmpty
+                          ? const Text('No comments yet.',
+                              style: TextStyle(
+                                  color: Color(0xFF9A9A9A), fontSize: 12.5))
+                          : ListView(shrinkWrap: true, children: <Widget>[
+                              for (final String t in list)
+                                Padding(
+                                  padding:
+                                      const EdgeInsets.only(bottom: 10),
+                                  child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: <Widget>[
+                                        const Text('You',
+                                            style: TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 13,
+                                                fontWeight:
+                                                    FontWeight.w800)),
+                                        Text(t,
+                                            style: const TextStyle(
+                                                color: Color(0xFFE6E6E6),
+                                                fontSize: 14)),
+                                      ]),
+                                ),
+                            ]),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(children: <Widget>[
+                      Expanded(
+                        child: TextField(
+                          controller: tc,
+                          style: const TextStyle(color: Colors.white),
+                          decoration: InputDecoration(
+                            hintText: 'Add a comment…',
+                            hintStyle:
+                                const TextStyle(color: Color(0xFF9A9A9A)),
+                            filled: true,
+                            fillColor: const Color(0xFF1E1E1E),
+                            contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 14, vertical: 10),
+                            border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(99),
+                                borderSide: BorderSide.none),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        style: FilledButton.styleFrom(
+                            backgroundColor: _red,
+                            foregroundColor: Colors.white),
+                        onPressed: () {
+                          final String t = tc.text.trim();
+                          if (t.isEmpty) return;
+                          _localComments
+                              .putIfAbsent(item.url, () => <String>[])
+                              .add(t.length > 300 ? t.substring(0, 300) : t);
+                          tc.clear();
+                          setPref('javShortsComments',
+                              jsonEncode(_localComments));
+                          setSheet(() {});
+                          if (mounted) setState(() {});
+                        },
+                        child: const Text('Post'),
+                      ),
+                    ]),
+                  ]),
+            );
+          },
+        ));
+  }
+
+  void _searchDialog() {
+    final TextEditingController tc = TextEditingController();
+    showDialog<void>(
+      context: context,
+      builder: (BuildContext c) => AlertDialog(
+        backgroundColor: const Color(0xFF141414),
+        title: const Text('Search shorts by actress',
+            style: TextStyle(color: Colors.white, fontSize: 16)),
+        content: TextField(
+          controller: tc,
+          autofocus: true,
+          style: const TextStyle(color: Colors.white),
+          decoration: const InputDecoration(
+              hintText: 'Actress name',
+              hintStyle: TextStyle(color: Color(0xFF9A9A9A))),
+          textInputAction: TextInputAction.search,
+          onSubmitted: (String v) {
+            Navigator.of(c).pop();
+            _runSearch(v);
+          },
+        ),
+        actions: <Widget>[
+          TextButton(
+              onPressed: () => Navigator.of(c).pop(),
+              child: const Text('Cancel')),
+          FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: _red),
+              onPressed: () {
+                Navigator.of(c).pop();
+                _runSearch(tc.text);
+              },
+              child: const Text('Search')),
+        ],
+      ),
+    );
+  }
+
+  void _runSearch(String q) {
+    final String s = q.trim();
+    if (s.isEmpty) return;
+    pushOnce(context,
+        MaterialPageRoute<void>(builder: (_) => JavShortsScreen(actress: s)));
+  }
+
   Widget _railButton(IconData icon, String label,
           {Color color = Colors.white, required VoidCallback onTap}) =>
       Padding(
@@ -9113,8 +9679,8 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
             Text(label,
                 style: const TextStyle(
                     color: Colors.white,
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w600)),
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700)),
           ]),
         ),
       );
@@ -9200,6 +9766,17 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                   _loadShorts();
                 },
                 child: const Text('Retry')),
+            Wrap(spacing: 4, children: <Widget>[
+              TextButton(
+                  onPressed: () => _openLibrary('following'),
+                  child: const Text('Following')),
+              TextButton(
+                  onPressed: () => _openLibrary('saved'),
+                  child: const Text('Saved')),
+              TextButton(
+                  onPressed: () => _openLibrary('liked'),
+                  child: const Text('Liked')),
+            ]),
           ])));
     }
     return Scaffold(
@@ -9218,7 +9795,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
           for (final int j in <int>[i + 1, i + 2, i + 3]) {
             if (j < _items.length && _items[j].poster.isNotEmpty) {
               precacheImage(
-                      ResizeImage(NetworkImage(_items[j].poster), width: 720),
+                      ResizeImage(DiskImage(_items[j].poster), width: 720),
                       context)
                   .catchError((Object _) {});
             }
@@ -9233,6 +9810,13 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
           final String photo =
               _starPhotos[name.trim().toLowerCase()] ?? '';
           final bool expanded = _expandedTitles.contains(item.url);
+          final String avatarUrl =
+              photo.isNotEmpty ? photo : item.actAvatar;
+          final bool inline = i == _page &&
+              _autoplay &&
+              srv != null &&
+              srv.status != 0 &&
+              srv.streamUrl.isNotEmpty;
           // Instagram-reel frame: 9:16 video centred, small black
           // bars top/bottom (or sides) only when the phone's
           // aspect differs — never a stretched/cropped poster.
@@ -9271,7 +9855,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                             left: 0,
                             right: 0,
                             bottom: 0,
-                            height: 190,
+                            height: 230,
                             child: DecoratedBox(
                               decoration: BoxDecoration(
                                 gradient: LinearGradient(
@@ -9279,69 +9863,76 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                                   end: Alignment.bottomCenter,
                                   colors: <Color>[
                                     Colors.transparent,
-                                    Color(0xB3000000),
+                                    Color(0xC7000000),
                                   ],
                                 ),
                               ),
                             ),
                           ),
+                          // No inline video (autoplay off / still
+                          // resolving): tap the poster = play.
+                          if (!inline)
+                            Positioned.fill(
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () => _play(i, manual: true),
+                                child: const Center(
+                                  child: Icon(Icons.play_circle_fill,
+                                      color: Colors.white70, size: 64),
+                                ),
+                              ),
+                            ),
                         ],
                       ),
                     ),
                   ),
-                  // Top bar: back + Shorts + autoplay toggle.
+                  // ---- Old Javtiful-style reel UI (red): top = menu + search ----
                   Positioned(
-                    left: 6,
-                    right: 6,
-                    top: MediaQuery.of(context).padding.top + 4,
+                    left: 4,
+                    right: 4,
+                    top: MediaQuery.of(context).padding.top + 6,
                     child: Row(children: <Widget>[
                       IconButton(
-                        tooltip: 'Back',
-                        icon: const Icon(Icons.arrow_back,
-                            color: Colors.white),
-                        onPressed: () =>
-                            Navigator.of(context).maybePop(),
+                        tooltip: 'Menu',
+                        icon: const Icon(Icons.menu,
+                            color: Colors.white,
+                            size: 30,
+                            shadows: <Shadow>[
+                              Shadow(color: Colors.black87, blurRadius: 6)
+                            ]),
+                        onPressed: _menuSheet,
                       ),
-                      const Text('Shorts',
-                          style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 17,
-                              fontWeight: FontWeight.w800)),
                       const Spacer(),
                       if (resolving)
-                        const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(
-                                strokeWidth: 2, color: Colors.white))
-                      else if (srv != null)
-                        ServerDot(status: srv.status),
+                        const Padding(
+                          padding: EdgeInsets.only(right: 6),
+                          child: SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2, color: Colors.white)),
+                        ),
                       IconButton(
-                        tooltip:
-                            _autoplay ? 'Autoplay ON' : 'Autoplay OFF',
-                        icon: Icon(
-                            _autoplay
-                                ? Icons.play_circle
-                                : Icons.play_circle_outline,
-                            color: Colors.white),
-                        onPressed: () {
-                          setState(() => _autoplay = !_autoplay);
-                          setPref(
-                              'javShortsAutoplay', _autoplay ? '1' : '0');
-                        },
+                        tooltip: 'Search',
+                        icon: const Icon(Icons.search,
+                            color: Colors.white,
+                            size: 30,
+                            shadows: <Shadow>[
+                              Shadow(color: Colors.black87, blurRadius: 6)
+                            ]),
+                        onPressed: _searchDialog,
                       ),
                     ]),
                   ),
-                  // Right rail: like / comment (full title page) /
-                  // save. Mute is tap-on-video with its icon at
-                  // the video's top-right (InlineReelVideo).
+                  // ---- Right rail: Like(count) / Comments(count) / Save / Mute ----
                   Positioned(
-                    right: 8,
-                    bottom: 120,
+                    right: 6,
+                    bottom: MediaQuery.of(context).padding.bottom + 92,
                     child: ListenableBuilder(
                       listenable: Listenable.merge(<Listenable>[
                         shortLiked.ids,
                         shortSaved.ids,
+                        reelMuted,
                       ]),
                       builder: (BuildContext c, Widget? child) =>
                           Column(children: <Widget>[
@@ -9349,139 +9940,143 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                           shortLiked.has(item.url)
                               ? Icons.favorite
                               : Icons.favorite_border,
-                          'Like',
+                          _fmtCount(item.likes +
+                              (shortLiked.has(item.url) ? 1 : 0)),
                           color: shortLiked.has(item.url)
-                              ? Colors.redAccent
+                              ? const Color(0xFFFF2436)
                               : Colors.white,
-                          onTap: () => shortLiked.toggle(item.url),
+                          onTap: () => _toggleShortLike(item),
                         ),
                         _railButton(
                           Icons.mode_comment_outlined,
-                          'Details',
-                          onTap: () => pushOnce(
-                              context,
-                              MaterialPageRoute<void>(
-                                  builder: (_) =>
-                                      JavDetailScreen(item: item))),
+                          _fmtCount(item.comments +
+                              (_localComments[item.url]?.length ?? 0)),
+                          onTap: () => _commentsSheet(item),
                         ),
                         _railButton(
                           shortSaved.has(item.url)
                               ? Icons.bookmark
                               : Icons.bookmark_border,
-                          'Save',
-                          onTap: () => shortSaved.toggle(item.url),
+                          shortSaved.has(item.url) ? 'Saved' : 'Save',
+                          onTap: () => _toggleShortSave(item),
+                        ),
+                        _railButton(
+                          reelMuted.value
+                              ? Icons.volume_off
+                              : Icons.volume_up,
+                          reelMuted.value ? 'Unmute' : 'Mute',
+                          onTap: () => reelMuted.value = !reelMuted.value,
                         ),
                       ]),
                     ),
                   ),
-                  // Bottom: profile chip + Follow, title + more,
-                  // code / time / quality + Play.
+                  // ---- Bottom: avatar + name/@handle + red Follow; caption
+                  // one line + "more..." + "•••" ----
                   Positioned(
                     left: 14,
-                    right: 74,
-                    bottom: 26,
+                    right: 78,
+                    bottom: MediaQuery.of(context).padding.bottom + 46,
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         if (name.isNotEmpty)
                           Row(children: <Widget>[
-                            Expanded(
-                                child: InkWell(
-                              onTap: () => pushOnce(
-                                  context,
-                                  MaterialPageRoute<void>(
-                                      builder: (_) =>
-                                          JavShortsProfileScreen(
-                                              name: name,
-                                              photo: photo))),
-                              child: Row(
+                            InkWell(
+                              customBorder: const CircleBorder(),
+                              onTap: () => _openProfile(name, avatarUrl),
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                      color: _red, width: 2),
+                                ),
+                                child: CircleAvatar(
+                                  radius: 20,
+                                  backgroundColor: const Color(0xFF262626),
+                                  backgroundImage: avatarUrl.isEmpty
+                                      ? null
+                                      : DiskImage(avatarUrl),
+                                  onBackgroundImageError:
+                                      avatarUrl.isEmpty
+                                          ? null
+                                          : (Object e, StackTrace? st) {},
+                                  child: avatarUrl.isEmpty
+                                      ? Text(name[0].toUpperCase(),
+                                          style: const TextStyle(
+                                              color: Colors.white,
+                                              fontWeight: FontWeight.w800))
+                                      : null,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Flexible(
+                              child: InkWell(
+                                onTap: () => _openProfile(name, avatarUrl),
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.start,
                                   mainAxisSize: MainAxisSize.min,
                                   children: <Widget>[
-                                    Container(
-                                      decoration: BoxDecoration(
-                                        shape: BoxShape.circle,
-                                        border: Border.all(
-                                            color:
-                                                const Color(0xFFFF2FB3),
-                                            width: 2),
-                                      ),
-                                      child: CircleAvatar(
-                                        radius: 17,
-                                        backgroundImage: photo.isEmpty
-                                            ? null
-                                            : NetworkImage(photo),
-                                        onBackgroundImageError:
-                                            (Object e, StackTrace? st) {},
-                                        child: photo.isEmpty
-                                            ? Text(
-                                                name[0].toUpperCase(),
-                                                style: const TextStyle(
-                                                    fontWeight:
-                                                        FontWeight.w900))
-                                            : null,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Flexible(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: <Widget>[
-                                          Text(name,
-                                              maxLines: 1,
-                                              overflow:
-                                                  TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                  color: Colors.white,
-                                                  fontSize: 14,
-                                                  fontWeight:
-                                                      FontWeight.w800)),
-                                          Text(
-                                              '@${name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '')}',
-                                              maxLines: 1,
-                                              overflow:
-                                                  TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                  color: Colors.white70,
-                                                  fontSize: 11)),
-                                        ],
-                                      ),
-                                    ),
-                                  ]),
-                            )),
+                                    Text(name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w800,
+                                            height: 1.2,
+                                            shadows: <Shadow>[
+                                              Shadow(
+                                                  color: Colors.black87,
+                                                  blurRadius: 6)
+                                            ])),
+                                    Text('@${_handleOf(item, name)}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                            color: Color(0xFFC9C9C9),
+                                            fontSize: 12.5,
+                                            height: 1.25)),
+                                  ],
+                                ),
+                              ),
+                            ),
                             const SizedBox(width: 10),
                             ListenableBuilder(
                               listenable: actressSaved.ids,
-                              builder:
-                                  (BuildContext c, Widget? child) =>
-                                      OutlinedButton(
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.white,
-                                  side: const BorderSide(
-                                      color: Color(0xFFFF2FB3)),
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 12, vertical: 4),
-                                  minimumSize: Size.zero,
-                                  tapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                  shape: RoundedRectangleBorder(
-                                      borderRadius:
-                                          BorderRadius.circular(18)),
-                                ),
-                                onPressed: () =>
-                                    actressSaved.toggle(name),
-                                child: Text(
-                                    actressSaved.has(name)
-                                        ? 'Following'
-                                        : 'Follow',
-                                    style:
-                                        const TextStyle(fontSize: 12)),
-                              ),
+                              builder: (BuildContext c, Widget? child) {
+                                final bool on = actressSaved.has(name);
+                                return Material(
+                                  color: on ? Colors.black45 : _red,
+                                  shape: StadiumBorder(
+                                      side: on
+                                          ? const BorderSide(
+                                              color: Colors.white,
+                                              width: 1.5)
+                                          : BorderSide.none),
+                                  child: InkWell(
+                                    customBorder: const StadiumBorder(),
+                                    onTap: () => _toggleFollow(name,
+                                        avatarUrl, _handleOf(item, name)),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 17, vertical: 8),
+                                      child: Text(
+                                          on ? 'Following' : 'Follow',
+                                          style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w800)),
+                                    ),
+                                  ),
+                                );
+                              },
                             ),
                           ]),
-                        const SizedBox(height: 8),
+                        const SizedBox(height: 10),
                         Row(
-                          crossAxisAlignment: CrossAxisAlignment.end,
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
                             if (item.isUncensored) ...<Widget>[
                               const UBadge(),
@@ -9489,74 +10084,64 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                             ],
                             Expanded(
                               child: Text(item.title,
-                                  maxLines: expanded ? 6 : 2,
+                                  maxLines: expanded ? 6 : 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
                                       color: Colors.white,
-                                      fontSize: 13.5)),
+                                      fontSize: 14.5,
+                                      fontWeight: FontWeight.w600,
+                                      shadows: <Shadow>[
+                                        Shadow(
+                                            color: Colors.black87,
+                                            blurRadius: 6)
+                                      ])),
                             ),
-                            if (item.title.length > 70)
-                              InkWell(
-                                onTap: () => setState(() {
-                                  if (expanded) {
-                                    _expandedTitles.remove(item.url);
-                                  } else {
-                                    _expandedTitles.add(item.url);
-                                  }
-                                }),
-                                child: Padding(
-                                  padding:
-                                      const EdgeInsets.only(left: 6),
-                                  child: Text(
-                                      expanded ? 'less' : 'more',
-                                      style: const TextStyle(
-                                          color: Colors.white70,
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w700)),
-                                ),
+                            InkWell(
+                              onTap: () => setState(() {
+                                if (expanded) {
+                                  _expandedTitles.remove(item.url);
+                                } else {
+                                  _expandedTitles.add(item.url);
+                                }
+                              }),
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(8, 2, 4, 2),
+                                child: Text(expanded ? 'less' : 'more...',
+                                    style: const TextStyle(
+                                        color: Color(0xFFC9C9C9),
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w600)),
                               ),
+                            ),
+                            InkWell(
+                              onTap: () => _dotsSheet(item, name, avatarUrl),
+                              child: const Padding(
+                                padding: EdgeInsets.fromLTRB(4, 0, 4, 2),
+                                child: Text('•••',
+                                    style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: 1)),
+                              ),
+                            ),
                           ],
                         ),
-                        const SizedBox(height: 6),
-                        Row(children: <Widget>[
-                          Expanded(
+                        if (expanded)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
                             child: Text(
                                 <String>[
                                   if (item.code.isNotEmpty) item.code,
                                   if (item.durationSec > 0)
                                     _fmtDuration(item.durationSec),
-                                  if (srv != null && srv.quality > 0)
-                                    '${srv.quality}p',
-                                  '${i + 1}/${_items.length}',
+                                  if (item.views > 0)
+                                    '${_fmtCount(item.views)} views',
                                 ].join(' · '),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 11.5)),
+                                    color: Color(0xFFD6D6D6),
+                                    fontSize: 12.5)),
                           ),
-                          FilledButton.icon(
-                            style: FilledButton.styleFrom(
-                              backgroundColor:
-                                  const Color(0xFFFF2FB3),
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 12, vertical: 6),
-                              minimumSize: Size.zero,
-                              tapTargetSize:
-                                  MaterialTapTargetSize.shrinkWrap,
-                            ),
-                            icon: const Icon(Icons.play_arrow,
-                                size: 17),
-                            label: Text(
-                                srv == null
-                                    ? 'Play'
-                                    : 'Play ${srv.quality > 0 ? '${srv.quality}p' : ''}',
-                                style:
-                                    const TextStyle(fontSize: 12.5)),
-                            onPressed: () => _play(i, manual: true),
-                          ),
-                        ]),
                       ],
                     ),
                   ),
@@ -9594,6 +10179,7 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
   bool _error = false;
   int _page = 0; // last page loaded
   String _sort = 'latest'; // latest | popular
+  bool _sortOpen = false;
   final ScrollController _scroll = ScrollController();
 
   @override
@@ -9701,9 +10287,11 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
 
   static String _compactViews(int v) {
     if (v >= 1000000) {
-      return '${(v / 1000000).toStringAsFixed(1)}M';
+      return '${(v / 1000000).toStringAsFixed(1)}M'.replaceAll('.0M', 'M');
     }
-    if (v >= 1000) return '${(v / 1000).toStringAsFixed(1)}K';
+    if (v >= 1000) {
+      return '${(v / 1000).toStringAsFixed(1)}K'.replaceAll('.0K', 'K');
+    }
     return '$v';
   }
 
@@ -9711,284 +10299,602 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
   Widget build(BuildContext context) =>
       _gateGuard(() => _buildOpen(context));
 
+  Widget _avatar(double radius) => Container(
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          border: Border.all(color: const Color(0xFFE50914), width: 2.5),
+        ),
+        child: CircleAvatar(
+          radius: radius,
+          backgroundColor: const Color(0xFF262626),
+          backgroundImage:
+              widget.photo.isEmpty ? null : DiskImage(widget.photo),
+          onBackgroundImageError:
+              widget.photo.isEmpty ? null : (Object e, StackTrace? st) {},
+          child: widget.photo.isEmpty
+              ? Text(widget.name.isEmpty ? '?' : widget.name[0].toUpperCase(),
+                  style: TextStyle(
+                      color: Colors.white,
+                      fontSize: radius * 0.8,
+                      fontWeight: FontWeight.w900))
+              : null,
+        ),
+      );
+
+  // Old Javtiful shorts profile (screenshots 2026-12-24): black,
+  // grey back square + name + small avatar, big red-ring avatar,
+  // name, count over SHORTS, red Visit profile pill, Latest
+  // dropdown (Latest / Popular) at the right, tight 3-column grid.
   Widget _buildOpen(BuildContext context) {
     final List<JavItem> shown = _shown;
     return Scaffold(
-      backgroundColor: const Color(0xFF1A0A20),
-      body: Container(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: <Color>[
-              Color(0xFF2A0A2E),
-              Color(0xFF1A0A20),
-              OnairGlass.deepBase,
-            ],
-          ),
-        ),
-        child: SafeArea(
-          child: DefaultTextStyle.merge(
-            style: const TextStyle(color: Color(0xFFF4EEFA)),
-            child: CustomScrollView(
-              controller: _scroll,
-              slivers: <Widget>[
-                SliverToBoxAdapter(
-                  child: Column(children: <Widget>[
-                    Row(children: <Widget>[
-                      Padding(
-                        padding: const EdgeInsets.only(left: 10, top: 6),
-                        child: InkWell(
-                          onTap: () =>
-                              Navigator.of(context).maybePop(),
-                          customBorder: const CircleBorder(),
-                          child: Container(
-                            width: 34,
-                            height: 34,
-                            decoration: const BoxDecoration(
-                              color: Color(0xFFFF2FB3),
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(Icons.chevron_left,
-                                color: Colors.white, size: 20),
+      backgroundColor: Colors.black,
+      body: SafeArea(
+        child: DefaultTextStyle.merge(
+          style: const TextStyle(color: Colors.white),
+          child: CustomScrollView(
+            controller: _scroll,
+            slivers: <Widget>[
+              SliverToBoxAdapter(
+                child: Column(children: <Widget>[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                    child: Row(children: <Widget>[
+                      InkWell(
+                        onTap: () => Navigator.of(context).maybePop(),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          width: 34,
+                          height: 34,
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF4A4A4A),
+                            borderRadius: BorderRadius.circular(8),
                           ),
+                          child: const Icon(Icons.chevron_left,
+                              color: Colors.white, size: 22),
                         ),
                       ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Text(widget.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 19, fontWeight: FontWeight.w800)),
+                      ),
+                      _avatar(19),
                     ]),
-                    const SizedBox(height: 10),
-                    Container(
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                            color: const Color(0xFFFF2FB3), width: 2.5),
-                      ),
-                      child: CircleAvatar(
-                        radius: 44,
-                        backgroundImage: widget.photo.isEmpty
-                            ? null
-                            : NetworkImage(widget.photo),
-                        onBackgroundImageError:
-                            (Object e, StackTrace? st) {},
-                        child: widget.photo.isEmpty
-                            ? Text(
-                                widget.name.isEmpty
-                                    ? '?'
-                                    : widget.name[0].toUpperCase(),
-                                style: const TextStyle(
-                                    fontSize: 34,
-                                    fontWeight: FontWeight.w900))
-                            : null,
-                      ),
+                  ),
+                  const SizedBox(height: 26),
+                  _avatar(58),
+                  const SizedBox(height: 14),
+                  Text(widget.name,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                          fontSize: 26, fontWeight: FontWeight.w900)),
+                  const SizedBox(height: 12),
+                  Text(_busy ? '…' : '${_items.length}${_exhausted ? '' : '+'}',
+                      style: const TextStyle(
+                          fontSize: 21, fontWeight: FontWeight.w900)),
+                  const Text('SHORTS',
+                      style: TextStyle(
+                          color: Color(0xFF9A9A9A),
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.6)),
+                  const SizedBox(height: 18),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFFE50914),
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 54, vertical: 14),
+                      shape: const StadiumBorder(),
                     ),
-                    const SizedBox(height: 10),
-                    Text(widget.name,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            fontSize: 20, fontWeight: FontWeight.w900)),
-                    const SizedBox(height: 3),
-                    Text(
-                        _busy
-                            ? 'SHORTS'
-                            : '${_items.length}${_exhausted ? '' : '+'} SHORTS',
-                        style: const TextStyle(
-                            color: Colors.white70,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 1.2)),
-                    const SizedBox(height: 12),
-                    Padding(
-                      padding:
-                          const EdgeInsets.symmetric(horizontal: 16),
-                      child: SizedBox(
-                        width: double.infinity,
-                        child: FilledButton(
-                          style: FilledButton.styleFrom(
-                            backgroundColor: const Color(0xFFE5484D),
-                            foregroundColor: Colors.white,
-                            padding:
-                                const EdgeInsets.symmetric(vertical: 13),
-                            shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(24)),
-                          ),
-                          // Star profile in JAV theme, never generic.
-                          onPressed: () => pushOnce(
-                              context,
-                              MaterialPageRoute<void>(
-                                  builder: (_) => ActressProfileScreen(
-                                      name: widget.name,
-                                      javTheme: true))),
-                          child: const Text('Visit profile',
-                              style:
-                                  TextStyle(fontWeight: FontWeight.w800)),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                    // Star profile in JAV theme, never generic.
+                    onPressed: () => pushOnce(
+                        context,
+                        MaterialPageRoute<void>(
+                            builder: (_) => ActressProfileScreen(
+                                name: widget.name, javTheme: true))),
+                    child: const Text('Visit profile ›',
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w800)),
+                  ),
+                  const SizedBox(height: 22),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
                       children: <Widget>[
-                        for (final List<String> t in const <List<String>>[
-                          <String>['latest', 'Latest'],
-                          <String>['popular', 'Popular'],
-                        ])
-                          Padding(
-                            padding:
-                                const EdgeInsets.symmetric(horizontal: 6),
-                            child: ChoiceChip(
-                              label: Text(t[1]),
-                              selected: _sort == t[0],
-                              selectedColor: const Color(0xFFFF2FB3),
-                              backgroundColor: const Color(0xFF2A0A2E),
-                              labelStyle: TextStyle(
-                                  color: _sort == t[0]
-                                      ? Colors.white
-                                      : Colors.white70),
-                              side: const BorderSide(
-                                  color: Color(0x59FF50C8)),
-                              onSelected: (_) =>
-                                  setState(() => _sort = t[0]),
+                        InkWell(
+                          onTap: () =>
+                              setState(() => _sortOpen = !_sortOpen),
+                          borderRadius: BorderRadius.circular(99),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 18, vertical: 10),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF1A1A1A),
+                              borderRadius: BorderRadius.circular(99),
+                              border: Border.all(color: Colors.white24),
                             ),
+                            child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Text(
+                                      _sort == 'popular'
+                                          ? 'Popular'
+                                          : 'Latest',
+                                      style: const TextStyle(
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w700)),
+                                  const SizedBox(width: 8),
+                                  Icon(
+                                      _sortOpen
+                                          ? Icons.keyboard_arrow_up
+                                          : Icons.keyboard_arrow_down,
+                                      color: Colors.white,
+                                      size: 20),
+                                ]),
+                          ),
+                        ),
+                        if (_sortOpen)
+                          Container(
+                            width: 190,
+                            margin: const EdgeInsets.only(top: 8),
+                            padding: const EdgeInsets.all(6),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF1D1026),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: Colors.white12),
+                            ),
+                            child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  for (final List<String> t
+                                      in const <List<String>>[
+                                    <String>['latest', 'Latest'],
+                                    <String>['popular', 'Popular'],
+                                  ])
+                                    InkWell(
+                                      onTap: () => setState(() {
+                                        _sort = t[0];
+                                        _sortOpen = false;
+                                      }),
+                                      borderRadius:
+                                          BorderRadius.circular(10),
+                                      child: Container(
+                                        width: double.infinity,
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 14, vertical: 11),
+                                        decoration: BoxDecoration(
+                                          color: _sort == t[0]
+                                              ? const Color(0xFF4A0E18)
+                                              : Colors.transparent,
+                                          borderRadius:
+                                              BorderRadius.circular(10),
+                                          border: Border.all(
+                                              color: _sort == t[0]
+                                                  ? const Color(0xFFE50914)
+                                                  : Colors.transparent),
+                                        ),
+                                        child: Text(t[1],
+                                            style: const TextStyle(
+                                                fontSize: 15.5,
+                                                fontWeight:
+                                                    FontWeight.w700)),
+                                      ),
+                                    ),
+                                ]),
                           ),
                       ],
                     ),
-                    const SizedBox(height: 12),
-                  ]),
-                ),
-                if (_busy)
-                  const SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: Center(child: CircularProgressIndicator()),
-                  )
-                else if (shown.isEmpty)
-                  SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: Center(
-                      child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            const Text('No shorts loaded'),
-                            TextButton(
-                                onPressed: _loadFirst,
-                                child: const Text('Retry')),
+                  ),
+                  const SizedBox(height: 12),
+                ]),
+              ),
+              if (_busy)
+                const SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(child: CircularProgressIndicator()),
+                )
+              else if (shown.isEmpty)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const Text('No shorts loaded'),
+                          TextButton(
+                              onPressed: _loadFirst,
+                              child: const Text('Retry')),
+                        ]),
+                  ),
+                )
+              else ...<Widget>[
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(4, 0, 4, 4),
+                  sliver: SliverGrid.builder(
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 3,
+                      crossAxisSpacing: 4,
+                      mainAxisSpacing: 4,
+                      childAspectRatio: 0.62,
+                    ),
+                    itemCount: shown.length,
+                    itemBuilder: (BuildContext c, int i) {
+                      final JavItem item = shown[i];
+                      return InkWell(
+                        onTap: () => pushOnce(
+                            context,
+                            MaterialPageRoute<void>(
+                                builder: (_) => JavShortsScreen(
+                                      actress: widget.name,
+                                      initialItems: shown,
+                                      startIndex: i,
+                                    ))),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(6),
+                          child: Stack(fit: StackFit.expand, children: <Widget>[
+                            _itemPoster(item, cacheWidth: 300),
+                            const Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                              height: 56,
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment.topCenter,
+                                    end: Alignment.bottomCenter,
+                                    colors: <Color>[
+                                      Colors.transparent,
+                                      Color(0x99000000),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Positioned(
+                              left: 6,
+                              right: 6,
+                              bottom: 5,
+                              child: Row(children: <Widget>[
+                                if (item.views > 0) ...<Widget>[
+                                  const Icon(Icons.play_arrow,
+                                      color: Colors.white, size: 14),
+                                  const SizedBox(width: 2),
+                                  Text(_compactViews(item.views),
+                                      style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w800)),
+                                ],
+                                const Spacer(),
+                                if (item.durationSec > 0)
+                                  Text(_fmtDuration(item.durationSec),
+                                      style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w800)),
+                              ]),
+                            ),
                           ]),
-                    ),
-                  )
-                else ...<Widget>[
-                  SliverPadding(
-                    padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-                    sliver: SliverGrid.builder(
-                      gridDelegate:
-                          const SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: 3,
-                        crossAxisSpacing: 6,
-                        mainAxisSpacing: 6,
-                        childAspectRatio: 0.62,
-                      ),
-                      itemCount: shown.length,
-                      itemBuilder: (BuildContext c, int i) {
-                        final JavItem item = shown[i];
-                        return InkWell(
-                          onTap: () => pushOnce(
-                              context,
-                              MaterialPageRoute<void>(
-                                  builder: (_) => JavShortsScreen(
-                                        actress: widget.name,
-                                        initialItems: shown,
-                                        startIndex: i,
-                                      ))),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(10),
-                            child: Stack(
-                                fit: StackFit.expand,
-                                children: <Widget>[
-                                  _itemPoster(item, cacheWidth: 300),
-                                  const Positioned(
-                                    left: 0,
-                                    right: 0,
-                                    bottom: 0,
-                                    height: 56,
-                                    child: DecoratedBox(
-                                      decoration: BoxDecoration(
-                                        gradient: LinearGradient(
-                                          begin: Alignment.topCenter,
-                                          end: Alignment.bottomCenter,
-                                          colors: <Color>[
-                                            Colors.transparent,
-                                            Color(0x99000000),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  Positioned(
-                                    left: 6,
-                                    right: 6,
-                                    bottom: 5,
-                                    child: Row(children: <Widget>[
-                                      if (item.views > 0) ...<Widget>[
-                                        const Icon(
-                                            Icons.remove_red_eye_outlined,
-                                            color: Colors.white,
-                                            size: 13),
-                                        const SizedBox(width: 3),
-                                        Text(_compactViews(item.views),
-                                            style: const TextStyle(
-                                                color: Colors.white,
-                                                fontSize: 10.5,
-                                                fontWeight:
-                                                    FontWeight.w700)),
-                                      ],
-                                      const Spacer(),
-                                      if (item.durationSec > 0)
-                                        Text(
-                                            _fmtDuration(
-                                                item.durationSec),
-                                            style: const TextStyle(
-                                                color: Colors.white,
-                                                fontSize: 10.5,
-                                                fontWeight:
-                                                    FontWeight.w700)),
-                                    ]),
-                                  ),
-                                ]),
-                          ),
-                        );
-                      },
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 18),
+                    child: Center(
+                      child: _error
+                          ? TextButton.icon(
+                              onPressed: () {
+                                setState(() => _error = false);
+                                _loadMore();
+                              },
+                              icon: const Icon(Icons.refresh, size: 16),
+                              label: const Text('Retry loading more'),
+                            )
+                          : _exhausted
+                              ? const Text('End of shorts',
+                                  style: TextStyle(color: Colors.white54))
+                              : const SizedBox(
+                                  width: 24,
+                                  height: 24,
+                                  child: CircularProgressIndicator(
+                                      strokeWidth: 2.4)),
                     ),
                   ),
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 18),
-                      child: Center(
-                        child: _error
-                            ? TextButton.icon(
-                                onPressed: () {
-                                  setState(() => _error = false);
-                                  _loadMore();
-                                },
-                                icon: const Icon(Icons.refresh, size: 16),
-                                label: const Text('Retry loading more'),
-                              )
-                            : _exhausted
-                                ? const Text('End of shorts',
-                                    style:
-                                        TextStyle(color: Colors.white54))
-                                : const SizedBox(
-                                    width: 24,
-                                    height: 24,
-                                    child: CircularProgressIndicator(
-                                        strokeWidth: 2.4)),
-                      ),
-                    ),
-                  ),
-                ],
+                ),
               ],
-            ),
+            ],
           ),
         ),
       ),
     );
   }
+}
+
+/// Shorts library (old hamburger menu): Following / Saved / Liked.
+/// Follow, bookmark and heart persist locally (LocalMarks +
+/// ShortsMeta bridge prefs); tap a short = reel at that short,
+/// tap a followed actress = her shorts profile. Honest empty
+/// states, no fake rows.
+class JavShortsLibraryScreen extends StatefulWidget {
+  const JavShortsLibraryScreen({super.key, this.initialTab = 'following'});
+  final String initialTab; // following | saved | liked
+  @override
+  State<JavShortsLibraryScreen> createState() =>
+      _JavShortsLibraryState();
+}
+
+class _JavShortsLibraryState extends State<JavShortsLibraryScreen> {
+  late String _tab = widget.initialTab;
+
+  @override
+  void initState() {
+    super.initState();
+    ShortsMeta.load().then((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  static String _compact(int v) {
+    if (v >= 1000000) {
+      return '${(v / 1000000).toStringAsFixed(1)}M'.replaceAll('.0M', 'M');
+    }
+    if (v >= 1000) {
+      return '${(v / 1000).toStringAsFixed(1)}K'.replaceAll('.0K', 'K');
+    }
+    return '$v';
+  }
+
+  Widget _empty(String text) => Center(
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: Text(text,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Color(0xFF9A9A9A), fontSize: 14)),
+        ),
+      );
+
+  Widget _followingBody() {
+    final List<String> names = actressSaved.ids.value.toList()
+      ..sort((String a, String b) =>
+          ((ShortsMeta.following[b]?['at'] as num?) ?? 0)
+              .compareTo((ShortsMeta.following[a]?['at'] as num?) ?? 0));
+    if (names.isEmpty) {
+      return _empty(
+          'No one followed yet — tap Follow on a short and she will be here.');
+    }
+    return ListView.builder(
+      itemCount: names.length,
+      itemBuilder: (BuildContext c, int i) {
+        final String name = names[i];
+        final Map<String, dynamic> m =
+            ShortsMeta.following[name] ?? <String, dynamic>{};
+        final String photo = '${m['photo'] ?? ''}';
+        final String handle = '${m['handle'] ?? ''}'.isEmpty
+            ? name
+                .toLowerCase()
+                .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+                .replaceAll(RegExp(r'^-+|-+$'), '')
+            : '${m['handle']}';
+        return ListTile(
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+          leading: Container(
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              border: Border.all(color: const Color(0xFFE50914), width: 2),
+            ),
+            child: CircleAvatar(
+              radius: 26,
+              backgroundColor: const Color(0xFF262626),
+              backgroundImage: photo.isEmpty ? null : DiskImage(photo),
+              onBackgroundImageError:
+                  photo.isEmpty ? null : (Object e, StackTrace? st) {},
+              child: photo.isEmpty
+                  ? Text(name.isEmpty ? '?' : name[0].toUpperCase(),
+                      style: const TextStyle(
+                          color: Colors.white, fontWeight: FontWeight.w900))
+                  : null,
+            ),
+          ),
+          title: Text(name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800)),
+          subtitle: Text('@$handle',
+              style: const TextStyle(color: Color(0xFF9A9A9A))),
+          trailing: OutlinedButton(
+            style: OutlinedButton.styleFrom(
+              foregroundColor: Colors.white,
+              side: const BorderSide(color: Colors.white54),
+              shape: const StadiumBorder(),
+            ),
+            onPressed: () async {
+              await actressSaved.toggle(name);
+              await ShortsMeta.rememberFollowing(name, photo, handle);
+            },
+            child: const Text('Following'),
+          ),
+          onTap: () => pushOnce(
+              context,
+              MaterialPageRoute<void>(
+                  builder: (_) =>
+                      JavShortsProfileScreen(name: name, photo: photo))),
+        );
+      },
+    );
+  }
+
+  Widget _gridBody(LocalMarks marks, String emptyText) {
+    final List<JavItem> items = ShortsMeta.listFor(marks);
+    if (items.isEmpty) return _empty(emptyText);
+    return GridView.builder(
+      padding: const EdgeInsets.all(4),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 3,
+        crossAxisSpacing: 4,
+        mainAxisSpacing: 4,
+        childAspectRatio: 0.62,
+      ),
+      itemCount: items.length,
+      itemBuilder: (BuildContext c, int i) {
+        final JavItem item = items[i];
+        return InkWell(
+          onTap: () => pushOnce(
+              context,
+              MaterialPageRoute<void>(
+                  builder: (_) => JavShortsScreen(
+                      initialItems: items, startIndex: i))),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: Stack(fit: StackFit.expand, children: <Widget>[
+              if (item.poster.isEmpty)
+                const DecoratedBox(
+                  decoration: BoxDecoration(color: Color(0xFF262626)),
+                  child: Center(
+                      child: Icon(Icons.play_circle_outline,
+                          color: Colors.white54, size: 34)),
+                )
+              else
+                _itemPoster(item, cacheWidth: 300),
+              const Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                height: 56,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: <Color>[
+                        Colors.transparent,
+                        Color(0x99000000),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 6,
+                right: 6,
+                bottom: 5,
+                child: Row(children: <Widget>[
+                  if (item.views > 0) ...<Widget>[
+                    const Icon(Icons.play_arrow,
+                        color: Colors.white, size: 14),
+                    const SizedBox(width: 2),
+                    Text(_compact(item.views),
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800)),
+                  ],
+                  const Spacer(),
+                  if (item.durationSec > 0)
+                    Text(_fmtDuration(item.durationSec),
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800)),
+                ]),
+              ),
+              Positioned(
+                right: 2,
+                top: 2,
+                child: IconButton(
+                  tooltip: marks == shortSaved ? 'Remove saved' : 'Remove liked',
+                  icon: Icon(
+                      marks == shortSaved
+                          ? Icons.bookmark
+                          : Icons.favorite,
+                      color: const Color(0xFFFF2436),
+                      size: 20),
+                  onPressed: () async {
+                    await marks.toggle(item.url);
+                    await ShortsMeta.rememberItem(item);
+                  },
+                ),
+              ),
+            ]),
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => _gateGuard(() {
+        return Scaffold(
+          backgroundColor: Colors.black,
+          appBar: AppBar(
+            backgroundColor: Colors.black,
+            foregroundColor: Colors.white,
+            elevation: 0,
+            title: const Text('Shorts',
+                style: TextStyle(fontWeight: FontWeight.w900)),
+          ),
+          body: ListenableBuilder(
+            listenable: Listenable.merge(<Listenable>[
+              actressSaved.ids,
+              shortSaved.ids,
+              shortLiked.ids,
+              ShortsMeta.tick,
+            ]),
+            builder: (BuildContext c, Widget? child) =>
+                Column(children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                child: Row(children: <Widget>[
+                  for (final List<String> t in const <List<String>>[
+                    <String>['following', 'Following'],
+                    <String>['saved', 'Saved'],
+                    <String>['liked', 'Liked'],
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        label: Text(t[1]),
+                        selected: _tab == t[0],
+                        selectedColor: const Color(0xFFE50914),
+                        backgroundColor: const Color(0xFF1A1A1A),
+                        labelStyle: TextStyle(
+                            color: _tab == t[0]
+                                ? Colors.white
+                                : const Color(0xFFC9C9C9),
+                            fontWeight: FontWeight.w800),
+                        side: const BorderSide(color: Colors.white24),
+                        onSelected: (_) => setState(() => _tab = t[0]),
+                      ),
+                    ),
+                ]),
+              ),
+              Expanded(
+                child: _tab == 'following'
+                    ? _followingBody()
+                    : _tab == 'saved'
+                        ? _gridBody(shortSaved,
+                            'No saved shorts yet — tap Save (bookmark) on a short and it will be here.')
+                        : _gridBody(shortLiked,
+                            'No liked shorts yet — tap the heart on a short and it will be here.'),
+              ),
+            ]),
+          ),
+        );
+      });
 }
 
 // ---------------------------------------------------------------- JAV AI
@@ -10952,8 +11858,29 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
           Expanded(
             child: _items.isEmpty && !_busy
                 ? Center(
-                    child: Text(
-                        tr('No list loaded — try a site chip / search again')))
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                              tr('No list loaded — try a site chip / search again'),
+                              textAlign: TextAlign.center),
+                          if (widget.title == 'Hentai')
+                            for (final AdultSite s in widget.sites)
+                              if (adultDiag[s.id] != null)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 8),
+                                  child: Text(adultDiag[s.id]!,
+                                      textAlign: TextAlign.center,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall),
+                                ),
+                        ],
+                      ),
+                    ),
+                  )
                 : _grid(context, _items),
           ),
           if (_items.isNotEmpty && !_moreEnd && !_busy)
@@ -11195,7 +12122,7 @@ class _IndianPlatformTitlesState extends State<_IndianPlatformTitlesScreen>
                               child: badPoster(it.poster)
                                   ? _posterPlaceholder(
                                       context, widget.name)
-                                  : Image.network(it.poster,
+                                  : CachedImage(it.poster,
                                       fit: BoxFit.cover,
                                       width: double.infinity,
                                       cacheWidth: 360,
@@ -11985,7 +12912,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                                         ? const Center(
                                             child:
                                                 Icon(Icons.person, size: 44))
-                                        : Image.network(img,
+                                        : CachedImage(img,
                                             fit: BoxFit.cover,
                                             width: double.infinity,
                                             cacheWidth: 300,
@@ -12130,7 +13057,7 @@ class _CreatorScreen extends StatelessWidget {
                                   },
                                   child: img.isEmpty
                                       ? const Icon(Icons.photo)
-                                      : Image.network(img,
+                                      : CachedImage(img,
                                           fit: BoxFit.cover,
                                           cacheWidth: 360,
                                           errorBuilder: (BuildContext c,
@@ -12160,7 +13087,7 @@ class _CreatorScreen extends StatelessWidget {
                       return ListTile(
                         leading: img.isEmpty
                             ? const Icon(Icons.movie)
-                            : Image.network(img,
+                            : CachedImage(img,
                                 width: 72,
                                 height: 48,
                                 fit: BoxFit.cover,
@@ -12640,7 +13567,7 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
                       if (j < shown.length &&
                           shown[j].poster.isNotEmpty) {
                         precacheImage(
-                                ResizeImage(NetworkImage(shown[j].poster),
+                                ResizeImage(DiskImage(shown[j].poster),
                                     width: 720),
                                 context)
                             .catchError((Object _) {});
@@ -12654,7 +13581,7 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
                       fit: StackFit.expand,
                       children: <Widget>[
                         if (r.poster.isNotEmpty)
-                          Image.network(r.poster,
+                          CachedImage(r.poster,
                               fit: BoxFit.cover,
                               cacheWidth: 720,
                               errorBuilder: (BuildContext c, Object e,
@@ -12747,5 +13674,144 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
                   },
                 ),
     );
+  }
+}
+
+
+/// Hub "Shorts" row (old app): 4 tall rounded cards per screen, views
+/// bottom-left, red page dots under the row (one dot per 4 cards, the
+/// active one is a long red pill). Tap a card = reel on that short.
+class _HubShortsRow extends StatefulWidget {
+  const _HubShortsRow({required this.items, required this.onOpen});
+  final List<JavItem> items;
+  final void Function(int index) onOpen;
+  @override
+  State<_HubShortsRow> createState() => _HubShortsRowState();
+}
+
+class _HubShortsRowState extends State<_HubShortsRow> {
+  static const double _pad = 14;
+  static const double _gap = 6;
+  final ScrollController _sc = ScrollController();
+  final ValueNotifier<int> _active = ValueNotifier<int>(0);
+  double _pageW = 1;
+
+  @override
+  void initState() {
+    super.initState();
+    _sc.addListener(() {
+      if (!_sc.hasClients || _pageW <= 0) return;
+      final int pages = (widget.items.length / 4).ceil();
+      final int a = (_sc.offset / _pageW).round().clamp(0, pages - 1);
+      if (a != _active.value) _active.value = a;
+    });
+  }
+
+  @override
+  void dispose() {
+    _sc.dispose();
+    _active.dispose();
+    super.dispose();
+  }
+
+  String _views(int n) {
+    if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1)}M'.replaceAll('.0M', 'M');
+    if (n >= 1000) return '${(n / 1000).toStringAsFixed(1)}K'.replaceAll('.0K', 'K');
+    return '$n';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(builder: (BuildContext c, BoxConstraints cons) {
+      final double inner = cons.maxWidth - _pad * 2;
+      final double w = (inner - _gap * 3) / 4;
+      _pageW = (w + _gap) * 4;
+      final int pages = (widget.items.length / 4).ceil();
+      return Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
+        SizedBox(
+          height: w * 16 / 9,
+          child: ListView.builder(
+            controller: _sc,
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: _pad),
+            itemCount: widget.items.length,
+            itemBuilder: (BuildContext c, int i) {
+              final JavItem it = widget.items[i];
+              return Padding(
+                padding: EdgeInsets.only(right: i == widget.items.length - 1 ? 0 : _gap),
+                child: SizedBox(
+                  width: w,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => widget.onOpen(i),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: Stack(fit: StackFit.expand, children: <Widget>[
+                        const DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: <Color>[Color(0xFF262626), Color(0xFF101010)],
+                            ),
+                          ),
+                        ),
+                        _itemPoster(it, cacheWidth: 300),
+                        const Positioned(
+                          left: 0, right: 0, bottom: 0, height: 60,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.bottomCenter,
+                                end: Alignment.topCenter,
+                                colors: <Color>[Color(0xB8000000), Color(0x00000000)],
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (it.views > 0)
+                          Positioned(
+                            left: 7, bottom: 6,
+                            child: Row(mainAxisSize: MainAxisSize.min, children: <Widget>[
+                              const Icon(Icons.play_arrow, color: Colors.white, size: 13),
+                              const SizedBox(width: 1),
+                              Text(_views(it.views),
+                                  style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w800,
+                                      shadows: <Shadow>[Shadow(color: Colors.black87, blurRadius: 4)])),
+                            ]),
+                          ),
+                      ]),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+        if (pages > 1)
+          ValueListenableBuilder<int>(
+            valueListenable: _active,
+            builder: (BuildContext c, int a, Widget? _) => Padding(
+              padding: const EdgeInsets.only(top: 8, bottom: 2),
+              child: Row(mainAxisAlignment: MainAxisAlignment.center, children: <Widget>[
+                for (int i = 0; i < pages; i++)
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 200),
+                    margin: const EdgeInsets.symmetric(horizontal: 2.5),
+                    width: i == a ? 18 : 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: i == a ? const Color(0xFFE50914) : const Color(0xFF4D4D4D),
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                  ),
+              ]),
+            ),
+          ),
+      ]);
+    });
   }
 }

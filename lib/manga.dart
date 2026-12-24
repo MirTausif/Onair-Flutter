@@ -9,6 +9,7 @@
 // POST /manga-ocr (Gemini vision OCR+Bangla, spec in adult_fetch.dart
 // workerMangaOcrBangla); until that Worker route answers, paste-text
 // -> /subtr fallback. Results cached per chapter+page in a pref.
+import 'net_image.dart';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -1312,7 +1313,7 @@ class _MangaState extends State<MangaScreen> {
                               child: e.item.cover.isEmpty
                                   ? const Center(
                                       child: Icon(Icons.menu_book))
-                                  : Image.network(e.item.cover,
+                                  : CachedImage(e.item.cover,
                                       headers: mangaImageHeaders(e.item),
                                       fit: BoxFit.cover,
                                       cacheWidth: 180,
@@ -1406,7 +1407,7 @@ class _MangaState extends State<MangaScreen> {
                                 child: m.cover.isEmpty
                                     ? const Center(
                                         child: Icon(Icons.menu_book))
-                                    : Image.network(m.cover,
+                                    : CachedImage(m.cover,
                                         headers: mangaImageHeaders(m),
                                         fit: BoxFit.cover,
                                         width: double.infinity,
@@ -1589,7 +1590,7 @@ class _MangaDetailState extends State<MangaDetailScreen> {
               .isNotEmpty)
             ClipRRect(
               borderRadius: BorderRadius.circular(14),
-              child: Image.network(
+              child: CachedImage(
                   widget.item.cover.isNotEmpty ? widget.item.cover : _cover,
                   headers: mangaImageHeaders(widget.item),
                   height: 260,
@@ -2154,7 +2155,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                           return InteractiveViewer(
                             minScale: 1,
                             maxScale: 4,
-                            child: Image.network(_pages[i],
+                            child: CachedImage(_pages[i],
                                 headers: mangaImageHeaders(_sourceItem,
                                     referer: _sourceChapter.url),
                                 fit: BoxFit.contain,

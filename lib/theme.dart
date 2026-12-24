@@ -1346,7 +1346,10 @@ class _MarqueeRowState extends State<MarqueeRow>
   Widget build(BuildContext context) {
     _covered = !(ModalRoute.of(context)?.isCurrent ?? true);
     if (widget.itemCount == 0) return SizedBox(height: widget.height);
-    return SizedBox(
+    // Own repaint layer: the row moves every frame; without this the
+    // whole page behind it (banner, rows, cards) repainted each frame.
+    return RepaintBoundary(
+        child: SizedBox(
       height: widget.height,
       child: NotificationListener<ScrollNotification>(
         onNotification: (ScrollNotification n) {
@@ -1377,6 +1380,6 @@ class _MarqueeRowState extends State<MarqueeRow>
           ),
         ),
       ),
-    );
+    ));
   }
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'net_image.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -368,7 +369,7 @@ class _EpgGuideState extends State<EpgGuideScreen> {
                             width: 46,
                             height: 46,
                             child: c.logo.startsWith('http')
-                                ? Image.network(c.logo,
+                                ? CachedImage(c.logo,
                                     cacheWidth: 140,
                                     errorBuilder: (_, __, ___) =>
                                         const Icon(Icons.live_tv))
