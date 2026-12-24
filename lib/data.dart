@@ -130,15 +130,8 @@ void _publishRecent(List<Channel> next) {
 Channel _fillRecent(Channel c, Channel? known) {
   if (known == null) return c;
   String pick(String a, String b) => a.trim().isNotEmpty ? a : b;
-  // A saved name that is only initials ('CJ') is not a title:
-  // the library row's real name wins so the card is never a
-  // bare initials tile with an initials title (problems 1/32).
-  final saved = c.name.trim();
-  final junkName = saved.length <= 3 &&
-      !saved.contains(' ') &&
-      known.name.trim().length > saved.length;
   return Channel(
-      junkName ? known.name : pick(c.name, known.name),
+      pick(c.name, known.name),
       c.url,
       pick(c.group, known.group),
       pick(c.category, known.category),
@@ -151,16 +144,6 @@ String _recentNameKey(String name) => name
     .toLowerCase()
     .replaceAll(_nameBracket, '')
     .replaceAll(_nameNonAlnum, '');
-
-/// Stream identity ignoring the rotating token query: the native
-/// player saves the resolved url (token and all), the library row
-/// carries the bare one, so exact-url match missed and the Home
-/// tile stayed a blank initials tile ('CJ', problems 1/32).
-String _recentUrlKey(String url) {
-  final u = Uri.tryParse(url.trim());
-  if (u == null || u.host.isEmpty) return '';
-  return '${u.host.toLowerCase()}${u.path}';
-}
 
 /// loadRecent usually runs before the library exists (startup:
 /// loadLibrary fires it, then nulls the library), so its url
@@ -185,46 +168,19 @@ void _enrichRecentFromLibrary() {
     for (final c in cur)
       if (!c.logo.startsWith('http')) _recentNameKey(c.name)
   }..remove('');
-  final wantedKeys = {
-    for (final c in cur)
-      if (!c.logo.startsWith('http')) _recentUrlKey(c.url)
-  }..remove('');
-  final wantedTvg = {
-    for (final c in cur)
-      if (!c.logo.startsWith('http') && c.tvgId.trim().isNotEmpty)
-        c.tvgId.trim().toLowerCase()
-  };
   final byUrl = <String, Channel>{};
   final byName = <String, Channel>{};
-  final byKey = <String, Channel>{};
-  final byTvg = <String, Channel>{};
   for (final ch in lib.channels) {
     if (wantedUrls.contains(ch.url)) byUrl.putIfAbsent(ch.url, () => ch);
-    if (!ch.logo.startsWith('http')) continue;
-    if (wantedNames.isNotEmpty) {
+    if (wantedNames.isNotEmpty && ch.logo.startsWith('http')) {
       final k = _recentNameKey(ch.name);
       if (wantedNames.contains(k)) byName.putIfAbsent(k, () => ch);
     }
-    if (wantedKeys.isNotEmpty) {
-      final k = _recentUrlKey(ch.url);
-      if (wantedKeys.contains(k)) byKey.putIfAbsent(k, () => ch);
-    }
-    if (wantedTvg.isNotEmpty && ch.tvgId.trim().isNotEmpty) {
-      final k = ch.tvgId.trim().toLowerCase();
-      if (wantedTvg.contains(k)) byTvg.putIfAbsent(k, () => ch);
-    }
   }
-  if (byUrl.isEmpty && byName.isEmpty && byKey.isEmpty && byTvg.isEmpty) {
-    return;
-  }
+  if (byUrl.isEmpty && byName.isEmpty) return;
   _publishRecent([
     for (final c in cur)
-      _fillRecent(
-          c,
-          byUrl[c.url] ??
-              byKey[_recentUrlKey(c.url)] ??
-              byTvg[c.tvgId.trim().toLowerCase()] ??
-              byName[_recentNameKey(c.name)])
+      _fillRecent(c, byUrl[c.url] ?? byName[_recentNameKey(c.name)])
   ]);
 }
 

@@ -763,33 +763,13 @@ bool isLoopbackOrMetadataHost(String host) {
     final int b = int.parse(parts[1]);
     return a == 127 || a == 0 || (a == 169 && b == 254);
   }
-  // Short numeric forms resolvers still read as IPv4:
-  // 127.1, 127.0.1, 0.1, 169.254.1.
-  final List<String> numParts = h.split('.');
-  if (numParts.length >= 2 &&
-      numParts.every((String p) => RegExp(r'^\d{1,4}$').hasMatch(p))) {
-    final int a = int.parse(numParts[0]);
-    final int b = int.parse(numParts[1]);
-    return a == 127 || a == 0 || (a == 169 && b == 254);
-  }
-  if (!h.contains(':')) return false;
-  // Expanded / v4-mapped spellings of the same loopback address:
-  // 0:0:0:0:0:0:0:1 and ::ffff:127.0.0.1 slipped past the short
-  // forms and still resolve to this phone (Lane B recheck).
-  final String bare = h.replaceAll('[', '').replaceAll(']', '');
-  if (bare == '::1' ||
-      bare == '::' ||
-      bare.startsWith('fe8') ||
-      bare.startsWith('fe9') ||
-      bare.startsWith('fea') ||
-      bare.startsWith('feb')) {
-    return true;
-  }
-  final String last = bare.split(':').last;
-  if (last.contains('.')) {
-    return isLoopbackOrMetadataHost(last);
-  }
-  return RegExp(r'^(0{1,4}:){7}0{0,3}[01]$').hasMatch(bare);
+  return h.contains(':') &&
+      (h == '::1' ||
+          h == '::' ||
+          h.startsWith('fe8') ||
+          h.startsWith('fe9') ||
+          h.startsWith('fea') ||
+          h.startsWith('feb'));
 }
 
 bool _isWebUrl(String url) {

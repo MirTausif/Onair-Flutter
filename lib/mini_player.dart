@@ -531,12 +531,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
         !_everPlayed &&
         !_playing &&
         merged.any((MiniVariant v) =>
-            v.status == 2 &&
-            !_failed.contains(v.url) &&
-            // Part13: a late green LOW rung must not downgrade
-            // a higher-quality row still loading; watchdog /
-            // auto-next reaches it on a real stall/error.
-            (cur.quality <= 0 || v.quality >= cur.quality));
+            v.status == 2 && !_failed.contains(v.url));
     final bool curFailed = cur == null ||
         _failed.contains(cur.url) ||
         _error.isNotEmpty ||
@@ -581,14 +576,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
           _loading = false;
           _errTicks = 0;
           _stallTicks = 0;
-          // New stream: watchdog counters/ever-played from the
-          // old server must not kill it on its first poll (a
-          // late green arriving at no-frame tick 29 died at 30
-          // without ever being tried).
-          _noFrameTicks = 0;
-          _blackTicks = 0;
-          _everPlayed = false;
-          _lastBufferedMs = -1;
           _lastPosMs = -1;
         }
       }
@@ -650,20 +637,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
                 list.indexWhere((v) => v.url != playingUrl);
             _index = alt >= 0 ? alt : keep;
             _resumeMs = _posMs;
-            _everPlayed = false;
-            _noFrameTicks = 0;
-            _blackTicks = 0;
-            _lastBufferedMs = -1;
             _nonce++;
             _buffering = true;
             _wantPlay = true;
             _error = '';
           } else if (_index < 0 || playingUrl == null) {
             _index = 0;
-            _everPlayed = false;
-            _noFrameTicks = 0;
-            _blackTicks = 0;
-            _lastBufferedMs = -1;
             _nonce++;
             _buffering = true;
           } else {
@@ -671,10 +650,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
             // keep the position on the new best server.
             _index = 0;
             _resumeMs = _posMs;
-            _everPlayed = false;
-            _noFrameTicks = 0;
-            _blackTicks = 0;
-            _lastBufferedMs = -1;
             _nonce++;
             _buffering = true;
           }
@@ -851,9 +826,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
             _wantPlay = true;
             _blackTicks = 0;
             _stallTicks = 0;
-            _noFrameTicks = 0;
-            _everPlayed = false;
-            _lastBufferedMs = -1;
             _lastPosMs = -1;
             if (!keepPosition) _resumeMs = 0;
           }
@@ -1087,22 +1059,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
         if (at > 0) await _send('seekTo', {'positionMs': at});
       }
       if (err.isNotEmpty) {
-        // Unsupported-container / parse errors are definitive
-        // for THIS file (Streamtape get_video JSON/HTML body:
-        // 'failed parsing unsupported', 2026-12-25) — waiting
-        // two polls only delayed auto-next to Mixdrop/Dood.
-        // Give up on this server at once; _onStreamError tries
-        // every remaining queue server (green>yellow>red tail)
-        // and reports only after ALL of them failed.
-        final String lowErr = err.toLowerCase();
-        final bool definitive = lowErr.contains('unsupported') ||
-            lowErr.contains('parsing') ||
-            lowErr.contains('container') ||
-            lowErr.contains('unrecognized') ||
-            lowErr.contains('malformed');
-        // Other errors: two consecutive polls (~0.8 s) before
-        // giving up; one flicker must not skip a playable one.
-        if (definitive || ++_errTicks >= 2) {
+        // Two consecutive error polls (~0.8 s) before giving up on
+        // this server: one flicker must not skip a playable one.
+        if (++_errTicks >= 2) {
           _errTicks = 0;
           _onStreamError('PLAYER ERROR $err');
         }
@@ -2560,9 +2519,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
         // is a compact row under the storyline (below); only
         // an empty queue shows the prominent block here.
         if (_variants.isEmpty) _verifySection(c, compact: false),
-        // Settled-empty too (Part12): variants empty with no
-        // error/loading left the lower half empty black.
-        if (_error.isNotEmpty || _variants.isEmpty)
+        if (_error.isNotEmpty || (_loading && _variants.isEmpty))
           _failedSection(c),
         if (about.isNotEmpty) ...[
           const SizedBox(height: 10),

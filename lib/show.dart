@@ -14,9 +14,6 @@ import 'adult_fetch.dart'
     show
         JavCatalogue,
         JavItem,
-        cardUrlKey,
-        canonicalSiteId,
-        normalizeCode,
         PordaxPost,
         hentaiSites,
         imageHeadersFor,
@@ -1007,167 +1004,6 @@ class _ShowScreenState extends State<ShowScreen> {
   bool _adultBusy = false;
   String _adultKey = '';
   int _adultGen = 0;
-  // Part14 search infinite: page 2-3+ of the websites auto-load
-  // on scroll (Show search used to stop at page 1 forever).
-  String _adultKindQ = '';
-  String _adultQuery = '';
-  int _adultPage = 1;
-  bool _adultMoreBusy = false;
-  bool _adultMoreEnd = false;
-  int _adultMoreFails = 0;
-  final List<JavItem> _adultMerged = <JavItem>[];
-  final Set<String> _adultSeen = <String>{};
-  final Map<String, JavItem> _adultByCode = <String, JavItem>{};
-  // Part15: adult search filter + trailer filter, ONLY the
-  // 'Adult Content' scope (never JAV/Web Series/movie search).
-  final AdultSearchFilter _adultFilter = AdultSearchFilter();
-  List<JavItem> get _adultShown => searchKind == 'Adult Content'
-      ? _adultFilter.apply(_adultResults)
-      : _adultResults;
-
-  void _adultAddAll(List<JavItem> items, {bool jav = false}) {
-    for (final it in items) {
-      // Part19: SONE620 = SONE-620, URL variants = one card.
-      final String norm = normalizeCode(it.code);
-      final k = jav && norm.isNotEmpty
-          ? 'c:$norm'
-          : 'u:${canonicalSiteId(it.site)}|${cardUrlKey(it.url)}';
-      if (_adultSeen.add(k)) {
-        _adultMerged.add(it);
-        if (jav && norm.isNotEmpty) _adultByCode[k] = it;
-      } else if (jav && norm.isNotEmpty && _adultByCode[k] != null) {
-        final JavItem card = _adultByCode[k]!;
-        final have =
-            card.sources.map((x) => '${x.site.toLowerCase()}|${x.url}').toSet();
-        for (final src in it.sources) {
-          if (card.sources.length < 40 &&
-              have.add('${src.site.toLowerCase()}|${src.url}')) {
-            card.sources.add(src);
-          }
-        }
-        card.addPosterAlt(it.poster);
-      }
-    }
-    _adultResults = List<JavItem>.of(_adultMerged);
-  }
-
-  /// Reorder only the tail appended since [before] into the mixed
-  /// order [ordered] carries (Part14, adult.dart _mixTail twin).
-  void _adultMixTail(int before, List<JavItem> ordered) {
-    if (before >= _adultMerged.length) return;
-    final Map<String, int> rank = <String, int>{
-      for (int i = 0; i < ordered.length; i++) ordered[i].url: i,
-    };
-    final List<JavItem> tail = _adultMerged.sublist(before)
-      ..sort((JavItem a, JavItem b) =>
-          (rank[a.url] ?? 1 << 30).compareTo(rank[b.url] ?? 1 << 30));
-    _adultMerged
-      ..removeRange(before, _adultMerged.length)
-      ..addAll(tail);
-    _adultResults = List<JavItem>.of(_adultMerged);
-  }
-
-  Future<void> _moreAdultSearch() async {
-    if (_adultBusy ||
-        _adultMoreBusy ||
-        _adultMoreEnd ||
-        _adultMerged.isEmpty ||
-        !AdultGate.open) {
-      return;
-    }
-    // Hard cap: no search pages forever, whatever the sites
-    // answer (adult.dart western-more stale-page caps twin).
-    if (_adultPage >= 30) {
-      _adultMoreEnd = true;
-      return;
-    }
-    final int gen = _adultGen;
-    final String kind = _adultKindQ;
-    final String q = _adultQuery;
-    final int page = _adultPage + 1;
-    final int before = _adultMerged.length;
-    // End-count on SHOWN growth, not merged: a page the adult
-    // filter hides whole grew _adultMerged, reset the fail
-    // count, and auto-fetched every remaining page (crash
-    // loop above). Mirror adult.dart western-more: shown grew
-    // = reset; merged-only/empty = bounded fails, then End.
-    final int shownBefore = _adultShown.length;
-    setState(() => _adultMoreBusy = true);
-    try {
-      if (kind == 'JAV') {
-        await JavCatalogue.instance.load();
-        if (!mounted || gen != _adultGen) return;
-        final List<JavItem> cat =
-            JavCatalogue.instance.search(q, limit: 120 * page);
-        _adultAddAll(
-            cat.length > 120 * (page - 1)
-                ? cat.sublist(120 * (page - 1))
-                : const <JavItem>[],
-            jav: true);
-        await liveSearchJav(q, page: page, onSite: (r) {
-          if (!mounted || gen != _adultGen) return;
-          _adultAddAll(r.items, jav: true);
-          _scheduleRebuild();
-        });
-      } else if (kind == 'Adult Web Series') {
-        // Web-series websites page 2+; Pordax pagination is its
-        // own part, its page-1 results stay as seated.
-        final List<JavItem> r = await webSeriesSearch(q,
-            page: page, onItems: (List<JavItem> items) {
-          if (!mounted || gen != _adultGen || !AdultGate.open) return;
-          _adultAddAll(items);
-          _scheduleRebuild();
-        });
-        if (mounted && gen == _adultGen) {
-          _adultAddAll(r);
-          _adultMixTail(before, r);
-        }
-      } else {
-        final List<JavItem> r = await westernSearch(q,
-            keepTrailers: _adultFilter.keepTrailers,
-            page: page, onItems: (items) {
-          if (!mounted || gen != _adultGen) return;
-          _adultAddAll(items);
-          _scheduleRebuild();
-        });
-        if (mounted && gen == _adultGen) {
-          _adultAddAll(r);
-          _adultMixTail(before, r);
-        }
-      }
-      if (!mounted || gen != _adultGen) return;
-      setState(() {
-        if (_adultShown.length > shownBefore) {
-          _adultPage = page;
-          _adultMoreFails = 0;
-        } else if (_adultMerged.length > before) {
-          // Page arrived but filter hid it whole: advance past
-          // it (never refetch the same page) and count the
-          // stale page; 2 in a row = End of results.
-          _adultPage = page;
-          if (++_adultMoreFails >= 2) _adultMoreEnd = true;
-        } else if (++_adultMoreFails >= 3) {
-          _adultMoreEnd = true;
-        }
-        if (_adultPage >= 30) _adultMoreEnd = true;
-      });
-    } catch (_) {
-      if (mounted && gen == _adultGen && ++_adultMoreFails >= 3) {
-        setState(() => _adultMoreEnd = true);
-      }
-    } finally {
-      if (mounted && gen == _adultGen) {
-        setState(() => _adultMoreBusy = false);
-        // Short/filter-hidden grid cannot scroll, so no scroll
-        // trigger would ever fire again: chain the next page
-        // until the grid fills or the bounded fails/cap end it.
-        if (!_adultMoreEnd && _adultShown.length < 24) {
-          WidgetsBinding.instance
-              .addPostFrameCallback((_) => _moreAdultSearch());
-        }
-      }
-    }
-  }
 
   // Problem 69: warm the next adult-search posters (exact URL +
   // headers the card race loads) so scrolling does not meet a
@@ -1197,15 +1033,6 @@ class _ShowScreenState extends State<ShowScreen> {
     final key = '$kind|${q.trim().toLowerCase()}';
     if (_adultKey == key) return;
     _adultKey = key;
-    _adultKindQ = kind;
-    _adultQuery = q.trim();
-    _adultPage = 1;
-    _adultMoreBusy = false;
-    _adultMoreEnd = false;
-    _adultMoreFails = 0;
-    _adultMerged.clear();
-    _adultSeen.clear();
-    _adultByCode.clear();
     final gen = ++_adultGen;
     _adultResults = const [];
     _pordaxResults = const [];
@@ -1215,15 +1042,53 @@ class _ShowScreenState extends State<ShowScreen> {
         if (kind == 'JAV') {
           await JavCatalogue.instance.load();
           if (!mounted || gen != _adultGen) return;
-          _adultAddAll(JavCatalogue.instance.search(q), jav: true);
-          if (mounted && gen == _adultGen) setState(() {});
+          final seen = <String>{};
+          final merged = <JavItem>[];
+          final byCode = <String, JavItem>{};
+          void addAll(List<JavItem> items) {
+            for (final it in items) {
+              final k = it.code.isNotEmpty
+                  ? it.code.toUpperCase()
+                  : it.url;
+              if (seen.add(k)) {
+                merged.add(it);
+                if (it.code.isNotEmpty) byCode[k] = it;
+              } else if (it.code.isNotEmpty && byCode[k] != null) {
+                // Same code from another site: fold its sources
+                // into the card (hub _mergeLiveItem parity) —
+                // dropping them made Show search carry fewer
+                // sources than JAV search for the same code.
+                final JavItem card = byCode[k]!;
+                final have = card.sources
+                    .map((s) => '${s.site.toLowerCase()}|${s.url}')
+                    .toSet();
+                for (final s in it.sources) {
+                  if (card.sources.length < 40 &&
+                      have.add('${s.site.toLowerCase()}|${s.url}')) {
+                    card.sources.add(s);
+                  }
+                }
+                card.addPosterAlt(it.poster);
+              }
+            }
+          }
+          addAll(JavCatalogue.instance.search(q));
+          if (mounted && gen == _adultGen) {
+            setState(() => _adultResults = List.of(merged));
+          }
           await liveSearchJav(q, onSite: (r) {
             if (!mounted || gen != _adultGen) return;
-            _adultAddAll(r.items, jav: true);
+            addAll(r.items);
+            _adultResults = List.of(merged);
             _scheduleRebuild();
           });
         } else if (kind == 'Adult Web Series') {
           if (!AdultGate.open) return;
+          // Pordax Indian OTT AND the 3 web-series websites
+          // (ZMaal/Aagmaal/IsitMaal) in parallel, progressive:
+          // Pordax-only search silently dropped all 3 sites.
+          final Set<String> seen = <String>{};
+          final List<JavItem> merged = <JavItem>[];
           await Future.wait(<Future<void>>[
             pordaxSearch(q, section: 'webseries').then((List<PordaxPost> r) {
               if (mounted && gen == _adultGen && AdultGate.open) {
@@ -1232,27 +1097,30 @@ class _ShowScreenState extends State<ShowScreen> {
             }),
             webSeriesSearch(q, onItems: (List<JavItem> items) {
               if (!mounted || gen != _adultGen || !AdultGate.open) return;
-              _adultAddAll(items);
+              for (final JavItem it in items) {
+                if (seen.add(it.url)) merged.add(it);
+              }
+              _adultResults = List<JavItem>.of(merged);
               _scheduleRebuild();
             }).then((List<JavItem> r) {
               if (!mounted || gen != _adultGen || !AdultGate.open) return;
-              _adultAddAll(r);
-              _adultMixTail(0, r);
-              setState(() {});
+              for (final JavItem it in r) {
+                if (seen.add(it.url)) merged.add(it);
+              }
+              setState(() => _adultResults = List<JavItem>.of(merged));
             }),
           ]);
         } else {
-          final List<JavItem> r = await westernSearch(q,
-            keepTrailers: _adultFilter.keepTrailers, onItems: (items) {
+          final seen = <String>{};
+          final merged = <JavItem>[];
+          await westernSearch(q, onItems: (items) {
             if (!mounted || gen != _adultGen) return;
-            _adultAddAll(items);
+            for (final it in items) {
+              if (seen.add(it.url)) merged.add(it);
+            }
+            _adultResults = List.of(merged);
             _scheduleRebuild();
           });
-          if (mounted && gen == _adultGen) {
-            _adultAddAll(r);
-            _adultMixTail(0, r);
-            setState(() {});
-          }
         }
       } catch (_) {
         // Results already shown stay; empty + not busy reads as
@@ -1260,14 +1128,6 @@ class _ShowScreenState extends State<ShowScreen> {
       } finally {
         if (mounted && gen == _adultGen) {
           setState(() => _adultBusy = false);
-          // Short first page cannot scroll, so no scroll trigger
-          // would ever fire: chain page 2 by itself. Shown, not
-          // merged: a filter-hidden page 1 can merge 24+ and
-          // still show almost nothing.
-          if (_adultShown.length < 24 && _adultMerged.isNotEmpty) {
-            WidgetsBinding.instance
-                .addPostFrameCallback((_) => _moreAdultSearch());
-          }
         }
       }
     });
@@ -1287,11 +1147,6 @@ class _ShowScreenState extends State<ShowScreen> {
     _adultGen++;
     _adultKey = '';
     _adultBusy = false;
-    _adultMoreBusy = false;
-    _adultMoreEnd = false;
-    _adultMerged.clear();
-    _adultSeen.clear();
-    _adultByCode.clear();
     _adultResults = const [];
     _pordaxResults = const [];
     if (!mounted) return;
@@ -1328,9 +1183,6 @@ class _ShowScreenState extends State<ShowScreen> {
   void initState() {
     super.initState();
     layerBackHandler = _layerBack;
-    _adultFilter.load().then((_) {
-      if (mounted) setState(() {});
-    });
     AdultGate.enabled.addListener(_gateChanged);
     AdultGate.unlockTick.addListener(_gateChanged);
     loadPlatformLogos().then((_) { if (mounted) setState(() {}); });
@@ -2700,32 +2552,7 @@ class _ShowScreenState extends State<ShowScreen> {
     // CustomScrollView + SliverGrid: the search GridView was
     // shrinkWrap inside a ListView, building all 60 poster cards
     // (and decoding 60 posters) on every keystroke.
-    return NotificationListener<ScrollNotification>(
-      onNotification: (ScrollNotification n) {
-        // Part14: near the end of adult/JAV search results the
-        // next website page loads by itself (no Load more tap).
-        // ONLY a real user scroll of THIS list (depth 0): the
-        // old any-notification handler also caught
-        // ScrollMetricsNotification from layout/keyboard/dropdown
-        // open, and with few/filter-hidden results
-        // pixels >= max-1400 is always true, so every metrics
-        // change (incl. the more-spinner sliver toggling)
-        // fetched another page from all western sites forever
-        // -- keyboard/dropdown freeze + crash (2026-12-25).
-        // Covers JAV / Adult Content / Adult Web Series alike
-        // (same handler, _adultKind).
-        if (n is ScrollUpdateNotification &&
-            n.depth == 0 &&
-            n.metrics.axis == Axis.vertical &&
-            _adultKind &&
-            query.trim().isNotEmpty &&
-            n.metrics.maxScrollExtent > 0 &&
-            n.metrics.pixels >= n.metrics.maxScrollExtent - 1400) {
-          _moreAdultSearch();
-        }
-        return false;
-      },
-      child: CustomScrollView(
+    return CustomScrollView(
       // Dragging results dismisses the keyboard instead of it
       // covering them (problem 67); wider cache while searching
       // so scroll-back does not rebuild placeholder cards (69).
@@ -2827,19 +2654,6 @@ class _ShowScreenState extends State<ShowScreen> {
                 ),
               ),
             ),
-            if (searchKind == 'Adult Content')
-              IconButton(
-                tooltip: 'Filter',
-                icon: const Icon(Icons.tune),
-                onPressed: () =>
-                    _adultFilter.openSheet(context, (bool tc) {
-                  setState(() {});
-                  if (tc && query.trim().isNotEmpty) {
-                    _adultKey = '';
-                    _runAdultSearch(searchKind, query.trim());
-                  }
-                }),
-              ),
             const SizedBox(width: 8),
             // Old kind dropdown next to the search box.
             PopupMenuButton<String>(
@@ -2894,16 +2708,6 @@ class _ShowScreenState extends State<ShowScreen> {
         ],
           ]),
         ),
-        if (searchKind == 'Adult Content' &&
-            query.trim().isNotEmpty &&
-            AdultGate.open)
-          SliverToBoxAdapter(
-              child: _adultFilter.trailerTile((bool v) {
-            setState(() => _adultFilter.keepTrailers = v);
-            _adultFilter.save();
-            _adultKey = '';
-            _runAdultSearch(searchKind, query.trim());
-          })),
         if (query.trim().isNotEmpty) ...[
           SliverPadding(
             padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -2935,7 +2739,7 @@ class _ShowScreenState extends State<ShowScreen> {
               })),
             if ((searchKind == 'Adult Web Series'
                     ? _pordaxResults.isEmpty && _adultResults.isEmpty
-                    : _adultShown.isEmpty))
+                    : _adultResults.isEmpty))
               SliverPadding(
                 padding: EdgeInsets.fromLTRB(14, 0, 14, searchBottomPad),
                 sliver: SliverToBoxAdapter(
@@ -2949,10 +2753,7 @@ class _ShowScreenState extends State<ShowScreen> {
                             child: Padding(
                                 padding: EdgeInsets.all(24),
                                 child: CircularProgressIndicator()))
-                        : Text(_adultResults.isNotEmpty &&
-                                searchKind == 'Adult Content'
-                            ? tr('Nothing matches the filter — widen the duration')
-                            : tr('Nothing found'))),
+                        : Text(tr('Nothing found'))),
               )
             else
               SliverPadding(
@@ -2971,8 +2772,8 @@ class _ShowScreenState extends State<ShowScreen> {
                         return PordaxCard(
                             post: _pordaxResults[i - _adultResults.length]);
                       }
-                      final it = _adultShown[i];
-                      _prefetchAdultPosters(_adultShown, i + 4);
+                      final it = _adultResults[i];
+                      _prefetchAdultPosters(_adultResults, i + 4);
                       final String dur = _searchDurLabel(it.durationSec);
                       final String src = it.siteName.isNotEmpty
                           ? it.siteName
@@ -3063,25 +2864,10 @@ class _ShowScreenState extends State<ShowScreen> {
                     },
                     childCount: searchKind == 'Adult Web Series'
                         ? _adultResults.length + _pordaxResults.length
-                        : _adultShown.length,
+                        : _adultResults.length,
                     addAutomaticKeepAlives: false,
                   ),
                 ),
-              ),
-            if (_adultMoreBusy)
-              const SliverPadding(
-                padding: EdgeInsets.symmetric(vertical: 16),
-                sliver: SliverToBoxAdapter(
-                    child: Center(child: CircularProgressIndicator())),
-              )
-            else if (_adultMoreEnd && _adultShown.isNotEmpty)
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(14, 0, 14, searchBottomPad),
-                sliver: SliverToBoxAdapter(
-                    child: Center(
-                        child: Text(tr('End of results'),
-                            style: const TextStyle(
-                                color: Colors.white54, fontSize: 12)))),
               ),
           ] else if (results.isEmpty)
             SliverPadding(
@@ -3359,7 +3145,6 @@ class _ShowScreenState extends State<ShowScreen> {
             ),
         ],
       ],
-      ),
     );
   }
 }

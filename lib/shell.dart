@@ -490,9 +490,6 @@ class _ShellState extends State<Shell> {
                       : const SizedBox(),
                 ]),
               ),
-              // FPS overlay is drawn once in main.dart above the
-              // whole Navigator (Claude wiring); a second copy
-              // here stacked a duplicate meter over every tab.
             ]),
           ),
           bottomNavigationBar: _NavBar(index: tab, onTap: _go),
