@@ -352,6 +352,7 @@ class _BrowserHomeState extends State<BrowserHome>
           ),
           Flexible(
             child: ListView.builder(
+              addAutomaticKeepAlives: false,
               shrinkWrap: true,
               itemCount: detected.length,
               itemBuilder: (_, i) {
@@ -583,6 +584,7 @@ class _BrowserHomeState extends State<BrowserHome>
             ),
             Flexible(
               child: ListView.builder(
+                addAutomaticKeepAlives: false,
                 shrinkWrap: true,
                 itemCount: items.length,
                 itemBuilder: (_, i) {
@@ -737,6 +739,7 @@ class _BrowserHomeState extends State<BrowserHome>
             ),
             Flexible(
               child: ListView.builder(
+                addAutomaticKeepAlives: false,
                 shrinkWrap: true,
                 itemCount: tabs.length,
                 itemBuilder: (_, i) {
@@ -1132,6 +1135,7 @@ class _BrowserHomeState extends State<BrowserHome>
                                     color: Colors.white54)),
                           )
                         : GridView.builder(
+                      addAutomaticKeepAlives: false,
                       shrinkWrap: true,
                       physics: const NeverScrollableScrollPhysics(),
                       gridDelegate:
@@ -1519,6 +1523,7 @@ class _DownloadsSheetState extends State<_DownloadsSheet> {
           else
             Flexible(
               child: ListView.builder(
+                addAutomaticKeepAlives: false,
                 shrinkWrap: true,
                 itemCount: rows.length,
                 itemBuilder: (_, i) {

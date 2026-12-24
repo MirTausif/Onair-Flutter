@@ -1578,6 +1578,7 @@ class _YouTubeState extends State<YouTubeScreen> {
       SizedBox(
         height: 40 * fontGrow(context),
         child: ListView.separated(
+          addAutomaticKeepAlives: false,
           scrollDirection: Axis.horizontal,
           itemCount: names.length,
           separatorBuilder: (_, __) => const SizedBox(width: 8),
@@ -1828,6 +1829,7 @@ class _YouTubeState extends State<YouTubeScreen> {
     }
     if ((tab == 'Shorts' || chip == 'Shorts') && channels.isEmpty) {
       return GridView.builder(
+        addAutomaticKeepAlives: false,
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(14, 4, 14, 16),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -1841,6 +1843,7 @@ class _YouTubeState extends State<YouTubeScreen> {
       );
     }
     return ListView.builder(
+      addAutomaticKeepAlives: false,
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(14, 4, 14, 16),
       itemCount: channels.length + videos.length,
@@ -1872,6 +1875,7 @@ class _YouTubeState extends State<YouTubeScreen> {
           SizedBox(
             height: 190 + 20 * (fontGrow(context) - 1),
             child: ListView.separated(
+              addAutomaticKeepAlives: false,
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 14),
               itemCount: shelf.length,
@@ -2172,6 +2176,7 @@ class _VideoPageState extends State<_VideoPage> {
         ],
       ),
       body: ListView.builder(
+        addAutomaticKeepAlives: false,
         padding: const EdgeInsets.all(14),
         itemCount: 1 + related.length + 1 + comments.length,
         itemBuilder: (context, i) {

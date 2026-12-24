@@ -1018,6 +1018,7 @@ class _GamingState extends State<GamingScreen> {
           () => SizedBox(
                 height: 240,
                 child: ListView.separated(
+                  addAutomaticKeepAlives: false,
                   scrollDirection: Axis.horizontal,
                   itemCount: featured.length - 1,
                   separatorBuilder: (_, __) => const SizedBox(width: 10),
@@ -1076,6 +1077,7 @@ class _GamingState extends State<GamingScreen> {
         () => SizedBox(
               height: 104,
               child: ListView.separated(
+                addAutomaticKeepAlives: false,
                 scrollDirection: Axis.horizontal,
                 itemCount: recentWatched.length - 1,
                 separatorBuilder: (_, __) => const SizedBox(width: 12),
@@ -1128,6 +1130,7 @@ class _GamingState extends State<GamingScreen> {
         () => SizedBox(
               height: 150,
               child: ListView.separated(
+                addAutomaticKeepAlives: false,
                 scrollDirection: Axis.horizontal,
                 itemCount: categories.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 10),
@@ -1150,6 +1153,7 @@ class _GamingState extends State<GamingScreen> {
         return SizedBox(
           height: 210,
           child: ListView.separated(
+            addAutomaticKeepAlives: false,
             scrollDirection: Axis.horizontal,
             itemCount: list.take(10).length,
             separatorBuilder: (_, __) => const SizedBox(width: 10),
@@ -1159,6 +1163,7 @@ class _GamingState extends State<GamingScreen> {
       },
     ];
     return ListView.builder(
+      addAutomaticKeepAlives: false,
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
       itemCount: builders.length,
@@ -1289,6 +1294,7 @@ class _GamingState extends State<GamingScreen> {
             : Column(children: [
                 Expanded(
                     child: GridView.builder(
+                addAutomaticKeepAlives: false,
                 physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -1335,6 +1341,7 @@ class _GamingState extends State<GamingScreen> {
           s
     ];
     return ListView.builder(
+      addAutomaticKeepAlives: false,
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
       itemCount: shown.length + 2,
@@ -1549,6 +1556,7 @@ class _GamingState extends State<GamingScreen> {
       return _scrollRetry(tr('Could not load clips. Try again'), _loadClips);
     }
     return ListView.builder(
+      addAutomaticKeepAlives: false,
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
       itemCount: shown.isEmpty ? 3 : shown.length + 2,
@@ -1719,6 +1727,7 @@ class _GamingState extends State<GamingScreen> {
             SizedBox(
               height: 150,
               child: ListView.separated(
+                addAutomaticKeepAlives: false,
                 scrollDirection: Axis.horizontal,
                 itemCount: categories.length,
                 separatorBuilder: (_, __) => const SizedBox(width: 10),

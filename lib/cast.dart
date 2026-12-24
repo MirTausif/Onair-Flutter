@@ -497,6 +497,7 @@ class _CastScreenState extends State<CastScreen> {
           SliverPadding(
             padding: EdgeInsets.fromLTRB(14, 8, 14, p.bottom + 96),
             sliver: SliverGrid.builder(
+              addAutomaticKeepAlives: false,
               gridDelegate:
                   SliverGridDelegateWithFixedCrossAxisCount(
                 // Old grid: 3 columns, 4 from 560px.
@@ -546,6 +547,7 @@ class _CastScreenState extends State<CastScreen> {
                                         photo.isNotEmpty
                                     ? CachedImage(
                                         'https://image.tmdb.org/t/p/w185$photo',
+                                        cacheWidth: 185,
                                         fit: BoxFit.cover,
                                         errorBuilder:
                                             (_, __, ___) =>
@@ -957,6 +959,7 @@ class _PersonPageState extends State<_PersonPage> {
       SliverPadding(
         padding: const EdgeInsets.symmetric(horizontal: 14),
         sliver: SliverGrid.builder(
+        addAutomaticKeepAlives: false,
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: wide ? 4 : 3,
           mainAxisSpacing: 16,
@@ -1354,6 +1357,7 @@ class _PersonPageState extends State<_PersonPage> {
                       SizedBox(
                         height: 156,
                         child: ListView.separated(
+                          addAutomaticKeepAlives: false,
                           scrollDirection: Axis.horizontal,
                           // ~3 posters ahead: built+decoded before
                           // they slide in, not on the arrival frame.
@@ -1375,6 +1379,7 @@ class _PersonPageState extends State<_PersonPage> {
                       SizedBox(
                         height: 170,
                         child: ListView.separated(
+                          addAutomaticKeepAlives: false,
                           scrollDirection: Axis.horizontal,
                           cacheExtent: 360,
                           itemCount: _photos.length,
@@ -1384,6 +1389,7 @@ class _PersonPageState extends State<_PersonPage> {
                             borderRadius: BorderRadius.circular(12),
                             child: CachedImage(
                                 'https://image.tmdb.org/t/p/w342${_photos[i]}',
+                                cacheWidth: 342,
                                 height: 170,
                                 fit: BoxFit.cover,
                                 errorBuilder: (_, __, ___) =>
@@ -1807,6 +1813,7 @@ class _TmdbTitlePageState extends State<_TmdbTitlePage> {
                           SizedBox(
                             height: 132,
                             child: ListView.separated(
+                              addAutomaticKeepAlives: false,
                               scrollDirection: Axis.horizontal,
                               cacheExtent: 300,
                               itemCount: castRows.length,

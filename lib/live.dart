@@ -332,6 +332,7 @@ class _LiveScreenState extends State<LiveScreen> {
   }
 
   final _logoBytes = <String, Uint8List>{};
+  final _playlistRows = <(Library, String), Channel?>{};
 
   Widget _javAirLogo(String id) {
     final data = JavCatalogue.instance.javAirLogos[id] ?? '';
@@ -746,6 +747,7 @@ class _LiveScreenState extends State<LiveScreen> {
             ),
             Expanded(
               child: ListView.builder(
+                addAutomaticKeepAlives: false,
                 itemCount: items.length,
                 itemBuilder: (_, i) {
                   final v = items[i];
@@ -1101,13 +1103,21 @@ class _LiveScreenState extends State<LiveScreen> {
     // channel (Mastiii); exact-name match so 'editv' can never
     // steal Imedi TV's row/logo again.
     Channel? playlistRow(String name) {
+      // Cached per library+name: this scanned all ~16k channels
+      // for EACH of the 7 OnairTV cards on EVERY grid build
+      // (scroll builds + every guide/favourite rebuild).
+      final key = (lib, name);
+      if (_playlistRows.containsKey(key)) return _playlistRows[key];
+      Channel? found;
+      final want = name.toLowerCase();
       for (final c in lib.channels) {
-        if (_lowerName(c) == name.toLowerCase() ||
-            _lowerName(c) == '${name.toLowerCase()} (576p)') {
-          return c;
+        if (_lowerName(c) == want || _lowerName(c) == '$want (576p)') {
+          found = c;
+          break;
         }
       }
-      return null;
+      if (_playlistRows.length > 64) _playlistRows.clear();
+      return _playlistRows[key] = found;
     }
 
     final showJav = AdultGate.enabled.value;
@@ -1117,6 +1127,7 @@ class _LiveScreenState extends State<LiveScreen> {
     }
     final total = _onairCards.length + (showJav ? javAirChannels.length : 0);
     return SliverGrid.builder(
+      addAutomaticKeepAlives: false,
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: gridCols(context, target: 175),
         mainAxisExtent: 132 + 18 * fontGrow(context),
@@ -1379,6 +1390,7 @@ class _LiveScreenState extends State<LiveScreen> {
     }
     final entries = _catEntries!;
     return SliverGrid.builder(
+        addAutomaticKeepAlives: false,
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: gridCols(context, target: 175),
           childAspectRatio: 1.35 / fontGrow(context),
@@ -1445,6 +1457,7 @@ class _LiveScreenState extends State<LiveScreen> {
       );
     }
     return SliverGrid.builder(
+      addAutomaticKeepAlives: false,
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: grid ? gridCols(context, target: 175) : 1,
         // 150 at normal font; grows so logo+2-line name+meta fit
@@ -1564,8 +1577,38 @@ class _WaveShineState extends State<_WaveShine>
       vsync: this, duration: const Duration(milliseconds: 4200))
     ..repeat();
 
+  // 11 OnairTV cards each ran this repeat() at 120Hz — builder +
+  // gradient-shader paint per card per frame, including the
+  // pause phase and cards in cacheExtent below the fold — and
+  // with no boundary of its own the wave repainted the whole
+  // glass card (logo, text, gradient) every frame, including
+  // while the user was scrolling the Live list. Now: pauses
+  // while a vertical list scrolls, repaints only its own layer,
+  // and the sweep steps at ~30Hz (quantized t; 126 steps over
+  // the 4.2s cycle, same speed/path, builder returns the cached
+  // paint widget between steps).
+  double _step = -1;
+  Widget? _paint;
+
+  void _onScrollActivity() {
+    if (!mounted) return;
+    if (verticalScrolling.value) {
+      _c.stop();
+    } else if (!_c.isAnimating) {
+      _c.repeat();
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    verticalScrolling.addListener(_onScrollActivity);
+    if (verticalScrolling.value) _c.stop();
+  }
+
   @override
   void dispose() {
+    verticalScrolling.removeListener(_onScrollActivity);
     _c.dispose();
     super.dispose();
   }
@@ -1581,10 +1624,16 @@ class _WaveShineState extends State<_WaveShine>
         child: IgnorePointer(
           child: ClipRRect(
             borderRadius: BorderRadius.circular(18),
-            child: AnimatedBuilder(
-              animation: _c,
-              builder: (_, __) => CustomPaint(
-                painter: _WavePainter(_c.value),
+            child: RepaintBoundary(
+              child: AnimatedBuilder(
+                animation: _c,
+                builder: (_, __) {
+                  final step = (_c.value * 126).floorToDouble() / 126;
+                  if (step == _step && _paint != null) return _paint!;
+                  _step = step;
+                  return _paint =
+                      CustomPaint(painter: _WavePainter(step));
+                },
               ),
             ),
           ),

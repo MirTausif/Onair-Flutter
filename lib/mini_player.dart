@@ -4,7 +4,7 @@ import 'net_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'bridge.dart' show adminVerified, play;
+import 'bridge.dart' show adminVerified, miniPlaybackActive, play;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart' show DownloadEntry, addDownload;
 
@@ -185,10 +185,16 @@ class _MiniWatchState extends State<MiniWatchScreen>
   final Set<String> _failed = <String>{};
   // Stall watchdog: a stream that buffers forever fires no
   // error, so auto-next never ran and Play Now spun forever.
-  // No position progress while buffering+wantPlay for 15 s =
-  // dead server, same auto-next as an error.
+  // No position AND no buffer progress while buffering+wantPlay
+  // = dead server, same auto-next as an error. Budget: ~5 s
+  // before the first frame (black 0:00/0:00, click-to-play),
+  // ~5 s for an unproven yellow/red server at any point (it must
+  // never sit selected not playing), ~10 s mid-play on a proven
+  // server so a brief dip does not throw it away. Was 15 s flat.
   int _stallTicks = 0;
   int _lastPosMs = -1;
+  int _lastBufferedMs = -1;
+  bool _everPlayed = false; // this server produced a frame/position
   int _loadGen = 0; // stale loader completion must not clobber Retry
   StreamSubscription<List<MiniVariant>>? _updatesSub;
   bool _autoRefreshed = false; // one all-failed re-resolve per queue
@@ -243,6 +249,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
 
   @override
   void dispose() {
+    miniPlaybackActive = false;
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
     _updatesSub?.cancel();
@@ -271,7 +278,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       return false;
     }
     if (RegExp(
-            r'(^|\.)(vidara\.|luluvid\.|lulustream\.|filemoon\.|morencius\.com|vidhide|streamwish\.|cloudwish\.|turbovidhls\.com|turbocloud\.|vidmoly\.|abyss\.|strmup\.cc|listeamed\.net|mixdrop\.|dood|myvidplay\.com|streamtape\.|voe\.|earnvid\.|surrit\.|fc2stream\.tv|javhdz\.today|supremejav\.com|evsishere\.xyz|playmogo\.com|ds2play\.|sexjavhd\.online|videplay\.us|javplayers\.com|dooplayer\.com|vsembed\.|findjav\.com|javside\.|emturbovid\.|emturbovip\.com|playmate\.to|mxdrop\.to|streamsb\.|sbplay\.|goload\.|fembed\.|streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|megaplay\.buzz|rabbitstream\.net|dokicloud\.one|vidcloud\.|javclan\.com|javship\.tv)')
+            r'(^|\.)(vidara\.|luluvid\.|lulustream\.|filemoon\.|morencius\.com|vidhide|streamwish\.|cloudwish\.|turbovidhls\.com|turbocloud\.|vidmoly\.|abyss\.|strmup\.cc|listeamed\.net|mixdrop\.|dood|myvidplay\.com|streamtape\.|voe\.|earnvid\.|surrit\.|fc2stream\.tv|javhdz\.today|supremejav\.com|evsishere\.xyz|playmogo\.com|ds2play\.|sexjavhd\.online|videplay\.us|javplayers\.com|dooplayer\.com|vsembed\.|findjav\.com|javside\.|emturbovid\.|emturbovip\.com|playmate\.to|mxdrop\.|streamsb\.|sbplay\.|goload\.|fembed\.|streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|megaplay\.buzz|rabbitstream\.net|dokicloud\.one|vidcloud\.|javclan\.com|javship\.tv)')
         .hasMatch(uri.host.toLowerCase())) {
       return true;
     }
@@ -304,8 +311,17 @@ class _MiniWatchState extends State<MiniWatchScreen>
       final hostPath = uri == null
           ? v.url
           : '${uri.host.toLowerCase()}${uri.path.toLowerCase()}';
+      // Junk scrape labels never become Source rows.
+      const Set<String> junkLabels = <String>{
+        'img', 'image', 'images', 'thumb', 'thumbs', 'thumbnail',
+        'poster', 'static', 'favicon', 'logo', 'icon', 'banner',
+      };
+      if (junkLabels.contains(v.label.trim().toLowerCase())) continue;
+      // Label/quality are metadata of the same file, not a
+      // different server: including them showed the same stream
+      // as duplicated Source rows ("Jav" x N, yellow, Not found).
       final key =
-          '$hostPath|${v.siteName.toLowerCase()}|${v.label.trim().toLowerCase()}|${v.quality}|${v.audio.toLowerCase()}';
+          '$hostPath|${v.siteName.toLowerCase()}|${v.audio.toLowerCase()}';
       final MiniVariant row = v.label.trim().startsWith('http')
           ? MiniVariant(
               url: v.url,
@@ -347,7 +363,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
         ? v.url
         : '${uri.host.toLowerCase()}${uri.path.toLowerCase()}';
     return '$hostPath|${v.siteName.toLowerCase()}|'
-        '${v.label.trim().toLowerCase()}|${v.quality}|'
         '${v.audio.toLowerCase()}';
   }
 
@@ -471,6 +486,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
 
   void _switchTo(int i) {
     if (i < 0 || i >= _variants.length || i == _index) return;
+    _everPlayed = false;
+    _lastBufferedMs = -1;
     setState(() {
       _index = i;
       _resumeMs = _posMs; // position preserved across servers
@@ -708,20 +725,51 @@ class _MiniWatchState extends State<MiniWatchScreen>
     final ch = _viewCh;
     if (ch == null) return;
     try {
-      final st = await ch.invokeMethod<Map<dynamic, dynamic>>('state');
+      // A hung native state call wedged _ticking forever: no
+      // poll, no watchdog, black 0:00 freeze. Bound it.
+      final st = await ch
+          .invokeMethod<Map<dynamic, dynamic>>('state')
+          .timeout(const Duration(seconds: 2),
+              onTimeout: () => null);
       if (!mounted || st == null) return;
       final pos = st['positionMs'];
       final dur = st['durationMs'];
       final err = '${st['error'] ?? ''}';
-      setState(() {
-        if (!_dragging) {
-          _posMs = pos is num ? pos.toInt().clamp(0, 86400000) : 0;
-        }
-        _durMs = dur is num ? dur.toInt().clamp(0, 86400000) : 0;
+      final int newPos =
+          _dragging ? _posMs : (pos is num ? pos.toInt().clamp(0, 86400000) : 0);
+      final int newDur = dur is num ? dur.toInt().clamp(0, 86400000) : 0;
+      final bool newPlaying = st['playing'] == true;
+      final bool newBuffering = st['buffering'] == true;
+      // Whole-page setState every 400 ms poll rebuilt the title/
+      // description/episode tree over the playing video (frame
+      // freeze on the 778G). With controls hidden, only a visible
+      // change (playing/buffering/duration) repaints; position
+      // still updates for the watchdog/slider when shown.
+      final bool visibleChange = _controls ||
+          _menu ||
+          newPlaying != _playing ||
+          newBuffering != _buffering ||
+          newDur != _durMs;
+      void applyState() {
+        _posMs = newPos;
+        _durMs = newDur;
         if (_durMs > 0 && _posMs > _durMs) _posMs = _durMs;
-        _playing = st['playing'] == true;
-        _buffering = st['buffering'] == true;
-      });
+        _playing = newPlaying;
+        _buffering = newBuffering;
+      }
+
+      if (visibleChange) {
+        setState(applyState);
+      } else {
+        applyState();
+      }
+      if (_playing || _posMs > 0) _everPlayed = true;
+      // Background probes/preload throttle while this plays.
+      miniPlaybackActive = _wantPlay &&
+          _error.isEmpty &&
+          (_playing || _buffering) &&
+          !_covered &&
+          !_lifecyclePaused;
       // Server switch: restore position once the new stream knows
       // its duration (drama_rush quality-switch pattern).
       if (_resumeMs > 0 && _durMs > 0) {
@@ -741,16 +789,38 @@ class _MiniWatchState extends State<MiniWatchScreen>
       } else {
         _errTicks = 0;
       }
-      // Stall: buffering, user wants play, position frozen.
-      // ~15 s (38 x 400 ms polls) then auto-next like an error.
+      // Stall: buffering (or ready-but-never-started: black
+      // 0:00/0:00, no duration, not playing), user wants play,
+      // position frozen AND buffer not growing. Buffer growth =
+      // slow CDN still delivering, never auto-next off it.
+      // Budget (400 ms polls): 13 (~5 s) before first frame or
+      // on an unproven yellow/red server, 25 (~10 s) mid-play
+      // on a proven/Show server. Was 38 (~15 s) for everything:
+      // a yellow JavMost sat selected, black, not playing.
+      final buffered = st['bufferedMs'];
+      final int bufferedMs =
+          buffered is num ? buffered.toInt().clamp(0, 86400000) : -1;
+      final bool bufferGrowing =
+          bufferedMs > 0 && bufferedMs > _lastBufferedMs;
+      if (bufferedMs >= 0) _lastBufferedMs = bufferedMs;
+      final bool neverStarted = !_everPlayed &&
+          !_playing &&
+          _posMs <= 0 &&
+          _current != null;
+      final int? curStatus = _current?.status;
+      final int stallBudget =
+          (!_everPlayed || (curStatus != null && curStatus != 2))
+              ? 13
+              : 25;
       if (err.isEmpty &&
-          _buffering &&
+          (_buffering || neverStarted) &&
           _wantPlay &&
           !_lifecyclePaused &&
           !_covered &&
           _error.isEmpty &&
-          _posMs == _lastPosMs) {
-        if (++_stallTicks >= 38) {
+          _posMs == _lastPosMs &&
+          !bufferGrowing) {
+        if (++_stallTicks >= stallBudget) {
           _stallTicks = 0;
           _onStreamError();
         }
@@ -795,13 +865,24 @@ class _MiniWatchState extends State<MiniWatchScreen>
     final cur = _current;
     if (cur == null) return;
     _failed.add(cur.url);
+    // Next = best remaining, not merely next in line: a proven
+    // green server anywhere in the queue beats another yellow
+    // (yellow-after-yellow was the START-255 black loop), then
+    // yellow/checking, then red/Show rows. Queue order (best
+    // first) is kept inside each tier.
     var next = -1;
-    for (var step = 1; step <= _variants.length; step++) {
-      final i = (_index + step) % _variants.length;
-      if (!_failed.contains(_variants[i].url)) {
-        next = i;
-        break;
+    for (final int tier in const <int>[2, -1, 1, 0]) {
+      for (var step = 1; step <= _variants.length; step++) {
+        final i = (_index + step) % _variants.length;
+        final v = _variants[i];
+        if (_failed.contains(v.url)) continue;
+        final int s = v.status ?? -1;
+        if (tier == -1 ? (s == -1 || v.status == null) : s == tier) {
+          next = i;
+          break;
+        }
       }
+      if (next >= 0) break;
     }
     if (next >= 0) {
       _switchTo(next);
@@ -1143,8 +1224,20 @@ class _MiniWatchState extends State<MiniWatchScreen>
           }
         }
       case 'Source':
+        // Ready valid sources only: failed/red rows showed as
+        // duplicated yellow "Not found" rows. They stay in the
+        // queue as last-resort auto-next, never as Source rows.
+        // (If every row failed, the current one still shows so
+        // the menu is never empty under the error state.)
+        List<int> visible = <int>[
+          for (var i = 0; i < _variants.length; i++)
+            if (!_failed.contains(_variants[i].url) &&
+                _variants[i].status != 0)
+              i,
+        ];
+        if (visible.isEmpty && _current != null) visible = <int>[_index];
         String? site;
-        for (var i = 0; i < _variants.length; i++) {
+        for (final int i in visible) {
           final v = _variants[i];
           if (v.siteName != site) {
             site = v.siteName;
@@ -1157,21 +1250,23 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       fontWeight: FontWeight.w700)),
             ));
           }
-          final dot = switch (v.status) {
-            2 => const Color(0xFF2ECC71),
-            0 => const Color(0xFFE5484D),
-            1 => const Color(0xFFF5C518),
-            _ => null,
-          };
+          // A row the player already failed on is proven dead
+          // here: red dot, never yellow beside 'Not found'.
+          final dot = _failed.contains(v.url)
+              ? const Color(0xFFE5484D)
+              : switch (v.status) {
+                  2 => const Color(0xFF2ECC71),
+                  0 => const Color(0xFFE5484D),
+                  1 => const Color(0xFFF5C518),
+                  _ => null,
+                };
           rows.add(_mRow(
               _decodeHtml(v.label.trim().isEmpty ? v.siteName : v.label),
-              value: _failed.contains(v.url)
-                  ? tr('Not found')
-                  : [
-                      if (v.uncensored) 'U',
-                      if (v.quality > 0) '${v.quality}P',
-                      if (i == 0) tr('Best match'),
-                    ].join(' · '),
+              value: [
+                if (v.uncensored) 'U',
+                if (v.quality > 0) '${v.quality}P',
+                if (i == visible.first) tr('Best match'),
+              ].join(' · '),
               selected: i == _index,
               mark: dot == null
                   ? null

@@ -613,9 +613,10 @@ class _FadeMarqueeState extends State<_FadeMarquee>
 
   void _tick() {
     if (!_ctl.hasClients || widget.itemCount == 0) return;
-    // Covered by another page: stand still (it kept scrolling and
-    // repainting under every opened page).
-    if (_covered) {
+    // Covered by another page, or the user is scrolling the Show
+    // page vertically: stand still (it kept scrolling and
+    // repainting under every opened page / under the scroll).
+    if (_covered || verticalScrollingNow) {
       _last = _anim.lastElapsedDuration ?? _last;
       return;
     }
@@ -633,6 +634,11 @@ class _FadeMarqueeState extends State<_FadeMarquee>
       return;
     }
     final Duration now = _anim.lastElapsedDuration ?? Duration.zero;
+    // 30Hz cap, same as MarqueeRow (theme.dart): this copy was
+    // missed and jumpTo-ed + ShaderMask-repainted at the full
+    // 120Hz, two rows at once, for a 0.2px/frame move. Skipping
+    // without advancing _last accumulates dt, speed identical.
+    if ((now - _last).inMilliseconds < 33 && _seeded) return;
     final double dt =
         (now - _last).inMicroseconds / Duration.microsecondsPerSecond;
     _last = now;
@@ -706,6 +712,14 @@ class _FadeMarqueeState extends State<_FadeMarquee>
               child: ListView.builder(
                 controller: _ctl,
                 scrollDirection: Axis.horizontal,
+                // Fixed slot width: per-jumpTo layout O(1) instead
+                // of measuring children; pre-build 4 slots ahead;
+                // manual RepaintBoundary below, so the list's own
+                // boundaries/keep-alives are pure overhead.
+                itemExtent: _itemWidth,
+                cacheExtent: _itemWidth * 4,
+                addAutomaticKeepAlives: false,
+                addRepaintBoundaries: false,
                 itemCount: widget.itemCount * 2,
                 itemBuilder: (c, i) => RepaintBoundary(
                   child: SizedBox(
@@ -771,6 +785,14 @@ class _ShowScreenState extends State<ShowScreen> {
   // disk cache per call, so never ask twice for the same URL).
   static final Set<String> _prefetched = <String>{};
   void _prefetchPosters(List<ShowItem> items, int from) {
+    // Called from itemBuilder (every card built while scrolling):
+    // if the first candidate is already warmed, the rest of this
+    // window was warmed with it — skip the loop + allocations.
+    if (from < items.length &&
+        !badPoster(items[from].poster) &&
+        _prefetched.contains(_sizedPoster(items[from].poster, 240))) {
+      return;
+    }
     final urls = <String>[];
     for (var i = from; i < items.length && urls.length < 8; i++) {
       final p = items[i].poster;
@@ -888,6 +910,9 @@ class _ShowScreenState extends State<ShowScreen> {
         return;
       }
       if (ModalRoute.of(context)?.isCurrent != true) return;
+      // Never auto-advance (650ms PageView animation + rebuild)
+      // while the user is scrolling the rows below the hero.
+      if (verticalScrollingNow) return;
       if (DateTime.now().difference(_heroTouched).inSeconds < 5) return;
       final next = (_heroIndex + 1) % _heroCount;
       _heroPage.animateToPage(next,
@@ -974,9 +999,14 @@ class _ShowScreenState extends State<ShowScreen> {
           flying--;
           _rowBusy.remove(key);
           if (!mounted || !identical(cat, c)) return;
-          final landed = items.isNotEmpty
-              ? items
-              : _b(type: row.fbType, word: row.fbWord, skip: row.fbSkip);
+          // Never seat a TMDB-only card (Ruposh 2026-12-24 20:49:
+          // Trending/Telugu/Reality/Kids/Documentary rows were all
+          // blank clapper posters and tap said "not in the
+          // catalogue yet, no source found" — Avengers Doomsday,
+          // Fuse). A TMDB title shows only when the catalogue
+          // really has it playable; the row then fills from the
+          // catalogue rule so it is never fake or dead.
+          final landed = _catalogueRow(row, items);
           _rowItems[key] = landed;
           _scheduleRebuild();
           pump();
@@ -1014,6 +1044,74 @@ class _ShowScreenState extends State<ShowScreen> {
 
       SchedulerBinding.instance.scheduleTask(step, Priority.idle);
     }
+  }
+
+  /// TMDB row -> catalogue-backed playable cards only. Exact
+  /// clean-key match (sourcesFor is key-indexed), type family and
+  /// year +-1 guards, at least one hasVideo source and one real
+  /// poster candidate (TMDB poster first, website posters are the
+  /// card fallbacks). Unmatched TMDB titles (future/no-source)
+  /// never show; the row fills to 24 from its catalogue rule,
+  /// then type-only catalogue, deduped — every card tap opens
+  /// detail with sources.
+  List<ShowItem> _catalogueRow(_ShowRow row, List<ShowItem> tmdb) {
+    final c = cat;
+    if (c == null) return const [];
+    final out = <ShowItem>[];
+    final seen = <String>{};
+    void add(ShowItem item) {
+      if (item.sources.isEmpty) return;
+      if (!item.sources.any((s) => s.hasVideo)) return;
+      final posterOk = !badPoster(item.poster) ||
+          item.sources.any((s) => !badPoster(s.poster));
+      if (!posterOk) return;
+      if (seen.add(item.id)) out.add(item);
+    }
+
+    for (final t in tmdb) {
+      if (out.length >= 24) break;
+      final hits = c.sourcesFor(t.title, year: t.year, type: t.type);
+      if (hits.isEmpty) continue;
+      final typeOk = t.type == 'movie'
+          ? hits.any((s) => s.type == 'movie')
+          : hits.any((s) => s.type != 'movie');
+      if (!typeOk) continue;
+      final ty = int.tryParse(t.year) ?? 0;
+      if (ty > 0 &&
+          hits.every((s) {
+            final sy = int.tryParse(s.year) ?? 0;
+            return sy > 0 && (sy - ty).abs() > 1;
+          })) {
+        continue;
+      }
+      final first = hits.first;
+      add(ShowItem(
+        title: first.title,
+        year: first.year.isNotEmpty ? first.year : t.year,
+        type: first.type,
+        // TMDB-first poster; card fallbacks carry every website
+        // poster, so a dead/slow TMDB image never blanks the card.
+        poster: t.poster,
+        season: first.season,
+        sources: hits,
+        backdrop: t.backdrop,
+      ));
+    }
+    if (out.length < 24) {
+      for (final item
+          in _b(type: row.fbType, word: row.fbWord, skip: row.fbSkip)) {
+        if (out.length >= 24) break;
+        add(item);
+      }
+    }
+    if (out.length < 12) {
+      final type = row.fbType.isNotEmpty ? row.fbType : row.type;
+      for (final item in _b(type: type, skip: row.fbSkip + 24)) {
+        if (out.length >= 24) break;
+        add(item);
+      }
+    }
+    return out;
   }
 
   void _note(String text) => ScaffoldMessenger.of(context)
@@ -1212,6 +1310,7 @@ class _ShowScreenState extends State<ShowScreen> {
     return SizedBox(
       height: _rowHeight(context),
       child: ListView.separated(
+        addAutomaticKeepAlives: false,
         scrollDirection: Axis.horizontal,
         physics: const NeverScrollableScrollPhysics(),
         itemCount: 6,
@@ -1243,6 +1342,7 @@ class _ShowScreenState extends State<ShowScreen> {
     return SizedBox(
       height: _rowHeight(context),
       child: ListView.separated(
+        addAutomaticKeepAlives: false,
         key: storeKey == null ? null : PageStorageKey<String>(storeKey),
         scrollDirection: Axis.horizontal,
         cacheExtent: 200,
@@ -1314,13 +1414,21 @@ class _ShowScreenState extends State<ShowScreen> {
                       // Slow Ken Burns zoom on the visible slide,
                       // like the old hero animation.
                       TweenAnimationBuilder<double>(
-                        key: ValueKey('hero-zoom-$i-$_heroIndex'),
+                        // Stable key: the index in the key restarted
+                        // (and rebuilt) every built slide's zoom on
+                        // each auto-advance.
+                        key: ValueKey('hero-zoom-$i'),
                         tween: Tween(
                             begin: 1.0, end: i == _heroIndex ? 1.08 : 1.0),
                         duration: const Duration(seconds: 4),
                         curve: Curves.easeOut,
-                        builder: (_, scale, child) =>
-                            Transform.scale(scale: scale, child: child),
+                        // RepaintBoundary inside the transform: the
+                        // 4s zoom then moves a cached layer instead
+                        // of resampling the 780px backdrop every
+                        // frame at 120Hz.
+                        builder: (_, scale, child) => Transform.scale(
+                            scale: scale,
+                            child: RepaintBoundary(child: child)),
                         child: _posterImage(
                             context,
                             !badPoster(m.backdrop) ? m.backdrop : m.poster,
@@ -1546,6 +1654,7 @@ class _ShowScreenState extends State<ShowScreen> {
     // Exact Vivamax/TBONX logos live in indian-logos.js.
     JavCatalogue.instance.load();
     Widget grid(List<String> names) => GridView.builder(
+          addAutomaticKeepAlives: false,
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
           padding: const EdgeInsets.all(14),
@@ -1921,6 +2030,7 @@ class _ShowScreenState extends State<ShowScreen> {
                     childCount: searchKind == 'Adult Web Series'
                         ? _pordaxResults.length
                         : _adultResults.length,
+                    addAutomaticKeepAlives: false,
                   ),
                 ),
               ),
@@ -1948,6 +2058,7 @@ class _ShowScreenState extends State<ShowScreen> {
                                 context, gridCols(context, target: 115), 28)));
                   },
                   childCount: results.length,
+                  addAutomaticKeepAlives: false,
                 ),
               ),
             ),
@@ -1962,6 +2073,7 @@ class _ShowScreenState extends State<ShowScreen> {
             SizedBox(
               height: _rowHeight(context),
               child: ListView.separated(
+                addAutomaticKeepAlives: false,
                 scrollDirection: Axis.horizontal,
                 cacheExtent: 280,
                 itemCount: visibleCont.length,
@@ -2202,6 +2314,7 @@ class _ShowScreenState extends State<ShowScreen> {
                 return SliverPadding(
                   padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
                   sliver: SliverList.builder(
+                    addAutomaticKeepAlives: false,
                     itemCount: parts.length,
                     itemBuilder: (_, i) => parts[i],
                   ),
@@ -2257,6 +2370,7 @@ class _RowPageState extends State<_RowPage> {
           child: shown.isEmpty
               ? Center(child: Text(tr('Nothing found')))
               : GridView.builder(
+                  addAutomaticKeepAlives: false,
                   cacheExtent: 600,
                   padding: const EdgeInsets.all(14),
                   gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -2617,6 +2731,7 @@ class _PlatformPageState extends State<_PlatformPage> {
                     ),
                   )
                 : GridView.builder(
+                    addAutomaticKeepAlives: false,
                     cacheExtent: 600,
                     padding: const EdgeInsets.all(14),
                     // Aspect from real cell width (fixed 0.52 +
@@ -4238,6 +4353,7 @@ class _ShowDetailState extends State<ShowDetail> {
                   SizedBox(
                     height: 140 * fontGrow(context),
                     child: ListView.separated(
+                      addAutomaticKeepAlives: false,
                       scrollDirection: Axis.horizontal,
                       itemCount: _cast.length,
                       separatorBuilder: (_, __) => const SizedBox(width: 12),
@@ -4439,6 +4555,7 @@ class _ShowDetailState extends State<ShowDetail> {
                   SizedBox(
                     height: 156 + 52 * fontGrow(context),
                     child: ListView.separated(
+                      addAutomaticKeepAlives: false,
                       scrollDirection: Axis.horizontal,
                       itemCount: _similar.length,
                       separatorBuilder: (_, __) => const SizedBox(width: 12),
@@ -4828,6 +4945,7 @@ class _DownloadsState extends State<DownloadsScreen> {
               // Builder, not children: the 1 s progress poll rebuilt
               // every native+saved row each tick, however long the list.
               : ListView.builder(
+                  addAutomaticKeepAlives: false,
                   itemCount: native.length +
                       (saved.isEmpty ? 0 : saved.length + 1),
                   itemBuilder: (_, i) {

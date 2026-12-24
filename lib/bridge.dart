@@ -968,7 +968,7 @@ bool isAdStreamUrl(String url,
 /// known embed shapes are dropped). Keep in sync with show_fetch
 /// isLandingEmbedUrl and the PlayerActivity.kt gate.
 final RegExp _landingHostRe = RegExp(
-          r'(^|\.)(vidara\.[a-z]+|luluvid\.[a-z]+|lulustream\.[a-z]+|'
+          r'(^|\.)(vidara\.[a-z]+|luluvid\.[a-z]+|firestream\.[a-z]+|lulustream\.[a-z]+|'
           r'filemoon\.[a-z]+|morencius\.com|vidhide[a-z]*\.[a-z]+|'
           r'streamwish\.[a-z]+|cloudwish\.[a-z]+|turbovidhls\.com|'
           r'turbocloud\.[a-z]+|vidmoly\.[a-z]+|abyss\.[a-z]+|strmup\.cc|'
@@ -981,7 +981,7 @@ final RegExp _landingHostRe = RegExp(
           r'f4s[a-z0-9-]*\.[a-z]+|f4jav\.xyz|sexjavhd\.online|'
           r'videplay\.us|streambeast\.upn\.one|javplayers\.com|'
           r'dooplayer\.com|vsembed\.[a-z]+|findjav\.com|javside\.[a-z]+|'
-          r'emturbovid\.[a-z]+|emturbovip\.com|playmate\.to|mxdrop\.to|'
+          r'emturbovid\.[a-z]+|emturbovip\.com|playmate\.to|mxdrop\.[a-z]+|'
           r'mixdroop\.[a-z]+|asianembed\.[a-z]+|streamsb\.[a-z]+|'
           r'sbplay\.[a-z]+|goload\.[a-z]+|fembed\.[a-z]+|'
           r'streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|'
@@ -1201,6 +1201,7 @@ Future<bool> play(List<String> urls, List<String> names, int index,
   final List<String> keptOvTitles = <String>[];
   final List<String> keptOvCredits = <String>[];
   int keptIndex = -1;
+  final Set<String> keptSeen = <String>{};
   // Window around the chosen index: a catalogue-sized queue blew
   // the intent transaction and the duplicate-launch signature.
   final int from = index > 250
@@ -1225,6 +1226,19 @@ Future<bool> play(List<String> urls, List<String> names, int index,
     // the clip) but hard ads still go; downloaded/local files and
     // googlevideo are exempt inside the helper.
     if (_isWebUrl(url) && isAdStreamUrl(url, allowPreview: shorts)) {
+      continue;
+    }
+    // An image URL is never a queue item (Img junk row), and
+    // the exact same stream+meta twice is one queue item:
+    // auto-next must not walk duplicates server after server.
+    final String urlPath = (uri?.path ?? '').toLowerCase();
+    if (_imgExtRe.hasMatch(urlPath)) continue;
+    final String metaKey =
+        metas != null && i < metas.length ? metas[i] : '';
+    if (!keptSeen.add('$url|$metaKey')) {
+      if (keptIndex < 0 && i >= index && keptUrls.isNotEmpty) {
+        keptIndex = keptUrls.length - 1;
+      }
       continue;
     }
     if (keptIndex < 0 && i >= index) keptIndex = keptUrls.length;
@@ -1315,6 +1329,12 @@ Future<bool> play(List<String> urls, List<String> names, int index,
 }
 
 final Set<String> _reelPreloaded = <String>{};
+
+/// True while the mini player is buffering/playing a video.
+/// Background resolve/probe work reads this and throttles itself
+/// so it never steals bandwidth/CPU from the playing stream
+/// (24 parallel probes froze playback on a 50 Mbps line).
+bool miniPlaybackActive = false;
 
 /// Warm the native reel disk cache with the next reels' HLS
 /// manifest + first segments, so swiping to them plays at once

@@ -283,6 +283,46 @@ class _AppBackgroundPainter extends CustomPainter {
 /// 'high', 'balanced' or 'lite'.
 final graphics = ValueNotifier<String>('high');
 
+/// True while any vertical list is being scrolled (drag or fling).
+/// Fed by the root NotificationListener in main.dart (vertical
+/// axis only, so marquee/hero horizontal motion never trips it).
+/// Ambient animation — logo marquees, the OnairTV glass wave, the
+/// Show hero auto-advance — pauses while this is true: on the
+/// 120Hz phone those tickers repainted/jumpTo-ed every frame
+/// UNDER the user's scroll, stealing the 8.3ms frame budget from
+/// the list actually moving (scroll frames visibly stuck).
+/// Counter, not a bool: a sheet list can scroll over a page list.
+/// Any ScrollEnd when the count would go negative resets it, so a
+/// list disposed mid-fling cannot wedge it on.
+final verticalScrolling = ValueNotifier<bool>(false);
+int _verticalScrolls = 0;
+DateTime _verticalScrollAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+void noteVerticalScrollStart() {
+  _verticalScrolls++;
+  _verticalScrollAt = DateTime.now();
+  if (!verticalScrolling.value) verticalScrolling.value = true;
+}
+
+void noteVerticalScrollUpdate() {
+  _verticalScrollAt = DateTime.now();
+}
+
+void noteVerticalScrollEnd() {
+  _verticalScrolls--;
+  if (_verticalScrolls <= 0) {
+    _verticalScrolls = 0;
+    if (verticalScrolling.value) verticalScrolling.value = false;
+  }
+}
+
+/// Tick-time check with a stale guard: if no scroll activity was
+/// seen for 2.5s the count is treated as wedged (disposed list)
+/// and ambient animation resumes instead of freezing forever.
+bool get verticalScrollingNow =>
+    verticalScrolling.value &&
+    DateTime.now().difference(_verticalScrollAt).inMilliseconds < 2500;
+
 /// Settings "FPS meter" toggle; the shell shows the overlay when on.
 /// (It previously only wrote a pref nothing read: a dead control.)
 final fpsMeterOn = ValueNotifier<bool>(false);
@@ -834,6 +874,7 @@ class _PickState<T> extends State<Pick<T>> {
             constraints: BoxConstraints(
                 maxHeight: MediaQuery.sizeOf(sheet).height * .7),
             child: ListView.builder(
+            addAutomaticKeepAlives: false,
             shrinkWrap: true,
             physics: const BouncingScrollPhysics(),
             padding: const EdgeInsets.all(14),
@@ -1292,7 +1333,9 @@ class _MarqueeRowState extends State<MarqueeRow>
 
   void _tick() {
     if (!_ctl.hasClients || widget.itemCount == 0) return;
-    if (_covered) {
+    if (_covered || verticalScrollingNow) {
+      // Covered, or the user is scrolling a vertical list: stand
+      // still instead of jumpTo-ing under their scroll.
       _last = _anim.lastElapsedDuration ?? _last;
       return;
     }

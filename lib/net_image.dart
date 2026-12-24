@@ -66,8 +66,18 @@ class DiskImage extends ImageProvider<DiskImage> {
   // Download concurrency cap + in-flight dedupe: a fling used to
   // spawn unbounded parallel downloads/decodes, and the same URL
   // at 300/360/420 cacheWidth downloaded 3x before the first save.
+  // Cap is 12, not 24: two dozen downloads finishing together
+  // meant two dozen decodes + texture uploads landing in the
+  // same few frames (the scroll hitch), and prefetch competed
+  // with visible posters as an equal. Now visible loads may use
+  // all 12 slots and jump the queue (newest first — the cards
+  // just scrolled to), while prefetch only ever uses spare
+  // capacity (starts only below 6 active) and queues last.
+  static const _maxActive = 12;
+  static const _prefetchBelow = 6;
   static int _active = 0;
-  static final List<Completer<void>> _queue = <Completer<void>>[];
+  static final List<(Completer<void>, bool)> _queue =
+      <(Completer<void>, bool)>[];
   static final Map<String, Future<Uint8List>> _inflight =
       <String, Future<Uint8List>>{};
   // Dead links (403/404/410) fail at once for this session, so the
@@ -125,8 +135,8 @@ class DiskImage extends ImageProvider<DiskImage> {
         try {
           final f = File('${(await _dir).path}/${_name(u)}');
           if (await f.exists()) return;
-          final flight = _inflight.putIfAbsent(
-              '$u|0', () => DiskImage(u)._downloadCapped(chunks));
+          final flight = _inflight.putIfAbsent('$u|0',
+              () => DiskImage(u)._downloadCapped(chunks, prefetch: true));
           try {
             await _save(f, await flight);
           } finally {
@@ -144,13 +154,24 @@ class DiskImage extends ImageProvider<DiskImage> {
     }
   }
 
+  // Filename cache: _name ran utf8.encode + a per-byte loop over
+  // a long URL on every image load and every prefetch check,
+  // i.e. per poster built while scrolling. Bounded, cleared
+  // whole (recompute is cheap, correctness never depends on it).
+  static final Map<String, String> _names = <String, String>{};
+
   static String _name(String url) {
+    final hit = _names[url];
+    if (hit != null) return hit;
     var a = 0xcbf29ce484222325, b = 0x84222325cbf29ce4;
     for (final c in utf8.encode(url)) {
       a = (a ^ c) * 0x100000001b3;
       b = (b * 0x100000001b3) ^ c;
     }
-    return '${a.toRadixString(36)}_${b.toRadixString(36)}_${url.length}';
+    final name =
+        '${a.toRadixString(36)}_${b.toRadixString(36)}_${url.length}';
+    if (_names.length > 4096) _names.clear();
+    return _names[url] = name;
   }
 
   @override
@@ -207,10 +228,12 @@ class DiskImage extends ImageProvider<DiskImage> {
   }
 
   Future<Uint8List> _downloadCapped(
-      StreamController<ImageChunkEvent> chunks) async {
-    if (_active >= 24) {
+      StreamController<ImageChunkEvent> chunks,
+      {bool prefetch = false}) async {
+    final limit = prefetch ? _prefetchBelow : _maxActive;
+    if (_active >= limit) {
       final Completer<void> wait = Completer<void>();
-      _queue.add(wait);
+      _queue.add((wait, prefetch));
       await wait.future;
     }
     _active++;
@@ -218,7 +241,27 @@ class DiskImage extends ImageProvider<DiskImage> {
       return await _download(chunks);
     } finally {
       _active--;
-      if (_queue.isNotEmpty) _queue.removeLast().complete();
+      _wakeNext();
+    }
+  }
+
+  /// Wake one waiter whose limit now has room: newest visible
+  /// load first (the cards just scrolled to), prefetch only when
+  /// no visible load is waiting and spare capacity exists.
+  static void _wakeNext() {
+    for (var i = _queue.length - 1; i >= 0; i--) {
+      if (!_queue[i].$2 && _active < _maxActive) {
+        _queue.removeAt(i).$1.complete();
+        return;
+      }
+    }
+    if (_active < _prefetchBelow) {
+      for (var i = 0; i < _queue.length; i++) {
+        if (_queue[i].$2) {
+          _queue.removeAt(i).$1.complete();
+          return;
+        }
+      }
     }
   }
 
@@ -228,6 +271,17 @@ class DiskImage extends ImageProvider<DiskImage> {
     const limit = Duration(seconds: 7);
     final request = await _client.getUrl(Uri.base.resolve(url)).timeout(limit);
     request.headers.set(HttpHeaders.acceptHeader, 'image/webp,image/*,*/*;q=0.8');
+    // Javtiful/avtik hotlink-gate bare Dart-UA image requests
+    // (avatar/poster answered 403 -> letter avatar): send a
+    // browser UA + site Referer for those hosts only.
+    final String host = Uri.tryParse(url)?.host ?? '';
+    if (host.endsWith('javtiful.com') || host.endsWith('avtik.com')) {
+      request.headers.set(HttpHeaders.userAgentHeader,
+          'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+          '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36');
+      request.headers.set(
+          HttpHeaders.refererHeader, 'https://javtiful.com/shorts');
+    }
     headers?.forEach((k, v) => request.headers.set(k, v));
     final response = await request.close().timeout(limit);
     final code = response.statusCode;
@@ -270,5 +324,12 @@ class DiskImage extends ImageProvider<DiskImage> {
       mapEquals(other.headers, headers);
 
   @override
-  int get hashCode => Object.hash(url, headers?.length);
+  // Must match == (mapEquals on headers): length-only hashing
+  // put every same-length header map in one bucket. XOR of entry
+  // hashes is order-independent, like map equality.
+  int get hashCode {
+    var h = url.hashCode;
+    headers?.forEach((k, v) => h ^= Object.hash(k, v));
+    return h;
+  }
 }

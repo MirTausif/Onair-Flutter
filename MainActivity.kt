@@ -1003,7 +1003,10 @@ object SharedMiniPlayer {
 object ReelCache {
     @Volatile private var cache: SimpleCache? = null
     private val inFlight = java.util.Collections.synchronizedSet(HashSet<String>())
-    private val exec = java.util.concurrent.Executors.newFixedThreadPool(3)
+    // One preload worker, not three: 3 reels x 12 highest-variant
+    // segments in parallel saturated the 50 Mbps line and starved
+    // the reel actually playing (frame freeze while swiping).
+    private val exec = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     fun get(context: Context): SimpleCache =
         cache ?: synchronized(this) {
@@ -1022,8 +1025,15 @@ object ReelCache {
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
     fun preload(context: Context, urls: List<String>, referer: String) {
+        // Never compete with the main/mini video while it is still
+        // buffering its first frames: preload is a luxury, the
+        // playing stream gets the whole line. The next swipe's
+        // preload call re-warms once playback is running.
+        val main = SharedMiniPlayer.player
+        if (main != null && main.playWhenReady &&
+            main.playbackState == Player.STATE_BUFFERING) return
         val app = context.applicationContext
-        for (url in urls) {
+        for (url in urls.take(2)) {
             if (!inFlight.add(url)) continue
             exec.execute {
                 try { warm(app, url, referer) }
@@ -1092,7 +1102,7 @@ object ReelCache {
         for (line in body.lines()) {
             val t = line.trim()
             if (t.isEmpty() || t.startsWith("#")) continue
-            if (n >= 12) break
+            if (n >= 6) break // ~first 24-60 s; was 12 segments
             n++
             try {
                 cacheOne(context,
@@ -1227,11 +1237,18 @@ class InlineVideoView(
                         .setEnableDecoderFallback(true))
                 .setLoadControl(
                     DefaultLoadControl.Builder()
+                        // Mini was 50 s min=max + 2.5 s to first
+                        // frame + 5 s rebuffer: black 0:00/0:00 for
+                        // seconds, then a long freeze per dip.
+                        // Start on ~0.8 s, buffer 15-60 s ahead,
+                        // time thresholds over byte thresholds.
                         .setBufferDurationsMs(
-                            if (reelCache) 30000 else 50000,
-                            if (reelCache) 60000 else 50000,
-                            if (reelCache) 1000 else 2500,
-                            if (reelCache) 2000 else 5000)
+                            if (reelCache) 10000 else 15000,
+                            if (reelCache) 30000 else 60000,
+                            if (reelCache) 500 else 800,
+                            if (reelCache) 1500 else 2500)
+                        .setPrioritizeTimeOverSizeThresholds(true)
+                        .setBackBuffer(0, false)
                         .build())
                 .setMediaSourceFactory(
                     DefaultMediaSourceFactory(dsFactory))
@@ -1250,9 +1267,14 @@ class InlineVideoView(
                 SharedMiniPlayer.inMain = false
                 SharedMiniPlayer.returnUrl = ""
             }
-            // Subtitles start Off, like the old player.
+            // Subtitles start Off, like the old player. Reels
+            // (reelCache) force the highest supported bitrate so a
+            // multi-rendition short never starts on a low variant
+            // (preload already warms the highest variant).
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .apply { if (reelCache) setForceHighestSupportedBitrate(true) }
+                .build()
             p.setVideoTextureView(texture)
             p.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             p.volume = if (muted) 0f else 1f
@@ -1428,6 +1450,10 @@ class InlineVideoView(
                         ?.coerceAtLeast(0L) ?: 0L),
                     "playing" to (p?.isPlaying ?: false),
                     "buffering" to (p?.playbackState == Player.STATE_BUFFERING),
+                    // Buffer still growing = slow, not dead: Dart's
+                    // stall watchdog must not auto-next off it.
+                    "bufferedMs" to (p?.bufferedPosition?.coerceAtLeast(0L)
+                        ?: 0L),
                     // 0 while playing = black video (undecodable
                     // track); Dart auto-nexts to another server.
                     "videoWidth" to (p?.videoSize?.width ?: 0),
@@ -1495,12 +1521,20 @@ class InlineVideoView(
         // Drama Rush 9:16/3:4 boxes) centre-crops to the box.
         val scale = if (aspectMode == "fit") minOf(vw / sw, vh / sh)
             else maxOf(vw / sw, vh / sh)
-        val sx = scale * sw / vw
-        val sy = scale * sh / vh
+        // TextureView does NOT apply rotation metadata itself
+        // (PlayerView does): a landscape-coded short with
+        // unappliedRotationDegrees 90/270 played sideways. Rotate
+        // the texture upright; after a 90/270 turn the scaled
+        // footprint swaps axes, so sx/sy swap sw/sh too or the
+        // crop aspect inverts. 180 keeps the normal scale.
+        val deg = ((size.unappliedRotationDegrees % 360) + 360) % 360
+        val sx = scale * (if (rotated) sh else sw) / vw
+        val sy = scale * (if (rotated) sw else sh) / vh
         if (!sx.isFinite() || !sy.isFinite()) return
         try {
             texture.setTransform(Matrix().apply {
                 setScale(sx, sy, vw / 2f, vh / 2f)
+                if (deg != 0) postRotate(deg.toFloat(), vw / 2f, vh / 2f)
             })
         } catch (_: Exception) { }
     }

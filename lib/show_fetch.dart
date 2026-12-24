@@ -266,7 +266,7 @@ bool isDirectStreamUrl(String url) {
 }
 
 final RegExp _embedHostRe = RegExp(
-    r'(^|\.)(vidara\.[a-z]+|luluvid\.[a-z]+|lulustream\.[a-z]+|'
+    r'(^|\.)(vidara\.[a-z]+|luluvid\.[a-z]+|firestream\.[a-z]+|lulustream\.[a-z]+|'
     r'filemoon\.[a-z]+|morencius\.com|vidhide[a-z]*\.[a-z]+|'
     r'streamwish\.[a-z]+|cloudwish\.[a-z]+|turbovidhls\.com|'
     r'turbocloud\.[a-z]+|vidmoly\.[a-z]+|abyss\.[a-z]+|strmup\.cc|'
@@ -279,7 +279,7 @@ final RegExp _embedHostRe = RegExp(
     r'f4s[a-z0-9-]*\.[a-z]+|f4jav\.xyz|sexjavhd\.online|'
     r'videplay\.us|streambeast\.upn\.one|javplayers\.com|'
     r'dooplayer\.com|vsembed\.[a-z]+|findjav\.com|javside\.[a-z]+|'
-    r'emturbovid\.[a-z]+|emturbovip\.com|playmate\.to|mxdrop\.to|'
+    r'emturbovid\.[a-z]+|emturbovip\.com|playmate\.to|mxdrop\.[a-z]+|'
     r'mixdroop\.[a-z]+|asianembed\.[a-z]+|streamsb\.[a-z]+|'
     r'sbplay\.[a-z]+|goload\.[a-z]+|fembed\.[a-z]+|'
     r'streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|'

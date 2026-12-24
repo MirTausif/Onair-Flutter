@@ -386,6 +386,7 @@ class _SportsScreenState extends State<SportsScreen> {
       for (final m in rest) () => _matchCard(m),
     ];
     return ListView.builder(
+      addAutomaticKeepAlives: false,
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
       itemCount: items.length,
@@ -407,6 +408,7 @@ class _SportsScreenState extends State<SportsScreen> {
       return const Center(child: CircularProgressIndicator());
     }
     return ListView.builder(
+      addAutomaticKeepAlives: false,
       padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
       itemCount: tvChannels.length,
       itemBuilder: (_, i) {

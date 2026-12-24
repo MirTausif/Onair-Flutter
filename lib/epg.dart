@@ -335,6 +335,7 @@ class _EpgGuideState extends State<EpgGuideScreen> {
                 ),
               Expanded(
                 child: ListView.builder(
+                  addAutomaticKeepAlives: false,
                   padding: const EdgeInsets.all(14),
                   itemCount: withGuide.length,
                   itemBuilder: (_, i) {

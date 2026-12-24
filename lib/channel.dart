@@ -634,6 +634,7 @@ class _ChannelState extends State<ChannelPage> {
       return const Center(child: Text('No chat messages yet.'));
     }
     return ListView.builder(
+      addAutomaticKeepAlives: false,
       reverse: true,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       itemCount: messages.length,
@@ -744,6 +745,7 @@ class _ChannelState extends State<ChannelPage> {
           child: Text(isClip ? 'No clips yet.' : 'No videos yet.'));
     }
     return ListView.builder(
+      addAutomaticKeepAlives: false,
       padding: const EdgeInsets.all(14),
       itemCount: list.length,
       itemBuilder: (_, i) => _vodTile(list[i], isClip),
@@ -813,6 +815,7 @@ class _ChannelState extends State<ChannelPage> {
         SizedBox(
           height: 96,
           child: ListView.separated(
+            addAutomaticKeepAlives: false,
             scrollDirection: Axis.horizontal,
             itemCount: similar.length,
             separatorBuilder: (_, __) => const SizedBox(width: 12),

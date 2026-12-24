@@ -1061,6 +1061,7 @@ class _ShowsState extends State<ShowsScreen> {
     final tierRows = filter == 'wait' ? 0 : _tiers.length;
     final showWaiting = waiting.isNotEmpty || filter == 'wait';
     return ListView.builder(
+      addAutomaticKeepAlives: false,
       padding: const EdgeInsets.fromLTRB(14, 0, 14, 24),
       itemCount: tierRows + (showWaiting ? 1 : 0) + 1,
       itemBuilder: (_, i) {

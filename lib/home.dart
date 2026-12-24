@@ -143,6 +143,7 @@ class HomeScreen extends StatelessWidget {
         // the 2-line name + category at large system fonts.
         height: 150 * fontGrow(context),
         child: ListView.builder(
+          addAutomaticKeepAlives: false,
           scrollDirection: Axis.horizontal,
           physics: const BouncingScrollPhysics(),
           cacheExtent: 400,
@@ -428,6 +429,7 @@ class HomeScreen extends StatelessWidget {
     ];
     // Lazy: sections below the fold are not built until scrolled to.
     return ListView.builder(
+      addAutomaticKeepAlives: false,
       physics: const BouncingScrollPhysics(),
       // 800 built every section (incl. the favorites library scan) at
       // startup; 300 keeps one section ready below the fold.
@@ -487,6 +489,7 @@ class CategoriesScreen extends StatelessWidget {
       ),
       Expanded(
         child: GridView.builder(
+          addAutomaticKeepAlives: false,
           physics: const BouncingScrollPhysics(),
           cacheExtent: 400,
           padding: EdgeInsets.fromLTRB(14, 0, 14, p.bottom + 96),

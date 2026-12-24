@@ -1869,16 +1869,19 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   String _hubKeyOf(JavItem i) =>
       i.code.isNotEmpty ? 'c:${i.code}' : 'u:${i.url}';
 
-  /// Append unseen items; returns how many landed.
+  /// Live items land at the TOP: appending behind the first
+  /// 36+ catalogue cards made live fetch invisible (hub felt
+  /// catalogue-only). List identity is replaced so the shown
+  /// cache recomputes instead of tail-appending wrongly.
+  /// Returns how many landed.
   int _appendHub(List<JavItem> items) {
-    int added = 0;
-    for (final JavItem i in items) {
-      if (_hubSeen.add(_hubKeyOf(i))) {
-        _hubItems.add(i);
-        added++;
-      }
-    }
-    return added;
+    final List<JavItem> fresh = <JavItem>[
+      for (final JavItem i in items)
+        if (_hubSeen.add(_hubKeyOf(i))) i,
+    ];
+    if (fresh.isEmpty) return 0;
+    _hubItems = <JavItem>[...fresh, ..._hubItems];
+    return fresh.length;
   }
 
   /// Next catalogue slice into the hub list. Cursor walks the full
@@ -1902,7 +1905,9 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       _catExhausted &&
       (_query.isNotEmpty
           ? (_liveMoreEnd && !_liveRunning)
-          : (_chip == 'Latest' && !_uncOnly ? _browseEnd : true));
+          : (_chip == 'Latest' || _chip == 'Uncensored' || _uncOnly
+              ? _browseEnd
+              : true));
 
   /// Scroll/footer trigger: grow catalogue, and fetch the next live
   /// website page in parallel (search page or browse-latest page).
@@ -1915,7 +1920,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       if (!_liveRunning && !_liveMoreEnd && _liveDone) {
         _runLive(more: true);
       }
-    } else if (_chip == 'Latest' && !_uncOnly) {
+    } else if (_chip == 'Latest' || _chip == 'Uncensored' || _uncOnly) {
       if (!_browseRunning && !_browseEnd) _runBrowseLive(more: true);
     }
   }
@@ -1930,9 +1935,13 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     _catCursor = 0;
     _visCache = null;
     _fillHub(36);
-    if (_query.isEmpty && _chip == 'Latest' && !_uncOnly) {
-      _appendHub(_browseCache);
+    if (_query.isEmpty &&
+        (_chip == 'Latest' || _chip == 'Uncensored' || _uncOnly)) {
+      _appendHub((_uncOnly || _chip == 'Uncensored')
+          ? _browseCache.where((JavItem i) => i.isUncensored).toList()
+          : _browseCache);
     }
+    _fillHub(36);
   }
 
   /// Full filtered catalogue list (cached), paged by _fillHub.
@@ -1987,9 +1996,9 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         i.code.isEmpty ? null : JavCatalogue.instance.exact(i.code);
     if (cat != null) {
       final Set<String> have =
-          cat.sources.map((JavSource s) => s.url).toSet();
+          cat.sources.map((JavSource s) => _rowUrlKey(s.url)).toSet();
       for (final JavSource s in i.sources) {
-        if (have.add(s.url) && cat.sources.length < 40) {
+        if (have.add(_rowUrlKey(s.url)) && cat.sources.length < 40) {
           cat.sources.add(s);
         }
       }
@@ -2001,10 +2010,18 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
 
   /// Live browse-latest from all 12 JAV sites in parallel (hub
   /// open + each scroll page), merged with the catalogue above.
-  Future<void> _runBrowseLive({bool more = false}) async {
+  Future<void> _runBrowseLive(
+      {bool more = false, bool refresh = false}) async {
     if (!AdultGate.open || _browseRunning || _query.isNotEmpty) return;
     if (more && _browseEnd) return;
-    if (!more && _browseStarted) return;
+    // refresh re-fetches page 1 from every site (daily new videos
+    // merged over catalogue); without it the hub was catalogue-only
+    // after the first open and new uploads never appeared.
+    if (!more && !refresh && _browseStarted) return;
+    if (refresh) {
+      _browseEnd = false;
+      _browseStale = 0;
+    }
     _browseRunning = true;
     _browseStarted = true;
     final int page = more ? _browsePage + 1 : 1;
@@ -2021,10 +2038,14 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         {
           // Mode may have changed mid-flight (search/Popular):
           // fold + cache only, never append into the wrong grid.
-          final bool hubIsBrowse =
-              _query.isEmpty && _chip == 'Latest' && !_uncOnly;
+          final bool hubIsBrowse = _query.isEmpty &&
+              (_chip == 'Latest' || _chip == 'Uncensored' || _uncOnly);
           for (final JavItem i in r.items) {
             if (hubIsBrowse) {
+              if ((_uncOnly || _chip == 'Uncensored') &&
+                  !i.isUncensored) {
+                continue;
+              }
               final int landed = _mergeLiveItem(i);
               fresh += landed;
               if (landed > 0 &&
@@ -2058,9 +2079,11 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
           _browsePage = page;
           // End only on a truly empty page, or two stale pages
           // (every hit already known) — never after a few cards.
+          // Folded-into-catalogue live hits are still live
+          // sites answering: end only when sites return
+          // nothing, never because every code was already
+          // catalogued (that killed live browse after 2 pages).
           if (raw == 0) {
-            _browseEnd = true;
-          } else if (fresh == 0) {
             if (++_browseStale >= 2) _browseEnd = true;
           } else {
             _browseStale = 0;
@@ -2133,8 +2156,6 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             // NOT the end (that bug stopped search after a few
             // videos): end on empty, or two stale pages in a row.
             if (raw == 0) {
-              _liveMoreEnd = true;
-            } else if (fresh == 0) {
               if (++_liveStale >= 2) _liveMoreEnd = true;
             } else {
               _liveStale = 0;
@@ -2277,7 +2298,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                         _search.clear();
                         _resetHub();
                       });
-                      _runBrowseLive();
+                      _runBrowseLive(refresh: true);
                       ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(content: Text(tr('Latest JAV videos'))));
                     }),
@@ -2326,7 +2347,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                                 _verifyOpened.clear();
                                 _resetHub();
                               });
-                              _runBrowseLive();
+                              _runBrowseLive(refresh: true);
                             },
                           ),
                         IconButton(
@@ -2364,7 +2385,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                         if (_query.isNotEmpty) {
                           _runLive();
                         } else {
-                          _runBrowseLive();
+                          _runBrowseLive(refresh: true);
                         }
                       }
                     });
@@ -2477,7 +2498,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               _browseStarted = false;
               _browseEnd = false;
               _browseStale = 0;
-              await _runBrowseLive();
+              await _runBrowseLive(refresh: true);
             }
           }),
             ])),
@@ -2581,6 +2602,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                   onChanged: (bool v) {
                     setSheet(() {});
                     setState(() { _uncOnly = v; _resetHub(); });
+                    _runBrowseLive(refresh: true);
                   },
                 ),
               ]),
@@ -2828,7 +2850,9 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     _chip = t;
                     _resetHub();
                   });
-                  if (t == 'Latest') _runBrowseLive();
+                  if (t == 'Latest' || t == 'Uncensored') {
+                    _runBrowseLive(refresh: true);
+                  }
                 },
                 child: Container(
                   padding: const EdgeInsets.only(bottom: 6),
@@ -2897,7 +2921,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                   _search.clear();
                   _resetHub();
                 });
-                _runBrowseLive();
+                _runBrowseLive(refresh: true);
                 return;
               }
               final String q = _javCategories[i];
@@ -5347,7 +5371,7 @@ List<JavSource> _dedupeSources(List<JavSource> list) {
     for (final JavSource x in list)
       if (x.url.startsWith('http') &&
           !isHiddenUrl(x.url) &&
-          seen.add('${x.site}|${_rowUrlKey(x.url)}'))
+          seen.add('${x.site.toLowerCase()}|${_rowUrlKey(x.url)}'))
         x,
   ];
 }
@@ -5357,9 +5381,23 @@ List<AdultServer> _dedupeServers(List<AdultServer> list) {
   final bool anyPlayable =
       list.any((AdultServer x) => x.playUrl.startsWith('http'));
   final List<AdultServer> out = <AdultServer>[];
+  const Set<String> junkNames = <String>{
+    'img', 'image', 'images', 'thumb', 'thumbs', 'thumbnail',
+    'poster', 'static', 'favicon', 'logo', 'icon', 'banner', 'ad',
+  };
+  final Set<String> seenName = <String>{};
   for (final AdultServer x in list) {
     final String name = x.name.trim();
     if (name.isEmpty || name.startsWith('http')) continue; // junk row
+    if (junkNames.contains(name.toLowerCase())) continue; // Img junk
+    // Same site + same label + unknown quality = the duplicate
+    // 'FullPorn 0p' rows, even on different CDN URLs. Known-
+    // quality siblings/backups keep their own rows.
+    if (x.quality == 0 &&
+        !seenName.add(
+            '${x.site.toLowerCase()}|${name.toLowerCase().replaceAll(RegExp(r'\s*0p$'), '')}')) {
+      continue;
+    }
     // Ad/preview server rows never show a dot or enter a queue.
     if (isAdStreamUrl(x.streamUrl) || isAdStreamUrl(x.embedUrl)) continue;
     if (x.playUrl.startsWith('http')) {
@@ -5371,7 +5409,9 @@ List<AdultServer> _dedupeServers(List<AdultServer> list) {
       // Empty-playUrl rows duplicated without limit before; one
       // per site+name, and none once a real server exists.
       if (anyPlayable) continue;
-      if (!seen.add('${x.site}|$name|empty')) continue;
+      if (!seen.add('${x.site.toLowerCase()}|${name.toLowerCase()}|empty')) {
+        continue;
+      }
     }
     out.add(x);
   }
@@ -5444,12 +5484,19 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
 
   Future<void> _liveMerge() async {
     if (!AdultGate.open) return;
-    final List<LiveSiteResult> results = await liveSearchJav(
-        widget.item.code,
-        enabled: AdultGate.enabledSiteIds);
+    // JAV sites AND western/adult sites in parallel: detail
+    // merge was JAV-only, so a FullPorn/xMovies source for
+    // this code never arrived live (Where/Source mismatch).
+    // Western hits merge exact-code only, never title junk.
+    final List<dynamic> both = await Future.wait<dynamic>(<Future<dynamic>>[
+      liveSearchJav(widget.item.code, enabled: AdultGate.enabledSiteIds),
+      westernSearch(widget.item.code, enabled: AdultGate.enabledSiteIds),
+    ]);
+    final List<LiveSiteResult> results = both[0] as List<LiveSiteResult>;
+    final List<JavItem> western = both[1] as List<JavItem>;
     if (!mounted || !AdultGate.open) return;
     final Set<String> seen = _sources
-        .map((JavSource s) => '${s.site}|${_rowUrlKey(s.url)}')
+        .map((JavSource s) => '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')
         .toSet();
     final List<JavSource> added = <JavSource>[];
     final List<AdultSite> verify = <AdultSite>[];
@@ -5462,7 +5509,21 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
         widget.item.addPosterAlt(it.poster);
         for (final JavSource s in it.sources) {
           if (_sources.length + added.length >= 40) break;
-          if (seen.add('${s.site}|${_rowUrlKey(s.url)}')) added.add(s);
+          if (seen.add('${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')) {
+            added.add(s);
+          }
+        }
+      }
+    }
+    for (final JavItem it in western) {
+      if (normalizeCode(it.code) != normalizeCode(widget.item.code)) {
+        continue;
+      }
+      widget.item.addPosterAlt(it.poster);
+      for (final JavSource s in it.sources) {
+        if (_sources.length + added.length >= 40) break;
+        if (seen.add('${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')) {
+          added.add(s);
         }
       }
     }
@@ -5631,6 +5692,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
 
   static int _serverOrder(AdultServer a, AdultServer b) {
     if (a.status != b.status) return b.status.compareTo(a.status);
+    if (a.uncensored != b.uncensored) return a.uncensored ? -1 : 1;
     final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
     final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
     if (sa != sb) return sb.compareTo(sa);
@@ -5652,7 +5714,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             : '');
     return <MiniVariant>[
       for (final AdultServer s in ordered)
-        if (urlOf(s).isNotEmpty &&
+        if (s.status != 0 &&
+            urlOf(s).isNotEmpty &&
             !isAdStreamUrl(urlOf(s)) &&
             seenUrl.add(urlOf(s)))
           MiniVariant(
@@ -5771,9 +5834,13 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 .where((AdultServer s) => s.playUrl.isNotEmpty)
                 .toList()
               ..sort(_serverOrder))
-        : (first.status == 0
-            ? <AdultServer>[...usable, first]
-            : <AdultServer>[first, ...usable]);
+        : (first.status == 2 ||
+                !usable.any((AdultServer s) => s.status == 2)
+            ? <AdultServer>[first, ...usable]
+            // Yellow/red click with a proven server ready: proven
+            // (uncensored first) plays now, clicked row stays in
+            // queue behind it instead of black-screening at 0:00.
+            : <AdultServer>[...usable, first]);
     final List<MiniVariant> variants = _toVariants(ordered);
     if (variants.isEmpty && mounted) {
       setState(() => _note = tr('Stream not found — try Refresh / Verify'));
@@ -6054,7 +6121,15 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                     child: Text(_note, style: const TextStyle(fontSize: 12)),
                   ),
                 const SizedBox(height: 10),
-                for (final JavSource s in _sources) ...<Widget>[
+                // No fake/Not-found Where rows: a site whose servers
+                // all probed dead drops out; unresolved sites stay
+                // (live merge may still land) but never claim Found
+                // before a server from that site exists.
+                for (final JavSource s in _sources.where((JavSource s) =>
+                    _busy ||
+                    !_servers.any((AdultServer x) => x.site == s.site) ||
+                    _servers.any((AdultServer x) =>
+                        x.site == s.site && x.status != 0))) ...<Widget>[
                   Glass(
                     radius: 18,
                     padding: const EdgeInsets.symmetric(
@@ -9321,7 +9396,9 @@ class _PhotoViewerState extends State<_PhotoViewer>
 /// Shorts avatar with a real initial-letter fallback UNDER the
 /// photo: a dead avatar URL shows the initial, never a blank disc
 /// (old reel chip / profile / Following rows).
-Widget _shortAvatar(String url, String name, double radius) => Container(
+Widget _shortAvatar(String url, String name, double radius,
+        {String fallback = ''}) =>
+    Container(
       decoration: BoxDecoration(
         shape: BoxShape.circle,
         border: Border.all(color: const Color(0xFFE50914), width: 2),
@@ -9336,15 +9413,27 @@ Widget _shortAvatar(String url, String name, double radius) => Container(
                   fontSize: radius * 0.8,
                   fontWeight: FontWeight.w900)),
         ),
-        if (url.isNotEmpty)
+        // Photo chain: primary -> fallback -> initial letter.
+        // A single dead URL (stale star photo) used to leave the
+        // letter even though the Javtiful avatar was fine.
+        if (url.isNotEmpty || fallback.isNotEmpty)
           ClipOval(
-            child: CachedImage(url,
+            child: CachedImage(url.isNotEmpty ? url : fallback,
                 width: radius * 2,
                 height: radius * 2,
                 fit: BoxFit.cover,
                 cacheWidth: (radius * 4).round(),
                 errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
-                    const SizedBox.shrink()),
+                    (fallback.isNotEmpty && fallback != url)
+                        ? CachedImage(fallback,
+                            width: radius * 2,
+                            height: radius * 2,
+                            fit: BoxFit.cover,
+                            cacheWidth: (radius * 4).round(),
+                            errorBuilder:
+                                (BuildContext c2, Object e2, StackTrace? s2) =>
+                                    const SizedBox.shrink())
+                        : const SizedBox.shrink()),
           ),
       ]),
     );
@@ -9900,20 +9989,30 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
           {Color color = Colors.white, required VoidCallback onTap}) =>
       Padding(
         padding: const EdgeInsets.only(bottom: 16),
-        child: InkWell(
-          onTap: onTap,
-          customBorder: const CircleBorder(),
-          child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
-            Icon(icon, color: color, size: 30, shadows: const <Shadow>[
-              Shadow(color: Colors.black54, blurRadius: 6)
+        child: SizedBox(
+          // Fixed rail width: intrinsic width clipped wide like
+          // counts at the screen edge.
+          width: 60,
+          child: InkWell(
+            onTap: onTap,
+            customBorder: const CircleBorder(),
+            child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
+              Icon(icon, color: color, size: 30, shadows: const <Shadow>[
+                Shadow(color: Colors.black54, blurRadius: 6)
+              ]),
+              const SizedBox(height: 2),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(label,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700)),
+              ),
             ]),
-            const SizedBox(height: 2),
-            Text(label,
-                style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w700)),
-          ]),
+          ),
         ),
       );
 
@@ -10057,7 +10156,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
               _starPhotos[name.trim().toLowerCase()] ?? '';
           final bool expanded = _expandedTitles.contains(item.url);
           final String avatarUrl =
-              photo.isNotEmpty ? photo : item.actAvatar;
+              item.actAvatar.isNotEmpty ? item.actAvatar : photo;
           final bool inline = i == _page &&
               _autoplay &&
               srv != null &&
@@ -10244,7 +10343,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                             InkWell(
                               customBorder: const CircleBorder(),
                               onTap: () => _openProfile(name, avatarUrl),
-                              child: _shortAvatar(avatarUrl, name, 20),
+                              child: _shortAvatar(avatarUrl, name, 20, fallback: photo),
                             ),
                             const SizedBox(width: 10),
                             Flexible(
@@ -10465,6 +10564,7 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
   String _sort = 'latest'; // latest | popular (API sort, refetched)
   bool _sortOpen = false;
   int _total = 0; // real API total, 0 = unknown
+  String _apiPhoto = ''; // data.actress.avatar from profile API
   int _gen = 0; // sort-change race guard
   final ScrollController _scroll = ScrollController();
 
@@ -10512,8 +10612,16 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
               actress: widget.name,
               sort: sort,
               onTotal: (int t) {
-                if (mounted && gen == _gen) _total = t;
-              }));
+                if (mounted && gen == _gen) {
+                  setState(() => _total = t);
+                }
+              },
+              onActress: (String n, String avatar) {
+                if (mounted && gen == _gen && avatar.isNotEmpty) {
+                  setState(() => _apiPhoto = avatar);
+                }
+              }).timeout(const Duration(seconds: 32),
+              onTimeout: () => <JavItem>[]));
       List<JavItem> items = await once();
       if (items.isEmpty) items = await once();
       if (!mounted || gen != _gen) return;
@@ -10521,7 +10629,9 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
         _items = items;
         _page = 1;
         _busy = false;
-        _exhausted = items.isEmpty;
+        _error = items.isEmpty;
+        _exhausted = items.isEmpty ||
+            (_total > 0 && items.length >= _total);
       });
       _maybeFill();
     } catch (e) {
@@ -10549,15 +10659,21 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
             sort: sort,
             onTotal: (int t) {
               if (mounted && gen == _gen) _total = t;
-            });
+            }).timeout(const Duration(seconds: 32),
+            onTimeout: () => <JavItem>[]);
         if (!mounted || gen != _gen) return;
         _page++;
         final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
         final List<JavItem> more =
             _javtifulOnly(r).where((JavItem e) => seen.add(e.url)).toList();
         if (more.isNotEmpty) {
-          setState(() => _items = <JavItem>[..._items, ...more]);
-          _maybeFill();
+          setState(() {
+            _items = <JavItem>[..._items, ...more];
+            if (_total > 0 && _items.length >= _total) {
+              _exhausted = true;
+            }
+          });
+          if (!_exhausted) _maybeFill();
           return;
         }
       }
@@ -10591,8 +10707,9 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
   Widget build(BuildContext context) =>
       _gateGuard(() => _buildOpen(context));
 
-  Widget _avatar(double radius) =>
-      _shortAvatar(widget.photo, widget.name, radius);
+  Widget _avatar(double radius) => _shortAvatar(
+      _apiPhoto.isNotEmpty ? _apiPhoto : widget.photo, widget.name, radius,
+      fallback: widget.photo);
 
   // Old Javtiful shorts profile (screenshots 2026-12-24): black,
   // grey back square + name + small avatar, big red-ring avatar,
@@ -10649,7 +10766,7 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
                   // Real API total when given; else the honest
                   // loaded count — never a fake growing "N+".
                   Text(
-                      _busy
+                      (_busy && _total == 0 && _items.isEmpty)
                           ? '…'
                           : _compactViews(
                               _total > _items.length ? _total : _items.length),
@@ -10799,7 +10916,9 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
                     child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
-                          const Text('No shorts loaded'),
+                          Text(_error
+                              ? 'Shorts could not load'
+                              : 'No shorts yet'),
                           TextButton(
                               onPressed: _loadFirst,
                               child: const Text('Retry')),

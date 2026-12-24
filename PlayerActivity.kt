@@ -54,6 +54,8 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -176,7 +178,10 @@ class PlayerActivity : Activity() {
      * A source that buffers forever fires no PlaybackException,
      * so error auto-next never ran: spinner forever (the JAV
      * "website plays, app doesn't" shape). Buffering +
-     * playWhenReady + frozen position for ~15 s = dead source:
+     * playWhenReady + frozen position = dead source: ~5 s
+     * before the first frame (click-to-play budget, black
+     * 0:00/0:00 must auto-next, not sit), ~10 s mid-play so a
+     * brief network dip does not throw away a good source:
      * auto-next like an error (same position on cross-source
      * VOD), or re-prepare a single/live stream up to 3 times,
      * then the honest error box. Layout untouched.
@@ -195,7 +200,7 @@ class PlayerActivity : Activity() {
             stallTicks = 0
             return
         }
-        if (++stallTicks < 38) return
+        if (++stallTicks < if (wasReady) 25 else 13) return
         stallTicks = 0
         val failedAt = p.currentMediaItemIndex
         val cap = if (maxFallbacks >= 0) maxFallbacks
@@ -270,7 +275,7 @@ class PlayerActivity : Activity() {
                 """f4s[a-z0-9-]*\.[a-z]+|f4jav\.xyz|sexjavhd\.online|""" +
                 """videplay\.us|streambeast\.upn\.one|javplayers\.com|""" +
                 """dooplayer\.com|vsembed\.[a-z]+|findjav\.com|javside\.[a-z]+|""" +
-                """emturbovid\.[a-z]+|emturbovip\.com|playmate\.to|mxdrop\.to|""" +
+                """emturbovid\.[a-z]+|emturbovip\.com|playmate\.to|mxdrop\.[a-z]+|""" +
                 """mixdroop\.[a-z]+|asianembed\.[a-z]+|streamsb\.[a-z]+|""" +
                 """sbplay\.[a-z]+|goload\.[a-z]+|fembed\.[a-z]+|""" +
                 """streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|""" +
@@ -458,6 +463,27 @@ class PlayerActivity : Activity() {
         if (sharedAdopted) SharedMiniPlayer.inMain = true
         val p = adopted ?: try {
             ExoPlayer.Builder(this)
+                // Decoder fallback (mini already had it, main did
+                // not): first-choice decoder failing/slow left
+                // black or frame-frozen video with audio running.
+                .setRenderersFactory(
+                    DefaultRenderersFactory(this)
+                        .setEnableDecoderFallback(true))
+                // Was ExoPlayer defaults (50 s min=max, 2.5 s to
+                // first frame, 5 s rebuffer): slow first frame and
+                // long freeze after every dip on a 50 Mbps line.
+                // Start on ~0.8 s, keep 15-60 s ahead so a dip is
+                // ridden out instead of freezing; time thresholds
+                // win over byte thresholds (1080p byte cap was
+                // cutting the buffer short). Quality/ABR untouched:
+                // highest variant still selected by the track
+                // selector, it just starts sooner and stalls less.
+                .setLoadControl(
+                    DefaultLoadControl.Builder()
+                        .setBufferDurationsMs(15000, 60000, 800, 2500)
+                        .setPrioritizeTimeOverSizeThresholds(true)
+                        .setBackBuffer(0, false)
+                        .build())
                 .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
                 .build()
         } catch (e: Exception) {

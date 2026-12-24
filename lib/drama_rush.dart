@@ -393,6 +393,7 @@ class _DramaRushSectionState extends State<DramaRushSection> {
         )
       else
         GridView.builder(
+          addAutomaticKeepAlives: false,
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
           padding: EdgeInsets.zero,
@@ -598,6 +599,7 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                       SizedBox(
                         height: math.min(size.width * .31, 150) * 1.5 + 52,
                         child: ListView.separated(
+                          addAutomaticKeepAlives: false,
                           scrollDirection: Axis.horizontal,
                           itemCount: math.min(12, related.length),
                           separatorBuilder: (_, __) =>

@@ -182,6 +182,7 @@ class _CommunityState extends State<CommunityScreen> {
         constraints:
             BoxConstraints(maxHeight: MediaQuery.sizeOf(sheet).height * .7),
         child: ListView.builder(
+          addAutomaticKeepAlives: false,
           physics: const BouncingScrollPhysics(),
           itemCount: list.length + 1,
           itemBuilder: (_, i) {
@@ -1310,6 +1311,7 @@ class _CommunityState extends State<CommunityScreen> {
                       : (items ?? []).isEmpty
                           ? Center(child: Text(tr('No GIFs found.')))
                           : GridView.builder(
+                              addAutomaticKeepAlives: false,
                               physics: const BouncingScrollPhysics(),
                               gridDelegate:
                                   const SliverGridDelegateWithFixedCrossAxisCount(
@@ -1743,6 +1745,7 @@ class _CommunityState extends State<CommunityScreen> {
                     ]),
                   )
                 : ListView.builder(
+                    addAutomaticKeepAlives: false,
                     reverse: true,
                     physics: const BouncingScrollPhysics(),
                     cacheExtent: 400,

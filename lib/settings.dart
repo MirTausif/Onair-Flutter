@@ -1289,6 +1289,7 @@ class _SettingsState extends State<SettingsScreen> {
           ]),
     ];
     return ListView.builder(
+      addAutomaticKeepAlives: false,
       physics: const BouncingScrollPhysics(),
       cacheExtent: 300, // 800 pre-built scanner/EPG sections at open
       padding: EdgeInsets.fromLTRB(14, p.top + 8, 14, p.bottom + 96),

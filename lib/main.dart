@@ -247,7 +247,27 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
               (mode == ThemeMode.system &&
                   MediaQuery.platformBrightnessOf(context) ==
                       Brightness.dark),
-          child: child ?? const SizedBox.shrink(),
+          // Feed verticalScrolling (theme.dart): ambient marquee /
+          // wave / hero animation pauses while a vertical list is
+          // moving instead of repainting under the user's scroll.
+          // Vertical axis only — horizontal rows, the hero PageView
+          // and marquee jumpTo never trip it. Returning false keeps
+          // every existing notification listener working.
+          child: NotificationListener<ScrollNotification>(
+            onNotification: (n) {
+              if (n.metrics.axis == Axis.vertical) {
+                if (n is ScrollStartNotification) {
+                  noteVerticalScrollStart();
+                } else if (n is ScrollUpdateNotification) {
+                  noteVerticalScrollUpdate();
+                } else if (n is ScrollEndNotification) {
+                  noteVerticalScrollEnd();
+                }
+              }
+              return false;
+            },
+            child: child ?? const SizedBox.shrink(),
+          ),
         ),
       ),
       theme: onairTheme(Brightness.light, accent, style),

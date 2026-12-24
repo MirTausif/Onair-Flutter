@@ -1284,6 +1284,7 @@ class _MangaState extends State<MangaScreen> {
             SizedBox(
               height: 92,
               child: ListView.builder(
+                addAutomaticKeepAlives: false,
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 itemCount: _library.length,
@@ -1374,6 +1375,7 @@ class _MangaState extends State<MangaScreen> {
                             child: const Text('Try again')),
                       ]))
                 : GridView.builder(
+                    addAutomaticKeepAlives: false,
                     padding: const EdgeInsets.all(10),
                     gridDelegate:
                         SliverGridDelegateWithFixedCrossAxisCount(
@@ -1693,6 +1695,7 @@ class _MangaDetailState extends State<MangaDetailScreen> {
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
             sliver: SliverList.builder(
+              addAutomaticKeepAlives: false,
               itemCount: _chapters.length,
               itemBuilder: (BuildContext context, int i) {
                 final MangaChapter c = _chapters[i];

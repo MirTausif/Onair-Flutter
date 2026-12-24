@@ -284,6 +284,7 @@ class _SearchScreenState extends State<SearchScreen> {
               // Builder, not children: channel matches are unbounded,
               // eager ListTiles for thousands of them jank every keystroke.
               : ListView.builder(
+                  addAutomaticKeepAlives: false,
                   cacheExtent: 400,
                   itemCount: (shows.isEmpty ? 0 : shows.length + 1) +
                       (channels.isEmpty ? 0 : channels.length + 1),
