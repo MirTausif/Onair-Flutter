@@ -61,6 +61,16 @@ import androidx.media3.ui.PlayerView
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlayerActivity : Activity() {
     private var player: ExoPlayer? = null
+    // Mini -> main handoff (Ruposh 2026-12-24): true when this
+    // activity adopted the mini player's own ExoPlayer
+    // (SharedMiniPlayer). It is never released here; back
+    // returns it to the mini page with buffer/position intact.
+    private var sharedAdopted = false
+    private var sharedIntent = false
+    private var queueUrls: List<String> = emptyList()
+    // Removed in onDestroy: an adopted shared player outlives
+    // this activity, a stale listener must not act for it.
+    private var playerListener: Player.Listener? = null
     private var playerView: PlayerView? = null
     private var bar: View? = null
     private var locked = false
@@ -436,7 +446,17 @@ class PlayerActivity : Activity() {
         // toast + finish instead of crashing onCreate (Kick/YouTube/
         // Show all land here through the bridge play call).
         val dsFactory = DefaultDataSource.Factory(this, http)
-        val p = try {
+        queueUrls = urls
+        sharedIntent = intent.getBooleanExtra("shared", false)
+        // Adopt the mini player's ExoPlayer when it is really on
+        // this queue item: same stream, buffer and exact
+        // position continue in the main player, no reload.
+        val adopted = if (sharedIntent) SharedMiniPlayer.player
+            ?.takeIf { SharedMiniPlayer.url == urls[startIndex] }
+            else null
+        sharedAdopted = adopted != null
+        if (sharedAdopted) SharedMiniPlayer.inMain = true
+        val p = adopted ?: try {
             ExoPlayer.Builder(this)
                 .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
                 .build()
@@ -454,7 +474,7 @@ class PlayerActivity : Activity() {
                 .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                 .build(), true)
         p.setWakeMode(C.WAKE_MODE_NETWORK)
-        if (prefStr(settings, "boost") == "1") {
+        if (!sharedAdopted && prefStr(settings, "boost") == "1") {
             try {
                 val audio = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
                 val session = audio.generateAudioSessionId()
@@ -475,7 +495,9 @@ class PlayerActivity : Activity() {
         val limit = if (prefStr(settings, "dataSaver") == "1") minOf(chosen ?: 480, 480) else chosen
         // A tampered/legacy quality pref of 0 or negative made
         // setMaxVideoSize throw in onCreate before first frame.
-        limit?.takeIf { it > 0 }?.let {
+        // Adopted: a new max size can force a track switch and
+        // rebuffer the handed-over stream; keep mini's tracks.
+        if (!sharedAdopted) limit?.takeIf { it > 0 }?.let {
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                 .setMaxVideoSize(Int.MAX_VALUE, it).build()
         }
@@ -496,7 +518,9 @@ class PlayerActivity : Activity() {
         val view = try {
             layoutInflater.inflate(R.layout.player_view, null) as PlayerView
         } catch (e: Exception) {
-            try { p.release() } catch (_: Exception) { }
+            // Adopted shared player goes back to the mini page.
+            if (sharedAdopted) SharedMiniPlayer.restoreToMini()
+            else try { p.release() } catch (_: Exception) { }
             player = null
             toast("এই ফোনে player চালু করা যায়নি")
             finish()
@@ -1225,9 +1249,13 @@ class PlayerActivity : Activity() {
         showUi()
         sleeper.post(overlayTick)
         current = startIndex
+        if (sharedAdopted) wasReady =
+            p.playbackState == Player.STATE_READY
         // JAVair live-sync start offset (46): bridge startSec -> startMs.
-        var pendingStartMs = startPosMs
-        p.addListener(object : Player.Listener {
+        // Adopted player is already at the exact position: no
+        // pending seek may move it.
+        var pendingStartMs = if (sharedAdopted) 0L else startPosMs
+        val listener = object : Player.Listener {
             // PlayerView resets the shape for every new video size.
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (ratio > 0f) applyRatio(videoSize)
@@ -1425,7 +1453,9 @@ class PlayerActivity : Activity() {
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                     .build()
             }
-        })
+        }
+        playerListener = listener
+        p.addListener(listener)
         // startMs = JAVair live offset inside the first item (46);
         // ExoPlayer seeks before first frame, seekbar/duration then
         // come from the real stream, not the schedule estimate.
@@ -1438,7 +1468,43 @@ class PlayerActivity : Activity() {
                 .setMediaMetadata(MediaMetadata.Builder().setTitle(names[i]).build())
                 .build()
         }
-        if (audioUrls.any { it.startsWith("https://") }) {
+        if (sharedAdopted) {
+            // Queue around the playing item WITHOUT touching it:
+            // adding media sources never interrupts current
+            // playback/buffer, and prev/next + Source/Audio/
+            // Quality menus get the whole server queue. New
+            // items use this activity's scoped factory (per-item
+            // referers), the current item keeps the mini's.
+            val sourceFactory = DefaultMediaSourceFactory(dsFactory)
+            fun sourceOf(i: Int): androidx.media3.exoplayer.source.MediaSource {
+                val audio = audioUrls.getOrNull(i) ?: ""
+                return if (audio.startsWith("https://")) {
+                    androidx.media3.exoplayer.source.MergingMediaSource(
+                        sourceFactory.createMediaSource(items[i]),
+                        androidx.media3.exoplayer.source
+                            .ProgressiveMediaSource.Factory(dsFactory)
+                            .createMediaSource(
+                                MediaItem.Builder().setUri(audio).build()))
+                } else {
+                    sourceFactory.createMediaSource(items[i])
+                }
+            }
+            try {
+                if (startIndex > 0) {
+                    p.addMediaSources(0,
+                        (0 until startIndex).map { sourceOf(it) })
+                }
+                if (startIndex + 1 < items.size) {
+                    p.addMediaSources(
+                        (startIndex + 1 until items.size)
+                            .map { sourceOf(it) })
+                }
+            } catch (e: Exception) {
+                // Queue add failed: current stream still plays;
+                // source switching just stays single-item.
+            }
+            // playWhenReady/position exactly as the mini left it.
+        } else if (audioUrls.any { it.startsWith("https://") }) {
             // Adaptive YouTube rows are video-only: merge each
             // item's audio track (old app did the same) or the
             // picture plays silent. Items without an audio track
@@ -1460,8 +1526,10 @@ class PlayerActivity : Activity() {
         } else {
             p.setMediaItems(items, startIndex, startPosMs)
         }
-        p.prepare()
-        p.playWhenReady = true
+        if (!sharedAdopted) {
+            p.prepare()
+            p.playWhenReady = true
+        }
         registerPipReceiver()
         refreshPipParams()
 
@@ -2976,7 +3044,11 @@ class PlayerActivity : Activity() {
         val keep = prefStr(getSharedPreferences("onair", Context.MODE_PRIVATE),
             "background") == "1"
         val inPip = Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode
-        if (!keep && !inPip) player?.pause()
+        // Finishing back to the mini page: the shared player
+        // must keep its play state for the return.
+        if (!keep && !inPip && !(sharedIntent && isFinishing)) {
+            player?.pause()
+        }
     }
 
     override fun onDestroy() {
@@ -2994,8 +3066,30 @@ class PlayerActivity : Activity() {
         try { sleeper.removeCallbacksAndMessages(null) } catch (e: Exception) { }
         try { booster?.release() } catch (e: Exception) { }
         booster = null
+        // Hand the player back to the mini page: where it is
+        // (server may have switched), exact position, play
+        // state. Adopted shared player is NOT released.
+        if (sharedIntent) {
+            val p = player
+            val idx = p?.currentMediaItemIndex ?: -1
+            SharedMiniPlayer.returnUrl =
+                queueUrls.getOrNull(idx) ?: SharedMiniPlayer.url
+            SharedMiniPlayer.returnPosMs =
+                p?.currentPosition?.coerceAtLeast(0L) ?: 0L
+            SharedMiniPlayer.returnPlaying = p?.isPlaying ?: false
+            SharedMiniPlayer.inMain = false
+            if (sharedAdopted) {
+                SharedMiniPlayer.url = SharedMiniPlayer.returnUrl
+            }
+        }
+        try {
+            playerListener?.let { player?.removeListener(it) }
+        } catch (e: Exception) { }
+        playerListener = null
         try { playerView?.player = null } catch (e: Exception) { }
-        try { player?.release() } catch (e: Exception) { }
+        if (!sharedAdopted) {
+            try { player?.release() } catch (e: Exception) { }
+        }
         player = null
         super.onDestroy()
     }

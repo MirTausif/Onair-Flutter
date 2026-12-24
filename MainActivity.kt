@@ -393,11 +393,21 @@ class MainActivity : FlutterActivity() {
                             .putExtra("maxFallbacks",
                                 call.argument<Int>("maxFallbacks") ?: -1)
                             .putExtra("startMs",
-                                // Cap at 12h: a bogus huge startSec
-                                // overflowed startMs / sought past
-                                // any real stream (46).
-                                ((call.argument<Number>("startSec")?.toLong() ?: 0L)
-                                    .coerceIn(0L, 43_200L)) * 1000L)
+                                // Exact ms (mini -> main handoff)
+                                // wins; else startSec. Cap at 12h:
+                                // a bogus huge value overflowed /
+                                // sought past any real stream (46).
+                                (call.argument<Number>("startMs")?.toLong()
+                                    ?.takeIf { it > 0L }
+                                    ?: ((call.argument<Number>("startSec")
+                                        ?.toLong() ?: 0L)
+                                        .coerceIn(0L, 43_200L)) * 1000L)
+                                    .coerceIn(0L, 43_200_000L))
+                            // Mini player expand: adopt the mini's
+                            // own ExoPlayer (SharedMiniPlayer), so
+                            // fullscreen never reloads/rebuffers.
+                            .putExtra("shared",
+                                call.argument<Boolean>("shared") ?: false)
                             .putExtra("referer", call.argument<String>("referer"))
                             .putStringArrayListExtra("referers",
                                 ArrayList(call.argument<List<String>>("referers")
@@ -435,14 +445,19 @@ class MainActivity : FlutterActivity() {
                         // Kick/YouTube/Show play taps must not crash
                         // if PlayerActivity is missing from the
                         // built manifest; the Dart future completes.
+                        var launched = true
                         try {
                             startActivity(intent)
                         } catch (e: Exception) {
+                            launched = false
+                            // Expand failed: give the shared player
+                            // its mini texture back, never black.
+                            SharedMiniPlayer.restoreToMini()
                             android.widget.Toast.makeText(this,
                                 "Player খোলা যায়নি",
                                 android.widget.Toast.LENGTH_SHORT).show()
                         }
-                        result.success(null)
+                        result.success(launched)
                     }
                     "httpText" -> httpText(call, result)
                     "hiddenPage" -> hiddenPage(call, result)
@@ -928,6 +943,37 @@ class MainActivity : FlutterActivity() {
 }
 
 /**
+ * The one ExoPlayer shared by the mini watch page and the main
+ * player (Ruposh 2026-12-24): expanding the mini hands THIS
+ * instance to PlayerActivity — same stream, same buffer, exact
+ * position, no reload — and coming back reattaches it to the
+ * mini texture. Only the mini page registers here (creation
+ * param shared=true); reels/shorts keep their own players.
+ */
+object SharedMiniPlayer {
+    var player: ExoPlayer? = null
+    var url: String = ""
+    var owner: InlineVideoView? = null
+    var inMain: Boolean = false
+    // Where the main player left it (server may have switched).
+    var returnUrl: String = ""
+    var returnPosMs: Long = 0L
+    var returnPlaying: Boolean = false
+
+    fun restoreToMini() {
+        inMain = false
+        owner?.reattachShared()
+    }
+
+    fun clearIf(p: ExoPlayer?) {
+        if (player === p) {
+            player = null; url = ""; owner = null; inMain = false
+            returnUrl = ""; returnPosMs = 0L; returnPlaying = false
+        }
+    }
+}
+
+/**
  * Inline reel video factory (86 JAV Shorts / 92 Wetreel-Reddit).
  * Creation params: url, referer, muted, loop. Per-view channel
  * "onair/inline_<id>": play / pause / setMuted / seekTo / state
@@ -964,6 +1010,11 @@ class InlineVideoView(
     // existing reel crop for every current inline caller.
     private var aspectMode = "fill"
     private var disposed = false
+    // Mini watch page only: this view's player is the shared
+    // mini/main instance (see SharedMiniPlayer).
+    private var sharedMini = false
+    private var sharedUrl = ""
+    private var listener: Player.Listener? = null
     private val channel = MethodChannel(messenger, "onair/inline_$viewId")
 
     init {
@@ -983,7 +1034,36 @@ class InlineVideoView(
             }?.toMap() ?: emptyMap()
         val muted = params["muted"] as? Boolean ?: true
         val loop = params["loop"] as? Boolean ?: true
-        if (url.startsWith("http://") || url.startsWith("https://")) {
+        sharedMini = params["shared"] as? Boolean ?: false
+        sharedUrl = url
+        // Returning from the main player on a different server:
+        // the remounted mini view adopts the shared player as-is
+        // (buffer/position untouched) instead of building anew.
+        // Only a genuine main->mini return adopts: returnUrl set
+        // by PlayerActivity AND the shared player really on
+        // that stream. A fresh mini page never steals a player.
+        val adopt = if (sharedMini) SharedMiniPlayer.player
+            ?.takeIf {
+                SharedMiniPlayer.returnUrl == url &&
+                    SharedMiniPlayer.url == url
+            } else null
+        if (adopt != null) {
+            player = adopt
+            SharedMiniPlayer.owner = this
+            SharedMiniPlayer.url = url
+            SharedMiniPlayer.inMain = false
+            SharedMiniPlayer.returnUrl = ""
+            adopt.setVideoTextureView(texture)
+            adopt.volume = if (muted) 0f else 1f
+            adopt.repeatMode =
+                if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+            listener = sharedListener(adopt)
+            adopt.addListener(listener!!)
+            texture.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                player?.videoSize?.let { applyCrop(it) }
+            }
+            adopt.videoSize.let { applyCrop(it) }
+        } else if (url.startsWith("http://") || url.startsWith("https://")) {
           // ExoPlayer build/setup can throw (no codec/provider):
           // platform-view creation must degrade to the error chip
           // Dart already shows, not crash the reel page.
@@ -1011,28 +1091,27 @@ class InlineVideoView(
                     DefaultMediaSourceFactory(DefaultDataSource.Factory(context, http)))
                 .build()
             player = p
+            if (sharedMini) {
+                // A stale shared player from an earlier mini page
+                // must not leak beside this one.
+                SharedMiniPlayer.player?.takeIf { it !== p }
+                    ?.let { old ->
+                        try { old.release() } catch (_: Exception) { }
+                    }
+                SharedMiniPlayer.player = p
+                SharedMiniPlayer.url = url
+                SharedMiniPlayer.owner = this
+                SharedMiniPlayer.inMain = false
+                SharedMiniPlayer.returnUrl = ""
+            }
             // Subtitles start Off, like the old player.
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
             p.setVideoTextureView(texture)
             p.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             p.volume = if (muted) 0f else 1f
-            p.addListener(object : Player.Listener {
-                override fun onVideoSizeChanged(videoSize: VideoSize) {
-                    applyCrop(videoSize)
-                }
-                override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
-                    if (C.TRACK_TYPE_TEXT !in p.trackSelectionParameters.disabledTrackTypes) {
-                        subView.setCues(cueGroup.cues)
-                    }
-                }
-                override fun onPlayerError(e: PlaybackException) {
-                    error = e.errorCodeName
-                }
-                override fun onPlaybackStateChanged(state: Int) {
-                    if (state == Player.STATE_READY) error = ""
-                }
-            })
+            listener = sharedListener(p)
+            p.addListener(listener!!)
             texture.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 player?.videoSize?.let { applyCrop(it) }
             }
@@ -1074,6 +1153,24 @@ class InlineVideoView(
             try {
             val p = player
             when (call.method) {
+                // Mini -> main: detach the texture surface (the
+                // main PlayerView takes it), keep playing.
+                "handoff" -> {
+                    if (sharedMini && p != null) {
+                        SharedMiniPlayer.player = p
+                        SharedMiniPlayer.url = sharedUrl
+                        SharedMiniPlayer.owner = this
+                        SharedMiniPlayer.inMain = true
+                        try { p.clearVideoTextureView(texture) }
+                        catch (_: Exception) { }
+                    }
+                    result.success(mapOf(
+                        "positionMs" to
+                            (p?.currentPosition?.coerceAtLeast(0L) ?: 0L),
+                        "url" to sharedUrl))
+                }
+                // Main -> mini: same player back on this texture.
+                "reattach" -> result.success(reattachShared())
                 "play" -> { p?.play(); result.success(null) }
                 "pause" -> { p?.pause(); result.success(null) }
                 "setMuted" -> {
@@ -1264,11 +1361,96 @@ class InlineVideoView(
 
     override fun getView(): View = root
 
+    private fun sharedListener(p: ExoPlayer): Player.Listener =
+        object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (!disposed) applyCrop(videoSize)
+            }
+            override fun onCues(
+                cueGroup: androidx.media3.common.text.CueGroup) {
+                if (!disposed &&
+                    C.TRACK_TYPE_TEXT !in
+                        p.trackSelectionParameters.disabledTrackTypes) {
+                    subView.setCues(cueGroup.cues)
+                }
+            }
+            override fun onPlayerError(e: PlaybackException) {
+                if (!disposed) error = e.errorCodeName
+            }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (!disposed && state == Player.STATE_READY) error = ""
+            }
+        }
+
+    /** Reattach the shared player to this mini texture and
+     *  report where the main player left it. No seek, no
+     *  prepare: position and buffer are already correct. */
+    fun reattachShared(): Map<String, Any> {
+        // Main player could not adopt (queue filter moved the
+        // index) and played its own player on another server:
+        // report that server/position; Dart remounts the mini
+        // there and resumes (the one fallback that rebuffers).
+        if (sharedMini && SharedMiniPlayer.returnUrl.isNotEmpty() &&
+            SharedMiniPlayer.returnUrl != sharedUrl &&
+            SharedMiniPlayer.url != SharedMiniPlayer.returnUrl) {
+            val out = mapOf<String, Any>(
+                "url" to SharedMiniPlayer.returnUrl,
+                "positionMs" to SharedMiniPlayer.returnPosMs,
+                "playing" to SharedMiniPlayer.returnPlaying,
+                "buffering" to false,
+                "adopted" to false)
+            SharedMiniPlayer.returnUrl = ""
+            SharedMiniPlayer.inMain = false
+            return out
+        }
+        val p = if (sharedMini) SharedMiniPlayer.player ?: player
+            else player
+        if (p != null && sharedMini) {
+            player = p
+            SharedMiniPlayer.owner = this
+            SharedMiniPlayer.inMain = false
+            if (SharedMiniPlayer.returnUrl.isNotEmpty()) {
+                sharedUrl = SharedMiniPlayer.returnUrl
+                SharedMiniPlayer.url = sharedUrl
+                SharedMiniPlayer.returnUrl = ""
+            }
+            try { p.setVideoTextureView(texture) } catch (_: Exception) { }
+            p.videoSize.let { applyCrop(it) }
+        }
+        return mapOf(
+            "url" to sharedUrl,
+            "positionMs" to
+                (p?.currentPosition?.coerceAtLeast(0L) ?: 0L),
+            "playing" to (p?.isPlaying ?: false),
+            "buffering" to (p?.playbackState == Player.STATE_BUFFERING),
+            "adopted" to true)
+    }
+
     override fun dispose() {
         if (disposed) return
         disposed = true
+        // Shared player outlives this view; drop only our ears.
+        try {
+            listener?.let { player?.removeListener(it) }
+        } catch (_: Exception) { }
+        listener = null
         subs.clear()
         channel.setMethodCallHandler(null)
+        // Shared player alive in the main player (or adopted by
+        // the remounted mini view): disposing this view must
+        // never stop/release it.
+        if (sharedMini && player != null &&
+            SharedMiniPlayer.player === player &&
+            (SharedMiniPlayer.inMain ||
+                SharedMiniPlayer.owner !== this)) {
+            if (SharedMiniPlayer.owner === this) {
+                SharedMiniPlayer.owner = null
+            }
+            player = null
+            root.removeAllViews()
+            return
+        }
+        if (sharedMini) SharedMiniPlayer.clearIf(player)
         player?.let {
             // A throw here (codec already gone) crashed the swipe
             // that disposed the reel; each step is best-effort.

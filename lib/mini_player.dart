@@ -4,7 +4,7 @@ import 'net_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'bridge.dart' show adminVerified, isAdStreamUrl;
+import 'bridge.dart' show adminVerified, play;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart' show DownloadEntry, addDownload;
 
@@ -81,8 +81,13 @@ class MiniVerifySite {
 /// opens this page immediately — [loadVariants] resolves in the
 /// background and the player area shows the loading state, so a
 /// slow website can never strand the detail button on "Finding…".
-/// Fullscreen is the expand button only (native PlayerActivity,
-/// same queue, position carried over).
+/// Fullscreen is the expand button only: it opens the actual
+/// main player (native PlayerActivity, all its glass controls)
+/// with this same queue. The mini ExoPlayer itself is handed
+/// over (shared instance), so switching never reloads or
+/// rebuffers and the position is exact; coming back reattaches
+/// the same player to this page (Ruposh 2026-12-24: expanding
+/// must not just enlarge the mini player).
 class MiniWatchScreen extends StatefulWidget {
   const MiniWatchScreen({
     super.key,
@@ -191,7 +196,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   double _speed = 1; // old gear Play Speed (pp-sv)
   int _videoH = 0; // decoded height for the pp-ql label
   int _videoW = 0;
-  bool _full = false; // same player, only bigger: no reload
+  bool _handedOff = false; // main player owns the shared player
   bool _menu = false;
   String _tab = '';
   bool _mirror = false;
@@ -221,7 +226,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    if (_full) _restoreSystem();
     _poll?.cancel();
     _hideTimer?.cancel();
     _viewCh = null; // native side releases in PlatformView.dispose()
@@ -266,25 +270,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // identity, so a real quality/audio sibling on the same path
     // still survives. URL-shaped labels are junk, never shown.
     final seen = <String>{};
-    final seenRow = <String>{};
     final out = <MiniVariant>[];
     for (final v in list) {
       if (!v.url.startsWith('http') || _isLanding(v.url)) continue;
-      // Ad rows never enter Source: a one-letter label ("C" on
-      // Trexporn, all ads) or an ad-network/preview URL is junk,
-      // on every adult site. Real servers (lp224519…) stay.
-      final String lab = v.label.trim();
-      if (lab.length == 1 && RegExp(r'[A-Za-z]').hasMatch(lab)) {
-        continue;
-      }
-      if (isAdStreamUrl(v.url, label: lab)) continue;
-      // Identical real rows (same site+label+quality+audio, e.g.
-      // two lp224519 rows for one stream) show once, best first.
-      if (!seenRow.add(
-          '${v.siteName.toLowerCase()}|${lab.toLowerCase()}|'
-          '${v.quality}|${v.audio.toLowerCase()}')) {
-        continue;
-      }
       // MovieLinkBD's 1DM download-guide ad mp4 sits on the title
       // page and page scans handed it over as the movie stream
       // (Bonolota Express played the guide). Never a server.
@@ -551,6 +539,14 @@ class _MiniWatchState extends State<MiniWatchScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Main player on top: it owns the shared ExoPlayer now;
+    // pausing here would pause the fullscreen video itself.
+    // Flutter resumed = back from the main player (its route
+    // never stopped being current, so lifecycle is the signal).
+    if (_handedOff) {
+      if (state == AppLifecycleState.resumed) _returnFromMain();
+      return;
+    }
     if (state == AppLifecycleState.resumed) {
       final current = ModalRoute.of(context)?.isCurrent ?? true;
       if (_lifecyclePaused && current && _wantPlay) {
@@ -576,7 +572,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   }
 
   Future<void> _tickInner() async {
-    if (!mounted) return;
+    if (!mounted || _handedOff) return;
     // Covered (fullscreen PlayerActivity on top): pause the mini
     // player so two audios never overlap. On return it stays
     // paused at its own position — the native player has no
@@ -1128,31 +1124,86 @@ class _MiniWatchState extends State<MiniWatchScreen>
     );
   }
 
-  /// Fullscreen = this same player made bigger. The native view
-  /// stays alive, so nothing reloads or rebuffers.
-  void _fullscreen() {
-    final full = !_full;
-    setState(() {
-      _full = full;
-      _menu = false;
-    });
-    if (full) {
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-      SystemChrome.setPreferredOrientations(_videoH > _videoW && _videoW > 0
-          ? [DeviceOrientation.portraitUp]
-          : [
-              DeviceOrientation.landscapeLeft,
-              DeviceOrientation.landscapeRight
-            ]);
-    } else {
-      _restoreSystem();
+  /// Fullscreen = the actual main player (PlayerActivity),
+  /// exactly like the old app — never this mini view enlarged.
+  /// The mini ExoPlayer instance itself is handed over, so the
+  /// stream, buffer and exact position continue with no reload;
+  /// the whole server queue goes along for its Source / Audio /
+  /// Quality gear menus and prev/next.
+  Future<void> _fullscreen() async {
+    final cur = _current;
+    if (cur == null || _handedOff) return;
+    setState(() => _menu = false);
+    // Native detach: frees the texture surface for the main
+    // player's PlayerView and reports the exact position.
+    int posMs = _posMs;
+    try {
+      final st = await _viewCh
+          ?.invokeMethod<Map<dynamic, dynamic>>('handoff');
+      final pos = st?['positionMs'];
+      if (pos is num) posMs = pos.toInt().clamp(0, 86400000);
+    } catch (_) {
+      // View gone mid-tap: fall back to the last polled position;
+      // the main player then starts its own player there.
     }
-    _showControls();
+    if (!mounted) return;
+    _handedOff = true;
+    final launched = await play(
+      _variants.map((v) => v.url).toList(),
+      List<String>.filled(_variants.length, widget.title),
+      _index,
+      headers: cur.headers.isEmpty ? null : cur.headers,
+      referers: _variants.map((v) => v.referer).toList(),
+      metas: _variants
+          .map((v) =>
+              '${v.siteName}|${v.audio}|${v.quality}|${v.label}')
+          .toList(),
+      startMs: posMs,
+      shared: true,
+    );
+    // Main player never opened: take the shared player back
+    // instead of sitting handed-off on a black mini.
+    if (!launched && mounted && _handedOff) {
+      await _returnFromMain();
+    }
   }
 
-  void _restoreSystem() {
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    SystemChrome.setPreferredOrientations(const <DeviceOrientation>[]);
+  /// Back from the main player: reattach the same ExoPlayer to
+  /// this page's texture — position and buffer untouched. If
+  /// the main player moved to another server in the queue, the
+  /// mini follows it (the remounted view adopts the player).
+  Future<void> _returnFromMain() async {
+    _handedOff = false;
+    Map<dynamic, dynamic>? st;
+    try {
+      st = await _viewCh
+          ?.invokeMethod<Map<dynamic, dynamic>>('reattach');
+    } catch (_) {
+      st = null;
+    }
+    if (!mounted) return;
+    final url = '${st?['url'] ?? ''}';
+    final pos = st?['positionMs'];
+    setState(() {
+      if (url.isNotEmpty && url != _current?.url) {
+        final i = _variants.indexWhere((v) => v.url == url);
+        if (i >= 0) {
+          _index = i;
+          _failed.remove(url);
+          // Adopted player needs no seek; only the fallback
+          // fresh player resumes from the main player's spot.
+          if (pos is num && st?['adopted'] == false) {
+            _resumeMs = pos.toInt().clamp(0, 86400000);
+          }
+        }
+      }
+      if (pos is num) _posMs = pos.toInt().clamp(0, 86400000);
+      _playing = st?['playing'] == true;
+      _wantPlay = _playing;
+      _buffering = st?['buffering'] == true;
+      _controls = true;
+    });
+    _armHide();
   }
 
   String _clock(int ms) {
@@ -1169,26 +1220,17 @@ class _MiniWatchState extends State<MiniWatchScreen>
     final cur = _current;
     final c = Theme.of(context).colorScheme;
     return PopScope(
-      canPop: !_full && !_menu,
+      canPop: !_menu,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        if (_menu) {
-          _closeMenu();
-        } else if (_full) {
-          _fullscreen();
-        }
+        if (_menu) _closeMenu();
       },
       child: Scaffold(
-      backgroundColor: _full ? Colors.black : null,
       body: SafeArea(
-        top: !_full,
-        bottom: !_full,
-        left: !_full,
-        right: !_full,
         child: LayoutBuilder(builder: (_, box) => Column(children: [
           SizedBox(
             width: box.maxWidth,
-            height: _full ? box.maxHeight : box.maxWidth * 9 / 16,
+            height: box.maxWidth * 9 / 16,
             child: ColoredBox(
               color: Colors.black,
               child: Stack(fit: StackFit.expand, children: [
@@ -1202,6 +1244,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       if (cur.headers.isNotEmpty) 'headers': cur.headers,
                       'muted': false,
                       'loop': false,
+                      // Shared with the main player on expand.
+                      'shared': true,
                     },
                     creationParamsCodec: const StandardMessageCodec(),
                     onPlatformViewCreated: (id) {
@@ -1380,8 +1424,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
                         fontWeight: FontWeight.w700)),
                 btn(Icons.tune, 'Settings',
                     _variants.isEmpty ? null : _gearMenu),
-                btn(_full ? Icons.fullscreen_exit : Icons.fullscreen,
-                    'Fullscreen', cur == null ? null : _fullscreen),
+                btn(Icons.fullscreen, 'Fullscreen',
+                    cur == null ? null : _fullscreen),
               ]),
         ],
       ]),
