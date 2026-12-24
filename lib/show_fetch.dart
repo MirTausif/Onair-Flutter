@@ -4086,6 +4086,23 @@ List<StreamOption> extractOptions(String html, ShowSource s,
       if (mm == null) continue;
       final epM = RegExp(r'-(?:episode|ep)-0*(\d+)/?(?:\?[^\"]*)?$')
           .firstMatch(route);
+      // Season guard: Bokulpur Ep 1 exists in every season
+      // (season-01-episode-01, s2-ep-01, eid-special-ep-01);
+      // without this the first Ep N route on the page played
+      // whatever season it belonged to.
+      if (effSeason > 0 && route.contains('/episode/')) {
+        final rsM = RegExp(r'-(?:season-0*(\d{1,2})|s(\d{1,2}))-')
+            .firstMatch(route);
+        final rs = rsM == null
+            ? 0
+            : int.tryParse(rsM.group(1) ?? rsM.group(2) ?? '') ?? 0;
+        if (rs > 0 && rs != effSeason) continue;
+        if (rs == 0 &&
+            (route.contains('eid-special') ||
+                route.contains('digital-'))) {
+          continue; // specials are not the season's Ep N
+        }
+      }
       if (s.type != 'movie' && epM != null) {
         final n = int.tryParse(epM.group(1)!) ?? -1;
         if (n != episode) continue;
@@ -4235,7 +4252,36 @@ List<StreamOption> extractOptions(String html, ShowSource s,
 int discoveredEpisodeTotal(String html, ShowSource s, {int season = 0}) {
   final effSeason = season > 0 ? season : s.season;
   if (s.type == 'movie') return 0;
-  final text = html.replaceAll(r'\/', '/');
+  final text = html.replaceAll(r'\/', '/').replaceAll(r'\"', '"');
+  // Deepto: only THIS title's own total. The page embeds related
+  // titles and every season: largest-total wins gave Bokulpur
+  // Season 3 a 1148-episode selector (series total; season is 82).
+  if (s.site == 'deeptoplay') {
+    final ownPath = Uri.tryParse(s.pageUrl)?.path ?? '';
+    if (ownPath.isNotEmpty && !ownPath.startsWith('/search')) {
+      if (effSeason > 0) {
+        final seasonRe = RegExp(r'"total_episodes":\s*(\d{1,4}),"route_uri":"' +
+            RegExp.escape(ownPath) +
+            r'/season/season-0?' +
+            '$effSeason' +
+            r'"');
+        final sm = seasonRe.firstMatch(text);
+        if (sm != null) return int.tryParse(sm.group(1)!) ?? 0;
+      }
+      final ownRe = RegExp(r'"route_uri":"' +
+          RegExp.escape(ownPath) +
+          r'"[^}]{0,300}?"total_episodes":\s*(\d{1,4})');
+      final om = ownRe.firstMatch(text);
+      if (om != null) return int.tryParse(om.group(1)!) ?? 0;
+    }
+    var ownBest = 0;
+    for (final m in RegExp(r'/episode/[^"\s<>]*?-(?:episode|ep)-0*(\d+)')
+        .allMatches(text)) {
+      final n = int.tryParse(m.group(1)!) ?? 0;
+      if (n > ownBest && n <= 2000) ownBest = n;
+    }
+    return ownBest;
+  }
   // Embedded JSON carries related titles too: the first
   // total_episodes may be a neighbour's smaller count, truncating
   // this title's selector. The largest plausible total wins; an

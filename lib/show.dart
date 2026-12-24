@@ -3151,6 +3151,19 @@ class _ShowDetailState extends State<ShowDetail> {
     }
     if (!mounted || gen != _resolveGen || selected != s) return;
     var chosen = s;
+    // Deepto episode past Deepto's own total (stale continue entry
+    // numbered by a backup site, Ep 1221 vs Deepto 114): reset to
+    // Ep 1 and resolve Deepto again BEFORE any backup may play.
+    if (s.site == 'deeptoplay' &&
+        !outcome.hasStream &&
+        outcome.episodeTotal > 0 &&
+        ep > outcome.episodeTotal) {
+      discoveredEps = outcome.episodeTotal;
+      episode = 1;
+      await _resolveInner();
+      return;
+    }
+    final primaryTotal = outcome.episodeTotal;
     // Auto-next working source (bounded: next 3 in priority order, in
     // parallel): a primary with no stream (KatDrama pack-only, Deepto
     // VIP wall, Ullu page with no link) must not strand Play Now when
@@ -3245,8 +3258,15 @@ class _ShowDetailState extends State<ShowDetail> {
       selected = chosen;
       options = _dedupeOptions(outcome.options);
       resolveNote = outcome.note;
-      if (outcome.episodeTotal > discoveredEps) {
-        discoveredEps = outcome.episodeTotal;
+      // Deepto title: selector total from Deepto only, never the
+      // MLBD/MLSBD backup outcome that replaced it in auto-next.
+      final deeptoTitle = widget.deeptoPlay ||
+          sources.any((x) => x.site == 'deeptoplay');
+      final totalForSelector = deeptoTitle
+          ? (s.site == 'deeptoplay' ? primaryTotal : discoveredEps)
+          : outcome.episodeTotal;
+      if (totalForSelector > discoveredEps) {
+        discoveredEps = totalForSelector;
       }
       resolving = false;
     });
@@ -3291,8 +3311,16 @@ class _ShowDetailState extends State<ShowDetail> {
       return _epTotalCache;
     }
     var best = discoveredEps;
+    // Deepto title: episode total is Deepto's own only. Taking the
+    // max across backups gave Ananta Bhalobasha Ep 1221 (MLBD
+    // numbering) while Deepto itself has 114, so Deepto resolve
+    // asked for a nonexistent episode and MLBD backup played Ep 1
+    // labelled 1221 (Ruposh screenshot 2026-12-24).
+    final deeptoTitle = widget.deeptoPlay ||
+        sources.any((s) => s.site == 'deeptoplay');
     for (final s in sources) {
       if (s.type == 'movie') continue; // movie rows carry no episodes
+      if (deeptoTitle && s.site != 'deeptoplay') continue;
       final n = episodeCount(s, season: widget.item.season);
       if (n > best) best = n;
     }
@@ -3454,7 +3482,10 @@ class _ShowDetailState extends State<ShowDetail> {
     }
     list = _dedupeShowSources(list);
     var total = 0;
+    final deeptoTitle = widget.deeptoPlay ||
+        list.any((x) => x.site == 'deeptoplay');
     for (final s in list) {
+      if (deeptoTitle && s.site != 'deeptoplay') continue;
       final n = episodeCount(s, season: season);
       if (n > total) total = n;
     }
@@ -3481,6 +3512,12 @@ class _ShowDetailState extends State<ShowDetail> {
       if (jobs.length >= 6) break;
     }
     final outcomes = await Future.wait([for (final j in jobs) j.$2]);
+    for (var i = 0; i < jobs.length; i++) {
+      if (deeptoTitle && jobs[i].$1.site != 'deeptoplay') continue;
+      if (outcomes[i].episodeTotal > total) {
+        total = outcomes[i].episodeTotal;
+      }
+    }
     var pairs = <(ShowSource, StreamOption)>[
       for (var i = 0; i < jobs.length; i++)
         for (final o in outcomes[i].options)
@@ -3523,6 +3560,9 @@ class _ShowDetailState extends State<ShowDetail> {
       for (var i = 0; i < pairs.length; i++) pairs[i]: i
     };
     pairs.sort((a, b) {
+      final aDeepto = a.$1.site == 'deeptoplay' && a.$2.status != 0;
+      final bDeepto = b.$1.site == 'deeptoplay' && b.$2.status != 0;
+      if (aDeepto != bDeepto) return aDeepto ? -1 : 1;
       if (a.$2.status != b.$2.status) {
         return b.$2.status.compareTo(a.$2.status);
       }
@@ -3833,6 +3873,12 @@ class _ShowDetailState extends State<ShowDetail> {
       for (var i = 0; i < ready.length; i++) ready[i]: i
     };
     ready.sort((a, b) {
+      // Deepto title plays from Deepto: a green MLBD backup must
+      // not jump ahead of a yellow (unprobed) Deepto stream.
+      // Proven-dead Deepto (status 0) still yields to backup.
+      final aDeepto = a.$1.site == 'deeptoplay' && a.$2.status != 0;
+      final bDeepto = b.$1.site == 'deeptoplay' && b.$2.status != 0;
+      if (aDeepto != bDeepto) return aDeepto ? -1 : 1;
       if (a.$2.status != b.$2.status) {
         return b.$2.status.compareTo(a.$2.status);
       }
