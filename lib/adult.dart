@@ -1146,15 +1146,11 @@ class _ChainImage extends StatefulWidget {
       {super.key,
       required this.candidates,
       required this.placeholder,
-      this.cacheWidth = 360,
-      this.fill = false});
+      this.cacheWidth = 360});
   // (url, headers) in try order; placeholder built when exhausted.
   final List<(String, Map<String, String>)> candidates;
   final Widget Function(BuildContext) placeholder;
   final int cacheWidth;
-  // Hentai cards: poster fills the whole box (stretch if
-  // needed), no empty space anywhere (Ruposh 2026-12-24 19:23).
-  final bool fill;
   @override
   State<_ChainImage> createState() => _ChainImageState();
 }
@@ -1185,7 +1181,7 @@ class _ChainImageState extends State<_ChainImage> {
         widget.candidates[_idx];
     return CachedImage(
       url,
-      fit: widget.fill ? BoxFit.fill : BoxFit.cover,
+      fit: BoxFit.cover,
       width: double.infinity,
       height: double.infinity,
       cacheWidth: widget.cacheWidth,
@@ -1226,14 +1222,11 @@ List<(String, Map<String, String>)> _posterCandidates(JavItem item) {
   return out;
 }
 
-Widget _itemPoster(JavItem item,
-        {int cacheWidth = 360, bool fill = false}) =>
-    _ChainImage(
+Widget _itemPoster(JavItem item, {int cacheWidth = 360}) => _ChainImage(
       key: ValueKey<String>(
           'poster:${item.code}:${item.url}:${item.posterAlt}'),
       candidates: _posterCandidates(item),
       cacheWidth: cacheWidth,
-      fill: fill,
       placeholder: (BuildContext c) =>
           _posterPlaceholder(c, item.siteName),
     );
@@ -1406,8 +1399,15 @@ Widget _grid(BuildContext context, List<JavItem> items,
     // (the portrait 3-col grid is gone; [wide] kept for callers).
     gridDelegate: _wideDelegate(context),
     itemCount: shown.length,
-    itemBuilder: (BuildContext context, int i) =>
-        RepaintBoundary(child: JavCard(item: shown[i], wide: true)),
+    // Manual boundary below; the grid's own boundaries/keep-alives
+    // doubled layers per card. Key by code/url so prepend/reset
+    // reuses the right element (no poster remount flash).
+    addRepaintBoundaries: false,
+    addAutomaticKeepAlives: false,
+    itemBuilder: (BuildContext context, int i) => RepaintBoundary(
+        key: ValueKey<String>(
+            shown[i].code.isEmpty ? shown[i].url : shown[i].code),
+        child: JavCard(item: shown[i], wide: true)),
   );
 }
 
@@ -1427,152 +1427,16 @@ Widget _gridSliver(BuildContext context, List<JavItem> items,
     sliver: SliverGrid.builder(
       gridDelegate: _wideDelegate(context),
       itemCount: shown.length,
-      itemBuilder: (BuildContext context, int i) =>
-          RepaintBoundary(child: JavCard(item: shown[i], wide: true)),
+      addRepaintBoundaries: false,
+      addAutomaticKeepAlives: false,
+      itemBuilder: (BuildContext context, int i) => RepaintBoundary(
+          key: ValueKey<String>(
+              shown[i].code.isEmpty ? shown[i].url : shown[i].code),
+          child: JavCard(item: shown[i], wide: true)),
     ),
   );
 }
 
-
-/// Hentai card (Ruposh 2026-12-24 19:21 + 19:23 correction):
-/// source badge bottom-left, heart top-right, title below, and
-/// the poster fills the ENTIRE box (BoxFit.fill, stretch if
-/// needed) — no empty space/letterbox anywhere. Portrait
-/// posters (Hanime) get a ~2:3 card, 2 per row; landscape-only
-/// posters (Pordax) get a 16:9 card, 2 per row. The two sources
-/// are separate grids/sections, so the layout packs with no
-/// holes. Shared by Hanime/HentaiHaven and Pordax adult anime.
-Widget _hentaiCardShell(
-  BuildContext context, {
-  required Widget poster,
-  required String badge,
-  required String favId,
-  required String title,
-  String subtitle = '',
-  double aspectRatio = 2 / 3,
-  required VoidCallback onTap,
-}) {
-  return InkWell(
-    onTap: onTap,
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        AspectRatio(
-          aspectRatio: aspectRatio,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(14),
-            child: Stack(
-              fit: StackFit.expand,
-              children: <Widget>[
-                poster,
-                Positioned(
-                  left: 6,
-                  bottom: 6,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.62),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Text(badge,
-                        maxLines: 1,
-                        style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600)),
-                  ),
-                ),
-                Positioned(
-                  top: 2,
-                  right: 2,
-                  child: ValueListenableBuilder<Set<String>>(
-                    valueListenable: javSaved.ids,
-                    builder: (BuildContext c, Set<String> ids, Widget? w) {
-                      final bool fav = ids.contains(favId);
-                      return IconButton(
-                        tooltip: fav ? 'Remove favourite' : 'Favourite',
-                        icon: Icon(
-                            fav
-                                ? Icons.favorite
-                                : Icons.favorite_border,
-                            color:
-                                fav ? Colors.pinkAccent : Colors.white,
-                            size: 20,
-                            shadows: const <Shadow>[
-                              Shadow(color: Colors.black54, blurRadius: 4)
-                            ]),
-                        onPressed: () => javSaved.toggle(favId),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(title,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-                fontSize: 12, fontWeight: FontWeight.w600)),
-        if (subtitle.isNotEmpty)
-          Text(subtitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 10, color: Colors.grey)),
-      ],
-    ),
-  );
-}
-
-/// 2-per-row Hentai delegate: cell = poster box + title block.
-/// Portrait (Hanime) 2:3; landscape (Pordax) 16:9 — each grid is
-/// one orientation only, so rows pack with no blank gaps.
-SliverGridDelegate _hentaiDelegate(BuildContext context,
-    {bool landscape = false}) {
-  final double cellW = (MediaQuery.sizeOf(context).width - 30) / 2;
-  return SliverGridDelegateWithFixedCrossAxisCount(
-    crossAxisCount: 2,
-    crossAxisSpacing: 10,
-    mainAxisSpacing: 12,
-    mainAxisExtent:
-        cellW * (landscape ? 9 / 16 : 3 / 2) + 52 * fontGrow(context),
-  );
-}
-
-/// Hanime/HentaiHaven Hentai grid: portrait 2:3 cards, 2/row.
-Widget _hentaiGrid(BuildContext context, List<JavItem> items) {
-  final List<JavItem> shown = items
-      .where((JavItem it) =>
-          (it.code.isNotEmpty || _cardTitle(it).isNotEmpty) &&
-          !_itemHidden(it))
-      .toList();
-  return GridView.builder(
-    padding: const EdgeInsets.all(10),
-    gridDelegate: _hentaiDelegate(context),
-    itemCount: shown.length,
-    itemBuilder: (BuildContext context, int i) {
-      final JavItem item = shown[i];
-      final String t = _cardTitle(item);
-      return RepaintBoundary(
-        child: _hentaiCardShell(
-          context,
-          poster: _itemPoster(item, cacheWidth: 480, fill: true),
-          badge: item.siteName,
-          favId: item.code.isEmpty ? item.url : item.code,
-          title: t.isEmpty ? item.code : t,
-          subtitle: item.isUncensored ? 'Uncensored' : '',
-          onTap: () => pushOnce(
-              context,
-              MaterialPageRoute<void>(
-                  builder: (_) => JavDetailScreen(item: item))),
-        ),
-      );
-    },
-  );
-}
 
 /// Old Adult hub tile icon: verbatim AD_BX SVG path (24x24) drawn
 /// white on the old gradient. Parser covers M/L/H/V/C/Q/Z + the
@@ -1782,6 +1646,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   final ScrollController _hubScroll = ScrollController();
   String _chip = 'Latest';
   String _query = '';
+  bool _searchWasEmpty = true;
   // Busy from the first frame when a query arrives with the screen:
   // "not found" must never flash before the search has even run.
   bool _liveBusy = false;
@@ -2361,7 +2226,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     ),
                   ),
                   onChanged: (String v) {
-                    setState(() {}); // clear button visibility
+                    if (v.isEmpty != _searchWasEmpty) {
+                      _searchWasEmpty = v.isEmpty;
+                      setState(() {});
+                    }
                     _debounce?.cancel();
                     _debounce =
                         Timer(const Duration(milliseconds: 250), () {
@@ -11874,9 +11742,6 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   // existing Hanime/HentaiHaven browse; ecchi|harem|erotica|hentai
   // = live Pordax anime rows for that category.
   String _pordaxFilter = '';
-  // Hentai top chips (All / Uncensored / Categories): the chosen
-  // category label, '' when All or Uncensored is active.
-  String _hentaiCat = '';
   List<PordaxPost> _pordaxItems = <PordaxPost>[];
   bool _pordaxBusy = false;
   bool _pordaxMoreEnd = false;
@@ -12058,113 +11923,6 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
             ),
           ),
           if (widget.title == 'Hentai')
-            // Screenshot chips: All / Uncensored / Categories.
-            // Categories opens the same Pordax + tag choices the
-            // scroll row below carries; nothing is removed.
-            Padding(
-              padding: const EdgeInsets.fromLTRB(10, 2, 10, 6),
-              child: Row(
-                children: <Widget>[
-                  for (final (String, String) c
-                      in const <(String, String)>[
-                    ('all', 'All'),
-                    ('uncensored', 'Uncensored'),
-                  ])
-                    Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: Text(c.$2,
-                            style: TextStyle(
-                                color: (_pordaxFilter.isEmpty &&
-                                        _hentaiCat.isEmpty &&
-                                        ((c.$1 == 'all' &&
-                                                _query.isEmpty) ||
-                                            (c.$1 == 'uncensored' &&
-                                                _query == 'uncensored')))
-                                    ? Colors.black
-                                    : null)),
-                        selected: _pordaxFilter.isEmpty &&
-                            _hentaiCat.isEmpty &&
-                            ((c.$1 == 'all' && _query.isEmpty) ||
-                                (c.$1 == 'uncensored' &&
-                                    _query == 'uncensored')),
-                        selectedColor: Colors.white,
-                        showCheckmark: false,
-                        onSelected: (_) {
-                          if (!AdultGate.open) return;
-                          setState(() => _hentaiCat = '');
-                          _loadPordax('');
-                          _load(c.$1 == 'all' ? '' : 'uncensored');
-                        },
-                      ),
-                    ),
-                  PopupMenuButton<String>(
-                    tooltip: 'Categories',
-                    onSelected: (String v) {
-                      if (!AdultGate.open) return;
-                      if (v.startsWith('p:')) {
-                        setState(() => _hentaiCat = v);
-                        _loadPordax(v.substring(2));
-                      } else {
-                        setState(() {
-                          _hentaiCat = v;
-                          _pordaxFilter = '';
-                        });
-                        _load(v.substring(2));
-                      }
-                    },
-                    itemBuilder: (BuildContext context) =>
-                        <PopupMenuEntry<String>>[
-                      for (final (String, String) c
-                          in const <(String, String)>[
-                        ('p:ecchi', 'Ecchi'),
-                        ('p:harem', 'Harem'),
-                        ('p:erotica', 'Erotica'),
-                        ('p:hentai', 'Hentai'),
-                        ('t:censored', 'Censored'),
-                        ('t:3d', '3D'),
-                        ('t:ahegao', 'Ahegao'),
-                        ('t:big breasts', 'Big Breasts'),
-                        ('t:creampie', 'Creampie'),
-                        ('t:milf', 'MILF'),
-                        ('t:schoolgirl', 'Schoolgirl'),
-                        ('t:tentacle', 'Tentacle'),
-                      ])
-                        PopupMenuItem<String>(
-                            value: c.$1, child: Text(c.$2)),
-                    ],
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 14, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: _hentaiCat.isNotEmpty
-                            ? Colors.white
-                            : Colors.transparent,
-                        border: Border.all(
-                            color: Theme.of(context).dividerColor),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Text('Categories',
-                              style: TextStyle(
-                                  color: _hentaiCat.isNotEmpty
-                                      ? Colors.black
-                                      : null)),
-                          Icon(Icons.arrow_drop_down,
-                              size: 18,
-                              color: _hentaiCat.isNotEmpty
-                                  ? Colors.black
-                                  : null),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          if (widget.title == 'Hentai')
             SizedBox(
               height: 42 * fontGrow(context),
               child: ListView(
@@ -12174,6 +11932,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                   // Pordax adult Anime categories (live-fetch,
                   // Anime end / Hentai screen only, 18+ gate).
                   for (final (String, String) c in const <(String, String)>[
+                    ('', 'All'),
                     ('ecchi', 'Ecchi'),
                     ('harem', 'Harem'),
                     ('erotica', 'Erotica'),
@@ -12188,14 +11947,11 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                                 : Icons.animation,
                             size: 16),
                         label: Text(c.$2),
-                        onPressed: () {
-                          setState(() => _hentaiCat = 'p:${c.$1}');
-                          _loadPordax(c.$1);
-                        },
+                        onPressed: () => _loadPordax(c.$1),
                       ),
                     ),
                   for (final String t in const <String>[
-                    'censored', '3d', 'ahegao',
+                    'uncensored', 'censored', '3d', 'ahegao',
                     'big breasts', 'creampie', 'milf', 'schoolgirl',
                     'tentacle',
                   ])
@@ -12204,10 +11960,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                       child: ActionChip(
                           label: Text(t),
                           onPressed: () {
-                            setState(() {
-                              _pordaxFilter = '';
-                              _hentaiCat = 't:$t';
-                            });
+                            setState(() => _pordaxFilter = '');
                             _load(t);
                           }),
                     ),
@@ -12238,7 +11991,6 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                   });
                   return;
                 }
-                setState(() => _hentaiCat = '');
                 _load(q);
               },
             ),
@@ -12255,11 +12007,15 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                     : GridView.builder(
                         padding: const EdgeInsets.all(10),
                         gridDelegate:
-                            _hentaiDelegate(context, landscape: true),
+                            const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 2,
+                          crossAxisSpacing: 10,
+                          mainAxisSpacing: 12,
+                          childAspectRatio: 1.18,
+                        ),
                         itemCount: _pordaxItems.length,
                         itemBuilder: (BuildContext context, int i) =>
-                            PordaxCard(
-                                post: _pordaxItems[i], hentai: true),
+                            PordaxCard(post: _pordaxItems[i]),
                       ))
                 : _items.isEmpty && !_busy
                 ? Center(
@@ -12286,9 +12042,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                       ),
                     ),
                   )
-                : widget.title == 'Hentai'
-                    ? _hentaiGrid(context, _items)
-                    : _grid(context, _items),
+                : _grid(context, _items),
           ),
           if (widget.title == 'Hentai' && _pordaxFilter.isNotEmpty)
             if (_pordaxItems.isNotEmpty && !_pordaxMoreEnd)
@@ -12403,15 +12157,10 @@ class _IndianPlatformsState extends State<IndianPlatformsScreen>
 
 /// One Pordax post card (16:9 poster, title, pill/language).
 /// Shared by Indian Platforms titles, Vivamax/TBONX, Hentai anime
-/// rows and Show 'Adult Web Series' search. [hentai] = Hentai
-/// adult anime: Pordax posters are landscape, so a 16:9 card
-/// (2 per row) with Pordax badge bottom-left, heart top-right,
-/// title below, poster BoxFit.fill over the whole box — no
-/// empty space (Ruposh 2026-12-24 19:23).
+/// rows and Show 'Adult Web Series' search.
 class PordaxCard extends StatelessWidget {
-  const PordaxCard({super.key, required this.post, this.hentai = false});
+  const PordaxCard({super.key, required this.post});
   final PordaxPost post;
-  final bool hentai;
 
   @override
   Widget build(BuildContext context) {
@@ -12420,33 +12169,6 @@ class PordaxCard extends StatelessWidget {
       if (post.language.isNotEmpty) post.language,
       if (post.platform.isNotEmpty) post.platform,
     ].join(' · ');
-    if (hentai) {
-      return _hentaiCardShell(
-        context,
-        poster: post.image.isEmpty
-            ? _posterPlaceholder(context, post.title)
-            : CachedImage(post.image,
-                fit: BoxFit.fill,
-                width: double.infinity,
-                height: double.infinity,
-                cacheWidth: 480,
-                errorBuilder: (BuildContext c, Object e,
-                        StackTrace? st) =>
-                    _posterPlaceholder(c, post.title)),
-        aspectRatio: 16 / 9,
-        badge: 'Pordax',
-        favId: 'pordax:${post.link}',
-        title: post.title,
-        subtitle: sub,
-        onTap: () {
-          if (!AdultGate.open) return;
-          pushOnce(
-              context,
-              MaterialPageRoute<void>(
-                  builder: (_) => PordaxDetailScreen(post: post)));
-        },
-      );
-    }
     return InkWell(
       onTap: () {
         if (!AdultGate.open) return;
@@ -12640,19 +12362,16 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
                   )
                 : GridView.builder(
                     padding: const EdgeInsets.all(10),
-                    gridDelegate: widget.section == 'anime'
-                        ? _hentaiDelegate(context, landscape: true)
-                        : const SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: 2,
-                            crossAxisSpacing: 10,
-                            mainAxisSpacing: 12,
-                            childAspectRatio: 1.18,
-                          ),
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 2,
+                      crossAxisSpacing: 10,
+                      mainAxisSpacing: 12,
+                      childAspectRatio: 1.18,
+                    ),
                     itemCount: _items.length,
                     itemBuilder: (BuildContext context, int i) =>
-                        PordaxCard(
-                            post: _items[i],
-                            hentai: widget.section == 'anime'),
+                        PordaxCard(post: _items[i]),
                   ),
           ),
           if (_items.isNotEmpty && !_moreEnd && !_busy)
