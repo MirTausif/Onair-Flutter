@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert' show utf8;
 import 'dart:io';
+import 'dart:typed_data' show BytesBuilder, Uint8List;
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -32,7 +33,11 @@ class CachedImage extends Image {
     super.color,
     super.colorBlendMode,
     super.filterQuality,
-    super.gaplessPlayback,
+    // Keep the previous frame while a replacement provider loads:
+    // dropping it was one half of the card flicker (the other half
+    // was a loadingBuilder that only showed its placeholder after
+    // the first network chunk — see _ChainImage in adult.dart).
+    super.gaplessPlayback = true,
     super.frameBuilder,
     super.loadingBuilder,
     super.errorBuilder,
@@ -52,6 +57,25 @@ class CachedImage extends Image {
                 DiskImage(_sized(url, width), headers: headers)));
 }
 
+/// One queued download. Waiters carry their enqueue time so stale
+/// work (cards flung past seconds ago) can be dropped instead of
+/// consuming slots ahead of the cards now on screen.
+class _Waiter {
+  _Waiter(this.prefetch) : enqueued = DateTime.now();
+  final Completer<void> completer = Completer<void>();
+  final bool prefetch;
+  final DateTime enqueued;
+}
+
+/// A queued load dropped as stale/overflow. Callers treat it like
+/// any other load failure (next candidate / placeholder); the card
+/// retries for real when it is built again.
+class _StaleLoad implements Exception {
+  const _StaleLoad();
+  @override
+  String toString() => 'stale image load dropped';
+}
+
 @immutable
 class DiskImage extends ImageProvider<DiskImage> {
   const DiskImage(this.url, {this.headers});
@@ -61,29 +85,57 @@ class DiskImage extends ImageProvider<DiskImage> {
   static const _maxAge = Duration(days: 30);
   static const _maxBytes = 400 << 20;
   static final HttpClient _client = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 4)
+    ..connectionTimeout = const Duration(seconds: 3)
     ..maxConnectionsPerHost = 16;
   // Download concurrency cap + in-flight dedupe: a fling used to
   // spawn unbounded parallel downloads/decodes, and the same URL
   // at 300/360/420 cacheWidth downloaded 3x before the first save.
-  // Cap is 12, not 24: two dozen downloads finishing together
-  // meant two dozen decodes + texture uploads landing in the
-  // same few frames (the scroll hitch), and prefetch competed
-  // with visible posters as an equal. Now visible loads may use
-  // all 12 slots and jump the queue (newest first — the cards
-  // just scrolled to), while prefetch only ever uses spare
-  // capacity (starts only below 6 active) and queues last.
-  static const _maxActive = 12;
-  static const _prefetchBelow = 6;
+  // Visible loads may use all slots and jump the queue (newest
+  // first — the cards just scrolled to); prefetch only ever uses
+  // spare capacity and queues last.
+  //
+  // 18, not the old 12: the JAV hub builds ~16-24 cards at once
+  // (2-col grid + cacheExtent) and each card may hedge a second
+  // candidate (RacingDiskImage), so 12 slots left on-screen cards
+  // queued — with no timeout on the queue wait itself — behind
+  // downloads for cards already scrolled past. The queue is now
+  // bounded as well: overflow drops the OLDEST waiters, and any
+  // waiter older than its TTL is dropped, so a fling can no
+  // longer build an unbounded backlog that starves the visible
+  // cards for many seconds (the pure-black hub thumbnails).
+  static const _maxActive = 18;
+  static const _prefetchBelow = 8;
+  static const _maxQueuedVisible = 48;
+  static const _maxQueuedPrefetch = 48;
+  static const _visibleQueueTtl = Duration(seconds: 10);
+  static const _prefetchQueueTtl = Duration(seconds: 20);
   static int _active = 0;
-  static final List<(Completer<void>, bool)> _queue =
-      <(Completer<void>, bool)>[];
+  static final List<_Waiter> _queue = <_Waiter>[];
   static final Map<String, Future<Uint8List>> _inflight =
       <String, Future<Uint8List>>{};
-  // Dead links (403/404/410) fail at once for this session, so the
-  // fallback poster shows without another network round trip.
-  static final Set<String> _dead = <String>{};
+  // Recently-failed links fail at once instead of another network
+  // round trip — but only for a short TTL and only for the exact
+  // header set that failed. The old session-permanent, URL-only
+  // dead set was poisoned by one headerless prefetch 403 (or one
+  // rate-limit 403) and then blocked the same poster WITH its
+  // Referer headers for the rest of the session.
+  static final Map<String, DateTime> _deadUntil = <String, DateTime>{};
   static final Future<Directory> _dir = _openDir();
+  static bool _cacheConfigured = false;
+
+  /// The stock image cache (1000 images / 100MB) evicted hub
+  /// posters after a few screens of scrolling, so scrolling back
+  /// re-decoded (or re-downloaded) and flickered. Raise it once;
+  /// never lower a larger setting made elsewhere.
+  static void _configureImageCache() {
+    if (_cacheConfigured) return;
+    _cacheConfigured = true;
+    final ImageCache cache = PaintingBinding.instance.imageCache;
+    if (cache.maximumSize < 1500) cache.maximumSize = 1500;
+    if (cache.maximumSizeBytes < (160 << 20)) {
+      cache.maximumSizeBytes = 160 << 20;
+    }
+  }
 
   static Future<Directory> _openDir() async {
     final dir = Directory('${Directory.systemTemp.path}/onair_img');
@@ -120,14 +172,68 @@ class DiskImage extends ImageProvider<DiskImage> {
     } catch (_) {}
   }
 
+  /// Header signature for flight/dead keys. The old flight key was
+  /// `url|headers.length`, so a headerless prefetch and a visible
+  /// load WITH Referer (or two different Referers of the same
+  /// count) shared one flight — the visible card inherited the
+  /// prefetch's 403.
+  static String _headerSig(Map<String, String>? headers) {
+    if (headers == null || headers.isEmpty) return '';
+    final List<String> parts = <String>[
+      for (final MapEntry<String, String> e in headers.entries)
+        '${e.key.toLowerCase()}=${e.value}',
+    ]..sort();
+    return parts.join('&');
+  }
+
+  String get _flightKey => '$url|${_headerSig(headers)}';
+
+  bool get _isDead {
+    final DateTime? until = _deadUntil[_flightKey];
+    if (until == null) return false;
+    if (DateTime.now().isBefore(until)) return true;
+    _deadUntil.remove(_flightKey);
+    return false;
+  }
+
+  void _markDead(int code) {
+    // 403/429 are usually transient (hotlink gate, rate limit):
+    // retry soon. 404/410 are really gone: back off longer, but
+    // still not for the whole session — CDNs do come back.
+    final Duration ttl = switch (code) {
+      403 => const Duration(seconds: 90),
+      429 => const Duration(seconds: 60),
+      404 || 410 => const Duration(minutes: 20),
+      _ => Duration.zero,
+    };
+    if (ttl == Duration.zero) return;
+    if (_deadUntil.length > 2048) _deadUntil.clear();
+    _deadUntil[_flightKey] = DateTime.now().add(ttl);
+  }
+
   static void prefetch(Iterable<String> urls) {
+    prefetchEntries(<(String, Map<String, String>)>[
+      for (final String u in urls) (u, const <String, String>{}),
+    ]);
+  }
+
+  /// Header-aware prefetch: JAV posters are hotlink-guarded, so
+  /// warming them headerless only earned a 403 (and, before the
+  /// TTL fix, poisoned the real load). Callers pass the same
+  /// headers the card itself will load with.
+  static void prefetchEntries(
+      Iterable<(String, Map<String, String>)> entries) {
+    _configureImageCache();
     final seen = <String>{};
-    for (final u in urls.take(24)) {
-      if (u.isEmpty || _dead.contains(u) || !seen.add(u)) continue;
+    for (final (String u, Map<String, String> h) in entries.take(32)) {
+      if (u.isEmpty) continue;
+      final DiskImage img =
+          DiskImage(u, headers: h.isEmpty ? null : h);
+      if (img._isDead || !seen.add(img._flightKey)) continue;
       // Already downloading (visible card or an earlier prefetch):
       // spawning another waiter only added a file-exists check and
       // a second save of the same bytes.
-      if (_inflight.containsKey('$u|0')) continue;
+      if (_inflight.containsKey(img._flightKey)) continue;
       unawaited(() async {
         // Closed after use: the unlistened controller buffered
         // every chunk event for the life of the download.
@@ -135,17 +241,7 @@ class DiskImage extends ImageProvider<DiskImage> {
         try {
           final f = File('${(await _dir).path}/${_name(u)}');
           if (await f.exists()) return;
-          final flight = _inflight.putIfAbsent('$u|0',
-              () => DiskImage(u)._downloadCapped(chunks, prefetch: true));
-          try {
-            await _save(f, await flight);
-          } finally {
-            // The completed future retained its bytes in the map
-            // for the whole session (one poster per prefetch).
-            if (identical(_inflight['$u|0'], flight)) {
-              _inflight.remove('$u|0');
-            }
-          }
+          await img._bytes(chunks, prefetch: true);
         } catch (_) {
         } finally {
           unawaited(chunks.close());
@@ -180,63 +276,101 @@ class DiskImage extends ImageProvider<DiskImage> {
 
   @override
   ImageStreamCompleter loadImage(DiskImage key, ImageDecoderCallback decode) {
+    _configureImageCache();
     final chunks = StreamController<ImageChunkEvent>();
+    // Emit an initial 0-byte event at once. Without it, a
+    // loadingBuilder sees progress == null until the first 64KB
+    // chunk step — which a small thumbnail queued behind the
+    // concurrency cap may not reach for many seconds — and the
+    // old chain code read null progress as "loaded", rendering
+    // the empty child: a pure-black card.
+    chunks.add(const ImageChunkEvent(
+        cumulativeBytesLoaded: 0, expectedTotalBytes: null));
     return MultiFrameImageStreamCompleter(
-      codec: _load(key, decode, chunks),
+      codec: _load(decode, chunks),
       chunkEvents: chunks.stream,
       scale: 1,
     );
   }
 
-  Future<ui.Codec> _load(DiskImage key, ImageDecoderCallback decode,
+  Future<ui.Codec> _load(ImageDecoderCallback decode,
       StreamController<ImageChunkEvent> chunks) async {
     try {
-      File? file;
-      try {
-        file = File('${(await _dir).path}/${_name(url)}');
-        final stat = await file.stat();
-        if (stat.type == FileSystemEntityType.file &&
-            DateTime.now().difference(stat.modified) < _maxAge) {
-          return await decode(
-              await ui.ImmutableBuffer.fromFilePath(file.path));
-        }
-      } catch (_) {
-        // Unreadable or broken cache file: download again.
-      }
-      final String flightKey = '$url|${headers?.length ?? 0}';
-      final Future<Uint8List> flight = _inflight.putIfAbsent(
-          flightKey, () => _downloadCapped(chunks));
-      final Uint8List bytes;
-      try {
-        bytes = await flight;
-      } finally {
-        if (identical(_inflight[flightKey], flight)) {
-          _inflight.remove(flightKey);
-        }
-      }
-      final codec =
-          await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
-      // Saved only after a good decode; not awaited, so it shows sooner.
-      if (file != null) unawaited(_save(file, bytes));
-      return codec;
+      final ui.Codec? fromDisk = await _codecFromDisk(decode);
+      if (fromDisk != null) return fromDisk;
+      final Uint8List bytes = await _bytes(chunks);
+      return await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
     } catch (_) {
-      scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));
+      scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(this));
       rethrow;
     } finally {
       unawaited(chunks.close());
     }
   }
 
+  /// Fresh disk-cache copy decoded, or null. A corrupt cache file
+  /// is deleted so it cannot fail every future load the same way.
+  Future<ui.Codec?> _codecFromDisk(ImageDecoderCallback decode) async {
+    File? file;
+    try {
+      file = File('${(await _dir).path}/${_name(url)}');
+      final stat = await file.stat();
+      if (stat.type != FileSystemEntityType.file ||
+          DateTime.now().difference(stat.modified) >= _maxAge) {
+        return null;
+      }
+      return await decode(await ui.ImmutableBuffer.fromFilePath(file.path));
+    } catch (_) {
+      if (file != null) {
+        final File f = file;
+        unawaited(f.delete().catchError((_) => f));
+      }
+      return null;
+    }
+  }
+
+  /// Download (deduped, capped) and save to the disk cache. The
+  /// content-type is validated in _download, so saving before
+  /// decode cannot cache an HTML error page; a byte-corrupt image
+  /// is deleted by _codecFromDisk on its next read. Saving here
+  /// (not after decode) also lets a race loser warm the cache.
+  Future<Uint8List> _bytes(StreamController<ImageChunkEvent> chunks,
+      {bool prefetch = false}) async {
+    final String flightKey = _flightKey;
+    final Future<Uint8List> flight = _inflight.putIfAbsent(
+        flightKey, () => _downloadCapped(chunks, prefetch: prefetch));
+    final Uint8List bytes;
+    try {
+      bytes = await flight;
+    } finally {
+      if (identical(_inflight[flightKey], flight)) {
+        _inflight.remove(flightKey);
+      }
+    }
+    unawaited(() async {
+      try {
+        await _save(File('${(await _dir).path}/${_name(url)}'), bytes);
+      } catch (_) {}
+    }());
+    return bytes;
+  }
+
   Future<Uint8List> _downloadCapped(
       StreamController<ImageChunkEvent> chunks,
       {bool prefetch = false}) async {
-    final limit = prefetch ? _prefetchBelow : _maxActive;
-    if (_active >= limit) {
-      final Completer<void> wait = Completer<void>();
-      _queue.add((wait, prefetch));
-      await wait.future;
+    _pruneQueue();
+    final int limit = prefetch ? _prefetchBelow : _maxActive;
+    final bool visibleWaiting = _queue.any((_Waiter w) => !w.prefetch);
+    if (_active >= limit || (prefetch && visibleWaiting)) {
+      final _Waiter wait = _Waiter(prefetch);
+      _queue.add(wait);
+      _pruneQueue(keep: wait);
+      // The waker counts this slot in _active before completing
+      // the waiter, so waking several at once cannot over-admit.
+      await wait.completer.future;
+    } else {
+      _active++;
     }
-    _active++;
     try {
       return await _download(chunks);
     } finally {
@@ -245,31 +379,87 @@ class DiskImage extends ImageProvider<DiskImage> {
     }
   }
 
-  /// Wake one waiter whose limit now has room: newest visible
-  /// load first (the cards just scrolled to), prefetch only when
-  /// no visible load is waiting and spare capacity exists.
-  static void _wakeNext() {
-    for (var i = _queue.length - 1; i >= 0; i--) {
-      if (!_queue[i].$2 && _active < _maxActive) {
-        _queue.removeAt(i).$1.complete();
-        return;
+  /// Drop expired waiters and, on overflow, the oldest waiters of
+  /// each class (never [keep], the one just enqueued). Dropped
+  /// waiters error with _StaleLoad instead of hanging forever.
+  static void _pruneQueue({_Waiter? keep}) {
+    if (_queue.isEmpty) return;
+    final DateTime now = DateTime.now();
+    int visible = 0;
+    int prefetch = 0;
+    for (final _Waiter w in _queue) {
+      if (w.prefetch) {
+        prefetch++;
+      } else {
+        visible++;
       }
     }
-    if (_active < _prefetchBelow) {
-      for (var i = 0; i < _queue.length; i++) {
-        if (_queue[i].$2) {
-          _queue.removeAt(i).$1.complete();
-          return;
+    _queue.removeWhere((_Waiter w) {
+      if (identical(w, keep)) return false;
+      final Duration ttl = w.prefetch ? _prefetchQueueTtl : _visibleQueueTtl;
+      final bool expired = now.difference(w.enqueued) > ttl;
+      final bool overflow = w.prefetch
+          ? prefetch > _maxQueuedPrefetch
+          : visible > _maxQueuedVisible;
+      if (!expired && !overflow) return false;
+      if (w.prefetch) {
+        prefetch--;
+      } else {
+        visible--;
+      }
+      if (!w.completer.isCompleted) {
+        w.completer.completeError(const _StaleLoad());
+      }
+      return true;
+    });
+  }
+
+  /// Wake every waiter that now fits: newest visible loads first
+  /// (the cards just scrolled to), prefetch only when no visible
+  /// load is waiting and spare capacity exists.
+  static void _wakeNext() {
+    _pruneQueue();
+    while (_active < _maxActive) {
+      int idx = -1;
+      for (var i = _queue.length - 1; i >= 0; i--) {
+        if (!_queue[i].prefetch) {
+          idx = i;
+          break;
         }
       }
+      if (idx < 0) break;
+      final _Waiter w = _queue.removeAt(idx);
+      _active++;
+      w.completer.complete();
+    }
+    while (_active < _prefetchBelow &&
+        !_queue.any((_Waiter w) => !w.prefetch)) {
+      final int idx = _queue.indexWhere((_Waiter w) => w.prefetch);
+      if (idx < 0) break;
+      final _Waiter w = _queue.removeAt(idx);
+      _active++;
+      w.completer.complete();
     }
   }
 
   Future<Uint8List> _download(
       StreamController<ImageChunkEvent> chunks) async {
-    if (_dead.contains(url)) throw StateError('dead image: $url');
-    const limit = Duration(seconds: 7);
-    final request = await _client.getUrl(Uri.base.resolve(url)).timeout(limit);
+    if (_isDead) throw StateError('dead image: $url');
+    // One overall deadline, not 7s per stage: the old chain could
+    // spend getUrl 7s + close 7s + body-idle 7s on the direct URL
+    // before even trying the proxy — ~21s of black card per
+    // candidate. Headers must land in 4s, the body may idle 3s
+    // between chunks, and the whole download caps at 9s.
+    final DateTime deadline = DateTime.now().add(const Duration(seconds: 9));
+    Duration remaining(Duration cap) {
+      final Duration left = deadline.difference(DateTime.now());
+      if (left <= Duration.zero) throw TimeoutException('image: $url');
+      return left < cap ? left : cap;
+    }
+
+    final request = await _client
+        .getUrl(Uri.base.resolve(url))
+        .timeout(remaining(const Duration(seconds: 4)));
     request.headers.set(HttpHeaders.acceptHeader, 'image/webp,image/*,*/*;q=0.8');
     // Javtiful/avtik hotlink-gate bare Dart-UA image requests
     // (avatar/poster answered 403 -> letter avatar): send a
@@ -283,22 +473,50 @@ class DiskImage extends ImageProvider<DiskImage> {
           HttpHeaders.refererHeader, 'https://javtiful.com/shorts');
     }
     headers?.forEach((k, v) => request.headers.set(k, v));
-    final response = await request.close().timeout(limit);
+    final HttpClientResponse response;
+    try {
+      response = await request
+          .close()
+          .timeout(remaining(const Duration(seconds: 4)));
+    } catch (_) {
+      request.abort();
+      rethrow;
+    }
     final code = response.statusCode;
     if (code != HttpStatus.ok) {
-      if (code == 403 || code == 404 || code == 410) _dead.add(url);
+      _markDead(code);
       unawaited(response.drain<void>().catchError((_) {}));
       throw NetworkImageLoadException(statusCode: code, uri: Uri.parse(url));
+    }
+    // A 200 HTML/JSON error page (Cloudflare challenge, proxy
+    // error) is not a poster: fail now so the chain races the
+    // next candidate instead of downloading and failing decode.
+    final String? mime = response.headers.contentType?.mimeType;
+    if (mime != null &&
+        !mime.startsWith('image/') &&
+        mime != 'application/octet-stream' &&
+        mime != 'binary/octet-stream') {
+      unawaited(response.drain<void>().catchError((_) {}));
+      throw StateError('not an image ($mime): $url');
     }
     final data = BytesBuilder(copy: false);
     final total = response.contentLength < 0 ? null : response.contentLength;
     int emitted = 0;
-    await for (final part in response.timeout(limit)) {
+    await for (final part
+        in response.timeout(const Duration(seconds: 3))) {
+      if (DateTime.now().isAfter(deadline)) {
+        throw TimeoutException('image: $url');
+      }
       data.add(part);
+      // A poster is never 16MB; an endless/wrong body must not
+      // hold a download slot (or memory) hostage.
+      if (data.length > (16 << 20)) {
+        throw StateError('image too large: $url');
+      }
       // Per-chunk events rebuilt every loading placeholder on
       // every network chunk (hundreds of rebuilds/sec while
       // scrolling); 64KB steps keep progress smooth, rebuilds ~0.
-      if (data.length - emitted >= 65536) {
+      if (data.length - emitted >= 65536 && !chunks.isClosed) {
         emitted = data.length;
         chunks.add(ImageChunkEvent(
             cumulativeBytesLoaded: data.length,
@@ -306,6 +524,7 @@ class DiskImage extends ImageProvider<DiskImage> {
       }
     }
     if (data.isEmpty) throw StateError('empty image: $url');
+    _deadUntil.remove(_flightKey);
     return data.takeBytes();
   }
 
@@ -332,4 +551,132 @@ class DiskImage extends ImageProvider<DiskImage> {
     headers?.forEach((k, v) => h ^= Object.hash(k, v));
     return h;
   }
+}
+
+/// Poster chain as ONE provider: candidates are (direct, proxy)
+/// pairs — primary poster, then alt poster. Any candidate already
+/// on disk wins instantly. Otherwise each pair races: the direct
+/// URL starts at once, the proxy joins after a short hedge delay
+/// (or immediately if the direct fails fast), and the first frame
+/// that decodes wins. The old serial chain waited out the direct
+/// URL's full timeouts before the proxy was even requested, so a
+/// single slow/hotlink-gated host blacked the card for many
+/// seconds while a working proxy copy sat one step away. The
+/// hedge delay keeps the common case (direct answers fast) at
+/// one download per card instead of two.
+@immutable
+class RacingDiskImage extends ImageProvider<RacingDiskImage> {
+  const RacingDiskImage(this.candidates,
+      {this.hedge = const Duration(milliseconds: 700)});
+  final List<DiskImage> candidates;
+  final Duration hedge;
+
+  @override
+  Future<RacingDiskImage> obtainKey(ImageConfiguration configuration) =>
+      SynchronousFuture<RacingDiskImage>(this);
+
+  @override
+  ImageStreamCompleter loadImage(
+      RacingDiskImage key, ImageDecoderCallback decode) {
+    DiskImage._configureImageCache();
+    final chunks = StreamController<ImageChunkEvent>();
+    chunks.add(const ImageChunkEvent(
+        cumulativeBytesLoaded: 0, expectedTotalBytes: null));
+    return MultiFrameImageStreamCompleter(
+      codec: _load(decode, chunks),
+      chunkEvents: chunks.stream,
+      scale: 1,
+    );
+  }
+
+  Future<ui.Codec> _load(ImageDecoderCallback decode,
+      StreamController<ImageChunkEvent> chunks) async {
+    try {
+      if (candidates.isEmpty) throw StateError('no image candidates');
+      // Disk first, any candidate: a proxy copy cached earlier is
+      // just as good as the direct one and needs no network.
+      for (final DiskImage c in candidates) {
+        final ui.Codec? fromDisk = await c._codecFromDisk(decode);
+        if (fromDisk != null) return fromDisk;
+      }
+      Object? lastError;
+      for (var i = 0; i < candidates.length; i += 2) {
+        final int end =
+            i + 2 <= candidates.length ? i + 2 : candidates.length;
+        try {
+          return await _racePair(
+              candidates.sublist(i, end), decode, chunks);
+        } catch (e) {
+          lastError = e;
+        }
+      }
+      throw lastError ?? StateError('image load failed');
+    } catch (_) {
+      scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(this));
+      rethrow;
+    } finally {
+      unawaited(chunks.close());
+    }
+  }
+
+  Future<ui.Codec> _racePair(List<DiskImage> pair,
+      ImageDecoderCallback decode, StreamController<ImageChunkEvent> chunks) {
+    final Completer<ui.Codec> done = Completer<ui.Codec>();
+    int launched = 0;
+    int failed = 0;
+    Object? firstError;
+    Timer? hedgeTimer;
+
+    void launch(DiskImage c) {
+      launched++;
+      unawaited(() async {
+        try {
+          final Uint8List bytes = await c._bytes(chunks);
+          // The other candidate already won: skip the decode.
+          // Its bytes are saved to disk by _bytes either way.
+          if (done.isCompleted) return;
+          final ui.Codec codec =
+              await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
+          if (done.isCompleted) {
+            codec.dispose();
+            return;
+          }
+          hedgeTimer?.cancel();
+          done.complete(codec);
+        } catch (e) {
+          firstError ??= e;
+          failed++;
+          if (done.isCompleted) return;
+          if (launched < pair.length) {
+            // Direct failed fast (403/timeout): start the proxy
+            // now, not after the hedge delay.
+            hedgeTimer?.cancel();
+            launch(pair[launched]);
+          } else if (failed >= pair.length) {
+            hedgeTimer?.cancel();
+            done.completeError(firstError!);
+          }
+        }
+      }());
+    }
+
+    launch(pair.first);
+    if (pair.length > 1) {
+      hedgeTimer = Timer(hedge, () {
+        if (!done.isCompleted && launched < pair.length) {
+          launch(pair[launched]);
+        }
+      });
+    }
+    return done.future;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is RacingDiskImage &&
+      other.hedge == hedge &&
+      listEquals(other.candidates, candidates);
+
+  @override
+  int get hashCode => Object.hash(hedge, Object.hashAll(candidates));
 }

@@ -1106,9 +1106,10 @@ class ServerDot extends StatelessWidget {
   }
 }
 
-/// Card title defence: a URL/junk title never renders as a subtitle.
-String _cardTitle(JavItem item) =>
-    cleanListingTitle(item.title, siteName: item.siteName);
+/// Card title defence: a URL/junk title never renders as a
+/// subtitle, and the code is not repeated under its code row.
+String _cardTitle(JavItem item) => cleanListingTitle(item.title,
+    siteName: item.siteName, code: item.code);
 
 String _fmtDuration(int sec) {
   if (sec <= 0) return '';
@@ -1119,27 +1120,98 @@ String _fmtDuration(int sec) {
   return h > 0 ? '$h:${two(m)}:${two(s)}' : '$m:${two(s)}';
 }
 
-/// No broken-image icons, no blank cards: a clean placeholder with
-/// the site initial when a poster is missing or fails to load.
-Widget _posterPlaceholder(BuildContext context, String label) {
-  return Container(
-    color: Theme.of(context).colorScheme.surfaceContainerHighest,
-    child: Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          const Icon(Icons.movie_outlined, size: 30),
-          if (label.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 4),
-            Text(label,
+/// Placeholder tones, deliberately lighter than the hub's navy/
+/// black background in both themes. The old placeholder used
+/// surfaceContainerHighest, which the dark theme sets to
+/// 0xFF111111 — on the hub it was indistinguishable from an empty
+/// black card, so a still-loading thumbnail looked broken.
+(Color, Color, Color) _placeholderTones(BuildContext context) {
+  final bool dark = Theme.of(context).brightness == Brightness.dark;
+  return dark
+      ? (const Color(0xFF262C3D), const Color(0xFF39415A),
+          const Color(0xB3FFFFFF))
+      : (const Color(0xFFE9E4D8), const Color(0xFFF7F3E9),
+          const Color(0x8A000000));
+}
+
+/// No broken-image icons, no blank cards: a visible placeholder
+/// with the site label while a poster loads (shimmering) and when
+/// it is missing or has failed (static, so it does not promise a
+/// load that already gave up).
+Widget _posterPlaceholder(BuildContext context, String label,
+    {bool loading = false}) {
+  final (Color base, Color highlight, Color ink) =
+      _placeholderTones(context);
+  final Widget face = Center(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Icon(Icons.movie_outlined, size: 30, color: ink),
+        if (label.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 4),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: Text(label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 10)),
-          ],
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 10, color: ink)),
+          ),
         ],
-      ),
+      ],
     ),
   );
+  if (!loading || MediaQuery.disableAnimationsOf(context)) {
+    return Container(color: base, child: face);
+  }
+  return _PosterShimmer(base: base, highlight: highlight, child: face);
+}
+
+/// Loading shimmer for one card. Only mounted while that card has
+/// no frame yet, inside the card's own RepaintBoundary, so it
+/// stops the moment the poster lands and never repaints the grid.
+class _PosterShimmer extends StatefulWidget {
+  const _PosterShimmer(
+      {required this.base, required this.highlight, required this.child});
+  final Color base;
+  final Color highlight;
+  final Widget child;
+  @override
+  State<_PosterShimmer> createState() => _PosterShimmerState();
+}
+
+class _PosterShimmerState extends State<_PosterShimmer>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 1400))
+    ..repeat();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _c,
+      builder: (BuildContext c, Widget? child) {
+        final double t = _c.value;
+        return Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment(-1.6 + 3.2 * t, -0.35),
+              end: Alignment(-0.6 + 3.2 * t, 0.35),
+              colors: <Color>[widget.base, widget.highlight, widget.base],
+            ),
+          ),
+          child: child,
+        );
+      },
+      child: widget.child,
+    );
+  }
 }
 
 /// Poster/photo chain: direct (browser UA + site Referer) ->
@@ -1154,57 +1226,100 @@ class _ChainImage extends StatefulWidget {
       required this.candidates,
       required this.placeholder,
       this.cacheWidth = 360});
-  // (url, headers) in try order; placeholder built when exhausted.
+  // (url, headers) as (direct, proxy) pairs in try order;
+  // placeholder(loading: true) shows until the first frame,
+  // placeholder(loading: false) when every candidate failed.
   final List<(String, Map<String, String>)> candidates;
-  final Widget Function(BuildContext) placeholder;
+  final Widget Function(BuildContext, bool loading) placeholder;
   final int cacheWidth;
   @override
   State<_ChainImage> createState() => _ChainImageState();
 }
 
 class _ChainImageState extends State<_ChainImage> {
-  int _idx = 0;
-  int _advancingFor = -1;
+  // Candidates actually being loaded/shown. Kept in state so a
+  // rebuild that merely APPENDS a candidate (live merge filling
+  // posterAlt) does not restart the chain or drop the frame
+  // already on screen — the old code reset to candidate 0 on any
+  // candidate-list change, and _itemPoster's key included
+  // posterAlt, so the whole widget remounted: black flash, then
+  // the same poster downloaded again.
+  late List<(String, Map<String, String>)> _active = widget.candidates;
+  bool _hasFrame = false;
 
   @override
   void didUpdateWidget(_ChainImage old) {
     super.didUpdateWidget(old);
-    // New poster/alt (live merge filled posterAlt): restart chain.
-    if (old.candidates.map(((String, Map<String, String>) c) => c.$1).join('|') !=
-        widget.candidates
-            .map(((String, Map<String, String>) c) => c.$1)
-            .join('|')) {
-      _idx = 0;
-      _advancingFor = -1;
+    final Set<String> oldUrls = <String>{
+      for (final (String u, Map<String, String> _) in _active) u,
+    };
+    final bool overlap = widget.candidates
+        .any(((String, Map<String, String>) c) => oldUrls.contains(c.$1));
+    if (!overlap) {
+      // A genuinely different poster (element reused for another
+      // item): adopt it and show the placeholder, never the
+      // previous item's frame.
+      _active = widget.candidates;
+      _hasFrame = false;
+    } else if (!_hasFrame) {
+      // Same poster, more candidates than before: adopt the
+      // longer chain. RacingDiskImage dedupes in-flight
+      // downloads, so the already-running direct load is joined,
+      // not restarted.
+      _active = widget.candidates;
     }
+    // Same poster and a frame is already showing: keep _active
+    // untouched so nothing reloads or flickers.
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_idx >= widget.candidates.length) {
-      return widget.placeholder(context);
-    }
-    final (String url, Map<String, String> headers) =
-        widget.candidates[_idx];
-    return CachedImage(
-      url,
+    if (_active.isEmpty) return widget.placeholder(context, false);
+    return Image(
+      image: ResizeImage(
+        RacingDiskImage(<DiskImage>[
+          for (final (String url, Map<String, String> headers) in _active)
+            DiskImage(url, headers: headers.isEmpty ? null : headers),
+        ]),
+        width: widget.cacheWidth,
+      ),
       fit: BoxFit.cover,
       width: double.infinity,
       height: double.infinity,
-      cacheWidth: widget.cacheWidth,
-      headers: headers.isEmpty ? null : headers,
-      loadingBuilder: (BuildContext c, Widget child,
-              ImageChunkEvent? progress) =>
-          progress == null ? child : widget.placeholder(c),
-      errorBuilder: (BuildContext c, Object e, StackTrace? st) {
-        if (_advancingFor != _idx) {
-          _advancingFor = _idx;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) setState(() => _idx++);
-          });
-        }
-        return widget.placeholder(c);
+      // A provider swap keeps the previous frame instead of
+      // flashing empty while the replacement decodes.
+      gaplessPlayback: true,
+      // frameBuilder, not loadingBuilder: loadingBuilder's
+      // progress is null until the first chunk event, and the
+      // old `progress == null ? child : placeholder` therefore
+      // rendered the empty child — a pure-black thumbnail — for
+      // the whole queue wait + download of a small poster.
+      // Here, no frame yet ALWAYS means the visible shimmer
+      // placeholder with the site label.
+      frameBuilder: (BuildContext c, Widget child, int? frame,
+          bool wasSynchronouslyLoaded) {
+        if (frame == null) return widget.placeholder(c, true);
+        _hasFrame = true;
+        if (wasSynchronouslyLoaded) return child;
+        // Short fade over the static placeholder: the card is
+        // never black between placeholder and poster.
+        return Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            widget.placeholder(c, false),
+            TweenAnimationBuilder<double>(
+              tween: Tween<double>(begin: 0, end: 1),
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOut,
+              builder: (BuildContext c2, double t, Widget? w) =>
+                  Opacity(opacity: t, child: w),
+              child: child,
+            ),
+          ],
+        );
       },
+      errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+          widget.placeholder(c, false),
     );
   }
 }
@@ -1230,12 +1345,16 @@ List<(String, Map<String, String>)> _posterCandidates(JavItem item) {
 }
 
 Widget _itemPoster(JavItem item, {int cacheWidth = 360}) => _ChainImage(
-      key: ValueKey<String>(
-          'poster:${item.code}:${item.url}:${item.posterAlt}'),
+      // Stable key: posterAlt used to be part of it, so the live
+      // merge filling posterAlt remounted the image mid-scroll
+      // (frame dropped, chain restarted, black flash). The alt
+      // now reaches the same state via didUpdateWidget.
+      key: ValueKey<String>('poster:${item.code}:${item.url}'),
       candidates: _posterCandidates(item),
       cacheWidth: cacheWidth,
-      placeholder: (BuildContext c) =>
-          _posterPlaceholder(c, item.siteName),
+      placeholder: (BuildContext c, bool loading) => _posterPlaceholder(
+          c, item.siteName.isNotEmpty ? item.siteName : item.code,
+          loading: loading),
     );
 
 /// Letter placeholder for a star with no real photo — never a
@@ -1244,12 +1363,13 @@ Widget _letterPlaceholder(BuildContext context, String name) {
   final String letter = name.trim().isEmpty
       ? '?'
       : name.trim()[0].toUpperCase();
+  final (Color base, Color _, Color ink) = _placeholderTones(context);
   return Container(
-    color: Theme.of(context).colorScheme.surfaceContainerHighest,
+    color: base,
     child: Center(
       child: Text(letter,
-          style: const TextStyle(
-              fontSize: 34, fontWeight: FontWeight.w900)),
+          style: TextStyle(
+              fontSize: 34, fontWeight: FontWeight.w900, color: ink)),
     ),
   );
 }
@@ -1294,6 +1414,7 @@ class JavCard extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
+                  const ColoredBox(color: Color(0xFF1B2030)),
                   _itemPoster(item),
                   _durationBadge(item.durationSec),
                   Positioned(
@@ -1324,7 +1445,7 @@ class JavCard extends StatelessWidget {
             );
     // Clean label instead of merged 'U CODE 3 <title>' fragments.
     return PosterSemantics(
-      label: '${item.code.isEmpty ? item.siteName : item.code}'
+      label: '${item.code.isEmpty ? cardTitle : item.code}'
           '${item.isUncensored ? ', uncensored' : ''}'
           '${item.sources.length > 1 ? ', ${item.sources.length} sources' : ''}'
           '${cardTitle.isEmpty ? '' : ', $cardTitle'}',
@@ -1347,7 +1468,9 @@ class JavCard extends StatelessWidget {
               ],
               Expanded(
                 child: Text(
-                  item.code.isEmpty ? item.siteName : item.code,
+                  // Never the site name as a fake code ("JavSeen"
+                  // code row): no code -> title is the heading.
+                  item.code.isEmpty ? cardTitle : item.code,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -1357,7 +1480,7 @@ class JavCard extends StatelessWidget {
 
             ],
           ),
-          if (cardTitle.isNotEmpty)
+          if (item.code.isNotEmpty && cardTitle.isNotEmpty)
             Text(cardTitle,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
@@ -1390,6 +1513,36 @@ SliverGridDelegate _wideDelegate(BuildContext context) {
   );
 }
 
+/// Poster prefetch dedupe for the video grids (the hub had none:
+/// every thumbnail download started only when its card was built,
+/// so a scroll landed on black cards). DiskImage.prefetchEntries
+/// itself re-stats the disk cache per call, so never ask twice
+/// for the same poster in a session.
+final Set<String> _gridPrefetched = <String>{};
+
+/// Warm the disk cache for the next rows while card [from] is
+/// being built: direct poster only, with the same Referer/UA
+/// headers the card loads with (headerless warming of a
+/// hotlink-guarded host only earns a 403). Prefetch runs at spare
+/// capacity only inside DiskImage, so visible cards always win.
+/// Called every 4th card; the window is the next ~8 rows.
+void _prefetchGridPosters(List<JavItem> items, int from) {
+  if (from % 4 != 0) return;
+  final List<(String, Map<String, String>)> entries =
+      <(String, Map<String, String>)>[];
+  for (int i = from + 8; i < items.length && entries.length < 16; i++) {
+    final JavItem it = items[i];
+    if (!isRealPosterUrl(it.poster)) continue;
+    if (_gridPrefetched.add(it.poster)) {
+      entries.add(
+          (it.poster, imageHeadersFor(it.poster, siteId: it.site)));
+    }
+  }
+  if (entries.isEmpty) return;
+  if (_gridPrefetched.length > 3000) _gridPrefetched.clear();
+  DiskImage.prefetchEntries(entries);
+}
+
 Widget _grid(BuildContext context, List<JavItem> items,
     {bool shrink = false, bool wide = false}) {
   // Blank/junk cards (URL subtitle, no title, no code) never show.
@@ -1411,10 +1564,15 @@ Widget _grid(BuildContext context, List<JavItem> items,
     // reuses the right element (no poster remount flash).
     addRepaintBoundaries: false,
     addAutomaticKeepAlives: false,
-    itemBuilder: (BuildContext context, int i) => RepaintBoundary(
-        key: ValueKey<String>(
-            shown[i].code.isEmpty ? shown[i].url : shown[i].code),
-        child: JavCard(item: shown[i], wide: true)),
+    itemBuilder: (BuildContext context, int i) {
+      _prefetchGridPosters(shown, i);
+      return RepaintBoundary(
+          // Code alone collided for duplicate-code cards from
+          // different sources (element reused for the wrong
+          // poster); code+url is stable and unique per source.
+          key: ValueKey<String>('${shown[i].code}|${shown[i].url}'),
+          child: JavCard(item: shown[i], wide: true));
+    },
   );
 }
 
@@ -1436,10 +1594,12 @@ Widget _gridSliver(BuildContext context, List<JavItem> items,
       itemCount: shown.length,
       addRepaintBoundaries: false,
       addAutomaticKeepAlives: false,
-      itemBuilder: (BuildContext context, int i) => RepaintBoundary(
-          key: ValueKey<String>(
-              shown[i].code.isEmpty ? shown[i].url : shown[i].code),
-          child: JavCard(item: shown[i], wide: true)),
+      itemBuilder: (BuildContext context, int i) {
+        _prefetchGridPosters(shown, i);
+        return RepaintBoundary(
+            key: ValueKey<String>('${shown[i].code}|${shown[i].url}'),
+            child: JavCard(item: shown[i], wide: true));
+      },
     ),
   );
 }
@@ -1992,13 +2152,20 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   /// fewer sources); live-only appends as its own card.
   /// Returns 1 when a new card landed, 0 when folded/duplicate.
   int _mergeLiveItem(JavItem i) {
+    // JAV hub is the 12 javSites only: a western/adult item or
+    // source (Sxyprn & co) never folds into a JAV card.
+    if (!isJavSiteId(i.site)) return 0;
     final JavItem? cat =
         i.code.isEmpty ? null : JavCatalogue.instance.exact(i.code);
     if (cat != null) {
-      final Set<String> have =
-          cat.sources.map((JavSource s) => _rowUrlKey(s.url)).toSet();
+      final Set<String> have = cat.sources
+          .map((JavSource s) =>
+              '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')
+          .toSet();
       for (final JavSource s in i.sources) {
-        if (have.add(_rowUrlKey(s.url)) && cat.sources.length < 40) {
+        if (isJavSiteId(s.site) &&
+            have.add('${s.site.toLowerCase()}|${_rowUrlKey(s.url)}') &&
+            cat.sources.length < 40) {
           cat.sources.add(s);
         }
       }
@@ -2248,6 +2415,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         // 2026-12-24 00:00).
         child: CustomScrollView(
         controller: _hubScroll,
+        cacheExtent: 800,
         slivers: <Widget>[
           SliverToBoxAdapter(
             child: Column(children: <Widget>[
@@ -3209,6 +3377,18 @@ const List<String> _adultCategories = <String>[
 /// is an extra row the old list did not have; Bondage was old.)
 final int adultCategoryCount = _adultCategories.length;
 
+/// Real search words per hub category. 'Latest Scenes'/'Movies'
+/// as literal tube searches returned junk/empty rows, and 'DP'
+/// alone is ambiguous on several sites.
+String _categoryQuery(String name) => switch (name) {
+      'Anime' => 'hentai',
+      'Latest Scenes' => 'new',
+      'Movies' => 'full movie',
+      'DP' => 'double penetration',
+      'BBC' => 'bbc',
+      _ => name.toLowerCase(),
+    };
+
 class AdultHubScreen extends StatefulWidget {
   const AdultHubScreen({super.key});
   @override
@@ -3516,14 +3696,26 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
             .toList();
         if (add.isEmpty) return;
         setState(() {
-          _items = <JavItem>[..._items, ...add].take(24).toList();
+          // Balanced row: cap each site at 4 of the 24, so the
+          // first 1-2 sites to answer cannot fill the whole row
+          // and every later site's daily-new cards vanish.
+          final Map<String, int> perSite = <String, int>{};
+          final List<JavItem> balanced = <JavItem>[];
+          for (final JavItem it in <JavItem>[..._items, ...add]) {
+            final int n = perSite[it.site] ?? 0;
+            if (n >= 4 && balanced.length >= 12) continue;
+            perSite[it.site] = n + 1;
+            balanced.add(it);
+            if (balanced.length >= 24) break;
+          }
+          _items = balanced;
           _busy = false;
         });
         _rowCache[widget.name] = _items;
       }
 
       final List<JavItem> r = await westernSearch(
-          widget.name == 'Anime' ? 'hentai' : widget.name.toLowerCase(),
+          _categoryQuery(widget.name),
           enabled: AdultGate.enabledSiteIds,
           onItems: merge,
           onVerify: (AdultSite s) {
@@ -3733,7 +3925,7 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
   List<AdultSite> _verify = <AdultSite>[];
   final Set<String> _verifyOpened = <String>{};
   String get _q =>
-      widget.name == 'Anime' ? 'hentai' : widget.name.toLowerCase();
+      _categoryQuery(widget.name);
 
   @override
   void initState() {
@@ -3747,18 +3939,36 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
       _busy = true;
       _page = 1;
       _moreEnd = false;
+      _items = <JavItem>[];
       _verify = <AdultSite>[];
     });
     try {
       final List<JavItem> r = await westernSearch(_q,
           enabled: AdultGate.enabledSiteIds,
-          onVerify: (AdultSite s) {
+          onItems: (List<JavItem> incoming) {
+        // Progressive: cards paint as each site lands instead of
+        // waiting for the slowest of 14 sites.
+        if (!mounted) return;
+        final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
+        final List<JavItem> add =
+            incoming.where((JavItem e) => seen.add(e.url)).toList();
+        if (add.isNotEmpty) {
+          setState(() => _items = <JavItem>[..._items, ...add]);
+        }
+      }, onVerify: (AdultSite s) {
         if (!mounted) return;
         if (!_verify.any((AdultSite e) => e.id == s.id)) {
           setState(() => _verify = <AdultSite>[..._verify, s]);
         }
       });
-      if (mounted) setState(() => _items = r);
+      if (mounted && r.isNotEmpty) {
+        final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
+        setState(() => _items = <JavItem>[
+              ..._items,
+              for (final JavItem e in r)
+                if (seen.add(e.url)) e,
+            ]);
+      }
     } catch (e) {
       debugPrint('adult category ${widget.name} failed: $e');
     } finally {
@@ -3965,7 +4175,13 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           '$base/search/?q=${Uri.encodeQueryComponent(q)}&p=${page + 1}',
       };
     }
-    final String tab = src == _src ? _tab : _tabs[src]!.first;
+    // All + Popular must mean popular on every source that has
+    // one, not each source's first tab under a Popular label.
+    final String tab = src == _src
+        ? _tab
+        : (_src == 'All' && _tab == 'Popular' && src == 'Mitaku'
+            ? 'Hot'
+            : _tabs[src]!.first);
     return switch (src) {
       'Western' => switch (tab) {
           'Stars' => '$base/pornstars/list/',
@@ -4738,18 +4954,14 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                                       .colorScheme
                                       .surfaceContainerHighest),
                               if (card.thumb.isEmpty)
-                                const Center(
-                                    child: Icon(Icons.photo_library,
-                                        size: 40))
+                                _letterPlaceholder(c, card.title)
                               else
                                 CachedImage(card.thumb,
                                     fit: BoxFit.cover,
                                     cacheWidth: 320,
                                     errorBuilder: (BuildContext cc, Object e,
                                             StackTrace? st) =>
-                                        const Center(
-                                            child:
-                                                Icon(Icons.broken_image))),
+                                        _letterPlaceholder(cc, card.title)),
                               Positioned(
                                 left: 8,
                                 right: 8,
@@ -5343,9 +5555,12 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
 // ---------------------------------------------------------------- detail
 
 /// Duplicate/junk source-row keys: scheme/www/trailing-slash and
-/// tracking-query variants of one page, and re-signed copies of
-/// one stream, showed as repeated Where/Source rows. Identity
-/// query params (v/id) stay; tracking params drop.
+/// query variants of one page, and re-signed copies of one
+/// stream, showed as repeated Where/Source rows (Sxyprn
+/// Mlmm-066.html x6, each differing only past the visible URL).
+/// Only identity query params stay (v/id/p/viewkey/...); every
+/// other param is tracking/session noise on a path that already
+/// names the title, so it drops from the canonical key.
 String _rowUrlKey(String url) {
   final Uri? uri = Uri.tryParse(url.trim());
   if (uri == null || uri.host.isEmpty) return url.trim().toLowerCase();
@@ -5355,12 +5570,13 @@ String _rowUrlKey(String url) {
   while (path.length > 1 && path.endsWith('/')) {
     path = path.substring(0, path.length - 1);
   }
+  const Set<String> identity = <String>{
+    'v', 'id', 'p', 'viewkey', 'video_id', 'vid', 'post_id',
+  };
   final List<String> keep = <String>[
     for (final MapEntry<String, String> e in uri.queryParameters.entries)
-      if (!e.key.toLowerCase().startsWith('utm_') &&
-          !const <String>{'ref', 'referer', 'token', 'expiry', 'expires', 'sig', 'signature', 'auth', 'key'}
-              .contains(e.key.toLowerCase()))
-        '${e.key}=${e.value}',
+      if (identity.contains(e.key.toLowerCase()))
+        '${e.key.toLowerCase()}=${e.value}',
   ]..sort();
   return '$host$path${keep.isEmpty ? '' : '?${keep.join('&')}'}';
 }
@@ -5376,7 +5592,20 @@ List<JavSource> _dedupeSources(List<JavSource> list) {
   ];
 }
 
-List<AdultServer> _dedupeServers(List<AdultServer> list) {
+List<AdultServer> _dedupeServers(List<AdultServer> listIn) {
+  // Best first BEFORE dedupe: append order let a yellow row claim
+  // the site+name slot and the later green twin was dropped, so
+  // Source showed yellow on top while a proven server existed.
+  final List<AdultServer> list = <AdultServer>[...listIn]
+    ..sort((AdultServer a, AdultServer b) {
+      if (a.status != b.status) return b.status.compareTo(a.status);
+      if (a.uncensored != b.uncensored) return a.uncensored ? -1 : 1;
+      final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
+      final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
+      if (sa != sb) return sb.compareTo(sa);
+      if (a.rank != b.rank) return a.rank.compareTo(b.rank);
+      return b.quality.compareTo(a.quality);
+    });
   final Set<String> seen = <String>{};
   final bool anyPlayable =
       list.any((AdultServer x) => x.playUrl.startsWith('http'));
@@ -5441,15 +5670,74 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   Future<void>? _resolveFuture;
   final Set<String> _verifyOpened = <String>{};
   String _note = '';
+  // Live queue feed for the mini player: servers proven after
+  // Play Now (probe queue can take >40 s with 17 sources) must
+  // join the playing queue. Without it the mini page took one
+  // snapshot, got embed-only/empty, and sat poster-only forever
+  // while this detail later proved green servers (MLMM-066).
+  final StreamController<List<MiniVariant>> _variantFeed =
+      StreamController<List<MiniVariant>>.broadcast();
+
+  void _emitVariants() {
+    if (_variantFeed.isClosed) return;
+    final List<MiniVariant> v = _orderedVariants();
+    if (v.isNotEmpty) _variantFeed.add(v);
+  }
+
+  @override
+  void dispose() {
+    _variantFeed.close();
+    super.dispose();
+  }
   final Set<String> _selTags = <String>{};
+
+  /// Detail lane, from the item itself: 'jav' (the 12 javSites
+  /// only), 'adult' (western only), another tag, or '' unknown.
+  /// A catalogue JAV card carries a jav site/source even when a
+  /// western source was merged into its row, so any jav source
+  /// makes it JAV; a western card opened from Adult has only
+  /// western sources and stays adult. Unknown origin + a code
+  /// (Collect entries) is JAV, keeping its own row.
+  String get _kind {
+    final String tag = adultSiteTag(widget.item.site);
+    if (tag == 'jav' ||
+        widget.item.sources.any((JavSource s) => isJavSiteId(s.site))) {
+      return 'jav';
+    }
+    if (tag.isNotEmpty) return tag;
+    return widget.item.code.isNotEmpty ? 'jav' : '';
+  }
+
+  /// Where/Source rows stay inside the detail's lane: JAV detail
+  /// shows ONLY the 12 javSites (no Sxyprn/western leak), adult
+  /// detail only western, other lanes only their own tag. The
+  /// item's own row always survives (unknown Collect host).
+  bool _sourceAllowed(JavSource s) => _siteAllowed(s.site);
+
+  bool _siteAllowed(String site) {
+    if (canonicalSiteId(site) == canonicalSiteId(widget.item.site)) {
+      // Own row, unless it is a known non-JAV row on a JAV card
+      // (the catalogue-merged leak itself). An unknown own host
+      // (Collect entry) survives.
+      final String t = adultSiteTag(site);
+      if (_kind != 'jav' || t.isEmpty || t == 'jav') return true;
+    }
+    final String kind = _kind;
+    if (kind.isEmpty) return true;
+    if (kind == 'jav') return isJavSiteId(site);
+    return adultSiteTag(site) == kind;
+  }
 
   @override
   void initState() {
     super.initState();
     // Site ON/OFF applies to catalogue sources too: an OFF site must
-    // not appear in Where or be resolved in Source.
+    // not appear in Where or be resolved in Source. Lane filter
+    // too: catalogue rows merged with western sources must not
+    // show them in a JAV Where/Source.
     _sources = _dedupeSources(widget.item.sources
-        .where((JavSource s) => AdultGate.siteOn(s.site))
+        .where((JavSource s) =>
+            AdultGate.siteOn(s.site) && _sourceAllowed(s))
         .toList());
     gateLoad(() => _afterRoute(() {
       _resolveAll();
@@ -5482,63 +5770,81 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     });
   }
 
+  bool _liveMerging = false;
+  int _activeResolves = 0;
+
+  /// Progressive merge: each site folds into Where/Source the
+  /// moment it answers (onSite). Lane-pure: a JAV detail live-
+  /// searches ONLY the 12 javSites and an adult detail ONLY
+  /// western — westernSearch used to run beside JAV here and
+  /// fold exact-code western hits (Sxyprn Mlmm-066.html x6 +
+  /// /post/ rows) into the JAV Where/Source. Other lanes
+  /// (webseries/hentai/...) keep their own rows, no live lane.
   Future<void> _liveMerge() async {
-    if (!AdultGate.open) return;
-    // JAV sites AND western/adult sites in parallel: detail
-    // merge was JAV-only, so a FullPorn/xMovies source for
-    // this code never arrived live (Where/Source mismatch).
-    // Western hits merge exact-code only, never title junk.
-    final List<dynamic> both = await Future.wait<dynamic>(<Future<dynamic>>[
-      liveSearchJav(widget.item.code, enabled: AdultGate.enabledSiteIds),
-      westernSearch(widget.item.code, enabled: AdultGate.enabledSiteIds),
-    ]);
-    final List<LiveSiteResult> results = both[0] as List<LiveSiteResult>;
-    final List<JavItem> western = both[1] as List<JavItem>;
-    if (!mounted || !AdultGate.open) return;
-    final Set<String> seen = _sources
-        .map((JavSource s) => '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')
-        .toSet();
-    final List<JavSource> added = <JavSource>[];
-    final List<AdultSite> verify = <AdultSite>[];
-    final String altBefore = widget.item.posterAlt;
-    for (final LiveSiteResult r in results) {
-      if (r.verify) verify.add(r.site);
-      for (final JavItem it in r.items) {
-        // Live poster from another site unblocks a blank detail
-        // hero even when its source was already known.
-        widget.item.addPosterAlt(it.poster);
-        for (final JavSource s in it.sources) {
-          if (_sources.length + added.length >= 40) break;
-          if (seen.add('${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')) {
-            added.add(s);
+    if (!AdultGate.open || _liveMerging) return;
+    _liveMerging = true;
+    try {
+      void fold(List<JavItem> items, List<AdultSite> verify) {
+        if (!mounted || !AdultGate.open) return;
+        final Set<String> seen = _sources
+            .map((JavSource s) => '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')
+            .toSet();
+        final List<JavSource> added = <JavSource>[];
+        final String altBefore = widget.item.posterAlt;
+        for (final JavItem it in items) {
+          // Defence in depth: even a wrong-lane item folds
+          // nothing (and lends no poster) into this detail.
+          if (!_siteAllowed(it.site)) {
+            continue;
+          }
+          widget.item.addPosterAlt(it.poster);
+          for (final JavSource src in it.sources) {
+            if (_sources.length + added.length >= 40) break;
+            if (_sourceAllowed(src) &&
+                seen.add(
+                    '${src.site.toLowerCase()}|${_rowUrlKey(src.url)}')) {
+              added.add(src);
+            }
           }
         }
-      }
-    }
-    for (final JavItem it in western) {
-      if (normalizeCode(it.code) != normalizeCode(widget.item.code)) {
-        continue;
-      }
-      widget.item.addPosterAlt(it.poster);
-      for (final JavSource s in it.sources) {
-        if (_sources.length + added.length >= 40) break;
-        if (seen.add('${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')) {
-          added.add(s);
+        final List<AdultSite> newVerify = <AdultSite>[
+          for (final AdultSite v in verify)
+            if (!_verify.any((AdultSite x) => x.id == v.id)) v,
+        ];
+        if (added.isEmpty &&
+            newVerify.isEmpty &&
+            widget.item.posterAlt == altBefore) {
+          return;
         }
+        setState(() {
+          // Dedupe by site+canonical URL on every fold, so a
+          // repeated fold can never re-add a Where row.
+          _sources = _dedupeSources(<JavSource>[..._sources, ...added]);
+          _verify = <AdultSite>[..._verify, ...newVerify];
+        });
+        if (added.isNotEmpty) _resolveSources(added);
       }
+
+      final String kind = _kind;
+      if (kind == 'jav') {
+        await liveSearchJav(widget.item.code,
+            enabled: AdultGate.enabledSiteIds,
+            onSite: (LiveSiteResult r) => fold(
+                r.items, r.verify ? <AdultSite>[r.site] : <AdultSite>[]));
+      } else if (kind == 'adult') {
+        final List<JavItem> items = await westernSearch(widget.item.code,
+            enabled: AdultGate.enabledSiteIds);
+        fold(
+            items
+                .where((JavItem it) =>
+                    normalizeCode(it.code) ==
+                    normalizeCode(widget.item.code))
+                .toList(),
+            <AdultSite>[]);
+      }
+    } finally {
+      _liveMerging = false;
     }
-    if (added.isEmpty &&
-        verify.isEmpty &&
-        widget.item.posterAlt == altBefore) {
-      return;
-    }
-    setState(() {
-      _sources = <JavSource>[..._sources, ...added];
-      _verify = verify;
-    });
-    // Incremental: only the new live sources resolve; re-resolving
-    // everything cleared proven green rows and re-probed the lot.
-    if (added.isNotEmpty) _resolveSources(added);
   }
 
   Future<void> _resolveAll() => _resolveSources(_sources, replace: true);
@@ -5546,19 +5852,21 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   Future<void> _resolveSources(List<JavSource> sources,
       {bool replace = false}) {
     if (!AdultGate.open) return Future<void>.value();
-    if (_resolving) {
-      // Live-merged sources arriving mid-resolve queue behind it
-      // instead of being dropped by the busy guard.
+    if (_resolving && replace) {
       _pendingSources = <JavSource>[..._pendingSources, ...sources];
       return _resolveFuture ?? Future<void>.value();
     }
+    // Non-replace batches (live-merged sources) resolve beside
+    // the initial race instead of queueing behind its slowest
+    // hidden-render; _dedupeServers merges the rows green-first.
     _resolveFuture = _resolveInner(sources, replace: replace);
     return _resolveFuture!;
   }
 
   Future<void> _resolveInner(List<JavSource> sources,
       {bool replace = false}) async {
-    _resolving = true;
+    if (replace) _resolving = true;
+    _activeResolves++;
     if (mounted) {
       setState(() {
         _busy = true;
@@ -5572,11 +5880,16 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
         setState(() {
           _servers = _dedupeServers(<AdultServer>[..._servers, s]);
         });
+        _emitVariants();
       });
       if (!mounted) return;
       setState(() {
+        // Always merge current rows: a concurrent live batch may
+        // have proven a green server while this batch ran, and
+        // replace-wiping it lost that row. Pre-refresh stale rows
+        // were already cleared when the replace batch started.
         _servers = _dedupeServers(<AdultServer>[
-          ...(replace ? const <AdultServer>[] : _servers),
+          ..._servers,
           ...servers,
         ])
           ..sort((AdultServer a, AdultServer b) {
@@ -5591,13 +5904,17 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             ? ''
             : tr('No stream proven yet — yellow may still play, Verify blocked sites.');
       });
+      _emitVariants();
     } catch (e) {
       debugPrint('detail resolve failed: $e');
       if (mounted) setState(() => _note = tr('Server check failed — tap Refresh'));
     } finally {
-      _resolving = false;
-      if (mounted) setState(() => _busy = _pendingSources.isNotEmpty);
-      _busy = _pendingSources.isNotEmpty;
+      _activeResolves--;
+      if (replace) _resolving = false;
+      final bool busy =
+          _activeResolves > 0 || _pendingSources.isNotEmpty;
+      if (mounted) setState(() => _busy = busy);
+      _busy = busy;
     }
     if (_pendingSources.isNotEmpty && mounted) {
       final List<JavSource> next = _pendingSources;
@@ -5631,7 +5948,12 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     final Set<String> verifySeen = <String>{};
     final List<MiniVerifySite> verifySites = <MiniVerifySite>[
       for (final AdultSite site in _verify)
-        if (!_VerifyState.isOk(site.id) && verifySeen.add(site.id))
+        // Only truly blocked: a site that already proved a
+        // stream for this title is not blocked, no Verify row.
+        if (!_VerifyState.isOk(site.id) &&
+            !_servers.any((AdultServer s) =>
+                s.site == site.id && s.status == 2) &&
+            verifySeen.add(site.id))
           MiniVerifySite(
             id: site.id,
             name: site.name,
@@ -5677,7 +5999,47 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                   ].join(' · '),
                   emptyNote: tr('Stream not found — try Refresh / Verify'),
                   verifySites: verifySites,
+                  // Old Play Now report: EVERY server tried,
+                  // including dead/embed-only rows that never
+                  // enter the playable queue, evaluated when
+                  // the report opens so statuses are final.
+                  reportSources: () {
+                    final List<MiniVariant> ordered =
+                        _orderedVariants(first: first);
+                    final String bestUrl =
+                        ordered.isEmpty ? '' : ordered.first.url;
+                    return <MiniReportSource>[
+                      for (final AdultServer srv in _servers)
+                        MiniReportSource(
+                          name: adultSiteName(srv.site),
+                          title: srv.name,
+                          url: srv.pageUrl,
+                          streamUrl: srv.playUrl,
+                          failed: srv.status == 0,
+                          best: bestUrl.isNotEmpty &&
+                              srv.playUrl == bestUrl,
+                        ),
+                    ];
+                  },
+                  // Ready stream plays on frame one (click-to-play);
+                  // late-proven servers join via the feed; Refresh
+                  // forces a fresh resolve instead of replaying
+                  // the same embed-only snapshot.
+                  initialVariants: _orderedVariants(first: first),
+                  variantUpdates: () async* {
+                    final List<MiniVariant> now =
+                        _orderedVariants(first: first);
+                    if (now.isNotEmpty) yield now;
+                    yield* _variantFeed.stream;
+                  },
                   loadVariants: () => _miniVariants(first: first),
+                  refreshVariants: () async {
+                    unawaited(_liveMerge());
+                    await _resolveAll()
+                        .timeout(const Duration(seconds: 45),
+                            onTimeout: () {});
+                    return _orderedVariants(first: first);
+                  },
                   onRemoveAdmin: () => hidesSet(<Map>[
                     for (final JavSource s in _sources)
                       if (s.url.startsWith('http'))
@@ -5801,8 +6163,11 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       if (!usable() && _servers.isEmpty) {
         await _resolveAll().timeout(left(), onTimeout: () {});
       }
+      // Embed-only yellow rows are NOT usable: the old
+      // any(status!=0) test saw yellow, skipped the retry, and
+      // _toVariants then dropped every landing embed = empty
+      // queue, poster only (MLMM-066 JavMost/nJAV/GIGA).
       if (!usable() &&
-          !_servers.any((AdultServer s) => s.status != 0) &&
           widget.item.code.isNotEmpty &&
           watch.elapsed < const Duration(seconds: 25)) {
         // One live-merge + re-resolve retry instead of dumping
@@ -5814,12 +6179,19 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       }
       if (!mounted || !AdultGate.open) return const <MiniVariant>[];
     }
-    // Green/yellow click plays THAT server first; a red (proven
-    // dead) click queues it last behind usable servers instead of
-    // first. Rest of queue best-first (green > yellow, stream >
-    // embed, quality): mid-resolve _servers is append order, so
-    // auto-next could land on a yellow embed while a green stream
-    // sat below.
+    final List<MiniVariant> variants = _orderedVariants(first: first);
+    if (variants.isEmpty && mounted) {
+      setState(() => _note = tr('Stream not found — try Refresh / Verify'));
+    }
+    return variants;
+  }
+
+  /// Queue build, green-first: proven (uncensored first) >
+  /// yellow stream > embed, rank/quality inside a tier. A
+  /// clicked green/yellow server plays first unless a proven
+  /// server exists and the click was not proven; a red click
+  /// queues last. Only-red rows still try natively last.
+  List<MiniVariant> _orderedVariants({AdultServer? first}) {
     final List<AdultServer> usable = _servers
         .where((AdultServer s) =>
             s != first && s.status != 0 && !isAdStreamUrl(s.playUrl))
@@ -5828,8 +6200,6 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     final List<AdultServer> ordered = first == null
         ? (usable.isNotEmpty
             ? usable
-            // Only red (probe-dead) rows left: still try natively,
-            // the probe can false-negative; never the website.
             : _servers
                 .where((AdultServer s) => s.playUrl.isNotEmpty)
                 .toList()
@@ -5837,15 +6207,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
         : (first.status == 2 ||
                 !usable.any((AdultServer s) => s.status == 2)
             ? <AdultServer>[first, ...usable]
-            // Yellow/red click with a proven server ready: proven
-            // (uncensored first) plays now, clicked row stays in
-            // queue behind it instead of black-screening at 0:00.
             : <AdultServer>[...usable, first]);
-    final List<MiniVariant> variants = _toVariants(ordered);
-    if (variants.isEmpty && mounted) {
-      setState(() => _note = tr('Stream not found — try Refresh / Verify'));
-    }
-    return variants;
+    return _toVariants(ordered);
   }
 
   /// Tags from evidence only: genre words actually present in the
@@ -6281,7 +6644,10 @@ class _JavStudiosState extends State<JavStudiosScreen> with _GateLoad {
             ),
             Expanded(
               child: list.isEmpty
-                  ? const Center(child: Text('Studio logos loading…'))
+                  ? Center(
+                      child: Text(cat.javStudios.isEmpty
+                          ? 'Studio logos loading…'
+                          : 'Studio not found: "${_q.trim()}"'))
                   : GridView.builder(
                       padding: const EdgeInsets.all(10),
                       gridDelegate:
@@ -6423,6 +6789,9 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
   List<JavItem> _western = <JavItem>[];
   bool _busy = false;
   int _searchGen = 0;
+  int _page = 1;
+  bool _moreBusy = false;
+  bool _moreEnd = false;
 
   @override
   void initState() {
@@ -6441,6 +6810,8 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
     setState(() {
       _busy = true;
       _searched = false;
+      _page = 1;
+      _moreEnd = false;
     });
     try {
       // Rule: adult-tag sites only, FullPorn > xMovies > others, no JAV.
@@ -6455,6 +6826,30 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
       debugPrint('studio search failed: $e');
     } finally {
       if (mounted && gen == _searchGen) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _moreStudio() async {
+    final String q = _q.trim();
+    if (q.isEmpty || _moreBusy || _moreEnd || !AdultGate.open) return;
+    final int gen = _searchGen;
+    setState(() => _moreBusy = true);
+    try {
+      final List<JavItem> r = await studioSearch(q,
+          enabled: AdultGate.enabledSiteIds, page: _page + 1);
+      if (!mounted || gen != _searchGen) return;
+      final Set<String> seen = _western.map((JavItem e) => e.url).toSet();
+      final List<JavItem> fresh =
+          r.where((JavItem e) => seen.add(e.url)).toList();
+      setState(() {
+        _page++;
+        _western = <JavItem>[..._western, ...fresh];
+        if (fresh.isEmpty) _moreEnd = true;
+      });
+    } catch (e) {
+      debugPrint('studio more failed: $e');
+    } finally {
+      if (mounted) setState(() => _moreBusy = false);
     }
   }
 
@@ -6530,9 +6925,13 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
             ),
           ),
           if (_busy) const LinearProgressIndicator(),
-          if (_western.isNotEmpty)
-            Expanded(child: _grid(context, _western, wide: true))
-          else if (_searched && !_busy)
+          if (_western.isNotEmpty) ...<Widget>[
+            Expanded(child: _grid(context, _western, wide: true)),
+            if (!_moreEnd)
+              TextButton(
+                  onPressed: _moreBusy ? null : _moreStudio,
+                  child: Text(_moreBusy ? 'Loading…' : 'Load more')),
+          ] else if (_searched && !_busy && studios.isEmpty)
             Expanded(
                 child: Center(
                     child: Padding(
@@ -7557,7 +7956,8 @@ class _StarPhotoState extends State<_StarPhoto> {
       key: ValueKey<String>('star:${st.id}:${st.photo}:${st.photoFallback}'),
       candidates: cands,
       cacheWidth: 300,
-      placeholder: (BuildContext c) => _letterPlaceholder(c, st.name),
+      placeholder: (BuildContext c, bool loading) =>
+          _letterPlaceholder(c, st.name),
     );
   }
 }
@@ -12449,6 +12849,9 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   // = live Pordax anime rows for that category.
   String _pordaxFilter = '';
   List<PordaxPost> _pordaxItems = <PordaxPost>[];
+  // Hentai All-mode search also merges Pordax anime results
+  // (strip above the Hanime/HentaiHaven grid).
+  List<PordaxPost> _pordaxSearchItems = <PordaxPost>[];
   bool _pordaxBusy = false;
   bool _pordaxMoreEnd = false;
   int _pordaxPage = 1;
@@ -12517,7 +12920,18 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
       return webSeriesSearch(q,
           enabled: AdultGate.enabledSiteIds,
           page: page,
-          onVerify: (AdultSite v) {
+          onItems: (List<JavItem> incoming) {
+        if (!mounted || gen != _loadGen || page > 1) return;
+        final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
+        final List<JavItem> add =
+            incoming.where((JavItem e) => seen.add(e.url)).toList();
+        if (add.isNotEmpty) {
+          setState(() {
+            _items = <JavItem>[..._items, ...add];
+            _busy = false;
+          });
+        }
+      }, onVerify: (AdultSite v) {
         if (!mounted || gen != _loadGen) return;
         if (!_verify.any((AdultSite e) => e.id == v.id)) {
           setState(() => _verify = <AdultSite>[..._verify, v]);
@@ -12525,7 +12939,9 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
       });
     }
     // Per-site catch: one throwing site used to lose every list and
-    // leave _busy spinning forever.
+    // leave _busy spinning forever. Progressive paint: one slow/
+    // blocked site (Hanime hidden-browser 20s) must not hold the
+    // other sites' daily-new cards behind a spinner.
     final List<List<JavItem>> all = await Future.wait(sites.map(
         (AdultSite s) => genericAdultList(s, q,
                 page: page,
@@ -12534,6 +12950,20 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
               if (!_verify.any((AdultSite e) => e.id == v.id)) {
                 setState(() => _verify = <AdultSite>[..._verify, v]);
               }
+            }).then((List<JavItem> items) {
+              if (mounted && gen == _loadGen && page <= 1 && items.isNotEmpty) {
+                final Set<String> seen =
+                    _items.map((JavItem e) => e.url).toSet();
+                final List<JavItem> add =
+                    items.where((JavItem e) => seen.add(e.url)).toList();
+                if (add.isNotEmpty) {
+                  setState(() {
+                    _items = <JavItem>[..._items, ...add];
+                    _busy = false;
+                  });
+                }
+              }
+              return items;
             }).catchError((Object e) => <JavItem>[])));
     final Set<String> seen = <String>{};
     return all
@@ -12550,6 +12980,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
       _query = q;
       _page = 1;
       _moreEnd = false;
+      _items = <JavItem>[];
       _verify = <AdultSite>[];
     });
     try {
@@ -12666,7 +13097,10 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                       child: ActionChip(
                           label: Text(t),
                           onPressed: () {
-                            setState(() => _pordaxFilter = '');
+                            setState(() {
+                              _pordaxFilter = '';
+                              _pordaxSearchItems = <PordaxPost>[];
+                            });
                             _load(t);
                           }),
                     ),
@@ -12683,6 +13117,22 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                 border: const OutlineInputBorder(),
               ),
               onSubmitted: (String q) async {
+                if (widget.title == 'Hentai' &&
+                    _pordaxFilter.isEmpty &&
+                    q.trim().isNotEmpty &&
+                    AdultGate.open) {
+                  // All mode: Hanime/HentaiHaven + Pordax anime
+                  // together, neither silently dropped.
+                  setState(() => _pordaxSearchItems = <PordaxPost>[]);
+                  pordaxSearch(q, section: 'anime')
+                      .then((List<PordaxPost> r) {
+                    if (mounted && AdultGate.open) {
+                      setState(() => _pordaxSearchItems = r);
+                    }
+                  });
+                  _load(q);
+                  return;
+                }
                 if (widget.title == 'Hentai' &&
                     _pordaxFilter.isNotEmpty &&
                     AdultGate.open) {
@@ -12706,6 +13156,24 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
             await _load(_box.text.trim());
           }),
           if (_busy || _pordaxBusy) const LinearProgressIndicator(),
+          if (widget.title == 'Hentai' &&
+              _pordaxFilter.isEmpty &&
+              _pordaxSearchItems.isNotEmpty)
+            SizedBox(
+              height: 168,
+              child: ListView.builder(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                itemCount: _pordaxSearchItems.length,
+                itemBuilder: (BuildContext context, int i) => SizedBox(
+                  width: 190,
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: 10),
+                    child: PordaxCard(post: _pordaxSearchItems[i]),
+                  ),
+                ),
+              ),
+            ),
           Expanded(
             child: widget.title == 'Hentai' && _pordaxFilter.isNotEmpty
                 ? (_pordaxItems.isEmpty && !_pordaxBusy
@@ -12733,6 +13201,11 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                           Text(
                               tr('No list loaded — try a site chip / search again'),
                               textAlign: TextAlign.center),
+                          TextButton.icon(
+                            onPressed: () => _load(_box.text.trim()),
+                            icon: const Icon(Icons.refresh, size: 16),
+                            label: Text(tr('Retry')),
+                          ),
                           if (widget.title == 'Hentai')
                             for (final AdultSite s in widget.sites)
                               if (adultDiag[s.id] != null)
@@ -12986,9 +13459,23 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
       _busy = true;
       _searched = true;
     });
-    final List<PordaxPost> r =
+    List<PordaxPost> r =
         await pordaxSearch(q, section: widget.section);
     if (!mounted || gen != _gen) return;
+    // Inside one Indian platform, search must stay in that
+    // platform: the Worker search is section-wide and returned
+    // other platforms' titles under this platform's name.
+    if (widget.platform.isNotEmpty) {
+      final String want = widget.title.toLowerCase();
+      final List<PordaxPost> mine = r
+          .where((PordaxPost e) =>
+              e.platform.toLowerCase() == want ||
+              e.platform.toLowerCase().replaceAll(' ', '-') ==
+                  widget.platform ||
+              e.title.toLowerCase().contains(want))
+          .toList();
+      if (mine.isNotEmpty) r = mine;
+    }
     setState(() {
       _items = r;
       _busy = false;
@@ -13172,7 +13659,10 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
             quality:
                 int.tryParse(s.quality.replaceAll(RegExp(r'[^0-9]'), '')) ??
                     0,
-            status: 2,
+            // Yellow until the mini player actually plays it:
+            // green means stream-proven, a Worker listing alone
+            // is not proof (dead titles listed streams too).
+            status: 1,
           ),
     ];
     if (out.isEmpty &&
@@ -13345,6 +13835,31 @@ class _PlatformSearchScreen extends StatefulWidget {
 class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
   List<JavItem> _items = <JavItem>[];
   bool _busy = true;
+  int _page = 1;
+  bool _moreBusy = false;
+  bool _moreEnd = false;
+
+  Future<void> _more() async {
+    if (_moreBusy || _moreEnd || !AdultGate.open) return;
+    setState(() => _moreBusy = true);
+    try {
+      final List<JavItem> r = await studioSearch(widget.name,
+          enabled: AdultGate.enabledSiteIds, page: _page + 1);
+      if (!mounted) return;
+      final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
+      final List<JavItem> fresh =
+          r.where((JavItem e) => seen.add(e.url)).toList();
+      setState(() {
+        _page++;
+        _items = <JavItem>[..._items, ...fresh];
+        if (fresh.isEmpty) _moreEnd = true;
+      });
+    } catch (e) {
+      debugPrint('platform more failed: $e');
+    } finally {
+      if (mounted) setState(() => _moreBusy = false);
+    }
+  }
 
   @override
   void initState() {
@@ -13384,7 +13899,13 @@ class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
                         textAlign: TextAlign.center),
                   ),
                 )
-              : _grid(context, _items, wide: true),
+              : Column(children: <Widget>[
+                  Expanded(child: _grid(context, _items, wide: true)),
+                  if (!_moreEnd)
+                    TextButton(
+                        onPressed: _moreBusy ? null : _more,
+                        child: Text(_moreBusy ? 'Loading…' : 'Load more')),
+                ]),
     );
   }
 }
@@ -13923,21 +14444,42 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
         debugPrint('exclusiveCreatorMeta load failed: $e');
       }
     });
-    fetchExclusiveCreators().then((List<CreatorItem> r) {
-      if (!mounted) return;
+    _loadCreators('');
+    });
+  }
+
+  void _marksChanged() {
+    if (mounted) setState(() {});
+  }
+
+  int _loadGen = 0;
+
+  /// Daily feed (query '') or live website search: each source
+  /// paints as it lands, a dead source never holds the others.
+  void _loadCreators(String query) {
+    if (!AdultGate.open) return;
+    final int gen = ++_loadGen;
+    setState(() {
+      _busy = true;
+      if (query.isNotEmpty) _creators = <CreatorItem>[];
+    });
+    final Map<String, CreatorItem> acc = <String, CreatorItem>{};
+    fetchExclusiveCreators(query: query, onSource: (List<CreatorItem> r) {
+      if (!mounted || gen != _loadGen) return;
+      for (final CreatorItem c in r) {
+        acc[_ExclusiveState.keyOf(c)] = c;
+      }
+      setState(() => _creators = acc.values.toList());
+    }).then((List<CreatorItem> r) {
+      if (!mounted || gen != _loadGen) return;
       setState(() {
         _creators = r;
         _busy = false;
       });
     }).catchError((Object e) {
       debugPrint('exclusive load failed: $e');
-      if (mounted) setState(() => _busy = false);
+      if (mounted && gen == _loadGen) setState(() => _busy = false);
     });
-    });
-  }
-
-  void _marksChanged() {
-    if (mounted) setState(() {});
   }
 
   /// Persist (or drop) one creator's metadata when liked/saved
@@ -14004,7 +14546,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
       _shownCache = merged.values
           .where((CreatorItem c) =>
               (_source == 'All' ||
-                  c.source == _source ||
+                  c.sources.contains(_source) ||
                   (_source == 'Saved' &&
                       exclusiveSaved.has(_ExclusiveState.keyOf(c))) ||
                   (_source == 'Liked' &&
@@ -14045,22 +14587,76 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: TextField(
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 hintText: 'Search creators…',
-                prefixIcon: Icon(Icons.search),
-                border: OutlineInputBorder(),
+                prefixIcon: const Icon(Icons.search),
+                suffixIcon: _q.isEmpty
+                    ? null
+                    : IconButton(
+                        icon: const Icon(Icons.close),
+                        onPressed: () {
+                          setState(() => _q = '');
+                          _loadCreators('');
+                        }),
+                border: const OutlineInputBorder(),
               ),
               onChanged: (String v) =>
                   setState(() => _q = v.trim().toLowerCase()),
+              // Submit searches the 4 websites live; typing only
+              // filters the loaded feed instantly.
+              onSubmitted: (String v) => _loadCreators(v.trim()),
             ),
           ),
           if (_busy) const LinearProgressIndicator(),
           Expanded(
             child: shown.isEmpty && !_busy
                 ? Center(
-                    child: Text(_source == 'Saved' || _source == 'Liked'
-                        ? tr('Nothing saved from this source yet')
-                        : tr('Creators could not be loaded — open the site, Verify, then come back')))
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                              _source == 'Saved' || _source == 'Liked'
+                                  ? tr('Nothing saved from this source yet')
+                                  : tr('Creators could not be loaded — open the site, Verify, then come back'),
+                              textAlign: TextAlign.center),
+                          if (_source != 'Saved' && _source != 'Liked') ...<Widget>[
+                            for (final AdultSite site in exclusiveSites)
+                              if ((_source == 'All' ||
+                                      _source == site.name) &&
+                                  (exclusiveSourceError[site.name] ?? '')
+                                      .isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 6),
+                                  child: Text(
+                                      exclusiveSourceError[site.name]!,
+                                      style: const TextStyle(fontSize: 12)),
+                                ),
+                            Wrap(
+                              alignment: WrapAlignment.center,
+                              children: <Widget>[
+                                TextButton.icon(
+                                  onPressed: () => _loadCreators(_q),
+                                  icon: const Icon(Icons.refresh, size: 16),
+                                  label: Text(tr('Retry')),
+                                ),
+                                for (final AdultSite site in exclusiveSites)
+                                  if (_source == 'All' ||
+                                      _source == site.name)
+                                    TextButton(
+                                      onPressed: () {
+                                        if (!AdultGate.open) return;
+                                        browse(site.base);
+                                      },
+                                      child: Text('Verify ${site.name}'),
+                                    ),
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    ))
                 : GridView.builder(
                     padding: const EdgeInsets.all(10),
                     gridDelegate:
@@ -14129,7 +14725,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                                 style: const TextStyle(
                                     fontWeight: FontWeight.w700)),
                             Text(
-                                '${c.source} · ${c.photos.length} photos · ${c.videos.length} videos',
+                                '${c.sources.join(' · ')} · ${c.photos.length} photos · ${c.videos.length} videos',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(fontSize: 10)),
@@ -14320,7 +14916,13 @@ class _CreatorScreen extends StatelessWidget {
                                     srv.status != 0 &&
                                     srv.playUrl.isNotEmpty &&
                                     !isAdStreamUrl(srv.playUrl))
-                                .toList();
+                                .toList()
+                              ..sort((AdultServer a, AdultServer b) {
+                                if (a.status != b.status) {
+                                  return b.status.compareTo(a.status);
+                                }
+                                return b.quality.compareTo(a.quality);
+                              });
                             if (usable.isEmpty) {
                               ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(
@@ -14374,18 +14976,64 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
   bool _busy = true;
   String _source =
       'Wetreel'; // Wetreel | TikPorn | Shorties | Reddit | Saved
+  String _query = '';
 
   Future<List<ReelItem>> _fetchSource(String source, int page) {
     switch (source) {
       case 'Reddit':
-        return fetchRedditReels(page: page);
+        return fetchRedditReels(query: _query, page: page);
       case 'TikPorn':
-        return fetchTikPornReels(page: page);
+        return fetchTikPornReels(query: _query, page: page);
       case 'Shorties':
-        return fetchShortiesReels(page: page);
+        // Shorties has no search endpoint: page 1 is the daily
+        // feed, a typed query filters it by title/creator.
+        return fetchShortiesReels(page: page).then((List<ReelItem> r) =>
+            _query.isEmpty
+                ? r
+                : r
+                    .where((ReelItem e) =>
+                        '${e.title} ${e.creator}'
+                            .toLowerCase()
+                            .contains(_query.toLowerCase()))
+                    .toList());
       default:
-        return fetchWetreelReels(page: page);
+        return fetchWetreelReels(query: _query, page: page);
     }
+  }
+
+  Future<void> _askSearch() async {
+    if (!AdultGate.open) return;
+    final TextEditingController box =
+        TextEditingController(text: _query);
+    final String? q = await showDialog<String>(
+      context: context,
+      builder: (BuildContext c) => AlertDialog(
+        title: const Text('Search reels'),
+        content: TextField(
+          controller: box,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: 'Search…'),
+          onSubmitted: (String v) => Navigator.pop(c, v.trim()),
+        ),
+        actions: <Widget>[
+          TextButton(
+              onPressed: () => Navigator.pop(c, ''),
+              child: const Text('Clear')),
+          FilledButton(
+              onPressed: () => Navigator.pop(c, box.text.trim()),
+              child: const Text('Search')),
+        ],
+      ),
+    );
+    box.dispose();
+    if (q == null || !mounted || q == _query) return;
+    setState(() {
+      _query = q;
+      _page = 0;
+      _reelsSource = '';
+    });
+    if (_pages.hasClients) _pages.jumpToPage(0);
+    if (_source != 'Saved') _load();
   }
   String _reelsSource = ''; // which source _reels actually holds
   int _page = 0;
@@ -14661,9 +15309,14 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
       appBar: AppBar(
         // Back + title + 3 source buttons overflowed 320dp at
         // large font: title ellipsises, buttons go compact.
-        title: const Text('Wetreel',
+        title: Text(_query.isEmpty ? 'Wetreel' : 'Wetreel · $_query',
             maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: <Widget>[
+          IconButton(
+            tooltip: 'Search reels',
+            icon: const Icon(Icons.search),
+            onPressed: _askSearch,
+          ),
           for (final String n in <String>[
             if (AdultGate.siteOn('wetreel')) 'Wetreel',
             if (AdultGate.siteOn('tikporn')) 'TikPorn',

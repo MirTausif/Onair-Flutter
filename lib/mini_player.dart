@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'net_image.dart';
 import 'package:flutter/material.dart';
@@ -69,6 +70,29 @@ class MiniVerifySite {
   final Future<bool> Function() onVerify;
 }
 
+/// One source row for the old Play Now report (ppRepTxt
+/// SOURCES list). Detail screens whose resolve tried more
+/// servers than the playable queue holds (adult: dead /
+/// embed-only servers never become variants) supply every
+/// tried server through [MiniWatchScreen.reportSources], so
+/// the report lists ALL sources, not only queued ones.
+class MiniReportSource {
+  const MiniReportSource({
+    required this.name,
+    this.title = '',
+    required this.url,
+    this.streamUrl = '',
+    this.failed = false,
+    this.best = false,
+  });
+  final String name; // website name (old e.name)
+  final String title; // server/title text (old e.t, cut to 60)
+  final String url; // source page (old e.u, query stripped)
+  final String streamUrl; // queued stream, matched to failures
+  final bool failed; // proven dead before queueing (red dot)
+  final bool best; // old e.b "best" marker
+}
+
 /// Old watch page: small player on top; below it ONLY the old
 /// pp-body — Refresh / Download row, title + Info, meta line,
 /// description/storyline, the season/episode selector (series:
@@ -103,6 +127,7 @@ class MiniWatchScreen extends StatefulWidget {
     this.onRemoveAdmin,
     this.onRemoveEpisodeAdmin,
     this.verifySites = const <MiniVerifySite>[],
+    this.reportSources,
     this.seasons = const <int>[],
     this.season = 0,
     this.episode = 1,
@@ -147,6 +172,10 @@ class MiniWatchScreen extends StatefulWidget {
   /// line and the storyline. Empty = no section.
   final List<MiniVerifySite> verifySites;
 
+  /// Every source tried, for the old Play Now report shown
+  /// after ALL sources fail. Null = report lists the queue.
+  final List<MiniReportSource> Function()? reportSources;
+
   /// Series season/episode selector inside the mini player.
   /// [loadEpisode] resolves the picked season/episode's queue;
   /// null (movie / adult) = no selector is ever built.
@@ -183,6 +212,20 @@ class _MiniWatchState extends State<MiniWatchScreen>
   int _nonce = 0;
   int _errTicks = 0;
   final Set<String> _failed = <String>{};
+  // Old Play Now report (PlayTrace + ppRepTxt): per-website
+  // time-stamped trace, newest website first, shown once when
+  // every source has been tried and failed.
+  static int _reportSessionSeq = 0;
+  final int _reportSession = ++_reportSessionSeq;
+  DateTime _reportT0 = DateTime.now();
+  DateTime _traceT0 = DateTime.now();
+  String _traceUrl = '';
+  String _traceHead = '';
+  final StringBuffer _trace = StringBuffer();
+  final List<String> _siteReports = <String>[];
+  bool _reportShown = false;
+  bool _reportOpen = false;
+  bool _playTraced = false;
   // Stall watchdog: a stream that buffers forever fires no
   // error, so auto-next never ran and Play Now spun forever.
   // No position AND no buffer progress while buffering+wantPlay
@@ -244,11 +287,13 @@ class _MiniWatchState extends State<MiniWatchScreen>
           onError: (Object _) {});
     }
     if (widget.loadVariants != null) _load();
+    _beginTrace(_current);
     _armHide();
   }
 
   @override
   void dispose() {
+    _reportOpen = false;
     miniPlaybackActive = false;
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
@@ -374,8 +419,20 @@ class _MiniWatchState extends State<MiniWatchScreen>
         _dedupe(<MiniVariant>[...incoming, ..._variants]);
     if (merged.isEmpty) return;
     final MiniVariant? cur = _current;
-    final bool curFailed =
-        cur == null || _failed.contains(cur.url) || _error.isNotEmpty;
+    // Green-first: a yellow server that has not produced a
+    // frame yet yields to a newly proven green server instead
+    // of staying pinned black while green sits in the tail.
+    final bool greenArrived = cur != null &&
+        cur.status != null &&
+        cur.status != 2 &&
+        !_everPlayed &&
+        !_playing &&
+        merged.any((MiniVariant v) =>
+            v.status == 2 && !_failed.contains(v.url));
+    final bool curFailed = cur == null ||
+        _failed.contains(cur.url) ||
+        _error.isNotEmpty ||
+        greenArrived;
     setState(() {
       if (!curFailed) {
         // Playing stream pinned at the head (no remount, exact
@@ -397,6 +454,16 @@ class _MiniWatchState extends State<MiniWatchScreen>
             merged.indexWhere((MiniVariant v) => !_failed.contains(v.url));
         if (next >= 0) {
           _index = next;
+          _reportShown = false;
+          _beginTrace(merged[next]);
+          if (_reportOpen) {
+            _reportOpen = false;
+            // A late proven server rescues the page: the
+            // report box must not outlive its failure.
+            Future<void>.microtask(() {
+              if (mounted) Navigator.of(context).maybePop();
+            });
+          }
           _resumeMs = _posMs;
           _nonce++;
           _buffering = true;
@@ -427,8 +494,15 @@ class _MiniWatchState extends State<MiniWatchScreen>
       // Bounded: a hung website resolve must end in the honest
       // empty state with Retry, not Finding/Checking forever
       // (Bungaku Shoujo screenshot: 90s cap read as stuck).
-      final list = _dedupe(await loader().timeout(const Duration(seconds: 50)));
+      final List<MiniVariant> loaded =
+          _dedupe(await loader().timeout(const Duration(seconds: 50)));
       if (!mounted || gen != _loadGen) return;
+      // Initial load merges (never wipes) servers the live feed
+      // already seated while this loader was waiting; a refresh
+      // replaces with fresh-signed rows.
+      final List<MiniVariant> list = refresh
+          ? loaded
+          : _dedupe(<MiniVariant>[...loaded, ..._variants]);
       setState(() {
         _loading = false;
         if (list.isNotEmpty) {
@@ -442,15 +516,19 @@ class _MiniWatchState extends State<MiniWatchScreen>
           final keep = list.indexWhere((v) => v.url == playingUrl);
           if (keep >= 0 && !(refresh && wasFailed)) {
             _index = keep; // same stream keeps playing, no remount
-          } else if (keep >= 0 && refresh && wasFailed) {
-            // Same URL re-resolved after failure: remount it at
-            // the saved position instead of leaving the dead
-            // native player on screen.
-            _index = keep;
+          } else if (refresh && wasFailed) {
+            // Refresh after failure: best fresh server first,
+            // never remount the just-failed URL at the head
+            // while another server sits ready. Only when it is
+            // the sole row does it remount at the saved spot.
+            final int alt =
+                list.indexWhere((v) => v.url != playingUrl);
+            _index = alt >= 0 ? alt : keep;
             _resumeMs = _posMs;
             _nonce++;
             _buffering = true;
             _wantPlay = true;
+            _error = '';
           } else if (_index < 0 || playingUrl == null) {
             _index = 0;
             _nonce++;
@@ -465,9 +543,30 @@ class _MiniWatchState extends State<MiniWatchScreen>
           }
         }
         _empty = _variants.isEmpty;
+        // Empty queue must say so with Retry: silently leaving
+        // poster-only with no controls/error was MLMM-066.
+        if (_empty) {
+          _error = widget.emptyNote.isNotEmpty
+              ? widget.emptyNote
+              : tr('No direct stream found. Tap Refresh to try again.');
+        } else if (_current != null) {
+          _error = '';
+        }
         _stallTicks = 0;
         _lastPosMs = -1;
       });
+      _beginTrace(_current);
+      // All sources failed and the fresh re-resolve found
+      // nothing: still the old all-sources-failed report,
+      // not a bare empty note. A first load that never tried
+      // a source keeps the empty note only (old not-found).
+      if (_empty && _siteReports.isNotEmpty && !_reportShown) {
+        _reportShown = true;
+        Future<void>.delayed(const Duration(milliseconds: 500),
+            () {
+          if (mounted && _error.isNotEmpty) _showReport();
+        });
+      }
     } catch (e) {
       debugPrint('Mini watch load failed: $e');
       if (!mounted || gen != _loadGen) return;
@@ -486,6 +585,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
 
   void _switchTo(int i) {
     if (i < 0 || i >= _variants.length || i == _index) return;
+    _beginTrace(_variants[i]);
     _everPlayed = false;
     _lastBufferedMs = -1;
     setState(() {
@@ -507,6 +607,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// one the current stream simply remounts at the same spot.
   void _refresh() {
     _failed.clear();
+    _siteReports.clear();
+    _trace.clear();
+    _traceUrl = '';
+    _reportShown = false;
+    _reportT0 = DateTime.now();
     _autoRefreshed = false;
     _error = '';
     _resumeMs = _posMs;
@@ -545,6 +650,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
       _error = '';
       if (!keepPosition) {
         _failed.clear();
+        _siteReports.clear();
+        _trace.clear();
+        _traceUrl = '';
+        _reportShown = false;
+        _reportT0 = DateTime.now();
         _resumeMs = 0;
         _posMs = 0;
       }
@@ -576,6 +686,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
               : tr('No direct stream found. Tap Refresh to try again.');
         }
       });
+      _beginTrace(_current);
     } catch (e) {
       debugPrint('Mini episode load failed: $e');
       if (!mounted || gen != _loadGen) return;
@@ -763,7 +874,14 @@ class _MiniWatchState extends State<MiniWatchScreen>
       } else {
         applyState();
       }
-      if (_playing || _posMs > 0) _everPlayed = true;
+      if (_playing || _posMs > 0) {
+        _everPlayed = true;
+        if (!_playTraced && _current != null) {
+          _playTraced = true;
+          _traceAdd('play ${_current!.siteName} '
+              '${Uri.tryParse(_current!.url)?.host ?? ''}');
+        }
+      }
       // Background probes/preload throttle while this plays.
       miniPlaybackActive = _wantPlay &&
           _error.isEmpty &&
@@ -784,7 +902,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
         // this server: one flicker must not skip a playable one.
         if (++_errTicks >= 2) {
           _errTicks = 0;
-          _onStreamError();
+          _onStreamError('PLAYER ERROR $err');
         }
       } else {
         _errTicks = 0;
@@ -822,7 +940,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
           !bufferGrowing) {
         if (++_stallTicks >= stallBudget) {
           _stallTicks = 0;
-          _onStreamError();
+          _onStreamError('PLAYER STUCK no picture for '
+              '${(stallBudget * 0.4).round()}s on '
+              '${_current?.siteName ?? ''}');
         }
       } else {
         _stallTicks = 0;
@@ -847,7 +967,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
           videoW.toInt() <= 0) {
         if (++_blackTicks >= 10) {
           _blackTicks = 0;
-          _onStreamError();
+          _onStreamError('PLAYER BLACK audio only, no video '
+              'frame on ${_current?.siteName ?? ''}');
         }
       } else {
         _blackTicks = 0;
@@ -861,9 +982,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// A dead server silently moves to the next one in the queue
   /// (old auto-next); only when every server failed does the page
   /// say so, with Retry re-running the background resolve.
-  void _onStreamError() {
+  void _onStreamError([String reason = 'PLAYER ERROR']) {
     final cur = _current;
     if (cur == null) return;
+    _traceAdd(reason);
+    _traceAdd('GIVE UP this website');
+    _finishTrace(reason);
     _failed.add(cur.url);
     // Next = best remaining, not merely next in line: a proven
     // green server anywhere in the queue beats another yellow
@@ -888,6 +1012,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       _switchTo(next);
     } else if (!_autoRefreshed &&
         (widget.refreshVariants != null ||
+            widget.loadVariants != null ||
             widget.variantUpdates != null) &&
         !_loading) {
       // Every snapshot server failed: re-resolve fresh streams
@@ -901,14 +1026,263 @@ class _MiniWatchState extends State<MiniWatchScreen>
       });
       _load(refresh: true);
     } else if (mounted) {
+      // ALL sources tried and failed (old ppAuto exhausted):
+      // old toast text on the player, then the old Play Now
+      // report box after 500 ms (old setTimeout 500).
       setState(() {
         _buffering = false;
-        _error = widget.emptyNote.isNotEmpty
-            ? widget.emptyNote
-            : tr(
-                'No direct stream found. Tap Refresh to try again.');
+        _error = tr(
+            'This video could not be played. Try another source.');
       });
+      if (!_reportShown) {
+        _reportShown = true;
+        Future<void>.delayed(const Duration(milliseconds: 500),
+            () {
+          if (mounted && _error.isNotEmpty) _showReport();
+        });
+      }
     }
+  }
+
+  // ---- Old Play Now report (BrowserOverlay.PlayTrace +
+  // MainActivity.showFlowReport + index ppRepTxt), ported
+  // line for line where Flutter has the same evidence. The
+  // hidden-browser step events have no Flutter equivalent;
+  // the trace records the player events Flutter really sees
+  // (START / play / PLAYER ERROR / PLAYER STUCK / PLAYER
+  // BLACK / GIVE UP this website), never invented steps.
+  void _beginTrace(MiniVariant? v) {
+    if (v == null || v.url == _traceUrl) return;
+    if (_trace.isNotEmpty) {
+      _finishTrace('(এই সাইটের শেষ অবস্থা আলাদা করে ধরা '
+          'পড়েনি — পরের সাইট শুরু হয়েছে; নিচের ধাপগুলো দেখুন)');
+    }
+    _traceUrl = v.url;
+    _traceHead = '${v.siteName} | ${v.label} | '
+        '${v.url.split('?').first}';
+    _traceT0 = DateTime.now();
+    _playTraced = false;
+    _traceAdd('START');
+  }
+
+  void _traceAdd(String msg) {
+    if (_traceUrl.isEmpty || _trace.length > 6000) return;
+    final int ms = DateTime.now().difference(_traceT0).inMilliseconds;
+    if (ms < 0 || ms > 1800000) return;
+    final int d = ms ~/ 100;
+    _trace.writeln('+${d ~/ 10}.${d % 10}s '
+        '${msg.length > 160 ? msg.substring(0, 160) : msg}');
+  }
+
+  void _finishTrace(String summary) {
+    if (_trace.isEmpty) return;
+    final List<String> lines = _trace
+        .toString()
+        .split('\n')
+        .where((String l) => l.trim().isNotEmpty)
+        .toList();
+    final List<String> msgs = <String>[
+      for (final String l in lines)
+        l.contains('s ') ? l.substring(l.indexOf('s ') + 2) : l,
+    ];
+    final StringBuffer t = StringBuffer()
+      ..writeln('██ ওয়েবসাইট #${_siteReports.length + 1}   '
+          '$_traceHead   (সেশন #$_reportSession)')
+      ..writeln('সারাংশ: ${summary.replaceAll('\n', '\n          ')}')
+      ..writeln()
+      ..writeln('কী সমস্যা হয়েছে:');
+    final List<String> d = _diagnose(msgs, lines);
+    for (int k = 0; k < d.length; k++) {
+      t.writeln('${k == 0 ? ' ★ ' : ' • '}${d[k]}');
+    }
+    t
+      ..writeln()
+      ..writeln('ধাপে ধাপে ঘটনা (সময় অনুযায়ী):')
+      ..write(_trace)
+      ..writeln();
+    // Old PlayTrace.all: newest website first, 60000 cap.
+    _siteReports.insert(0, t.toString());
+    int total = _siteReports.fold(0, (int a, String e) => a + e.length);
+    while (total > 60000 && _siteReports.length > 1) {
+      total -= _siteReports.removeLast().length;
+    }
+    _trace.clear();
+    _traceUrl = '';
+  }
+
+  /// Old PlayTrace.diagnose, same sentences for the events
+  /// Flutter records; PLAYER BLACK is the one addition (the
+  /// old player had no black-video watchdog to report).
+  List<String> _diagnose(List<String> ms, List<String> lines) {
+    final List<String> out = <String>[];
+    String? first(String p) {
+      for (final String m in ms) {
+        if (m.startsWith(p)) return m;
+      }
+      return null;
+    }
+
+    final String? pErr = first('PLAYER ERROR');
+    final String? pStuck = first('PLAYER STUCK');
+    final String? pBlack = first('PLAYER BLACK');
+    final bool played = ms.any((String m) => m.startsWith('play '));
+    if (pErr != null) {
+      out.add('ভিডিও লিংক পাওয়া গেছে, কিন্তু প্লেয়ার চালাতে '
+          'পারেনি: ${pErr.substring(13)} → সার্ভার লিংক ব্লক '
+          'করছে (403) বা লিংক মেয়াদ শেষ।');
+    }
+    if (pStuck != null) {
+      out.add('ভিডিও লিংক প্লেয়ারে গেছে, কিন্তু চালু হয়নি: '
+          '${pStuck.substring(13)}');
+    }
+    if (pBlack != null) {
+      out.add('শুধু শব্দ এসেছে, ছবি আসেনি (codec এই ফোনে '
+          'চলে না): ${pBlack.substring(13)}');
+    }
+    if (played && pErr == null && pStuck == null && pBlack == null) {
+      out.add('ভিডিও চলছিল, তারপর থেমে গেছে।');
+    }
+    if (out.isEmpty) {
+      out.add('স্পষ্ট কোনো ব্যর্থতার চিহ্ন নেই: কাজ চলতে চলতে '
+          'সময় শেষ হয়ে গেছে।');
+    }
+    final String last = lines.isEmpty
+        ? '0'
+        : lines.last.split('s ').first.replaceAll('+', '');
+    out.add('মোট সময়: প্রায় $last সেকেন্ড পর্যন্ত কাজ চলেছে।');
+    return out;
+  }
+
+  /// Old ppRepTxt0: attempts/time + every source with its
+  /// FAILED / not tried state and best marker.
+  String _reportText() {
+    final int secs =
+        DateTime.now().difference(_reportT0).inSeconds;
+    final int attempts = _failed.isEmpty ? 1 : _failed.length;
+    final List<MiniReportSource> extra =
+        widget.reportSources?.call() ?? const <MiniReportSource>[];
+    final List<String> rows;
+    if (extra.isNotEmpty) {
+      rows = <String>[
+        for (final MiniReportSource e in extra)
+          '- ${e.name} | '
+              '${e.title.length > 60 ? e.title.substring(0, 60) : e.title} | '
+              '${e.url.split('?').first} | '
+              '${e.failed || _failed.contains(e.streamUrl) || _failed.contains(e.url) ? 'FAILED' : 'not tried'}'
+              '${e.best ? ' | best' : ''}',
+      ];
+    } else {
+      rows = <String>[
+        for (int i = 0; i < _variants.length; i++)
+          '- ${_variants[i].siteName} | '
+              '${_variants[i].label.length > 60 ? _variants[i].label.substring(0, 60) : _variants[i].label} | '
+              '${_variants[i].url.split('?').first} | '
+              '${_failed.contains(_variants[i].url) ? 'FAILED' : 'not tried'}'
+              '${i == 0 ? ' | best' : ''}',
+      ];
+    }
+    return 'Attempts: $attempts | time: ${secs}s\n'
+        'SOURCES:\n${rows.join('\n')}';
+  }
+
+  /// Old showFlowReport box: near-full-screen dark dialog,
+  /// "Play Now রিপোর্ট — <first source>", Android line,
+  /// selectable report text, Copy / Clear / Close row.
+  void _showReport() {
+    if (_reportOpen || !mounted) return;
+    if (_trace.isNotEmpty) {
+      _finishTrace('(এই সাইটটা চলার সময়েই সময় শেষ হয়েছে)');
+    }
+    final String firstUrl = _variants.isEmpty
+        ? widget.title
+        : _variants.first.url.replaceFirst(RegExp(r'^[^:]+://'), '');
+    final String head = 'Play Now রিপোর্ট — '
+        '${firstUrl.length > 70 ? firstUrl.substring(0, 70) : firstUrl}';
+    String body = '${_reportText()}\n\n${_siteReports.join()}';
+    final String txt = '${Platform.operatingSystemVersion}\n\n$body';
+    _reportOpen = true;
+    showDialog<void>(
+      context: context,
+      builder: (BuildContext ctx) => StatefulBuilder(
+        builder: (BuildContext ctx, StateSetter setDlg) {
+          String shown = txt;
+          // Clear empties the box only (old Clear); the
+          // closure keeps that state across rebuilds via body.
+          if (body.isEmpty) shown = '';
+          return Dialog(
+            insetPadding: EdgeInsets.zero,
+            backgroundColor: const Color(0xFF0B0C10),
+            child: SizedBox(
+              width: double.infinity,
+              height: MediaQuery.sizeOf(ctx).height * 0.92,
+              child: Column(children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(head,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold)),
+                  ),
+                ),
+                Expanded(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: SelectableText(shown,
+                          style: const TextStyle(
+                              color: Color(0xFFE6E8EE),
+                              fontSize: 12.5,
+                              height: 1.15)),
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 6, 8, 10),
+                  child: Row(children: <Widget>[
+                    Expanded(
+                      child: TextButton(
+                        onPressed: () async {
+                          await Clipboard.setData(
+                              ClipboardData(text: shown));
+                          if (ctx.mounted) {
+                            ScaffoldMessenger.of(ctx)
+                              ..hideCurrentSnackBar()
+                              ..showSnackBar(const SnackBar(
+                                  content: Text('Copied')));
+                          }
+                        },
+                        child: const Text('Copy'),
+                      ),
+                    ),
+                    Expanded(
+                      child: TextButton(
+                        onPressed: () => setDlg(() {
+                          body = '';
+                          _siteReports.clear();
+                        }),
+                        child: const Text('Clear'),
+                      ),
+                    ),
+                    Expanded(
+                      child: TextButton(
+                        onPressed: () => Navigator.of(ctx).pop(),
+                        child: const Text('Close'),
+                      ),
+                    ),
+                  ]),
+                ),
+              ]),
+            ),
+          );
+        },
+      ),
+    ).whenComplete(() => _reportOpen = false);
   }
 
   void _armHide() {
@@ -1721,40 +2095,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
           Text(meta,
               style: TextStyle(fontSize: 13, color: c.onSurfaceVariant)),
         ],
-        if (widget.verifySites
-            .any((site) => !_verifyGone
-                .contains(site.id.isNotEmpty ? site.id : site.name))) ...[
-          const SizedBox(height: 12),
-          Text(tr('Verification needed'),
-              style:
-                  const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 4),
-          Text(
-              tr('These websites ask you to prove you are human. Tap Verify, finish the check, then come back.'),
-              style: TextStyle(fontSize: 13, color: c.onSurfaceVariant)),
-          const SizedBox(height: 8),
-          for (final site in widget.verifySites)
-            if (!_verifyGone
-                .contains(site.id.isNotEmpty ? site.id : site.name))
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: OutlinedButton(
-                  onPressed: () async {
-                    final ok = await site.onVerify();
-                    if (ok && mounted) {
-                      setState(() => _verifyGone
-                          .add(site.id.isNotEmpty ? site.id : site.name));
-                    }
-                  },
-                  child: Row(children: [
-                    Expanded(
-                        child: Text(site.name,
-                            maxLines: 1, overflow: TextOverflow.ellipsis)),
-                    Text(tr('Verify')),
-                  ]),
-                ),
-              ),
-        ],
+        // Verify never blocks playback: with a ready queue it
+        // is a compact row under the storyline (below); only
+        // an empty queue shows the prominent block here.
+        if (_variants.isEmpty) _verifySection(c, compact: false),
         if (about.isNotEmpty) ...[
           const SizedBox(height: 10),
           InkWell(
@@ -1769,6 +2113,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                     color: c.onSurface.withValues(alpha: .82))),
           ),
         ],
+        if (_variants.isNotEmpty) _verifySection(c, compact: true),
         // Season/episode selector: inside the mini player only,
         // never on the detail card (Ruposh 2026-12-24).
         if (widget.loadEpisode != null &&
@@ -1811,6 +2156,64 @@ class _MiniWatchState extends State<MiniWatchScreen>
                 : const SizedBox.shrink(),
           ),
       ],
+    );
+  }
+
+  Widget _verifySection(ColorScheme c, {required bool compact}) {
+    final List<MiniVerifySite> sites = <MiniVerifySite>[
+      for (final MiniVerifySite site in widget.verifySites)
+        if (!_verifyGone
+            .contains(site.id.isNotEmpty ? site.id : site.name))
+          site,
+    ];
+    if (sites.isEmpty) return const SizedBox.shrink();
+    Widget row(MiniVerifySite site) => OutlinedButton(
+          onPressed: () async {
+            final ok = await site.onVerify();
+            if (ok && mounted) {
+              setState(() => _verifyGone
+                  .add(site.id.isNotEmpty ? site.id : site.name));
+            }
+          },
+          child: Row(children: [
+            Expanded(
+                child: Text(site.name,
+                    maxLines: 1, overflow: TextOverflow.ellipsis)),
+            Text(tr('Verify')),
+          ]),
+        );
+    if (compact) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 14),
+        child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(tr('Verification needed'),
+                  style: TextStyle(
+                      fontSize: 13, color: c.onSurfaceVariant)),
+              const SizedBox(height: 6),
+              for (final MiniVerifySite site in sites)
+                Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: row(site)),
+            ]),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(tr('Verification needed'),
+            style:
+                const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 4),
+        Text(
+            tr('These websites ask you to prove you are human. Tap Verify, finish the check, then come back.'),
+            style: TextStyle(fontSize: 13, color: c.onSurfaceVariant)),
+        const SizedBox(height: 8),
+        for (final MiniVerifySite site in sites)
+          Padding(
+              padding: const EdgeInsets.only(bottom: 8), child: row(site)),
+      ]),
     );
   }
 

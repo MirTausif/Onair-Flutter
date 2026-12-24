@@ -644,7 +644,7 @@ Future<Map<dynamic, dynamic>?> nativeHttpText(String url,
       'body': body,
       'headers': headers,
       'timeoutSec': timeoutSec,
-    }).timeout(Duration(seconds: timeoutSec + 10));
+    }).timeout(Duration(seconds: timeoutSec + 3));
     if (r == null || r['status'] is! num) return null;
     return r;
   } catch (_) {
@@ -664,7 +664,7 @@ Future<String?> nativeHiddenPage(String url,
       'url': url,
       'waitFor': waitFor,
       'timeoutSec': timeoutSec,
-    }).timeout(Duration(seconds: timeoutSec + 15));
+    }).timeout(Duration(seconds: timeoutSec + 5));
     return (r == null || r.isEmpty) ? null : r;
   } catch (_) {
     return null;

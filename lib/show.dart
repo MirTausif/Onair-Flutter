@@ -17,6 +17,7 @@ import 'adult_fetch.dart'
         hentaiSites,
         liveSearchJav,
         pordaxSearch,
+        webSeriesSearch,
         westernSearch;
 import 'ai.dart';
 import 'cast.dart';
@@ -869,11 +870,32 @@ class _ShowScreenState extends State<ShowScreen> {
           });
         } else if (kind == 'Adult Web Series') {
           if (!AdultGate.open) return;
-          final List<PordaxPost> r =
-              await pordaxSearch(q, section: 'webseries');
-          if (mounted && gen == _adultGen && AdultGate.open) {
-            setState(() => _pordaxResults = r);
-          }
+          // Pordax Indian OTT AND the 3 web-series websites
+          // (ZMaal/Aagmaal/IsitMaal) in parallel, progressive:
+          // Pordax-only search silently dropped all 3 sites.
+          final Set<String> seen = <String>{};
+          final List<JavItem> merged = <JavItem>[];
+          await Future.wait(<Future<void>>[
+            pordaxSearch(q, section: 'webseries').then((List<PordaxPost> r) {
+              if (mounted && gen == _adultGen && AdultGate.open) {
+                setState(() => _pordaxResults = r);
+              }
+            }),
+            webSeriesSearch(q, onItems: (List<JavItem> items) {
+              if (!mounted || gen != _adultGen || !AdultGate.open) return;
+              for (final JavItem it in items) {
+                if (seen.add(it.url)) merged.add(it);
+              }
+              _adultResults = List<JavItem>.of(merged);
+              _scheduleRebuild();
+            }).then((List<JavItem> r) {
+              if (!mounted || gen != _adultGen || !AdultGate.open) return;
+              for (final JavItem it in r) {
+                if (seen.add(it.url)) merged.add(it);
+              }
+              setState(() => _adultResults = List<JavItem>.of(merged));
+            }),
+          ]);
         } else {
           final seen = <String>{};
           final merged = <JavItem>[];
@@ -1964,7 +1986,7 @@ class _ShowScreenState extends State<ShowScreen> {
                 return const SizedBox.shrink();
               })),
             if ((searchKind == 'Adult Web Series'
-                    ? _pordaxResults.isEmpty
+                    ? _pordaxResults.isEmpty && _adultResults.isEmpty
                     : _adultResults.isEmpty))
               SliverPadding(
                 padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
@@ -1988,8 +2010,10 @@ class _ShowScreenState extends State<ShowScreen> {
                           childAspectRatio: 1.18),
                   delegate: SliverChildBuilderDelegate(
                     (_, i) {
-                      if (searchKind == 'Adult Web Series') {
-                        return PordaxCard(post: _pordaxResults[i]);
+                      if (searchKind == 'Adult Web Series' &&
+                          i >= _adultResults.length) {
+                        return PordaxCard(
+                            post: _pordaxResults[i - _adultResults.length]);
                       }
                       final it = _adultResults[i];
                       return GestureDetector(
@@ -2028,7 +2052,7 @@ class _ShowScreenState extends State<ShowScreen> {
                       );
                     },
                     childCount: searchKind == 'Adult Web Series'
-                        ? _pordaxResults.length
+                        ? _adultResults.length + _pordaxResults.length
                         : _adultResults.length,
                     addAutomaticKeepAlives: false,
                   ),

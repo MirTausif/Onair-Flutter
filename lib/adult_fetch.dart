@@ -353,28 +353,49 @@ const List<AdultSite> javSites = <AdultSite>[
 /// PissVids/AnalVids/HQPorner/Trexporn. Search paths copied from
 /// old TB_SITES p:; studio search still uses its explicit order
 /// list, so these never enter Studio search ahead of FullPorn.
+// Daily-new browse paths live-verified 2026-12-24 (VM): XVideos
+// /new/1, Pornhub /video?o=mr, Porntrex /videos/, Noodle /now,
+// Sxyprn /latest.html, xHamster /newest, FullPorn/HQPorner KVS
+// /latest-updates/. XNXX home is JS-built (0 static cards) and
+// Eporner home is category tiles: XNXX rides the hidden-render
+// fallback in genericAdultList, Eporner browse uses its API
+// (order=latest). PissVids/AnalVids/xMovies/Trexporn homes are
+// already newest-first. Search paths are the redirect targets
+// (Porntrex /search/<q>/, xHamster /search/<q>) so no hop is wasted.
 const List<AdultSite> westernSites = <AdultSite>[
   AdultSite('xvideos', 'XVideos', 'https://www.xvideos.com',
-      '/?k={p}', 'adult', pagePath: '/?k={p}&p={n0}'),
+      '/?k={p}', 'adult',
+      pagePath: '/?k={p}&p={n0}',
+      browsePath: '/new/1',
+      browsePagePath: '/new/{n}'),
   AdultSite('xnxx', 'XNXX', 'https://www.xnxx.com', '/search/{u}',
       'adult', pagePath: '/search/{u}/{n0}'),
   AdultSite('pornhub', 'Pornhub', 'https://www.pornhub.com',
       '/video/search?search={p}', 'adult',
-      pagePath: '/video/search?search={p}&page={n}'),
+      pagePath: '/video/search?search={p}&page={n}',
+      browsePath: '/video?o=mr',
+      browsePagePath: '/video?o=mr&page={n}'),
   AdultSite('eporner', 'Eporner', 'https://www.eporner.com',
       '/search/{d}/', 'adult', pagePath: '/search/{d}/{n}/'),
   AdultSite('porntrex', 'Porntrex', 'https://porntrex.porn',
-      '/searchgate.php?q={p}', 'adult'),
+      '/search/{d}/', 'adult',
+      pagePath: '/search/{d}/{n}/',
+      browsePath: '/videos/'),
   AdultSite('noodlemagazine', 'Noodlemagazine',
       'https://noodlemagazine.com', '/video/{q}', 'adult',
-      pagePath: '/video/{q}?p={n0}'),
+      pagePath: '/video/{q}?p={n0}',
+      browsePath: '/now'),
   AdultSite('sxyprn', 'Sxyprn', 'https://sxyprn.com', '/{d}.html',
-      'adult'),
+      'adult', browsePath: '/latest.html'),
   AdultSite('xhamster', 'xHamster', 'https://xhamster.com',
-      '/search?q={p}', 'adult',
-      pagePath: '/search?q={p}&page={n}'),
+      '/search/{d}', 'adult',
+      pagePath: '/search/{d}?page={n}',
+      browsePath: '/newest'),
   AdultSite('fullporn', 'FullPorn', 'https://www.fullporn.to',
-      '/search/{d}/', 'adult', pagePath: '/search/{d}/{n}/'),
+      '/search/{d}/', 'adult',
+      pagePath: '/search/{d}/{n}/',
+      browsePath: '/latest-updates/',
+      browsePagePath: '/latest-updates/{n}/'),
   AdultSite('xmovies', 'xMovies', 'https://xmovies.site', '/search/{d}/',
       'adult', pagePath: '/search/{d}/{n}/'),
   AdultSite('pissvids', 'PissVids', 'https://pissvids.com', '/search/{q}',
@@ -382,7 +403,10 @@ const List<AdultSite> westernSites = <AdultSite>[
   AdultSite('analvids', 'AnalVids', 'https://www.analvids.com',
       '/search/{q}', 'adult', pagePath: '/search/{q}/{n}?size=99'),
   AdultSite('hqporner', 'HQPorner', 'https://hqporner.com', '/?q={p}',
-      'adult', pagePath: '/?q={p}&p={n}'),
+      'adult',
+      pagePath: '/?q={p}&p={n}',
+      browsePath: '/latest-updates/',
+      browsePagePath: '/latest-updates/{n}/'),
   AdultSite('trexporn', 'Trexporn', 'https://www.trexporn.net',
       '/search/{d}', 'adult'),
 ];
@@ -416,8 +440,11 @@ const List<AdultSite> exclusiveSites = <AdultSite>[
       '/search/{d}/', 'exclusive'),
   AdultSite('pimpbunny', 'PimpBunny', 'https://pimpbunny.com',
       '/search/{d}/', 'exclusive'),
-  AdultSite('erothots', 'EroThots', 'https://erothots.com', '/search/{d}/',
-      'exclusive'),
+  AdultSite('erothots', 'EroThots', 'https://erothots.is', '/search/{d}/',
+      'exclusive',
+      backups: <List<String>>[
+        <String>['https://erothots1.com', '/search/{d}/'],
+      ]),
   AdultSite('fapello', 'Fapello', 'https://fapello.com', '/search/{d}/',
       'exclusive'),
 ];
@@ -479,6 +506,25 @@ String adultSiteName(String id) {
     'javtiful': 'Javtiful',
   };
   return extra[cid] ?? (cid.isEmpty ? id : cid);
+}
+
+/// Site-kind guards: JAV section/search/Where/Source is ONLY the
+/// 12 javSites; western/adult (Sxyprn, XVideos, ...) is a separate
+/// lane and must never merge into a JAV detail (Ruposh screenshot
+/// 2026-12-24: MLMM-066 Where filled with Sxyprn rows).
+bool isJavSiteId(String id) {
+  final String cid = canonicalSiteId(id);
+  return javSites.any((AdultSite s) => s.id == cid);
+}
+
+/// Tag of a site id/display spelling ('jav' | 'adult' |
+/// 'webseries' | 'exclusive' | 'hentai'), '' when unknown.
+String adultSiteTag(String id) {
+  final String cid = canonicalSiteId(id);
+  for (final AdultSite s in allAdultSites) {
+    if (s.id == cid) return s.tag;
+  }
+  return '';
 }
 
 // ------------------------------------------------------------- catalogue
@@ -1114,7 +1160,13 @@ String normalizeCode(String q) {
   // Fast path for already-canonical codes: catalogue load now
   // normalises all 85,690 rows, and the full shape chain builds
   // several RegExps per call. FC2-PPV- still needs conversion.
-  final String trimmed = q.trim().toUpperCase();
+  // A trailing separator is listing punctuation, never code:
+  // catalogue row "AN-8-" passed the fast shape verbatim and
+  // rendered as the card's code row.
+  final String trimmed = q
+      .trim()
+      .toUpperCase()
+      .replaceAll(RegExp(r'^[-_]+|[-_]+$'), '');
   if (!trimmed.startsWith('FC2-PPV-') &&
       (_codeFast.hasMatch(trimmed) || _codeDate.hasMatch(trimmed))) {
     return trimmed;
@@ -1185,11 +1237,47 @@ String _normalizeCodeShape(String q) {
 }
 
 String codeInText(String text) {
-  final RegExpMatch? m = RegExp(
+  // Free-text extraction is stricter than normalizeCode (a typed
+  // query): a 1-digit suffix is a slug fragment, not a code --
+  // ".../an-8-..." extracted AN-8 and the card showed it as the
+  // code row, and "part-2" / "step-1" are title words. Every
+  // catalogue shape carries >= 2 suffix digits here.
+  const Set<String> wordPrefixes = <String>{
+    'part', 'step', 'vol', 'volume', 'episode', 'ep', 'season',
+    'chapter', 'page', 'ver', 'version', 'type', 'scene', 'act',
+  };
+  for (final RegExpMatch m in RegExp(
           r'\b([A-Za-z][A-Za-z0-9]{0,14}-\d[0-9_-]*[A-Za-z]?|\d{6}-\d{2,3})\b')
-      .firstMatch(text);
-  if (m == null) return '';
-  return normalizeCode(m.group(1) ?? '');
+      .allMatches(text)) {
+    final String cand = normalizeCode(m.group(1) ?? '');
+    if (cand.isEmpty) continue;
+    final int dash = cand.indexOf('-');
+    if (dash <= 0) continue;
+    if (wordPrefixes.contains(cand.substring(0, dash).toLowerCase())) {
+      continue;
+    }
+    final int digits =
+        cand.substring(dash + 1).replaceAll(RegExp(r'[^0-9]'), '').length;
+    if (digits < 2) continue;
+    return cand;
+  }
+  // Compact slug code (sone620, start255): no hyphen anywhere in
+  // title/href left code empty and the card fell back to the site
+  // name as its code row. Word+number title fragments excluded.
+  const Set<String> compactWords = <String>{
+    'video', 'watch', 'movie', 'movies', 'jav', 'porn', 'full',
+    'part', 'episode', 'season', 'chapter', 'scene', 'room',
+    'model', 'girl', 'girls', 'love', 'sex', 'xxx', 'hd',
+  };
+  for (final RegExpMatch m
+      in RegExp(r'\b([A-Za-z]{2,10})(\d{3,7})\b').allMatches(text)) {
+    if (compactWords.contains((m.group(1) ?? '').toLowerCase())) {
+      continue;
+    }
+    final String cand = normalizeCode(m.group(0) ?? '');
+    if (cand.isNotEmpty) return cand;
+  }
+  return '';
 }
 
 /// Words that are tags/genres/scenes, never part of a derived
@@ -1375,8 +1463,18 @@ Future<AdultFetchResult> adultGet(String url,
   // Verify browser useless — its clearance cookie was never read.
   // A native HTTP answer is authoritative; transport failure or a
   // 5xx falls through to the Dart client below.
+  // One shared deadline: native first, Dart fallback only with
+  // whatever budget remains. Sequential full budgets (22 s native
+  // + 12 s Dart) blew every search/race cap and the abandoned
+  // fetches kept saturating the line behind the playing video.
+  final Stopwatch budget = Stopwatch()..start();
   final Map<dynamic, dynamic>? native = await nativeHttpText(url,
-      referer: referer, headers: headers, timeoutSec: timeoutSec);
+      referer: referer, headers: headers, timeoutSec: timeoutSec)
+      .timeout(Duration(seconds: timeoutSec),
+          onTimeout: () => null);
+  if (budget.elapsed.inSeconds >= timeoutSec) {
+    return AdultFetchResult(0, '', url);
+  }
   if (native != null) {
     final int status = (native['status'] as num).toInt();
     final String body = '${native['body'] ?? ''}';
@@ -1387,8 +1485,10 @@ Future<AdultFetchResult> adultGet(String url,
   // No badCertificateCallback: accepting every cert let any network
   // MITM read/alter adult browsing; a bad-cert site now fails closed
   // and surfaces Verify instead.
+  final int leftSec =
+      (timeoutSec - budget.elapsed.inSeconds).clamp(2, timeoutSec);
   final HttpClient client = HttpClient()
-    ..connectionTimeout = Duration(seconds: timeoutSec)
+    ..connectionTimeout = Duration(seconds: leftSec)
     ..userAgent = _ua;
   try {
     // Manual redirects (max 5): dart:io's automatic following copies
@@ -1512,13 +1612,56 @@ Future<(int, String)> _postJson(String url, Object payload,
   }
 }
 
-String _unescape(String s) => s
-    .replaceAll(r'\/', '/')
-    .replaceAll('&amp;', '&')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&#39;', "'")
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>');
+const Map<String, String> _namedEntities = <String, String>{
+  'amp': '&', 'lt': '<', 'gt': '>', 'quot': '"', 'apos': "'",
+  'nbsp': ' ', 'tab': ' ', 'newline': ' ', 'ndash': '\u2013',
+  'mdash': '\u2014', 'hellip': '\u2026', 'rsquo': '\u2019',
+  'lsquo': '\u2018', 'rdquo': '\u201d', 'ldquo': '\u201c',
+  'sbquo': '\u201a', 'bdquo': '\u201e', 'copy': '\u00a9',
+  'reg': '\u00ae', 'trade': '\u2122', 'deg': '\u00b0',
+  'middot': '\u00b7', 'bull': '\u2022', 'laquo': '\u00ab',
+  'raquo': '\u00bb', 'eacute': '\u00e9', 'egrave': '\u00e8',
+  'agrave': '\u00e0', 'ccedil': '\u00e7', 'ouml': '\u00f6',
+  'uuml': '\u00fc', 'auml': '\u00e4', 'szlig': '\u00df',
+  'ntilde': '\u00f1', 'iexcl': '\u00a1', 'iquest': '\u00bf',
+  'cent': '\u00a2', 'pound': '\u00a3', 'yen': '\u00a5',
+  'euro': '\u20ac',
+};
+
+/// Decode HTML entities and JSON unicode escapes in listing text.
+/// The old fixed list missed &#039; (zero-padded, rendered raw on
+/// cards: "She&#039;s") and every \uXXXX but two ("\u2013" shown
+/// literally). Two passes for double-encoded payloads
+/// (&amp;#039;, \\u2013); unknown named entities stay verbatim.
+String _unescape(String s) {
+  if (!s.contains('&') && !s.contains(r'\')) return s;
+  String charOf(int cp) =>
+      (cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+          ? ' '
+          : String.fromCharCode(cp);
+  String out = s;
+  for (int pass = 0; pass < 2; pass++) {
+    final String before = out;
+    out = out
+        .replaceAllMapped(RegExp(r'\\+u([0-9a-fA-F]{4})'),
+            (Match m) => charOf(int.parse(m.group(1)!, radix: 16)))
+        .replaceAllMapped(RegExp(r'&#(\d{1,7});'),
+            (Match m) => charOf(int.parse(m.group(1)!)))
+        .replaceAllMapped(RegExp(r'&#[xX]([0-9a-fA-F]{1,6});'),
+            (Match m) => charOf(int.parse(m.group(1)!, radix: 16)))
+        .replaceAllMapped(
+            RegExp(r'&([a-zA-Z][a-zA-Z0-9]{1,10});'),
+            (Match m) =>
+                _namedEntities[m.group(1)!.toLowerCase()] ??
+                m.group(0)!)
+        .replaceAll(r'\/', '/')
+        .replaceAll(r'\n', ' ')
+        .replaceAll(r'\r', ' ')
+        .replaceAll(r'\t', ' ');
+    if (out == before) break;
+  }
+  return out;
+}
 
 String _stripTags(String s) =>
     _unescape(s.replaceAll(RegExp(r'<[^>]*>'), ' '))
@@ -1634,18 +1777,31 @@ const Set<String> _junkTitles = <String>{
 /// view-count / quality badge. Cards must never show a URL subtitle.
 final Map<String, String> _cleanTitleCache = <String, String>{};
 
-String cleanListingTitle(String raw, {String siteName = ''}) {
-  // Card builds call this per frame; memoise by raw+site.
-  final String key = '$siteName\u0000$raw';
+String cleanListingTitle(String raw,
+    {String siteName = '', String code = ''}) {
+  // Card builds call this per frame; memoise by raw+site+code.
+  final String key = '$siteName\u0000$code\u0000$raw';
   final String? hit = _cleanTitleCache[key];
   if (hit != null) return hit;
-  final String out = _cleanListingTitle(raw, siteName: siteName);
+  final String out =
+      _cleanListingTitle(raw, siteName: siteName, code: code);
   if (_cleanTitleCache.length > 4000) _cleanTitleCache.clear();
   _cleanTitleCache[key] = out;
   return out;
 }
 
-String _cleanListingTitle(String raw, {String siteName = ''}) {
+/// Strip the listing meta that tube anchors glue onto the title
+/// text. Phone evidence (JAV hub subtitles): "0 0% YMLW-039 ..."
+/// (views + rating), "1 week ago mosaic Mosaic SVBGR-005
+/// She&#039;s ..." (date-ago + tag twice + entity), a literal
+/// "\u2013", and the code repeated under its own code row.
+/// [code] is the card's known code: that exact prefix (hyphen,
+/// space, underscore or compact form) is a duplicate, never title.
+/// Without [code] (parsers) a code-only title returns the code so
+/// the card/source is not lost; with [code] it returns '' and the
+/// code row stands alone.
+String _cleanListingTitle(String raw,
+    {String siteName = '', String code = ''}) {
   String t = _stripTags(raw);
   if (t.isEmpty) return '';
   final String low = t.toLowerCase();
@@ -1656,31 +1812,158 @@ String _cleanListingTitle(String raw, {String siteName = ''}) {
     return '';
   }
   if (low.contains('toggle')) return '';
-  // Strip leading/trailing duration, views and quality badges that
-  // tube anchors glue onto the title text.
-  t = t
-      .replaceAll(
-          RegExp(r'^\s*(?:\d{1,2}:)?[0-5]?\d:[0-5]\d\s*[-|·]?\s*'), '')
-      .replaceAll(
-          RegExp(r'\s*[-|·]?\s*(?:\d{1,2}:)?[0-5]?\d:[0-5]\d\s*$'), '')
-      .replaceAll(
-          RegExp(r'\s*[-|·]?\s*[\d.,]+\s*[km]?\s*(?:views?|likes?)\s*$',
-              caseSensitive: false),
-          '')
-      .replaceAll(
-          RegExp(r'^\s*(?:hd|4k|1080p|720p)\s*[-|·]?\s*',
-              caseSensitive: false),
-          '')
-      .replaceAll(RegExp(r'\s+'), ' ')
-      .trim()
-      .replaceAll(RegExp(r'^[-|·:]+|[-|·:]+$'), '')
-      .trim();
+  final String wantCode = normalizeCode(code);
+  String codeOnly = '';
+  const String sep = r'\s*[-|·:–—]?\s*';
+  // Prefix junk stacks ("1 week ago mosaic Mosaic CODE ..."), so
+  // strip one layer at a time until nothing changes.
+  for (int i = 0; i < 8 && t.isNotEmpty; i++) {
+    final String before = t;
+    t = t.trim().replaceAll(RegExp(r'^[-|·:–—_]+'), '').trim();
+    // Site name glued on ("JavSeen - Title"): never title, and
+    // never the code row either (adult.dart code fallback).
+    if (siteName.isNotEmpty &&
+        t.toLowerCase().startsWith(siteName.toLowerCase())) {
+      final String rest = t.substring(siteName.length);
+      if (rest.trim().isEmpty) return '';
+      if (RegExp(r'^\s*[-|·:–—]').hasMatch(rest)) {
+        t = rest.replaceFirst(RegExp(r'^\s*[-|·:–—]\s*'), '');
+      }
+    }
+    // Bracketed tag/code/year only: "[English Sub]", "[SONE-620]",
+    // "[2024]". A bracketed real phrase stays.
+    t = t.replaceFirst(
+        RegExp(
+            r'^\[(?:[^\]]*(?:mosaic|uncensored|censored|decensored|leaked|english|eng[-\s]?sub|subbed|hd|4k|1080p|720p|480p|vr|premium|vip)[^\]]*'
+            r'|[A-Za-z][A-Za-z0-9]{0,14}-\d[^\]]*|\d{4})\]' +
+                sep,
+            caseSensitive: false),
+        '');
+    t = t.replaceFirst(
+        RegExp(
+            r'^\((?:[^)]*(?:mosaic|uncensored|censored|decensored|leaked|english|sub|hd|4k|1080p|720p)[^)]*)\)' +
+                sep,
+            caseSensitive: false),
+        '');
+    // Date-ago meta: "1 week ago", "Added 3 days ago".
+    t = t.replaceFirst(
+        RegExp(
+            r'^(?:added|uploaded|posted)?\s*(?:\d+|a|an)\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago\b' +
+                sep,
+            caseSensitive: false),
+        '');
+    // Views / rating meta: "1.2K views", "0 0%", "98%".
+    t = t.replaceFirst(
+        RegExp(r'^[\d.,]+\s*[km]?\s+(?:views?|likes?|watching)\b' + sep,
+            caseSensitive: false),
+        '');
+    t = t.replaceFirst(RegExp(r'^\d[\d.,]*\s+(?=\d+(?:\.\d+)?\s*%)'), '');
+    t = t.replaceFirst(RegExp(r'^\d+(?:\.\d+)?\s*%' + sep), '');
+    // Bare view count glued before the code: "0 YMLW-039 ...".
+    // (A bare number before words stays: "3 Sisters" is a title.)
+    t = t.replaceFirst(
+        RegExp(r'^[\d.,]+\s*[km]?\s+(?=[A-Za-z]{2,}[0-9]*-\d)'), '');
+    // Leading duration badge.
+    t = t.replaceFirst(
+        RegExp(r'^(?:\d{1,2}:)?[0-5]?\d:[0-5]\d\b' + sep), '');
+    // Tag words, any case, repeated: mosaic / English Sub / HD.
+    t = t.replaceFirst(
+        RegExp(
+            r'^(?:no[-\s]?mosaic|mosaic|uncensored|censored|decensored|leaked|english[-\s]?sub(?:title)?s?|eng[-\s]?sub|subbed|full[-\s]?hd|hd|4k|1080p|720p|480p)\b' +
+                sep,
+            caseSensitive: false),
+        '');
+    // The card's own code in any separator/compact form.
+    if (wantCode.isNotEmpty) {
+      // The code's own separators are the optional part:
+      // SONE-620 / sone 620 / SONE620 / SONE_620 are one code.
+      final String pat = wantCode
+          .split('')
+          .map((String c) => c == '-'
+              ? r'[-_ ]*'
+              : c == '_'
+                  ? r'[-_ ]?'
+                  : RegExp.escape(c))
+          .join();
+      final RegExpMatch? wm = RegExp(
+              '^' + pat + r'(?:\s*[-|·:–—]\s*|\s+|$)',
+              caseSensitive: false)
+          .firstMatch(t);
+      if (wm != null) {
+        final String rest = t.substring(wm.end).trim();
+        if (rest.isEmpty) codeOnly = wantCode;
+        t = rest;
+      }
+    }
+    // Any other leading code duplicating the code row. Suffix is
+    // constrained so "ABC-123-Title" keeps Title, and a short
+    // remainder ("ABC-123 Hi") keeps the whole string unless it
+    // was the known code handled above.
+    final RegExpMatch? cm = RegExp(
+            r'^((?:[A-Za-z][A-Za-z0-9]{0,14}|[0-9]{1,4}[A-Za-z][A-Za-z0-9]{0,10})-\d{1,7}[A-Za-z]?(?:_\d{2,3})?(?:-[A-Za-z]{1,3})?|\d{6}-\d{2,3})'
+            // A real separator/space/end must follow, or
+            // "ABC-123-Real" loses "-Rea" to the suffix group.
+            r'(?:\s*[-|·:–—]\s*|\s+|$)')
+        .firstMatch(t);
+    if (cm != null) {
+      final String found = normalizeCode(cm.group(1) ?? '');
+      final String rest = t.substring(cm.end).trim();
+      if (found.isNotEmpty && (rest.isEmpty || rest.length >= 4)) {
+        if (rest.isEmpty) codeOnly = found;
+        t = rest;
+      }
+    }
+    if (t == before) break;
+  }
+  t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
+  // Trailing meta glued the same way: duration, views, rating,
+  // date-ago, bracketed tag, site name.
+  for (int i = 0; i < 4 && t.isNotEmpty; i++) {
+    final String before = t;
+    t = t
+        .replaceAll(
+            RegExp(r'\s*[-|·:–—]?\s*(?:\d{1,2}:)?[0-5]?\d:[0-5]\d\s*$'),
+            '')
+        .replaceAll(
+            RegExp(r'\s*[-|·:–—]?\s*[\d.,]+\s*[km]?\s*(?:views?|likes?)\s*$',
+                caseSensitive: false),
+            '')
+        .replaceAll(RegExp(r'\s*[-|·:–—]?\s*\d+(?:\.\d+)?\s*%\s*$'), '')
+        .replaceAll(
+            RegExp(
+                r'\s*[-|·:–—]?\s*(?:\d+|a|an)\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago\s*$',
+                caseSensitive: false),
+            '')
+        .replaceAll(
+            RegExp(
+                r'\s*\[(?:[^\]]*(?:mosaic|uncensored|censored|decensored|leaked|english|eng[-\s]?sub|subbed|hd|4k|1080p|720p|480p)[^\]]*)\]\s*$',
+                caseSensitive: false),
+            '')
+        .trim()
+        .replaceAll(RegExp(r'^[-|·:–—]+|[-|·:–—]+$'), '')
+        .trim();
+    if (siteName.isNotEmpty &&
+        t.toLowerCase().endsWith(siteName.toLowerCase()) &&
+        t.length > siteName.length) {
+      final String head = t.substring(0, t.length - siteName.length);
+      if (RegExp(r'[-|·:–—]\s*$').hasMatch(head)) {
+        t = head.replaceAll(RegExp(r'\s*[-|·:–—]\s*$'), '').trim();
+      }
+    }
+    if (t == before) break;
+  }
   final String l2 = t.toLowerCase();
-  if (t.length < 4) return '';
+  if (t.isEmpty) return wantCode.isEmpty ? codeOnly : '';
   if (_junkTitles.contains(l2)) return '';
   if (siteName.isNotEmpty && l2 == siteName.toLowerCase()) return '';
+  if (wantCode.isNotEmpty && normalizeCode(t) == wantCode) return '';
   // Only badges/numbers left after cleaning is not a title.
-  if (!RegExp(r'[\p{L}]', unicode: true).hasMatch(t)) return '';
+  if (!RegExp(r'[\p{L}]', unicode: true).hasMatch(t)) {
+    return wantCode.isEmpty ? codeOnly : '';
+  }
+  // A short real remainder after the known code ("SONE-620 Hi")
+  // is still the title; without a known code, <4 chars is junk.
+  if (t.length < 4 && wantCode.isEmpty) return codeOnly;
   return t;
 }
 
@@ -1788,7 +2071,31 @@ String _posterFromHtml(String inner, String pageUrl) {
 }
 
 /// Best real title among anchor text / img alt / title attribute.
+/// A heading / title-class element inside the anchor IS the title;
+/// the whole anchor text glues views/date/tag meta onto it
+/// ("0 0% CODE ...", "1 week ago mosaic ..."), so structured
+/// text wins over the longer glued string. Code-only structured
+/// text does not win: the real title may sit elsewhere.
 String _titleFromHtml(String inner, String anchorTag, String siteName) {
+  final RegExp codeOnlyRe =
+      RegExp(r'^[A-Z0-9]+-\d[0-9A-Z_-]*$');
+  for (final RegExp re in <RegExp>[
+    RegExp(
+        r'''<([a-z][a-z0-9]*)\b[^>]*(?:class|id)=["'][^"']*(?:title|video-name|movie-name)[^"']*["'][^>]*>(.*?)</\1>''',
+        caseSensitive: false,
+        dotAll: true),
+    RegExp(r'<h[2-4]\b[^>]*>(.*?)</h[2-4]>',
+        caseSensitive: false, dotAll: true),
+  ]) {
+    for (final RegExpMatch m in re.allMatches(inner)) {
+      final String clean = cleanListingTitle(
+          m.group(m.groupCount) ?? '',
+          siteName: siteName);
+      if (clean.length >= 8 && !codeOnlyRe.hasMatch(clean)) {
+        return clean;
+      }
+    }
+  }
   String best = cleanListingTitle(inner, siteName: siteName);
   if (best.length >= 12) return best;
   final List<String> cands = <String>[];
@@ -1926,13 +2233,18 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
     if (old == null) {
       order.add(href);
       byHref[href] = JavItem(
-        code: codeInText('$title $href'),
+        // Raw inner, not cleaned title: cleaning strips the code
+        // prefix, and the mosaic tag is this source's U evidence.
+        code: codeInText('$inner $href'),
         site: site.id,
         title: title,
         poster: poster,
         url: href,
         siteName: site.name,
-        sources: <JavSource>[JavSource(site.id, href, 0)],
+        sources: <JavSource>[
+          JavSource(site.id, href, 0,
+              proven: hasUncensoredMarker('$inner $href'))
+        ],
         durationSec: duration,
         views: views,
       );
@@ -1940,13 +2252,20 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
       final String mergedTitle =
           title.length > old.title.length ? title : old.title;
       byHref[href] = JavItem(
-        code: codeInText('$mergedTitle $href'),
+        code: old.code.isNotEmpty
+            ? old.code
+            : codeInText('$inner $href'),
         site: site.id,
         title: mergedTitle,
         poster: old.poster.isNotEmpty ? old.poster : poster,
         url: href,
         siteName: site.name,
-        sources: old.sources,
+        sources: <JavSource>[
+          JavSource(site.id, href, 0,
+              proven: (old.sources.isNotEmpty &&
+                      old.sources.first.uncensored) ||
+                  hasUncensoredMarker('$inner $href'))
+        ],
         durationSec: duration > old.durationSec ? duration : old.durationSec,
         views: views > old.views ? views : old.views,
       );
@@ -1962,8 +2281,15 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
       final String want = exactCode.replaceAll('-MR', '');
       final String flatWant = want.replaceAll(RegExp(r'[^A-Z0-9]'), '');
       final String upper = '$title $href'.toUpperCase();
-      final RegExp codeRe =
-          RegExp('${flatWant.split('').join(r'[-_ ]?')}(?![0-9])');
+      // Leading-zero pad variants are the same code (SSIS-001 on
+      // one site, ssis00001 / SSIS-0001 on another): allow extra
+      // zeros before the number, never a longer number after it.
+      final RegExpMatch? pad =
+          RegExp(r'^([A-Z]+)(0*)([0-9]+)$').firstMatch(flatWant);
+      final RegExp codeRe = pad == null
+          ? RegExp('${flatWant.split('').join(r'[-_ ]?')}(?![0-9])')
+          : RegExp('${pad.group(1)!.split('').join(r'[-_ ]?')}'
+              '[-_ ]?0*${pad.group(3)}(?![0-9])');
       bool flatHit = false;
       for (final RegExpMatch mm in codeRe.allMatches(upper)) {
         if (mm.start == 0 ||
@@ -1977,6 +2303,29 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
       if (!exactHit) continue;
       if (title.isEmpty) title = want;
     } else {
+      // Western tubes (xHamster/PissVids/AnalVids/Trexporn) put the
+      // title in a sibling block: the thumb anchor carries only
+      // duration/views, so title+poster in one anchor gave 0 cards
+      // while the page was full. The slug IS the title there; use
+      // it (id/viewkey segments dropped), never a URL subtitle.
+      if (title.isEmpty && it.poster.isNotEmpty && site.tag == 'adult') {
+        final List<String> segs = Uri.parse(href)
+            .pathSegments
+            .where((String e) => e.isNotEmpty)
+            .toList();
+        String slug = segs.isEmpty ? '' : segs.last;
+        if (RegExp(r'^\d+$').hasMatch(slug) && segs.length > 1) {
+          slug = segs[segs.length - 2];
+        }
+        slug = slug
+            .replaceAll(RegExp(r'\.html$'), '')
+            .replaceAll(RegExp(r'[-_]xh[0-9A-Za-z]{4,}$'), '')
+            .replaceAll(RegExp(r'^video[-.]'), '');
+        final String slugTitle = cleanListingTitle(
+            slug.replaceAll(RegExp(r'[-_]+'), ' '),
+            siteName: site.name);
+        if (slugTitle.length >= 8) title = slugTitle;
+      }
       // No fake cards: real title + real poster, or no card.
       if (title.isEmpty || it.poster.isEmpty) continue;
     }
@@ -1990,7 +2339,9 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
       // Live listing: no proof tier; U from title/source markers.
       sources: <JavSource>[
         JavSource(site.id, href, 0,
-            proven: hasUncensoredMarker('${it.code} $title $href'))
+            proven: (it.sources.isNotEmpty &&
+                    it.sources.first.uncensored) ||
+                hasUncensoredMarker('${it.code} $title $href'))
       ],
       durationSec: it.durationSec,
       views: it.views,
@@ -2114,7 +2465,11 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
     final List<JavItem> api = await _epornerApiSearch(query, page);
     if (api.isNotEmpty) return LiveSiteResult(site, api, false, false);
   }
-  AdultFetchResult r = await adultGet(site.searchUrl(query, page: page));
+  // 6 s per domain: main + two mirrors (MissAV ws/ai/live) must
+  // fit inside liveSearchSite's 18 s cap — at 12 s each the cap
+  // fired before the first backup was even tried.
+  AdultFetchResult r =
+      await adultGet(site.searchUrl(query, page: page), timeoutSec: 6);
   // A search that redirected to the site/language home did not
   // search: its homepage cards are not results for this query.
   bool landedHome(String url) {
@@ -2140,7 +2495,7 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
     for (final List<String> b in site.backups) {
       if (b.length < 2) continue;
       final String url = b[0] + fillPath(b[1], query);
-      final AdultFetchResult br = await adultGet(url);
+      final AdultFetchResult br = await adultGet(url, timeoutSec: 6);
       if (br.blocked) blocked = true;
       if (br.ok && !br.blocked) reachable = true;
       if (!br.ok) continue;
@@ -2197,8 +2552,12 @@ Future<List<LiveSiteResult>> liveBrowseJav(
       .toList();
   final List<Future<LiveSiteResult>> jobs = sites.map((AdultSite s) async {
     bool verify = false;
+    // Hard cap per site like live search: one hung site held
+    // _browseRunning (and hub refresh) hostage for minutes.
     final List<JavItem> items = await genericAdultList(s, '',
-        page: page, onVerify: (AdultSite _) => verify = true);
+            page: page, onVerify: (AdultSite _) => verify = true)
+        .timeout(const Duration(seconds: 20),
+            onTimeout: () => <JavItem>[]);
     final LiveSiteResult r = LiveSiteResult(s, items, verify, false);
     if (onSite != null) onSite(r);
     return r;
@@ -2324,7 +2683,17 @@ Future<List<JavItem>> studioSearch(String studio,
   }
 
   final List<JavItem> matched = filtered.where(matches).toList();
-  return matched.isNotEmpty ? matched : filtered;
+  if (matched.isEmpty) return filtered;
+  // Matched studio rows first; the rest stay behind them (xMovies
+  // catalogue rows carry the studio in a field the card title/url
+  // may not repeat, so dropping the tail lost real studio videos,
+  // while returning it unsorted put wrong-studio rows first).
+  final Set<String> matchedUrls = matched.map((JavItem e) => e.url).toSet();
+  return <JavItem>[
+    ...matched,
+    for (final JavItem it in filtered)
+      if (!matchedUrls.contains(it.url)) it,
+  ];
 }
 
 /// Adult Web Series search: ZMaal / Aagmaal / IsitMaal actually
@@ -2334,19 +2703,56 @@ Future<List<JavItem>> studioSearch(String studio,
 Future<List<JavItem>> webSeriesSearch(String query,
     {Set<String>? enabled,
     int page = 1,
-    void Function(AdultSite)? onVerify}) async {
+    void Function(AdultSite)? onVerify,
+    void Function(List<JavItem>)? onItems}) async {
   final List<AdultSite> sites = webSeriesSites
       .where((AdultSite s) => enabled == null || enabled.contains(s.id))
       .toList();
   final List<List<JavItem>> all = await Future.wait(
       sites.map((AdultSite s) async {
+    List<JavItem> items;
     if (query.trim().isEmpty) {
-      return genericAdultList(s, '',
+      items = await genericAdultList(s, '',
           page: page, onVerify: page <= 1 ? onVerify : null);
+    } else {
+      final LiveSiteResult r = await liveSearchSite(s, query, page: page);
+      items = r.items;
+      // IsitMaal search answers 404 for every query and ZMaal search
+      // can answer an empty template: a silent 0 from one of the 3
+      // sites is not "not found". Scan its daily-new browse pages
+      // and keep only title matches, so the site still contributes
+      // real, current cards for this query.
+      if (items.isEmpty && page <= 1) {
+        final List<String> tokens = query
+            .toLowerCase()
+            .split(RegExp(r'[^a-z0-9]+'))
+            .where((String w) => w.length >= 3)
+            .toList();
+        if (tokens.isNotEmpty) {
+          final List<List<JavItem>> browse = await Future.wait(
+              <Future<List<JavItem>>>[
+            genericAdultList(s, '', page: 1),
+            genericAdultList(s, '', page: 2),
+          ]);
+          final Set<String> seenB = <String>{};
+          items = <JavItem>[
+            for (final List<JavItem> l in browse)
+              for (final JavItem it in l)
+                if (seenB.add(it.url) &&
+                    tokens.every(
+                        '${it.title} ${it.url}'.toLowerCase().contains))
+                  it,
+          ];
+        }
+      }
+      if (items.isEmpty && page <= 1 && onVerify != null) {
+        // Blocked OR broken-search OR empty: surface Verify, never
+        // silently drop one of only 3 web-series sites.
+        onVerify(s);
+      }
     }
-    final LiveSiteResult r = await liveSearchSite(s, query, page: page);
-    if (r.verify && onVerify != null && page <= 1) onVerify(s);
-    return r.items;
+    if (onItems != null && items.isNotEmpty) onItems(items);
+    return items;
   }));
   final Set<String> seen = <String>{};
   return <JavItem>[
@@ -2604,6 +3010,11 @@ List<JavItem> parseHentaiListing(String html, AdultSite site, String pageUrl,
 /// Exclusive / Wetreel / Reddit / hentai browse-or-search list.
 Future<List<JavItem>> genericAdultList(AdultSite site, String query,
     {void Function(AdultSite)? onVerify, int page = 1}) async {
+  // Eporner browse: home HTML is category tiles, the official API
+  // order=latest is the daily-new list (same route as its search).
+  if (site.id == 'eporner' && query.trim().isEmpty) {
+    return _epornerApiSearch('all', page);
+  }
   // Page 2+ only with an old pg/jls pattern for that mode.
   if (page > 1 &&
       (query.trim().isEmpty
@@ -2618,7 +3029,7 @@ Future<List<JavItem>> genericAdultList(AdultSite site, String query,
   final String waitFor = site.id == 'hanime' ? '/videos/hentai/' : '/watch/';
   AdultFetchResult r = (hentai && _needsBrowser.contains(site.id))
       ? AdultFetchResult(0, '', url)
-      : await adultGet(url);
+      : await adultGet(url, timeoutSec: 8);
   List<JavItem> items =
       r.ok ? parseListing(r.body, site, r.url, limit: 80) : <JavItem>[];
   // Hanime / HentaiHaven: their own list shape when the generic
@@ -2634,17 +3045,29 @@ Future<List<JavItem>> genericAdultList(AdultSite site, String query,
   // Plain request gave nothing (Cloudflare check / JS-built list):
   // open the page in a hidden browser and read the rendered HTML
   // (old hiddenPageText fallback).
-  if (hentai && items.isEmpty) {
+  // Western JS-built lists (XNXX home: 0 static cards; xHamster
+  // sometimes serves a 35 KB shell) render in the hidden browser
+  // exactly like hentai; a truly blocked site renders nothing and
+  // still surfaces Verify below, never a fake card.
+  final bool western = site.tag == 'adult' &&
+      (query.trim().isEmpty || site.id == 'xnxx' || site.id == 'xhamster');
+  if ((hentai || western) && items.isEmpty) {
     final String? hp = await nativeHiddenPage(url,
-        waitFor: waitFor, timeoutSec: 20);
+        waitFor: hentai ? waitFor : 'video', timeoutSec: 20);
     if (hp != null) {
-      items = parseHentaiListing(hp, site, url);
-      if (items.isEmpty) items = parseListing(hp, site, url, limit: 80);
+      items = hentai
+          ? parseHentaiListing(hp, site, url)
+          : parseListing(hp, site, url, limit: 80);
+      if (items.isEmpty) {
+        items = hentai
+            ? parseListing(hp, site, url, limit: 80)
+            : parseHentaiListing(hp, site, url);
+      }
       diag += ' · browser: ${hp.length} bytes, ${items.length} cards';
       if (items.isNotEmpty) {
         reachable = true;
         blocked = false;
-        _needsBrowser.add(site.id);
+        if (hentai) _needsBrowser.add(site.id);
       }
     } else {
       diag += ' · browser: no page';
@@ -2657,7 +3080,7 @@ Future<List<JavItem>> genericAdultList(AdultSite site, String query,
       final String bu = query.trim().isEmpty
           ? b[0] + site.browsePath
           : b[0] + fillPath(b[1], query);
-      r = await adultGet(bu);
+      r = await adultGet(bu, timeoutSec: 8);
       if (r.blocked) blocked = true;
       if (r.ok && !r.blocked) reachable = true;
       if (!r.ok) continue;
@@ -2665,11 +3088,14 @@ Future<List<JavItem>> genericAdultList(AdultSite site, String query,
       if (items.isNotEmpty) break;
     }
   }
+  // Empty is never silent: blocked, 404 (IsitMaal search), a JS
+  // shell with 0 cards (Hanime) and a timeout all surface Verify
+  // so the user can open the site and recheck, instead of the
+  // site quietly vanishing from the section.
   if (items.isEmpty &&
-      !reachable &&
-      blocked &&
       onVerify != null &&
-      page <= 1) {
+      page <= 1 &&
+      (site.tag != 'jav' || (!reachable && blocked))) {
     onVerify(site);
   }
   return items;
@@ -2767,7 +3193,13 @@ final RegExp _junkStreamUrlRe = RegExp(
     r'preview|trailer|teaser|sample|promo|thumb|poster|banner|'
     r'freepv|/pv/|_pv[._]|_sm_w|_dmb|dmm\.co\.jp|cast\.fullporn|favicon|'
     r'/ads?/|adserver|doubleclick|googlesyndication|exoclick|popads|'
-    r'_fb\.mp4|/original_\d+\.mp4|video-preview|cdn77-image',
+    r'_fb\.mp4|/original_\d+\.mp4|video-preview|cdn77-image|'
+    // Noodle meta contentUrl /videofile/ 404s and /tr_240p.mp4 rows
+    // are RELATED videos; Trexporn c./vp/ rows are related previews
+    // (main file is the <source data-src> cloudinary row); Eporner
+    // gvideo unsigned mp4 403s (signed ladder via /xhr/video/).
+    r'videofile/|/tr_\d+p\.mp4|c\.trexporn\.net/vp/|'
+    r'gvideo\.eporner\.com',
     caseSensitive: false);
 
 /// Old junk list OR the central ad filter (bridge.dart): ad-network
@@ -2829,6 +3261,205 @@ Future<String> _resolveKvsGetFile(String url, String pageUrl) async {
   return url;
 }
 
+
+/// Western title-page server parsers (live-verified 2026-12-24).
+/// The generic scrape seated preview/related/ad rows and missed
+/// every JS/XHR player: XVideos/XNXX html5player HLS+High (Low is
+/// 240p, dropped), Pornhub embed mediaDefinitions (detail page
+/// 403s in VM, public embed answers; its mp4 entry is a JSON
+/// ladder endpoint), Eporner /xhr/video/ signed ladder (page
+/// vid+hash, hash re-encoded base36 chunks like its player JS;
+/// unsigned gvideo mp4 403s), Noodlemagazine JW "sources" ladder
+/// (meta videofile 404s, tr_ rows are related), Sxyprn vidsnfo
+/// decode (its own main2.js getvsrc transform). Rows are
+/// highest-first, at most 3 (highest + fallbacks) so probing
+/// stays inside the 1-2 s click-to-play budget. Empty = caller
+/// falls through to generic scrape / hidden render / Verify.
+Future<List<AdultServer>> _westernServers(
+    JavSource source, String html, String pageUrl) async {
+  final List<AdultServer> rows = <AdultServer>[];
+  void add(String url, int quality, int rank) {
+    final String u = _unescape(url.trim());
+    if (!u.startsWith('http') || _isJunkStreamUrl(u)) return;
+    if (rows.any((AdultServer r) => r.streamUrl == u)) return;
+    rows.add(AdultServer(
+        site: source.site,
+        pageUrl: source.url,
+        name: _qualityLabel(source.name, quality),
+        streamUrl: u,
+        quality: quality,
+        uncensored: source.uncensored,
+        rank: rank,
+        referer: pageUrl));
+  }
+
+  // Ladder rows: highest first, keep 3, rank 5 (named server).
+  void ladder(List<(int, String)> rungs) {
+    rungs.sort(((int, String) a, (int, String) b) => b.$1.compareTo(a.$1));
+    for (final (int, String) r in rungs.take(3)) {
+      add(r.$2, r.$1, 5);
+    }
+  }
+
+  switch (source.site) {
+    case 'xvideos':
+    case 'xnxx':
+      String? grab(String fn) => RegExp(
+              "html5player\\.$fn\\('([^']+)'\\)")
+          .firstMatch(html)
+          ?.group(1);
+      final String? hls = grab('setVideoHLS');
+      final String? high = grab('setVideoUrlHigh');
+      // HLS is adaptive up to the real max; High mp4 is the fast
+      // progressive fallback. Low (240p) never seats.
+      if (hls != null) add(hls, 0, 4);
+      if (high != null) add(high, _qualityOf(high), 5);
+      break;
+    case 'pornhub':
+      String body = html;
+      if (!body.contains('mediaDefinitions')) {
+        final String? key = RegExp(r'viewkey=([0-9a-fA-F]+)')
+            .firstMatch(source.url)
+            ?.group(1);
+        if (key != null) {
+          final AdultFetchResult emb = await adultGet(
+              'https://www.pornhub.com/embed/$key',
+              timeoutSec: 12,
+              referer: 'https://www.pornhub.com/');
+          if (emb.ok) body = emb.body;
+        }
+      }
+      final List<(int, String)> mp4 = <(int, String)>[];
+      for (final RegExpMatch m in RegExp(
+              r'"height":(\d+)[^}]*?"format":"(\w+)","videoUrl":"([^"]+)"')
+          .allMatches(body)) {
+        final int hgt = int.tryParse(m.group(1) ?? '0') ?? 0;
+        final String u = _unescape(m.group(3) ?? '');
+        if (m.group(2) == 'hls') {
+          // HLS primary: mp4 ladder endpoint is one-shot signed
+          // and its file can 474; HLS probed 200 live 2026-12-24.
+          add(u, hgt, 4);
+        } else if (u.contains('.mp4')) {
+          mp4.add((hgt, u));
+        } else {
+          // mp4 entry URL returns the JSON quality ladder itself.
+          final AdultFetchResult lad =
+              await adultGet(u, timeoutSec: 10, referer: pageUrl);
+          if (lad.ok) {
+            for (final RegExpMatch lm in RegExp(
+                    r'"height":(\d+)[^}]*?"videoUrl":"([^"]+)"')
+                .allMatches(lad.body)) {
+              mp4.add((
+                int.tryParse(lm.group(1) ?? '0') ?? 0,
+                _unescape(lm.group(2) ?? '')
+              ));
+            }
+          }
+        }
+      }
+      ladder(mp4);
+      break;
+    case 'eporner':
+      final String? vid =
+          RegExp(r"EP\.video\.player\.vid\s*=\s*'([^']+)'")
+              .firstMatch(html)
+              ?.group(1);
+      final String? hash =
+          RegExp(r"EP\.video\.player\.hash\s*=\s*'([0-9a-fA-F]{32})'")
+              .firstMatch(html)
+              ?.group(1);
+      if (vid != null && hash != null) {
+        // Player JS: each 8-hex chunk -> base36, concatenated.
+        final StringBuffer enc = StringBuffer();
+        for (int i = 0; i < 32; i += 8) {
+          enc.write(int.parse(hash.substring(i, i + 8), radix: 16)
+              .toRadixString(36));
+        }
+        final AdultFetchResult xhr = await adultGet(
+            'https://www.eporner.com/xhr/video/$vid?hash=$enc'
+            '&domain=www.eporner.com&pixelRatio=1&playerWidth=640'
+            '&playerHeight=360&fallback=false&embed=true'
+            '&supportedFormats=mp4,hls',
+            timeoutSec: 12,
+            referer: pageUrl);
+        if (xhr.ok) {
+          try {
+            final dynamic data = jsonDecode(xhr.body);
+            final dynamic sources =
+                data is Map ? data['sources'] : null;
+            if (sources is Map) {
+              final List<(int, String)> mp4 = <(int, String)>[];
+              final dynamic mp4Map = sources['mp4'];
+              if (mp4Map is Map) {
+                mp4Map.forEach((dynamic _, dynamic v) {
+                  if (v is Map) {
+                    mp4.add((
+                      _qualityOf('${v['labelShort'] ?? ''}'),
+                      '${v['src'] ?? ''}'
+                    ));
+                  }
+                });
+              }
+              ladder(mp4);
+              final dynamic hlsMap = sources['hls'];
+              if (hlsMap is Map && hlsMap['auto'] is Map) {
+                add('${(hlsMap['auto'] as Map)['src'] ?? ''}', 0, 6);
+              }
+            }
+          } catch (e) {
+            debugPrint('eporner xhr parse failed: $e');
+          }
+        }
+      }
+      break;
+    case 'noodlemagazine':
+      final List<(int, String)> rungs = <(int, String)>[];
+      for (final RegExpMatch m in RegExp(
+              r'"file":"([^"]+)","label":"(\d+)"')
+          .allMatches(html)) {
+        rungs.add((
+          int.tryParse(m.group(2) ?? '0') ?? 0,
+          _unescape(m.group(1) ?? '')
+        ));
+      }
+      ladder(rungs);
+      break;
+    case 'sxyprn':
+      final String? vnfo =
+          RegExp(r"""data-vnfo='(\{[^']+\})'""").firstMatch(html)?.group(1);
+      if (vnfo != null) {
+        try {
+          final dynamic data = jsonDecode(_unescape(vnfo));
+          if (data is Map && data.isNotEmpty) {
+            final List<String> tmp = '${data.values.first}'.split('/');
+            int digitSum(String v) => v
+                .replaceAll(RegExp(r'[^0-9]'), '')
+                .split('')
+                .fold(0, (int a, String c) => a + int.parse(c));
+            if (tmp.length >= 8) {
+              final String boo = base64Encode(utf8.encode(
+                      '${digitSum(tmp[6])}-sxyprn.com-${digitSum(tmp[7])}'))
+                  .replaceAll('+', '-')
+                  .replaceAll('/', '_')
+                  .replaceAll('=', '.');
+              tmp[1] = '${tmp[1]}8/$boo';
+              tmp[5] = '${(int.tryParse(tmp[5]) ?? 0) - digitSum(tmp[6]) - digitSum(tmp[7])}';
+              add('https://sxyprn.com${tmp.join('/')}', 0, 5);
+            }
+          }
+        } catch (e) {
+          debugPrint('sxyprn vidsnfo parse failed: $e');
+        }
+      }
+      break;
+  }
+  rows.sort((AdultServer a, AdultServer b) {
+    if (a.rank != b.rank) return a.rank.compareTo(b.rank);
+    return b.quality.compareTo(a.quality);
+  });
+  return rows.take(4).toList();
+}
+
 Future<List<AdultServer>> _resolveServersPage(
     JavSource source, String pageUrl) async {
   final List<AdultServer> out = <AdultServer>[];
@@ -2844,9 +3475,18 @@ Future<List<AdultServer>> _resolveServersPage(
         uncensored: source.uncensored));
     return out;
   }
+  // 7 s: raceResolve caps each source at 9 s, a 14 s page fetch
+  // was always abandoned mid-flight and its mirror never tried.
   final AdultFetchResult r =
-      await adultGet(pageUrl, timeoutSec: 14, referer: pageUrl);
-  if (!r.ok) return out;
+      await adultGet(pageUrl, timeoutSec: 7, referer: pageUrl);
+  if (!r.ok) {
+    // Pornhub detail 403s while its public embed answers: the
+    // named parser must still get its turn or PH never plays.
+    if (source.site == 'pornhub') {
+      return _westernServers(source, '', pageUrl);
+    }
+    return out;
+  }
   final String html = _unescape(r.body);
   final Set<String> seen = <String>{};
 
@@ -2901,6 +3541,14 @@ Future<List<AdultServer>> _resolveServersPage(
   if (javSites.any((AdultSite s) => s.id == source.site)) {
     _siteServers(source, html, seen, out);
   }
+  // Western named parsers first: their rows are the real ladder;
+  // generic scrape below only fills when they found nothing
+  // (hasReal drops rank-60 generic twins when a named row exists).
+  if (westernSites.any((AdultSite s) => s.id == source.site)) {
+    for (final AdultServer w in await _westernServers(source, html, pageUrl)) {
+      if (seen.add(w.streamUrl)) out.add(w);
+    }
+  }
 
   // KVS get_file rows (FullPorn/HQPorner) before the generic
   // scrape, slash + ?v-acctoken= query preserved (dropping the
@@ -2909,6 +3557,17 @@ Future<List<AdultServer>> _resolveServersPage(
   // resolved to the signed CDN file (see _resolveKvsGetFile).
   final List<AdultServer> kvs = <AdultServer>[];
   final Set<String> kvsSeen = <String>{};
+  // KVS <source label="720p"> is the proven quality; the get_file
+  // hash and resolved CDN name often carry none, so rows used to
+  // collapse to one quality-0 row and highest-first never held.
+  final Map<String, int> kvsLabel = <String, int>{};
+  for (final RegExpMatch m in RegExp(
+          r'''<source[^>]*src=["']([^"']+/get_file/[^"']+)["'][^>]*label=["'](\d{3,4})p?["']''',
+          caseSensitive: false)
+      .allMatches(html)) {
+    kvsLabel[(m.group(1) ?? '').split('?').first] =
+        int.tryParse(m.group(2) ?? '0') ?? 0;
+  }
   for (final RegExpMatch m in RegExp(
           r'''https?://[^\s"'<>\\]+?/get_file/[^\s"'<>\\]+?\.(?:mp4|m3u8)/(?:\?[^\s"'<>\\]*)?''',
           caseSensitive: false)
@@ -2922,11 +3581,10 @@ Future<List<AdultServer>> _resolveServersPage(
         site: source.site,
         pageUrl: source.url,
         // Unknown quality is no label, never 'FullPorn 0p'.
-        name: _qualityOf(u) > 0
-            ? '${source.name} ${_qualityOf(u)}p'
-            : source.name,
+        name: _qualityLabel(
+            source.name, kvsLabel[u.split('?').first] ?? _qualityOf(u)),
         streamUrl: u,
-        quality: _qualityOf(u),
+        quality: kvsLabel[u.split('?').first] ?? _qualityOf(u),
         uncensored: source.uncensored,
         rank: 5));
     if (kvs.length >= 3) break;
@@ -2944,7 +3602,7 @@ Future<List<AdultServer>> _resolveServersPage(
     final List<AdultServer> kvsRows = <AdultServer>[];
     for (final AdultServer s in kvs) {
       if (_isJunkStreamUrl(s.streamUrl)) continue;
-      final int q = _qualityOf(s.streamUrl);
+      final int q = s.quality > 0 ? s.quality : _qualityOf(s.streamUrl);
       if (q > 0 && !kvsQualities.add(q)) continue;
       kvsRows.add(AdultServer(
           site: s.site,
@@ -3016,7 +3674,11 @@ Future<List<AdultServer>> _resolveServersPage(
     out.add(AdultServer(
         site: source.site,
         pageUrl: source.url,
-        name: _serverLabel(u, out.length),
+        // Western rows read "PissVids 1080p", never a CDN host
+        // label (Ip224519/Cdn77-video/Img junk rows).
+        name: westernSites.any((AdultSite w) => w.id == source.site)
+            ? _qualityLabel(source.name, _qualityOf(u))
+            : _serverLabel(u, out.length),
         streamUrl: u,
         quality: _qualityOf(u),
         uncensored: source.uncensored,
@@ -3035,8 +3697,8 @@ Future<List<AdultServer>> _resolveServersPage(
         _isJunkServerHost(u) ||
         RegExp(
                 r'ads|doubleclick|googlesyndication|googletagmanager|'
-                r'google-analytics|facebook|twitter|'
-                r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:\?|$)',
+                r'google-analytics|facebook|twitter|smartpop|'
+                r'\.(?:png|jpe?g|gif|webp|svg|ico|js|css)(?:\?|$)',
                 caseSensitive: false)
             .hasMatch(u)) {
       continue;
@@ -3080,6 +3742,13 @@ Future<List<AdultServer>> _resolveServersPage(
     // the CDN path carries only a code — without it every row was
     // an identical quality-0 label and highest-first never held.
     int q = _qualityOf(u);
+    final String labelAttr =
+        RegExp(r'''label=["'](\d{3,4})p?["']''').firstMatch(tag)?.group(1) ??
+            '';
+    if (q == 0) q = int.tryParse(labelAttr) ?? 0;
+    final bool bestQuality =
+        RegExp(r'''title=["']Best Quality["']''', caseSensitive: false)
+            .hasMatch(tag);
     final String sizeAttr =
         RegExp(r'''size=["'](\d{3,4})["']''').firstMatch(tag)?.group(1) ??
             '';
@@ -3095,7 +3764,9 @@ Future<List<AdultServer>> _resolveServersPage(
         embedUrl: stream ? '' : u,
         quality: q,
         uncensored: source.uncensored,
-        rank: q > 0 ? 5 : 60));
+        // Porntrex <source title='Best Quality'> is the main file:
+        // rank 60 let its own embed row outrank it.
+        rank: q > 0 || bestQuality ? 5 : 60));
   }
   // data-server / server button links (SupJav EVS/VAS/ST..., JavGG hosts)
   final RegExp btn = RegExp(
@@ -3182,9 +3853,20 @@ Future<List<AdultServer>> _resolveServersPage(
   // render the title page the same way and re-parse once. Blocked
   // sites (SupJav/MissAV Cloudflare) render nothing -> Verify row
   // upstream, never a fake server.
-  if (out.isEmpty && javSites.any((AdultSite s) => s.id == source.site)) {
+  // Also when the raw page yielded only generic embed rows and
+  // no stream (JavGuru wp-btn-iframe buttons are JS-built; one
+  // scraped ad iframe used to block the rendered route forever).
+  // Western sites included: xHamster cipher / XNXX JS player set
+  // the real src only in a rendered page.
+  final bool needsRender = out.isEmpty ||
+      (!out.any((AdultServer s) => s.streamUrl.isNotEmpty) &&
+          !out.any((AdultServer s) =>
+              _serverHostRe.hasMatch(_hostOf(s.embedUrl))));
+  if (needsRender &&
+      (javSites.any((AdultSite s) => s.id == source.site) ||
+          westernSites.any((AdultSite s) => s.id == source.site))) {
     final String? rendered =
-        await nativeHiddenPage(pageUrl, waitFor: 'video', timeoutSec: 14);
+        await nativeHiddenPage(pageUrl, waitFor: 'video', timeoutSec: 10);
     if (rendered != null && rendered.isNotEmpty) {
       final String rhtml = _unescape(rendered);
       _siteServers(source, rhtml, seen, out);
@@ -3229,7 +3911,19 @@ Future<List<AdultServer>> _resolveServersPage(
   // title page scraping 100+ related rows floods Source with
   // other videos, so western rows cap at 12 best-first.
   final bool isJav = javSites.any((AdultSite s) => s.id == source.site);
-  return out.take(isJav ? 24 : 12).toList();
+  if (!isJav) {
+    // Clean western rows: one row per quality (best first), max 6.
+    // PissVids/AnalVids keep highest + one fallback only — probing
+    // a 4-rung ladder broke the 1-2 s click-to-play budget, and
+    // highest quality is their primary rule.
+    final Set<int> seenQ = <int>{};
+    out.removeWhere((AdultServer s) =>
+        s.quality > 0 && !seenQ.add(s.quality));
+    final int cap =
+        (source.site == 'pissvids' || source.site == 'analvids') ? 2 : 6;
+    return out.take(cap).toList();
+  }
+  return out.take(24).toList();
 }
 
 /// Old JVM_HOST_RX: known server/embed hosts only — a base64 blob or
@@ -3542,7 +4236,7 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   final Set<String> seen = <String>{embed};
   Future<String?> fromPage(String pageUrl, String pageRef, int depth) async {
     final AdultFetchResult r =
-        await adultGet(pageUrl, timeoutSec: 12, referer: pageRef);
+        await adultGet(pageUrl, timeoutSec: 7, referer: pageRef);
     if (!r.ok) return null;
     // Redirect landed on the file itself (never an ad/preview file).
     if (isDirectStreamUrl(r.url) && !_isJunkStreamUrl(r.url)) return r.url;
@@ -3583,7 +4277,7 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   // the hidden browser (old hiddenPageText), then extract again.
   if (direct == null && isLandingEmbedUrl(embed)) {
     final String? rendered =
-        await nativeHiddenPage(embed, waitFor: 'video', timeoutSec: 14);
+        await nativeHiddenPage(embed, waitFor: 'video', timeoutSec: 10);
     if (rendered != null && rendered.isNotEmpty) {
       direct = extractDirectStream(rendered, embed);
       direct ??= await resolveDoodPassMd5(rendered, embed);
@@ -3711,11 +4405,17 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
   }
 
   await Future.wait(jobs.map((JavSource src) async {
-    // 9 s cap per source: a hung/blocked site (Cloudflare wait,
-    // dead mirror) held raceResolve - and Play Now - hostage while
-    // a green server from another site already sat ready.
+    // Per-source cap: a hung/blocked site must not hold the
+    // race hostage. But JAV title pages legitimately need
+    // adultGet (7 s) + hidden render (10 s) for JS server lists
+    // (JavMost CryptoJS, GIGA/nJAV players): the old flat 9 s
+    // cap killed them mid-render and DISCARDED every row found,
+    // so those sites contributed 0 servers (MLMM-066). JAV
+    // sources get 18 s; playback no longer waits on this -
+    // onServer feeds the mini queue progressively, green first.
+    final bool isJav = javSites.any((AdultSite x) => x.id == src.site);
     final List<AdultServer> servers = await resolveServers(src)
-        .timeout(const Duration(seconds: 9),
+        .timeout(Duration(seconds: isJav ? 18 : 9),
             onTimeout: () => <AdultServer>[]);
     final List<AdultServer> fresh = <AdultServer>[];
     for (final AdultServer s in servers) {
@@ -3731,6 +4431,17 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
       if (onServer != null) onServer(s);
     }
     all.addAll(fresh);
+    // Probe named/best servers first: arrival order let junk
+    // embeds occupy the 8 probe slots (7 s fetch + 10 s hidden
+    // render each) while the real JavMost/nJAV/GIGA server
+    // waited unprobed past Play Now's snapshot.
+    fresh.sort((AdultServer a, AdultServer b) {
+      final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
+      final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
+      if (sa != sb) return sb.compareTo(sa);
+      if (a.rank != b.rank) return a.rank.compareTo(b.rank);
+      return b.quality.compareTo(a.quality);
+    });
     await Future.wait(fresh.map(probeGated));
   }));
   // Embed resolve may have seated a stream after the fresh filter:
@@ -5337,6 +6048,9 @@ class CreatorItem {
   String get avatar => '${raw['avatar'] ?? ''}';
   String get cover => '${raw['cover'] ?? ''}';
   String get bio => '${raw['bio'] ?? ''}';
+  List<String> get sources => raw['sources'] is List
+      ? (raw['sources'] as List<dynamic>).map((dynamic e) => '$e').toList()
+      : <String>[source];
   // Cached: the getter rebuilt (copied) every map on every access,
   // and grids read .length + [i] per card — O(n^2) copies per build.
   List<Map<String, dynamic>>? _photosCache;
@@ -5366,33 +6080,491 @@ class CreatorItem {
       : <Map<String, dynamic>>[];
 }
 
-Future<List<CreatorItem>> fetchExclusiveCreators() async {
+/// Direct Exclusive fallback. The sport Worker /lg /pb /et /fp
+/// routes answer 404 live (2026-12-24 probe: both Workers), so a
+/// Worker-only feed left Exclusive Sluts permanently empty. The
+/// Worker is still tried first per source; a source it does not
+/// answer is fetched from the website itself (old direct parsers,
+/// compact form): discovery page -> creator pages -> photo/video
+/// cards. Video rows carry the post/video page URL and resolve
+/// in-app on tap (raceResolve), except Fapello whose canonical
+/// CDN MP4 is derivable from its thumb. Blocked discovery falls
+/// back to the hidden browser (Verify cookies ride along), never
+/// to fake creators.
+const Set<String> _lgSkip = <String>{
+  'trending-medias', 'most-liked', 'random', 'discover', 'search',
+  'login', 'register', 'settings', 'upload', 'contact', 'about',
+  'terms', 'privacy', 'dmca', 'help', 'blog', 'api', 'models',
+  'creators', 'categories', 'tags', 'trending', 'popular',
+  'latest', 'videos', 'photos', 'all', 'home', 'index',
+  'www.w3.org', 'w3.org', 'schema.org', 'gmpg.org',
+};
+
+String _prettyHandle(String h) => h
+    .split(RegExp(r'[-_.]+'))
+    .where((String w) => w.isNotEmpty)
+    .map((String w) => '${w[0].toUpperCase()}${w.substring(1)}')
+    .join(' ');
+
+CreatorItem _creator(String source, String handle, String avatar,
+        List<Map<String, dynamic>> photos,
+        List<Map<String, dynamic>> videos,
+        {String name = '', String cover = ''}) =>
+    CreatorItem(<String, dynamic>{
+      'id': '${source.toLowerCase()}:$handle',
+      'name': name.isEmpty ? _prettyHandle(handle) : name,
+      'handle': handle,
+      'avatar': avatar,
+      'cover': cover,
+      'photos': photos,
+      'videos': videos,
+      'sources': <String>[source],
+    }, source);
+
+Map<String, dynamic> _media(String t, String u, String th) =>
+    <String, dynamic>{'t': t, 'u': u, 'th': th};
+
+/// Discovery HTML: direct, then hidden browser when blocked/empty.
+Future<String> _exclusivePage(String url, String waitFor) async {
+  final AdultFetchResult r = await adultGet(url, timeoutSec: 18);
+  if (r.ok && !r.blocked) return r.body;
+  final String? hp =
+      await nativeHiddenPage(url, waitFor: waitFor, timeoutSec: 20);
+  return hp ?? '';
+}
+
+Future<List<CreatorItem>> _lgDirect(String query) async {
+  final String slug = query
+      .trim()
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+  final String disc = slug.isEmpty
+      ? 'https://leakgallery.com/most-liked'
+      : 'https://leakgallery.com/search/$slug/';
+  final String html = await _exclusivePage(disc, 'leakgallery.com/');
+  if (html.isEmpty) return <CreatorItem>[];
+  final String s =
+      html.replaceAll(RegExp(r'https?://(?:www\.)?leakgallery\.com'), '');
+  final List<String> handles = <String>[];
+  final Set<String> seen = <String>{};
+  for (final RegExpMatch m in RegExp(
+          r'/([A-Za-z0-9][A-Za-z0-9._-]*)/([A-Za-z0-9][A-Za-z0-9._-]*)(?=[/?#"'
+          r"'\s<>]|$)")
+      .allMatches(s)) {
+    final String un = (m.group(1) ?? '').toLowerCase();
+    final String seg = m.group(2) ?? '';
+    if (!RegExp(r'[a-z]').hasMatch(un) ||
+        _lgSkip.contains(un) ||
+        un.contains('.org') ||
+        un.contains('.com') ||
+        !seen.add(un)) {
+      continue;
+    }
+    if (!RegExp(r'^\d{3,}$').hasMatch(seg) &&
+        !RegExp(r'[A-Za-z0-9_-]-\d{3,}$').hasMatch(seg)) {
+      continue;
+    }
+    handles.add(un);
+    if (handles.length >= 8) break;
+  }
+  if (handles.isEmpty && slug.isNotEmpty) handles.add(slug);
+  final List<CreatorItem> out = <CreatorItem>[];
+  await Future.wait(handles.map((String un) async {
+    final List<AdultFetchResult> pages = await Future.wait(
+        <Future<AdultFetchResult>>[
+      adultGet('https://leakgallery.com/$un/Photos', timeoutSec: 18),
+      adultGet('https://leakgallery.com/$un/Videos', timeoutSec: 18),
+    ]);
+    final String pHtml = pages[0].ok ? pages[0].body : '';
+    final String vHtml = pages[1].ok ? pages[1].body : '';
+    final List<Map<String, dynamic>> photos = <Map<String, dynamic>>[];
+    final Set<String> seenP = <String>{};
+    for (final RegExpMatch m in RegExp(
+            r'https://cdn\.leakgallery\.com/[^\s"'
+            r"'<>]+\.(?:jpg|jpeg|png|webp)",
+            caseSensitive: false)
+        .allMatches(pHtml)) {
+      final String u = m.group(0) ?? '';
+      if (u.contains('/profile_pic/') || !seenP.add(u)) continue;
+      photos.add(_media(un, u, u));
+      if (photos.length >= 30) break;
+    }
+    String avatar = '';
+    final RegExpMatch? aj = RegExp(
+            '"username"\\s*:\\s*"${RegExp.escape(un)}"[^}]{0,400}?'
+            '"profile_pic"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"',
+            caseSensitive: false)
+        .firstMatch(pHtml);
+    if (aj != null) {
+      avatar = (aj.group(1) ?? '')
+          .replaceAll(r'\u002F', '/')
+          .replaceAll(r'\/', '/');
+      if (!avatar.startsWith('http')) avatar = '';
+    }
+    if (avatar.isEmpty) {
+      avatar = RegExp(
+                  'https://cdn\\.leakgallery\\.com/content/profile_pic/'
+                  '${RegExp.escape(un)}_profile_pic\\.webp',
+                  caseSensitive: false)
+              .firstMatch(pHtml)
+              ?.group(0) ??
+          '';
+    }
+    final List<Map<String, dynamic>> videos = <Map<String, dynamic>>[];
+    final Set<String> seenV = <String>{};
+    for (final RegExpMatch m in RegExp(
+            '/${RegExp.escape(un)}/([A-Za-z0-9][A-Za-z0-9._-]*)'
+            r'''(?=[/?#"'<>\s]|$)''')
+        .allMatches(vHtml)) {
+      final String seg = m.group(1) ?? '';
+      if (!RegExp(r'\d{3,}$').hasMatch(seg) || !seenV.add(seg)) continue;
+      if (seg == 'Photos' || seg == 'Videos') continue;
+      videos.add(_media(
+          un, 'https://leakgallery.com/$un/$seg', ''));
+      if (videos.length >= 12) break;
+    }
+    // Pair thumbs whose CDN path carries this creator only.
+    if (videos.isNotEmpty && vHtml.isNotEmpty) {
+      final List<String> thumbs = RegExp(
+              r'https://cdn\.leakgallery\.com/[^\s"'
+              r"'<>]+_580px\.(?:jpg|jpeg|png|webp)",
+              caseSensitive: false)
+          .allMatches(vHtml)
+          .map((RegExpMatch m) => m.group(0) ?? '')
+          .where((String u) => u.toLowerCase().contains('/$un/'))
+          .toList();
+      for (int i = 0; i < videos.length && i < thumbs.length; i++) {
+        videos[i]['th'] = thumbs[i];
+      }
+    }
+    if (photos.isNotEmpty || videos.isNotEmpty) {
+      out.add(_creator('LeakGallery', un, avatar, photos, videos,
+          cover: photos.isNotEmpty
+              ? '${photos.first['th']}'
+              : (videos.isNotEmpty ? '${videos.first['th']}' : '')));
+    }
+  }));
+  return out;
+}
+
+Future<List<CreatorItem>> _pbDirect(String query) async {
+  final String slug = query
+      .trim()
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+  final String disc = slug.isEmpty
+      ? 'https://pimpbunny.com/'
+      : 'https://pimpbunny.com/search/$slug/';
+  String html = await _exclusivePage(disc, '/onlyfans-creators/');
+  if (html.isEmpty && slug.isNotEmpty) {
+    html = await _exclusivePage(
+        'https://pimpbunny.com/onlyfans-creators/$slug/',
+        '/onlyfans-creators/');
+  }
+  if (html.isEmpty) return <CreatorItem>[];
+  final List<String> handles = <String>[];
+  final Set<String> seen = <String>{};
+  for (final RegExpMatch m in RegExp(
+          r'pimpbunny\.com/onlyfans-creators/([a-z0-9][a-z0-9._-]*)/',
+          caseSensitive: false)
+      .allMatches(html)) {
+    final String h = (m.group(1) ?? '').toLowerCase();
+    if (seen.add(h)) handles.add(h);
+    if (handles.length >= 8) break;
+  }
+  if (handles.isEmpty && slug.isNotEmpty) handles.add(slug);
+  final List<CreatorItem> out = <CreatorItem>[];
+  await Future.wait(handles.map((String h) async {
+    final AdultFetchResult r = await adultGet(
+        'https://pimpbunny.com/onlyfans-creators/$h/',
+        timeoutSec: 18,
+        referer: 'https://pimpbunny.com/');
+    String page = r.ok && !r.blocked ? r.body : '';
+    if (page.isEmpty) {
+      page = await nativeHiddenPage(
+              'https://pimpbunny.com/onlyfans-creators/$h/',
+              waitFor: '/videos/',
+              timeoutSec: 20) ??
+          '';
+    }
+    if (page.isEmpty) return;
+    final String name = _unescape(RegExp(r'<h1[^>]*>([^<]+)</h1>',
+                caseSensitive: false)
+            .firstMatch(page)
+            ?.group(1) ??
+        '');
+    final String avatar = RegExp(
+                r'data-original\s*=\s*"([^"]*/contents/models/[^"]+)"',
+                caseSensitive: false)
+            .firstMatch(page)
+            ?.group(1) ??
+        '';
+    final List<Map<String, dynamic>> videos = <Map<String, dynamic>>[];
+    final Set<String> seenV = <String>{};
+    for (final RegExpMatch m in RegExp(
+            r'href="https?://(?:www\.)?pimpbunny\.com/videos/([^"/]+)/?"',
+            caseSensitive: false)
+        .allMatches(page)) {
+      final String vslug = m.group(1) ?? '';
+      if (!seenV.add(vslug)) continue;
+      final int from = m.start;
+      final String chunk = page.substring(
+          from, from + 2500 > page.length ? page.length : from + 2500);
+      final String th = RegExp(
+                  r'data-original\s*=\s*"([^"]*videos_screenshots[^"]*)"',
+                  caseSensitive: false)
+              .firstMatch(chunk)
+              ?.group(1) ??
+          '';
+      final String title = _unescape(
+          RegExp(r'alt\s*=\s*"([^"]+)"', caseSensitive: false)
+                  .firstMatch(chunk)
+                  ?.group(1) ??
+              _prettyHandle(vslug));
+      videos.add(_media(
+          title, 'https://pimpbunny.com/videos/$vslug/', th));
+      if (videos.length >= 12) break;
+    }
+    final List<Map<String, dynamic>> photos = <Map<String, dynamic>>[];
+    final Set<String> seenP = <String>{};
+    for (final RegExpMatch m in RegExp(
+            r'https?://ab\d+\.pimpbunny\.com/albums/(?:preview|main)/[^"'
+            r"'\s<>]+",
+            caseSensitive: false)
+        .allMatches(page)) {
+      final String u = m.group(0) ?? '';
+      if (seenP.add(u)) photos.add(_media(h, u, u));
+      if (photos.length >= 30) break;
+    }
+    if (photos.isNotEmpty || videos.isNotEmpty) {
+      out.add(_creator('PimpBunny', h, avatar, photos, videos,
+          name: name,
+          cover: videos.isNotEmpty ? '${videos.first['th']}' : ''));
+    }
+  }));
+  return out;
+}
+
+Future<List<CreatorItem>> _etDirect(String query) async {
+  final String slug = query
+      .trim()
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+  List<String> handles = <String>[];
+  String base = 'https://erothots.is';
+  if (slug.isEmpty) {
+    for (final String b in <String>[
+      'https://erothots.is',
+      'https://erothots1.com'
+    ]) {
+      final String html =
+          await _exclusivePage('$b/onlyfans-leaks', '-onlyfans-leaks');
+      if (html.contains('UK Restriction')) continue;
+      final Set<String> seen = <String>{};
+      for (final RegExpMatch m in RegExp(
+              r'/([a-z0-9][a-z0-9._-]*)-onlyfans-leaks(?=["'
+              r"'#?/\s<>]|$)",
+              caseSensitive: false)
+          .allMatches(html)) {
+        String h = (m.group(1) ?? '').toLowerCase();
+        if (h.endsWith('-videos') || h.endsWith('-photos')) continue;
+        if (seen.add(h)) handles.add(h);
+        if (handles.length >= 8) break;
+      }
+      if (handles.isNotEmpty) {
+        base = b;
+        break;
+      }
+    }
+  } else {
+    handles = <String>[slug];
+  }
+  final List<CreatorItem> out = <CreatorItem>[];
+  await Future.wait(handles.map((String h) async {
+    String page = await _exclusivePage('$base/videos/$h', '/video/');
+    if (page.contains('UK Restriction')) {
+      page = await _exclusivePage(
+          'https://erothots1.com/videos/$h', '/video/');
+    }
+    if (page.isEmpty || page.contains('UK Restriction')) return;
+    final List<Map<String, dynamic>> videos = <Map<String, dynamic>>[];
+    final Set<String> seenV = <String>{};
+    for (final RegExpMatch m in RegExp(
+            r'href="(?:https?://[^"]*?)?/video/([a-z0-9]+)/([^"/]+)/?"',
+            caseSensitive: false)
+        .allMatches(page)) {
+      final String id = m.group(1) ?? '';
+      if (!seenV.add(id)) continue;
+      final int from = m.start;
+      final String chunk = page.substring(
+          from, from + 2500 > page.length ? page.length : from + 2500);
+      final String th = RegExp(
+                  r'data-src="([^"]*thumb\.webp[^"]*)"',
+                  caseSensitive: false)
+              .firstMatch(chunk)
+              ?.group(1) ??
+          '';
+      final String title = _unescape(RegExp(
+                  r'<h3[^>]*class="[^"]*title[^"]*"[^>]*>([^<]+)</h3>',
+                  caseSensitive: false)
+              .firstMatch(chunk)
+              ?.group(1) ??
+          _prettyHandle(h));
+      videos.add(
+          _media(title, '$base/video/$id/${m.group(2)}/', th));
+      if (videos.length >= 12) break;
+    }
+    if (videos.isNotEmpty) {
+      out.add(_creator(
+          'EroThots',
+          h,
+          'https://img.coomer.st/icons/onlyfans/$h',
+          <Map<String, dynamic>>[],
+          videos,
+          cover: '${videos.first['th']}'));
+    }
+  }));
+  return out;
+}
+
+Future<List<CreatorItem>> _fpDirect(String query) async {
+  final String slug = query
+      .trim()
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+  // Fapello is Cloudflare-walled to plain clients; the hidden
+  // browser (with Verify cookies) first, Jina Reader mirror as
+  // the old Worker used it when that still fails.
+  Future<String> page(String path, String waitFor) async {
+    String html =
+        await _exclusivePage('https://fapello.com$path', waitFor);
+    if (html.isNotEmpty && html.contains('fapello.com/content/')) {
+      return html;
+    }
+    final AdultFetchResult r = await adultGet(
+        'https://r.jina.ai/https://fapello.com$path',
+        timeoutSec: 25);
+    return r.ok ? r.body : html;
+  }
+
+  List<String> handles = <String>[];
+  final Map<String, String> names = <String, String>{};
+  if (slug.isEmpty) {
+    final String html = await page('/videos/', 'fapello.com/content/');
+    final Set<String> seen = <String>{};
+    for (final RegExpMatch m in RegExp(
+            r'fapello\.com/content/[a-z0-9]/[a-z0-9]/([a-z0-9][a-z0-9-]*)/1000/',
+            caseSensitive: false)
+        .allMatches(html)) {
+      final String h = (m.group(1) ?? '').toLowerCase();
+      if (seen.add(h)) handles.add(h);
+      if (handles.length >= 6) break;
+    }
+  } else {
+    handles = <String>[slug];
+  }
+  final List<CreatorItem> out = <CreatorItem>[];
+  for (final String h in handles) {
+    final String html = await page('/$h/', 'fapello.com/content/');
+    if (html.isEmpty) continue;
+    final List<Map<String, dynamic>> photos = <Map<String, dynamic>>[];
+    final List<Map<String, dynamic>> videos = <Map<String, dynamic>>[];
+    final Set<String> seenM = <String>{};
+    String avatar = '';
+    for (final RegExpMatch m in RegExp(
+            'https?://(?:cdn\\.)?fapello\\.com/content/([a-z0-9])/([a-z0-9])/'
+            '${RegExp.escape(h)}/1000/${RegExp.escape(h)}_(\\d+)(_300px)?'
+            r'\.(jpg|jpeg|png|webp|mp4)',
+            caseSensitive: false)
+        .allMatches(html)) {
+      final String num = m.group(3) ?? '';
+      if (!seenM.add(num)) continue;
+      final String a = m.group(1) ?? h[0];
+      final String b = m.group(2) ?? (h.length > 1 ? h[1] : h[0]);
+      final String photo =
+          'https://fapello.com/content/$a/$b/$h/1000/${h}_$num.jpg';
+      if (avatar.isEmpty) avatar = photo;
+      photos.add(_media(_prettyHandle(h), photo, photo));
+      // Canonical CDN MP4 derivable from the same item number;
+      // the player follows its signed redirect at play time.
+      videos.add(_media(_prettyHandle(h),
+          'https://cdn.fapello.com/content/$a/$b/$h/1000/${h}_$num.mp4',
+          photo));
+      if (photos.length >= 30) break;
+    }
+    if (photos.isNotEmpty) {
+      out.add(_creator('Fapello', h, avatar, photos, videos,
+          name: names[h] ?? '', cover: avatar));
+    }
+  }
+  return out;
+}
+
+Future<List<CreatorItem>> _exclusiveDirect(
+    String source, String query) async {
+  try {
+    return switch (source) {
+      'LeakGallery' => await _lgDirect(query),
+      'PimpBunny' => await _pbDirect(query),
+      'EroThots' => await _etDirect(query),
+      _ => await _fpDirect(query),
+    };
+  } catch (e) {
+    debugPrint('exclusive direct $source failed: $e');
+    return <CreatorItem>[];
+  }
+}
+
+/// Why each Exclusive source is empty ('' = it answered): the UI
+/// shows this with Retry/Verify instead of one dead empty grid.
+final Map<String, String> exclusiveSourceError = <String, String>{};
+
+Future<List<CreatorItem>> fetchExclusiveCreators(
+    {String query = '',
+    void Function(List<CreatorItem>)? onSource}) async {
   const List<List<String>> routes = <List<String>>[
     <String>['/lg', 'LeakGallery'],
     <String>['/pb', 'PimpBunny'],
     <String>['/et', 'EroThots'],
     <String>['/fp', 'Fapello'],
   ];
-  final List<List<CreatorItem>> all = await Future.wait(routes.map(
-      (List<String> route) async {
-    final AdultFetchResult r =
-        await adultGet('$sportWorkerUrl${route[0]}', timeoutSec: 25);
-    if (!r.ok) return <CreatorItem>[];
-    try {
-      final dynamic j = jsonDecode(r.body);
-      final List<dynamic> list = j is List
-          ? j
-          : ((j is Map ? j['creators'] as List<dynamic>? : null) ??
-              <dynamic>[]);
-      return list
-          .whereType<Map<dynamic, dynamic>>()
-          .map((Map<dynamic, dynamic> e) =>
-              CreatorItem(Map<String, dynamic>.from(e), route[1]))
-          .where((CreatorItem c) => c.name.isNotEmpty)
-          .toList();
-    } catch (e) {
-      return <CreatorItem>[];
+  final List<List<CreatorItem>> all =
+      await Future.wait(routes.map((List<String> route) async {
+    List<CreatorItem> creators = <CreatorItem>[];
+    // Worker first only for the daily feed; a typed search goes
+    // straight to the websites (the Worker feed is not a search).
+    if (query.trim().isEmpty) {
+      final AdultFetchResult r =
+          await adultGet('$sportWorkerUrl${route[0]}', timeoutSec: 15);
+      if (r.ok) {
+        try {
+          final dynamic j = jsonDecode(r.body);
+          final List<dynamic> list = j is List
+              ? j
+              : ((j is Map ? j['creators'] as List<dynamic>? : null) ??
+                  <dynamic>[]);
+          creators = list
+              .whereType<Map<dynamic, dynamic>>()
+              .map((Map<dynamic, dynamic> e) =>
+                  CreatorItem(Map<String, dynamic>.from(e), route[1]))
+              .where((CreatorItem c) => c.name.isNotEmpty)
+              .toList();
+        } catch (e) {
+          creators = <CreatorItem>[];
+        }
+      }
     }
+    if (creators.isEmpty) {
+      creators = await _exclusiveDirect(route[1], query);
+    }
+    exclusiveSourceError[route[1]] =
+        creators.isEmpty ? '${route[1]} could not be loaded' : '';
+    if (onSource != null && creators.isNotEmpty) onSource(creators);
+    return creators;
   }));
   final Map<String, CreatorItem> byHandle = <String, CreatorItem>{};
   for (final CreatorItem c in all.expand((List<CreatorItem> l) => l)) {
@@ -5403,11 +6575,18 @@ Future<List<CreatorItem>> fetchExclusiveCreators() async {
     if (key.isEmpty) key = (c.handle.isEmpty ? c.name : c.handle).toLowerCase();
     final CreatorItem? old = byHandle[key];
     if (old == null) {
+      c.raw['sources'] = <String>[c.source];
       byHandle[key] = c;
     } else {
-      // Same creator on several top-4 sites: keep every photo/video.
+      // Same creator on several top-4 sites: keep every photo/video
+      // AND every source, so each source chip still finds her
+      // (keeping only the first source hid her from the others).
       old.raw['photos'] = <dynamic>[...old.photos, ...c.photos];
       old.raw['videos'] = <dynamic>[...old.videos, ...c.videos];
+      final List<dynamic> srcs =
+          (old.raw['sources'] as List<dynamic>?) ?? <dynamic>[old.source];
+      if (!srcs.contains(c.source)) srcs.add(c.source);
+      old.raw['sources'] = srcs;
       if (old.avatar.isEmpty) old.raw['avatar'] = c.avatar;
       if (old.cover.isEmpty) old.raw['cover'] = c.cover;
     }
@@ -5445,33 +6624,38 @@ class ReelItem {
 
 Future<List<ReelItem>> fetchWetreelReels(
     {String query = '', int page = 1}) async {
-  final AdultFetchResult tok = await adultGet(
-      'https://api.redgifs.com/v2/auth/temporary',
-      timeoutSec: 12,
-      referer: 'https://www.redgifs.com/');
-  String token = '';
-  try {
-    final dynamic j = jsonDecode(tok.body);
-    // A non-string token stringified into a junk Authorization header.
-    if (j is Map && j['token'] is String) {
-      token = (j['token'] as String).trim();
-      if (token.contains(RegExp(r'\s'))) token = '';
-    }
-  } catch (e) {
-    token = '';
-  }
   final String url = query.trim().isEmpty
       ? 'https://api.redgifs.com/v2/gifs/search?order=trending&count=40&page=$page'
       : 'https://api.redgifs.com/v2/gifs/search?search_text='
           '${Uri.encodeComponent(query.trim())}&count=40&page=$page';
-  final AdultFetchResult r = await adultGet(url,
-      timeoutSec: 15,
-      referer: 'https://www.redgifs.com/',
-      headers: <String, String>{
-        HttpHeaders.acceptHeader: 'application/json',
-        if (token.isNotEmpty)
-          HttpHeaders.authorizationHeader: 'Bearer $token',
-      });
+  // Temporary tokens are device-bound: a 401 WrongSender gets
+  // exactly one fresh-token retry instead of a dead feed.
+  AdultFetchResult r = AdultFetchResult(0, '', url);
+  for (int attempt = 0; attempt < 2; attempt++) {
+    final AdultFetchResult tok = await adultGet(
+        'https://api.redgifs.com/v2/auth/temporary',
+        timeoutSec: 12,
+        referer: 'https://www.redgifs.com/');
+    String token = '';
+    try {
+      final dynamic j = jsonDecode(tok.body);
+      if (j is Map && j['token'] is String) {
+        token = j['token'] as String;
+        if (token.contains(RegExp(r'\s'))) token = '';
+      }
+    } catch (e) {
+      token = '';
+    }
+    r = await adultGet(url,
+        timeoutSec: 15,
+        referer: 'https://www.redgifs.com/',
+        headers: <String, String>{
+          HttpHeaders.acceptHeader: 'application/json',
+          if (token.isNotEmpty)
+            HttpHeaders.authorizationHeader: 'Bearer $token',
+        });
+    if (r.status != 401) break;
+  }
   if (r.status != 200) {
     lastReelFetchError = 'RedGIF HTTP ${r.status}';
     return <ReelItem>[];
@@ -6538,9 +7722,44 @@ Future<List<PordaxPost>> pordaxPosts({
     if (filter.isNotEmpty) 'filter': filter,
     'page': '$page',
   });
+  final List<PordaxPost> posts = _cleanPordaxPosts(j, section);
+  if (platform.isEmpty) return posts;
+  // Worker posts carry no platform field (title/link/image/
+  // provider only): stamp the requested platform so cards/detail
+  // name it instead of showing a bare provider slug.
+  String name = platform;
+  for (final PordaxPlatform e in pordaxIndianPlatforms) {
+    if (e.slug == platform) name = e.name;
+  }
+  return <PordaxPost>[
+    for (final PordaxPost e in posts)
+      if (e.platform.isNotEmpty)
+        e
+      else
+        PordaxPost(
+          title: e.title,
+          link: e.link,
+          image: e.image,
+          language: e.language,
+          pill: e.pill,
+          provider: e.provider,
+          platform: name,
+          section: e.section,
+        ),
+  ];
+}
+
+/// One clean card per title: duplicate provider|link rows and
+/// title-less rows never render (blank/junk cards), order kept.
+List<PordaxPost> _cleanPordaxPosts(dynamic j, String section) {
+  final Set<String> seen = <String>{};
   return <PordaxPost>[
     for (final dynamic v in _pordaxRows(j))
-      if (_str(_pordaxMap(v)['link']).isNotEmpty) _pordaxPost(v, section),
+      if (_str(_pordaxMap(v)['link']).isNotEmpty &&
+          _str(_pordaxMap(v)['title']).trim().isNotEmpty &&
+          seen.add(
+              '${_str(_pordaxMap(v)['provider'])}|${_str(_pordaxMap(v)['link'])}'))
+        _pordaxPost(v, section),
   ];
 }
 
@@ -6551,10 +7770,7 @@ Future<List<PordaxPost>> pordaxSearch(String q, {String section = ''}) async {
     'q': q.trim(),
     if (section.isNotEmpty) 'section': section,
   });
-  return <PordaxPost>[
-    for (final dynamic v in _pordaxRows(j))
-      if (_str(_pordaxMap(v)['link']).isNotEmpty) _pordaxPost(v, section),
-  ];
+  return _cleanPordaxPosts(j, section);
 }
 
 /// GET /pordax/meta?provider=&link=
@@ -6609,9 +7825,12 @@ Future<List<PordaxStream>> pordaxStream(
     'link': link,
     'type': type,
   });
-  return <PordaxStream>[
+  final Set<String> seenS = <String>{};
+  final List<PordaxStream> out = <PordaxStream>[
     for (final dynamic v in _pordaxRows(j))
-      if (_str(_pordaxMap(v)['link']).isNotEmpty)
+      if (_str(_pordaxMap(v)['link']).isNotEmpty &&
+          !isAdStreamUrl(_str(_pordaxMap(v)['link'])) &&
+          seenS.add(_str(_pordaxMap(v)['link'])))
         PordaxStream(
           server: _str(_pordaxMap(v)['server']),
           link: _str(_pordaxMap(v)['link']),
@@ -6625,4 +7844,16 @@ Future<List<PordaxStream>> pordaxStream(
           ],
         ),
   ];
+  // Best first: proven quality desc, Worker order kept inside a
+  // quality (stable by index), so Play Now starts on the best
+  // server instead of whatever the Worker listed first.
+  int q(PordaxStream e) =>
+      int.tryParse(e.quality.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0;
+  final List<(int, PordaxStream)> ranked = <(int, PordaxStream)>[
+    for (int i = 0; i < out.length; i++) (i, out[i])
+  ]..sort(((int, PordaxStream) a, (int, PordaxStream) b) {
+      final int c = q(b.$2).compareTo(q(a.$2));
+      return c != 0 ? c : a.$1.compareTo(b.$1);
+    });
+  return ranked.map(((int, PordaxStream) e) => e.$2).toList();
 }
