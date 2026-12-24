@@ -3341,21 +3341,38 @@ List<String> _unpackPacked(String html) {
   return out;
 }
 
-/// Streamtape get_video construction (old javStIn).
+/// Streamtape get_video construction (old javStIn, widened
+/// 2026-12-24 xMovies phone proof: Play Now stuck Finding while the
+/// same embed played in the browser). Page shapes across streamtape
+/// mirrors: botlink/ideoolink/norobotlink innerHTML =
+/// '//host/get_' + ('xxvideo?id=...').substring(n) chains, the same
+/// without parentheses, a plain get_video URL in the rendered page,
+/// and tapecontent CDN hosts. All build .../get_video?...&stream=1.
 String? _streamtapeIn(String text) {
+  for (final m in RegExp(
+          r'(?:https?:)?//[^\s"<>]+/get_video\?[^\s"<>]+',
+          caseSensitive: false)
+      .allMatches(text)) {
+    var u = m.group(0)!.replaceAll(RegExp(r'[),.;]+$'), '');
+    if (u.startsWith('//')) u = 'https:$u';
+    if (!_junkStream(u)) {
+      return u.contains('stream=') ? u : '$u&stream=1';
+    }
+  }
   final re = RegExp(
-      r'''['"]((?:https?:)?//[^'"\s]+?/get_)['"]\s*\+\s*\(\s*['"]([^'"]+)['"]\s*\)((?:\s*\.substring\(\s*\d+\s*\))+)''');
+      r"""['"]((?:https?:)?//[^'"\s]+?/get_)['"]\s*\+\s*\(?\s*['"]([^'"]+)['"]\s*\)?((?:\s*\.substring\(\s*\d+\s*\))*)""");
   for (final m in re.allMatches(text)) {
     final host = RegExp(r'//([^/]+)/').firstMatch(m.group(1)!)?.group(1) ?? '';
-    if (!RegExp(r'(^|\.)streamtape\.[a-z]+$', caseSensitive: false)
+    if (!RegExp(r'(^|\.)(streamtape|tapecontent)\.[a-z]+$',
+            caseSensitive: false)
         .hasMatch(host)) {
       continue;
     }
     var tail = m.group(2)!;
     var ok = true;
-    for (final s in RegExp(r'substring\(\s*(\d+)\s*\)')
-        .allMatches(m.group(3)!)) {
-      final cut = int.tryParse(s.group(1)!) ?? 0;
+    for (final sub
+        in RegExp(r'substring\(\s*(\d+)\s*\)').allMatches(m.group(3) ?? '')) {
+      final cut = int.tryParse(sub.group(1)!) ?? 0;
       if (cut > tail.length) {
         ok = false;
         break;
@@ -3366,7 +3383,88 @@ String? _streamtapeIn(String text) {
       return 'https://$host/get_$tail&stream=1';
     }
   }
+  final div = RegExp(
+          r"""id=["'](?:ideoolink|norobotlink|botlink)["'][^>]*>\s*([^<\s]+)""",
+          caseSensitive: false)
+      .firstMatch(text);
+  if (div != null) {
+    final tail = div.group(1)!.trim();
+    final gi = tail.indexOf('get_video?');
+    if (gi >= 0) {
+      final u = tail.substring(gi);
+      if (!_junkStream(u)) return 'https://streamtape.com/$u&stream=1';
+    }
+    if (tail.startsWith('video?id=')) {
+      return 'https://streamtape.com/get_$tail&stream=1';
+    }
+  }
   return null;
+}
+
+/// Mixdrop/Mxdrop (m1xdrop.bz -> mxdrop.st): the file hides in
+/// packed JS as MDCore.wurl / MDCore.vsrc, protocol-relative, so
+/// the https-only _pickStream missed it and xMovies Mixdrop rows
+/// never resolved in-app (browser played them fine).
+String? _mixdropIn(String text) {
+  String? accept(String? raw) {
+    if (raw == null) return null;
+    var u = raw.trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    if (!u.startsWith('http') || _junkStream(u)) return null;
+    return isDirectStreamUrl(u) ? u : null;
+  }
+
+  for (final src in <String>[text, ..._unpackPacked(text)]) {
+    final t = _unescapeEmbed(src);
+    for (final m in RegExp(r"""MDCore\.(?:wurl|vsrc)\s*=\s*["']([^"']+)["']""",
+            caseSensitive: false)
+        .allMatches(t)) {
+      final hit = accept(m.group(1));
+      if (hit != null) return hit;
+    }
+    for (final m in RegExp(
+            r"""["'](//[^\s"'<>]+?\.(?:mp4|m3u8)(?:\?[^\s"'<>]*)?)["']""",
+            caseSensitive: false)
+        .allMatches(t)) {
+      final hit = accept(m.group(1));
+      if (hit != null) return hit;
+    }
+  }
+  return null;
+}
+
+/// Doodstream family (myvidplay/playmogo/ds2play/dood*): the embed
+/// page carries no file, only $.get('/pass_md5/<id>/<exp>', ...)
+/// plus ?token=..&expiry=.. in the success handler. Fetching
+/// pass_md5 with the embed as Referer returns the CDN base; the
+/// playable file is base + 10 random chars + ?token=..&expiry=...
+/// Null on any miss, never guessed.
+Future<String?> resolveDoodPassMd5(String html, String pageUrl) async {
+  final host = Uri.tryParse(pageUrl)?.host.toLowerCase() ?? '';
+  if (!RegExp(r'(^|\.)(dood[a-z]*|myvidplay|playmogo|ds2play)\.[a-z]+$')
+      .hasMatch(host)) {
+    return null;
+  }
+  final text = _unescapeEmbed(html);
+  final pass = RegExp(r'/pass_md5/([A-Za-z0-9/_-]+)').firstMatch(text);
+  final tok =
+      RegExp(r'[?&]token=([A-Za-z0-9]+)&expiry=(\d+)').firstMatch(text);
+  if (pass == null || tok == null) return null;
+  final origin = Uri.tryParse(pageUrl)?.origin ?? '';
+  if (origin.isEmpty) return null;
+  final page =
+      await _fetchEmbedPage('$origin/pass_md5/${pass.group(1)}', pageUrl);
+  final base = page.html.trim();
+  if (!base.startsWith('http') || base.length > 2048) return null;
+  if (_junkStream(base)) return null;
+  const chars =
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  final rnd = DateTime.now().microsecondsSinceEpoch;
+  final suffix = String.fromCharCodes(List<int>.generate(
+      10, (int i) => chars.codeUnitAt((rnd >> (i % 6 * 5)) % chars.length)));
+  final sep = base.contains('?') ? '&' : '?';
+  final u = '$base$suffix${sep}token=${tok.group(1)}&expiry=${tok.group(2)}';
+  return _junkStream(u) ? null : u;
 }
 
 /// VOE application/json source decode (old javVoeIn/javVoeOne).
@@ -3487,6 +3585,8 @@ String? extractDirectStream(String html, String pageUrl) {
     }
   }
   hit = _streamtapeIn(text);
+  if (hit != null) return hit;
+  hit = _mixdropIn(text);
   if (hit != null) return hit;
   final b64 = RegExp(r'''video_url["']?\s*[:=]\s*["']([A-Za-z0-9+/=]{20,})["']''')
       .firstMatch(text);
@@ -3761,6 +3861,8 @@ Future<String?> _resolveEmbedUrl(String url, String referer,
   String? direct = page.direct.isNotEmpty ? page.direct : null;
   if (direct == null && page.html.isNotEmpty) {
     direct = extractDirectStream(page.html, url);
+    // Doodstream family: file only exists after the pass_md5 call.
+    direct ??= await resolveDoodPassMd5(page.html, url);
     if (direct == null && depth < 2) {
       final hops = _embedHopCandidates(page.html, url);
       if (hops.isNotEmpty) {
@@ -3777,6 +3879,18 @@ Future<String?> _resolveEmbedUrl(String url, String referer,
           }
         }
       }
+    }
+  }
+  // JS-built embed players (xMovies dood/mixdrop/streamtape rows
+  // played in the browser but never resolved from raw HTML): read
+  // the rendered page in the hidden browser (old hiddenPageText)
+  // and extract from that. Known embed hosts only, depth 0.
+  if (direct == null && depth == 0 && isLandingEmbedUrl(url)) {
+    final String? rendered =
+        await nativeHiddenPage(url, waitFor: 'video', timeoutSec: 14);
+    if (rendered != null && rendered.isNotEmpty) {
+      direct = extractDirectStream(rendered, url);
+      direct ??= await resolveDoodPassMd5(rendered, url);
     }
   }
   if (direct != null && !isLandingEmbedUrl(direct) && !isAdStreamUrl(direct)) {
