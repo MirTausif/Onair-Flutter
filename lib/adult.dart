@@ -3053,18 +3053,18 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   /// run still flushes the tail, so nothing waits on the timer.
   void _scheduleLiveRebuild() {
     if (_liveRebuild != null) return;
-    _liveRebuild = Timer(const Duration(milliseconds: 90), () {
+    _liveRebuild = Timer(const Duration(milliseconds: 250), () {
       _liveRebuild = null;
       if (!mounted) return;
       // 101: a whole-hub rebuild (header, rows, every visible
       // card) landing mid-fling froze identical frames; live
       // cards prepend above the viewport anyway, so defer the
-      // rebuild until the scroll settles (capped ~0.7s so new
+      // rebuild until the scroll settles (capped ~5s so new
       // cards/Verify chips never wait indefinitely; the run's
-      // finally setState still flushes the tail).
+      // final update goes through here too).
       final bool scrolling = _hubScroll.hasClients &&
           _hubScroll.position.isScrollingNotifier.value;
-      if (scrolling && _liveRebuildDeferrals < 8) {
+      if (scrolling && _liveRebuildDeferrals < 20) {
         _liveRebuildDeferrals++;
         _scheduleLiveRebuild();
         return;
@@ -3322,20 +3322,19 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     } finally {
       _browseRunning = false;
       if (mounted) {
-        setState(() {
-          _browsePage = page;
-          // End only on a truly empty page, or two stale pages
-          // (every hit already known) — never after a few cards.
-          // Folded-into-catalogue live hits are still live
-          // sites answering: end only when sites return
-          // nothing, never because every code was already
-          // catalogued (that killed live browse after 2 pages).
-          if (raw == 0) {
-            if (++_browseStale >= 2) _browseEnd = true;
-          } else {
-            _browseStale = 0;
-          }
-        });
+        _browsePage = page;
+        // End only on a truly empty page, or two stale pages
+        // (every hit already known) — never after a few cards.
+        // Folded-into-catalogue live hits are still live
+        // sites answering: end only when sites return
+        // nothing, never because every code was already
+        // catalogued (that killed live browse after 2 pages).
+        if (raw == 0) {
+          if (++_browseStale >= 2) _browseEnd = true;
+        } else {
+          _browseStale = 0;
+        }
+        _scheduleLiveRebuild();
       }
     }
   }
@@ -8205,7 +8204,13 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     // unproven on the next emit (Part8/29). All-checking keeps
     // them (Play Now fast start before any probe lands).
     if (usable.any((AdultServer s) => s.status >= 1)) {
-      usable = usable.where((AdultServer s) => s.status >= 1).toList();
+      // Checking row WITH an extracted file (probe still
+      // running, xMovies Mixdrop Part1) is a real queue row;
+      // only stream-less checking rows drop beside probed ones.
+      usable = usable
+          .where((AdultServer s) =>
+              s.status >= 1 || s.streamUrl.isNotEmpty)
+          .toList();
     }
     final List<AdultServer> ordered = first == null
         ? (usable.isNotEmpty

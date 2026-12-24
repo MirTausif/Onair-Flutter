@@ -3,6 +3,7 @@ import 'dart:io' show ProcessInfo;
 import 'dart:ui' show FontFeature, FrameTiming;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'adult_fetch.dart' show JavCatalogue;
 import 'net_image.dart' show DiskImage;
 
@@ -22,6 +23,9 @@ class _FpsMeterState extends State<FpsMeter> {
   int _lastTick = 0, _lastDraw = 0, _frames = 0;
   int _slow = 0, _hangs = 0, _hangMs = 0, _hangAt = 0;
   double _fps = 0, _worst = 0, _hz = 60;
+  // Filled by FreezeWatch in MainActivity.kt.
+  static const _native = MethodChannel('onair');
+  String _freeze = '';
 
   void _timings(List<FrameTiming> list) {
     final now = _up.elapsedMilliseconds;
@@ -54,11 +58,20 @@ class _FpsMeterState extends State<FpsMeter> {
     _lastDraw = now;
     _recent.removeWhere((e) => now - e.$1 > 1000);
     if (mounted) setState(() {});
+    _readFreeze();
+  }
+
+  Future<void> _readFreeze() async {
+    try {
+      final v = await _native.invokeMethod<String>('freezeInfo');
+      if (mounted) _freeze = v ?? '';
+    } catch (_) {}
   }
 
   @override
   void initState() {
     super.initState();
+    _readFreeze(); // starts the Android watcher
     SchedulerBinding.instance.addTimingsCallback(_timings);
     _tick = Timer.periodic(const Duration(milliseconds: 100), _onTick);
   }
@@ -66,6 +79,7 @@ class _FpsMeterState extends State<FpsMeter> {
   @override
   void dispose() {
     _tick?.cancel();
+    _native.invokeMethod<void>('freezeStop').catchError((Object _) {});
     SchedulerBinding.instance.removeTimingsCallback(_timings);
     super.dispose();
   }
@@ -99,6 +113,7 @@ class _FpsMeterState extends State<FpsMeter> {
       'IMG ${DiskImage.loadStats}',
       'IMG RAM ${cache.currentSizeBytes >> 20}MB   APP ${ProcessInfo.currentRss >> 20}MB',
       'CAT ${cat.loaded ? '${cat.items.length} in ${cat.loadMs}ms' : cat.loading ? 'loading...' : '-'}',
+      if (_freeze.isNotEmpty) _freeze,
     ].join('\n');
     return Positioned(
       top: MediaQuery.paddingOf(context).top + 6,

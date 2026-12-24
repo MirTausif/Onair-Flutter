@@ -9,3 +9,7 @@
 -dontwarn jdk.dynalink.**
 -dontwarn com.google.re2j.**
 -dontwarn javax.annotation.**
+# Readable names in the FPS meter's FREEZE report.
+-keepnames class com.onair.** { *; }
+-keepnames class androidx.media3.** { *; }
+-keepattributes SourceFile,LineNumberTable

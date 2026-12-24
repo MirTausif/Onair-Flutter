@@ -137,6 +137,12 @@ class MainActivity : FlutterActivity() {
                     // JAV Shorts preload (Ruposh 2026-12-24): warm
                     // the reel disk cache with the next reels so a
                     // swipe plays at once instead of buffering.
+                    // FPS meter: what blocked the main thread.
+                    "freezeInfo" -> {
+                        FreezeWatch.start()
+                        result.success(FreezeWatch.report())
+                    }
+                    "freezeStop" -> { FreezeWatch.stop(); result.success(null) }
                     "reelPreload" -> {
                         val urls = (call.argument<List<*>>("urls") ?: emptyList<Any>())
                             .mapNotNull { it as? String }
@@ -1640,5 +1646,70 @@ class InlineVideoView(
         }
         player = null
         root.removeAllViews()
+    }
+}
+
+/**
+ * FPS meter helper: a background thread pings the main thread. When the
+ * ping is not answered in 600 ms, the main thread's stack is recorded, so
+ * the meter can show what froze the app. Runs only while the meter is on.
+ * "MessageQueue.nativePollOnce" on top means Flutter/Dart code (or the
+ * engine) was busy, not Kotlin/Java code.
+ */
+object FreezeWatch {
+    @Volatile private var thread: Thread? = null
+    @Volatile private var text = ""
+    @Volatile private var at = 0L
+
+    fun report(): String {
+        if (text.isEmpty()) return ""
+        val ago = (android.os.SystemClock.uptimeMillis() - at) / 1000
+        return "FREEZE " + text.replaceFirst("\n", " (" + ago + "s ago)\n")
+    }
+
+    fun start() {
+        if (thread != null) return
+        val looper = android.os.Looper.getMainLooper()
+        val main = android.os.Handler(looper)
+        val t = Thread {
+            try {
+                while (!Thread.currentThread().isInterrupted) {
+                    val sent = android.os.SystemClock.uptimeMillis()
+                    val pong = java.util.concurrent.CountDownLatch(1)
+                    main.post { pong.countDown() }
+                    if (!pong.await(600, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        val stack = looper.thread.stackTrace
+                        pong.await()
+                        val now = android.os.SystemClock.uptimeMillis()
+                        val ms = now - sent
+                        // Longer than 30 s is the app sleeping in background.
+                        if (ms < 30000) {
+                            text = ms.toString() + "ms\n" + describe(stack)
+                            at = now
+                        }
+                    }
+                    Thread.sleep(200)
+                }
+            } catch (_: InterruptedException) { }
+        }
+        t.isDaemon = true
+        thread = t
+        t.start()
+    }
+
+    fun stop() {
+        thread?.interrupt()
+        thread = null
+    }
+
+    /** Top 5 calls, plus the first Onair call if it is further down. */
+    private fun describe(stack: Array<StackTraceElement>): String {
+        fun line(e: StackTraceElement) =
+            e.className.substringAfterLast('.') + "." + e.methodName +
+                (if (e.lineNumber > 0) ":" + e.lineNumber else "")
+        val out = stack.take(5).map { line(it) }.toMutableList()
+        stack.drop(5).firstOrNull { it.className.startsWith("com.onair") }
+            ?.let { out.add("> " + line(it)) }
+        return out.joinToString("\n")
     }
 }
