@@ -15,13 +15,18 @@ import 'scanner.dart';
 import 'adult.dart' show AdultGate, askAdultPin;
 import 'i18n.dart' show tr;
 import 'onair_tv_pools.dart';
+import 'onair_tv_logos.dart';
 import 'youtube.dart' show fetchYouTubePlaylist, playYouTubePool;
 import 'adult_fetch.dart'
     show
+        AdultServer,
+        JavAirChannel,
         JavCatalogue,
         JavAirSlot,
         javAirChannels,
         javAirNow,
+        javAirQueueFromNow,
+        resolveJavAirEntry,
         setLearnedDurationsJson;
 
 final gridLayout = ValueNotifier(true);
@@ -199,10 +204,26 @@ List<Channel> _parseAdultM3u() {
 /// OnairTV's own virtual channels (old app onair:// pools). One
 /// list for the header count and the OnairTV page, so the count
 /// can never drift from the rows actually shown.
-const _onairVirtualNames = [
-  'GaanBangla', 'Pabna', 'Mastiii', 'MTunes', 'ChillPill Japan',
-  'editv', 'Phonk Hub'
+/// Exact old-app OnairTV cards (build-91 onair:// ids + display
+/// names as Ruposh's screenshots): 7 virtual pool channels, then
+/// the 4 JAVair channels in the SAME OnairTV list (11 total) while
+/// 18+ is enabled — never a separate JAVair page to hunt for.
+const _onairCards = <({String id, String name, String pool})>[
+  (id: 'gaan-bangla', name: 'Gaan Bangla TV', pool: 'GaanBangla'),
+  (id: 'pabna', name: 'Pabna Cable Vision', pool: 'Pabna'),
+  (id: 'mastiii', name: 'Mastiii', pool: 'Mastiii'),
+  (id: 'mtunes', name: 'MTunes', pool: 'MTunes'),
+  (id: 'chillpill-japan', name: 'ChillPill Japan', pool: 'ChillPill Japan'),
+  (id: 'editv', name: 'editv', pool: 'editv'),
+  (id: 'phonk-hub', name: 'Phonk Hub', pool: 'Phonk Hub'),
 ];
+
+/// OnairTV count shown in the header + Categories tile: 11 with
+/// 18+ enabled (JAVair included, PIN asked on tap like the Adult
+/// tile), 7 with 18+ off (no JAVair leak).
+int get _onairTvCount =>
+    _onairCards.length +
+    (AdultGate.enabled.value ? javAirChannels.length : 0);
 
 class LiveScreen extends StatefulWidget {
   const LiveScreen({super.key});
@@ -214,7 +235,7 @@ class _LiveScreenState extends State<LiveScreen> {
   final search = TextEditingController();
   String _q = '';
   bool showCategories = false, favOnly = false;
-  bool ok18 = false, javAir = false, onairTv = false;
+  bool ok18 = false, onairTv = false;
   bool get grid => gridLayout.value;
   String? category, country, language;
   // Filtered-list cache: the chain below ran up to 6 passes over
@@ -282,7 +303,6 @@ class _LiveScreenState extends State<LiveScreen> {
     setState(() {
       ok18 = AdultGate.open;
       if (!ok18) {
-        javAir = false; // turning 18+ off re-gates JAVair now
         if (category == 'Adult') category = null;
       }
     });
@@ -535,7 +555,7 @@ class _LiveScreenState extends State<LiveScreen> {
                                 onSelected: (_) => _chipTap(() {
                                   category = null;
                                   showCategories = favOnly = false;
-                                  javAir = onairTv = false;
+                                  onairTv = false;
                                 }),
                               ),
                               ChoiceChip(
@@ -544,7 +564,7 @@ class _LiveScreenState extends State<LiveScreen> {
                                 onSelected: (_) => _chipTap(() {
                                   showCategories = true;
                                   favOnly = false;
-                                  javAir = onairTv = false;
+                                  onairTv = false;
                                 }),
                               ),
                             ]),
@@ -561,10 +581,8 @@ class _LiveScreenState extends State<LiveScreen> {
                                   // hidden from the grid while the gate is OFF,
                                   // so the raw map length overstated the count.
                                   ? '${lib.categories.values.where((v) => ok18 || v.any((c) => !_isAdultChannel(c))).length + (AdultGate.enabled.value && _adultChannels(lib).isNotEmpty ? 1 : 0)} categories'
-                                  : javAir
-                                      ? 'JAVair · ${javAirChannels.length} channels'
-                                      : onairTv
-                                          ? 'OnairTV · ${_onairVirtualNames.length} channels'
+                                  : onairTv
+                                          ? 'OnairTV · $_onairTvCount channels'
                                           : '${country == null ? '' : '${countryName(country!)} · '}${fmtCount(list.length)} channels'),
                             ),
                           ]),
@@ -573,33 +591,15 @@ class _LiveScreenState extends State<LiveScreen> {
                   SliverPadding(
                     padding:
                         EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 96),
-                    sliver: javAir && ok18
-                        ? _javAir()
-                        : onairTv
-                            ? _onairTv(lib)
-                            : showCategories
-                                ? _categories(lib)
-                                : _list(list),
+                    sliver: onairTv
+                        ? _onairTv(lib)
+                        : showCategories
+                            ? _categories(lib)
+                            : _list(list),
                   ),
                 ],
               ),
             ),
-            // Was fixed below the OnairTV list; kept reachable
-            // instead of scrolling away under the virtual rows.
-            if (onairTv && ok18 && !(javAir && ok18))
-              Padding(
-                padding: EdgeInsets.only(bottom: pad.bottom + 96),
-                child: OutlinedButton(
-                  onPressed: () {
-                    _loadJavAirLogos();
-                    setState(() {
-                      javAir = true;
-                      onairTv = false;
-                    });
-                  },
-                  child: const Text('JAVair 18+ channels'),
-                ),
-              ),
           ]);
         },
       );
@@ -772,9 +772,8 @@ class _LiveScreenState extends State<LiveScreen> {
 
   // Screenshot 20-21: OnairTV's own channels first (matched by name in
   // the playlist), JAVair entries only when 18+ is ON.
-  Library? _onairLib;
-  List<Channel> _onairFound = const [];
   String _virtualBusy = '';
+  bool _javLogosAsked = false;
 
   /// OnairTV virtual channel tap: old-app YouTube pool ->
   /// shuffled batch -> native player queue (youtube.dart
@@ -788,16 +787,41 @@ class _LiveScreenState extends State<LiveScreen> {
       final rnd = Random();
       List<({String id, String title})> pool = const [];
       Future<List<({String id, String title})>> fromPlaylists(
-          List<String> playlists, int take) async {
+          List<String> playlists, int take,
+          {bool shufflePool = true}) async {
         final shuffled = [...playlists]..shuffle(rnd);
+        // Parallel fetch + dedupe by id (old app merged every
+        // playlist in the pool, first non-empty unblocked start).
+        final lists = await Future.wait(
+            shuffled.take(take).map(fetchYouTubePlaylist));
+        final seen = <String>{};
         final out = <({String id, String title})>[];
-        for (final pl in shuffled.take(take)) {
-          for (final v in await fetchYouTubePlaylist(pl)) {
-            out.add((id: '${v['videoId']}', title: '${v['title'] ?? ''}'));
+        for (final list in lists) {
+          for (final v in list) {
+            final id = '${v['videoId']}';
+            if (seen.add(id)) {
+              out.add((id: id, title: '${v['title'] ?? ''}'));
+            }
           }
-          if (out.length >= 24) break;
         }
-        return out..shuffle(rnd);
+        return shufflePool ? (out..shuffle(rnd)) : out;
+      }
+
+      // Old gbPlan: an intro/CM clip between programme items.
+      List<({String id, String title})> withBreaks(
+          List<({String id, String title})> songs,
+          List<({String id, String title})> breaks,
+          int every) {
+        if (breaks.isEmpty || songs.isEmpty) return songs;
+        final out = <({String id, String title})>[];
+        var b = 0;
+        for (var i = 0; i < songs.length; i++) {
+          out.add(songs[i]);
+          if ((i + 1) % every == 0 && i + 1 < songs.length) {
+            out.add(breaks[b++ % breaks.length]);
+          }
+        }
+        return out;
       }
 
       List<({String id, String title})> fromIds(List<String> ids) =>
@@ -814,14 +838,32 @@ class _LiveScreenState extends State<LiveScreen> {
               (hour >= 16 && hour < 23);
           pool = await fromPlaylists(
               main ? gaanBanglaPlaylists : gaanBanglaLogoPlaylists,
-              main ? 2 : 1);
+              main ? gaanBanglaPlaylists.length : 1);
           if (pool.isEmpty && !main) {
-            pool = await fromPlaylists(gaanBanglaPlaylists, 2);
+            pool = await fromPlaylists(
+                gaanBanglaPlaylists, gaanBanglaPlaylists.length);
           }
+          // Intro clip between every song (old gbPlan).
+          final intro =
+              await fromPlaylists(gaanBanglaIntroPlaylists, 1);
+          pool = withBreaks(pool.take(12).toList(), intro, 1);
         case 'MTunes':
           pool = await fromPlaylists(mTunesPlaylists, 1);
         case 'ChillPill Japan':
-          pool = await fromPlaylists(chillPillPlaylists, 1);
+          // Deterministic clock schedule (old cpjAt): the show on
+          // air now by Dhaka day/hour/week, chart shows in reverse
+          // playlist order, CM break after every 5 songs.
+          final show = chillPillNow();
+          pool = show.playlistId.isEmpty
+              ? await fromPlaylists(chillPillPlaylists, 1)
+              : await fromPlaylists([show.playlistId], 1,
+                  shufflePool: !show.chart);
+          if (show.chart) pool = pool.reversed.toList();
+          final cms = ([...chillPillCmIds]..shuffle(rnd))
+              .take(4)
+              .map((id) => (id: id, title: ''))
+              .toList();
+          pool = withBreaks(pool.take(15).toList(), cms, 5);
         case 'editv':
           pool = fromIds(editvVideoIds);
         case 'Phonk Hub':
@@ -851,208 +893,247 @@ class _LiveScreenState extends State<LiveScreen> {
     }
   }
 
-  /// Sliver for the Live CustomScrollView (header scrolls too).
+  /// OnairTV grid exactly like the old app / Ruposh screenshots:
+  /// 2-column glass cards, logo top-left in its dark tile, star
+  /// top-right, name, 'OnairTV' under it, magical wave sweep over
+  /// the glass. 7 pool channels + 4 JAVair (18+ enabled) = 11.
   Widget _onairTv(Library lib) {
-    // Cached by library: 7 needles x ~16k channels re-scanned on
-    // every Live rebuild (guide/favourite/scan ticks) while this
-    // chip was open.
-    if (!identical(_onairLib, lib)) {
-      _onairLib = lib;
-      const names = _onairVirtualNames;
-      final found = <Channel>[];
-      for (final n in names) {
-        final needle = n.toLowerCase();
-        for (final c in lib.channels) {
-          if (_lowerName(c).contains(needle) && !found.contains(c)) {
-            found.add(c);
-            break;
-          }
+    // Playlist logo only where the playlist really carries that
+    // channel (Mastiii); exact-name match so 'editv' can never
+    // steal Imedi TV's row/logo again.
+    Channel? playlistRow(String name) {
+      for (final c in lib.channels) {
+        if (_lowerName(c) == name.toLowerCase() ||
+            _lowerName(c) == '${name.toLowerCase()} (576p)') {
+          return c;
         }
       }
-      _onairFound = found;
+      return null;
     }
-    final found = _onairFound;
-    // Old app pushed these as virtual channels (onair://editv etc.)
-    // with their own YouTube pools (onair_tv_pools.dart, exact old
-    // playlist/video ids). A name also in the playlist keeps its
-    // playlist row; the rest play from their pool queue.
-    // All 7 names, Mastiii included, so the category card's
-    // '7 channels' stays true.
-    const virtual = _onairVirtualNames;
-    final missing = [
-      for (final n in virtual)
-        if (!found.any((c) => _lowerName(c).contains(n.toLowerCase()))) n
-    ];
-    return SliverList.builder(
-      itemCount: found.length + missing.length,
+
+    final showJav = AdultGate.enabled.value;
+    if (showJav && ok18 && !_javLogosAsked) {
+      _javLogosAsked = true;
+      _loadJavAirLogos();
+    }
+    final total = _onairCards.length + (showJav ? javAirChannels.length : 0);
+    return SliverGrid.builder(
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: gridCols(context, target: 175),
+        mainAxisExtent: 132 + 18 * fontGrow(context),
+        mainAxisSpacing: 10,
+        crossAxisSpacing: 10,
+      ),
+      itemCount: total,
       itemBuilder: (_, i) {
-        if (i < found.length) {
-          final ch = found[i];
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 10),
+        if (i < _onairCards.length) {
+          final card = _onairCards[i];
+          final row = playlistRow(card.pool);
+          return RepaintBoundary(
             child: _Card(
-              onTap: () => _open(found, i),
-              child: Row(children: [
-                _Logo(ch),
-                const SizedBox(width: 12),
-                Expanded(
-                    child: Text(ch.name,
-                        style: const TextStyle(
-                            fontWeight: FontWeight.w700))),
-                const Icon(Icons.play_arrow),
-              ]),
+              onTap: () => _playVirtual(card.pool),
+              child: _WaveShine(
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(children: [
+                        _virtualLogo(card.id, card.name, row?.logo ?? ''),
+                        const Spacer(),
+                        if (_virtualBusy == card.pool)
+                          const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child:
+                                  CircularProgressIndicator(strokeWidth: 2))
+                        else
+                          _favStar('onair://${card.id}'),
+                      ]),
+                      const Spacer(),
+                      Text(card.name,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w700)),
+                      const Text('OnairTV',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12)),
+                    ]),
+              ),
             ),
           );
         }
-        final name = missing[i - found.length];
-        return Padding(
-          padding: const EdgeInsets.only(bottom: 10),
+        final ch = javAirChannels[i - _onairCards.length];
+        final JavAirSlot? slot =
+            ok18 && JavCatalogue.instance.loaded ? javAirNow(ch.queueKey) : null;
+        return RepaintBoundary(
           child: _Card(
-            onTap: () => _playVirtual(name),
-            child: Row(children: [
-              _Logo(Channel(name, '', 'OnairTV', 'General', '')),
-              const SizedBox(width: 12),
-              Expanded(
-                  child: Text(name,
-                      style: const TextStyle(
-                          fontWeight: FontWeight.w700))),
-              _virtualBusy == name
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.play_arrow),
-            ]),
+            onTap: () => _playJavAir(ch),
+            child: _WaveShine(
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(children: [
+                      Stack(children: [
+                        _javAirLogo(ch.id),
+                        Positioned(
+                          left: 0,
+                          top: 0,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                                color: Colors.red,
+                                borderRadius: BorderRadius.circular(4)),
+                            child: const Text('LIVE',
+                                style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w900)),
+                          ),
+                        ),
+                      ]),
+                      const Spacer(),
+                      if (_virtualBusy == ch.id)
+                        const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2))
+                      else
+                        _favStar('onair://${ch.id}'),
+                    ]),
+                    const Spacer(),
+                    Text(ch.name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w700)),
+                    Text(
+                        slot == null
+                            ? 'OnairTV'
+                            : 'LIVE ${slot.entry.code} · ${slot.offsetLabel} in'
+                                '${slot.next == null ? '' : ' · next ${slot.next!.code}'}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12)),
+                  ]),
+            ),
           ),
         );
       },
     );
   }
 
-  // JAVair MISM/MISM+/GTJ/NEOB (old app virtual channels, exact old
-  // logos from JAVAIR_LOGOS + LIVE badge; only reachable with 18+
-  // ON). Playback queue/resume are written by adult.dart as prefs
-  // javQueue_<id> / javAirResume_<id>; now-playing below is the same
-  // deterministic epoch schedule (javAirNow) the Adult hub shows, so
-  // both surfaces agree. Until a queue exists the tap says so.
-  /// Sliver for the Live CustomScrollView (header scrolls too).
-  Widget _javAir() {
-    final chans = [
-      for (final ch in javAirChannels) (ch.id, ch.name, ch.queueKey),
-    ];
-    return SliverList.builder(
-      itemCount: chans.length,
-      itemBuilder: (_, i) {
-        final (id, name, queueKey) = chans[i];
-        final JavAirSlot? slot = JavCatalogue.instance.loaded
-            ? javAirNow(queueKey)
-            : null;
-        return Padding(
-          padding: const EdgeInsets.only(bottom: 10),
-          child: _Card(
-            onTap: () async {
-              List<String> urls = [];
-              List<String> names = [];
-              List<String> referers = [];
-              int startSec = 0;
-              try {
-                urls = List<String>.from(
-                    jsonDecode(await getPref('javQueue_$id') ?? '[]'));
-                // Resume pref written by adult.dart JAVair (46): seek
-                // into the live slot, aged by wall-clock since saved,
-                // only while it still names the current slot entry.
-                final dynamic resume =
-                    jsonDecode(await getPref('javAirResume_$id') ?? '{}');
-                if (resume is Map) {
-                  names = (resume['names'] as List<dynamic>? ?? <dynamic>[])
-                      .map((dynamic e) => '$e')
-                      .toList();
-                  referers =
-                      (resume['referers'] as List<dynamic>? ?? <dynamic>[])
-                          .map((dynamic e) => '$e')
-                          .toList();
-                  final int savedAt =
-                      (resume['epochSec'] as num?)?.toInt() ?? 0;
-                  final int age = DateTime.now().toUtc()
-                              .millisecondsSinceEpoch ~/
-                          1000 -
-                      savedAt;
-                  if (slot != null &&
-                      '${resume['code'] ?? ''}' == slot.entry.code &&
-                      age >= 0 &&
-                      age < 3600) {
-                    // clamp(0, negative) throws for a <10s entry.
-                    startSec = slot.offsetSec.clamp(
-                        0,
-                        (slot.entry.durationSec - 10)
-                            .clamp(0, 1 << 30));
-                  }
-                }
-              } catch (_) {}
-              if (!mounted) return;
-              if (!AdultGate.open) return;
-              if (urls.isEmpty) {
-                ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                    content: Text(tr('{name} queue is not ready yet').replaceAll('{name}', name))));
-              } else {
-                await play(
-                    urls,
-                    names.length == urls.length
-                        ? names
-                        : [for (final _ in urls) name],
-                    0,
-                    startSec: startSec,
-                    referers: referers.length == urls.length
-                        ? referers
-                        : null);
-              }
-            },
-            child: Row(children: [
-              Stack(children: [
-                _javAirLogo(id),
-                Positioned(
-                  left: 0,
-                  top: 0,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                        color: Colors.red,
-                        borderRadius: BorderRadius.circular(4)),
-                    child: const Text('LIVE',
-                        style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w900)),
-                  ),
-                ),
-              ]),
-              const SizedBox(width: 12),
-              Expanded(
-                  child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(name,
-                      style: const TextStyle(fontWeight: FontWeight.w700)),
-                  if (slot != null)
-                    Text(
-                        'LIVE ${slot.entry.code} · ${slot.offsetLabel} in'
-                        '${slot.next == null ? '' : ' · next ${slot.next!.code}'}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12)),
-                ],
-              )),
-              const Chip(
-                  label: Text('18+', style: TextStyle(fontSize: 11)),
-                  visualDensity: VisualDensity.compact),
-              const Icon(Icons.play_arrow),
-            ]),
-          ),
-        );
-      },
+  Widget _favStar(String url) {
+    final fav = favorites.value.contains(url);
+    return IconButton(
+      tooltip: 'Favorite',
+      icon: Icon(fav ? Icons.star : Icons.star_border),
+      onPressed: () => toggleFavorite(url),
     );
+  }
+
+  /// Exact old logo artwork embedded (onair_tv_logos.dart) in the
+  /// dark rounded tile from the screenshots; playlist tvg-logo
+  /// only for Pabna/Mastiii which had no embedded PNG.
+  Widget _virtualLogo(String id, String name, String playlistLogo) {
+    final b64 = onairTvLogoB64[id] ?? '';
+    Widget inner;
+    if (b64.isNotEmpty) {
+      final bytes = _logoBytes[id] ??= base64Decode(b64);
+      inner = Image.memory(bytes,
+          cacheWidth: 192,
+          fit: BoxFit.contain,
+          errorBuilder: (_, __, ___) =>
+              ChannelLogo(name: name, logo: '', size: 46));
+    } else {
+      inner = ChannelLogo(
+          name: name, logo: playlistLogo, size: 46, dataSaver: dataSaver.value);
+    }
+    return Container(
+      width: 52,
+      height: 52,
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: const Color(0xCC0B0B12),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: inner,
+    );
+  }
+
+  /// JAVair tap plays the channel directly (old app): PIN first if
+  /// 18+ is enabled but locked, then resolve from the deterministic
+  /// live slot forward (same schedule/resolve as the Adult hub
+  /// JavAirScreen), seek into the slot, queue the next entries.
+  Future<void> _playJavAir(JavAirChannel ch) async {
+    if (_virtualBusy.isNotEmpty) return;
+    if (!AdultGate.open) {
+      if (!await askAdultPin(context, tr('Adult PIN'))) return;
+      if (!mounted || !AdultGate.open) return;
+      setState(() => ok18 = true);
+    }
+    setState(() => _virtualBusy = ch.id);
+    try {
+      await JavCatalogue.instance.load();
+      setLearnedDurationsJson(await getPref('learnedDurations'));
+      final JavAirSlot? slot = javAirNow(ch.queueKey);
+      final queue = javAirQueueFromNow(ch.queueKey);
+      final urls = <String>[];
+      final names = <String>[];
+      final referers = <String>[];
+      var firstCode = '';
+      var blocked = false;
+      var i = 0;
+      while (urls.length < 8 && i < queue.length && i < 40) {
+        final batch = queue.skip(i).take(6).toList();
+        i += batch.length;
+        final results =
+            await Future.wait(batch.map(resolveJavAirEntry));
+        for (var j = 0; j < batch.length; j++) {
+          if (results[j].blocked) blocked = true;
+          final AdultServer? srv = results[j].server;
+          if (srv != null &&
+              srv.playUrl.isNotEmpty &&
+              !isAdStreamUrl(srv.playUrl) &&
+              urls.length < 8 &&
+              !urls.contains(srv.playUrl) &&
+              !names.contains('${ch.name} · ${batch[j].code}')) {
+            if (urls.isEmpty) firstCode = batch[j].code;
+            urls.add(srv.playUrl);
+            names.add('${ch.name} · ${batch[j].code}');
+            referers.add(srv.pageUrl);
+          }
+        }
+      }
+      if (!mounted) return;
+      if (urls.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(blocked
+                ? tr('SupJav needs Verify — open the Adult hub, tap Verify, then tap the channel again.')
+                : '${ch.name} ${tr('stream is not available right now, try again.')}')));
+        return;
+      }
+      if (!AdultGate.open) return;
+      final JavAirSlot? fresh = javAirNow(ch.queueKey);
+      final JavAirSlot? liveSlot =
+          (fresh != null && fresh.entry.code == firstCode) ? fresh : slot;
+      final int cap = liveSlot == null
+          ? 0
+          : (liveSlot.entry.durationSec - 10).clamp(0, 1 << 30);
+      final int startSec =
+          (liveSlot != null && firstCode == liveSlot.entry.code)
+              ? liveSlot.offsetSec.clamp(0, cap)
+              : 0;
+      await play(urls, names, 0, startSec: startSec, referers: referers);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(
+                '${ch.name} ${tr('stream is not available right now, try again.')}')));
+      }
+    } finally {
+      if (mounted) setState(() => _virtualBusy = '');
+    }
   }
 
   List<(String, int)>? _catEntries;
@@ -1103,7 +1184,7 @@ class _LiveScreenState extends State<LiveScreen> {
                   const Icon(Icons.sensors),
                   const SizedBox(height: 6),
                   const Text('OnairTV', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-                  const Text('7 channels'),
+                  Text('$_onairTvCount channels'),
                 ]));
           }
           final (key, count) = entries[i - 1];
@@ -1230,7 +1311,7 @@ class _Card extends StatelessWidget {
         radius: 18,
         padding: const EdgeInsets.all(12),
         onTap: onTap,
-        child: Stack(fit: StackFit.expand, children: [
+        child: Stack(children: [
           child,
           if (ok != null)
             Positioned(
@@ -1252,4 +1333,87 @@ class _Logo extends StatelessWidget {
   Widget build(BuildContext context) {
     return ChannelLogo(name: ch.name, logo: ch.logo, size: 46, dataSaver: dataSaver.value);
   }
+}
+
+/// Magical wave: a soft light band sweeping across the glass
+/// card (Ruposh's appearance video), over the static GlassShine
+/// reflection + GlassEdge rim. Lite graphics / non-liquid styles
+/// keep the plain card; the sweep is paint-only, no rebuild of
+/// the card content.
+class _WaveShine extends StatefulWidget {
+  const _WaveShine({required this.child});
+  final Widget child;
+  @override
+  State<_WaveShine> createState() => _WaveShineState();
+}
+
+class _WaveShineState extends State<_WaveShine>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 4200))
+    ..repeat();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (styleOf(context) != 'liquid' || gfxOf(context) == 'lite') {
+      return widget.child;
+    }
+    return Stack(children: [
+      widget.child,
+      Positioned.fill(
+        child: IgnorePointer(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(18),
+            child: AnimatedBuilder(
+              animation: _c,
+              builder: (_, __) => CustomPaint(
+                painter: _WavePainter(_c.value),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ]);
+  }
+}
+
+class _WavePainter extends CustomPainter {
+  const _WavePainter(this.t);
+  final double t; // 0..1 sweep progress
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // Band travels left->right with a pause built into the cycle
+    // (t mapped so the shine crosses in the first 55%).
+    final x = (t / 0.55).clamp(0.0, 1.0);
+    if (x >= 1) return;
+    final cx = -size.width * 0.6 + x * size.width * 2.2;
+    final rect = Rect.fromLTWH(cx - size.width * 0.55, 0,
+        size.width * 1.1, size.height);
+    canvas.drawRect(
+      Offset.zero & size,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.centerLeft,
+          end: Alignment.centerRight,
+          colors: const [
+            Color(0x00FFFFFF),
+            Color(0x14FFFFFF),
+            Color(0x2EFFFFFF),
+            Color(0x14FFFFFF),
+            Color(0x00FFFFFF),
+          ],
+          stops: const [0, .35, .5, .65, 1],
+        ).createShader(rect),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_WavePainter old) => old.t != t;
 }
