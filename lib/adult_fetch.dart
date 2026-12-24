@@ -29,7 +29,7 @@ import 'bridge.dart'
 import 'i18n.dart' show tr;
 import 'show_fetch.dart'
     show extractDirectStream, isDirectStreamUrl, isLandingEmbedUrl,
-        probeStreamUrl;
+        probeStreamUrl, resolveDoodPassMd5;
 
 /// Existing Onair Worker. Keys live in the Worker, never in the app.
 const String adultWorkerUrl = 'https://onair-ai.tausif01729.workers.dev';
@@ -3227,7 +3227,9 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
     // Redirect landed on the file itself (never an ad/preview file).
     if (isDirectStreamUrl(r.url) && !_isJunkStreamUrl(r.url)) return r.url;
     if (_isJunkStreamUrl(r.url)) return null;
-    final String? direct = extractDirectStream(r.body, r.url);
+    String? direct = extractDirectStream(r.body, r.url);
+    // Doodstream family (xMovies dood rows): pass_md5 second call.
+    direct ??= await resolveDoodPassMd5(r.body, r.url);
     if (direct != null &&
         !isLandingEmbedUrl(direct) &&
         !_isJunkStreamUrl(direct)) {
@@ -3255,7 +3257,22 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
     return null;
   }
 
-  final String? direct = await fromPage(embed, ref, 0);
+  String? direct = await fromPage(embed, ref, 0);
+  // JS-built embed players (xMovies dood/mixdrop/streamtape played
+  // in the browser, raw HTML carried no file): rendered page via
+  // the hidden browser (old hiddenPageText), then extract again.
+  if (direct == null && isLandingEmbedUrl(embed)) {
+    final String? rendered =
+        await nativeHiddenPage(embed, waitFor: 'video', timeoutSec: 14);
+    if (rendered != null && rendered.isNotEmpty) {
+      direct = extractDirectStream(rendered, embed);
+      direct ??= await resolveDoodPassMd5(rendered, embed);
+      if (direct != null &&
+          (isLandingEmbedUrl(direct) || _isJunkStreamUrl(direct))) {
+        direct = null;
+      }
+    }
+  }
   if (direct == null) return;
   server.streamUrl = direct;
   if (!_hostOf(embed).contains('javhdz')) {
