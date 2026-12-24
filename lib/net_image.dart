@@ -7,6 +7,14 @@ import 'package:flutter/widgets.dart';
 
 /// Image.network with a disk cache: a poster is downloaded once, then
 /// read from storage (also after an app restart).
+String _sized(String url, double? width) {
+  if (width == null || !width.isFinite || width > 220) return url;
+  final String want = width <= 130 ? 'w342' : 'w500';
+  return url.replaceFirst(
+      RegExp(r'(image\.tmdb\.org/t/p/)(?:original|w780|w500|w342)'),
+      '\$1$want');
+}
+
 class CachedImage extends Image {
   CachedImage(
     String url, {
@@ -38,7 +46,7 @@ class CachedImage extends Image {
                         ? (width * 3).round()
                         : null),
                 cacheHeight,
-                DiskImage(url, headers: headers)));
+                DiskImage(_sized(url, width), headers: headers)));
 }
 
 @immutable
@@ -47,11 +55,11 @@ class DiskImage extends ImageProvider<DiskImage> {
   final String url;
   final Map<String, String>? headers;
 
-  static const _maxAge = Duration(days: 7);
-  static const _maxBytes = 200 << 20;
+  static const _maxAge = Duration(days: 30);
+  static const _maxBytes = 400 << 20;
   static final HttpClient _client = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 8)
-    ..maxConnectionsPerHost = 8;
+    ..connectionTimeout = const Duration(seconds: 4)
+    ..maxConnectionsPerHost = 16;
   // Download concurrency cap + in-flight dedupe: a fling used to
   // spawn unbounded parallel downloads/decodes, and the same URL
   // at 300/360/420 cacheWidth downloaded 3x before the first save.
@@ -88,6 +96,23 @@ class DiskImage extends ImageProvider<DiskImage> {
         total -= s.size;
       }
     } catch (_) {}
+  }
+
+  static void prefetch(Iterable<String> urls) {
+    for (final u in urls.take(24)) {
+      if (u.isEmpty || _dead.contains(u)) continue;
+      unawaited(() async {
+        try {
+          final f = File('${(await _dir).path}/${_name(u)}');
+          if (await f.exists()) return;
+          final bytes = await _inflight.putIfAbsent(
+              '$u|0',
+              () => DiskImage(u)
+                  ._downloadCapped(StreamController<ImageChunkEvent>()));
+          await _save(f, bytes);
+        } catch (_) {}
+      }());
+    }
   }
 
   static String _name(String url) {
@@ -154,7 +179,7 @@ class DiskImage extends ImageProvider<DiskImage> {
 
   Future<Uint8List> _downloadCapped(
       StreamController<ImageChunkEvent> chunks) async {
-    if (_active >= 8) {
+    if (_active >= 24) {
       final Completer<void> wait = Completer<void>();
       _queue.add(wait);
       await wait.future;
@@ -164,15 +189,16 @@ class DiskImage extends ImageProvider<DiskImage> {
       return await _download(chunks);
     } finally {
       _active--;
-      if (_queue.isNotEmpty) _queue.removeAt(0).complete();
+      if (_queue.isNotEmpty) _queue.removeLast().complete();
     }
   }
 
   Future<Uint8List> _download(
       StreamController<ImageChunkEvent> chunks) async {
     if (_dead.contains(url)) throw StateError('dead image: $url');
-    const limit = Duration(seconds: 12);
+    const limit = Duration(seconds: 7);
     final request = await _client.getUrl(Uri.base.resolve(url)).timeout(limit);
+    request.headers.set(HttpHeaders.acceptHeader, 'image/webp,image/*,*/*;q=0.8');
     headers?.forEach((k, v) => request.headers.set(k, v));
     final response = await request.close().timeout(limit);
     final code = response.statusCode;
