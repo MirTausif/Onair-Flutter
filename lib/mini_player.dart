@@ -1087,9 +1087,22 @@ class _MiniWatchState extends State<MiniWatchScreen>
         if (at > 0) await _send('seekTo', {'positionMs': at});
       }
       if (err.isNotEmpty) {
-        // Two consecutive error polls (~0.8 s) before giving up on
-        // this server: one flicker must not skip a playable one.
-        if (++_errTicks >= 2) {
+        // Unsupported-container / parse errors are definitive
+        // for THIS file (Streamtape get_video JSON/HTML body:
+        // 'failed parsing unsupported', 2026-12-25) — waiting
+        // two polls only delayed auto-next to Mixdrop/Dood.
+        // Give up on this server at once; _onStreamError tries
+        // every remaining queue server (green>yellow>red tail)
+        // and reports only after ALL of them failed.
+        final String lowErr = err.toLowerCase();
+        final bool definitive = lowErr.contains('unsupported') ||
+            lowErr.contains('parsing') ||
+            lowErr.contains('container') ||
+            lowErr.contains('unrecognized') ||
+            lowErr.contains('malformed');
+        // Other errors: two consecutive polls (~0.8 s) before
+        // giving up; one flicker must not skip a playable one.
+        if (definitive || ++_errTicks >= 2) {
           _errTicks = 0;
           _onStreamError('PLAYER ERROR $err');
         }

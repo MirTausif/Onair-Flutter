@@ -22,11 +22,6 @@ class _FpsMeterState extends State<FpsMeter> {
   int _lastTick = 0, _lastDraw = 0, _frames = 0;
   int _slow = 0, _hangs = 0, _hangMs = 0, _hangAt = 0;
   double _fps = 0, _worst = 0, _hz = 60;
-  // Compact by default (Part20): the full 8-line panel sat over
-  // the header/search/back button on every page. One small chip
-  // top-right; tap expands the full panel, tap again collapses.
-  bool _open = false;
-  String _shown = '';
 
   void _timings(List<FrameTiming> list) {
     final now = _up.elapsedMilliseconds;
@@ -46,27 +41,18 @@ class _FpsMeterState extends State<FpsMeter> {
     final now = _up.elapsedMilliseconds;
     final gap = now - _lastTick;
     _lastTick = now;
-    // A 250ms timer arriving very late = the main thread was
-    // blocked. (100ms tick + 500ms repaint made the meter itself
-    // a steady source of frame work while measuring hangs.)
+    // A 100ms timer arriving very late = the main thread was blocked.
     // Gaps over 30s are the app sitting in the background.
-    if (gap > 600 && gap < 30000) {
+    if (gap > 350 && gap < 30000) {
       _hangs++;
-      _hangMs = gap - 250;
+      _hangMs = gap - 100;
       _hangAt = now;
     }
-    if (now - _lastDraw < 1000) return;
+    if (now - _lastDraw < 500) return;
     _fps = _frames * 1000 / (now - _lastDraw);
     _frames = 0;
     _lastDraw = now;
     _recent.removeWhere((e) => now - e.$1 > 1000);
-    // Compact chip with the same FPS/HANG text needs no repaint.
-    if (!_open &&
-        _shown ==
-            '${_fps.toStringAsFixed(0)} FPS'
-                '${_hangs == 0 ? '' : '  HANG $_hangs'}') {
-      return;
-    }
     if (mounted) setState(() {});
   }
 
@@ -74,7 +60,7 @@ class _FpsMeterState extends State<FpsMeter> {
   void initState() {
     super.initState();
     SchedulerBinding.instance.addTimingsCallback(_timings);
-    _tick = Timer.periodic(const Duration(milliseconds: 250), _onTick);
+    _tick = Timer.periodic(const Duration(milliseconds: 100), _onTick);
   }
 
   @override
@@ -102,7 +88,7 @@ class _FpsMeterState extends State<FpsMeter> {
     final now = _up.elapsedMilliseconds;
     final cache = PaintingBinding.instance.imageCache;
     final cat = JavCatalogue.instance;
-    final full = [
+    final text = [
       'T ${now ~/ 1000}s   ${_fps.toStringAsFixed(0)} FPS / ${_hz.toStringAsFixed(0)}Hz',
       'UI  avg/max ${_avgMax((e) => e.$2)}',
       'GPU avg/max ${_avgMax((e) => e.$3)}',
@@ -116,22 +102,15 @@ class _FpsMeterState extends State<FpsMeter> {
       if (slowPage.isNotEmpty)
         'PAGE $slowPage (${DateTime.now().difference(slowPageAt!).inSeconds}s ago)',
     ].join('\n');
-    final text = _open
-        ? full
-        : '${_fps.toStringAsFixed(0)} FPS'
-            '${_hangs == 0 ? '' : '  HANG $_hangs'}';
-    _shown = text;
     return Positioned(
       top: MediaQuery.paddingOf(context).top + 6,
-      right: 8,
-      child: RepaintBoundary(
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: () => setState(() => _open = !_open),
+      left: 8,
+      child: IgnorePointer(
+        child: RepaintBoundary(
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+            padding: const EdgeInsets.all(6),
             decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: .55),
+              color: Colors.black.withValues(alpha: .65),
               borderRadius: BorderRadius.circular(8),
             ),
             child: Text(text,

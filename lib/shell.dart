@@ -8,7 +8,6 @@ import 'adult.dart' show AdultGate, adultSettingsBuilder, showAdultPinDialog;
 import 'bridge.dart';
 import 'cast.dart';
 import 'community.dart';
-import 'fps_meter.dart' show FpsMeter;
 import 'gaming.dart';
 import 'home.dart';
 import 'icons.dart';
@@ -491,14 +490,9 @@ class _ShellState extends State<Shell> {
                       : const SizedBox(),
                 ]),
               ),
-              // Claude merge extracted fps_meter.dart but the
-              // overlay was never wired back into the shell:
-              // the Settings toggle flipped a pref nothing drew.
-              ValueListenableBuilder<bool>(
-                valueListenable: fpsMeterOn,
-                builder: (_, bool on, __) =>
-                    on ? const FpsMeter() : const SizedBox(),
-              ),
+              // FPS overlay is drawn once in main.dart above the
+              // whole Navigator (Claude wiring); a second copy
+              // here stacked a duplicate meter over every tab.
             ]),
           ),
           bottomNavigationBar: _NavBar(index: tab, onTap: _go),

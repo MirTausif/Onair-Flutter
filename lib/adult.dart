@@ -5769,6 +5769,12 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
   // (was Western-only; category search had neither).
   final AdultSearchFilter _filter = AdultSearchFilter();
   List<JavItem> get _shown => _filter.apply(_items);
+  // Beta-141 category had no filter/trailer reload; Part15 added
+  // _load() on filter change with no generation guard, so a page
+  // load already in flight appended its old-filter cards into
+  // the fresh list and _page++ skipped the new list's page 2.
+  // Mirror western/studio/show: stale load/page never lands.
+  int _loadGen = 0;
   String get _q =>
       _categoryQuery(widget.name);
 
@@ -5804,6 +5810,7 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
 
   Future<void> _load({bool preserve = false}) async {
     if (!AdultGate.open) return;
+    final int gen = ++_loadGen;
     // preserve = back from the Verify browser (58/66): keep the
     // exact list/scroll/page the user left; the cleared site's
     // cards append below instead of the grid resetting to empty.
@@ -5825,7 +5832,7 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
           onItems: (List<JavItem> incoming) {
         // Progressive: cards paint as each site lands instead of
         // waiting for the slowest of 14 sites.
-        if (!mounted) return;
+        if (!mounted || gen != _loadGen) return;
         final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
         final List<JavItem> add =
             incoming.where((JavItem e) => seen.add(e.url)).toList();
@@ -5833,12 +5840,12 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
           setState(() => _items = <JavItem>[..._items, ...add]);
         }
       }, onVerify: (AdultSite s) {
-        if (!mounted) return;
+        if (!mounted || gen != _loadGen) return;
         if (!_verify.any((AdultSite e) => e.id == s.id)) {
           setState(() => _verify = <AdultSite>[..._verify, s]);
         }
       });
-      if (mounted && r.isNotEmpty) {
+      if (mounted && gen == _loadGen && r.isNotEmpty) {
         final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
         setState(() => _items = <JavItem>[
               ..._items,
@@ -5849,18 +5856,31 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
     } catch (e) {
       if (kDebugMode) debugPrint('adult category ${widget.name} failed: $e');
     } finally {
-      if (mounted) setState(() => _busy = false);
-      _queueMaybeMore();
+      if (mounted && gen == _loadGen) {
+        setState(() => _busy = false);
+        _queueMaybeMore();
+      }
     }
   }
 
   Future<void> _more() async {
     if (_busy || _moreBusy || _moreEnd || !AdultGate.open) return;
+    // Hard page cap + shown-growth chain (crash hunt B): a
+    // filter-hidden page grew _items, reset fails, and the
+    // unconditional finally-chain fetched every remaining
+    // page from all sites while nearEnd stayed true on the
+    // short grid. Cap 30; chain only on shown growth/fails.
+    if (_page >= 30) {
+      _moreEnd = true;
+      return;
+    }
+    final int gen = _loadGen;
     setState(() => _moreBusy = true);
     // Cards already shown before this page: fresh = growth, so a
     // progressive landing counts even though the final list then
     // dedupes to nothing new.
     final int before = _items.length;
+    final int shownBefore = _shown.length;
     try {
       // Progressive like page 1 (62 batch late): each site's cards
       // append as it lands, url-deduped, instead of the whole
@@ -5869,7 +5889,7 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
           enabled: AdultGate.enabledSiteIds,
           keepTrailers: _filter.keepTrailers,
           page: _page + 1, onItems: (List<JavItem> incoming) {
-        if (!mounted) return;
+        if (!mounted || gen != _loadGen) return;
         final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
         final List<JavItem> add =
             incoming.where((JavItem e) => seen.add(e.url)).toList();
@@ -5878,7 +5898,7 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
           setState(() => _items = <JavItem>[..._items, ...add]);
         }
       });
-      if (!mounted) return;
+      if (!mounted || gen != _loadGen) return;
       final Set<String> seen = _items.map((JavItem i) => i.url).toSet();
       final List<JavItem> fresh =
           r.where((JavItem i) => seen.add(i.url)).toList();
@@ -5900,12 +5920,18 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
       });
     } catch (e) {
       if (kDebugMode) debugPrint('adult category more failed: $e');
-      if (mounted && ++_moreFails >= 3) {
+      if (mounted && gen == _loadGen && ++_moreFails >= 3) {
         setState(() => _moreEnd = true);
       }
     } finally {
       if (mounted) setState(() => _moreBusy = false);
-      _queueMaybeMore();
+      // Stale page (filter reload mid-page): the fresh short
+      // grid still needs its chain; _maybeMore rechecks busy/end.
+      if (gen != _loadGen ||
+          _shown.length > shownBefore ||
+          _moreFails > 0) {
+        _queueMaybeMore();
+      }
     }
   }
 
@@ -8406,12 +8432,26 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     // then dropped them all — a Dart-probe 404 (CDN token bound
     // to the native UA/cookie jar the probe does not send)
     // became Stream not found without the player ever trying
-    // (Part7/24). Red beside any green/yellow still never queues.
+    // (Part7/24).
+    // Western own-site red STREAM rows queue in the tail too
+    // (2026-12-25 xMovies/AnalVids): Streamtape yellow died
+    // 'failed parsing unsupported' as the ONLY queue row while
+    // Mixdrop/Dood (extracted file, probe-red on a slow CDN)
+    // sat 'not tried' outside the queue — auto-next had
+    // nowhere to go and the report fired after 1 attempt.
+    // Red stream rows sit after every green/yellow (order is
+    // _orderedVariants'), so they only play when all proven/
+    // unproven servers already failed; report only after ALL
+    // servers were really tried. Embed-only red rows still
+    // never queue (landing HTML, urlOf drops them). JAV
+    // unchanged: red beside green/yellow still never queues.
     final bool onlyRed = ordered.isNotEmpty &&
         ordered.every((AdultServer s) => s.status == 0);
     return <MiniVariant>[
       for (final AdultServer s in ordered)
-        if ((s.status != 0 || onlyRed) &&
+        if ((s.status != 0 ||
+                onlyRed ||
+                (_western && s.streamUrl.isNotEmpty)) &&
             urlOf(s).isNotEmpty &&
             !isAdStreamUrl(urlOf(s)) &&
             seenUrl.add(urlOf(s)))
@@ -8552,9 +8592,24 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
               s.status >= 1 || s.streamUrl.isNotEmpty)
           .toList();
     }
+    // Western red-stream tail (see _toVariants): every own
+    // server with an extracted file stays in the queue behind
+    // green/yellow, xMovies Mixdrop/Dood included, so an
+    // unsupported/parse-fail head auto-nexts through ALL
+    // servers before any report. JAV: no red tail.
+    final List<AdultServer> redTail = _western
+        ? (_servers
+            .where((AdultServer s) =>
+                s != first &&
+                s.status == 0 &&
+                s.streamUrl.isNotEmpty &&
+                !isAdStreamUrl(s.playUrl))
+            .toList()
+          ..sort(_serverOrder))
+        : const <AdultServer>[];
     final List<AdultServer> ordered = first == null
         ? (usable.isNotEmpty
-            ? usable
+            ? <AdultServer>[...usable, ...redTail]
             : _servers
                 .where((AdultServer s) => s.playUrl.isNotEmpty)
                 .toList()
@@ -8567,8 +8622,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 // (Part8/29). Red taps still queue last.
                 first.status >= 1 ||
                 !usable.any((AdultServer s) => s.status == 2)
-            ? <AdultServer>[first, ...usable]
-            : <AdultServer>[...usable, first]);
+            ? <AdultServer>[first, ...usable, ...redTail]
+            : <AdultServer>[...usable, first, ...redTail]);
     final List<MiniVariant> variants = _toVariants(ordered);
     if (variants.isEmpty && mounted && !_western) {
       setState(() => _note = tr('Stream not found — try Refresh / Verify'));
@@ -9400,6 +9455,10 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
   Future<void> _moreStudio() async {
     final String q = _q.trim();
     if (q.isEmpty || _busy || _moreBusy || _moreEnd || !AdultGate.open) {
+      return;
+    }
+    if (_page >= 30) {
+      _moreEnd = true;
       return;
     }
     final int gen = _searchGen;
@@ -15865,6 +15924,10 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
     if (_busy || _moreBusy || _moreEnd || !AdultGate.open) {
       return; // empty q pages the browse list (Part16)
     }
+    if (_page >= 30) {
+      _moreEnd = true;
+      return;
+    }
     final int gen = _searchGen;
     setState(() => _moreBusy = true);
     final int before = _items.length;
@@ -15927,8 +15990,13 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
       if (mounted) setState(() => _moreBusy = false);
       // Chain only if the filtered grid actually grew (or a
       // bounded retry is owed): a page the duration filter hides
-      // whole must not auto-fetch every remaining page.
-      if (_shown.length > shownBefore || _moreFails > 0) {
+      // whole must not auto-fetch every remaining page. A stale
+      // page (new search mid-page) still queues: shownBefore was
+      // the old list's, and the fresh short grid cannot scroll
+      // to retrigger by itself.
+      if (gen != _searchGen ||
+          _shown.length > shownBefore ||
+          _moreFails > 0) {
         _queueMaybeMore();
       }
     }
@@ -16112,6 +16180,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
 
   void _maybeMorePordaxStrip() {
     if (_pordaxSearchBusy || _pordaxSearchEnd ||
+        _pordaxSearchPage >= 30 ||
         _pordaxSearchItems.isEmpty || _pordaxQuery.isEmpty ||
         !AdultGate.open) {
       return;
@@ -16183,6 +16252,10 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   Future<void> _morePordax() async {
     if (_pordaxBusy || _pordaxMoreEnd || _pordaxFilter.isEmpty ||
         !AdultGate.open) {
+      return;
+    }
+    if (_pordaxPage >= 30) {
+      _pordaxMoreEnd = true;
       return;
     }
     final String filter = _pordaxFilter;
@@ -16331,6 +16404,10 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
 
   Future<void> _more() async {
     if (_page1Busy || _moreBusy || _moreEnd || !AdultGate.open) return;
+    if (_page >= 30) {
+      _moreEnd = true;
+      return;
+    }
     if (widget.title == 'Hentai' && _pordaxFilter.isNotEmpty) return;
     final int gen = _loadGen;
     setState(() => _moreBusy = true);
@@ -16488,6 +16565,10 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                     _pordaxQuery = q.trim();
                     _pordaxSearchPage = 1;
                     _pordaxSearchEnd = false;
+                    // A strip page still in flight for the old
+                    // query returns on mismatch without clearing
+                    // busy; reset here or strip scroll dies.
+                    _pordaxSearchBusy = false;
                   });
                   pordaxSearch(q, section: 'anime')
                       .then((List<PordaxPost> r) {
@@ -16890,6 +16971,10 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
 
   Future<void> _more() async {
     if (_moreBusy || _moreEnd || !AdultGate.open) return;
+    if (_page >= 30) {
+      _moreEnd = true;
+      return;
+    }
     final int gen = _gen;
     setState(() => _moreBusy = true);
     // Part17: search scrolls to page 2-3+ like browse.
@@ -17699,6 +17784,10 @@ class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
 
   Future<void> _more() async {
     if (_busy || _moreBusy || _moreEnd || !AdultGate.open) return;
+    if (_page >= 30) {
+      _moreEnd = true;
+      return;
+    }
     setState(() => _moreBusy = true);
     final int before = _items.length;
     try {
@@ -18394,6 +18483,10 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
   void _maybeMore() {
     if (_busy || _moreBusy || _moreEnd || _creators.isEmpty ||
         _source == 'Saved' || _source == 'Liked' || !AdultGate.open) {
+      return;
+    }
+    if (_page >= 30) {
+      _moreEnd = true;
       return;
     }
     if (!_gridScroll.hasClients ||

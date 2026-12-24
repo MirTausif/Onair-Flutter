@@ -1075,11 +1075,23 @@ class _ShowScreenState extends State<ShowScreen> {
         !AdultGate.open) {
       return;
     }
+    // Hard cap: no search pages forever, whatever the sites
+    // answer (adult.dart western-more stale-page caps twin).
+    if (_adultPage >= 30) {
+      _adultMoreEnd = true;
+      return;
+    }
     final int gen = _adultGen;
     final String kind = _adultKindQ;
     final String q = _adultQuery;
     final int page = _adultPage + 1;
     final int before = _adultMerged.length;
+    // End-count on SHOWN growth, not merged: a page the adult
+    // filter hides whole grew _adultMerged, reset the fail
+    // count, and auto-fetched every remaining page (crash
+    // loop above). Mirror adult.dart western-more: shown grew
+    // = reset; merged-only/empty = bounded fails, then End.
+    final int shownBefore = _adultShown.length;
     setState(() => _adultMoreBusy = true);
     try {
       if (kind == 'JAV') {
@@ -1125,12 +1137,19 @@ class _ShowScreenState extends State<ShowScreen> {
       }
       if (!mounted || gen != _adultGen) return;
       setState(() {
-        if (_adultMerged.length > before) {
+        if (_adultShown.length > shownBefore) {
           _adultPage = page;
           _adultMoreFails = 0;
+        } else if (_adultMerged.length > before) {
+          // Page arrived but filter hid it whole: advance past
+          // it (never refetch the same page) and count the
+          // stale page; 2 in a row = End of results.
+          _adultPage = page;
+          if (++_adultMoreFails >= 2) _adultMoreEnd = true;
         } else if (++_adultMoreFails >= 3) {
           _adultMoreEnd = true;
         }
+        if (_adultPage >= 30) _adultMoreEnd = true;
       });
     } catch (_) {
       if (mounted && gen == _adultGen && ++_adultMoreFails >= 3) {
@@ -1139,6 +1158,13 @@ class _ShowScreenState extends State<ShowScreen> {
     } finally {
       if (mounted && gen == _adultGen) {
         setState(() => _adultMoreBusy = false);
+        // Short/filter-hidden grid cannot scroll, so no scroll
+        // trigger would ever fire again: chain the next page
+        // until the grid fills or the bounded fails/cap end it.
+        if (!_adultMoreEnd && _adultShown.length < 24) {
+          WidgetsBinding.instance
+              .addPostFrameCallback((_) => _moreAdultSearch());
+        }
       }
     }
   }
@@ -1235,8 +1261,10 @@ class _ShowScreenState extends State<ShowScreen> {
         if (mounted && gen == _adultGen) {
           setState(() => _adultBusy = false);
           // Short first page cannot scroll, so no scroll trigger
-          // would ever fire: chain page 2 by itself.
-          if (_adultMerged.length < 24 && _adultMerged.isNotEmpty) {
+          // would ever fire: chain page 2 by itself. Shown, not
+          // merged: a filter-hidden page 1 can merge 24+ and
+          // still show almost nothing.
+          if (_adultShown.length < 24 && _adultMerged.isNotEmpty) {
             WidgetsBinding.instance
                 .addPostFrameCallback((_) => _moreAdultSearch());
           }
@@ -2676,8 +2704,22 @@ class _ShowScreenState extends State<ShowScreen> {
       onNotification: (ScrollNotification n) {
         // Part14: near the end of adult/JAV search results the
         // next website page loads by itself (no Load more tap).
-        if (_adultKind &&
+        // ONLY a real user scroll of THIS list (depth 0): the
+        // old any-notification handler also caught
+        // ScrollMetricsNotification from layout/keyboard/dropdown
+        // open, and with few/filter-hidden results
+        // pixels >= max-1400 is always true, so every metrics
+        // change (incl. the more-spinner sliver toggling)
+        // fetched another page from all western sites forever
+        // -- keyboard/dropdown freeze + crash (2026-12-25).
+        // Covers JAV / Adult Content / Adult Web Series alike
+        // (same handler, _adultKind).
+        if (n is ScrollUpdateNotification &&
+            n.depth == 0 &&
+            n.metrics.axis == Axis.vertical &&
+            _adultKind &&
             query.trim().isNotEmpty &&
+            n.metrics.maxScrollExtent > 0 &&
             n.metrics.pixels >= n.metrics.maxScrollExtent - 1400) {
           _moreAdultSearch();
         }

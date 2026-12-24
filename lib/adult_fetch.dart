@@ -5626,47 +5626,101 @@ Future<List<AdultServer>> _westernServers(
       }
       break;
     case 'analvids':
-      // Live shape 2026-12-25: the watch page server-renders one
-      // <video> whose <source src="https://cdn77-video.gtflixtv
-      // .com/<token>,<expiry>/.../1.mp4" size="1080"> rungs are
-      // the whole ladder (576/1080/720/360 in page order, size=
-      // is the only quality token; related previews sit in
-      // data-preview= anchors on cdn77-video-preview, junk in
-      // add()). AnalVids had NO named parser: the raw page only
-      // worked via the generic stream scrape + <source> upgrade,
-      // and the hidden-render rescue (slow/blocked plain fetch)
-      // never re-runs that scrape — it seated extractDirectStream's
-      // first mp4, i.e. the page-order 576p/720p rung, quality 0,
-      // single row, no fallback, never highest-first (Problems
-      // 77-79). Parse the size= ladder here so raw AND rendered
-      // pages seat highest (<=1080) first; the western clean
-      // below keeps highest + one fallback (cap 2).
-      final List<(int, String)> rungs = <(int, String)>[];
-      final Set<int> rungQ = <int>{};
-      for (final RegExpMatch m
-          in RegExp(r'<source\b[^>]*>', caseSensitive: false)
-              .allMatches(html)) {
-        final String tag = m.group(0) ?? '';
-        final String raw = RegExp(r'''(?:src|data-src)=["']([^"']+)["']''',
+      // Same template/CDN as PissVids (live 2026-12-25, two
+      // watch pages: <video data-duration="43:37"> with
+      // <source src="https://cdn77-video.gtflixtv.com/<token>,
+      // <expiry>/.../1.mp4" size="1080"> x4, probe 206+ftyp).
+      // Regression 'Stream not found' while PissVids played:
+      // this parser was stricter than its PissVids twin in
+      // every fallback — whole-page scan (a related <source>
+      // could claim a quality slot), size= REQUIRED (a
+      // rendered DOM that drops size= seated 0 rows), no
+      // <video src> fallback (rendered collapse = 0 rows), no
+      // data-duration, and probeStream's native-jar branch
+      // covered pissvids only, so the same slow-first-byte
+      // gtflixtv CDN painted AnalVids rungs yellow/red from
+      // the cookieless Dart probe. Mirror PissVids exactly:
+      // main-block scope, size= optional, video-src fallback,
+      // duration stamp; probe branch below covers both.
+      String avHtml = html;
+      final RegExpMatch? avMain = RegExp(
+              r'<video\b[^>]*data-duration=[^>]*>.*?</video>',
+              caseSensitive: false, dotAll: true)
+          .firstMatch(html);
+      if (avMain != null) avHtml = avMain.group(0) ?? html;
+      List<(int, String)> avRungsOf(String scope) {
+        final List<(int, String)> rungs = <(int, String)>[];
+        for (final RegExpMatch m
+            in RegExp(r'<source\b[^>]*>', caseSensitive: false)
+                .allMatches(scope)) {
+          final String tag = m.group(0) ?? '';
+          final String raw = RegExp(r'''(?:src|data-src)=["']([^"']+)["']''',
+                      caseSensitive: false)
+                  .firstMatch(tag)
+                  ?.group(1) ??
+              '';
+          if (raw.isEmpty) continue;
+          String u = _unescape(raw.trim());
+          if (u.startsWith('//')) u = 'https:$u';
+          // Only a real media file seats (preview-host files
+          // are junk-filtered inside add()).
+          if (!_streamRe.hasMatch(u) || _isJunkStreamUrl(u)) {
+            continue;
+          }
+          int q = int.tryParse(
+                  RegExp(r'''size=["'](\d{3,4})["']''')
+                          .firstMatch(tag)
+                          ?.group(1) ??
+                      '') ??
+              0;
+          if (q < 144 || q > 2160) q = _qualityOf(u);
+          rungs.add((q, u));
+        }
+        return rungs;
+      }
+
+      List<(int, String)> avRungs = avRungsOf(avHtml);
+      // Main block present but rung-less (render shape changed):
+      // whole-page fallback, never 0 rows while the page
+      // carries the ladder outside the block.
+      if (avRungs.isEmpty && avHtml != html) {
+        avRungs = avRungsOf(html);
+      }
+      final bool avSized = avRungs.any(((int, String) r) => r.$1 > 0);
+      final Set<int> avQ = <int>{};
+      ladder(<(int, String)>[
+        for (final (int, String) r in avRungs)
+          if ((!avSized || r.$1 > 0) && avQ.add(r.$1)) r,
+      ]);
+      final RegExpMatch? avDur = RegExp(
+              r'data-duration=["\x27](\d{1,3}):([0-5]\d)(?::([0-5]\d))?["\x27]')
+          .firstMatch(avHtml);
+      if (avDur != null && rows.isNotEmpty) {
+        final int avSec = avDur.group(3) != null
+            ? int.parse(avDur.group(1)!) * 3600 +
+                int.parse(avDur.group(2)!) * 60 +
+                int.parse(avDur.group(3)!)
+            : int.parse(avDur.group(1)!) * 60 +
+                int.parse(avDur.group(2)!);
+        if (avSec > 0) {
+          for (final AdultServer r in rows) {
+            r.durationSec = avSec;
+          }
+        }
+      }
+      if (rows.isEmpty) {
+        // Rendered DOM can collapse the player to a bare
+        // <video src=".../1.mp4"> (current rung only, no
+        // <source> children): seat that file, never 0 rows
+        // (PissVids twin).
+        final String v = RegExp(
+                    r'''<video\b[^>]*(?:src|data-src)=["']([^"']+)["']''',
                     caseSensitive: false)
-                .firstMatch(tag)
+                .firstMatch(avHtml)
                 ?.group(1) ??
             '';
-        final int q = int.tryParse(
-                RegExp(r'''size=["'](\d{3,4})["']''').firstMatch(tag)?.group(1) ??
-                    '') ??
-            0;
-        if (raw.isEmpty || q < 144 || q > 2160) continue;
-        String u = _unescape(raw.trim());
-        if (u.startsWith('//')) u = 'https:$u';
-        // A size= tag pointing at a landing/embed page is not a
-        // stream; only a real media file seats (preview-host
-        // files are junk-filtered inside add()).
-        if (!_streamRe.hasMatch(u) || _isJunkStreamUrl(u)) continue;
-        if (!rungQ.add(q)) continue;
-        rungs.add((q, u));
+        if (v.isNotEmpty) add(v, _qualityOf(v), 5);
       }
-      ladder(rungs);
       break;
   }
   rows.sort((AdultServer a, AdultServer b) {
@@ -6817,13 +6871,37 @@ Future<int> probeStream(AdultServer server,
               server.referer.isNotEmpty ? server.referer : server.pageUrl,
           headers: const <String, String>{'Range': 'bytes=0-65535'},
           timeoutSec: 6);
-      final String body = '${native?['body'] ?? ''}'.trimLeft();
+      final String rawBody = '${native?['body'] ?? ''}';
+      final String body = rawBody.trimLeft();
+      final int stStatus = (native?['status'] as num?)?.toInt() ?? 0;
       if (body.startsWith('{') && body.contains('"status"')) {
         server.status = 0;
         return 0;
       }
+      // Real file head = green proven; 404/410 = red; anything
+      // else (native null/timeout/HTML shell) is honest yellow
+      // HERE — falling through to the generic probe let a
+      // get_video endpoint paint green/yellow on a non-media
+      // 200 and head the queue over Mixdrop, then die in the
+      // player 'failed parsing unsupported' (2026-12-25).
+      // Yellow still queues (behind green, rank order inside
+      // the tier) and auto-nexts on the definitive error.
+      if ((stStatus == 200 || stStatus == 206) &&
+          rawBody.length >= 8 &&
+          rawBody.substring(4, 8) == 'ftyp') {
+        server.status = 2;
+        return 2;
+      }
+      if (stStatus == 404 || stStatus == 410) {
+        server.status = 0;
+        return 0;
+      }
+      server.status = 1;
+      return 1;
     } catch (e) {
       if (kDebugMode) debugPrint('streamtape probe failed: $e');
+      server.status = 1;
+      return 1;
     }
   }
   // Unresolved KVS get_file row (FullPorn/HQPorner resolve timed
@@ -6928,7 +7006,7 @@ Future<int> probeStream(AdultServer server,
   // precedent above), 1 KB Range: 200/206 + ftyp = green
   // proven, 404/410 = red, anything else honest yellow (no
   // second Dart probe burning the click-to-play budget).
-  if (server.site == 'pissvids') {
+  if (server.site == 'pissvids' || server.site == 'analvids') {
     try {
       final Map<dynamic, dynamic>? native = await nativeHttpText(
               server.streamUrl,
@@ -6951,7 +7029,7 @@ Future<int> probeStream(AdultServer server,
         return 0;
       }
     } catch (e) {
-      if (kDebugMode) debugPrint('pissvids native probe failed: $e');
+      if (kDebugMode) debugPrint('pissvids/analvids native probe failed: $e');
     }
     server.status = 1;
     return 1;
