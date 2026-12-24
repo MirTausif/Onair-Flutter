@@ -400,6 +400,20 @@ class MainActivity : FlutterActivity() {
                             .putStringArrayListExtra("audioUrls",
                                 ArrayList(call.argument<List<String>>("audioUrls")
                                     ?: emptyList()))
+                            // OnairTV in-player overlay identity
+                            // (old gbShowOv/javShowOv): channel id,
+                            // logo PNG base64, per-item title/credit.
+                            // Absent = no overlay, player as before.
+                            .putExtra("overlay",
+                                call.argument<String>("overlay"))
+                            .putExtra("overlayLogo",
+                                call.argument<String>("overlayLogo"))
+                            .putStringArrayListExtra("overlayTitles",
+                                ArrayList(call.argument<List<String>>("overlayTitles")
+                                    ?: emptyList()))
+                            .putStringArrayListExtra("overlayCredits",
+                                ArrayList(call.argument<List<String>>("overlayCredits")
+                                    ?: emptyList()))
                         call.argument<Map<String, String>>("headers")?.let {
                             intent.putExtra("headers", HashMap(it))
                         }

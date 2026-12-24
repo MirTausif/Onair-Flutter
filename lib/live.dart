@@ -20,13 +20,21 @@ import 'youtube.dart' show fetchYouTubePlaylist, playYouTubePool;
 import 'adult_fetch.dart'
     show
         AdultServer,
+        AdultSite,
         JavAirChannel,
         JavCatalogue,
         JavAirSlot,
+        JavItem,
+        JavSource,
+        adultGet,
+        allAdultSites,
+        genericAdultList,
         javAirChannels,
         javAirNow,
         javAirQueueFromNow,
+        parseListing,
         resolveJavAirEntry,
+        resolveServers,
         setLearnedDurationsJson;
 
 final gridLayout = ValueNotifier(true);
@@ -782,6 +790,15 @@ class _LiveScreenState extends State<LiveScreen> {
   /// Nothing playable = honest snackbar, never a fake player.
   Future<void> _playVirtual(String name) async {
     if (_virtualBusy.isNotEmpty) return;
+    // Pabna 01:00-04:00 Dhaka adult mode (old gbOpen: pcAdult()
+    // && S.adult -> paOpen). Both conditions or the normal
+    // 150-id pool below — 18+ off never fetches adult content.
+    if (name == 'Pabna' &&
+        pabnaAdultNow() &&
+        AdultGate.enabled.value) {
+      await _playPabnaAdult();
+      return;
+    }
     setState(() => _virtualBusy = name);
     try {
       final rnd = Random();
@@ -873,8 +890,33 @@ class _LiveScreenState extends State<LiveScreen> {
         case 'Mastiii':
           pool = fromIds(mastiiiVideoIds);
       }
-      final played =
-          pool.isEmpty ? 0 : await playYouTubePool(pool, name);
+      // Channel identity for the native in-player overlay
+      // animation (old gbShowOv/edDeco/pkDeco): card id + exact
+      // embedded logo + editv/Phonk premium title map. GaanBangla
+      // shows its logo only in logo mode (old gbLoopText), so
+      // that mode gets its own overlay id.
+      var overlayId = '';
+      for (final c in _onairCards) {
+        if (c.pool == name) overlayId = c.id;
+      }
+      if (name == 'GaanBangla') {
+        final hour = (DateTime.now().toUtc().hour + 6) % 24;
+        final mainMode =
+            (hour >= 5 && hour < 12) || (hour >= 16 && hour < 23);
+        if (!mainMode) overlayId = 'gaan-bangla-logo';
+      }
+      final played = pool.isEmpty
+          ? 0
+          : await playYouTubePool(pool, name,
+              overlay: overlayId,
+              overlayLogo: onairTvLogoB64[
+                      overlayId.replaceAll('-logo', '')] ??
+                  '',
+              overlayTitleMap: name == 'editv'
+                  ? editvTitles
+                  : name == 'Phonk Hub'
+                      ? phonkTitles
+                      : const {});
       if (played == 0 && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Text(tr(
@@ -890,6 +932,163 @@ class _LiveScreenState extends State<LiveScreen> {
       }
     } finally {
       if (mounted) setState(() => _virtualBusy = '');
+    }
+  }
+
+  /// Pabna Cable Vision 01:00-04:00 adult programme (old paOpen/
+  /// paVidMore/paAdMore/paTick): main videos from FullPorn search
+  /// (random PAW keyword, page 1-5, >= 420s or unknown duration,
+  /// PAB title blocklist), break clips from the PAS PissVids/
+  /// AnalVids studios (?size=99, <= 360s first), interleaved
+  /// vid/break like the old break block, best stream first (old
+  /// paBest highest height), first video joined mid-way (old
+  /// paTick seek 5-90%). Only reachable with 18+ enabled inside
+  /// the window; PIN asked first if locked, gate + window
+  /// rechecked before play() so nothing adult leaks if either
+  /// closes mid-fetch (old paTick exits to normal Pabna then).
+  /// Finite native queue: no infinite refill, ticker/about/
+  /// countdown overlay or mid-play 01:00/04:00 switch (those
+  /// live in PlayerActivity, untouched).
+  Future<void> _playPabnaAdult() async {
+    if (!AdultGate.open) {
+      if (!await askAdultPin(context, tr('Adult PIN'))) return;
+      if (!mounted || !AdultGate.open) return;
+      setState(() => ok18 = true);
+    }
+    setState(() => _virtualBusy = 'Pabna');
+    var fellBack = false;
+    try {
+      final rnd = Random();
+      AdultSite? site(String id) {
+        for (final s in allAdultSites) {
+          if (s.id == id) return s;
+        }
+        return null;
+      }
+
+      final fullPorn = site('fullporn');
+      final seen = <String>{};
+      bool keep(JavItem it) =>
+          it.url.isNotEmpty &&
+          it.title.isNotEmpty &&
+          !pabnaAdultBlock.hasMatch(it.title) &&
+          seen.add(it.url);
+
+      Future<List<JavItem>> mainMore() async {
+        final out = <JavItem>[];
+        if (fullPorn == null) return out;
+        for (var t = 0; t < 4 && out.length < 10; t++) {
+          final kw = pabnaAdultKeywords[
+              rnd.nextInt(pabnaAdultKeywords.length)];
+          List<JavItem> items = const [];
+          try {
+            items = await genericAdultList(fullPorn, kw,
+                page: 1 + rnd.nextInt(5));
+          } catch (_) {}
+          for (final it in items) {
+            if (it.durationSec > 0 && it.durationSec < 420) continue;
+            if (keep(it)) out.add(it);
+          }
+        }
+        return out..shuffle(rnd);
+      }
+
+      Future<List<JavItem>> breakMore() async {
+        final out = <JavItem>[];
+        final studios = [...pabnaAdultStudios]..shuffle(rnd);
+        var tried = 0;
+        for (final url in studios.take(6)) {
+          if (tried >= 3 && out.isNotEmpty) break;
+          tried++;
+          final s = site(url.contains('analvids') ? 'analvids' : 'pissvids');
+          if (s == null) continue;
+          try {
+            final r = await adultGet('$url?size=99');
+            if (!r.ok) continue;
+            for (final it in parseListing(r.body, s, r.url, limit: 80)) {
+              if (keep(it)) out.add(it);
+            }
+          } catch (_) {}
+        }
+        out.shuffle(rnd);
+        out.sort((a, b) => (a.durationSec > 360 ? 1 : 0) -
+            (b.durationSec > 360 ? 1 : 0));
+        return out;
+      }
+
+      final both = await Future.wait([mainMore(), breakMore()]);
+      final mains = both[0], breaks = both[1];
+      // Old programme shape: main video, break block, main, ...
+      final programme = <JavItem>[];
+      for (var i = 0; i < mains.length && programme.length < 12; i++) {
+        programme.add(mains[i]);
+        if (i < breaks.length && programme.length < 12) {
+          programme.add(breaks[i]);
+        }
+      }
+      if (programme.isEmpty && breaks.isNotEmpty) {
+        programme.addAll(breaks.take(8));
+      }
+
+      final urls = <String>[];
+      final names = <String>[];
+      final referers = <String>[];
+      var firstDur = 0;
+      var i = 0;
+      while (urls.length < 8 && i < programme.length) {
+        final batch = programme.skip(i).take(6).toList();
+        i += batch.length;
+        final results = await Future.wait(batch.map((it) =>
+            resolveServers(JavSource(it.site, it.url, 0))
+                .catchError((Object _) => <AdultServer>[])));
+        for (var j = 0; j < batch.length; j++) {
+          final servers = results[j]
+              .where((s) =>
+                  s.playUrl.isNotEmpty && !isAdStreamUrl(s.playUrl))
+              .toList()
+            ..sort((a, b) {
+              final direct =
+                  (a.streamUrl.isEmpty ? 1 : 0) - (b.streamUrl.isEmpty ? 1 : 0);
+              return direct != 0 ? direct : b.quality - a.quality;
+            });
+          if (servers.isEmpty || urls.length >= 8) continue;
+          final srv = servers.first;
+          if (urls.contains(srv.playUrl)) continue;
+          if (urls.isEmpty) firstDur = batch[j].durationSec;
+          urls.add(srv.playUrl);
+          names.add('Pabna Cable Vision · ${batch[j].title}');
+          referers.add(srv.referer.isNotEmpty ? srv.referer : srv.pageUrl);
+        }
+      }
+      if (!mounted) return;
+      // Window ended or gate closed while fetching: old paTick
+      // stops adult and reopens normal Pabna — never play adult.
+      if (!pabnaAdultNow() || !AdultGate.enabled.value) {
+        fellBack = true;
+        if (mounted) setState(() => _virtualBusy = '');
+        await _playVirtual('Pabna');
+        return;
+      }
+      if (!AdultGate.open) return;
+      if (urls.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(tr(
+                'Pabna Cable Vision could not load right now — check your internet and try again'))));
+        return;
+      }
+      // Old first-video join: seek 5-90% into a > 60s opener.
+      final startSec = firstDur > 60
+          ? (firstDur * (0.05 + rnd.nextDouble() * 0.85)).round()
+          : 0;
+      await play(urls, names, 0, startSec: startSec, referers: referers);
+    } catch (_) {
+      if (mounted && !fellBack) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(tr(
+                'Pabna Cable Vision could not load right now — check your internet and try again'))));
+      }
+    } finally {
+      if (mounted && !fellBack) setState(() => _virtualBusy = '');
     }
   }
 
@@ -1032,9 +1231,9 @@ class _LiveScreenState extends State<LiveScreen> {
     );
   }
 
-  /// Exact old logo artwork embedded (onair_tv_logos.dart) in the
-  /// dark rounded tile from the screenshots; playlist tvg-logo
-  /// only for Pabna/Mastiii which had no embedded PNG.
+  /// Exact old logo artwork embedded (onair_tv_logos.dart, Pabna
+  /// = old PCLOGO WebP) in the dark rounded tile from the
+  /// screenshots; playlist tvg-logo only for Mastiii.
   Widget _virtualLogo(String id, String name, String playlistLogo) {
     final b64 = onairTvLogoB64[id] ?? '';
     Widget inner;
@@ -1081,6 +1280,7 @@ class _LiveScreenState extends State<LiveScreen> {
       final urls = <String>[];
       final names = <String>[];
       final referers = <String>[];
+      final codes = <String>[];
       var firstCode = '';
       var blocked = false;
       var i = 0;
@@ -1102,6 +1302,7 @@ class _LiveScreenState extends State<LiveScreen> {
             urls.add(srv.playUrl);
             names.add('${ch.name} · ${batch[j].code}');
             referers.add(srv.pageUrl);
+            codes.add(batch[j].code);
           }
         }
       }
@@ -1124,7 +1325,17 @@ class _LiveScreenState extends State<LiveScreen> {
           (liveSlot != null && firstCode == liveSlot.entry.code)
               ? liveSlot.offsetSec.clamp(0, cap)
               : 0;
-      await play(urls, names, 0, startSec: startSec, referers: referers);
+      // Old javShowOv: logo corner + Now/Next code flip in the
+      // native player; identity + exact logo + codes ride along.
+      await play(urls, names, 0,
+          startSec: startSec,
+          referers: referers,
+          overlay: ch.id,
+          overlayLogo:
+              (JavCatalogue.instance.javAirLogos[ch.id] ?? '')
+                  .split(',')
+                  .last,
+          overlayTitles: codes);
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(

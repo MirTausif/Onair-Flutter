@@ -12,8 +12,14 @@ import android.content.IntentFilter
 import android.graphics.drawable.Icon
 import android.util.Rational
 import kotlin.math.roundToInt
+import android.animation.Animator
+import android.animation.ObjectAnimator
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.ColorMatrix
+import android.graphics.Typeface
+import android.util.Base64
+import android.util.TypedValue
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
@@ -62,6 +68,34 @@ class PlayerActivity : Activity() {
     private var last = -1
     private var ratio = 0f // 0 = the video's own shape
     private var heading: TextView? = null
+    // OnairTV in-player channel overlay (old gbShowOv / edDeco /
+    // pkDeco / javShowOv): identity arrives as intent extras from
+    // lib/live.dart via bridge.play; empty = no overlay at all.
+    // The layer is non-touchable and sits under the glass
+    // controls, so every existing control keeps working.
+    private var ovChannel = ""
+    private var ovLogoB64 = ""
+    private var ovTitles: List<String> = emptyList()
+    private var ovCredits: List<String> = emptyList()
+    private var ovRoot: FrameLayout? = null
+    private var ovLogo: ImageView? = null
+    private var ovEq: LinearLayout? = null
+    private var ovBandTop: View? = null
+    private var ovBandBottom: View? = null
+    private var ovRow: LinearLayout? = null
+    private var ovRowLabel: TextView? = null
+    private var ovRowBar: View? = null
+    private var ovRowTitle: TextView? = null
+    private var ovPremium: LinearLayout? = null
+    private var ovPremTitle: TextView? = null
+    private var ovPremLine: View? = null
+    private var ovPremCredit: TextView? = null
+    private var ovNextRow: LinearLayout? = null
+    private var ovNextTitle: TextView? = null
+    private var ovKey = ""
+    private var ovWidth = 0
+    private var ovT0 = 0L
+    private val ovAnimators = mutableListOf<Animator>()
     private var booster: android.media.audiofx.LoudnessEnhancer? = null
     private var stalls = 0 // times this channel stopped to buffer
     private var failures = 0 // consecutive source failures (auto-next cap)
@@ -350,6 +384,23 @@ class PlayerActivity : Activity() {
         val rawAudioUrls =
             intent.getStringArrayListExtra("audioUrls") ?: arrayListOf()
         val audioUrls = keptIndices.map { rawAudioUrls.getOrNull(it) ?: "" }
+        // OnairTV overlay identity (bridge `overlay`): channel id
+        // + logo + per-item title/credit, same landing-filter
+        // alignment as names. Unknown/absent id = no overlay.
+        ovChannel = (intent.getStringExtra("overlay") ?: "").take(40)
+        ovLogoB64 = (intent.getStringExtra("overlayLogo") ?: "")
+            .take(262144)
+        val rawOvTitles =
+            intent.getStringArrayListExtra("overlayTitles") ?: arrayListOf()
+        ovTitles = keptIndices.map {
+            (rawOvTitles.getOrNull(it) ?: "").take(200)
+        }
+        val rawOvCredits =
+            intent.getStringArrayListExtra("overlayCredits") ?: arrayListOf()
+        ovCredits = keptIndices.map {
+            (rawOvCredits.getOrNull(it) ?: "").take(200)
+        }
+        ovT0 = System.currentTimeMillis()
         val hasMetas = metas.any { it.contains('|') }
         queueSize = urls.size
         hasMetasQueue = hasMetas
@@ -998,6 +1049,12 @@ class PlayerActivity : Activity() {
         view.setBackgroundColor(Color.BLACK)
         root.addView(view, FrameLayout.LayoutParams(-1, -1))
         root.addView(night)
+        // Channel title/logo overlay animation: above the video,
+        // below every glass control, never takes a touch.
+        buildChannelOverlay()?.let {
+            ovRoot = it
+            root.addView(it, FrameLayout.LayoutParams(-1, -1))
+        }
         root.addView(top, FrameLayout.LayoutParams(-1, -1))
         val message = TextView(this).apply {
             setTextColor(Color.WHITE)
@@ -1678,6 +1735,537 @@ class PlayerActivity : Activity() {
     }
 
     /** Keeps centre cluster, bottom panel and spinner truthful. */
+    // ---- OnairTV channel overlay (old build-91 specs) ----
+    // Old overlay em = videoWidth/100; here em = rootWidth/100,
+    // positions/sizes/timings below are the old CSS/JS numbers.
+    // Premium title (editv/Phonk only): simple white readable,
+    // no box/aura/ring (Ruposh rule) — the old coloured 3D
+    // text-shadow stack and particle pass stay out.
+    private fun ovReducedMotion(): Boolean = try {
+        android.provider.Settings.Global.getFloat(
+            contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f) == 0f
+    } catch (e: Exception) { false }
+
+    private fun ovText(sizeEm: Float, bold: Boolean = false,
+                       italic: Boolean = false): TextView =
+        TextView(this).apply {
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setShadowLayer(6f, 0f, 2f, Color.argb(200, 0, 0, 0))
+            typeface = Typeface.create(
+                Typeface.SANS_SERIF,
+                when {
+                    bold && italic -> Typeface.BOLD_ITALIC
+                    bold -> Typeface.BOLD
+                    italic -> Typeface.ITALIC
+                    else -> Typeface.NORMAL
+                })
+            tag = sizeEm
+        }
+
+    private fun buildChannelOverlay(): FrameLayout? {
+        val known = setOf("gaan-bangla", "gaan-bangla-logo", "pabna",
+            "mastiii", "mtunes", "chillpill-japan", "editv",
+            "phonk-hub", "jav-mism", "jav-mism-plus", "jav-gtj",
+            "jav-neob")
+        if (ovChannel !in known) return null
+        val ch = ovChannel
+        val root = FrameLayout(this).apply {
+            isClickable = false
+            isFocusable = false
+            visibility = View.INVISIBLE
+        }
+        // Mastiii broadcast bands (old .msb): cyan/yellow top,
+        // pink/yellow bottom, colours cross-fade on a 10-12 s loop.
+        if (ch == "mastiii") {
+            ovBandTop = View(this).apply {
+                setBackgroundColor(Color.parseColor("#16cfd8"))
+            }
+            ovBandBottom = View(this).apply {
+                setBackgroundColor(Color.parseColor("#ff7f80"))
+            }
+            root.addView(ovBandTop, FrameLayout.LayoutParams(-1, 0, Gravity.TOP))
+            root.addView(ovBandBottom,
+                FrameLayout.LayoutParams(-1, 0, Gravity.BOTTOM))
+            if (!ovReducedMotion()) {
+                listOf(
+                    Triple(ovBandTop, "#16cfd8", "#f7c61c") to 10000L,
+                    Triple(ovBandBottom, "#ff7f80", "#f7c61c") to 12000L
+                ).forEach { (spec, dur) ->
+                    val (band, from, to) = spec
+                    ObjectAnimator.ofArgb(band, "backgroundColor",
+                        Color.parseColor(from), Color.parseColor(to),
+                        Color.parseColor(from)).apply {
+                        duration = dur
+                        repeatCount = ObjectAnimator.INFINITE
+                        start()
+                        ovAnimators.add(this)
+                    }
+                }
+            }
+        }
+        // MTunes equalizer bars behind the logo (old .mtb):
+        // 7 coloured bars bouncing on 0.8-1.3 s alternate loops.
+        if (ch == "mtunes") {
+            val colors = listOf("#89509f", "#2b2d80", "#3f6bb4",
+                "#179448", "#f0ce14", "#d95d27", "#94191b")
+            val heights = listOf(0.79f, 0.90f, 0.61f, 0.93f,
+                1.0f, 0.77f, 0.83f)
+            val durs = listOf(1100L, 850L, 1300L, 950L, 1200L,
+                800L, 1050L)
+            ovEq = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.BOTTOM
+            }
+            colors.forEachIndexed { i, c ->
+                val bar = View(this).apply {
+                    setBackgroundColor(Color.parseColor(c))
+                    tag = heights[i]
+                }
+                ovEq?.addView(bar, LinearLayout.LayoutParams(0, 10, 1f)
+                    .apply { setMargins(dp(1), 0, dp(1), 0) })
+                if (!ovReducedMotion()) {
+                    ObjectAnimator.ofFloat(bar, "scaleY", 0.55f, 1f)
+                        .apply {
+                            duration = durs[i]
+                            repeatCount = ObjectAnimator.INFINITE
+                            repeatMode = ObjectAnimator.REVERSE
+                            start()
+                            // Phase offset (negative startDelay
+                            // throws on Android).
+                            currentPlayTime = durs[i] / 3
+                            ovAnimators.add(this)
+                        }
+                }
+            }
+            root.addView(ovEq, FrameLayout.LayoutParams(0, 0,
+                Gravity.TOP or Gravity.END))
+        }
+        // Channel logo (exact embedded PNG from Dart). GaanBangla
+        // main mode and the asset-less Pabna/Mastiii show none.
+        val showLogo = ovLogoB64.isNotEmpty() && ch != "gaan-bangla"
+        if (showLogo) {
+            val bmp = try {
+                val bytes = Base64.decode(ovLogoB64, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            } catch (e: Exception) { null }
+            if (bmp != null) {
+                ovLogo = ImageView(this).apply {
+                    setImageBitmap(bmp)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    adjustViewBounds = true
+                    alpha = when {
+                        ch.startsWith("jav-") -> 0.7f
+                        ch == "chillpill-japan" -> 0.8f
+                        else -> 1f
+                    }
+                    tag = bmp.height.toFloat() / bmp.width.coerceAtLeast(1)
+                }
+                root.addView(ovLogo, FrameLayout.LayoutParams(0, 0,
+                    Gravity.TOP or Gravity.END))
+                if (!ovReducedMotion()) {
+                    // editv gentle float (edFloat 5.2 s); Phonk
+                    // beat pulse (pkB 1.72 s, scale to ~1.05).
+                    val anim = when (ch) {
+                        "editv" -> ObjectAnimator.ofFloat(
+                            ovLogo, "translationY", 0f, -dp(3).toFloat())
+                            .apply {
+                                duration = 2600L
+                                repeatCount = ObjectAnimator.INFINITE
+                                repeatMode = ObjectAnimator.REVERSE
+                            }
+                        "phonk-hub" -> ObjectAnimator.ofFloat(
+                            ovLogo, "scaleX", 1f, 1.05f, 1.02f, 1f)
+                            .apply {
+                                duration = 1720L
+                                repeatCount = ObjectAnimator.INFINITE
+                            }
+                        else -> null
+                    }
+                    anim?.let { it.start(); ovAnimators.add(it) }
+                    if (ch == "phonk-hub") {
+                        ObjectAnimator.ofFloat(
+                            ovLogo, "scaleY", 1f, 1.05f, 1.02f, 1f)
+                            .apply {
+                                duration = 1720L
+                                repeatCount = ObjectAnimator.INFINITE
+                                start()
+                                ovAnimators.add(this)
+                            }
+                    }
+                }
+            }
+        }
+        if (ch == "editv" || ch == "phonk-hub") {
+            // Premium title block. editv: bottom-centre, title
+            // 4.4em + credit 1.85em. Phonk: top-left, title
+            // 2.8em + credit 1.2em. White only, no box/aura/ring.
+            ovPremTitle = ovText(if (ch == "editv") 4.4f else 2.8f,
+                bold = true, italic = true)
+            ovPremLine = View(this).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(Color.TRANSPARENT,
+                        Color.argb(217, 255, 255, 255),
+                        Color.TRANSPARENT))
+            }
+            ovPremCredit = ovText(if (ch == "editv") 1.85f else 1.2f,
+                bold = true, italic = ch == "phonk-hub").apply {
+                letterSpacing = 0.18f
+            }
+            ovPremium = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                alpha = 0f
+                visibility = View.INVISIBLE
+                addView(ovPremTitle)
+                addView(ovPremLine, LinearLayout.LayoutParams(0, dp(2))
+                    .apply { topMargin = dp(4) })
+                addView(ovPremCredit, LinearLayout.LayoutParams(-2, -2)
+                    .apply { topMargin = dp(4) })
+            }
+            root.addView(ovPremium, FrameLayout.LayoutParams(-2, -2,
+                if (ch == "editv") Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                else Gravity.TOP or Gravity.START))
+        }
+        if (ch == "phonk-hub") {
+            // Middle-split NEXT (old .pkx): bottom-centre star +
+            // NEXT + next title, shown around the halfway point.
+            ovNextTitle = ovText(2.1f, italic = true)
+            ovNextRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                alpha = 0f
+                visibility = View.INVISIBLE
+                addView(ovText(2.1f, bold = true).apply {
+                    text = "★ NEXT  "
+                    letterSpacing = 0.22f
+                })
+                addView(ovNextTitle)
+            }
+            root.addView(ovNextRow, FrameLayout.LayoutParams(-2, -2,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        }
+        if (ch != "editv" && ch != "phonk-hub") {
+            // Now/NEXT row (old .gbtx / .jvnm): label, coloured
+            // bar, title. NEOB mirrors: title, bar, label on the
+            // right (its logo sits top-left instead).
+            val jav = ch.startsWith("jav-")
+            ovRowLabel = ovText(if (jav) 1.62f else 1.75f,
+                bold = ch == "mastiii")
+            ovRowBar = View(this).apply {
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(2).toFloat()
+                    setColor(Color.parseColor(when (ch) {
+                        "jav-neob" -> "#19b8ff"
+                        "jav-gtj" -> "#d9a93a"
+                        "jav-mism", "jav-mism-plus" -> "#9d3cf0"
+                        "chillpill-japan" -> "#e60012"
+                        "pabna" -> "#ffffff"
+                        "mtunes" -> "#a97bd6"
+                        else -> "#8fe88f"
+                    }))
+                }
+            }
+            ovRowTitle = ovText(if (jav) 1.62f else 1.75f,
+                bold = ch == "mastiii")
+            ovRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                alpha = 0f
+                visibility = View.INVISIBLE
+                if (ch == "mastiii") {
+                    // Old .msx purple banner behind the text.
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#7258ce"))
+                    }
+                }
+                val gap = LinearLayout.LayoutParams(-2, -2)
+                    .apply { setMargins(dp(6), 0, dp(6), 0) }
+                if (ch == "jav-neob") {
+                    addView(ovRowTitle)
+                    addView(ovRowBar, gap)
+                    addView(ovRowLabel)
+                } else {
+                    addView(ovRowLabel)
+                    addView(ovRowBar, gap)
+                    addView(ovRowTitle)
+                }
+            }
+            root.addView(ovRow, FrameLayout.LayoutParams(-2, -2,
+                Gravity.TOP or
+                    if (ch == "jav-neob") Gravity.END else Gravity.START))
+        }
+        return root
+    }
+
+    /** Sizes/positions in old em units (em = width/100). */
+    private fun layoutChannelOverlay(w: Int, h: Int) {
+        val em = w / 100f
+        fun px(v: Float) = (v * em).toInt().coerceAtLeast(1)
+        fun textSize(tv: TextView?) {
+            val sizeEm = tv?.tag as? Float ?: return
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, sizeEm * em)
+        }
+        val ch = ovChannel
+        ovBandTop?.layoutParams = FrameLayout.LayoutParams(
+            -1, (h * 0.125f).toInt(), Gravity.TOP)
+        ovBandBottom?.layoutParams = FrameLayout.LayoutParams(
+            -1, (h * 0.135f).toInt(), Gravity.BOTTOM)
+        // Logo box per old CSS (width em, right/top em).
+        val logoW = when (ch) {
+            "editv" -> 11.5f
+            "phonk-hub" -> 13f
+            "chillpill-japan" -> 6f
+            "mtunes" -> 8f
+            else -> if (ch.startsWith("jav-")) 11.1f else 14f
+        }
+        val logoRight = when (ch) {
+            "editv" -> 4.2f
+            "phonk-hub" -> 3.6f
+            else -> if (ch.startsWith("jav-")) 3.9f else 6.4f
+        }
+        val logoTop = when (ch) {
+            "editv" -> 3f
+            "phonk-hub" -> 2.6f
+            "mtunes" -> 3f
+            else -> if (ch.startsWith("jav-")) 3.05f else 4.2f
+        }
+        ovLogo?.let { logo ->
+            val aspect = logo.tag as? Float ?: 0.4f
+            val lp = FrameLayout.LayoutParams(px(logoW),
+                px(logoW * aspect),
+                Gravity.TOP or
+                    if (ch == "jav-neob") Gravity.START else Gravity.END)
+            if (ch == "jav-neob") lp.leftMargin = px(4.9f)
+            else lp.rightMargin = px(logoRight)
+            lp.topMargin = px(logoTop)
+            logo.layoutParams = lp
+        }
+        ovEq?.let { eq ->
+            val lp = FrameLayout.LayoutParams(px(logoW), px(logoW * 0.55f),
+                Gravity.TOP or Gravity.END)
+            lp.rightMargin = px(logoRight)
+            lp.topMargin = px(logoTop + logoW * 0.45f)
+            eq.layoutParams = lp
+            for (i in 0 until eq.childCount) {
+                val bar = eq.getChildAt(i)
+                val frac = bar.tag as? Float ?: 0.8f
+                bar.layoutParams = LinearLayout.LayoutParams(
+                    0, px(logoW * 0.55f * frac), 1f)
+                    .apply { setMargins(dp(1), 0, dp(1), 0) }
+                bar.post { bar.pivotY = bar.height.toFloat() }
+            }
+        }
+        textSize(ovRowLabel); textSize(ovRowTitle)
+        ovRowTitle?.maxWidth = px(34f)
+        ovRowBar?.layoutParams = LinearLayout.LayoutParams(
+            px(if (ch.startsWith("jav-")) 0.26f else 0.2f),
+            px(if (ch.startsWith("jav-")) 2.7f else 1.6f))
+            .apply { setMargins(dp(6), 0, dp(6), 0) }
+        ovRow?.let { row ->
+            val lp = FrameLayout.LayoutParams(-2, -2,
+                Gravity.TOP or
+                    if (ch == "jav-neob") Gravity.END else Gravity.START)
+            when {
+                ch.startsWith("jav-") -> {
+                    lp.topMargin = px(3.7f)
+                    if (ch == "jav-neob") lp.rightMargin = px(3.9f)
+                    else lp.leftMargin = px(4.9f)
+                }
+                ch == "chillpill-japan" -> {
+                    lp.topMargin = px(5.8f); lp.leftMargin = px(3.66f)
+                }
+                ch == "mastiii" -> {
+                    lp.topMargin = px(8f); lp.leftMargin = px(3.66f)
+                    row.setPadding(px(2f), px(0.6f), px(2.9f), px(0.6f))
+                }
+                else -> {
+                    lp.topMargin = px(2.6f); lp.leftMargin = px(3.66f)
+                }
+            }
+            row.layoutParams = lp
+        }
+        textSize(ovPremTitle); textSize(ovPremCredit)
+        ovPremium?.let { prem ->
+            val lp = FrameLayout.LayoutParams(-2, -2,
+                if (ch == "editv")
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                else Gravity.TOP or Gravity.START)
+            if (ch == "editv") lp.bottomMargin = (h * 0.052f).toInt()
+            else {
+                lp.topMargin = px(2.6f); lp.leftMargin = px(3f)
+            }
+            prem.layoutParams = lp
+        }
+        ovNextRow?.let { next ->
+            for (i in 0 until next.childCount) {
+                (next.getChildAt(i) as? TextView)?.let { textSize(it) }
+            }
+            ovNextTitle?.maxWidth = px(40f)
+            val lp = FrameLayout.LayoutParams(-2, -2,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            lp.bottomMargin = (h * 0.05f).toInt()
+            next.layoutParams = lp
+        }
+    }
+
+    private fun ovFitTitle(tv: TextView?, maxWidthPx: Int) {
+        tv ?: return
+        val em = (ovRoot?.width ?: 0) / 100f
+        val baseEm = tv.tag as? Float ?: return
+        var size = baseEm * em
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, size)
+        val measured = tv.paint.measureText(tv.text.toString())
+        if (measured > maxWidthPx && measured > 0f) {
+            size *= maxWidthPx / measured
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, size)
+        }
+    }
+
+    private fun ovShow(view: View?, show: Boolean, premium: Boolean = false) {
+        view ?: return
+        view.animate().cancel()
+        if (show) {
+            view.visibility = View.VISIBLE
+            if (premium && !ovReducedMotion()) {
+                // Old edPunch/phktK feel, simplified: rise +
+                // settle, 1.15 s, simple white, no box/aura/ring.
+                view.alpha = 0f
+                view.translationY = dp(18).toFloat()
+                view.scaleX = 0.92f; view.scaleY = 0.92f
+                view.animate().alpha(1f).translationY(0f)
+                    .scaleX(1f).scaleY(1f).setDuration(1150L)
+                    .setInterpolator(
+                        android.view.animation.DecelerateInterpolator())
+                    .start()
+            } else {
+                view.animate().alpha(1f).setDuration(450L).start()
+            }
+        } else if (view.visibility == View.VISIBLE) {
+            view.animate().alpha(0f)
+                .translationY(if (premium) dp(10).toFloat() else 0f)
+                .setDuration(if (premium) 600L else 450L)
+                .withEndAction {
+                    view.visibility = View.INVISIBLE
+                    view.translationY = 0f
+                }.start()
+        }
+    }
+
+    /**
+     * Old timing windows, driven by the existing 400 ms tick:
+     * editv/Phonk premium 5-15 s and last 15-5 s (dur > 35 s);
+     * Phonk NEXT at the middle split (dur > 60 s, mid +/-5 s);
+     * generic Now 10-20 s / last 20-10 s, NEXT at mid +/-5 s;
+     * JAVair Now/Next flips every 30 s of wall clock.
+     */
+    private fun channelOverlayTick(p: ExoPlayer) {
+        val root = ovRoot ?: return
+        if (root.width == 0) return
+        if (root.width != ovWidth) {
+            ovWidth = root.width
+            layoutChannelOverlay(root.width, root.height)
+            ovKey = ""
+        }
+        val ready = p.playbackState == Player.STATE_READY ||
+            (wasReady && p.playbackState == Player.STATE_BUFFERING)
+        if (ready && root.visibility != View.VISIBLE) {
+            // Old logo/row fade-in (.5-.6 s opacity transition).
+            root.visibility = View.VISIBLE
+            root.alpha = 0f
+            root.animate().alpha(1f).setDuration(550L).start()
+        } else if (!ready) {
+            root.visibility = View.INVISIBLE
+            return
+        }
+        val ch = ovChannel
+        val idx = p.currentMediaItemIndex
+        val pos = p.currentPosition.coerceAtLeast(0L)
+        val dur = p.duration
+        val title = ovTitles.getOrNull(idx) ?: ""
+        val nextTitle = ovTitles.getOrNull(idx + 1) ?: ""
+        var label = ""
+        var rowTitle = ""
+        var rowOn = false
+        var premiumOn = false
+        var nextOn = false
+        when {
+            ch == "editv" || ch == "phonk-hub" -> {
+                premiumOn = title.isNotEmpty() && dur > 0L &&
+                    ((pos in 5000L..15000L) ||
+                        (dur > 35000L && pos >= dur - 15000L &&
+                            pos < dur - 5000L))
+                nextOn = ch == "phonk-hub" && nextTitle.isNotEmpty() &&
+                    dur > 60000L && pos >= dur / 2 - 5000L &&
+                    pos < dur / 2 + 5000L
+            }
+            ch.startsWith("jav-") -> {
+                val flip = ((System.currentTimeMillis() - ovT0) /
+                    30000L) % 2L == 1L
+                label = if (flip && nextTitle.isNotEmpty())
+                    "Next" else "Now"
+                rowTitle = if (label == "Next") nextTitle else title
+                rowOn = rowTitle.isNotEmpty()
+            }
+            else -> {
+                val nowOn = title.isNotEmpty() &&
+                    ((pos in 10000L..20000L) ||
+                        (dur > 50000L && pos >= dur - 20000L &&
+                            pos < dur - 10000L))
+                val midNext = nextTitle.isNotEmpty() && dur > 60000L &&
+                    pos >= dur / 2 - 5000L && pos < dur / 2 + 5000L
+                when {
+                    nowOn -> { label = "Now"; rowTitle = title; rowOn = true }
+                    midNext -> {
+                        label = if (ch == "pabna") "Next" else "NEXT"
+                        rowTitle = nextTitle; rowOn = true
+                    }
+                }
+            }
+        }
+        val key = "$idx|$label|$rowTitle|$premiumOn|$nextOn|$title"
+        if (key == ovKey) return
+        val first = ovKey.isEmpty()
+        ovKey = key
+        if (ovRow != null) {
+            ovRowLabel?.text = label
+            ovRowTitle?.text = rowTitle
+            if (ch == "mastiii") {
+                (ovRowBar?.background as? GradientDrawable)?.setColor(
+                    Color.parseColor(
+                        if (label == "NEXT") "#29a3ff" else "#8fe88f"))
+            }
+            if (rowOn || !first) ovShow(ovRow, rowOn)
+        }
+        if (ovPremium != null) {
+            ovPremTitle?.text = title
+            ovPremCredit?.text =
+                (ovCredits.getOrNull(idx) ?: "").uppercase()
+            ovPremCredit?.visibility =
+                if (ovPremCredit?.text.isNullOrEmpty())
+                    View.GONE else View.VISIBLE
+            ovFitTitle(ovPremTitle,
+                (root.width * if (ch == "editv") 0.88f else 0.5f).toInt())
+            val titleW = ovPremTitle?.paint
+                ?.measureText(title)?.toInt() ?: 0
+            ovPremLine?.layoutParams = LinearLayout.LayoutParams(
+                (titleW * if (ch == "editv") 0.56f else 0.48f).toInt()
+                    .coerceAtLeast(dp(24)), dp(2))
+                .apply { topMargin = dp(4) }
+            if (premiumOn || !first) ovShow(ovPremium, premiumOn,
+                premium = true)
+        }
+        if (ovNextRow != null) {
+            ovNextTitle?.text = nextTitle
+            if (nextOn || !first) ovShow(ovNextRow, nextOn,
+                premium = true)
+        }
+    }
+
     private fun refreshOverlay() {
         val p = player ?: return
         // playWhenReady, not isPlaying: buffering-to-play still
@@ -1718,6 +2306,7 @@ class PlayerActivity : Activity() {
                 else -> "${fmtTime(p.currentPosition)} / --:--"
             }
         }
+        channelOverlayTick(p)
     }
 
     private fun applyRatio(size: VideoSize) {
@@ -2340,6 +2929,8 @@ class PlayerActivity : Activity() {
         // the same handler. Panel dialog would leak its window.
         // Each step guarded: one throw skipped the rest + super.
         try { subs.clear() } catch (e: Exception) { }
+        try { ovAnimators.forEach { it.cancel() } } catch (e: Exception) { }
+        ovAnimators.clear()
         pipReceiver?.let { try { unregisterReceiver(it) } catch (e: Exception) { } }
         pipReceiver = null
         try { panel?.dismiss() } catch (e: Exception) { }

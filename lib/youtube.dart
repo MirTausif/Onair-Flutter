@@ -1070,32 +1070,68 @@ Future<List<Map>> fetchYouTubePlaylist(String playlistId) async {
 /// queue, so next/previous walk the pool like a channel.
 /// Returns how many videos made the queue (0 = nothing playable).
 Future<int> playYouTubePool(
-    List<({String id, String title})> videos, String channelName) async {
+    List<({String id, String title})> videos, String channelName,
+    {String overlay = '',
+    String overlayLogo = '',
+    Map<String, List<String>> overlayTitleMap = const {}}) async {
   final picked = videos.take(10).toList();
+  // Pabna/Mastiii embedded pools carry ids only; the old app
+  // filled their Now/NEXT titles from YouTube oEmbed (pcT1).
+  // Same here, in parallel with extraction, short limit, and a
+  // failure just leaves the title empty (never invented).
+  final oembed = (overlay == 'pabna' || overlay == 'mastiii')
+      ? Future.wait([
+          for (final v in picked)
+            v.title.isNotEmpty
+                ? Future<String>.value(v.title)
+                : _getJson(
+                        'https://www.youtube.com/oembed?format=json&url='
+                        '${Uri.encodeComponent('https://www.youtube.com/watch?v=${v.id}')}',
+                        limit: const Duration(seconds: 5))
+                    .then((j) => j is Map ? '${j['title'] ?? ''}' : '')
+                    .catchError((Object _) => '')
+        ])
+      : Future<List<String>>.value(
+          [for (final v in picked) v.title]);
   final results = await Future.wait([
     for (final v in picked)
       extractYouTubeStreams(v.id).catchError((Object _) => <YtStream>[])
   ]);
+  final titles = await oembed;
   final urls = <String>[];
   final names = <String>[];
   final referers = <String>[];
   final audioUrls = <String>[];
+  final ovTitles = <String>[];
+  final ovCredits = <String>[];
   for (var i = 0; i < picked.length; i++) {
     if (results[i].isEmpty) continue;
     final s = results[i].first;
+    // editv/Phonk premium title+credit come from the old
+    // EDV/PKV map; other pools use the playlist/oEmbed title.
+    final mapped = overlayTitleMap[picked[i].id];
+    final title = mapped != null && mapped.isNotEmpty
+        ? mapped[0]
+        : titles[i];
     urls.add(s.url);
-    names.add(picked[i].title.isEmpty
-        ? channelName
-        : '$channelName · ${picked[i].title}');
+    names.add(title.isEmpty ? channelName : '$channelName · $title');
     referers.add(s.headers?.entries
             .where((e) => e.key.toLowerCase() == 'referer')
             .map((e) => e.value)
             .firstOrNull ??
         '');
     audioUrls.add(s.audioUrl ?? '');
+    ovTitles.add(title);
+    ovCredits.add(mapped != null && mapped.length > 1 ? mapped[1] : '');
   }
   if (urls.isEmpty) return 0;
-  await play(urls, names, 0, referers: referers, audioUrls: audioUrls);
+  await play(urls, names, 0,
+      referers: referers,
+      audioUrls: audioUrls,
+      overlay: overlay,
+      overlayLogo: overlayLogo,
+      overlayTitles: ovTitles,
+      overlayCredits: ovCredits);
   return urls.length;
 }
 

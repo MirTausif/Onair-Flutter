@@ -1111,6 +1111,12 @@ Future<bool> openSocialApp(String url) async {
 /// (Show cross-source queue): the player's Source / Audio / Quality
 /// menus group by it, like the old watch page. Empty for live /
 /// YouTube / JAV queues, whose menus stay track-only.
+/// [overlay] = OnairTV virtual-channel id (editv, phonk-hub,
+/// jav-mism, gaan-bangla, ...): the native player draws that
+/// channel's old in-player title/logo overlay animation.
+/// [overlayLogo] = its logo PNG as base64 ('' = none embedded).
+/// [overlayTitles]/[overlayCredits] = per-item song title /
+/// credit for the overlay, aligned with [urls].
 Future<void> play(List<String> urls, List<String> names, int index,
         {Map<String, String>? headers,
         String? referer,
@@ -1119,7 +1125,11 @@ Future<void> play(List<String> urls, List<String> names, int index,
         List<String>? metas,
         bool shorts = false,
         int startSec = 0,
-        int maxFallbacks = -1}) async {
+        int maxFallbacks = -1,
+        String overlay = '',
+        String overlayLogo = '',
+        List<String>? overlayTitles,
+        List<String>? overlayCredits}) async {
   // Drop dead/malformed queue entries (spec links with no host,
   // javascript:/intent: junk) before they reach the player, keeping
   // names/referers aligned and the chosen index pointing at the
@@ -1130,6 +1140,8 @@ Future<void> play(List<String> urls, List<String> names, int index,
   final List<String> keptReferers = <String>[];
   final List<String> keptAudioUrls = <String>[];
   final List<String> keptMetas = <String>[];
+  final List<String> keptOvTitles = <String>[];
+  final List<String> keptOvCredits = <String>[];
   int keptIndex = -1;
   // Window around the chosen index: a catalogue-sized queue blew
   // the intent transaction and the duplicate-launch signature.
@@ -1179,6 +1191,17 @@ Future<void> play(List<String> urls, List<String> names, int index,
     keptMetas.add(metas != null && i < metas.length
         ? (metas[i].length > 200 ? metas[i].substring(0, 200) : metas[i])
         : '');
+    // Overlay title/credit stay aligned through the same filter.
+    keptOvTitles.add(overlayTitles != null && i < overlayTitles.length
+        ? (overlayTitles[i].length > 200
+            ? overlayTitles[i].substring(0, 200)
+            : overlayTitles[i])
+        : '');
+    keptOvCredits.add(overlayCredits != null && i < overlayCredits.length
+        ? (overlayCredits[i].length > 200
+            ? overlayCredits[i].substring(0, 200)
+            : overlayCredits[i])
+        : '');
   }
   if (keptUrls.isEmpty) return;
   if (keptIndex < 0) keptIndex = keptUrls.length - 1;
@@ -1206,6 +1229,19 @@ Future<void> play(List<String> urls, List<String> names, int index,
       // queues pass a small cap so a dead channel does not
       // silently walk through neighbouring channels.
       if (maxFallbacks >= 0) 'maxFallbacks': maxFallbacks,
+      if (overlay.isNotEmpty) 'overlay': overlay,
+      // Logo PNG base64 is tens of KB; cap it so a bogus huge
+      // string can never blow the intent transaction.
+      if (overlay.isNotEmpty &&
+          overlayLogo.isNotEmpty &&
+          overlayLogo.length <= 262144)
+        'overlayLogo': overlayLogo,
+      if (overlay.isNotEmpty &&
+          keptOvTitles.any((String t) => t.isNotEmpty))
+        'overlayTitles': keptOvTitles,
+      if (overlay.isNotEmpty &&
+          keptOvCredits.any((String t) => t.isNotEmpty))
+        'overlayCredits': keptOvCredits,
     });
   } catch (e) {
     debugPrint('play failed: $e');
