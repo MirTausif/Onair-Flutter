@@ -352,6 +352,39 @@ class _MiniWatchState extends State<MiniWatchScreen>
         RegExp(r'\.(html?|php|aspx|jsp)$').hasMatch(path);
   }
 
+
+  /// Identity of one stream URL for dedupe. Direct files: host+path
+  /// (query = signing noise, re-signed twins collapse). Proxy-style
+  /// URLs carry the real file in the query (Pordax /pordax/media?
+  /// url=..., every server/quality shares host+path): host+path
+  /// alone collapsed the whole Pordax ladder to ONE row, so a dead
+  /// first proxy had no auto-next and Quality/Source showed one
+  /// server. Keep identity params (url/u/src/file/link/id/video),
+  /// and for extension-less paths keep every non-token param.
+  static String _urlIdentity(String url) {
+    final Uri? uri = Uri.tryParse(url.trim());
+    if (uri == null || uri.host.isEmpty) return url.trim().toLowerCase();
+    final String hostPath =
+        '${uri.host.toLowerCase()}${uri.path.toLowerCase()}';
+    if (uri.queryParameters.isEmpty) return hostPath;
+    const Set<String> identity = <String>{
+      'url', 'u', 'src', 'file', 'link', 'id', 'video', 'stream',
+    };
+    const Set<String> volatile = <String>{
+      'token', 'expires', 'expiry', 'exp', 'signature', 'sig', 'auth',
+      'key', 'hash', 't', 'ts', 'time', 'nonce', 'session',
+    };
+    final bool mediaPath = RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts)$')
+        .hasMatch(uri.path.toLowerCase());
+    final List<String> kept = <String>[
+      for (final MapEntry<String, String> e in uri.queryParameters.entries)
+        if (identity.contains(e.key.toLowerCase()) ||
+            (!mediaPath && !volatile.contains(e.key.toLowerCase())))
+          '${e.key.toLowerCase()}=${e.value}',
+    ]..sort();
+    return kept.isEmpty ? hostPath : '$hostPath?${kept.join('&')}';
+  }
+
   List<MiniVariant> _dedupe(List<MiniVariant> list) {
     // Duplicate/junk server rows: the same stream re-signed with a
     // fresh token query, or the same site+label+quality row handed
@@ -371,10 +404,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
           .hasMatch(v.url)) {
         continue;
       }
-      final uri = Uri.tryParse(v.url);
-      final hostPath = uri == null
-          ? v.url
-          : '${uri.host.toLowerCase()}${uri.path.toLowerCase()}';
+      final String hostPath = _urlIdentity(v.url);
       // Junk scrape labels never become Source rows.
       const Set<String> junkLabels = <String>{
         'img', 'image', 'images', 'thumb', 'thumbs', 'thumbnail',
@@ -423,10 +453,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   }
 
   static String _variantKey(MiniVariant v) {
-    final uri = Uri.tryParse(v.url);
-    final hostPath = uri == null
-        ? v.url
-        : '${uri.host.toLowerCase()}${uri.path.toLowerCase()}';
+    final String hostPath = _urlIdentity(v.url);
     return '$hostPath|${v.siteName.toLowerCase()}|'
         '${v.audio.toLowerCase()}';
   }
@@ -1762,7 +1789,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       case 'Quality':
         if (qualities.length > 1) {
           for (final q in qualities) {
-            rows.add(_mRow(q > 1080 ? '${q}P?' : '${q}P',
+            rows.add(_mRow(q > 1080 ? '${q}P (claimed)' : '${q}P',
                 selected: cur?.quality == q, onTap: () {
               _closeMenu();
               final i = _bestMatch((v) => v.quality == q);

@@ -143,6 +143,12 @@ class JavItem {
   // phone); the card tries primary -> Worker proxy -> this alt
   // before any placeholder. Mutable: live merge fills it later.
   String posterAlt = '';
+  // Proof this item really is JAV, set only by a constructor with
+  // evidence: a JAV catalogue row, or a western listing whose own
+  // title text carried a hyphenated code with a catalogue-known
+  // prefix. A tube video id in the URL (XNXX video-gaxo542) is
+  // NOT proof and must never become a code/studio/U identity.
+  bool javProven = false;
   // Javtiful Shorts API only: direct HLS stream of the short (m3u8)
   // and the actress slug, '' for every other item.
   String shortMedia = '';
@@ -175,19 +181,57 @@ class JavItem {
     posterAlt = u;
   }
 
+  bool? _provenCache;
+  int _provenKey = -1;
+
+  /// Proven JAV identity: catalogue row / title-code proof flag, a
+  /// JAV site or JAV source, an unknown host whose code is in the
+  /// catalogue (Collect mirror), or a known non-JAV listing whose
+  /// title itself carries that hyphenated code with a known
+  /// prefix. Everything else (western tube id extracted from a
+  /// URL, word-number title fragment) is not JAV: no code
+  /// headline, no studio chip, no U badge. Cached like the U
+  /// cache; catalogue-load in the key because exact()/hasPrefix
+  /// answers change when the catalogue lands.
+  bool get isProvenJav {
+    final int key =
+        sources.length * 2 + (JavCatalogue.instance.loaded ? 1 : 0);
+    if (_provenCache != null && _provenKey == key) {
+      return _provenCache!;
+    }
+    _provenKey = key;
+    bool proven = javProven ||
+        isJavSiteId(site) ||
+        sources.any((JavSource s) => isJavSiteId(s.site));
+    if (!proven && code.isNotEmpty) {
+      if (adultSiteTag(site).isEmpty) {
+        proven = JavCatalogue.instance.exact(code) != null;
+      } else if (title.trim().toUpperCase() != normalizeCode(code)) {
+        proven = provenWesternJavCode(title) == normalizeCode(code);
+      }
+    }
+    return _provenCache = proven;
+  }
+
   bool? _uncCache;
   int _uncSrcLen = -1;
 
-  /// Card/poster U: marker in code/title, or any source proven.
-  /// Cached (regex per card build was scroll cost); sources length
-  /// in the key because catalogue merge appends sources later.
+  /// Card/poster U: proven JAV only, then marker in code/title or
+  /// any source proven. A western title/source saying
+  /// "uncensored/mosaic" is not the JAV U badge (XNXX/Sxyprn
+  /// screenshot 2026-12-24). Cached (regex per card build was
+  /// scroll cost); sources length in the key because catalogue
+  /// merge appends sources later.
   bool get isUncensored {
-    if (_uncCache != null && _uncSrcLen == sources.length) {
+    final int key =
+        sources.length * 2 + (JavCatalogue.instance.loaded ? 1 : 0);
+    if (_uncCache != null && _uncSrcLen == key) {
       return _uncCache!;
     }
-    _uncSrcLen = sources.length;
-    return _uncCache = hasUncensoredMarker('$code $title') ||
-        sources.any((JavSource s) => s.uncensored);
+    _uncSrcLen = key;
+    return _uncCache = isProvenJav &&
+        (hasUncensoredMarker('$code $title') ||
+            sources.any((JavSource s) => s.uncensored));
   }
   String get prefix {
     final int i = code.indexOf('-');
@@ -947,6 +991,7 @@ class JavCatalogue {
               sources: old.sources,
               durationSec: old.durationSec,
             );
+            merged.javProven = true; // JAV catalogue row
             merged.addPosterAlt(old.posterAlt);
             merged.addPosterAlt(promote ? old.poster : poster);
             map[code] = merged;
@@ -963,7 +1008,7 @@ class JavCatalogue {
           url: _str(r[4]),
           siteName: _str(r[6]),
           sources: srcs,
-        );
+        )..javProven = true; // JAV catalogue row
       }
       byCode = map;
       items = map.values.toList();
@@ -1243,7 +1288,14 @@ String _normalizeCodeShape(String q) {
   return '${mixed.group(1)}-${mixed.group(2)}';
 }
 
-String codeInText(String text) {
+/// Hyphenated code in listing TITLE text only (never a URL): the
+/// only code evidence a non-JAV site may offer. The compact form
+/// is deliberately excluded here — a western tube video id is
+/// compact letters+digits (XNXX video-gaxo542 / video-ruua172),
+/// and the compact pass in codeInText turned exactly those ids
+/// into fake JAV codes GAXO-542 / RUUA-172 with a fake studio
+/// chip (Ruposh screenshots 2026-12-24).
+String javCodeInTitle(String text) {
   // Free-text extraction is stricter than normalizeCode (a typed
   // query): a 1-digit suffix is a slug fragment, not a code --
   // ".../an-8-..." extracted AN-8 and the card showed it as the
@@ -1268,6 +1320,27 @@ String codeInText(String text) {
     if (digits < 2) continue;
     return cand;
   }
+  return '';
+}
+
+/// A western/exclusive/hentai listing is proven JAV only when its
+/// title text carries a hyphenated code whose prefix the JAV
+/// catalogue knows (SONE-620 on XNXX). A word-number title
+/// fragment (Bang-1234) or an unloaded catalogue proves nothing:
+/// the card then keeps its real title and no code identity.
+String provenWesternJavCode(String titleText) {
+  final String cand = javCodeInTitle(titleText);
+  if (cand.isEmpty) return '';
+  final String prefix = cand.split('-').first;
+  return JavCatalogue.instance.hasPrefix(prefix) ? cand : '';
+}
+
+/// JAV-site extraction (title + href, compact slug codes allowed):
+/// only ever call this for the 12 javSites. On a western site the
+/// same pass reads the tube video id / slug as a code.
+String codeInText(String text) {
+  final String hyphen = javCodeInTitle(text);
+  if (hyphen.isNotEmpty) return hyphen;
   // Compact slug code (sone620, start255): no hyphen anywhere in
   // title/href left code empty and the card fell back to the site
   // name as its code row. Word+number title fragments excluded.
@@ -2230,6 +2303,21 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
   }
   final Map<String, JavItem> byHref = <String, JavItem>{};
   final List<String> order = <String>[];
+  // Code identity is lane-bound: the 12 javSites keep title+href
+  // extraction (compact slug codes are real there). Every other
+  // site (western/exclusive/hentai) may only claim a code its own
+  // title text proves — its URL carries a tube video id/slug,
+  // and reading that as a code invented GAXO-542 / RUUA-172 from
+  // XNXX video ids. U proof follows the same gate: a western
+  // "uncensored/mosaic" marker badges nothing unless the listing
+  // is proven JAV by that title code.
+  final bool javSite = site.tag == 'jav';
+  String codeOf(String inner, String href) => javSite
+      ? codeInText('$inner $href')
+      : provenWesternJavCode(_stripTags(inner));
+  bool uncOf(String inner, String href, String code) =>
+      (javSite || code.isNotEmpty) &&
+      hasUncensoredMarker('$inner $href');
   final RegExp anchor = RegExp(
       r'''<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>''',
       caseSensitive: false,
@@ -2246,29 +2334,29 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
     final JavItem? old = byHref[href];
     if (old == null) {
       order.add(href);
+      // Raw inner, not cleaned title: cleaning strips the code
+      // prefix, and the mosaic tag is this source's U evidence.
+      final String code = codeOf(inner, href);
       byHref[href] = JavItem(
-        // Raw inner, not cleaned title: cleaning strips the code
-        // prefix, and the mosaic tag is this source's U evidence.
-        code: codeInText('$inner $href'),
+        code: code,
         site: site.id,
         title: title,
         poster: poster,
         url: href,
         siteName: site.name,
         sources: <JavSource>[
-          JavSource(site.id, href, 0,
-              proven: hasUncensoredMarker('$inner $href'))
+          JavSource(site.id, href, 0, proven: uncOf(inner, href, code))
         ],
         durationSec: duration,
         views: views,
-      );
+      )..javProven = !javSite && code.isNotEmpty;
     } else {
       final String mergedTitle =
           title.length > old.title.length ? title : old.title;
+      final String code =
+          old.code.isNotEmpty ? old.code : codeOf(inner, href);
       byHref[href] = JavItem(
-        code: old.code.isNotEmpty
-            ? old.code
-            : codeInText('$inner $href'),
+        code: code,
         site: site.id,
         title: mergedTitle,
         poster: old.poster.isNotEmpty ? old.poster : poster,
@@ -2278,11 +2366,11 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
           JavSource(site.id, href, 0,
               proven: (old.sources.isNotEmpty &&
                       old.sources.first.uncensored) ||
-                  hasUncensoredMarker('$inner $href'))
+                  uncOf(inner, href, code))
         ],
         durationSec: duration > old.durationSec ? duration : old.durationSec,
         views: views > old.views ? views : old.views,
-      );
+      )..javProven = old.javProven || (!javSite && code.isNotEmpty);
     }
   }
   final List<JavItem> out = <JavItem>[];
@@ -2350,16 +2438,19 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
       poster: it.poster,
       url: href,
       siteName: site.name,
-      // Live listing: no proof tier; U from title/source markers.
+      // Live listing: no proof tier; U from title/source markers,
+      // JAV lane or title-proven JAV only (western marker alone
+      // never badges).
       sources: <JavSource>[
         JavSource(site.id, href, 0,
             proven: (it.sources.isNotEmpty &&
                     it.sources.first.uncensored) ||
-                hasUncensoredMarker('${it.code} $title $href'))
+                ((javSite || it.code.isNotEmpty) &&
+                    hasUncensoredMarker('${it.code} $title $href')))
       ],
       durationSec: it.durationSec,
       views: it.views,
-    ));
+    )..javProven = it.javProven);
   }
   // One poster repeated across many different videos is site chrome
   // (logo/placeholder that slipped the name checks), not thumbnails:
@@ -2386,7 +2477,7 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
         sources: it.sources,
         durationSec: it.durationSec,
         views: it.views,
-      ));
+      )..javProven = it.javProven);
     } else {
       cleaned.add(it);
     }
@@ -2448,17 +2539,24 @@ Future<List<JavItem>> _epornerApiSearch(String query, int page) async {
       }
       final int dur = (v['length_sec'] as num?)?.toInt() ??
           ((v['length_min'] as num?)?.toInt() ?? 0) * 60;
+      // Western API title: only a title-proven JAV code counts,
+      // never a compact word+number fragment of the title.
+      final String code = provenWesternJavCode(title);
       out.add(JavItem(
-        code: codeInText(title),
+        code: code,
         site: 'eporner',
         title: title,
         poster: poster,
         url: vurl,
         siteName: 'Eporner',
-        sources: <JavSource>[JavSource('eporner', vurl, 0)],
+        sources: <JavSource>[
+          JavSource('eporner', vurl, 0,
+              proven: code.isNotEmpty &&
+                  hasUncensoredMarker('$title $vurl'))
+        ],
         durationSec: dur,
         views: (v['views'] as num?)?.toInt() ?? 0,
-      ));
+      )..javProven = code.isNotEmpty);
     }
     return out;
   } catch (e) {
@@ -2629,8 +2727,11 @@ Future<List<JavItem>> westernSearch(String query,
         ? xmSearch(query, page: page)
         : Future<List<JavItem>>.value(<JavItem>[]);
     final LiveSiteResult r = await liveSearchSite(s, query, page: page);
-    // Blocked western sites surface Verify like JAV, never vanish.
-    if (r.verify && onVerify != null && page <= 1) onVerify(s);
+    // Blocked western sites surface Verify, never vanish —
+    // except HQPorner: no Verify HQPorner chip (Ruposh).
+    if (r.verify && onVerify != null && page <= 1 && s.id != 'hqporner') {
+      onVerify(s);
+    }
     final List<JavItem> mine = <JavItem>[...await xm, ...r.items];
     // Progressive: each site's cards land as it answers (old spLoad
     // inserted per site); waiting for the slowest of 14 sites left
@@ -2689,7 +2790,12 @@ Future<List<JavItem>> studioSearch(String studio,
   final List<LiveSiteResult> results = await Future.wait(
       sites.map((AdultSite s) => liveSearchSite(s, studio, page: page)));
   for (final LiveSiteResult r in results) {
-    if (r.verify && onVerify != null && page <= 1) onVerify(r.site);
+    if (r.verify &&
+        onVerify != null &&
+        page <= 1 &&
+        r.site.id != 'hqporner') {
+      onVerify(r.site);
+    }
   }
   // xMovies catalogue in its rule slot (FullPorn > xMovies > others):
   // studio-exact rows first inside xmSearch, proven embed servers.
@@ -3146,6 +3252,7 @@ Future<List<JavItem>> genericAdultList(AdultSite site, String query,
   if (items.isEmpty &&
       onVerify != null &&
       page <= 1 &&
+      site.id != 'hqporner' &&
       (site.tag != 'jav' || (!reachable && blocked))) {
     onVerify(site);
   }
@@ -8009,6 +8116,16 @@ class PordaxStream {
 /// Bounded JSON GET against the Worker /pordax/* contract. Returns
 /// null on any failure (caller shows empty/retry, never a fake row).
 Future<dynamic> _pordaxGet(String path, Map<String, String> query) async {
+  // One retry: a cold Worker isolate / challenge refresh answered
+  // slow or 502 once and the grid/detail sat empty with no second
+  // chance (posts/meta are idempotent GETs; stream links re-sign).
+  final dynamic first = await _pordaxGetOnce(path, query);
+  if (first != null) return first;
+  await Future<void>.delayed(const Duration(milliseconds: 600));
+  return _pordaxGetOnce(path, query);
+}
+
+Future<dynamic> _pordaxGetOnce(String path, Map<String, String> query) async {
   final Uri url = Uri.parse('$adultWorkerUrl$path')
       .replace(queryParameters: query.isEmpty ? null : query);
   final HttpClient client = HttpClient()
@@ -8143,6 +8260,9 @@ List<PordaxPost> _cleanPordaxPosts(dynamic j, String section) {
   return <PordaxPost>[
     for (final dynamic v in _pordaxRows(j))
       if (_str(_pordaxMap(v)['link']).isNotEmpty &&
+          // No provider = meta/stream can never resolve: a card
+          // that opens to a dead detail is a fake row.
+          _str(_pordaxMap(v)['provider']).isNotEmpty &&
           _str(_pordaxMap(v)['title']).trim().isNotEmpty &&
           seen.add(
               '${_str(_pordaxMap(v)['provider'])}|${_str(_pordaxMap(v)['link'])}'))
@@ -8233,7 +8353,11 @@ List<PordaxSub> _cleanPordaxSubs(dynamic raw) {
   final Set<String> seen = <String>{};
   final List<PordaxSub> out = <PordaxSub>[];
   for (final dynamic s in _pordaxRows(raw)) {
-    final String url = _str(_pordaxMap(s)['url']);
+    // playUrl is the Worker media-proxy twin; url may be the raw
+    // subtitle host (403 without the Pordax referer).
+    final String url = _str(_pordaxMap(s)['playUrl']).isNotEmpty
+        ? _str(_pordaxMap(s)['playUrl'])
+        : _str(_pordaxMap(s)['url']);
     String label = _str(_pordaxMap(s)['label']).trim();
     if (url.isEmpty || label.isEmpty) continue;
     if (label.toLowerCase().contains('eng')) label = 'English';

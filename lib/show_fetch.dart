@@ -414,8 +414,13 @@ Future<int> probeStreamUrl(String url,
     if (target == null) return 1;
     // Master -> variant playlist -> segment (one extra hop).
     if (text.contains('#EXT-X-STREAM-INF')) {
-      final variant =
-          await _probeHead(target, referer, 65536, headers: scoped(target));
+      // No Range on the variant playlist: the Pordax media proxy
+      // (and its upstream) answers a ranged variant fetch 403,
+      // so every anikoto HLS row probed yellow although the
+      // player (no Range on playlists) plays it. Segments keep
+      // Range; playlists are small and capped by [cap] anyway.
+      final variant = await _probeHead(target, referer, 65536,
+          headers: scoped(target), range: false);
       if (variant == null ||
           (variant.$1 != 200 && variant.$1 != 206)) {
         return 1;
@@ -503,7 +508,8 @@ String? _absProbe(String base, String rel) {
 /// segment lines resolve against it, not the requested URL.
 Future<(int, String, List<int>, String)?> _probeHead(
     String url, String referer, int cap,
-    {Map<String, String> headers = const <String, String>{}}) async {
+    {Map<String, String> headers = const <String, String>{},
+    bool range = true}) async {
   final client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 8)
     ..userAgent = _ua;
@@ -518,7 +524,9 @@ Future<(int, String, List<int>, String)?> _probeHead(
         req.headers.set(k, v);
       }
     });
-    req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-${cap - 1}');
+    if (range) {
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-${cap - 1}');
+    }
     if (referer.startsWith('http')) {
       req.headers.set(HttpHeaders.refererHeader, referer);
     }

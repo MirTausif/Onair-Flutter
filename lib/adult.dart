@@ -1110,7 +1110,7 @@ class ServerDot extends StatelessWidget {
 /// Card title defence: a URL/junk title never renders as a
 /// subtitle, and the code is not repeated under its code row.
 String _cardTitle(JavItem item) => cleanListingTitle(item.title,
-    siteName: item.siteName, code: item.code);
+    siteName: item.siteName, code: item.isProvenJav ? item.code : '');
 
 String _fmtDuration(int sec) {
   if (sec <= 0) return '';
@@ -1420,7 +1420,10 @@ Widget _itemPoster(JavItem item, {int cacheWidth = 360}) => _ChainImage(
           ValueListenableBuilder<bool>(
         valueListenable: adminVerified,
         builder: (_, bool admin, __) => _posterPlaceholder(
-            c, admin && item.siteName.isNotEmpty ? item.siteName : item.code,
+            c,
+            admin && item.siteName.isNotEmpty
+                ? item.siteName
+                : (item.isProvenJav ? item.code : ''),
             loading: loading),
       ),
     );
@@ -1477,6 +1480,9 @@ class JavCard extends StatelessWidget {
             MaterialPageRoute<void>(
                 builder: (_) => JavDetailScreen(item: item)));
     final String cardTitle = _cardTitle(item);
+    // Code row only for proven JAV; a western card's heading is
+    // its real title (its URL id is not a code).
+    final bool showCode = item.isProvenJav && item.code.isNotEmpty;
     final Widget thumb = ClipRRect(
               borderRadius: BorderRadius.circular(10),
               child: Stack(
@@ -1492,7 +1498,7 @@ class JavCard extends StatelessWidget {
                       valueListenable: javSaved.ids,
                       builder: (BuildContext c, Set<String> ids, Widget? w) {
                         final String id =
-                            item.code.isEmpty ? item.url : item.code;
+                            showCode ? item.code : item.url;
                         final bool fav = ids.contains(id);
                         return IconButton(
                           tooltip: fav ? 'Remove favourite' : 'Favourite',
@@ -1513,10 +1519,10 @@ class JavCard extends StatelessWidget {
             );
     // Clean label instead of merged 'U CODE 3 <title>' fragments.
     return PosterSemantics(
-      label: '${item.code.isEmpty ? cardTitle : item.code}'
+      label: '${showCode ? item.code : cardTitle}'
           '${item.isUncensored ? ', uncensored' : ''}'
           '${item.sources.length > 1 ? ', ${item.sources.length} sources' : ''}'
-          '${cardTitle.isEmpty ? '' : ', $cardTitle'}',
+          '${showCode && cardTitle.isNotEmpty ? ', $cardTitle' : ''}',
       onTap: tap,
       child: InkWell(
       onTap: tap,
@@ -1538,8 +1544,10 @@ class JavCard extends StatelessWidget {
                 child: Text(
                   // Never the site name as a fake code ("JavSeen"
                   // code row): no code -> title is the heading.
-                  item.code.isEmpty ? cardTitle : item.code,
-                  maxLines: 1,
+                  showCode ? item.code : cardTitle,
+                  // Western heading is the real title: 2 lines
+                  // (same height budget as code + subtitle).
+                  maxLines: showCode ? 1 : 2,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                       fontSize: 12, fontWeight: FontWeight.w700),
@@ -1548,7 +1556,7 @@ class JavCard extends StatelessWidget {
 
             ],
           ),
-          if (item.code.isNotEmpty && cardTitle.isNotEmpty)
+          if (showCode && cardTitle.isNotEmpty)
             Text(cardTitle,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
@@ -3395,8 +3403,11 @@ class _VerifyChipsState extends State<_VerifyChips>
     return ValueListenableBuilder<int>(
       valueListenable: _VerifyState.rev,
       builder: (BuildContext c, int rev, Widget? w) {
+        // No Verify HQPorner anywhere, incl. a persisted blocked
+        // entry from an older build.
         final List<AdultSite> shown = widget.sites
-            .where((AdultSite s) => !_VerifyState.isOk(s.id))
+            .where((AdultSite s) =>
+                s.id != 'hqporner' && !_VerifyState.isOk(s.id))
             .toList();
         if (shown.isEmpty) return const SizedBox.shrink();
         return Padding(
@@ -5834,14 +5845,24 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     super.dispose();
   }
   final Set<String> _selTags = <String>{};
+  bool _retried = false;
+
+  /// Western main video comes from ONE website (Ruposh 2026-12-24):
+  /// a western-sourced card keeps only its own site in Where, no
+  /// cross-site live merge. JAV detail is separate, unchanged
+  /// (catalogue + live merge as before).
+  bool get _western => westernSites
+      .any((AdultSite s) => s.id == widget.item.site.toLowerCase());
 
   /// Detail lane, from the item itself: 'jav' (the 12 javSites
   /// only), 'adult' (western only), another tag, or '' unknown.
   /// A catalogue JAV card carries a jav site/source even when a
   /// western source was merged into its row, so any jav source
   /// makes it JAV; a western card opened from Adult has only
-  /// western sources and stays adult. Unknown origin + a code
-  /// (Collect entries) is JAV, keeping its own row.
+  /// western sources and stays adult. Unknown origin is JAV only
+  /// when proven (Collect entry whose code is in the catalogue);
+  /// a bare code string from a tube URL id proves nothing and
+  /// must not pull the detail into the JAV lane/merge.
   String get _kind {
     final String tag = adultSiteTag(widget.item.site);
     if (tag == 'jav' ||
@@ -5849,7 +5870,30 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       return 'jav';
     }
     if (tag.isNotEmpty) return tag;
-    return widget.item.code.isNotEmpty ? 'jav' : '';
+    return widget.item.isProvenJav ? 'jav' : '';
+  }
+
+  /// Proven JAV identity for headline/studio/U/copy: catalogue,
+  /// JAV site/source, or title-proven code. Western detail shows
+  /// its real title instead of a code identity.
+  bool get _provenJav => widget.item.isProvenJav;
+
+  /// Search/Verify identity: the code for proven JAV, the real
+  /// title for western (Verify used to search HQPorner for the
+  /// fake tube-id code GAXO-542).
+  String get _detailQuery => _provenJav && widget.item.code.isNotEmpty
+      ? widget.item.code
+      : widget.item.title;
+
+  /// Detail/mini headline: code for proven JAV, real title for
+  /// western, site name only when no real title exists (never a
+  /// URL, never a tube-id code).
+  String get _headline {
+    final JavItem item = widget.item;
+    if (_provenJav && item.code.isNotEmpty) return item.code;
+    final String t = item.title.trim();
+    if (t.isNotEmpty && !t.startsWith('http')) return t;
+    return item.siteName;
   }
 
   /// Where/Source rows stay inside the detail's lane: JAV detail
@@ -5883,11 +5927,25 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
         .where((JavSource s) =>
             AdultGate.siteOn(s.site) && _sourceAllowed(s))
         .toList());
+    if (_western) {
+      // Single Where row: own site only, even if an earlier merge
+      // seated other sites (XNXX + Sxyprn ...) on this item.
+      final String own = widget.item.site.toLowerCase();
+      _sources = _sources
+          .where((JavSource s) => s.site.toLowerCase() == own)
+          .take(1)
+          .toList();
+      if (_sources.isEmpty && widget.item.url.startsWith('http')) {
+        _sources = <JavSource>[JavSource(own, widget.item.url, 0)];
+      }
+    }
     gateLoad(() => _afterRoute(() {
       _resolveAll();
-      // JAV merges by code; adult/western has no code, so it never
-      // merged and sat on 1 source. Title merge below fixes that.
-      if (widget.item.code.isNotEmpty || _kind == 'adult') _liveMerge();
+      // JAV merges by code; adult merges by title. Western main
+      // video comes from ONE website: no cross-site live merge.
+      if (!_western && (_kind == 'jav' || _kind == 'adult')) {
+        _liveMerge();
+      }
     }));
   }
 
@@ -5927,7 +5985,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   /// /post/ rows) into the JAV Where/Source. Other lanes
   /// (webseries/hentai/...) keep their own rows, no live lane.
   Future<void> _liveMerge() async {
-    if (!AdultGate.open || _liveMerging) return;
+    if (_western || !AdultGate.open || _liveMerging) return;
     _liveMerging = true;
     try {
       void fold(List<JavItem> items, List<AdultSite> verify) {
@@ -6044,6 +6102,14 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   Future<void> _resolveSources(List<JavSource> sources,
       {bool replace = false}) {
     if (!AdultGate.open) return Future<void>.value();
+    if (_western) {
+      final String own = widget.item.site.toLowerCase();
+      sources = sources
+          .where((JavSource s) => s.site.toLowerCase() == own)
+          .take(1)
+          .toList();
+      if (sources.isEmpty) return Future<void>.value();
+    }
     if (_resolving && replace) {
       _pendingSources = <JavSource>[..._pendingSources, ...sources];
       return _resolveFuture ?? Future<void>.value();
@@ -6094,12 +6160,26 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           });
         _note = _servers.any((AdultServer s) => s.status == 2)
             ? ''
-            : tr('No stream proven yet — yellow may still play, Verify blocked sites.');
+            : _western
+                ? ''
+                : tr('No stream proven yet — yellow may still play, Verify blocked sites.');
       });
       _emitVariants();
     } catch (e) {
       debugPrint('detail resolve failed: $e');
-      if (mounted) setState(() => _note = tr('Server check failed — tap Refresh'));
+      if (_western) {
+        // No 'Server check failed' text: retry the own site once,
+        // silently; Refresh stays for a manual retry (old style).
+        if (mounted) setState(() => _note = '');
+        if (!_retried && mounted) {
+          _retried = true;
+          Future<void>.delayed(const Duration(seconds: 2), () {
+            if (mounted && AdultGate.open) _resolveAll();
+          });
+        }
+      } else if (mounted) {
+        setState(() => _note = tr('Server check failed — tap Refresh'));
+      }
     } finally {
       _activeResolves--;
       if (replace) _resolving = false;
@@ -6139,9 +6219,12 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     // detail chips auto-recheck on resume via _VerifyChips).
     final Set<String> verifySeen = <String>{};
     final List<MiniVerifySite> verifySites = <MiniVerifySite>[
-      for (final AdultSite site in _verify)
-        // Only truly blocked: a site that already proved a
-        // stream for this title is not blocked, no Verify row.
+      // Western: no Verify rows at all (incl. HQPorner). Only
+      // truly blocked: a site that already proved a stream for
+      // this title is not blocked, no Verify row.
+      for (final AdultSite site in _western
+          ? const <AdultSite>[]
+          : _verify.where((AdultSite v) => v.id != 'hqporner'))
         if (!_VerifyState.isOk(site.id) &&
             !_servers.any((AdultServer s) =>
                 s.site == site.id && s.status == 2) &&
@@ -6156,7 +6239,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                   _VerifyState.opened.contains(site.id);
               if (wasOpened) {
                 final bool ok =
-                    await _VerifyState.recheck(site, item.code);
+                    await _VerifyState.recheck(site, _detailQuery);
                 if (ok) {
                   _verifyOpened.remove(site.id);
                   if (mounted) await _liveMerge();
@@ -6166,9 +6249,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
               _verifyOpened.add(site.id);
               _VerifyState.opened.add(site.id);
               _VerifyState._bump();
-              await browse(item.code.isEmpty
+              await browse(_detailQuery.isEmpty
                   ? site.browseUrl()
-                  : site.searchUrl(item.code));
+                  : site.searchUrl(_detailQuery));
               return _VerifyState.isOk(site.id);
             },
           ),
@@ -6177,9 +6260,11 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
         context,
         MaterialPageRoute<void>(
             builder: (_) => MiniWatchScreen(
-                  title: item.code.isEmpty ? item.siteName : item.code,
+                  title: _headline,
                   poster: item.poster,
-                  about: item.title,
+                  // Western headline IS the title; repeating it as
+                  // the description was the screenshot layout.
+                  about: _provenJav ? item.title : '',
                   meta: <String>[
                     tr('ADULT 18+'),
                     item.siteName,
@@ -6189,7 +6274,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                     tr('{n} sources')
                         .replaceAll('{n}', '${_sources.length}'),
                   ].join(' · '),
-                  emptyNote: tr('Stream not found — try Refresh / Verify'),
+                  emptyNote: _western
+                      ? tr('Stream not found — tap Refresh')
+                      : tr('Stream not found — try Refresh / Verify'),
                   verifySites: verifySites,
                   // Old Play Now report: EVERY server tried,
                   // including dead/embed-only rows that never
@@ -6255,6 +6342,14 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   }
 
   List<MiniVariant> _toVariants(List<AdultServer> ordered) {
+    // Play Now plays the own site only for western, even if a
+    // stale cross-site server row is still in _servers.
+    if (_western) {
+      final String own = widget.item.site.toLowerCase();
+      ordered = ordered
+          .where((AdultServer s) => s.site.toLowerCase() == own)
+          .toList();
+    }
     final Set<String> seenUrl = <String>{};
     // Stream rows only: an embed-only playUrl is landing HTML —
     // ExoPlayer parse-errors on it and the bridge gate drops it,
@@ -6287,7 +6382,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             // auto-next never sends the previous site's page URL.
             referer: s.referer.isNotEmpty ? s.referer : s.pageUrl,
             status: s.status,
-            uncensored: s.uncensored,
+            // U identity is proven-JAV only, even if a western
+            // source row carried an uncensored/mosaic marker.
+            uncensored: _provenJav && s.uncensored,
           ),
     ];
   }
@@ -6365,7 +6462,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       // _toVariants then dropped every landing embed = empty
       // queue, poster only (MLMM-066 JavMost/nJAV/GIGA).
       if (!usable() &&
-          (widget.item.code.isNotEmpty || _kind == 'adult') &&
+          (_kind == 'jav' || _kind == 'adult') &&
           watch.elapsed < const Duration(seconds: 25)) {
         // One live-merge + re-resolve retry instead of dumping
         // the user into the source website.
@@ -6405,7 +6502,11 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 !usable.any((AdultServer s) => s.status == 2)
             ? <AdultServer>[first, ...usable]
             : <AdultServer>[...usable, first]);
-    return _toVariants(ordered);
+    final List<MiniVariant> variants = _toVariants(ordered);
+    if (variants.isEmpty && mounted && !_western) {
+      setState(() => _note = tr('Stream not found — try Refresh / Verify'));
+    }
+    return variants;
   }
 
   /// Tags from evidence only: genre words actually present in the
@@ -6464,10 +6565,17 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     final ColorScheme c = Theme.of(context).colorScheme;
     final double width = MediaQuery.sizeOf(context).width;
     final double heroH = width * 11 / 16;
-    final bool unc = item.isUncensored ||
-        _sources.any((JavSource s) => s.uncensored);
-    final String actress = actressOfTitle(item.title);
-    final String studio = item.code.contains('-') ? item.prefix : '';
+    // U / actress / studio are JAV identities: proven JAV only.
+    // A western detail keeps its real title headline, tags and
+    // Where rows, with no code/studio/U invented from its URL id
+    // or an uncensored/mosaic marker on a western source.
+    final bool unc = _provenJav &&
+        (item.isUncensored ||
+            _sources.any((JavSource s) => s.uncensored));
+    final String actress =
+        _provenJav ? actressOfTitle(item.title) : '';
+    final String studio =
+        _provenJav && item.code.contains('-') ? item.prefix : '';
     final List<String> tags = _tagsOf(item);
     final String meta = <String>[
       tr('ADULT 18+'),
@@ -6562,12 +6670,18 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                         const SizedBox(width: 6),
                       ],
                       Expanded(
-                        child: Text(
-                            item.code.isEmpty ? item.siteName : item.code,
+                        child: Text(_headline,
+                            // Western real title wraps in full (it
+                            // is not repeated below); a proven JAV
+                            // code stays one line.
+                            maxLines: _provenJav ? 1 : null,
+                            overflow: _provenJav
+                                ? TextOverflow.ellipsis
+                                : TextOverflow.visible,
                             style: const TextStyle(
                                 fontSize: 20, fontWeight: FontWeight.w800)),
                       ),
-                      if (item.code.isNotEmpty)
+                      if (_provenJav && item.code.isNotEmpty)
                         IconButton(
                           tooltip: tr('Copy code'),
                           icon: const Icon(Icons.copy),
@@ -6598,7 +6712,10 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
               children: <Widget>[
                 // Description: the catalogue title is the only
                 // description data that exists (no invented story).
-                Text(item.title),
+                // Western headline already is that title, so it is
+                // not repeated below as a fake description.
+                if (_provenJav && item.title.isNotEmpty)
+                  Text(item.title),
                 if (actress.isNotEmpty || studio.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 12),
                   Wrap(spacing: 8, runSpacing: 8, children: <Widget>[
@@ -6709,7 +6826,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                             children: <Widget>[
                               Row(
                                 children: <Widget>[
-                                  if (s.uncensored) ...<Widget>[
+                                  if (_provenJav && s.uncensored) ...<Widget>[
                                     const UBadge(),
                                     const SizedBox(width: 6),
                                   ],
@@ -6730,7 +6847,10 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                           ),
                         ),
                         const SizedBox(width: 8),
-                        Text(s.uncensored ? tr('Uncensored') : tr('Found'),
+                        Text(
+                            _provenJav && s.uncensored
+                                ? tr('Uncensored')
+                                : tr('Found'),
                             style: const TextStyle(fontSize: 11)),
                         const SizedBox(width: 4),
                         const Icon(Icons.open_in_browser, size: 18),
@@ -6739,8 +6859,14 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                   ),
                   const SizedBox(height: 8),
                 ],
-                _verifyChips(
-                    _verify, _verifyOpened, item.code, _liveMerge),
+                if (!_western)
+                  _verifyChips(
+                      _verify
+                          .where((AdultSite v) => v.id != 'hqporner')
+                          .toList(),
+                      _verifyOpened,
+                      _detailQuery,
+                      _liveMerge),
                 const SizedBox(height: 16),
                 if (actress.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 18),
@@ -13185,6 +13311,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   bool _pordaxBusy = false;
   bool _pordaxMoreEnd = false;
   int _pordaxPage = 1;
+  int _pordaxMoreFails = 0;
 
   @override
   void initState() {
@@ -13224,16 +13351,28 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
     setState(() => _pordaxBusy = true);
     final List<PordaxPost> r = await pordaxPosts(
         section: 'anime', filter: filter, page: _pordaxPage + 1);
-    if (!mounted || _pordaxFilter != filter) return;
+    if (!mounted) return;
+    if (_pordaxFilter != filter) {
+      // Filter switched mid-page: busy must clear or the new
+      // grid's infinite scroll + spinner die for its life.
+      setState(() => _pordaxBusy = false);
+      return;
+    }
     final Set<String> seen =
         _pordaxItems.map((PordaxPost e) => '${e.provider}|${e.link}').toSet();
     final List<PordaxPost> fresh =
         r.where((PordaxPost e) => seen.add('${e.provider}|${e.link}')).toList();
     setState(() {
-      _pordaxPage++;
-      _pordaxItems = <PordaxPost>[..._pordaxItems, ...fresh];
       _pordaxBusy = false;
-      if (fresh.isEmpty) _pordaxMoreEnd = true;
+      if (fresh.isEmpty) {
+        // Transient empty != end (same rule as PordaxTitlesScreen):
+        // retry the same page, end only after 3 empties.
+        if (++_pordaxMoreFails >= 3) _pordaxMoreEnd = true;
+      } else {
+        _pordaxMoreFails = 0;
+        _pordaxPage++;
+        _pordaxItems = <PordaxPost>[..._pordaxItems, ...fresh];
+      }
     });
   }
 
@@ -13755,6 +13894,7 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
   bool _searched = false;
   int _page = 1;
   int _gen = 0;
+  int _moreFails = 0;
 
   @override
   void initState() {
@@ -13789,8 +13929,10 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
     setState(() {
       _items = r;
       _busy = false;
+      _moreFails = 0;
       _moreEnd = r.isEmpty;
     });
+    _prefetchIfShort();
   }
 
   Future<void> _search(String q) async {
@@ -13875,10 +14017,31 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
         .where((PordaxPost p) => seen.add('${p.provider}|${p.link}'))
         .toList();
     setState(() {
-      _page++;
-      _items = <PordaxPost>[..._items, ...fresh];
       _moreBusy = false;
-      if (fresh.isEmpty) _moreEnd = true;
+      if (fresh.isEmpty) {
+        // One empty page is not the end: a transient Worker/upstream
+        // failure (or an all-duplicate page) used to kill infinite
+        // scroll for the screen's life and skip the page. Retry the
+        // same page on the next scroll; end only after 3 empties.
+        if (++_moreFails >= 3) _moreEnd = true;
+      } else {
+        _moreFails = 0;
+        _page++;
+        _items = <PordaxPost>[..._items, ...fresh];
+      }
+    });
+    _prefetchIfShort();
+  }
+
+  /// A short first page never scrolls, so the scroll listener
+  /// never fires: prefetch until the grid can scroll or ends.
+  void _prefetchIfShort() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _moreBusy || _moreEnd || _searched) return;
+      if (!_scroll.hasClients ||
+          _scroll.position.maxScrollExtent <= 0) {
+        _more();
+      }
     });
   }
 
@@ -13970,8 +14133,15 @@ class PordaxDetailScreen extends StatefulWidget {
 class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
   PordaxMeta? _meta;
   List<PordaxEpisode> _episodes = <PordaxEpisode>[];
+  // Every linkGroup with episodesLink is a season: only the first
+  // group was loaded, so season 2+ never existed in the selector.
+  List<List<PordaxEpisode>> _episodeGroups = <List<PordaxEpisode>>[];
   String _episodesUrl = '';
   bool _busy = true;
+  // Late backup servers stream into the open mini player instead
+  // of blocking first play (see _queueOwn).
+  final StreamController<List<MiniVariant>> _backupFeed =
+      StreamController<List<MiniVariant>>.broadcast();
 
   @override
   void initState() {
@@ -13979,28 +14149,38 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
     gateLoad(_load);
   }
 
+  @override
+  void dispose() {
+    _backupFeed.close();
+    super.dispose();
+  }
+
   Future<void> _load() async {
     if (!AdultGate.open) return;
     final PordaxMeta? meta =
         await pordaxMeta(widget.post.provider, widget.post.link);
     if (!mounted || !AdultGate.open) return;
-    List<PordaxEpisode> eps = <PordaxEpisode>[];
+    List<List<PordaxEpisode>> groups = <List<PordaxEpisode>>[];
     String epsUrl = '';
     if (meta != null) {
-      for (final PordaxLinkGroup g in meta.linkList) {
-        if (g.episodesLink.isNotEmpty) {
-          epsUrl = g.episodesLink;
-          break;
-        }
-      }
-      if (epsUrl.isNotEmpty) {
-        eps = await pordaxEpisodes(widget.post.provider, epsUrl);
+      final List<String> urls = <String>[
+        for (final PordaxLinkGroup g in meta.linkList)
+          if (g.episodesLink.isNotEmpty) g.episodesLink,
+      ];
+      if (urls.isNotEmpty) {
+        epsUrl = urls.first;
+        groups = await Future.wait(urls.map(
+            (String u) => pordaxEpisodes(widget.post.provider, u)));
+        groups = groups
+            .where((List<PordaxEpisode> g) => g.isNotEmpty)
+            .toList();
       }
     }
     if (!mounted || !AdultGate.open) return;
     setState(() {
       _meta = meta;
-      _episodes = eps;
+      _episodeGroups = groups;
+      _episodes = groups.isEmpty ? <PordaxEpisode>[] : groups.first;
       _episodesUrl = epsUrl;
       _busy = false;
     });
@@ -14021,6 +14201,46 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
   /// Episode number the title itself carries (E6 / Episode 5):
   /// single-episode posts opened as Ep 1 in the mini player.
   int get _titleEpisode => _epOf(widget.post.title) ?? 1;
+
+  /// Direct links that are really episodes (distinct episode
+  /// numbers in their titles, no episodesLink): they were flattened
+  /// into the server queue, so auto-next jumped episodes and no
+  /// episode selector existed. Server groups (same/no episode
+  /// number) stay servers.
+  List<PordaxDirectLink> get _directEpisodes {
+    if (_episodes.isNotEmpty || _meta == null) {
+      return const <PordaxDirectLink>[];
+    }
+    final List<PordaxDirectLink> direct = <PordaxDirectLink>[
+      for (final PordaxLinkGroup g in _meta!.linkList) ...g.directLinks,
+    ];
+    final Set<int> nums = <int>{
+      for (final PordaxDirectLink d in direct)
+        if (_epOf(d.title) != null) _epOf(d.title)!,
+    };
+    if (direct.length < 2 || nums.length < 2) {
+      return const <PordaxDirectLink>[];
+    }
+    final List<PordaxDirectLink> eps = direct
+        .where((PordaxDirectLink d) => _epOf(d.title) != null)
+        .toList()
+      ..sort((PordaxDirectLink a, PordaxDirectLink b) =>
+          _epOf(a.title)!.compareTo(_epOf(b.title)!));
+    // One row per episode number (first server wins; its proxy
+    // twin rides in also).
+    final Set<int> seen = <int>{};
+    return eps
+        .where((PordaxDirectLink d) => seen.add(_epOf(d.title)!))
+        .toList();
+  }
+
+  PordaxDirectLink? _directEpisodeAt(int ep) {
+    for (final PordaxDirectLink d in _directEpisodes) {
+      if (_epOf(d.title) == ep) return d;
+    }
+    final List<PordaxDirectLink> eps = _directEpisodes;
+    return (ep - 1 >= 0 && ep - 1 < eps.length) ? eps[ep - 1] : null;
+  }
 
   /// Episode number a title carries (S01E06 / Episode 5 / E6), or
   /// null when it carries none. SxxExx has no word boundary before
@@ -14065,16 +14285,28 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
       link,
       ...also.where((String e) => e.isNotEmpty),
     }.toList();
+    // Only opaque ids (mk:ID:N, ak:...:N, castle://...) go to the
+    // stream endpoint. Direct media URLs and Worker proxy twins
+    // were also sent there: the endpoint answered []/junk for them,
+    // doubling resolve calls and delaying first play; they are
+    // already playable rows (added below).
+    bool isMedia(String l) =>
+        l.contains('/pordax/media?') ||
+        RegExp(r'\.(mp4|m3u8|mkv|webm|m4v)(\?|$)').hasMatch(l);
+    final List<String> ids =
+        links.where((String l) => !isMedia(l)).toList();
+    final List<String> media =
+        links.where(isMedia).toList();
     List<PordaxStream> streams = <PordaxStream>[
       for (final List<PordaxStream> r in await Future.wait(
-          links.map((String l) => pordaxStream(prov, l, _type))))
+          ids.map((String l) => pordaxStream(prov, l, _type))))
         ...r,
     ];
-    if (streams.isEmpty) {
+    if (streams.isEmpty && ids.isNotEmpty) {
       // Type in meta is a claim (Lady Conductor: movie/series flip
       // returned 0): try the other type before giving up.
       streams = <PordaxStream>[
-        for (final List<PordaxStream> r in await Future.wait(links.map(
+        for (final List<PordaxStream> r in await Future.wait(ids.map(
             (String l) => pordaxStream(
                 prov, l, _type == 'movie' ? 'series' : 'movie'))))
           ...r,
@@ -14092,6 +14324,10 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
       }
       rows.add(MiniVariant(
         url: url,
+        // Raw upstream hosts gate on the Pordax referer (403
+        // without it): the Direct twin must carry it, the Worker
+        // proxy row sets it server-side and needs none.
+        referer: suffix == 'Direct' ? 'https://pordax.pages.dev/' : '',
         label: <String>[
           if (server.isNotEmpty) server,
           if (suffix.isNotEmpty) suffix,
@@ -14113,25 +14349,48 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
         addRow(s.directUrl, s, 'Direct');
       }
     }
-    if (rows.isEmpty) {
-      for (final String l in links) {
-        if ((l.contains('.mp4') || l.contains('.m3u8')) && seen.add(l)) {
-          rows.add(MiniVariant(
-              url: l, label: 'Direct', siteName: siteName, status: 1));
-        }
-      }
+    // Direct media links from meta (webseries MP4 + proxy twin)
+    // are rows in their own right, beside any stream-endpoint
+    // servers: proxy first (referer-safe), raw file as Direct.
+    for (final String l in media) {
+      if (!seen.add(l)) continue;
+      final bool proxy = l.contains('/pordax/media?');
+      rows.add(MiniVariant(
+          url: l,
+          label: proxy ? 'Server' : 'Direct',
+          siteName: siteName,
+          referer: proxy ? '' : 'https://pordax.pages.dev/',
+          status: 1));
     }
     // Probe in parallel, bounded to the first 12 rows (the rest
     // stay honest yellow): green proven only, red last. Probing
     // every link of every group unbounded delayed first play.
-    final List<int> statuses = await Future.wait(<Future<int>>[
-      for (int i = 0; i < rows.length; i++)
-        if (i < 12)
-          probeStreamUrl(rows[i].url)
-              .timeout(const Duration(seconds: 7), onTimeout: () => 1)
-        else
-          Future<int>.value(1),
-    ]);
+    // Probe in batches of 4, first 16 rows: 12-16 parallel HLS
+    // probes (playlist+variant+segment each) tripped the segment
+    // host / Worker media fallback into 403s that a single player
+    // fetch does not hit — probe storm made playable rows yellow
+    // and competed with the player itself.
+    final List<int> statuses =
+        List<int>.filled(rows.length, 1);
+    for (int start = 0; start < rows.length && start < 16; start += 4) {
+      final int end =
+          start + 4 > rows.length ? rows.length : start + 4;
+      final List<int> batch = await Future.wait(<Future<int>>[
+        for (int i = start; i < end; i++)
+          // Probe exactly as the player will fetch (referer
+          // included), or gated Direct rows probe yellow/red
+          // while they would play, and vice versa.
+          probeStreamUrl(rows[i].url, referer: rows[i].referer)
+              .timeout(const Duration(seconds: 7), onTimeout: () => 1),
+      ]);
+      for (int i = start; i < end; i++) {
+        statuses[i] = batch[i - start];
+      }
+      // A proven green in the head batch is enough to start:
+      // remaining rows stay honest yellow, first play is not
+      // held for the whole ladder's probes.
+      if (batch.contains(2)) break;
+    }
     final List<MiniVariant> probed = <MiniVariant>[
       for (int i = 0; i < rows.length; i++)
         MiniVariant(
@@ -14139,6 +14398,7 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
           label: rows[i].label,
           siteName: rows[i].siteName,
           quality: rows[i].quality,
+          referer: rows[i].referer,
           status: statuses[i],
           subs: rows[i].subs,
         ),
@@ -14158,10 +14418,31 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
   /// title+episode from other Pordax providers as separate backup
   /// rows (webseries lane). One dead host must not end playback
   /// while another site carries the same episode.
-  Future<List<MiniVariant>> _queueFor(String link,
+  /// Own servers only: first play must not wait for the backup
+  /// search+meta+stream+probe chain (that wait was the long
+  /// Finding.../0:00 spinner, and past the mini player's 50 s
+  /// loader cap the whole queue read empty). Backups resolve in
+  /// parallel and stream in through [_backupFeed].
+  Future<List<MiniVariant>> _queueOwn(String link,
       {List<String> also = const <String>[], int episode = 1}) async {
-    final Future<List<MiniVariant>> ownF =
-        _variantsFor(link, also: also);
+    final List<MiniVariant> own = await _variantsFor(link, also: also);
+    _lastQueue = own;
+    // Fire-and-forget backup lane; failures stay silent (own rows
+    // already playing), successes append as auto-next rows.
+    _backupsFor(episode).then((List<MiniVariant> backups) {
+      if (backups.isEmpty || _backupFeed.isClosed) return;
+      final Set<String> seen = _lastQueue.map((MiniVariant v) => v.url).toSet();
+      _lastQueue = <MiniVariant>[
+        ..._lastQueue,
+        for (final MiniVariant v in backups)
+          if (seen.add(v.url)) v,
+      ];
+      _backupFeed.add(backups);
+    }).catchError((Object _) {});
+    return own;
+  }
+
+  Future<List<MiniVariant>> _backupsFor(int episode) async {
     Future<List<MiniVariant>> backupsF() async {
       // Every Pordax section (Vivamax/TBONX/anime too), not only
       // webseries: one dead host must not end playback while
@@ -14207,20 +14488,22 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
       return <MiniVariant>[for (final List<MiniVariant> r in all) ...r];
     }
 
-    final List<List<MiniVariant>> both =
-        await Future.wait(<Future<List<MiniVariant>>>[ownF, backupsF()]);
-    final Set<String> seen = <String>{};
-    _lastQueue = <MiniVariant>[
-      for (final MiniVariant v in <MiniVariant>[...both[0], ...both[1]])
-        if (seen.add(v.url)) v,
-    ];
-    return _lastQueue;
+    // Bounded: a hung backup search must not hold the feed (or a
+    // refresh) forever; own rows are already playing by now.
+    return backupsF().timeout(const Duration(seconds: 45),
+        onTimeout: () => const <MiniVariant>[]);
   }
 
-  void _play(String link, {int episode = 1, List<String> also = const <String>[]}) {
+  void _play(String link,
+      {int episode = 1,
+      int season = 1,
+      List<String> also = const <String>[]}) {
     if (!AdultGate.open) return;
     final PordaxPost post = widget.post;
-    final int ep = _episodes.isEmpty ? _titleEpisode : episode;
+    final int ep =
+        (_episodes.isEmpty && _directEpisodes.isEmpty)
+            ? _titleEpisode
+            : episode;
     pushOnce(
         context,
         MaterialPageRoute<void>(
@@ -14242,11 +14525,16 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
                     if (post.pill.isNotEmpty) post.pill,
                   ].join(' · '),
                   emptyNote: tr('Stream not found — try Refresh / Verify'),
-                  loadVariants: () => _queueFor(link, also: also, episode: ep),
-                  // Refresh re-resolves fresh (own + backups), and
-                  // the old report lists every row tried after ALL
-                  // sources fail — both were missing on this lane.
-                  refreshVariants: () => _queueFor(link, also: also, episode: ep),
+                  loadVariants: () =>
+                      _queueOwn(link, also: also, episode: ep),
+                  // Backup providers append live (auto-next tail)
+                  // without blocking first play.
+                  variantUpdates: () => _backupFeed.stream,
+                  // Refresh re-resolves fresh (own now, backups
+                  // stream in again), and the old report lists
+                  // every row tried after ALL sources fail.
+                  refreshVariants: () =>
+                      _queueOwn(link, also: also, episode: ep),
                   reportSources: () => <MiniReportSource>[
                     for (final MiniVariant v in _lastQueue)
                       MiniReportSource(
@@ -14259,24 +14547,71 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
                             v.url == _lastQueue.first.url,
                       ),
                   ],
-                  seasons: _episodes.isEmpty ? const <int>[] : const <int>[1],
-                  season: _episodes.isEmpty ? 0 : 1,
+                  seasons: _directEpisodes.isNotEmpty
+                      ? const <int>[1]
+                      : <int>[
+                          for (int i = 0; i < _episodeGroups.length; i++)
+                            i + 1
+                        ],
+                  season: _directEpisodes.isNotEmpty ||
+                          _episodeGroups.isNotEmpty
+                      ? season
+                      : 0,
                   episode: ep,
-                  episodeTotal: _episodes.length,
-                  loadEpisode: _episodes.isEmpty
-                      ? null
-                      : (int season, int ep) async {
-                          final int i = ep - 1;
-                          if (i < 0 || i >= _episodes.length) {
+                  episodeTotal: _directEpisodes.isNotEmpty
+                      ? _directEpisodes.length
+                      : (season - 1 >= 0 &&
+                              season - 1 < _episodeGroups.length
+                          ? _episodeGroups[season - 1].length
+                          : _episodes.length),
+                  loadEpisode: _directEpisodes.isNotEmpty
+                      ? (int season, int ep) async {
+                          final PordaxDirectLink? d =
+                              _directEpisodeAt(ep);
+                          if (d == null) {
                             return const MiniEpisodeData(
                                 variants: <MiniVariant>[]);
                           }
                           return MiniEpisodeData(
-                            variants:
-                                await _queueFor(_episodes[i].link, episode: ep),
-                            episodeTotal: _episodes.length,
+                            variants: await _queueOwn(d.link,
+                                also: <String>[
+                                  if (d.playUrl.isNotEmpty) d.playUrl,
+                                ],
+                                episode: ep),
+                            episodeTotal: _directEpisodes.length,
                           );
-                        },
+                        }
+                      : _episodeGroups.isEmpty
+                          ? null
+                          : (int season, int ep) async {
+                              final int gi = season - 1;
+                              if (gi < 0 || gi >= _episodeGroups.length) {
+                                return const MiniEpisodeData(
+                                    variants: <MiniVariant>[]);
+                              }
+                              final List<PordaxEpisode> eps =
+                                  _episodeGroups[gi];
+                              // Episode numbers in titles win over
+                              // list position (specials/ep0 shift
+                              // every later index by one).
+                              PordaxEpisode? hit;
+                              for (final PordaxEpisode e in eps) {
+                                if (_epOf(e.title) == ep) hit = e;
+                              }
+                              hit ??= (ep - 1 >= 0 && ep - 1 < eps.length)
+                                  ? eps[ep - 1]
+                                  : null;
+                              if (hit == null) {
+                                return MiniEpisodeData(
+                                    variants: const <MiniVariant>[],
+                                    episodeTotal: eps.length);
+                              }
+                              return MiniEpisodeData(
+                                variants: await _queueOwn(hit.link,
+                                    episode: ep),
+                                episodeTotal: eps.length,
+                              );
+                            },
                 )));
   }
 
@@ -14334,17 +14669,59 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
               label: Text(tr('Play Now')),
             ),
             const SizedBox(height: 12),
-            Text(tr('Episodes'),
+            Text('${tr('Episodes')} (${_episodes.length})',
                 style: const TextStyle(
                     fontSize: 15, fontWeight: FontWeight.w700)),
-            for (int i = 0; i < _episodes.length; i++)
+            for (int gi = 0; gi < _episodeGroups.length; gi++) ...<Widget>[
+              if (_episodeGroups.length > 1)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text('Season ${gi + 1}',
+                      style: const TextStyle(
+                          fontSize: 13, fontWeight: FontWeight.w700)),
+                ),
+              for (int i = 0; i < _episodeGroups[gi].length; i++)
+                ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.play_circle_outline),
+                  title: Text(_episodeGroups[gi][i].title.isEmpty
+                      ? 'Episode ${i + 1}'
+                      : _episodeGroups[gi][i].title),
+                  onTap: () => _play(_episodeGroups[gi][i].link,
+                      season: gi + 1,
+                      episode:
+                          _epOf(_episodeGroups[gi][i].title) ?? i + 1),
+                ),
+            ],
+          ] else if (_directEpisodes.isNotEmpty) ...<Widget>[
+            FilledButton.icon(
+              onPressed: () {
+                final PordaxDirectLink d = _directEpisodes.first;
+                _play(d.link,
+                    episode: _epOf(d.title) ?? 1,
+                    also: <String>[
+                      if (d.playUrl.isNotEmpty) d.playUrl,
+                    ]);
+              },
+              icon: const Icon(Icons.play_arrow),
+              label: Text(tr('Play Now')),
+            ),
+            const SizedBox(height: 12),
+            Text('${tr('Episodes')} (${_directEpisodes.length})',
+                style: const TextStyle(
+                    fontSize: 15, fontWeight: FontWeight.w700)),
+            for (final PordaxDirectLink d in _directEpisodes)
               ListTile(
                 dense: true,
                 leading: const Icon(Icons.play_circle_outline),
-                title: Text(_episodes[i].title.isEmpty
-                    ? 'Episode ${i + 1}'
-                    : _episodes[i].title),
-                onTap: () => _play(_episodes[i].link, episode: i + 1),
+                title: Text(d.title.isEmpty
+                    ? 'Episode ${_epOf(d.title) ?? ''}'
+                    : d.title),
+                onTap: () => _play(d.link,
+                    episode: _epOf(d.title) ?? 1,
+                    also: <String>[
+                      if (d.playUrl.isNotEmpty) d.playUrl,
+                    ]),
               ),
           ] else if (direct.isNotEmpty) ...<Widget>[
             FilledButton.icon(
@@ -14595,12 +14972,28 @@ class _AdultCollectState extends State<AdultCollectScreen> with _GateLoad {
                             (Map<String, String> e) => e['url'] == url)) {
                       return;
                     }
+                    // Code from a pasted URL only with JAV proof:
+                    // a javSite host (slug code is real there), or
+                    // a hyphenated slug code with a catalogue-known
+                    // prefix (mirror). A western tube id in the
+                    // path (XNXX video-gaxo542) is not a code.
+                    final String host =
+                        (Uri.tryParse(url)?.host ?? '')
+                            .replaceAll('www.', '');
+                    final bool javHost = javSites.any((AdultSite s) =>
+                        (Uri.tryParse(s.base)?.host ?? '')
+                                .replaceAll('www.', '') ==
+                            host);
+                    final String code = javHost
+                        ? codeInText(url)
+                        : provenWesternJavCode(
+                            Uri.tryParse(url)?.path ?? '');
                     setState(() {
                       _entries = <Map<String, String>>[
                         ..._entries,
                         <String, String>{
                           'url': url,
-                          'code': codeInText(url),
+                          'code': code,
                           'at': DateTime.now().toIso8601String(),
                         },
                       ];
