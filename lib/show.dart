@@ -5,8 +5,9 @@ import 'dart:io';
 import 'dart:typed_data' show Uint8List;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart' show Priority, SchedulerBinding;
+import 'package:flutter/rendering.dart' show ScrollDirection;
 
 import 'adult.dart';
 import 'adult_fetch.dart'
@@ -563,8 +564,11 @@ class _PosterWithFallbackState extends State<_PosterWithFallback> {
           width: widget.width,
           height: widget.height,
           alignment: Alignment.center,
+          // .13, not .07: on the black theme a .07 box read as a
+          // blank rectangle, not a loading poster (problems
+          // 4/36) — the placeholder must be visible as one.
           color:
-              Theme.of(context).colorScheme.onSurface.withValues(alpha: .07),
+              Theme.of(context).colorScheme.onSurface.withValues(alpha: .13),
           child: const Icon(Icons.movie_outlined, size: 36),
         );
     if (candidates.isEmpty) return box();
@@ -663,7 +667,7 @@ class _FadeMarquee extends StatefulWidget {
 class _FadeMarqueeState extends State<_FadeMarquee>
     with SingleTickerProviderStateMixin {
   static const double _itemWidth = 88;
-  static const double _height = 104;
+  static const double _height = 122;
   final ScrollController _ctl = ScrollController();
   late final AnimationController _anim;
   Duration _last = Duration.zero;
@@ -721,7 +725,10 @@ class _FadeMarqueeState extends State<_FadeMarquee>
     if (set <= 0) return;
     double pos = _ctl.offset;
     if (!_seeded) {
-      pos = set / 2;
+      // Item-aligned seed: set/2 landed half a slot in when the
+      // row count was odd, so the first logo sat offset/half-cut
+      // at the edge (problem 38).
+      pos = (widget.itemCount ~/ 2) * _itemWidth;
       _seeded = true;
     }
     pos += widget.direction * widget.speed * dt;
@@ -817,7 +824,10 @@ class ShowScreen extends StatefulWidget {
 }
 
 class _ShowScreenState extends State<ShowScreen> {
-  ShowCatalogue? cat;
+  // Instant paint when another tab/search already warmed the
+  // catalogue: first Show tap must not replay the loading
+  // skeleton for a catalogue that is already in memory.
+  ShowCatalogue? cat = ShowCatalogue.loaded;
   String? error;
   String chip = 'Trending';
   bool searchOpen = false;
@@ -826,6 +836,14 @@ class _ShowScreenState extends State<ShowScreen> {
   List<ContinueEntry> cont = [];
   final searchBox = TextEditingController();
   Timer? _searchDebounce;
+  // Problem 68: box text ahead of the debounced [query]. While
+  // they differ the results below are for the OLD text, so the
+  // heading must follow the box and 'Nothing found' must never
+  // flash for a query that has not run yet (box DA, results
+  // 'D Nothing found').
+  String _pendingQuery = '';
+  bool get _searchPending =>
+      _pendingQuery.trim() != query.trim();
   // Old hero slider (nfHeroSet/nfSliderStart): up to 10 slides,
   // auto-advance every 4s, dots, pause 5s after a touch.
   final PageController _heroPage = PageController();
@@ -837,6 +855,14 @@ class _ShowScreenState extends State<ShowScreen> {
   // poster row underneath.
   final ValueNotifier<int> _heroTick = ValueNotifier<int>(0);
   int _heroCount = 0;
+  // Seated hero slides (problem 7): once a hero list is showing it
+  // is kept until a real Trending list replaces it — a gate flip
+  // (row key changes), a catalogue reload clearing _rowItems, or
+  // an empty TMDB answer used to drop the hero back to the
+  // catalogue-browse fallback and then swap again seconds later,
+  // so the hero changed between visits seconds apart.
+  List<ShowItem> _heroItems = const [];
+  String _heroKey = '';
   // Shell keeps visited tabs alive under IndexedStack with
   // TickerMode off for hidden ones; the hero Timer still fired
   // there (ModalRoute is current for the whole shell), advancing
@@ -874,16 +900,67 @@ class _ShowScreenState extends State<ShowScreen> {
       final p = items[i].poster;
       if (badPoster(p)) continue;
       // Same sized URL the card loads, else the disk-cache file
-      // name differs and the prefetch warms nothing. Show posters
-      // load headerless by design, so headerless prefetch cannot
-      // poison DiskImage's dead-set the way a Referer-guarded
-      // JAV poster could.
+      // name differs and the prefetch warms nothing.
       final u = _sizedPoster(p, 240);
       if (_prefetched.add(u)) urls.add(u);
     }
     if (urls.isEmpty) return;
     if (_prefetched.length > 3000) _prefetched.clear();
-    DiskImage.prefetch(urls);
+    // Same headers the card race loads with: headerless prefetch
+    // was a different flight key, so a card scrolling into a
+    // warming poster started a second download of the same URL
+    // instead of joining (and promoting) the queued prefetch
+    // flight (Part 2 net_image promotion).
+    DiskImage.prefetchEntries(<(String, Map<String, String>)>[
+      for (final String u in urls) (u, imageHeadersFor(u)),
+    ]);
+  }
+
+  /// Warm the next hero slides' exact race URL (backdrop/poster
+  /// sized w780, same headers) before the 4s auto-advance lands
+  /// on them: PageView built a slide only as it slid in, so
+  /// every next hero started as a blank clapper box and filled
+  /// seconds late (problem 36). Prefetch class only uses spare
+  /// capacity; a slide becoming visible joins and promotes its
+  /// queued flight instead of starting over.
+  void _prefetchHero(List<ShowItem> items, int from) {
+    if (verticalScrollingNow) return;
+    final entries = <(String, Map<String, String>)>[];
+    for (var i = from; i < items.length && entries.length < 6; i++) {
+      final m = items[i];
+      final primary = !badPoster(m.backdrop) ? m.backdrop : m.poster;
+      if (badPoster(primary)) continue;
+      final u = _sizedPoster(primary, 780);
+      if (_prefetched.add(u)) entries.add((u, imageHeadersFor(u)));
+    }
+    if (entries.isEmpty) return;
+    if (_prefetched.length > 3000) _prefetched.clear();
+    DiskImage.prefetchEntries(entries);
+  }
+
+  /// Warm Continue posters from the saved entries themselves
+  /// (the poster saved at play time, usually already disk-cached
+  /// from detail/hero) as soon as the pref lands — before the
+  /// catalogue decode finishes, so the row paints with posters
+  /// instead of blank boxes filling late (problem 36).
+  /// Adult-platform entries are not warmed while the gate is
+  /// closed, matching the row's own visibility rule.
+  void _prefetchContinue(List<ContinueEntry> entries) {
+    final warm = <(String, Map<String, String>)>[];
+    for (final e in entries) {
+      if (warm.length >= 8) break;
+      if (!AdultGate.open &&
+          adultPlatforms
+              .any((x) => x.toLowerCase() == e.site.toLowerCase())) {
+        continue;
+      }
+      if (badPoster(e.poster)) continue;
+      final u = _sizedPoster(e.poster, 240);
+      if (_prefetched.add(u)) warm.add((u, imageHeadersFor(u)));
+    }
+    if (warm.isEmpty) return;
+    if (_prefetched.length > 3000) _prefetched.clear();
+    DiskImage.prefetchEntries(warm);
   }
   DateTime _heroTouched = DateTime.fromMillisecondsSinceEpoch(0);
   // build() caches: search() scans every catalogue source and the
@@ -896,6 +973,24 @@ class _ShowScreenState extends State<ShowScreen> {
   // because old nfPath sent include_adult with discover rows.
   final Map<String, List<ShowItem>> _rowItems = {};
   final Set<String> _rowBusy = {};
+  // Rows painted instantly from the catalogue while their TMDB
+  // Worker row is still in flight (problem 4: Now Playing sat as
+  // blank skeleton rectangles for the whole round-trip even
+  // though the catalogue was already loaded and _catalogueRow
+  // fills from it anyway). Seeded keys still count as pending
+  // for the TMDB fetch; landing removes the mark.
+  final Set<String> _rowSeeded = {};
+  // In-flight/completed TMDB row fetches by path|type|adult.
+  // Started in initState for the first Trending rows so the
+  // Worker round-trip overlaps the catalogue decode instead of
+  // starting only after it (problems 2/4: decode ~5s, then row
+  // skeletons for another full fetch). tmdbRowItems caches only
+  // completed rows, so without this map _loadRows would issue a
+  // duplicate request for a fetch already in flight.
+  final Map<String, Future<List<ShowItem>>> _rowFetch = {};
+  Future<List<ShowItem>> _fetchRow(_ShowRow row, bool adult) =>
+      _rowFetch.putIfAbsent('${row.path}|${row.type}|$adult',
+          () => tmdbRowItems(row.path, row.type, adult: adult));
   String _searchKey = '';
   List<ShowItem> _searchCache = const [];
   // Inline JAV / Adult Content results: the kind dropdown only
@@ -909,6 +1004,30 @@ class _ShowScreenState extends State<ShowScreen> {
   bool _adultBusy = false;
   String _adultKey = '';
   int _adultGen = 0;
+
+  // Problem 69: warm the next adult-search posters (exact URL +
+  // headers the card race loads) so scrolling does not meet a
+  // fresh placeholder row every screen. Prefetch class uses
+  // spare capacity only; visible cards promote their flight.
+  void _prefetchAdultPosters(List<JavItem> items, int from) {
+    if (verticalScrollingNow) return;
+    final entries = <(String, Map<String, String>)>[];
+    for (var i = from; i < items.length && entries.length < 6; i++) {
+      final u = items[i].poster;
+      if (badPoster(u)) continue;
+      if (_prefetched.add(u)) entries.add((u, imageHeadersFor(u)));
+    }
+    if (entries.isEmpty) return;
+    if (_prefetched.length > 3000) _prefetched.clear();
+    DiskImage.prefetchEntries(entries);
+  }
+
+  static String _searchDurLabel(int sec) {
+    if (sec <= 0) return '';
+    final h = sec ~/ 3600, m = (sec % 3600) ~/ 60, ss = sec % 60;
+    final mm = h > 0 ? m.toString().padLeft(2, '0') : '$m';
+    return '${h > 0 ? '$h:' : ''}$mm:${ss.toString().padLeft(2, '0')}';
+  }
 
   void _runAdultSearch(String kind, String q) {
     final key = '$kind|${q.trim().toLowerCase()}';
@@ -1013,11 +1132,59 @@ class _ShowScreenState extends State<ShowScreen> {
       }
     });
   }
+  bool get _adultKind =>
+      searchKind == 'JAV' ||
+      searchKind == 'Adult Content' ||
+      searchKind == 'Adult Web Series';
+
+  /// Close the search layer whole (problem 66): query, box, adult
+  /// scope and its results all go, so an adult search never lingers
+  /// on Show after Back / the close icon / the gate closing — adult
+  /// scope stays adult scope, Show returns to Movie / Series.
+  void _closeSearch() {
+    _searchDebounce?.cancel();
+    _pendingQuery = '';
+    _adultGen++;
+    _adultKey = '';
+    _adultBusy = false;
+    _adultResults = const [];
+    _pordaxResults = const [];
+    if (!mounted) return;
+    setState(() {
+      searchOpen = false;
+      query = '';
+      searchBox.clear();
+      if (_adultKind) searchKind = 'Movie / Series';
+    });
+  }
+
+  /// System Back while Show is the visible tab and its search layer
+  /// is open closes that layer and stays on Show (the shell offers
+  /// the press here before walking tab history). Detail pages above
+  /// Show pop normally first, back to this exact list/query/scroll.
+  bool _layerBack() {
+    if (!_tabVisible || (!searchOpen && query.trim().isEmpty)) {
+      return false;
+    }
+    _closeSearch();
+    return true;
+  }
+
+  void _gateChanged() {
+    // Gate closed/locked under an adult scope: drop it at once,
+    // query text included, instead of hiding results while the
+    // adult kind + query wait on Show for the gate to reopen.
+    if (!AdultGate.open && _adultKind) _closeSearch();
+  }
+
   final Map<String, ShowItem?> _contCache = {};
 
   @override
   void initState() {
     super.initState();
+    layerBackHandler = _layerBack;
+    AdultGate.enabled.addListener(_gateChanged);
+    AdultGate.unlockTick.addListener(_gateChanged);
     loadPlatformLogos().then((_) { if (mounted) setState(() {}); });
     _heroTimer = Timer.periodic(const Duration(seconds: 4), (_) {
       if (!mounted ||
@@ -1036,11 +1203,21 @@ class _ShowScreenState extends State<ShowScreen> {
           duration: const Duration(milliseconds: 650),
           curve: Curves.easeInOutCubic);
     });
+    // Overlap the first Trending TMDB rows with the catalogue
+    // decode (see _rowFetch). Errors are handled again by
+    // _loadRows when it attaches to the same future.
+    for (final row in _oldRows['Trending']!.take(3)) {
+      unawaited(_fetchRow(row, AdultGate.open)
+          .catchError((Object _) => const <ShowItem>[]));
+    }
     _load();
   }
 
   @override
   void dispose() {
+    if (layerBackHandler == _layerBack) layerBackHandler = null;
+    AdultGate.enabled.removeListener(_gateChanged);
+    AdultGate.unlockTick.removeListener(_gateChanged);
     _searchDebounce?.cancel();
     _rebuildTimer?.cancel();
     _heroTimer?.cancel();
@@ -1050,25 +1227,71 @@ class _ShowScreenState extends State<ShowScreen> {
     super.dispose();
   }
 
+  /// Seat Continue entries without churn (problem 7): an
+  /// unchanged list keeps its identity, so a reload/revisit does
+  /// not remount the row and restart every poster; a real change
+  /// (new watch, new episode) replaces it whole.
+  void _setCont(List<ContinueEntry> cw) {
+    bool same = cw.length == cont.length;
+    if (same) {
+      for (var i = 0; i < cw.length; i++) {
+        final a = cw[i], b = cont[i];
+        if (a.id != b.id ||
+            a.episode != b.episode ||
+            a.site != b.site ||
+            a.poster != b.poster) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (!same) cont = cw;
+  }
+
   Future<void> _load() async {
     setState(() => error = null);
+    // Continue entries are a fast pref read; they used to wait
+    // behind the full catalogue decode (~87k sources, seconds),
+    // so the whole page was a bare black spinner and even the
+    // saved Continue posters could not paint (problems 2/35/36).
+    // Land them in parallel and paint them on the skeleton.
+    loadContinue().then((cw) {
+      if (!mounted) return;
+      setState(() => cont = cw);
+      _prefetchContinue(cw);
+    });
     try {
       final c = await ShowCatalogue.load();
-      final cw = await loadContinue();
       if (mounted) {
+        // Same catalogue instance (the load() singleton): rows,
+        // hero and Continue caches are still exact — clearing
+        // them made every reload flash skeletons and swap the
+        // hero back to the fallback set (problem 7).
+        final bool sameCat = identical(cat, c);
         setState(() {
           cat = c;
-          cont = cw;
-          _rowItems.clear();
-          _rowBusy.clear();
-          _searchKey = '';
-          _contCache.clear();
+          _setCont(cont);
+          if (!sameCat) {
+            _rowItems.clear();
+            _rowBusy.clear();
+            _rowSeeded.clear();
+            _searchKey = '';
+            _contCache.clear();
+            _heroItems = const [];
+            _heroKey = '';
+          }
         });
         _loadRows(chip);
         if (chip != 'Trending') _loadRows('Trending');
+        // Anime rows are catalogue-only: compute them now in
+        // frame-budget slices (see _loadRows) so the Anime tap
+        // shows Trending/This Season/Popular at once instead of
+        // blank skeletons (problem 5). No network, no rebuild of
+        // the chip on screen while they land.
+        if (chip != 'Anime') _loadRows('Anime');
       }
     } catch (e) {
-      debugPrint('Show catalogue failed: $e');
+      if (kDebugMode) debugPrint('Show catalogue failed: $e');
       if (mounted) setState(() => error = tr('Catalogue not loaded'));
     }
   }
@@ -1078,21 +1301,45 @@ class _ShowScreenState extends State<ShowScreen> {
 
   /// Load one chip's old rows progressively, never blocking the
   /// page: TMDB rows fetch 3-at-a-time through the Worker and
-  /// land one by one; anime rows compute one per idle slice
-  /// (genre word scans over the anime sites). A TMDB row that
-  /// comes back empty falls back to its catalogue rule so the
-  /// row is never dead while the catalogue has titles.
+  /// land one by one; anime rows compute from the catalogue in
+  /// frame-budget slices (below). A TMDB row that comes back
+  /// empty falls back to its catalogue rule so the row is never
+  /// dead while the catalogue has titles.
   void _loadRows(String chipName) {
     final c = cat;
     final rows = _oldRows[chipName];
     if (c == null || rows == null) return;
     final pending = [
       for (final r in rows)
-        if (!_rowItems.containsKey(_rowKey(chipName, r)) &&
+        if ((!_rowItems.containsKey(_rowKey(chipName, r)) ||
+                _rowSeeded.contains(_rowKey(chipName, r))) &&
             !_rowBusy.contains(_rowKey(chipName, r)))
           r,
     ];
     if (pending.isEmpty) return;
+    // Instant catalogue paint for the first visible rows while
+    // TMDB is in flight (problem 4). Only wordless fallback
+    // rules: browse(word:) can scan the whole catalogue for a
+    // rare word, browse(type:) stops at 24+skip matches. Anime
+    // rows are catalogue-computed already (idle slices, other
+    // lane) and are not seeded. The TMDB landing below replaces
+    // the seed with the catalogue-backed TMDB row; seeded cards
+    // are real playable catalogue cards, never fake/dead.
+    if (chipName == chip || chipName == 'Trending') {
+      var seededNow = 0;
+      for (final r in pending) {
+        if (seededNow >= 3) break;
+        if (r.anime || r.fbWord.isNotEmpty) continue;
+        final key = _rowKey(chipName, r);
+        if (_rowItems.containsKey(key)) continue;
+        final seed = _b(type: r.fbType, skip: r.fbSkip);
+        if (seed.isEmpty) continue;
+        _rowItems[key] = seed;
+        _rowSeeded.add(key);
+        seededNow++;
+      }
+      if (seededNow > 0) _scheduleRebuild();
+    }
     for (final r in pending) {
       _rowBusy.add(_rowKey(chipName, r));
     }
@@ -1112,7 +1359,7 @@ class _ShowScreenState extends State<ShowScreen> {
         flying++;
         final key = _rowKey(chipName, row);
         final adult = AdultGate.open;
-        tmdbRowItems(row.path, row.type, adult: adult).then((items) {
+        _fetchRow(row, adult).then((items) {
           flying--;
           _rowBusy.remove(key);
           if (!mounted || !identical(cat, c)) return;
@@ -1125,6 +1372,7 @@ class _ShowScreenState extends State<ShowScreen> {
           // catalogue rule so it is never fake or dead.
           final landed = _catalogueRow(row, items);
           _rowItems[key] = landed;
+          _rowSeeded.remove(key);
           _scheduleRebuild();
           pump();
         }).catchError((Object e) {
@@ -1133,6 +1381,7 @@ class _ShowScreenState extends State<ShowScreen> {
           if (!mounted || !identical(cat, c)) return;
           _rowItems[key] =
               _b(type: row.fbType, word: row.fbWord, skip: row.fbSkip);
+          _rowSeeded.remove(key);
           _scheduleRebuild();
           pump();
         });
@@ -1141,25 +1390,82 @@ class _ShowScreenState extends State<ShowScreen> {
 
     pump();
     if (anime.isNotEmpty) {
-      var ai = 0;
-      void step() {
-        if (!mounted || !identical(cat, c) || ai >= anime.length) return;
-        final row = anime[ai++];
-        final key = _rowKey(chipName, row);
-        _rowBusy.remove(key);
-        final items = cat!.browseAnime(
-            type: row.animeType,
-            word: row.animeWord,
-            skip: row.animeSkip,
-            limit: 24);
-        _rowItems[key] = items;
-        _scheduleRebuild();
-        if (ai < anime.length) {
-          SchedulerBinding.instance.scheduleTask(step, Priority.idle);
+      // Cross-row dedupe (problem 8): seed with every card
+      // already seated in this chip's earlier anime rows, then
+      // add each row as it lands, in display order — a title
+      // shown in Trending/Comedy is not repeated in Fantasy/
+      // Historical; the later row fills with its next matches.
+      final exclude = <String>{};
+      void noteSeated(List<ShowItem> items) {
+        for (final item in items) {
+          exclude.add(item.id);
+          exclude.add(
+              '${showCleanKey(item.title)}|${item.type}|${item.season}');
         }
       }
 
-      SchedulerBinding.instance.scheduleTask(step, Priority.idle);
+      for (final r in rows) {
+        if (!r.anime) continue;
+        final seated = _rowItems[_rowKey(chipName, r)];
+        if (seated != null) noteSeated(seated);
+      }
+      var ai = 0;
+      // First landed row paints at once, not after the 90ms
+      // rebuild coalesce — that delay was part of the blank
+      // Anime page (problem 5).
+      var painted = rows.any((r) =>
+          r.anime && (_rowItems[_rowKey(chipName, r)] ?? const []).isNotEmpty);
+      void step() {
+        if (!mounted || !identical(cat, c)) return;
+        // Frame-budget slices, NEVER Priority.idle (problem 5
+        // root cause): the Platforms marquee AnimationController
+        // and the hero zoom keep frames scheduled continuously,
+        // so idle tasks starved — Trending/This Season/Popular
+        // sat blank 18-20s. One slice per painted frame with a
+        // 6ms compute budget: first rows land in the first
+        // frames, genre rows fill in behind them, and no frame
+        // pays for all 30 rows at once.
+        final watch = Stopwatch()..start();
+        var landedAny = false;
+        while (ai < anime.length) {
+          final row = anime[ai++];
+          final key = _rowKey(chipName, row);
+          _rowBusy.remove(key);
+          final items = c.browseAnime(
+              type: row.animeType,
+              word: row.animeWord,
+              skip: row.animeSkip,
+              limit: 24,
+              exclude: exclude);
+          _rowItems[key] = items;
+          noteSeated(items);
+          landedAny = true;
+          // Warm the first rows' posters (spare capacity only,
+          // header-correct) so the Anime tap / first paint hits
+          // disk or a promoted flight, not a cold queue
+          // (problem 6). Genre rows below the fold do not
+          // prefetch: their cards load when scrolled to.
+          if (ai <= 3) _prefetchPosters(items, 0);
+          if (watch.elapsedMilliseconds >= 6) break;
+        }
+        if (landedAny && chip == chipName) {
+          if (!painted) {
+            painted = true;
+            setState(() {});
+          } else {
+            _scheduleRebuild();
+          }
+        }
+        if (ai < anime.length) {
+          WidgetsBinding.instance.addPostFrameCallback((_) => step());
+          // The chain must not wait for some other rebuild to
+          // schedule the frame it runs after.
+          WidgetsBinding.instance.scheduleFrame();
+        }
+      }
+
+      WidgetsBinding.instance.addPostFrameCallback((_) => step());
+      WidgetsBinding.instance.scheduleFrame();
     }
   }
 
@@ -1178,6 +1484,9 @@ class _ShowScreenState extends State<ShowScreen> {
     final seen = <String>{};
     void add(ShowItem item) {
       if (item.sources.isEmpty) return;
+      if (item.type == 'movie' && isWrestlingEventTitle(item.title)) {
+        return;
+      }
       if (!item.sources.any((s) => s.hasVideo)) return;
       final posterOk = !badPoster(item.poster) ||
           item.sources.any((s) => !badPoster(s.poster));
@@ -1187,6 +1496,13 @@ class _ShowScreenState extends State<ShowScreen> {
 
     for (final t in tmdb) {
       if (out.length >= 24) break;
+      // WWE event in a movie row (problem 40): catalogue types
+      // wrestling events 'movie'; they are not movies. Search
+      // still finds them; only movie rows/grids exclude them.
+      if ((row.type == 'movie' || t.type == 'movie') &&
+          isWrestlingEventTitle(t.title)) {
+        continue;
+      }
       final hits = c.sourcesFor(t.title, year: t.year, type: t.type);
       if (hits.isEmpty) continue;
       final typeOk = t.type == 'movie'
@@ -1201,10 +1517,20 @@ class _ShowScreenState extends State<ShowScreen> {
           })) {
         continue;
       }
+      // Future-year title (problem 39, Upcoming row): an undated
+      // or last-year same-name catalogue row is not proof this
+      // unreleased title is playable. Show it only when a
+      // catalogue source of that exact year has video proof.
+      if (ty > DateTime.now().year &&
+          !hits.any((s) =>
+              s.hasVideo && (int.tryParse(s.year) ?? 0) == ty)) {
+        continue;
+      }
       final first = hits.first;
       add(ShowItem(
         title: first.title,
-        year: first.year.isNotEmpty ? first.year : t.year,
+        year: first.year.isNotEmpty ? first.year :
+            (ty > DateTime.now().year ? '' : t.year),
         type: first.type,
         // TMDB-first poster; card fallbacks carry every website
         // poster, so a dead/slow TMDB image never blanks the card.
@@ -1276,13 +1602,12 @@ class _ShowScreenState extends State<ShowScreen> {
     final isDeepto =
         deepto || item.sources.any((s) => s.site == 'deeptoplay');
     Navigator.of(context)
-        .push(MaterialPageRoute<void>(
-            builder: (_) => ShowDetail(item,
+        .push(opaqueRoute<void>((_) => ShowDetail(item,
                 preferredSite: preferredSite,
                 deeptoPlay: isDeepto,
                 initialEpisode: episode)))
         .then((_) => loadContinue().then((cw) {
-              if (mounted) setState(() => cont = cw);
+              if (mounted) setState(() => _setCont(cw));
             }));
   }
 
@@ -1312,15 +1637,16 @@ class _ShowScreenState extends State<ShowScreen> {
   void _openRowPage(String title, List<ShowItem> items) {
     pushOnce(
         context,
-        MaterialPageRoute<void>(
-            builder: (_) => _RowPage(title, items,
+        opaqueRoute<void>((_) => _RowPage(title, items,
                 onOpen: (item) => _open(item,
                     preferredSite:
                         item.sources.isEmpty ? '' : item.sources.first.site))));
   }
 
   Widget _posterCard(ShowItem item,
-      {double width = 120, VoidCallback? onTap}) {
+      {double width = 120,
+      VoidCallback? onTap,
+      List<String> extraFallbacks = const []}) {
     final muted = Theme.of(context).colorScheme.onSurfaceVariant;
     final VoidCallback tap = onTap ??
         () => _open(item,
@@ -1345,7 +1671,10 @@ class _ShowScreenState extends State<ShowScreen> {
                   // Row thumb decode cap: 120dp card needs ~240px,
                   // not 342 (faster decode + less memory per row).
                   cacheWidth: 240,
-                  fallbacks: [for (final s in item.sources) s.poster]),
+                  fallbacks: [
+                    ...extraFallbacks,
+                    for (final s in item.sources) s.poster
+                  ]),
               if (item.dub)
                 Positioned(
                   left: 6,
@@ -1391,7 +1720,7 @@ class _ShowScreenState extends State<ShowScreen> {
           ),
           const SizedBox(height: 6),
           Text(item.title,
-              maxLines: 2,
+              maxLines: 3,
               overflow: TextOverflow.ellipsis,
               style:
                   const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
@@ -1399,7 +1728,7 @@ class _ShowScreenState extends State<ShowScreen> {
               // TMDB row card has no catalogue sources yet:
               // never print a fake '0 sources'.
               '${item.year}${item.season > 0 ? ' · Season ${item.season}' : ''}'
-              '${item.sources.isEmpty ? '' : ' · ${item.sources.length} sources'}',
+              '${item.sources.isEmpty ? '' : ' · ${_sourceCountLabel(item.sources.length)}'}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 11, color: muted)),
@@ -1413,7 +1742,7 @@ class _ShowScreenState extends State<ShowScreen> {
   /// 2-line title + 1-line meta, text part growing with font size.
   /// Fixed 232 clipped the meta at textScale 1.3 (needs ~243).
   double _rowHeight(BuildContext context) =>
-      186 + 46 * fontGrow(context);
+      186 + 64 * fontGrow(context);
 
   /// Grid aspect from the real cell width: poster is width*1.5
   /// tall, so a fixed 0.52 aspect overflowed whenever the cell was
@@ -1422,7 +1751,7 @@ class _ShowScreenState extends State<ShowScreen> {
   double _posterAspect(BuildContext context, int cols, double pad) {
     final cell =
         (MediaQuery.sizeOf(context).width - pad - (cols - 1) * 10) / cols;
-    return cell / (cell * 1.5 + 6 + 44 * fontGrow(context));
+    return cell / (cell * 1.5 + 6 + 60 * fontGrow(context));
   }
 
   double _posterCellWidth(BuildContext context, int cols, double pad) =>
@@ -1431,7 +1760,10 @@ class _ShowScreenState extends State<ShowScreen> {
   /// Loading row at the exact poster-row height (old skeleton
   /// cards), so a landing row replaces it without page jump.
   Widget _rowSkeleton() {
-    final fill = Theme.of(context).colorScheme.onSurface.withValues(alpha: .07);
+    // .13, not .07: at .07 on black the skeleton was invisible
+    // blank rectangles (problem 4), not a loading row.
+    final fill =
+        Theme.of(context).colorScheme.onSurface.withValues(alpha: .13);
     return SizedBox(
       height: _rowHeight(context),
       child: ListView.separated(
@@ -1447,8 +1779,15 @@ class _ShowScreenState extends State<ShowScreen> {
             Container(
               width: 120,
               height: 180,
+              alignment: Alignment.center,
               decoration: BoxDecoration(
                   color: fill, borderRadius: BorderRadius.circular(16)),
+              child: Icon(Icons.movie_outlined,
+                  size: 36,
+                  color: Theme.of(context)
+                      .colorScheme
+                      .onSurface
+                      .withValues(alpha: .25)),
             ),
             const SizedBox(height: 6),
             Container(
@@ -1456,6 +1795,12 @@ class _ShowScreenState extends State<ShowScreen> {
                 height: 12,
                 decoration: BoxDecoration(
                     color: fill, borderRadius: BorderRadius.circular(6))),
+            const SizedBox(height: 6),
+            Container(
+                width: 64,
+                height: 10,
+                decoration: BoxDecoration(
+                    color: fill, borderRadius: BorderRadius.circular(5))),
           ]),
         ),
       ),
@@ -1492,14 +1837,50 @@ class _ShowScreenState extends State<ShowScreen> {
     // Doomsday screenshot: poster-only hero went black).
     final trending =
         _rowItems[_rowKey('Trending', _oldRows['Trending']!.first)];
-    final items = [
-      for (final m
-          in (trending != null && trending.isNotEmpty ? trending : _b()))
-        if (!badPoster(m.backdrop) || !badPoster(m.poster)) m,
-    ].take(10).toList();
+    // Stable seating (problem 7): a landed Trending list seats
+    // the hero once; while it is missing/empty (gate flip changed
+    // the row key, reload, Worker hiccup) the seated slides stay
+    // instead of dropping to the catalogue-browse fallback and
+    // swapping back seconds later. The fallback only seats when
+    // nothing has ever seated, and the one real upgrade
+    // (fallback -> Trending) keeps the current title's slide
+    // when it is in the new list and pauses auto-advance, so
+    // the visible hero does not jump under the user.
+    if (trending != null && trending.isNotEmpty) {
+      final candidate = [
+        for (final m in trending)
+          if (!badPoster(m.backdrop) || !badPoster(m.poster)) m,
+      ].take(10).toList();
+      final key = candidate.map((m) => m.id).join('|');
+      if (candidate.isNotEmpty && key != _heroKey) {
+        final currentId = _heroItems.isNotEmpty &&
+                _heroIndex < _heroItems.length
+            ? _heroItems[_heroIndex].id
+            : '';
+        final at = candidate.indexWhere((m) => m.id == currentId);
+        _heroItems = candidate;
+        _heroKey = key;
+        _heroIndex = at >= 0 ? at : 0;
+        _heroTouched = DateTime.now();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _heroPage.hasClients) {
+            _heroPage.jumpToPage(_heroIndex);
+            _heroTick.value = _heroIndex;
+          }
+        });
+      }
+    } else if (_heroItems.isEmpty) {
+      _heroItems = [
+        for (final m in _b())
+          if (!badPoster(m.backdrop) || !badPoster(m.poster)) m,
+      ].take(10).toList();
+      _heroKey = _heroItems.map((m) => m.id).join('|');
+    }
+    final items = _heroItems;
     _heroCount = items.length;
     if (items.isEmpty) return const SizedBox(height: 8);
     if (_heroIndex >= items.length) _heroIndex = 0;
+    _prefetchHero(items, _heroIndex);
     final width = MediaQuery.sizeOf(context).width;
     // Old .nf-hero aspect-ratio 16/10, radius 24; cap on wide screens.
     final height = width > 600 ? 220.0 : (width - 28) * 10 / 16;
@@ -1522,10 +1903,16 @@ class _ShowScreenState extends State<ShowScreen> {
             onPointerDown: (_) => _heroTouched = DateTime.now(),
             child: PageView.builder(
               controller: _heroPage,
+              // Build the adjacent slide before it is shown, so
+              // its backdrop load starts as a visible load ahead
+              // of the auto-advance instead of blanking on entry
+              // (problem 36).
+              allowImplicitScrolling: true,
               itemCount: items.length,
               onPageChanged: (i) {
                 _heroIndex = i;
                 _heroTick.value = i;
+                _prefetchHero(items, i + 1);
               },
               itemBuilder: (_, i) {
                 final m = items[i];
@@ -1678,8 +2065,7 @@ class _ShowScreenState extends State<ShowScreen> {
       if (!mounted) return;
       pushOnce(
           context,
-          MaterialPageRoute<void>(
-              builder: (_) => PordaxTitlesScreen(
+          opaqueRoute<void>((_) => PordaxTitlesScreen(
                     title: name,
                     section: pordax.$1,
                     platform: pordax.$2,
@@ -1688,8 +2074,7 @@ class _ShowScreenState extends State<ShowScreen> {
     }
     final items = c.platformItems(name, adult: adult);
     if (!mounted) return;
-    pushOnce(context, MaterialPageRoute<void>(
-        builder: (_) => _PlatformPage(name, items, c,
+    pushOnce(context, opaqueRoute<void>((_) => _PlatformPage(name, items, c,
             deepto: name == 'Deepto Play')));
   }
 
@@ -1781,11 +2166,16 @@ class _ShowScreenState extends State<ShowScreen> {
               ),
             ),
             const SizedBox(height: 4),
-            Text(name,
-                maxLines: 1,
-                textAlign: TextAlign.center,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 11)),
+            // 2-line reserve: 'Amazon Prime Video' / 'Disney+
+            // Hotstar' truncated to one 80dp line (problem 38).
+            SizedBox(
+              height: 34,
+              child: Text(name,
+                  maxLines: 2,
+                  textAlign: TextAlign.center,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11, height: 1.15)),
+            ),
           ]),
         ),
       );
@@ -1814,15 +2204,14 @@ class _ShowScreenState extends State<ShowScreen> {
             crossAxisCount: 3,
             mainAxisSpacing: 14,
             crossAxisSpacing: 14,
-            childAspectRatio: 0.85,
+            childAspectRatio: 0.74,
           ),
           itemCount: names.length,
           itemBuilder: (_, i) => Align(child: _platformChip(names[i])),
         );
     pushOnce(
         context,
-        MaterialPageRoute<void>(
-            builder: (pageContext) => Scaffold(
+        opaqueRoute<void>((pageContext) => Scaffold(
                   appBar: AppBar(title: Text(tr('Platforms'))),
                   body: StatefulBuilder(
                       builder: (BuildContext routeCtx, StateSetter setRoute) {
@@ -1855,8 +2244,7 @@ class _ShowScreenState extends State<ShowScreen> {
                             child: Glass(
                               onTap: () => pushOnce(
                                   pageContext,
-                                  MaterialPageRoute<void>(
-                                      builder: (_) =>
+                                  opaqueRoute<void>((_) =>
                                           const IndianPlatformsScreen())),
                               child: Row(children: [
                                 Container(
@@ -1934,16 +2322,209 @@ class _ShowScreenState extends State<ShowScreen> {
     );
   }
 
+  /// One Continue card. The saved entry's own poster paints
+  /// first (saved at play time, usually disk-cached from
+  /// detail/hero): the row used to ignore entry.poster and wait
+  /// on a catalogue website poster, so Continue sat blank and
+  /// filled late (problem 36), and an entry with no catalogue
+  /// match rendered as a 10px gap — title and poster dropped.
+  /// Now the entry card always shows; catalogue sources (when
+  /// matched) ride along for tap/resume and poster fallbacks.
+  /// Before the catalogue lands (skeleton paint) the card is
+  /// entry-only and tap is inert until sources can resolve.
+  Widget _continueCard(ContinueEntry entry) {
+    ShowItem? match;
+    final c = cat;
+    if (c != null) {
+      final String cKey = '${identityHashCode(c)}|${entry.title}|'
+          '${entry.type}|${entry.season}';
+      if (_contCache.containsKey(cKey)) {
+        match = _contCache[cKey];
+      } else {
+        final found = c.search(entry.title, limit: 12);
+        // Resume the saved title/season/episode/site, not
+        // whatever search ranks first at Ep 1: the entry
+        // stored all four and none of them were used.
+        for (final f in found) {
+          if (showCleanKey(f.title) != showCleanKey(entry.title)) {
+            continue;
+          }
+          if (f.type == entry.type &&
+              (entry.season == 0 || f.season == entry.season)) {
+            match = f;
+            break;
+          }
+          match ??= f;
+        }
+        _contCache[cKey] = match;
+      }
+    }
+    final String poster =
+        !badPoster(entry.poster) ? entry.poster : (match?.poster ?? '');
+    final item = ShowItem(
+      title: entry.title.isNotEmpty ? entry.title : (match?.title ?? ''),
+      year: entry.year.isNotEmpty ? entry.year : (match?.year ?? ''),
+      type: entry.type.isNotEmpty ? entry.type : (match?.type ?? 'movie'),
+      poster: poster,
+      season: entry.season != 0 ? entry.season : (match?.season ?? 0),
+      sources: match?.sources ?? const [],
+      backdrop: match?.backdrop ?? '',
+    );
+    return _posterCard(item,
+        extraFallbacks: [
+          if (match != null && match.poster != poster) match.poster,
+        ],
+        onTap: c == null
+            ? () {}
+            : () => _open(item,
+                preferredSite: entry.site, episode: entry.episode));
+  }
+
+  Widget _continueRow(List<ContinueEntry> entries) => SizedBox(
+        height: _rowHeight(context),
+        child: ListView.separated(
+          addAutomaticKeepAlives: false,
+          scrollDirection: Axis.horizontal,
+          cacheExtent: 280,
+          itemCount: entries.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 10),
+          itemBuilder: (_, i) => _continueCard(entries[i]),
+        ),
+      );
+
+  /// First-paint skeleton while the catalogue decodes
+  /// (problems 2/35: Show tap was a bare black screen with one
+  /// spinner for ~5s). Same layout/heights as the real page —
+  /// header, hero box, Continue (real entry cards as soon as
+  /// the pref lands), Platforms, tappable chips, first rows —
+  /// so landing content replaces it without a page jump.
+  /// Chips are live: picking one during load sets the chip the
+  /// catalogue landing then loads rows for.
+  Widget _loadingSkeleton(List<ContinueEntry> visibleCont) {
+    final pad = MediaQuery.paddingOf(context);
+    final width = MediaQuery.sizeOf(context).width;
+    final fill =
+        Theme.of(context).colorScheme.onSurface.withValues(alpha: .13);
+    final heroH = width > 600 ? 220.0 : (width - 28) * 10 / 16;
+    Widget bar(double w, double h, double r) => Container(
+        width: w,
+        height: h,
+        decoration:
+            BoxDecoration(color: fill, borderRadius: BorderRadius.circular(r)));
+    final rows = _oldRows[chip] ?? const <_ShowRow>[];
+    return ListView(
+      padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, pad.bottom + 16),
+      children: [
+        Row(children: [
+          const Expanded(
+            child: Text('Show',
+                style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
+          ),
+          bar(40, 40, 999),
+          const SizedBox(width: 8),
+          bar(40, 40, 999),
+        ]),
+        const SizedBox(height: 10),
+        const LinearProgressIndicator(minHeight: 2),
+        const SizedBox(height: 12),
+        Container(
+          height: heroH,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+              color: fill, borderRadius: BorderRadius.circular(24)),
+          child: Icon(Icons.movie_outlined,
+              size: 48,
+              color: Theme.of(context)
+                  .colorScheme
+                  .onSurface
+                  .withValues(alpha: .25)),
+        ),
+        if (visibleCont.isNotEmpty) ...[
+          _heading('Continue watching'),
+          _continueRow(visibleCont),
+        ],
+        _heading('Platforms'),
+        for (var r = 0; r < 2; r++)
+          SizedBox(
+            height: 99,
+            child: ListView.separated(
+              addAutomaticKeepAlives: false,
+              scrollDirection: Axis.horizontal,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: 6,
+              separatorBuilder: (_, __) => const SizedBox(width: 8),
+              itemBuilder: (_, __) => SizedBox(
+                width: 80,
+                child: Column(children: [
+                  bar(80, 80, 18),
+                  const SizedBox(height: 4),
+                  bar(48, 10, 5),
+                ]),
+              ),
+            ),
+          ),
+        const SizedBox(height: 14),
+        bar(double.infinity, 66, 18),
+        const SizedBox(height: 14),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(children: [
+            for (final name in _chips)
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: _chipPill(name),
+              ),
+          ]),
+        ),
+        if (chip == 'Drama Rush') ...[
+          _heading('Drama Rush'),
+          _rowSkeleton(),
+        ] else
+          for (final row in rows.take(3)) ...[
+            _heading(row.name),
+            _rowSkeleton(),
+          ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     _tabVisible = TickerMode.valuesOf(context).enabled;
+    // Mirror the open search layer to the shell PopScope (post-frame:
+    // notifying during build would rebuild the shell mid-build).
+    final bool armed =
+        _tabVisible && (searchOpen || query.trim().isNotEmpty);
+    if (layerBackArmed.value != armed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) layerBackArmed.value = armed;
+      });
+    }
     final pad = MediaQuery.paddingOf(context);
+    // Problem 67/69: results must clear the keyboard while
+    // typing and the floating nav after it closes — bottom
+    // padding used to be pad.bottom+16 only, so the last rows
+    // sat under both.
+    final double searchBottomPad =
+        pad.bottom + MediaQuery.viewInsetsOf(context).bottom + 96;
     if (error != null) {
       return Center(
           child: TextButton(onPressed: _load, child: Text('$error\nRetry')));
     }
+    // Adult-platform continue entries stay hidden while the gate is
+    // OFF or PIN-locked (title + poster would leak on the Show tab).
+    // Computed before the loading branch: the skeleton paints
+    // Continue cards too and must obey the same rule.
+    final visibleCont = AdultGate.open
+        ? cont
+        : [
+            for (final e in cont)
+              if (!adultPlatforms
+                  .any((p) => p.toLowerCase() == e.site.toLowerCase()))
+                e
+          ];
     if (cat == null) {
-      return const Center(child: CircularProgressIndicator());
+      return _loadingSkeleton(visibleCont);
     }
     final String sKey = '${identityHashCode(cat)}|${query.trim()}|$searchKind';
     if (_searchKey != sKey) {
@@ -1968,21 +2549,15 @@ class _ShowScreenState extends State<ShowScreen> {
       };
     }
     final results = _searchCache;
-    // Adult-platform continue entries stay hidden while the gate is
-    // OFF or PIN-locked (title + poster would leak on the Show tab).
-    final visibleCont = AdultGate.open
-        ? cont
-        : [
-            for (final e in cont)
-              if (!adultPlatforms
-                  .any((p) => p.toLowerCase() == e.site.toLowerCase()))
-                e
-          ];
     // CustomScrollView + SliverGrid: the search GridView was
     // shrinkWrap inside a ListView, building all 60 poster cards
     // (and decoding 60 posters) on every keystroke.
     return CustomScrollView(
-      cacheExtent: 600,
+      // Dragging results dismisses the keyboard instead of it
+      // covering them (problem 67); wider cache while searching
+      // so scroll-back does not rebuild placeholder cards (69).
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      cacheExtent: query.trim().isNotEmpty ? 1400 : 600,
       slivers: [
         SliverPadding(
           padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, 0),
@@ -1996,19 +2571,20 @@ class _ShowScreenState extends State<ShowScreen> {
             tooltip: 'Downloads',
             icon: const Icon(Icons.download_outlined),
             onPressed: () => pushOnce(context,
-                MaterialPageRoute<void>(
-                    builder: (_) => const DownloadsScreen())),
+                opaqueRoute<void>((_) => const DownloadsScreen())),
           ),
           IconButton(
             tooltip: 'Search',
-            icon: Icon(searchOpen ? Icons.close : Icons.search),
-            onPressed: () => setState(() {
-              searchOpen = !searchOpen;
-              if (!searchOpen) {
-                query = '';
-                searchBox.clear();
+            icon: Icon(searchOpen || query.trim().isNotEmpty
+                ? Icons.close
+                : Icons.search),
+            onPressed: () {
+              if (searchOpen || query.trim().isNotEmpty) {
+                _closeSearch();
+              } else {
+                setState(() => searchOpen = true);
               }
-            }),
+            },
           ),
         ]),
         if (searchOpen || query.trim().isNotEmpty) ...[
@@ -2023,7 +2599,10 @@ class _ShowScreenState extends State<ShowScreen> {
                   // Stay on Show: the scope search runs inline
                   // below, for every kind.
                   _searchDebounce?.cancel();
-                  setState(() => query = v.trim());
+                  setState(() {
+                    _pendingQuery = v.trim();
+                    query = v.trim();
+                  });
                 },
                 // Debounced: cat.search scans every catalogue source
                 // synchronously in build, so each keystroke paid a full
@@ -2032,15 +2611,23 @@ class _ShowScreenState extends State<ShowScreen> {
                 onChanged: (v) {
                   _searchDebounce?.cancel();
                   if (v.trim().isEmpty) {
-                    if (query.isNotEmpty || v.isEmpty) {
-                      setState(() => query = '');
-                    }
+                    setState(() {
+                      _pendingQuery = '';
+                      query = '';
+                    });
                     return;
                   }
-                  if (query.isEmpty && v.length == 1) setState(() {});
+                  // Heading follows the box at once (problem 68);
+                  // only the catalogue scan stays debounced, and
+                  // 120ms keeps it feeling typed, not lagged.
+                  if (_pendingQuery != v) {
+                    setState(() => _pendingQuery = v);
+                  }
                   _searchDebounce =
-                      Timer(const Duration(milliseconds: 180), () {
-                    if (mounted && query != v) setState(() => query = v);
+                      Timer(const Duration(milliseconds: 120), () {
+                    if (mounted && query != v.trim()) {
+                      setState(() => query = v.trim());
+                    }
                   });
                 },
                 decoration: InputDecoration(
@@ -2060,6 +2647,7 @@ class _ShowScreenState extends State<ShowScreen> {
                             _searchDebounce?.cancel();
                             setState(() {
                               query = '';
+                              _pendingQuery = '';
                               searchBox.clear();
                             });
                           }),
@@ -2069,6 +2657,9 @@ class _ShowScreenState extends State<ShowScreen> {
             const SizedBox(width: 8),
             // Old kind dropdown next to the search box.
             PopupMenuButton<String>(
+              // Menu drops under the chip, never over the box
+              // (problem 67).
+              position: PopupMenuPosition.under,
               initialValue: searchKind,
               onSelected: (kind) {
                 // Picking a kind only sets the scope; it never
@@ -2083,8 +2674,10 @@ class _ShowScreenState extends State<ShowScreen> {
                       : tr('Turn on Adult 18+ in Settings'));
                   return;
                 }
+                _searchDebounce?.cancel();
                 setState(() {
                   searchKind = kind;
+                  _pendingQuery = searchBox.text.trim();
                   query = searchBox.text.trim();
                 });
               },
@@ -2095,8 +2688,19 @@ class _ShowScreenState extends State<ShowScreen> {
                 ])
                   PopupMenuItem(value: k, child: Text(k)),
               ],
+              // Compact chip label: 'Adult Web Series' at full
+              // width squeezed the field until its placeholder
+              // truncated (problem 67). Menu keeps full names.
               child: Chip(
-                label: Text(searchKind, style: const TextStyle(fontSize: 12)),
+                visualDensity: VisualDensity.compact,
+                label: Text(
+                    switch (searchKind) {
+                      'Movie / Series' => 'Movie',
+                      'Adult Content' => 'Adult',
+                      'Adult Web Series' => 'Web Series',
+                      _ => searchKind,
+                    },
+                    style: const TextStyle(fontSize: 12)),
                 avatar: const Icon(Icons.arrow_drop_down, size: 18),
               ),
             ),
@@ -2108,7 +2712,16 @@ class _ShowScreenState extends State<ShowScreen> {
           SliverPadding(
             padding: const EdgeInsets.symmetric(horizontal: 14),
             sliver: SliverToBoxAdapter(
-                child: _heading('Results: ${query.trim()}')),
+                child: Row(children: [
+              Expanded(
+                  child: _heading(
+                      'Results: ${_searchPending ? _pendingQuery.trim() : query.trim()}')),
+              if (_searchPending || _adultBusy)
+                const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2)),
+            ])),
           ),
           if ((searchKind == 'JAV' ||
                   searchKind == 'Adult Content' ||
@@ -2128,9 +2741,14 @@ class _ShowScreenState extends State<ShowScreen> {
                     ? _pordaxResults.isEmpty && _adultResults.isEmpty
                     : _adultResults.isEmpty))
               SliverPadding(
-                padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
+                padding: EdgeInsets.fromLTRB(14, 0, 14, searchBottomPad),
                 sliver: SliverToBoxAdapter(
-                    child: _adultBusy
+                    // Pending typing / not-yet-kicked search is
+                    // 'searching', never 'Nothing found' (68).
+                    child: (_adultBusy ||
+                            _searchPending ||
+                            _adultKey !=
+                                '$searchKind|${query.trim().toLowerCase()}')
                         ? const Center(
                             child: Padding(
                                 padding: EdgeInsets.all(24),
@@ -2139,7 +2757,7 @@ class _ShowScreenState extends State<ShowScreen> {
               )
             else
               SliverPadding(
-                padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
+                padding: EdgeInsets.fromLTRB(14, 0, 14, searchBottomPad),
                 sliver: SliverGrid(
                   gridDelegate:
                       const SliverGridDelegateWithFixedCrossAxisCount(
@@ -2155,11 +2773,19 @@ class _ShowScreenState extends State<ShowScreen> {
                             post: _pordaxResults[i - _adultResults.length]);
                       }
                       final it = _adultResults[i];
+                      _prefetchAdultPosters(_adultResults, i + 4);
+                      final String dur = _searchDurLabel(it.durationSec);
+                      final String src = it.siteName.isNotEmpty
+                          ? it.siteName
+                          : it.site;
                       return GestureDetector(
+                        // Stable identity per result: scrolling
+                        // back reuses the loaded card instead of
+                        // a fresh placeholder (problem 69).
+                        key: ValueKey<String>('adult-search|${it.url}'),
                         onTap: () => pushOnce(
                             context,
-                            MaterialPageRoute<void>(
-                                builder: (_) =>
+                            opaqueRoute<void>((_) =>
                                     JavDetailScreen(item: it))),
                         child: Column(
                             crossAxisAlignment:
@@ -2170,10 +2796,56 @@ class _ShowScreenState extends State<ShowScreen> {
                                 child: ClipRRect(
                                   borderRadius:
                                       BorderRadius.circular(12),
-                                  child: _posterImage(context, it.poster,
-                                      fallbacks: [
-                                        if (it.posterAlt.isNotEmpty)
-                                          it.posterAlt
+                                  child: Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        _posterImage(context, it.poster,
+                                            fallbacks: [
+                                              if (it.posterAlt.isNotEmpty)
+                                                it.posterAlt
+                                            ]),
+                                        // Source + real duration on
+                                        // the card (problem 69);
+                                        // unknown duration shows
+                                        // nothing, never invented.
+                                        if (src.isNotEmpty)
+                                          Positioned(
+                                            left: 6,
+                                            bottom: 6,
+                                            child: Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      horizontal: 6,
+                                                      vertical: 2),
+                                              decoration: BoxDecoration(
+                                                  color: Colors.black54,
+                                                  borderRadius:
+                                                      BorderRadius.circular(6)),
+                                              child: Text(src,
+                                                  style: const TextStyle(
+                                                      color: Colors.white,
+                                                      fontSize: 10)),
+                                            ),
+                                          ),
+                                        if (dur.isNotEmpty)
+                                          Positioned(
+                                            right: 6,
+                                            bottom: 6,
+                                            child: Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      horizontal: 6,
+                                                      vertical: 2),
+                                              decoration: BoxDecoration(
+                                                  color: Colors.black54,
+                                                  borderRadius:
+                                                      BorderRadius.circular(6)),
+                                              child: Text(dur,
+                                                  style: const TextStyle(
+                                                      color: Colors.white,
+                                                      fontSize: 10)),
+                                            ),
+                                          ),
                                       ]),
                                 ),
                               ),
@@ -2199,12 +2871,15 @@ class _ShowScreenState extends State<ShowScreen> {
               ),
           ] else if (results.isEmpty)
             SliverPadding(
-              padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
-              sliver: SliverToBoxAdapter(child: Text(tr('Nothing found'))),
+              padding: EdgeInsets.fromLTRB(14, 0, 14, searchBottomPad),
+              sliver: SliverToBoxAdapter(
+                  child: Text(_searchPending
+                      ? tr('Searching…')
+                      : tr('Nothing found'))),
             )
           else
             SliverPadding(
-              padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
+              padding: EdgeInsets.fromLTRB(14, 0, 14, searchBottomPad),
               sliver: SliverGrid(
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: gridCols(context, target: 115),
@@ -2225,6 +2900,16 @@ class _ShowScreenState extends State<ShowScreen> {
                 ),
               ),
             ),
+        ] else if (searchOpen) ...[
+          // Search mode with no query yet: hero/Platforms/Trending
+          // rows sat half-hidden under the search box + keyboard
+          // (problem 40). Browse returns when search closes;
+          // typing swaps in results above, as before.
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(14, 24, 14, 0),
+            sliver: SliverToBoxAdapter(
+                child: Text(tr('Search movies, series…'))),
+          ),
         ] else ...[
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(14, 0, 14, 0),
@@ -2233,54 +2918,7 @@ class _ShowScreenState extends State<ShowScreen> {
           _hero(),
           if (visibleCont.isNotEmpty) ...[
             _heading('Continue watching'),
-            SizedBox(
-              height: _rowHeight(context),
-              child: ListView.separated(
-                addAutomaticKeepAlives: false,
-                scrollDirection: Axis.horizontal,
-                cacheExtent: 280,
-                itemCount: visibleCont.length,
-                separatorBuilder: (_, __) => const SizedBox(width: 10),
-                itemBuilder: (_, i) {
-                  final entry = visibleCont[i];
-                  final String cKey =
-                      '${identityHashCode(cat)}|${entry.title}|'
-                      '${entry.type}|${entry.season}';
-                  if (_contCache.containsKey(cKey)) {
-                    final cached = _contCache[cKey];
-                    if (cached == null) return const SizedBox(width: 10);
-                    return _posterCard(cached,
-                        onTap: () => _open(cached,
-                            preferredSite: entry.site,
-                            episode: entry.episode));
-                  }
-                  final found = cat!.search(entry.title, limit: 12);
-                  // Resume the saved title/season/episode/site, not
-                  // whatever search ranks first at Ep 1: the entry
-                  // stored all four and none of them were used.
-                  ShowItem? match;
-                  for (final f in found) {
-                    if (showCleanKey(f.title) !=
-                        showCleanKey(entry.title)) {
-                      continue;
-                    }
-                    if (f.type == entry.type &&
-                        (entry.season == 0 || f.season == entry.season)) {
-                      match = f;
-                      break;
-                    }
-                    match ??= f;
-                  }
-                  _contCache[cKey] = match;
-                  if (match == null) return const SizedBox(width: 10);
-                  final item = match;
-                  return _posterCard(item,
-                      onTap: () => _open(item,
-                          preferredSite: entry.site,
-                          episode: entry.episode));
-                },
-              ),
-            ),
+            _continueRow(visibleCont),
           ],
           _heading('Platforms', onTap: _openPlatformsPage),
           // One Platforms strip like old otSection: 2 rows, Indian
@@ -2321,8 +2959,7 @@ class _ShowScreenState extends State<ShowScreen> {
                     Glass(
                       onTap: () => pushOnce(
                           context,
-                          MaterialPageRoute<void>(
-                              builder: (_) =>
+                          opaqueRoute<void>((_) =>
                                   const IndianPlatformsScreen())),
                       child: Row(children: [
                         Container(
@@ -2354,7 +2991,7 @@ class _ShowScreenState extends State<ShowScreen> {
           const SizedBox(height: 14),
           Glass(
             onTap: () => pushOnce(context, 
-                MaterialPageRoute<void>(builder: (_) => const AiScreen())),
+                opaqueRoute<void>((_) => const AiScreen())),
             child: const Row(children: [
               Icon(Icons.auto_awesome),
               SizedBox(width: 12),
@@ -2460,8 +3097,7 @@ class _ShowScreenState extends State<ShowScreen> {
                           Glass(
                             onTap: () => pushOnce(
                                 context,
-                                MaterialPageRoute<void>(
-                                    builder: (_) =>
+                                opaqueRoute<void>((_) =>
                                         const GenericAdultScreen(
                                             title: 'Hentai',
                                             sites: hentaiSites))),
@@ -2564,7 +3200,7 @@ class _RowPageState extends State<_RowPage> {
                     mainAxisSpacing: 12,
                     crossAxisSpacing: 10,
                     childAspectRatio:
-                        cell / (cell * 1.5 + 6 + 44 * fontGrow(context)),
+                        cell / (cell * 1.5 + 6 + 60 * fontGrow(context)),
                   ),
                   itemCount: shown.length,
                   itemBuilder: (_, i) {
@@ -2590,14 +3226,14 @@ class _RowPageState extends State<_RowPage> {
                                 ),
                                 const SizedBox(height: 6),
                                 Text(item.title,
-                                    maxLines: 2,
+                                    maxLines: 3,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
                                         fontSize: 12,
                                         fontWeight: FontWeight.w600)),
                                 Text(
                                     '${item.year}'
-                                    '${item.sources.isEmpty ? '' : ' · ${item.sources.length} sources'}',
+                                    '${item.sources.isEmpty ? '' : ' · ${_sourceCountLabel(item.sources.length)}'}',
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(fontSize: 11)),
@@ -2637,23 +3273,44 @@ class _PlatformPageState extends State<_PlatformPage> {
   bool loadingMore = false;
   String note = '';
   String filter = '';
+  // Scroll restore (62 back resets): offset saved per platform
+  // in-session and handed back on re-enter; the live controller
+  // also keeps position across filter/empty-grid remounts. A
+  // plain controller starts at 0 and defeats PageStorageKey.
+  static final Map<String, double> _offsets = <String, double>{};
+  late final ScrollController _scroll = ScrollController(
+      initialScrollOffset: _offsets[widget.name] ?? 0);
+
+  void _saveOffset() {
+    if (_scroll.hasClients) _offsets[widget.name] = _scroll.offset;
+  }
 
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(_saveOffset);
     items = List.of(widget.items);
     loadingMore = widget.deepto ||
         (items.isEmpty && !adultPlatforms.contains(widget.name));
     _loadMore();
   }
 
+  @override
+  void dispose() {
+    _scroll.removeListener(_saveOffset);
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  // Not a paging Load more (62): this fetches the whole live/
+  // provider list once; the only button is empty-state Try again.
   Future<void> _loadMore() async {
     try {
       await _loadMoreInner();
     } catch (e) {
       // A thrown fetch used to leave loadingMore true forever: spinner
       // stuck, retry button hidden, page dead until re-opened.
-      debugPrint('Platform load failed: $e');
+      if (kDebugMode) debugPrint('Platform load failed: $e');
       if (mounted) {
         setState(() {
           loadingMore = false;
@@ -2857,8 +3514,7 @@ class _PlatformPageState extends State<_PlatformPage> {
           season: match.season,
           sources: match.sources);
     }
-    pushOnce(context, MaterialPageRoute<void>(
-        builder: (_) => ShowDetail(open,
+    pushOnce(context, opaqueRoute<void>((_) => ShowDetail(open,
             deeptoPlay: !adultPlatforms.contains(widget.name) &&
                 (widget.deepto ||
                     open.sources.any((s) => s.site == 'deeptoplay')),
@@ -2917,6 +3573,7 @@ class _PlatformPageState extends State<_PlatformPage> {
                     ),
                   )
                 : GridView.builder(
+                    controller: _scroll,
                     addAutomaticKeepAlives: false,
                     cacheExtent: 600,
                     padding: const EdgeInsets.all(14),
@@ -2933,7 +3590,7 @@ class _PlatformPageState extends State<_PlatformPage> {
                                       (cols - 1) * 10) /
                                   cols;
                               return cell /
-                                  (cell * 1.5 + 6 + 44 * fontGrow(context));
+                                  (cell * 1.5 + 6 + 60 * fontGrow(context));
                             }()),
                     itemCount: _shown.length,
                     itemBuilder: (_, i) {
@@ -2968,7 +3625,7 @@ class _PlatformPageState extends State<_PlatformPage> {
                               // poster: 2 title lines + the source
                               // hint overflowed provider-only cells.
                               Text(item.title,
-                                  maxLines: item.sources.isEmpty ? 1 : 2,
+                                  maxLines: item.sources.isEmpty ? 2 : 3,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(fontSize: 12)),
                               if (item.sources.isEmpty)
@@ -2985,6 +3642,15 @@ class _PlatformPageState extends State<_PlatformPage> {
         ]),
       );
 }
+
+/// '1 source' / '1 website', never '1 sources'/'1 websites'
+/// (Problems 30/42/54/84 grammar, Show side).
+String _sourceCountLabel(int n) => n == 1
+    ? tr('{n} source').replaceAll('{n}', '1')
+    : tr('{n} sources').replaceAll('{n}', '$n');
+
+String _websiteCountLabel(int n) =>
+    '$n ${n == 1 ? tr('website') : tr('websites')}';
 
 /// Duplicate/junk source-row key (same rule as adult detail):
 /// scheme/www/trailing-slash/tracking-query variants of one page
@@ -3098,13 +3764,48 @@ class _ShowDetailState extends State<ShowDetail> {
   List<ShowItem> _similar = [];
   String _releaseDate = '';
   String _country = '';
+  // Problem 41: detail opened mid-page and late TMDB metadata
+  // (genres/tagline/cast/overview/meta) inserted above the
+  // viewport, shifting everything already on screen. Own scroll
+  // controller (never the route PrimaryScrollController, whose
+  // offset this page does not own), pinned to the top until the
+  // user actually drags; pending flags reserve skeleton space
+  // of the same height the metadata will occupy.
+  final ScrollController _scroll = ScrollController();
+  bool _userScrolled = false;
+  bool _extraPending = true;
+  bool _storyPending = true;
   // Cross-source playable variants, resolved in the background while
   // the user reads the detail: Play then hands the player every
   // website's servers (old Source/Audio/Quality menus), not only
   // the selected site's. Key: site|pageUrl|episode.
   final Map<String, List<StreamOption>> _optsCache = {};
+  // Live per-website resolve state for the mini player's
+  // Finding list (Part 11 problem 12): _optKey ->
+  // 'checking' | 'found' | 'failed'. Absent = not tried yet.
+  // 'found' means a ready stream resolved; it is NOT green
+  // (green stays probe-proven only, StreamOption.status).
+  final Map<String, String> _sourceState = {};
+
+  void _markSource(ShowSource src, String state) {
+    _sourceState[_optKey(src)] = state;
+  }
+
+  bool get _isAnimeTitle =>
+      widget.item.type == 'anime' || sources.any((x) => x.isAnime);
   Future<void>? _preResolve;
   int _preGen = 0;
+  // Live queue feed into the mini player (problems 43/45): Play
+  // used to hand over a one-shot snapshot, so a website whose
+  // pre-resolve / landing resolve finished after Play (Rtally)
+  // never joined Source, and Play itself waited on every landing
+  // resolve + probe before the first frame. Now the ready queue
+  // plays at once and late servers merge in behind it.
+  final StreamController<List<MiniVariant>> _variantFeed =
+      StreamController<List<MiniVariant>>.broadcast();
+  int _queueGen = 0; // stale background completion must not emit
+  bool _runtimeFromFile = false; // actual file length beats TMDB
+
   final Set<int> _mlsbdMissEps = {};
   List<ShowSource>? _qualitySrc;
   int _qualityEp = -1;
@@ -3117,8 +3818,70 @@ class _ShowDetailState extends State<ShowDetail> {
   void initState() {
     super.initState();
     poster = widget.item.poster;
+    // TMDB cards already carry the backdrop: use it from the
+    // first frame instead of swapping poster->backdrop late
+    // (problem 41 metadata change). Deepto/Bangladeshi own
+    // poster titles keep their own hero, never TMDB's.
+    if (!widget.deeptoPlay && !widget.ownPoster) {
+      _backdrop = widget.item.backdrop;
+    }
     episode = widget.initialEpisode < 1 ? 1 : widget.initialEpisode;
+    // Known-ineligible from the card itself: never reserve a
+    // skeleton for anime/Deepto/Bangladeshi titles while the
+    // catalogue loads (problem 41 neighbour guard). _init
+    // re-checks against the merged source list.
+    final cardSrcs = widget.item.sources;
+    final cardAnime = cardSrcs.any((x) => x.isAnime);
+    final cardDeepto = cardSrcs.any((x) => x.site == 'deeptoplay');
+    final cardBd =
+        cardSrcs.isNotEmpty && isBangladeshiPlatformTitle(cardSrcs);
+    if (widget.deeptoPlay ||
+        widget.ownPoster ||
+        widget.item.type == 'anime' ||
+        cardDeepto ||
+        cardAnime ||
+        cardBd) {
+      _extraPending = false;
+    }
+    if (widget.deeptoPlay ||
+        widget.ownPoster ||
+        cardDeepto ||
+        (!cardAnime && widget.item.type != 'anime' && cardBd)) {
+      _storyPending = false;
+    }
+    _scroll.addListener(_pinTop);
     _init();
+  }
+
+  /// Opens at the top (problem 41): an offset that arrived
+  /// without a user drag (route/primary-controller restore,
+  /// late metadata) is undone; a real drag (scroll direction
+  /// non-idle, then _userScrolled) is never fought.
+  void _pinTop() {
+    if (_userScrolled || !_scroll.hasClients) return;
+    final pos = _scroll.position;
+    if (pos.pixels <= 0.5 ||
+        pos.userScrollDirection != ScrollDirection.idle) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted &&
+          !_userScrolled &&
+          _scroll.hasClients &&
+          _scroll.offset > 0.5 &&
+          _scroll.position.userScrollDirection ==
+              ScrollDirection.idle) {
+        _scroll.jumpTo(0);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _variantFeed.close();
+    _scroll.removeListener(_pinTop);
+    _scroll.dispose();
+    super.dispose();
   }
 
   Future<void> _init() async {
@@ -3130,7 +3893,7 @@ class _ShowDetailState extends State<ShowDetail> {
       cat = await ShowCatalogue.load()
           .timeout(const Duration(seconds: 20));
     } catch (e) {
-      debugPrint('Detail catalogue failed: $e');
+      if (kDebugMode) debugPrint('Detail catalogue failed: $e');
       cat = null;
     }
     if (!mounted) return;
@@ -3208,6 +3971,27 @@ class _ShowDetailState extends State<ShowDetail> {
         ...list,
       ];
     }
+    // Where = every catalogue site for this title (42: only
+    // MovieLinkBD+Rtally showed). sourcesFor's year/type/season
+    // narrowing can drop sites that were already grouped onto
+    // this very card; the card's own sources are same-title by
+    // construction, so merge back any missing site+page. The
+    // Deepto exception (backup only MLBD+MLSBD) and the adult
+    // gate are NOT widened by this merge.
+    if (!widget.deeptoPlay &&
+        !(list.isNotEmpty && list.first.site == 'deeptoplay')) {
+      final Set<String> have = <String>{
+        for (final ShowSource x in list) '${x.site}|${x.pageUrl}',
+      };
+      list = <ShowSource>[
+        ...list,
+        for (final ShowSource x in widget.item.sources)
+          if (!x.adult &&
+              x.site != 'deeptoplay' &&
+              have.add('${x.site}|${x.pageUrl}'))
+            x,
+      ];
+    }
     list = _dedupeShowSources(list);
     setState(() {
       sources = list;
@@ -3224,6 +4008,27 @@ class _ShowDetailState extends State<ShowDetail> {
           break;
         }
       }
+      // Problem 41: no skeleton reserved for metadata that can
+      // never arrive (same skip rules as _tmdbExtra/_tmdbPoster).
+      final anyDeepto = list.any((s) => s.site == 'deeptoplay');
+      final anyAnime = list.any((s) => s.isAnime);
+      if (widget.deeptoPlay ||
+          widget.ownPoster ||
+          widget.item.type == 'anime' ||
+          anyDeepto ||
+          anyAnime ||
+          isBangladeshiPlatformTitle(list)) {
+        _extraPending = false;
+      }
+      if (overview.isNotEmpty ||
+          widget.deeptoPlay ||
+          widget.ownPoster ||
+          anyDeepto ||
+          (!anyAnime &&
+              widget.item.type != 'anime' &&
+              isBangladeshiPlatformTitle(list))) {
+        _storyPending = false;
+      }
     });
     _resolve();
     _tmdbPoster();
@@ -3234,8 +4039,27 @@ class _ShowDetailState extends State<ShowDetail> {
   /// Bangladeshi-platform titles keep their own poster (parts 24-25).
   /// Any miss keeps the catalogue poster, never blank.
   Future<void> _tmdbPoster() async {
+    try {
+      await _tmdbPosterInner();
+    } finally {
+      // Storyline settled (hit or honest miss): skeleton ends.
+      if (mounted && _storyPending) {
+        setState(() => _storyPending = false);
+      }
+    }
+  }
+
+  Future<void> _tmdbPosterInner() async {
     if (widget.deeptoPlay || widget.ownPoster) return;
-    if (sources.any((s) => s.site == 'deeptoplay' || s.isAnime)) return;
+    if (sources.any((s) => s.site == 'deeptoplay')) return;
+    // Anime keeps its website poster, but the old early return
+    // also blocked the storyline: catalogue meta has no
+    // description, so every anime detail (Demon Slayer,
+    // problem 9) showed "No storyline available yet."
+    if (widget.item.type == 'anime' || sources.any((s) => s.isAnime)) {
+      await _animeStoryline();
+      return;
+    }
     if (isBangladeshiPlatformTitle(sources)) return;
     final hit = await tmdbPosterFor(
         widget.item.title, widget.item.year, widget.item.type);
@@ -3246,6 +4070,45 @@ class _ShowDetailState extends State<ShowDetail> {
     });
   }
 
+  /// Anime storyline (problem 9): TMDB overview first (exact /
+  /// year-guarded, poster untouched), trying the card title then
+  /// each anime site's own title spelling (plain "Demon Slayer"
+  /// card vs Anix "Demon Slayer: Kimetsu no Yaiba"); then the
+  /// website title page's real description. Nothing is invented:
+  /// a total miss keeps the honest placeholder.
+  Future<void> _animeStoryline() async {
+    if (overview.isNotEmpty) return;
+    final kind = widget.item.type == 'movie' ? 'movie' : 'tv';
+    final tried = <String>{};
+    final titles = <(String, String)>[
+      (widget.item.title, widget.item.year),
+      for (final s in sources)
+        if (s.isAnime) (s.title, s.year.isNotEmpty ? s.year : widget.item.year),
+    ];
+    for (final (title, year) in titles) {
+      if (tried.length >= 4) break;
+      if (!tried.add(showNorm(title))) continue;
+      final hit = await tmdbOverviewFor(title, year, kind);
+      if (!mounted) return;
+      if (hit != null && hit.isNotEmpty) {
+        if (overview.isEmpty) setState(() => overview = hit);
+        return;
+      }
+    }
+    var pages = 0;
+    for (final s in sources) {
+      if (pages >= 3) break;
+      if (!s.isAnime || s.pageUrl.isEmpty) continue;
+      pages++;
+      final hit = await websiteOverviewFor(s);
+      if (!mounted) return;
+      if (hit != null && hit.isNotEmpty) {
+        if (overview.isEmpty) setState(() => overview = hit);
+        return;
+      }
+    }
+  }
+
   /// TMDB detail extras via Worker (backdrop, genres, tagline,
   /// runtime, rating, cast, similar): same skip rules and strict
   /// exact-title + year guard as the poster — an ambiguous remake
@@ -3253,6 +4116,16 @@ class _ShowDetailState extends State<ShowDetail> {
   /// Similar titles only surface when the catalogue actually has
   /// them, so every card tap lands on real sources.
   Future<void> _tmdbExtra() async {
+    try {
+      await _tmdbExtraInner();
+    } finally {
+      if (mounted && _extraPending) {
+        setState(() => _extraPending = false);
+      }
+    }
+  }
+
+  Future<void> _tmdbExtraInner() async {
     if (widget.deeptoPlay || widget.ownPoster) return;
     if (widget.item.type == 'anime') return;
     if (sources.any((s) => s.site == 'deeptoplay' || s.isAnime)) return;
@@ -3329,7 +4202,7 @@ class _ShowDetailState extends State<ShowDetail> {
       if (castRaw is List)
         for (final p in castRaw)
           if (p is Map && '${p['name'] ?? ''}'.isNotEmpty) p,
-    ].take(12).toList();
+    ].take(20).toList();
     // Similar -> catalogue only (exact clean-key, year guard).
     final similar = <ShowItem>[];
     final simRaw = (detail['similar'] is Map)
@@ -3360,7 +4233,7 @@ class _ShowDetailState extends State<ShowDetail> {
       }
       _genres = genres;
       _tagline = '${detail['tagline'] ?? ''}'.trim();
-      _runtimeMin = runtime;
+      if (!_runtimeFromFile) _runtimeMin = runtime;
       _rating = (detail['vote_average'] as num?)?.toDouble() ?? 0;
       _releaseDate =
           '${detail['release_date'] ?? detail['first_air_date'] ?? ''}';
@@ -3373,6 +4246,7 @@ class _ShowDetailState extends State<ShowDetail> {
               : '';
       _cast = cast;
       _similar = similar;
+      _extraPending = false;
       if (overview.isEmpty && '${detail['overview'] ?? ''}'.isNotEmpty) {
         overview = '${detail['overview']}';
       }
@@ -3397,7 +4271,19 @@ class _ShowDetailState extends State<ShowDetail> {
       if ((perSite[src.site] ?? 0) >= 2) continue;
       if (perSite.length >= 6 && !perSite.containsKey(src.site)) continue;
       perSite[src.site] = (perSite[src.site] ?? 0) + 1;
-      if (_optsCache.containsKey(_optKey(src))) continue;
+      if (_optsCache.containsKey(_optKey(src))) {
+        if ((_optsCache[_optKey(src)] ?? const <StreamOption>[])
+            .any((o) => o.isReadyStream)) {
+          _markSource(src, 'found');
+        }
+        continue;
+      }
+      _markSource(src, 'checking');
+      // Capture the episode key now: _optKey reads the live
+      // episode field, so a job finishing after an episode
+      // switch would otherwise write its servers/state under
+      // the new episode (the old gen guard prevented this).
+      final key = '${src.site}|${src.pageUrl}|$ep';
       jobs.add(resolveSourceDetailed(src,
               episode: ep,
               season: widget.item.season,
@@ -3405,11 +4291,16 @@ class _ShowDetailState extends State<ShowDetail> {
           .timeout(const Duration(seconds: 26),
               onTimeout: () => const ResolveOutcome([]))
           .then((o) {
-        if (gen == _preGen && o.options.isNotEmpty) {
-          _optsCache[_optKey(src)] = o.options;
+        if (o.options.isNotEmpty) {
+          _optsCache[key] = o.options;
         }
+        // Only a ready stream is 'found'; a landing-only or
+        // empty outcome is a failed try, said out loud in the
+        // Finding list instead of a silent missing fallback.
+        _sourceState[key] = o.hasStream ? 'found' : 'failed';
       }).catchError((Object e) {
-        debugPrint('Pre-resolve ${src.site} failed: $e');
+        _sourceState[key] = 'failed';
+        if (kDebugMode) debugPrint('Pre-resolve ${src.site} failed: $e');
       }));
     }
     final adultTitle = sources.any((x) => x.adult);
@@ -3462,7 +4353,7 @@ class _ShowDetailState extends State<ShowDetail> {
           ]);
         });
       }).catchError((Object e) {
-        debugPrint('MLSBD live check failed: $e');
+        if (kDebugMode) debugPrint('MLSBD live check failed: $e');
       }));
     }
     _preResolve = jobs.isEmpty ? null : Future.wait(jobs).then((_) {});
@@ -3477,6 +4368,7 @@ class _ShowDetailState extends State<ShowDetail> {
     // the older fetch overwrite the newer episode's servers (part 20).
     final gen = ++_resolveGen;
     final ep = episode;
+    _markSource(s, 'checking');
     _preResolveOthers();
     setState(() {
       resolving = true;
@@ -3491,13 +4383,18 @@ class _ShowDetailState extends State<ShowDetail> {
       // below tries the other websites instead of spinning.
       outcome = await resolveSourceDetailed(s,
               episode: ep, season: widget.item.season)
-          .timeout(const Duration(seconds: 16),
+          // Anime chain is 4 sequential AJAX hops + embed hop
+          // (live Demon Slayer: ~3 s/hop); 16 s here + 12 s
+          // auto-next + mini waits stacked into the filmed
+          // ~21 s Finding. Anime primary cap 12 s, then the
+          // next website races instead of more waiting.
+          .timeout(Duration(seconds: _isAnimeTitle ? 12 : 16),
               onTimeout: () => ResolveOutcome(
                   specOptions(s, episode: ep, season: widget.item.season),
                   note: tr('{name} is not responding (timeout).')
                       .replaceAll('{name}', s.siteName)));
     } catch (e) {
-      debugPrint('Resolve failed: $e');
+      if (kDebugMode) debugPrint('Resolve failed: $e');
       if (mounted && gen == _resolveGen) {
         setState(() {
           resolving = false;
@@ -3507,6 +4404,7 @@ class _ShowDetailState extends State<ShowDetail> {
       return;
     }
     if (!mounted || gen != _resolveGen || selected != s) return;
+    _markSource(s, outcome.hasStream ? 'found' : 'failed');
     var chosen = s;
     // Deepto episode past Deepto's own total (stale continue entry
     // numbered by a backup site, Ep 1221 vs Deepto 114): reset to
@@ -3539,17 +4437,23 @@ class _ShowDetailState extends State<ShowDetail> {
                   .replaceAll('{a}', s.siteName)
                   .replaceAll('{b}', candidate.siteName));
           chosen = candidate;
+          _markSource(candidate, 'found');
           break;
         }
       }
     }
     if (!outcome.hasStream && !_manualSource) {
-      final idx = sources.indexOf(s);
-      // Next 3 distinct sites: three same-site rows (MLBD variants)
-      // must not crowd MLSBD/the next real backup out of the tries.
+      // Every other distinct site in priority order, not only
+      // the rows after the selected one: when AnimeSuge was
+      // selected (or auto-chosen) Anix/Aniwatch ahead of it
+      // were never tried at all. Sites already proven failed
+      // this episode are skipped here (the mini Retry race
+      // still re-tries them visibly); three same-site rows
+      // (MLBD variants) must not crowd the next real backup.
       final next = <ShowSource>[];
       final triedSites = {s.site};
-      for (final candidate in sources.skip(idx + 1)) {
+      for (final candidate in sources) {
+        if (_sourceState[_optKey(candidate)] == 'failed') continue;
         if (triedSites.add(candidate.site)) next.add(candidate);
         if (next.length >= 3) break;
       }
@@ -3577,6 +4481,8 @@ class _ShowDetailState extends State<ShowDetail> {
 
         for (var i = 0; i < next.length; i++) {
           final idx = i;
+          _markSource(next[idx], 'checking');
+          final key = '${next[idx].site}|${next[idx].pageUrl}|$ep';
           resolveSourceDetailed(next[idx],
                   episode: ep,
                   season: widget.item.season,
@@ -3585,14 +4491,19 @@ class _ShowDetailState extends State<ShowDetail> {
               .then((o) {
             tries[idx] = o;
             finished++;
+            _sourceState[key] = o.hasStream ? 'found' : 'failed';
+            if (o.options.isNotEmpty) {
+              _optsCache[key] = o.options;
+            }
             checkRace();
           });
         }
         // Bounded race: the slowest backup must not hold Play Now
         // hostage; whoever finished with a stream by then wins,
         // the rest keep resolving into the pre-resolve cache.
-        await raceDone.future
-            .timeout(const Duration(seconds: 12), onTimeout: () {});
+        await raceDone.future.timeout(
+            Duration(seconds: _isAnimeTitle ? 9 : 12),
+            onTimeout: () {});
         if (!mounted || gen != _resolveGen || selected != s) return;
         for (var i = 0; i < next.length; i++) {
           if (tries[i]?.hasStream ?? false) {
@@ -3635,6 +4546,11 @@ class _ShowDetailState extends State<ShowDetail> {
   /// on probeStreamUrl media evidence. Landing embeds stay
   /// yellow until _readyVariants resolves them to a file.
   void _probeOptions(List<StreamOption> opts, ShowSource src) {
+    // No probe traffic competing with a playing stream (problem
+    // 46 stall): unprobed rows stay honestly yellow/checking and
+    // probe on the next detail resolve. Adult probes already
+    // throttle on the same flag; Show ignored it.
+    if (miniPlaybackActive) return;
     for (final o in opts.take(16)) {
       if (isAdStreamUrl(o.url)) {
         o.status = 0; // ad/preview: red, never green
@@ -3699,7 +4615,7 @@ class _ShowDetailState extends State<ShowDetail> {
         if (season > 0) tr('Season {n}').replaceAll('{n}', '$season'),
         if (widget.item.type != 'movie')
           tr('Ep {n}').replaceAll('{n}', '$ep'),
-        if (websiteCount > 0) '$websiteCount ${tr('websites')}',
+        if (websiteCount > 0) _websiteCountLabel(websiteCount),
       ].join(' · ');
 
   /// Episode-scoped admin hide key. Native hidesSet stores
@@ -3770,8 +4686,25 @@ class _ShowDetailState extends State<ShowDetail> {
     // watch page pops so back-then-Play works again.
     pushOnce(
         context,
-        MaterialPageRoute<void>(
-            builder: (_) => MiniWatchScreen(
+        // Opaque slide, never the default fade/zoom (Part 11
+        // problem 11): the fade blended detail and player into
+        // one ghosted frame. Both pages stay fully opaque; the
+        // player simply covers the detail. Mini Scaffold is
+        // opaque too (mini_player.dart).
+        PageRouteBuilder<void>(
+            opaque: true,
+            transitionDuration: const Duration(milliseconds: 180),
+            reverseTransitionDuration:
+                const Duration(milliseconds: 150),
+            transitionsBuilder: (_, anim, __, child) =>
+                SlideTransition(
+              position: Tween<Offset>(
+                      begin: const Offset(1, 0), end: Offset.zero)
+                  .animate(CurvedAnimation(
+                      parent: anim, curve: Curves.easeOutCubic)),
+              child: child,
+            ),
+            pageBuilder: (_, __, ___) => MiniWatchScreen(
                   title: widget.item.title,
                   poster: poster.isNotEmpty ? poster : widget.item.poster,
                   about: overview,
@@ -3788,11 +4721,24 @@ class _ShowDetailState extends State<ShowDetail> {
                       : (sn, ep) => _miniEpisode(sn, ep),
                   loadVariants: () =>
                       _miniVariants(first: first, firstSource: selected),
+                  variantUpdates: () => _variantFeed.stream,
+                  claimedRuntimeMin: _runtimeMin,
+                  onDurationKnown: (int minutes) {
+                    // File truth over TMDB claim (problem 43).
+                    if (!mounted || minutes <= 0) return;
+                    if ((minutes - _runtimeMin).abs() > 3) {
+                      setState(() {
+                        _runtimeMin = minutes;
+                        _runtimeFromFile = true;
+                      });
+                    }
+                  },
                   // Refresh re-resolves fresh (expired signed URLs
                   // must not replay from cache); report lists
                   // every Where website, not only queued rows.
                   refreshVariants: () async {
                     _optsCache.clear();
+                    _sourceState.clear();
                     await _resolve()
                         .timeout(const Duration(seconds: 18),
                             onTimeout: () {});
@@ -3806,11 +4752,16 @@ class _ShowDetailState extends State<ShowDetail> {
                         url: s.pageUrl,
                         streamUrl:
                             (_optsCache[_optKey(s)] ?? const <StreamOption>[])
-                                    .where((o) => o.isPlayable)
+                                    .where((o) => o.isReadyStream)
                                     .firstOrNull
                                     ?.url ??
                                 '',
-                        failed: false,
+                        // Real tried state (Part 11 problem 12):
+                        // was hard-coded failed:false, so every
+                        // website read 'not tried' for the whole
+                        // Finding and after the failure alike.
+                        failed: _sourceState[_optKey(s)] == 'failed',
+                        state: _sourceState[_optKey(s)] ?? '',
                         best: identical(s, selected),
                       ),
                   ],
@@ -3988,7 +4939,8 @@ class _ShowDetailState extends State<ShowDetail> {
   /// Bounded 14 s; results join the pre-resolve cache so the
   /// mini queue keeps every server found.
   Future<(ShowSource, StreamOption)?> _tryOtherSources(
-      ShowSource? exclude) async {
+      ShowSource? exclude,
+      {Duration budget = const Duration(seconds: 14)}) async {
     for (final candidate in sources) {
       if (identical(candidate, exclude)) continue;
       // Ready only: a landing-only cache row must not block the
@@ -4013,11 +4965,24 @@ class _ShowDetailState extends State<ShowDetail> {
     final tries = List<ResolveOutcome?>.filled(next.length, null);
     final done = Completer<void>();
     var finished = 0;
+    Timer? grace;
     void check() {
       if (done.isCompleted) return;
       for (var i = 0; i < tries.length; i++) {
         final o = tries[i];
-        if (o == null) return; // higher priority still running
+        if (o == null) {
+          // A lower-priority site already has a stream while a
+          // higher one still runs: give the lead site (Anix /
+          // Aniwatch / AnimeSuge order) a short grace, then
+          // play what works — waiting out the slowest lead
+          // site was the silent no-fallback stall.
+          if (tries.any((t) => t?.hasStream ?? false)) {
+            grace ??= Timer(const Duration(milliseconds: 2500), () {
+              if (!done.isCompleted) done.complete();
+            });
+          }
+          return;
+        }
         if (o.hasStream) {
           done.complete();
           return;
@@ -4028,6 +4993,8 @@ class _ShowDetailState extends State<ShowDetail> {
 
     for (var i = 0; i < next.length; i++) {
       final idx = i;
+      _markSource(next[idx], 'checking');
+      final key = '${next[idx].site}|${next[idx].pageUrl}|$ep';
       resolveSourceDetailed(next[idx],
               episode: ep,
               season: widget.item.season,
@@ -4036,11 +5003,13 @@ class _ShowDetailState extends State<ShowDetail> {
           .then((o) {
         tries[idx] = o;
         finished++;
-        if (o.options.isNotEmpty) _optsCache[_optKey(next[idx])] = o.options;
+        _sourceState[key] = o.hasStream ? 'found' : 'failed';
+        if (o.options.isNotEmpty) _optsCache[key] = o.options;
         check();
       });
     }
-    await done.future.timeout(const Duration(seconds: 14), onTimeout: () {});
+    await done.future.timeout(budget, onTimeout: () {});
+    grace?.cancel();
     for (var i = 0; i < next.length; i++) {
       final hit =
           tries[i]?.options.where((o) => o.isReadyStream).firstOrNull;
@@ -4063,27 +5032,32 @@ class _ShowDetailState extends State<ShowDetail> {
   /// the Play Now button.
   Future<List<MiniVariant>> _miniVariants(
       {StreamOption? first, ShowSource? firstSource}) async {
-    final watch = Stopwatch()..start();
     // Detail opened before the catalogue finished loading: wait
     // for its sources instead of declaring no stream.
     for (var i = 0; i < 40 && sources.isEmpty && mounted; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 200));
     }
-    // A playable row already on the detail (catalogue spec /
-    // resolved server) plays NOW; waiting out the background
-    // resolve first was the mini page spinning on Finding while
-    // a stream sat ready. Only wait when nothing playable yet.
-    final havePlayable = (first != null && first.isPlayable) ||
-        options.any((o) => o.isPlayable) ||
-        _optsCache.values.any((l) => l.any((o) => o.isPlayable));
-    if (!havePlayable && resolving) {
-      // Await the same fetch; on timeout fall through with the
-      // catalogue spec rows, which _readyVariants landing-resolves.
-      await _resolveFuture
-          ?.timeout(const Duration(seconds: 10), onTimeout: () {});
-    } else if (!havePlayable && options.isEmpty && selected != null) {
-      await _resolve()
-          .timeout(const Duration(seconds: 10), onTimeout: () {});
+    final anime = _isAnimeTitle;
+    // A READY stream (direct file) already on the detail plays
+    // NOW. A landing-only row (anime episode page / embed) is
+    // not ready: treating it as playable was Part 11 problem
+    // 14 — Anix's episode page counted as 'chosen', so the
+    // AnimeSuge race never started until its landing resolve
+    // had burned the whole budget, then the elapsed gate
+    // skipped the fallback entirely ('No direct stream').
+    bool readyRow(StreamOption o) => o.isReadyStream;
+    final haveReady = (first != null && readyRow(first)) ||
+        options.any(readyRow) ||
+        _optsCache.values.any((l) => l.any(readyRow));
+    if (!haveReady && resolving) {
+      // Await the same fetch (bounded); on timeout the parallel
+      // race below takes over, visibly, per website.
+      await _resolveFuture?.timeout(
+          Duration(seconds: anime ? 8 : 10),
+          onTimeout: () {});
+    } else if (!haveReady && options.isEmpty && selected != null) {
+      await _resolve().timeout(Duration(seconds: anime ? 8 : 10),
+          onTimeout: () {});
     }
     if (!mounted) return const <MiniVariant>[];
     final s = selected;
@@ -4092,195 +5066,322 @@ class _ShowDetailState extends State<ShowDetail> {
         _episodeHidden(sources, widget.item.season, episode)) {
       return const <MiniVariant>[];
     }
-    // Download-only but direct-file rows stream too (MLBD FSL).
-    bool playable(StreamOption o) => o.isPlayable;
-    final stream = options.where(playable).toList();
-    var chosen = first != null && playable(first)
-        ? first
-        : (stream.isNotEmpty ? stream.first : null);
+    // Chosen, best first: manual tap, then a ready stream on
+    // the selected site, then a ready stream any other website
+    // already proved (priority order — Anix/Aniwatch/AnimeSuge
+    // lead for anime), only then a landing row to resolve.
+    StreamOption? chosen;
     var chosenSource = s;
-    if (chosen == null) {
-      // Selected site gave nothing playable in time: any other
-      // website the background resolve already proved plays now,
-      // instead of an empty Finding page.
-      for (final candidate in sources) {
-        final cached = _optsCache[_optKey(candidate)] ?? const [];
-        final hit = cached.where(playable).firstOrNull;
-        if (hit != null) {
-          chosen = hit;
-          chosenSource = candidate;
-          break;
+    if (first != null && first.isPlayable) {
+      chosen = first;
+      chosenSource = firstSource ?? s;
+    } else {
+      chosen = options.where(readyRow).firstOrNull;
+      if (chosen == null) {
+        for (final candidate in sources) {
+          final hit = (_optsCache[_optKey(candidate)] ??
+                  const <StreamOption>[])
+              .where(readyRow)
+              .firstOrNull;
+          if (hit != null) {
+            chosen = hit;
+            chosenSource = candidate;
+            break;
+          }
+        }
+      }
+      chosen ??= options.where((o) => o.isPlayable).firstOrNull;
+    }
+    final landingCap =
+        Duration(seconds: anime ? 10 : 14);
+    List<(ShowSource, StreamOption)> ready;
+    if (chosen != null && chosen.isReadyStream) {
+      ready = await _readyVariants(chosen, chosenSource,
+          optionsSource: s,
+          keepFirst: first != null,
+          landingCap: landingCap,
+          probeCap: Duration(seconds: anime ? 3 : 4));
+    } else {
+      // No ready stream yet: the selected site's landing rows
+      // and EVERY other website resolve IN PARALLEL, first
+      // ready queue wins. Sequential primary-then-fallback
+      // (12 s + 9 s + landing 14 s) was the filmed ~21 s
+      // Finding with no visible AnimeSuge try. Bounded whole:
+      // anime 12 s, other 16 s, then honest empty + Retry /
+      // Report with every website's state listed.
+      final jobs = <Future<List<(ShowSource, StreamOption)>>>[
+        if (chosen != null)
+          _readyVariants(chosen, chosenSource,
+              optionsSource: s,
+              keepFirst: first != null,
+              landingCap: landingCap,
+              probeCap: const Duration(seconds: 2)),
+        // A manual server tap is never raced away: only the
+        // auto Play Now path races the other websites.
+        if (first == null)
+          _tryOtherSources(chosenSource,
+                budget: Duration(seconds: anime ? 10 : 14))
+            .then((other) async {
+          if (other == null || !mounted) {
+            return const <(ShowSource, StreamOption)>[];
+          }
+          return _readyVariants(other.$2, other.$1,
+              landingCap: landingCap,
+              probeCap: const Duration(seconds: 2));
+        }),
+      ];
+      ready = const <(ShowSource, StreamOption)>[];
+      final raceDone = Completer<void>();
+      var finished = 0;
+      for (final job in jobs) {
+        job.then((list) {
+          finished++;
+          if (list.isNotEmpty && ready.isEmpty) ready = list;
+          if ((ready.isNotEmpty || finished >= jobs.length) &&
+              !raceDone.isCompleted) {
+            raceDone.complete();
+          }
+        }).catchError((Object _) {
+          finished++;
+          if (finished >= jobs.length && !raceDone.isCompleted) {
+            raceDone.complete();
+          }
+        });
+      }
+      await raceDone.future.timeout(
+          Duration(seconds: anime ? 12 : 16),
+          onTimeout: () {});
+      // A job that landed in cache just past the race cap still
+      // counts: never declare no-stream over a ready row.
+      if (ready.isEmpty && mounted) {
+        for (final candidate in sources) {
+          final hit = (_optsCache[_optKey(candidate)] ??
+                  const <StreamOption>[])
+              .where(readyRow)
+              .firstOrNull;
+          if (hit != null) {
+            ready = [(candidate, hit)];
+            break;
+          }
         }
       }
     }
-    if (chosen == null && mounted) {
-      // Pack-only / dead primary: other websites get their turn
-      // before the mini page may say no stream.
-      final other = await _tryOtherSources(s);
-      if (other != null) {
-        chosen = other.$2;
-        chosenSource = other.$1;
-      }
-    }
-    if (chosen == null) return const <MiniVariant>[];
+    if (ready.isEmpty) return const <MiniVariant>[];
+    _markSource(ready.first.$1, 'found');
     await saveContinue(ContinueEntry(
         title: widget.item.title,
         year: widget.item.year,
         type: widget.item.type,
         poster: poster,
-        site: chosenSource.site,
-        pageUrl: chosenSource.pageUrl,
+        site: ready.first.$1.site,
+        pageUrl: ready.first.$1.pageUrl,
         episode: episode,
         season: widget.item.season,
         updated: DateTime.now().millisecondsSinceEpoch));
-    var ready = await _readyVariants(
-        chosen, first != null ? (firstSource ?? s) : chosenSource,
-        // options rows belong to the selected source even when the
-        // chosen stream came from another website's cache.
-        optionsSource: s,
-        keepFirst: first != null);
-    if (ready.isEmpty &&
-        mounted &&
-        watch.elapsed < const Duration(seconds: 20)) {
-      // Every queued server was landing/dead: other websites race
-      // before giving up (re-resolving the same dead primary was
-      // the old loop). Past the budget, honest empty + Retry.
-      final other = await _tryOtherSources(chosenSource);
-      if (other != null && mounted) {
-        ready = await _readyVariants(other.$2, other.$1);
-      }
-    }
-    return <MiniVariant>[
-      for (final v in ready)
-        MiniVariant(
-          url: v.$2.url,
-          label: v.$2.label,
-          siteName: v.$1.siteName,
-          audio: showAudioLabel(v.$1, v.$2),
-          quality: v.$2.quality,
-          // Per-server referer: a resolved embed's CDN checks its
-          // own embed origin, and auto-next must not carry the
-          // previous server's page URL to a different host.
-          referer:
-              v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl,
-          status: v.$2.status,
-        ),
-    ];
+    return _toMiniVariants(ready);
   }
+
+  List<MiniVariant> _toMiniVariants(
+          List<(ShowSource, StreamOption)> pairs) =>
+      <MiniVariant>[
+        for (final v in pairs)
+          MiniVariant(
+            url: v.$2.url,
+            label: v.$2.label,
+            siteName: v.$1.siteName,
+            audio: showAudioLabel(v.$1, v.$2),
+            quality: v.$2.quality,
+            // Per-server referer: a resolved embed's CDN checks
+            // its own embed origin, and auto-next must not carry
+            // the previous server's page URL to a different host.
+            referer:
+                v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl,
+            status: v.$2.status,
+          ),
+      ];
 
   /// The ready cross-source queue for [o] on [s] (landing embeds
   /// resolved to files, downloads and duplicates dropped).
+  ///
+  /// Fast path (problems 43/45): when the chosen server is already
+  /// a ready direct file, Play must not wait on the pre-resolve
+  /// grace (2 s) + EVERY landing resolve (cap 14 s) + probe wait
+  /// (cap 4 s) stacked in series — that was the filmed 6-7 s
+  /// Finding/black before the first frame, and any website still
+  /// resolving at snapshot time (Rtally) never joined Source.
+  /// The ready rows return at once; landing resolves, probes and
+  /// the pre-resolve tail complete in the background and merge
+  /// into the playing queue through [_variantFeed] (playing
+  /// stream pinned by the mini player, position untouched).
   Future<List<(ShowSource, StreamOption)>> _readyVariants(
       StreamOption o, ShowSource s,
-      {ShowSource? optionsSource, bool keepFirst = false}) async {
+      {ShowSource? optionsSource,
+      bool keepFirst = false,
+      Duration landingCap = const Duration(seconds: 14),
+      Duration probeCap = const Duration(seconds: 4)}) async {
+    final int gen = ++_queueGen;
+    final int ep = episode;
     // Cross-source queue (old watch page): chosen server first,
     // then the selected site's other servers, then every other
     // catalogue website's resolved servers in priority order.
-    // Source / Audio / Quality in the player switch inside this
-    // queue with the position preserved; a dead server auto-nexts
-    // to the next website instead of stranding the player.
-    // Background pre-resolve gets a short grace window only, so
-    // Play never waits on the slowest site.
+    List<(ShowSource, StreamOption)> buildVariants() {
+      final variants = <(ShowSource, StreamOption)>[];
+      final seenUrl = <String>{};
+      void addVariant(ShowSource src, StreamOption x) {
+        if ((x.isDownload && !x.isDirect) || variants.length >= 60) {
+          return;
+        }
+        if (isAdStreamUrl(x.url)) return; // ad/preview never queued
+        if (!seenUrl.add(x.url)) return;
+        variants.add((src, x));
+      }
+
+      addVariant(s, o);
+      // options belong to the currently selected source, which an
+      // auto-next may have changed since the tapped server's row.
+      for (final x in options) {
+        addVariant(optionsSource ?? s, x);
+      }
+      for (final src in sources) {
+        if (identical(src, s) || identical(src, optionsSource)) {
+          continue;
+        }
+        for (final x
+            in _optsCache[_optKey(src)] ?? const <StreamOption>[]) {
+          addVariant(src, x);
+        }
+      }
+      return variants;
+    }
+
+    // Full completion: landing embeds -> files, probe, best
+    // first. Never hand landing HTML to the player: raw catalogue
+    // spec rows (Rtally Vidara/LuluVid/FileMoon embed pages) fed
+    // to ExoPlayer were ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED.
+    Future<List<(ShowSource, StreamOption)>> complete(
+        List<(ShowSource, StreamOption)> variants) async {
+      var landingSeen = 0;
+      final readyLists = await Future.wait([
+        for (final v in variants)
+          if (v.$2.isLanding && ++landingSeen <= 12)
+            resolveLandingOptions([v.$2])
+                .timeout(landingCap,
+                    onTimeout: () => const <StreamOption>[])
+          else if (v.$2.isLanding)
+            Future<List<StreamOption>>.value(const [])
+          else
+            Future<List<StreamOption>>.value([v.$2]),
+      ]);
+      final ready = <(ShowSource, StreamOption)>[];
+      final readyUrls = <String>{};
+      for (var i = 0; i < variants.length; i++) {
+        for (final x in readyLists[i]) {
+          if (!isAdStreamUrl(x.url) && readyUrls.add(x.url)) {
+            ready.add((variants[i].$1, x));
+          }
+        }
+      }
+      // Probe the queue head in parallel, then best first —
+      // proven green, then yellow, proven-dead last. A manual
+      // server tap (keepFirst) still plays that server first
+      // unless it is proven dead and a usable one exists.
+      await Future.wait([
+        for (final v in ready.take(12))
+          if (v.$2.status == -1 && (!v.$2.isDownload || v.$2.isDirect))
+            probeStreamUrl(v.$2.url,
+                    referer: v.$2.referer.isNotEmpty
+                        ? v.$2.referer
+                        : v.$1.pageUrl)
+                .then((int st) => v.$2.status = st)
+                .catchError((Object _) => v.$2.status = 1),
+      ]).timeout(probeCap, onTimeout: () => const []);
+      for (final v in ready) {
+        if (v.$2.status == -1) v.$2.status = 1;
+      }
+      final order = <(ShowSource, StreamOption), int>{
+        for (var i = 0; i < ready.length; i++) ready[i]: i
+      };
+      ready.sort((a, b) {
+        // Deepto title plays from Deepto: a green MLBD backup
+        // must not jump ahead of a yellow Deepto stream.
+        final aDeepto = a.$1.site == 'deeptoplay' && a.$2.status != 0;
+        final bDeepto = b.$1.site == 'deeptoplay' && b.$2.status != 0;
+        if (aDeepto != bDeepto) return aDeepto ? -1 : 1;
+        if (a.$2.status != b.$2.status) {
+          return b.$2.status.compareTo(a.$2.status);
+        }
+        return (order[a] ?? 0).compareTo(order[b] ?? 0);
+      });
+      if (keepFirst && o.status != 0) {
+        final mine = <String>{
+          o.url,
+          if (readyLists.isNotEmpty)
+            for (final x in readyLists[0]) x.url,
+        };
+        final at = ready.indexWhere((v) => mine.contains(v.$2.url));
+        if (at > 0) ready.insert(0, ready.removeAt(at));
+      }
+      return ready;
+    }
+
+    void emit(List<(ShowSource, StreamOption)> pairs) {
+      if (!mounted || gen != _queueGen || episode != ep) return;
+      if (pairs.isEmpty || _variantFeed.isClosed) return;
+      _variantFeed.add(_toMiniVariants(pairs));
+    }
+
+    if (o.isReadyStream) {
+      final variants = buildVariants();
+      final readyNow = <(ShowSource, StreamOption)>[
+        for (final v in variants)
+          if (!v.$2.isLanding) v,
+      ];
+      if (readyNow.isNotEmpty) {
+        // Chosen head unless proven dead with a usable backup;
+        // proven-dead tail rows stay for Source honesty/auto-next
+        // last resort, never ahead of a usable server.
+        final head = readyNow.first;
+        final tail = readyNow.skip(1).toList()
+          ..sort((a, b) => (a.$2.status == 0 ? 1 : 0)
+              .compareTo(b.$2.status == 0 ? 1 : 0));
+        final bool headDead = head.$2.status == 0 &&
+            tail.any((v) => v.$2.status != 0);
+        final fast = headDead
+            ? <(ShowSource, StreamOption)>[
+                ...tail.where((v) => v.$2.status != 0),
+                head,
+                ...tail.where((v) => v.$2.status == 0),
+              ]
+            : <(ShowSource, StreamOption)>[head, ...tail];
+        // Background completion behind playback: short delay so
+        // landing/probe fetches do not compete with the first
+        // seconds of buffering (problem 46), then emit; then wait
+        // out the pre-resolve tail (Rtally/MLSBD still resolving)
+        // and emit the rebuilt full queue once more.
+        () async {
+          await Future<void>.delayed(
+              const Duration(milliseconds: 2500));
+          if (!mounted || gen != _queueGen) return;
+          emit(await complete(buildVariants()));
+          final pre = _preResolve;
+          if (pre != null) {
+            await pre.timeout(const Duration(seconds: 20),
+                onTimeout: () {});
+          }
+          if (!mounted || gen != _queueGen) return;
+          emit(await complete(buildVariants()));
+        }();
+        return fast;
+      }
+    }
+    // No ready chosen server (landing race path): pre-resolve
+    // grace, then full completion as before.
     final pre = _preResolve;
     if (pre != null) {
       await pre.timeout(const Duration(seconds: 2), onTimeout: () {});
       if (!mounted) return const <(ShowSource, StreamOption)>[];
     }
-    final variants = <(ShowSource, StreamOption)>[];
-    final seenUrl = <String>{};
-    void addVariant(ShowSource src, StreamOption x) {
-      if ((x.isDownload && !x.isDirect) || variants.length >= 60) return;
-      if (isAdStreamUrl(x.url)) return; // ad/preview never queued
-      if (!seenUrl.add(x.url)) return;
-      variants.add((src, x));
-    }
-
-    addVariant(s, o);
-    // options belong to the currently selected source, which an
-    // auto-next may have changed since the tapped server's row.
-    for (final x in options) {
-      addVariant(optionsSource ?? s, x);
-    }
-    for (final src in sources) {
-      if (identical(src, s) || identical(src, optionsSource)) continue;
-      for (final x in _optsCache[_optKey(src)] ?? const <StreamOption>[]) {
-        addVariant(src, x);
-      }
-    }
-    // Never hand landing HTML to the player: while _resolve() is
-    // still running, options are raw catalogue spec rows (Rtally
-    // Vidara/LuluVid/FileMoon embed pages), and Play Now / a server
-    // tap in that window fed the embed page to ExoPlayer
-    // (ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED). Resolve each
-    // embed to its actual file here too; one that will not resolve
-    // drops out and the next server in the queue plays instead.
-    var landingSeen = 0;
-    final readyLists = await Future.wait([
-      for (final v in variants)
-        if (v.$2.isLanding && ++landingSeen <= 12)
-          resolveLandingOptions([v.$2])
-              .timeout(const Duration(seconds: 14),
-                  onTimeout: () => const <StreamOption>[])
-        else if (v.$2.isLanding)
-          Future<List<StreamOption>>.value(const [])
-        else
-          Future<List<StreamOption>>.value([v.$2]),
-    ]);
-    final ready = <(ShowSource, StreamOption)>[];
-    final readyUrls = <String>{};
-    for (var i = 0; i < variants.length; i++) {
-      for (final x in readyLists[i]) {
-        if (!isAdStreamUrl(x.url) && readyUrls.add(x.url)) {
-          ready.add((variants[i].$1, x));
-        }
-      }
-    }
-    // Verify before Play Now starts: probe the queue head in
-    // parallel (detail probing may already have), then best
-    // first — proven green, then yellow, proven-dead last. A
-    // manual server tap (keepFirst) still plays that server
-    // first unless it is proven dead and a usable one exists.
-    await Future.wait([
-      for (final v in ready.take(12))
-        if (v.$2.status == -1 && (!v.$2.isDownload || v.$2.isDirect))
-          probeStreamUrl(v.$2.url,
-                  referer:
-                      v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl)
-              .then((int st) => v.$2.status = st)
-              .catchError((Object _) => v.$2.status = 1),
-      // Bounded grace: a slow probe must not strand Play Now;
-      // unprobed rows go yellow and auto-next covers them.
-    ]).timeout(const Duration(seconds: 4), onTimeout: () => const []);
-    for (final v in ready) {
-      if (v.$2.status == -1) v.$2.status = 1;
-    }
-    final order = <(ShowSource, StreamOption), int>{
-      for (var i = 0; i < ready.length; i++) ready[i]: i
-    };
-    ready.sort((a, b) {
-      // Deepto title plays from Deepto: a green MLBD backup must
-      // not jump ahead of a yellow (unprobed) Deepto stream.
-      // Proven-dead Deepto (status 0) still yields to backup.
-      final aDeepto = a.$1.site == 'deeptoplay' && a.$2.status != 0;
-      final bDeepto = b.$1.site == 'deeptoplay' && b.$2.status != 0;
-      if (aDeepto != bDeepto) return aDeepto ? -1 : 1;
-      if (a.$2.status != b.$2.status) {
-        return b.$2.status.compareTo(a.$2.status);
-      }
-      return (order[a] ?? 0).compareTo(order[b] ?? 0);
-    });
-    if (keepFirst && o.status != 0) {
-      // Manual tap first: the tapped row itself, or the file its
-      // landing embed resolved to (readyLists[0]).
-      final mine = <String>{
-        o.url,
-        if (readyLists.isNotEmpty)
-          for (final x in readyLists[0]) x.url,
-      };
-      final at = ready.indexWhere((v) => mine.contains(v.$2.url));
-      if (at > 0) ready.insert(0, ready.removeAt(at));
-    }
-    return ready;
+    return complete(buildVariants());
   }
 
   Future<void> _pickSource() async {
@@ -4342,12 +5443,10 @@ class _ShowDetailState extends State<ShowDetail> {
     }
     pushOnce(
         context,
-        MaterialPageRoute<void>(
-            builder: (_) => _RowPage(genre, items,
+        opaqueRoute<void>((_) => _RowPage(genre, items,
                 onOpen: (it) => pushOnce(
                     context,
-                    MaterialPageRoute<void>(
-                        builder: (_) => ShowDetail(it,
+                    opaqueRoute<void>((_) => ShowDetail(it,
                             preferredSite: it.sources.isEmpty
                                 ? ''
                                 : it.sources.first.site))))));
@@ -4380,6 +5479,13 @@ class _ShowDetailState extends State<ShowDetail> {
         height: 38,
         cacheWidth: 76,
         fit: BoxFit.cover,
+        // Instant letter tile in the exact 38x38 slot until the
+        // favicon's first frame decodes (problem 10: Anix icon
+        // popped in late over a blank box). Cached favicons
+        // decode synchronously and show immediately; the letter
+        // is never a layout shift, same size either way.
+        frameBuilder: (_, child, frame, wasSynchronouslyLoaded) =>
+            (wasSynchronouslyLoaded || frame != null) ? child : letter(),
         errorBuilder: (_, __, ___) => letter(),
       ),
     );
@@ -4439,9 +5545,13 @@ class _ShowDetailState extends State<ShowDetail> {
       dateLabel = '$dateLabel ($_country)';
     }
     final websiteCount = sources.map((x) => x.site).toSet().length;
+    // Cast row height: avatar 68 + gap 6 + name 2 lines +
+    // character 2 lines (problem 41: 140 clipped/ellipsised
+    // both). Skeleton below reserves exactly this height.
+    final castRowH = 156 * fontGrow(context);
     final meta = <String>[
       tr(item.type == 'movie' ? 'Movie' : 'Series'),
-      if (item.dub || sources.any((x) => x.dub)) 'DUB',
+      if (item.dub) 'DUB',
       if (dualAudio) tr('Dual Audio'),
       if (_runtimeMin > 0) _runtimeLabel(_runtimeMin),
       if (_rating > 0) '★ ${_rating.toStringAsFixed(1)}',
@@ -4452,7 +5562,22 @@ class _ShowDetailState extends State<ShowDetail> {
       if (dateLabel.isNotEmpty) dateLabel,
     ].join(' · ');
     return Scaffold(
-      body: ListView(padding: EdgeInsets.zero, children: [
+      body: NotificationListener<ScrollNotification>(
+        onNotification: (n) {
+          // Vertical drag only: swiping the cast/similar rails
+          // sideways must not unpin the page top.
+          if (n is ScrollStartNotification &&
+              n.dragDetails != null &&
+              n.metrics.axis == Axis.vertical) {
+            _userScrolled = true;
+          }
+          return false;
+        },
+        child: ListView(
+            controller: _scroll,
+            primary: false,
+            padding: EdgeInsets.zero,
+            children: [
         // Old hero: 16/11 backdrop fading into the page, glass X
         // top-left, poster overlapping the hero's bottom edge.
         Stack(clipBehavior: Clip.none, children: [
@@ -4530,9 +5655,16 @@ class _ShowDetailState extends State<ShowDetail> {
                       style: const TextStyle(
                           fontSize: 22, fontWeight: FontWeight.w800)),
                   const SizedBox(height: 6),
-                  Text(meta,
-                      style:
-                          TextStyle(fontSize: 12.5, color: c.onSurfaceVariant)),
+                  // Reserve 2 meta lines from the first frame:
+                  // runtime/rating/full date/country/qualities
+                  // arrive late and used to wrap the meta onto a
+                  // new line, pushing the page down (problem 41).
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 35),
+                    child: Text(meta,
+                        style: TextStyle(
+                            fontSize: 12.5, color: c.onSurfaceVariant)),
+                  ),
                 ]),
           ),
         ),
@@ -4541,6 +5673,25 @@ class _ShowDetailState extends State<ShowDetail> {
           child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                // Problem 41: while TMDB extras are pending,
+                // reserve their typical height (genre chips +
+                // tagline + cast) as a skeleton, so arrival
+                // replaces space instead of inserting it above
+                // Storyline/Play/Where and shifting the page.
+                // AnimatedSize smooths the residual difference
+                // (wrapped chips/tagline, absent tagline/cast).
+                AnimatedSize(
+                  duration: const Duration(milliseconds: 250),
+                  curve: Curves.easeOut,
+                  alignment: Alignment.topCenter,
+                  child: (_extraPending &&
+                          _genres.isEmpty &&
+                          _tagline.isEmpty &&
+                          _cast.isEmpty)
+                      ? _extraSkeleton(c, castRowH)
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
                 if (_genres.isNotEmpty) ...[
                   Wrap(spacing: 8, runSpacing: 8, children: [
                     for (final g in _genres)
@@ -4550,7 +5701,10 @@ class _ShowDetailState extends State<ShowDetail> {
                   const SizedBox(height: 12),
                 ],
                 if (_tagline.isNotEmpty) ...[
-                  Text(_tagline,
+                  // Quoted: a bare tagline ("Choose your weapon")
+                  // read as stray UI text (problem 41); quotes
+                  // mark it as the film's own tagline.
+                  Text('“$_tagline”',
                       style: TextStyle(
                           fontStyle: FontStyle.italic,
                           color: c.onSurfaceVariant)),
@@ -4563,10 +5717,11 @@ class _ShowDetailState extends State<ShowDetail> {
                           fontSize: 17, fontWeight: FontWeight.w700)),
                   const SizedBox(height: 10),
                   SizedBox(
-                    height: 140 * fontGrow(context),
+                    height: castRowH,
                     child: ListView.separated(
                       addAutomaticKeepAlives: false,
                       scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.only(right: 2),
                       itemCount: _cast.length,
                       separatorBuilder: (_, __) => const SizedBox(width: 12),
                       itemBuilder: (_, i) {
@@ -4577,7 +5732,7 @@ class _ShowDetailState extends State<ShowDetail> {
                         return GestureDetector(
                           onTap: () => openCastPerson(context, p),
                           child: SizedBox(
-                            width: 76,
+                            width: 88,
                             child: Column(children: [
                               ClipOval(
                                 child: photo is String && photo.isNotEmpty
@@ -4602,7 +5757,7 @@ class _ShowDetailState extends State<ShowDetail> {
                                       fontWeight: FontWeight.w600)),
                               if (character.isNotEmpty)
                                 Text(character,
-                                    maxLines: 1,
+                                    maxLines: 2,
                                     textAlign: TextAlign.center,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
@@ -4616,15 +5771,28 @@ class _ShowDetailState extends State<ShowDetail> {
                   ),
                   const SizedBox(height: 18),
                 ],
+                          ],
+                        ),
+                ),
                 Text(tr('Storyline'),
                     style: const TextStyle(
                         fontSize: 17, fontWeight: FontWeight.w700)),
                 const SizedBox(height: 6),
-                // Full width, untruncated; honest placeholder when
-                // neither TMDB nor the catalogue has a storyline.
-                Text(overview.isNotEmpty
-                    ? overview
-                    : tr('No storyline available yet.')),
+                // Full width, untruncated; honest placeholder only
+                // after the storyline fetch settles with a miss.
+                // While pending, skeleton lines reserve the space
+                // so the real overview does not push Play/Where
+                // down on arrival (problem 41).
+                AnimatedSize(
+                  duration: const Duration(milliseconds: 250),
+                  curve: Curves.easeOut,
+                  alignment: Alignment.topCenter,
+                  child: (overview.isEmpty && _storyPending)
+                      ? _storySkeleton(c)
+                      : Text(overview.isNotEmpty
+                          ? overview
+                          : tr('No storyline available yet.')),
+                ),
                 const SizedBox(height: 20),
                 // Old Play Now pill under Storyline, before Where.
                 // Always visible and tappable: catalogue sources are
@@ -4653,7 +5821,7 @@ class _ShowDetailState extends State<ShowDetail> {
                 Row(children: [
                   Expanded(
                     child: Text(
-                        '${tr('Where to watch')} · $websiteCount ${tr('websites')}',
+                        '${tr('Where to watch')} · ${_websiteCountLabel(websiteCount)}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -4700,7 +5868,8 @@ class _ShowDetailState extends State<ShowDetail> {
                               InkWell(
                                 onTap: sources[sj].pageUrl.isEmpty
                                     ? null
-                                    : () => browse(sources[sj].pageUrl),
+                                    : () => browse(sources[sj].pageUrl,
+                                        returnToCaller: true),
                                 child: Padding(
                                   padding: const EdgeInsets.only(
                                       left: 50, top: 8, bottom: 2),
@@ -4776,8 +5945,7 @@ class _ShowDetailState extends State<ShowDetail> {
                         return GestureDetector(
                           onTap: () => pushOnce(
                               context,
-                              MaterialPageRoute<void>(
-                                  builder: (_) => ShowDetail(it,
+                              opaqueRoute<void>((_) => ShowDetail(it,
                                       preferredSite: it.sources.isEmpty
                                           ? ''
                                           : it.sources.first.site))),
@@ -4803,7 +5971,7 @@ class _ShowDetailState extends State<ShowDetail> {
                                           fontSize: 12,
                                           fontWeight: FontWeight.w600)),
                                   Text(
-                                      '${it.year} · ${tr('{n} sources').replaceAll('{n}', '${it.sources.length}')}',
+                                      '${it.year} · ${_sourceCountLabel(it.sources.length)}',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
@@ -4818,9 +5986,93 @@ class _ShowDetailState extends State<ShowDetail> {
                 ],
               ]),
         ),
-      ]),
+            ]),
+        ),
     );
   }
+
+  Widget _skeletonBar(ColorScheme c, double width, double height) =>
+      Container(
+        width: width,
+        height: height,
+        decoration: BoxDecoration(
+          color: c.surfaceContainerHighest.withValues(alpha: .55),
+          borderRadius: BorderRadius.circular(height / 2),
+        ),
+      );
+
+  /// Reserved genres+tagline+cast height while TMDB extras load
+  /// (problem 41): chip row 32+12, tagline line ~20+10, cast
+  /// header block 18+21+10, cast row, trailing 18.
+  Widget _extraSkeleton(ColorScheme c, double castRowH) => ExcludeSemantics(
+        key: const ValueKey('detail-extra-skeleton'),
+        child: SizedBox(
+          height: 44 + 30 + 18 + 24 + 10 + castRowH + 18,
+          child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(children: [
+                  _skeletonBar(c, 72, 32),
+                  const SizedBox(width: 8),
+                  _skeletonBar(c, 88, 32),
+                  const SizedBox(width: 8),
+                  _skeletonBar(c, 64, 32),
+                ]),
+                const SizedBox(height: 12),
+                _skeletonBar(c, 180, 20),
+                const SizedBox(height: 10),
+                const SizedBox(height: 18),
+                _skeletonBar(c, 56, 24),
+                const SizedBox(height: 10),
+                SizedBox(
+                  height: castRowH,
+                  child: Row(children: [
+                    for (var i = 0; i < 3; i++) ...[
+                      SizedBox(
+                        width: 88,
+                        child: Column(children: [
+                          Container(
+                            width: 68,
+                            height: 68,
+                            decoration: BoxDecoration(
+                              color: c.surfaceContainerHighest
+                                  .withValues(alpha: .55),
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          _skeletonBar(c, 64, 12),
+                          const SizedBox(height: 6),
+                          _skeletonBar(c, 48, 11),
+                        ]),
+                      ),
+                      const SizedBox(width: 12),
+                    ],
+                  ]),
+                ),
+                const SizedBox(height: 18),
+              ]),
+        ),
+      );
+
+  /// Reserved storyline height (4 lines) while it loads.
+  Widget _storySkeleton(ColorScheme c) => ExcludeSemantics(
+        key: const ValueKey('detail-story-skeleton'),
+        child: SizedBox(
+          height: 88,
+          child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _skeletonBar(c, double.infinity, 14),
+                const SizedBox(height: 8),
+                _skeletonBar(c, double.infinity, 14),
+                const SizedBox(height: 8),
+                _skeletonBar(c, 260, 14),
+                const SizedBox(height: 8),
+                _skeletonBar(c, 180, 14),
+              ]),
+        ),
+      );
 
   Widget _castInitial(String name, ColorScheme c) => Container(
         width: 68,
@@ -4908,7 +6160,7 @@ class _DownloadsState extends State<DownloadsScreen> {
       }
     } catch (e) {
       // A bridge failure used to leave the spinner up forever.
-      debugPrint('Downloads refresh failed: $e');
+      if (kDebugMode) debugPrint('Downloads refresh failed: $e');
       if (mounted) setState(() => loading = false);
     } finally {
       _refreshing = false;

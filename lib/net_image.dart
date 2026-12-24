@@ -67,11 +67,21 @@ class _Waiter {
   _Waiter(this.prefetch, {this.abandoned, this.hedge = false})
       : enqueued = DateTime.now();
   final Completer<void> completer = Completer<void>();
-  final bool prefetch;
 
-  /// Second candidate of a racing pair. Admitted after direct
-  /// waiters, and only after a short grace (see _wakeNext).
-  final bool hedge;
+  /// Mutable: a visible card joining a prefetch flight (or a
+  /// rescue joining a hedge flight) promotes the queued waiter
+  /// in place — see DiskImage._bytes. As final fields, a card
+  /// that scrolled into a prefetched poster inherited the
+  /// prefetch class and was admitted only when NO visible load
+  /// was queued, i.e. never during a scroll (Part 1, 98).
+  bool prefetch;
+
+  /// Second candidate of a racing pair. Yields to direct
+  /// waiters only while fresh (see _wakeNext aging): as a
+  /// strict lower class it starved behind the endless direct
+  /// queue a scroll keeps refilling, so the proxy rescue for
+  /// a 403/hanging direct waited 24s+ (Part 1, 94/96/97/98).
+  bool hedge;
   final DateTime enqueued;
   DateTime? graceUntil;
 
@@ -92,6 +102,17 @@ class _Waiter {
 class _Flight {
   final List<bool Function()> interests = <bool Function()>[];
   late final Future<Uint8List> future;
+
+  /// Queued waiter while this flight waits for a slot, so a
+  /// later visible/rescue joiner can promote it (see _Waiter).
+  _Waiter? waiter;
+
+  /// True once the download really started (slot admitted).
+  /// Joiners' onStart must wait for this: firing it on join
+  /// started the hedge clock while the direct was still
+  /// queued, queueing a proxy for every queued card too.
+  bool started = false;
+  final List<void Function()> startCallbacks = <void Function()>[];
   bool get abandoned =>
       interests.isNotEmpty && interests.every((bool Function() f) => f());
 }
@@ -129,32 +150,33 @@ class DiskImage extends ImageProvider<DiskImage> {
   static const _maxBytes = 400 << 20;
   static final HttpClient _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 3)
-    // Matches _maxActive: at 24, eight admitted same-host
-    // downloads (TMDB / javtiful grids) sat blocked inside
-    // HttpClient holding queue slots other hosts could use.
-    ..maxConnectionsPerHost = 32;
+    // Matches _maxActive: admitted same-host downloads must
+    // not sit blocked inside HttpClient holding queue slots
+    // other hosts could use.
+    ..maxConnectionsPerHost = 16;
   // Download concurrency cap + in-flight dedupe: a fling used to
   // spawn unbounded parallel downloads/decodes, and the same URL
   // at 300/360/420 cacheWidth downloaded 3x before the first save.
   // Visible loads may use all slots, oldest first (FIFO);
   // prefetch only ever uses spare capacity and queues last.
-  // 32, not 18: at 43Mbps a 50KB poster is ~10ms of bandwidth;
-  // the cap was the bottleneck, not the line. One Show page
-  // builds ~100 row cards + JAV grids hedge a proxy each, so 18
-  // slots + a 48-deep queue meant most on-screen cards waited
-  // >10s, got dropped as stale, and stayed clapper forever
-  // (no widget retry). Visible waiters are now NEVER dropped:
-  // a card on screen must eventually load. Only prefetch
-  // (off-screen warming) may be dropped, and it may only use
-  // truly spare capacity (<4 active, no visible queue), so it
-  // can no longer starve the cards Ruposh is looking at.
-  static const _maxActive = 32;
+  // 16, not 32 (Part 1, 98): JAV posters download at original
+  // size (only TMDB is downsized), often 200KB+. On the phone
+  // video's 1.1-2.0MB/s line, 32 concurrent downloads each got
+  // ~40-60KB/s, so most hit the 7s deadline near-complete,
+  // were killed, and restarted from zero on retry — bandwidth
+  // fully used, not one poster finished in 24s of scrolling.
+  // 16 still covers every on-screen card (grid shows ~8) plus
+  // cacheExtent rows, and each download finishes ~2x sooner.
+  // Visible waiters are NEVER dropped: a card on screen must
+  // eventually load. Only prefetch (off-screen warming) may
+  // be dropped, and it may only use truly spare capacity, so
+  // it can no longer starve the cards Ruposh is looking at.
+  static const _maxActive = 16;
   // Prefetch may use spare capacity only while NO visible load
-  // is queued. At <4 it effectively never ran during a scroll
-  // (visible active stayed >=4 until the queue expired), so
-  // warming did nothing; at <10 it still leaves 22 slots for
-  // visible cards the moment they arrive.
-  static const _prefetchBelow = 10;
+  // is queued, and leaves 10 of 16 slots for visible cards the
+  // moment they arrive (at 10-of-32 it could hold most of the
+  // line for a full deadline after a screen change).
+  static const _prefetchBelow = 6;
   static const _maxQueuedPrefetch = 32;
   static const _prefetchQueueTtl = Duration(seconds: 20);
   static int _active = 0;
@@ -249,7 +271,12 @@ class DiskImage extends ImageProvider<DiskImage> {
     // retry soon. 404/410 are really gone: back off longer, but
     // still not for the whole session — CDNs do come back.
     final Duration ttl = switch (code) {
-      403 => const Duration(seconds: 20),
+      // 10s, not 20: when the proxy also 403s, the widget
+      // retries at ~2/7/17s all hit this dead window and the
+      // card only recovered on the ~37s attempt (Part 1:
+      // thumbnails ~24s late). Bare CachedImage likewise
+      // waited TTL+1+jitter before its one retry.
+      403 => const Duration(seconds: 10),
       429 => const Duration(seconds: 30),
       404 || 410 => const Duration(minutes: 10),
       _ => Duration.zero,
@@ -379,7 +406,7 @@ class DiskImage extends ImageProvider<DiskImage> {
           if (!deadRetried && (code == 403 || code == 429 || deadWindow)) {
             deadRetried = true;
             Duration wait = until == null
-                ? const Duration(seconds: 21)
+                ? const Duration(seconds: 11)
                 : until.difference(DateTime.now()) +
                     const Duration(seconds: 1);
             if (wait < const Duration(seconds: 2)) {
@@ -447,12 +474,46 @@ class DiskImage extends ImageProvider<DiskImage> {
         final _Flight f = flight;
         f.future = _downloadCapped(chunks,
             prefetch: prefetch,
-            onStart: onStart,
+            onWaiter: (_Waiter w) => f.waiter = w,
+            onStart: () {
+              f.started = true;
+              onStart?.call();
+              for (final void Function() cb in f.startCallbacks) {
+                cb();
+              }
+              f.startCallbacks.clear();
+            },
             hedge: hedge,
             abandoned: () => f.abandoned);
       } else {
         flight.interests.add(interest);
-        onStart?.call();
+        // Promote the queued waiter to this joiner's class: a
+        // visible card joining a prefetch flight, or a rescue
+        // (hedge: false) joining a hedge flight, must not
+        // inherit the lower class and starve behind the queue
+        // it is now part of the visible front of (Part 1, 98).
+        final _Waiter? w = flight.waiter;
+        if (w != null && _queue.contains(w)) {
+          bool promoted = false;
+          if (!prefetch && w.prefetch) {
+            w.prefetch = false;
+            promoted = true;
+          }
+          if (!hedge && w.hedge) {
+            w.hedge = false;
+            promoted = true;
+          }
+          if (promoted) _wakeNext();
+        }
+        // Hedge clock starts at real download start, not on
+        // join while still queued (see _Flight.started).
+        if (onStart != null) {
+          if (flight.started) {
+            onStart();
+          } else {
+            flight.startCallbacks.add(onStart);
+          }
+        }
       }
       final Uint8List bytes;
       try {
@@ -475,10 +536,25 @@ class DiskImage extends ImageProvider<DiskImage> {
     throw const _StaleLoad();
   }
 
+  /// Promote this candidate's queued flight to direct class.
+  /// Called by the racing pair when the direct candidate has
+  /// failed and the already-queued speculative proxy becomes
+  /// the card's only rescue — as a hedge it waited behind
+  /// every queued direct for as long as scrolling refilled
+  /// the queue (Part 1, 94/96/97/98).
+  void _promoteQueued() {
+    final _Waiter? w = _inflight[_flightKey]?.waiter;
+    if (w == null || !_queue.contains(w)) return;
+    w.prefetch = false;
+    w.hedge = false;
+    _wakeNext();
+  }
+
   Future<Uint8List> _downloadCapped(
       StreamController<ImageChunkEvent> chunks,
       {bool prefetch = false,
       void Function()? onStart,
+      void Function(_Waiter)? onWaiter,
       bool hedge = false,
       bool Function()? abandoned}) async {
     // Fail fast to the next candidate (proxy) instead of queueing
@@ -488,11 +564,21 @@ class DiskImage extends ImageProvider<DiskImage> {
     _pruneQueue();
     final int limit = prefetch ? _prefetchBelow : _maxActive;
     final bool visibleWaiting = _queue.any((_Waiter w) => !w.prefetch);
-    if (_active >= limit || (prefetch && visibleWaiting)) {
+    // No queue-jumping: with a free slot but waiters queued
+    // (e.g. a hedge in its 40ms grace), a new arrival used to
+    // take the slot at once, refilling every slot ahead of
+    // the waiting proxy forever during a scroll. Enqueue and
+    // let _wakeNext admit in fair order instead; it admits
+    // immediately when a slot is truly free for this waiter.
+    if (_active >= limit ||
+        (prefetch && visibleWaiting) ||
+        _queue.isNotEmpty) {
       final _Waiter wait =
           _Waiter(prefetch, abandoned: abandoned, hedge: hedge);
+      onWaiter?.call(wait);
       _queue.add(wait);
       _pruneQueue(keep: wait);
+      _wakeNext();
       // The waker counts this slot in _active before completing
       // the waiter, so waking several at once cannot over-admit.
       await wait.completer.future;
@@ -553,31 +639,48 @@ class DiskImage extends ImageProvider<DiskImage> {
   /// blank ones already on screen, so posters trickled in
   /// one-by-one and never finished. Prefetch only when no
   /// visible load is waiting and spare capacity exists.
+  ///
+  /// Hedge (proxy) waiters yield to direct waiters only while
+  /// FRESH (<700ms queued): strict direct-first starved the
+  /// proxy rescue behind a direct queue that scrolling keeps
+  /// refilling — the direct host 403s/hangs, the working proxy
+  /// never got a slot, and the whole Latest grid stayed
+  /// placeholder for 24s+ despite full bandwidth (Part 1,
+  /// 94/96/97/98). An aged hedge is older than the directs
+  /// behind it, so plain FIFO across classes is the fair
+  /// order and bounds every proxy's wait by its queue age.
   static void _wakeNext() {
     _pruneQueue();
     while (_active < _maxActive) {
-      // Direct waiters before hedge waiters (FIFO within each):
-      // a queued card's own poster beats another card's backup.
-      int idx =
-          _queue.indexWhere((_Waiter w) => !w.prefetch && !w.hedge);
-      if (idx < 0) {
-        idx = _queue.indexWhere((_Waiter w) => !w.prefetch);
-        if (idx < 0) break;
-        // Hedge grace: the slot usually freed because the
-        // pair's direct download just finished; its decode
-        // completes the race a few ms later, making this
-        // waiter abandoned. Admitting it instantly downloaded
-        // the loser anyway (unit test: 32/40 proxies hit).
-        // Wait 40ms once, then prune/admit for real. A hanging
-        // direct's rescue is delayed by only that grace.
-        final _Waiter h = _queue[idx];
-        final DateTime now = DateTime.now();
-        if (h.graceUntil == null) {
-          h.graceUntil = now.add(const Duration(milliseconds: 40));
-          Timer(const Duration(milliseconds: 45), _wakeNext);
-          break;
+      final int oldest =
+          _queue.indexWhere((_Waiter w) => !w.prefetch);
+      if (oldest < 0) break;
+      int idx = oldest;
+      final _Waiter head = _queue[oldest];
+      if (head.hedge &&
+          DateTime.now().difference(head.enqueued) <
+              const Duration(milliseconds: 700)) {
+        final int direct =
+            _queue.indexWhere((_Waiter w) => !w.prefetch && !w.hedge);
+        if (direct >= 0) {
+          idx = direct;
+        } else {
+          // Hedge grace: the slot usually freed because the
+          // pair's direct download just finished; its decode
+          // completes the race a few ms later, making this
+          // waiter abandoned. Admitting it instantly downloaded
+          // the loser anyway (unit test: 32/40 proxies hit).
+          // Wait 40ms once, then prune/admit for real. A hanging
+          // direct's rescue is delayed by only that grace.
+          final DateTime now = DateTime.now();
+          if (head.graceUntil == null) {
+            head.graceUntil =
+                now.add(const Duration(milliseconds: 40));
+            Timer(const Duration(milliseconds: 45), _wakeNext);
+            break;
+          }
+          if (now.isBefore(head.graceUntil!)) break;
         }
-        if (now.isBefore(h.graceUntil!)) break;
       }
       final _Waiter w = _queue.removeAt(idx);
       _active++;
@@ -596,21 +699,38 @@ class DiskImage extends ImageProvider<DiskImage> {
   Future<Uint8List> _download(StreamController<ImageChunkEvent> chunks,
       {bool Function()? abandoned}) async {
     if (_isDead) throw StateError('dead image: $url');
-    // One overall deadline, not 7s per stage: the old chain could
-    // spend getUrl 7s + close 7s + body-idle 7s on the direct URL
-    // before even trying the proxy — ~21s of black card per
-    // candidate. Headers must land in 4s, the body may idle 3s
-    // between chunks, and the whole download caps at 9s.
-    final DateTime deadline = DateTime.now().add(const Duration(seconds: 7));
+    // Headers must land fast (getUrl/close 4s each, 7s to first
+    // byte) so a hanging host fails over to the proxy quickly.
+    // But a body that IS flowing must not be killed at a fixed
+    // 7s: under grid concurrency a 200KB+ poster on a
+    // 1.1-2.0MB/s line legitimately needs longer, and killing
+    // it near-complete wasted every byte and restarted from
+    // zero on retry — full bandwidth, no finished poster
+    // (Part 1, 98). Each chunk extends the deadline 4s, hard
+    // cap 20s; the 3s idle timeout still cuts a stalled body.
+    final DateTime started = DateTime.now();
+    DateTime deadline = started.add(const Duration(seconds: 7));
     Duration remaining(Duration cap) {
       final Duration left = deadline.difference(DateTime.now());
       if (left <= Duration.zero) throw TimeoutException('image: $url');
       return left < cap ? left : cap;
     }
 
-    final request = await _client
-        .getUrl(Uri.base.resolve(url))
-        .timeout(remaining(const Duration(seconds: 4)));
+    final Future<HttpClientRequest> requestFuture =
+        _client.getUrl(Uri.base.resolve(url));
+    final HttpClientRequest request;
+    try {
+      request =
+          await requestFuture.timeout(remaining(const Duration(seconds: 4)));
+    } catch (_) {
+      // A timed-out getUrl still completes later and holds a
+      // pooled connection nobody closes; enough of those
+      // exhaust maxConnectionsPerHost for that host and every
+      // later poster queues inside HttpClient holding a slot.
+      unawaited(requestFuture.then((HttpClientRequest r) => r.abort(),
+          onError: (Object _) {}));
+      rethrow;
+    }
     request.headers.set(HttpHeaders.acceptHeader, 'image/webp,image/*,*/*;q=0.8');
     // Browser UA + own-origin Referer by DEFAULT for every host:
     // the old app's <img> always sent a browser UA, and many
@@ -668,30 +788,42 @@ class DiskImage extends ImageProvider<DiskImage> {
     final data = BytesBuilder(copy: false);
     final total = response.contentLength < 0 ? null : response.contentLength;
     int emitted = 0;
-    await for (final part
-        in response.timeout(const Duration(seconds: 3))) {
-      if (abandoned != null && abandoned()) {
-        request.abort();
-        throw const _StaleLoad();
+    try {
+      await for (final part
+          in response.timeout(const Duration(seconds: 3))) {
+        if (abandoned != null && abandoned()) {
+          throw const _StaleLoad();
+        }
+        final DateTime now = DateTime.now();
+        if (now.isAfter(deadline)) {
+          throw TimeoutException('image: $url');
+        }
+        // Flowing body: extend (see deadline note above).
+        final DateTime extended = now.add(const Duration(seconds: 4));
+        final DateTime hardCap = started.add(const Duration(seconds: 20));
+        deadline = extended.isBefore(hardCap) ? extended : hardCap;
+        data.add(part);
+        // A poster is never 16MB; an endless/wrong body must not
+        // hold a download slot (or memory) hostage.
+        if (data.length > (16 << 20)) {
+          throw StateError('image too large: $url');
+        }
+        // Per-chunk events rebuilt every loading placeholder on
+        // every network chunk (hundreds of rebuilds/sec while
+        // scrolling); 64KB steps keep progress smooth, rebuilds ~0.
+        if (data.length - emitted >= 65536 && !chunks.isClosed) {
+          emitted = data.length;
+          chunks.add(ImageChunkEvent(
+              cumulativeBytesLoaded: data.length,
+              expectedTotalBytes: total));
+        }
       }
-      if (DateTime.now().isAfter(deadline)) {
-        throw TimeoutException('image: $url');
-      }
-      data.add(part);
-      // A poster is never 16MB; an endless/wrong body must not
-      // hold a download slot (or memory) hostage.
-      if (data.length > (16 << 20)) {
-        throw StateError('image too large: $url');
-      }
-      // Per-chunk events rebuilt every loading placeholder on
-      // every network chunk (hundreds of rebuilds/sec while
-      // scrolling); 64KB steps keep progress smooth, rebuilds ~0.
-      if (data.length - emitted >= 65536 && !chunks.isClosed) {
-        emitted = data.length;
-        chunks.add(ImageChunkEvent(
-            cumulativeBytesLoaded: data.length,
-            expectedTotalBytes: total));
-      }
+    } catch (_) {
+      // Free the pooled connection at once on idle-timeout /
+      // deadline / abandoned / too-large instead of leaving
+      // the response stream to time out on its own.
+      request.abort();
+      rethrow;
     }
     if (data.isEmpty) throw StateError('empty image: $url');
     _deadUntil.remove(_flightKey);
@@ -811,13 +943,18 @@ class RacingDiskImage extends ImageProvider<RacingDiskImage> {
     Object? firstError;
     Timer? hedgeTimer;
 
-    void launch(DiskImage c) {
+    void launch(DiskImage c, {bool rescue = false}) {
       final bool isFirst = launched == 0;
       launched++;
       unawaited(() async {
         try {
           final Uint8List bytes = await c._bytes(chunks,
-              hedge: !isFirst,
+              // Speculative proxy (direct still running) is a
+              // hedge; a proxy launched because the direct
+              // FAILED is the card's only rescue and queues as
+              // a direct — as a hedge it starved behind every
+              // queued direct during a scroll (Part 1, 98).
+              hedge: !isFirst && !rescue,
               abandoned: () => done.isCompleted, onStart: () {
             // Hedge clock starts when the direct download really
             // starts, not while it is still queued: before, every
@@ -849,10 +986,15 @@ class RacingDiskImage extends ImageProvider<RacingDiskImage> {
           if (done.isCompleted) return;
           if (launched < pair.length) {
             // Direct failed fast (403/timeout): start the proxy
-            // now, not after the hedge delay.
+            // now, not after the hedge delay, as a rescue.
             hedgeTimer?.cancel();
-            launch(pair[launched]);
-          } else if (failed >= pair.length) {
+            launch(pair[launched], rescue: true);
+          } else if (failed < pair.length) {
+            // Direct failed after the speculative proxy was
+            // already queued as a hedge: promote that waiter
+            // to direct class (it is the only rescue left).
+            pair.last._promoteQueued();
+          } else {
             hedgeTimer?.cancel();
             done.completeError(firstError!);
           }

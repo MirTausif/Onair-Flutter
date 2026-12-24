@@ -10,6 +10,7 @@ import 'dart:convert';
 import 'epg.dart';
 import 'playlists.dart';
 import 'channel.dart' show ChannelLogo;
+import 'net_image.dart' show DiskImage;
 import 'theme.dart';
 import 'scanner.dart';
 import 'adult.dart' show AdultGate, askAdultPin;
@@ -115,9 +116,10 @@ const _icons = {
   'Adult': Icons.no_adult_content,
 };
 
-final _adultChannel = RegExp(
-    r'xxx|mycam|\bmilf|porn|\badult|18\s*\+|\+\s*18|hentai|erotic|\bsex|\bjav|playboy|brazzers|redlight|dorcel',
-    caseSensitive: false);
+// ONE pattern, owned by data.dart (parse/Recent/Live): a second
+// wider copy here hid Dorcel TV from Live only, so Home said
+// 16,515 and Live 16,514 for the same library.
+final _adultChannel = adultChannelPattern;
 
 // Cached per Channel object: the adult regex + string build ran
 // over the whole playlist (16k) on every Live rebuild — every
@@ -170,7 +172,10 @@ Library? _adultLib;
 List<Channel> _adultLive = const [];
 
 List<Channel> _adultChannels(Library lib) {
-  if (!AdultGate.enabled.value) return const [];
+  // Open, not merely enabled: with 18+ ON but the PIN still locked
+  // this decoded the 107 and the Categories tile showed the count
+  // before any PIN. Locked, nothing adult is decoded or counted.
+  if (!AdultGate.open) return const [];
   if (identical(_adultLib, lib)) return _adultLive;
   _adultLib = lib;
   try {
@@ -500,6 +505,9 @@ class _LiveScreenState extends State<LiveScreen> {
                       child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
+                            // Search gets the full row: sharing it with
+                            // List/Filter/refresh squeezed the field to
+                            // ~110dp and the hint showed as "Sea…".
                             Row(children: [
                               Expanded(
                                 child: TextField(
@@ -526,7 +534,14 @@ class _LiveScreenState extends State<LiveScreen> {
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 8),
+                              const IconButton(
+                                tooltip: 'Refresh',
+                                icon: Icon(Icons.refresh),
+                                onPressed: loadLibrary,
+                              ),
+                            ]),
+                            const SizedBox(height: 8),
+                            Row(children: [
                               OutlinedButton(
                                 onPressed: () {
                                   gridLayout.value = !grid;
@@ -539,23 +554,21 @@ class _LiveScreenState extends State<LiveScreen> {
                                 onPressed: () => _filter(lib),
                                 child: Text('Filter${(country==null?0:1)+(language==null?0:1)==0?'':' · ${(country==null?0:1)+(language==null?0:1)}'}'),
                               ),
-                              const IconButton(
-                                tooltip: 'Refresh',
-                                icon: Icon(Icons.refresh),
-                                onPressed: loadLibrary,
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: OutlinedButton(
+                                  onPressed: _playlists,
+                                  child: const Row(children: [
+                                    Expanded(
+                                        child: Text('Onair Playlist',
+                                            maxLines: 1,
+                                            overflow:
+                                                TextOverflow.ellipsis)),
+                                    Icon(Icons.expand_more, size: 18),
+                                  ]),
+                                ),
                               ),
                             ]),
-                            const SizedBox(height: 8),
-                            SizedBox(
-                              width: double.infinity,
-                              child: OutlinedButton(
-                                onPressed: _playlists,
-                                child: const Row(children: [
-                                  Expanded(child: Text('Onair Playlist')),
-                                  Icon(Icons.expand_more, size: 18),
-                                ]),
-                              ),
-                            ),
                             const SizedBox(height: 8),
                             Wrap(spacing: 8, children: [
                               ChoiceChip(
@@ -589,7 +602,7 @@ class _LiveScreenState extends State<LiveScreen> {
                                   // Visible categories only: adult-only ones are
                                   // hidden from the grid while the gate is OFF,
                                   // so the raw map length overstated the count.
-                                  ? '${lib.categories.values.where((v) => ok18 || v.any((c) => !_isAdultChannel(c))).length + (AdultGate.enabled.value && _adultChannels(lib).isNotEmpty ? 1 : 0)} categories'
+                                  ? '${lib.categories.values.where((v) => ok18 || v.any((c) => !_isAdultChannel(c))).length + (AdultGate.enabled.value ? 1 : 0)} categories'
                                   : onairTv
                                           ? 'OnairTV · $_onairTvCount channels'
                                           : '${country == null ? '' : '${countryName(country!)} · '}${fmtCount(list.length)} channels'),
@@ -599,7 +612,7 @@ class _LiveScreenState extends State<LiveScreen> {
                   ),
                   SliverPadding(
                     padding:
-                        EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 96),
+                        EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 22),
                     sliver: onairTv
                         ? _onairTv(lib)
                         : showCategories
@@ -1361,6 +1374,77 @@ class _LiveScreenState extends State<LiveScreen> {
   List<(String, int)>? _catEntries;
   (Library, bool, bool)? _catEntriesKey;
 
+  /// Category tile content that fills the glass: icon disc, name,
+  /// count pill, chevron. Bare icon+2 lines centred in a tall tile
+  /// read as empty black cards.
+  Widget _catTile(
+      BuildContext context, IconData icon, String name, String sub) {
+    final c = Theme.of(context).colorScheme;
+    // Column, not row: a row squeezed long names (Entertainment /
+    // Uncategorized) into ellipsis beside the icon disc.
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        Container(
+          width: 38,
+          height: 38,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                c.primary.withValues(alpha: .45),
+                c.primary.withValues(alpha: .16),
+              ],
+            ),
+            border: Border.all(color: c.primary.withValues(alpha: .35)),
+          ),
+          child: Icon(icon, size: 21),
+        ),
+        const Spacer(),
+        Icon(Icons.chevron_right, size: 20, color: c.onSurfaceVariant),
+      ]),
+      const Spacer(),
+      Text(name,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style:
+              const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+      const SizedBox(height: 4),
+      Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        decoration: BoxDecoration(
+          color: c.onSurface.withValues(alpha: .08),
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Text(sub,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 12)),
+      ),
+    ]);
+  }
+
+  // Logo prefetch window: cards only fetched their logo when built,
+  // so scrolling showed letter tiles that popped into logos late.
+  // Warm the next window ahead of the scroll position (DiskImage
+  // caps at 32 and dedupes in-flight/dead urls itself).
+  List<Channel>? _prefetchList;
+  int _prefetchUpTo = 0;
+  void _prefetchLogos(List<Channel> list, int from) {
+    if (dataSaver.value) return;
+    if (!identical(_prefetchList, list)) {
+      _prefetchList = list;
+      _prefetchUpTo = 0;
+    }
+    if (from < _prefetchUpTo) return;
+    _prefetchUpTo = from + 32;
+    DiskImage.prefetch([
+      for (var i = from; i < list.length && i < from + 32; i++)
+        if (list[i].logo.startsWith('http')) list[i].logo,
+    ]);
+  }
+
   /// Sliver for the Live CustomScrollView (header scrolls too).
   Widget _categories(Library lib) {
     // Visible count only: the tile showed the full count including
@@ -1373,9 +1457,10 @@ class _LiveScreenState extends State<LiveScreen> {
       final sorted = lib.categories.entries.toList()
         ..sort((a,b){ final ia=order.indexOf(a.key), ib=order.indexOf(b.key);
           return (ia<0?99:ia).compareTo(ib<0?99:ib); });
-      final adult = AdultGate.enabled.value
-          ? _adultChannels(lib)
-          : const <Channel>[];
+      // Locked (18+ ON, PIN not entered): tile stays as the PIN
+      // door (like JAVair) but with count -1 = "Locked" — the 107
+      // is neither decoded nor shown before the PIN.
+      final adult = ok18 ? _adultChannels(lib) : const <Channel>[];
       _catEntries = <(String, int)>[
         for (final e in sorted)
           if (ok18 || e.value.any((c) => !_isAdultChannel(c)))
@@ -1385,7 +1470,10 @@ class _LiveScreenState extends State<LiveScreen> {
                   ? e.value.length
                   : e.value.where((c) => !_isAdultChannel(c)).length
             ),
-        if (adult.isNotEmpty) ('Adult', adult.length),
+        if (adult.isNotEmpty)
+          ('Adult', adult.length)
+        else if (AdultGate.enabled.value)
+          ('Adult', -1),
       ];
     }
     final entries = _catEntries!;
@@ -1393,7 +1481,7 @@ class _LiveScreenState extends State<LiveScreen> {
         addAutomaticKeepAlives: false,
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: gridCols(context, target: 175),
-          childAspectRatio: 1.35 / fontGrow(context),
+          childAspectRatio: 1.45 / fontGrow(context),
           mainAxisSpacing: 10,
           crossAxisSpacing: 10,
         ),
@@ -1402,13 +1490,8 @@ class _LiveScreenState extends State<LiveScreen> {
           if (i == 0) {
             return _Card(
               onTap: () => setState(() { onairTv = true; showCategories = false; }),
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.center, children: [
-                  const Icon(Icons.sensors),
-                  const SizedBox(height: 6),
-                  const Text('OnairTV', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-                  Text('$_onairTvCount channels'),
-                ]));
+              child: _catTile(context, Icons.sensors, 'OnairTV',
+                  '$_onairTvCount channels'));
           }
           final (key, count) = entries[i - 1];
           return
@@ -1428,21 +1511,15 @@ class _LiveScreenState extends State<LiveScreen> {
                   showCategories = false;
                 });
               },
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(_icons[key] ?? Icons.more_horiz),
-                  const SizedBox(height: 6),
-                  Text(catName(key),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          fontSize: 17, fontWeight: FontWeight.w700)),
-                  Text('${fmtCount(count)} channels',
-                      maxLines: 1, overflow: TextOverflow.ellipsis),
-                ],
-              ),
+              child: _catTile(
+                  context,
+                  count < 0
+                      ? Icons.lock_outline
+                      : _icons[key] ?? Icons.more_horiz,
+                  catName(key),
+                  count < 0
+                      ? 'Locked · tap for PIN'
+                      : '${fmtCount(count)} channels'),
             );
         },
       );
@@ -1450,6 +1527,7 @@ class _LiveScreenState extends State<LiveScreen> {
 
   /// Sliver for the Live CustomScrollView (header scrolls too).
   Widget _list(List<Channel> list) {
+    _prefetchLogos(list, 0);
     if (list.isEmpty) {
       return SliverFillRemaining(
         hasScrollBody: false,
@@ -1468,6 +1546,7 @@ class _LiveScreenState extends State<LiveScreen> {
       ),
       itemCount: list.length,
       itemBuilder: (_, i) {
+        if (i % 16 == 0) _prefetchLogos(list, i + 16);
         final ch = list[i];
         final fav = favorites.value.contains(ch.url);
         // Once per card: nowTitle/nextTitle scan the programme list

@@ -1,9 +1,10 @@
 import 'i18n.dart';
 import 'dart:async';
 import 'dart:ui';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'adult.dart' show AdultGate, adultSettingsBuilder;
+import 'adult.dart' show AdultGate, adultSettingsBuilder, showAdultPinDialog;
 import 'bridge.dart';
 import 'cast.dart';
 import 'community.dart';
@@ -250,14 +251,34 @@ class Shell extends StatefulWidget {
 /// from Home). 5 visible, then scroll: 0 Home, 1 Live TV, 2 Show,
 /// 3 Sports, 4 Gaming Arena, then 5 Settings, 6 Community,
 /// 7 Cast, 8 Adult, 9 Manga.
+
+/// Floating nav footprint above the system bottom inset:
+/// 62 bar + 12 bottom margin (see _NavBar). extendBody lets
+/// pages scroll under the bar, so the shell adds this to the
+/// body's bottom MediaQuery padding: every page that pads by
+/// MediaQuery.padding.bottom (Show pad.bottom + 16) can then
+/// scroll its last row fully clear of the bar. Before this,
+/// Show's last section (Platforms logos) sat under the nav
+/// with no way to scroll it out (problems 3/37/87).
+const _navClearance = 74.0;
+
 class _ShellState extends State<Shell> {
   int tab = 0;
   final visited = <int>{0};
   bool _userMoved = false;
+  // Tab back stack (problem 66): Back at the shell root returns to
+  // the exact previous tab (its IndexedStack state — Adult/JAV hub
+  // scroll, Show query — untouched), not always Home. Home was the
+  // old hardcoded target, so Adult list -> Back -> Home lost the
+  // user's place and forced an adult search from Show instead.
+  final List<int> _tabHistory = <int>[];
 
   @override
   void initState() {
     super.initState();
+    // Tab-root back arrows (Adult hub as the Adult tab) share the
+    // system-Back step instead of a dead maybePop (problem 66).
+    shellBackRequest = _backStep;
     // JAV hub gear exits to main Settings (old jvsetGo); adult.dart
     // cannot import settings.dart (circular), so inject the builder.
     // Closure reads current widget.* at tap time, always live props.
@@ -292,7 +313,7 @@ class _ShellState extends State<Shell> {
         tab = target;
         visited.add(target);
       });
-    }).catchError((Object e) { debugPrint('Tab pref: $e'); return null; });
+    }).catchError((Object e) { if (kDebugMode) debugPrint('Tab pref: $e'); return null; });
     // FPS meter pref must apply at startup, not only after Settings
     // has been opened once.
     // A toggle flipped in Settings before this read lands wins
@@ -307,20 +328,52 @@ class _ShellState extends State<Shell> {
         if (fpsMeterOn.value == fpsBefore) fpsMeterOn.value = v == '1';
       });
     })
-        .catchError((Object e) { debugPrint('FPS pref: $e'); });
+        .catchError((Object e) { if (kDebugMode) debugPrint('FPS pref: $e'); });
   }
 
-  void _go(int i) {
+  void _go(int i, {bool record = true}) {
     if (i < 0 || i > 9) return; // stale index from a removed tab
     _userMoved = true;
     // Tapping the current tab rebuilt the whole shell (IndexedStack
     // + nav) and rewrote the pref for no change.
     if (i == tab) return;
+    if (record && (_tabHistory.isEmpty || _tabHistory.last != tab)) {
+      _tabHistory.add(tab);
+      if (_tabHistory.length > 20) _tabHistory.removeAt(0);
+    }
     setPref('shellTab', '2:$i');
     setState(() {
       tab = i;
       visited.add(i);
     });
+  }
+
+  /// One Back step at the shell root: an open in-tab layer (Show
+  /// search) consumes it first; else the previous tab; else Home.
+  /// False = nothing left, the press may leave the app. Pushed
+  /// routes (detail/list/hub pages) never reach here — the
+  /// Navigator pops those first, back to their exact parent.
+  bool _backStep() {
+    final bool Function()? layer = layerBackHandler;
+    if (layer != null && layer()) return true;
+    while (_tabHistory.isNotEmpty) {
+      final int prev = _tabHistory.removeLast();
+      if (prev != tab) {
+        _go(prev, record: false);
+        return true;
+      }
+    }
+    if (tab != 0) {
+      _go(0, record: false);
+      return true;
+    }
+    return false;
+  }
+
+  @override
+  void dispose() {
+    if (shellBackRequest == _backStep) shellBackRequest = null;
+    super.dispose();
   }
 
   // Built once: recreating every page on each shell rebuild was a rebuild
@@ -333,16 +386,26 @@ class _ShellState extends State<Shell> {
     4: const GamingScreen(),
     6: const CommunityScreen(),
     7: const CastScreen(),
-    8: _GatedPage(
-        title: 'Adult', icon: adultIcon(), page: widget.adultPage),
-    9: _GatedPage(
-        title: 'Manga', icon: mangaIcon(), page: widget.mangaPage),
   };
 
   // Settings was the only page rebuilt as a NEW widget on every
   // shell build (every tab tap rebuilt the whole Settings tree,
   // incl. its section closures, even while hidden). Cache the
   // instance like _fixedPages; recreate only when its props change.
+  // Gated pages cached per active flag: a fresh widget every build
+  // re-ran the Adult/Manga builder on every tab tap.
+  final _gatedCache = <(int, bool), Widget>{};
+  Widget _gated(int i, String title, WidgetBuilder? page) {
+    final bool active = tab == i;
+    return _gatedCache.putIfAbsent(
+        (i, active),
+        () => _GatedPage(
+            title: title,
+            icon: i == 8 ? adultIcon() : mangaIcon(),
+            page: page,
+            active: active));
+  }
+
   Widget? _settingsPage;
   (ThemeMode, String, String, Object, Object, Object)? _settingsKey;
 
@@ -375,23 +438,40 @@ class _ShellState extends State<Shell> {
     final pages = <Widget>[
       for (var i = 0; i < 5; i++) _fixedPages[i]!,
       _settings(),
-      for (var i = 6; i <= 9; i++) _fixedPages[i]!,
+      for (var i = 6; i <= 7; i++) _fixedPages[i]!,
+      // Gated pages are rebuilt with the active flag (state is kept):
+      // opening Adult/Manga while PIN-locked asks for the PIN at once
+      // instead of costing an extra 'Enter PIN' tap (problem 50).
+      _gated(8, 'Adult', widget.adultPage),
+      _gated(9, 'Manga', widget.mangaPage),
     ];
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
           .copyWith(statusBarColor: Colors.transparent),
-      // Back button goes to Home first, then leaves the app.
-      child: PopScope(
-        canPop: tab == 0,
-        onPopInvokedWithResult: (didPop, result) {
-          if (!didPop) _go(0);
-        },
+      // Back: open in-tab layer, then previous tab, then Home,
+      // then leave the app (problem 66). canPop only when none of
+      // those can consume the press.
+      child: ValueListenableBuilder<bool>(
+        valueListenable: layerBackArmed,
+        builder: (BuildContext context, bool armed, Widget? child) =>
+            PopScope(
+          canPop: tab == 0 && _tabHistory.isEmpty && !armed,
+          onPopInvokedWithResult: (didPop, result) {
+            if (!didPop) _backStep();
+          },
+          child: child!,
+        ),
         child: Scaffold(
           extendBody: true,
           // Transparent: the root navy gradient (main.dart) is
           // the background for every tab, same as every page.
           backgroundColor: Colors.transparent,
-          body: Stack(children: [
+          body: MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+                padding: MediaQuery.paddingOf(context).copyWith(
+                    bottom:
+                        MediaQuery.paddingOf(context).bottom + _navClearance)),
+            child: Stack(children: [
               // Content is cut at the status bar, the background is not.
               ClipRect(
                 clipper: _BelowStatus(MediaQuery.paddingOf(context).top),
@@ -411,6 +491,7 @@ class _ShellState extends State<Shell> {
                 ]),
               ),
             ]),
+          ),
           bottomNavigationBar: _NavBar(index: tab, onTap: _go),
         ),
       ),
@@ -458,16 +539,45 @@ final _paths = [
 /// the PIN when one is set: opening the tab directly used to bypass
 /// the PIN asked for elsewhere.
 class _GatedPage extends StatefulWidget {
-  const _GatedPage({required this.title, required this.icon, this.page});
+  const _GatedPage(
+      {required this.title, required this.icon, this.page, this.active = false});
   final String title;
   final Path icon;
   final WidgetBuilder? page;
+  final bool active;
   @override
   State<_GatedPage> createState() => _GatedPageState();
 }
 
 class _GatedPageState extends State<_GatedPage> {
   bool _askingPin = false;
+  bool _autoAsked = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.active) _scheduleAutoAsk();
+  }
+
+  @override
+  void didUpdateWidget(_GatedPage old) {
+    super.didUpdateWidget(old);
+    if (widget.active && !old.active) {
+      _autoAsked = false;
+      _scheduleAutoAsk();
+    }
+  }
+
+  // Ask once per arrival on the tab; cancelling leaves the card's
+  // Enter PIN button, it must not reopen by itself.
+  void _scheduleAutoAsk() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !widget.active || _autoAsked) return;
+      if (!AdultGate.enabled.value || !_needsPin) return;
+      _autoAsked = true;
+      _askPin();
+    });
+  }
   // Manga is PIN-gated too (mangaAdultAllowed == AdultGate.open):
   // without this the Manga tab showed a dead '18+ is OFF' page with
   // no PIN entry anywhere on it.
@@ -484,52 +594,8 @@ class _GatedPageState extends State<_GatedPage> {
   }
 
   Future<void> _askPinOnce() async {
-    final input = TextEditingController();
-    var wrong = false;
-    final ok = await showDialog<bool>(
-      context: context,
-      // Wrong PIN used to close the dialog silently, forcing a
-      // reopen for every typo. Stay open and say so.
-      builder: (d) => StatefulBuilder(
-        builder: (d, setLocal) {
-          void submit() {
-            if (AdultGate.checkPin(input.text.trim())) {
-              Navigator.pop(d, true);
-            } else {
-              setLocal(() => wrong = true);
-            }
-          }
-
-          return GlassSheet(
-              child: AlertDialog(
-            title: const Text('Adult PIN'),
-            content: TextField(
-              controller: input,
-              autofocus: true,
-              obscureText: true,
-              keyboardType: TextInputType.number,
-              maxLength: 8,
-              onSubmitted: (_) => submit(),
-              style: TextStyle(color: Theme.of(d).colorScheme.onSurface),
-              decoration: InputDecoration(
-                  labelText: 'PIN',
-                  errorText: wrong ? 'Wrong PIN' : null),
-            ),
-            actions: [
-              TextButton(
-                  onPressed: () => Navigator.pop(d, false),
-                  child: const Text('Cancel')),
-              FilledButton(onPressed: submit, child: const Text('Unlock')),
-            ],
-              ));
-        },
-      ),
-    );
-    // Dialog exit animation still rebuilds the TextField after
-    // the future completes; disposing now crashed it (adult.dart
-    // _askPin pattern).
-    Future<void>.delayed(const Duration(milliseconds: 400), input.dispose);
-    if (ok == true && mounted) setState(() {});
+    final ok = await showAdultPinDialog(context, 'Adult PIN');
+    if (ok && mounted) setState(() {});
   }
 
   @override
@@ -596,11 +662,24 @@ class _GatedPageState extends State<_GatedPage> {
             ),
           ),
         ];
-        return ListView.builder(
-          physics: const BouncingScrollPhysics(),
-          padding: EdgeInsets.fromLTRB(14, p.top + 16, 14, p.bottom + 96),
-          itemCount: items.length,
-          itemBuilder: (_, i) => items[i],
+        // Centred, not stuck to the top with the rest empty (88);
+        // still scrolls on short screens / large fonts.
+        return LayoutBuilder(
+          builder: (context, box) => SingleChildScrollView(
+            physics: const BouncingScrollPhysics(),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: box.maxHeight),
+              child: Padding(
+                padding:
+                    EdgeInsets.fromLTRB(14, p.top + 16, 14, p.bottom + 22),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: items,
+                ),
+              ),
+            ),
+          ),
         );
       },
     );
@@ -717,7 +796,7 @@ class _NavBarState extends State<_NavBar> {
         // Clamping, not bouncing: overscroll at the first/last
         // tab opened a visible gap between the selected capsule
         // and the bar edge (Manga screenshot, Ruposh 2026-12-23).
-        physics: const ClampingScrollPhysics(),
+        physics: _NavSnapPhysics(w, parent: const ClampingScrollPhysics()),
         itemCount: _labels.length,
         itemExtent: w,
         // All 10 buttons built once: the default 250px cacheExtent
@@ -743,9 +822,12 @@ class _NavBarState extends State<_NavBar> {
               borderRadius: r,
               color: style == 'liquid'
                   ? c.surface.withValues(alpha: .94)
-                  : (const ['glass', 'spat'].contains(style)
-                      ? c.surface.withValues(alpha: .92)
-                      : null),
+                  // Every style gets a near-opaque base: other
+                  // styles had null here and poster art showed
+                  // straight through the bar, labels unreadable
+                  // (problem 37). A solid styleBox paints over
+                  // this, so solid styles look unchanged.
+                  : c.surface.withValues(alpha: .92),
             ),
             // Clip to the bar radius: without it the press light
             // and first/last item painted square corners past
@@ -819,6 +901,12 @@ class _NavBarState extends State<_NavBar> {
                 child: Container(
                   height: 62,
                   decoration: BoxDecoration(
+                    // Surface tint under the gloss: white .11/.05
+                    // alone over bright posters was unreadable
+                    // (problem 37). Blur sigma stays 12 (perf);
+                    // opacity does the readability work, glass
+                    // look kept.
+                    color: c.surface.withValues(alpha: dark ? .74 : .80),
                     gradient: LinearGradient(
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
@@ -848,6 +936,41 @@ class _NavBarState extends State<_NavBar> {
         ),
       ),
     );
+  }
+}
+
+/// Sideways nav scroll settles on a whole tab: a free fling
+/// used to rest mid-item with edge labels half-cut by the bar
+/// radius (problem 49). Clamping parent keeps the no-overscroll
+/// edge behaviour; snap only picks the resting offset, which
+/// is always a multiple of itemW (max extent = 5 x itemW), so
+/// exactly 5 full labels show and the capsule stays centred
+/// in its item.
+class _NavSnapPhysics extends ScrollPhysics {
+  const _NavSnapPhysics(this.itemW, {super.parent});
+  final double itemW;
+
+  @override
+  _NavSnapPhysics applyTo(ScrollPhysics? ancestor) =>
+      _NavSnapPhysics(itemW, parent: buildParent(ancestor));
+
+  @override
+  Simulation? createBallisticSimulation(
+      ScrollMetrics position, double velocity) {
+    if (itemW <= 0) return super.createBallisticSimulation(position, velocity);
+    var page = position.pixels / itemW;
+    if (velocity > 120) {
+      page = page.ceilToDouble();
+    } else if (velocity < -120) {
+      page = page.floorToDouble();
+    } else {
+      page = page.roundToDouble();
+    }
+    final target =
+        (page * itemW).clamp(position.minScrollExtent, position.maxScrollExtent);
+    if ((target - position.pixels).abs() < 0.5) return null;
+    return ScrollSpringSimulation(spring, position.pixels, target, velocity,
+        tolerance: toleranceFor(position));
   }
 }
 
@@ -908,8 +1031,8 @@ class _Capsule extends StatelessWidget {
             end: Alignment.bottomCenter,
             colors: dark
                 ? [
-                    Colors.white.withValues(alpha: .16),
-                    Colors.white.withValues(alpha: .10),
+                    Colors.white.withValues(alpha: .24),
+                    Colors.white.withValues(alpha: .15),
                   ]
                 : [
                     Colors.white.withValues(alpha: .85),
@@ -994,9 +1117,12 @@ class _NavButtonState extends State<_NavButton> {
               children: [
                 NavIcon(widget.path, color: color, filled: widget.filled),
                 const SizedBox(height: 2),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 2),
-                  child: FittedBox(
+                // No horizontal padding: it stole 4dp from the
+                // label, so 'Gaming Arena'/'Community' scaled
+                // down harder / read as cut at the bar edge
+                // (problems 49/87). FittedBox still guarantees
+                // the full label, never ellipsis.
+                FittedBox(
                     fit: BoxFit.scaleDown,
                     child: Text(widget.label,
                         maxLines: 1,
@@ -1009,8 +1135,8 @@ class _NavButtonState extends State<_NavButton> {
                                 MediaQuery.sizeOf(context).width < 340
                                     ? 10
                                     : 11,
+                            letterSpacing: -0.2,
                             color: color)),
-                  ),
                 ),
               ],
             ),

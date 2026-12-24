@@ -17,7 +17,7 @@ import 'dart:ui' as ui;
 
 import 'dart:typed_data' show ByteData, BytesBuilder, Uint8List;
 
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -26,12 +26,13 @@ import 'adult_fetch.dart';
 import 'show_fetch.dart'
     show isLandingEmbedUrl, probeStreamUrl, showNorm, tmdbViaWorker;
 import 'jav_hub_assets.dart';
-import 'i18n.dart' show tr;
+import 'i18n.dart' show language, tr;
 import 'bridge.dart';
 import 'mini_player.dart';
 import 'theme.dart'
     show
         Glass,
+        GlassSheet,
         MarqueeRow,
         OnairBackground,
         OnairGlass,
@@ -65,8 +66,7 @@ void _openAdultSettings(BuildContext context) {
   }
   pushOnce(
       context,
-      MaterialPageRoute<void>(
-          builder: (BuildContext context) => Scaffold(
+      opaqueRoute<void>((BuildContext context) => Scaffold(
                 // SettingsScreen is a tab page (no Scaffold/AppBar
                 // of its own); the pushed route supplies both, so
                 // Back is visible and returns to the JAV hub.
@@ -74,6 +74,13 @@ void _openAdultSettings(BuildContext context) {
                 body: Builder(builder: builder),
               )));
 }
+
+/// UI-language pick for JAV AI / hub strings (92/93): tr() entries
+/// for the AI taglines mixed English into the Bangla UI, and the
+/// AI screen was hardcoded Bangla in every UI language. English
+/// UI = English only, Bangla UI = Bangla, Japanese UI = Japanese.
+String _uiText(String en, String bn, String ja) =>
+    language.value == 'bn' ? bn : language.value == 'ja' ? ja : en;
 
 // ------------------------------------------------------------------ gate
 
@@ -235,7 +242,7 @@ class AdultGate {
       } else if (storedPin.startsWith('v1:')) {
         // Corrupt hash: keeping it would lock the user out forever
         // (no PIN could ever match), so drop it like no PIN.
-        debugPrint('AdultGate: corrupt PIN hash dropped');
+        if (kDebugMode) debugPrint('AdultGate: corrupt PIN hash dropped');
         _pinHash = '';
         await setPref('adultPin', '');
       } else {
@@ -249,7 +256,7 @@ class AdultGate {
       sitesOff.value = <String>{};
       await setPref('adultSitesOff', '');
     } catch (e) {
-      debugPrint('AdultGate load failed: $e');
+      if (kDebugMode) debugPrint('AdultGate load failed: $e');
     }
   }
 
@@ -272,9 +279,29 @@ class AdultGate {
     await setPref('adultPin', _pinHash);
   }
 
+  // Brute-force throttle: completed wrong entries (Unlock tap or a
+  // full 8-digit pad) count; the auto-check prefixes of a longer
+  // correct PIN never do. 5 completed failures lock PIN entry for
+  // 30 s. In-memory only — an app restart resets it, so this slows
+  // casual guessing on an unlocked phone, it is not a vault.
+  static int _pinFails = 0;
+  static int _pinLockedUntilMs = 0;
+  static bool get pinLocked =>
+      DateTime.now().millisecondsSinceEpoch < _pinLockedUntilMs;
+
+  static void notePinFailure() {
+    if (++_pinFails >= 5) {
+      _pinFails = 0;
+      _pinLockedUntilMs =
+          DateTime.now().millisecondsSinceEpoch + 30 * 1000;
+    }
+  }
+
   static bool checkPin(String pin) {
     if (_pinHash.isEmpty) return true; // no PIN: nothing to unlock
+    if (pinLocked) return false;
     if (_pinMatches(pin, _pinHash)) {
+      _pinFails = 0;
       unlocked = true;
       _bumpUnlock();
       return true;
@@ -289,36 +316,204 @@ class AdultGate {
   }
 }
 
-Future<bool> _askPin(BuildContext context, String title) async {
+/// PIN entry is an in-app numeric pad, never a TextField: the system
+/// keyboard covered the Adult page after unlock, showed comma/dot/dash
+/// keys, and briefly showed the last digit in plain text (problems
+/// 15/50/88). Dots only, Unlock stays disabled below the 4-digit
+/// minimum, and a correct PIN unlocks as soon as it is complete, so
+/// there is no extra Unlock tap. A wrong PIN stays in the dialog.
+Future<bool> showAdultPinDialog(BuildContext context, String title) async {
   if (!AdultGate.hasPin || AdultGate.unlocked) return true;
-  final TextEditingController c = TextEditingController();
+  // Drop any system keyboard left over from the page behind.
+  FocusManager.instance.primaryFocus?.unfocus();
+  var pin = '';
+  var wrong = false;
+  var popped = false;
   final bool? ok = await showDialog<bool>(
     context: context,
-    builder: (BuildContext ctx) => AlertDialog(
-      title: Text(title),
-      content: TextField(
-        controller: c,
-        obscureText: true,
-        keyboardType: TextInputType.number,
-        maxLength: 8,
-        decoration: const InputDecoration(labelText: 'PIN'),
-      ),
-      actions: <Widget>[
-        TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel')),
-        FilledButton(
-            onPressed: () =>
-                Navigator.pop(ctx, AdultGate.checkPin(c.text.trim())),
-            child: const Text('Unlock')),
-      ],
+    builder: (BuildContext ctx) => StatefulBuilder(
+      builder: (BuildContext ctx, StateSetter setLocal) {
+        // One pop only: auto-unlock plus a habitual Unlock/Cancel tap
+        // during the exit animation popped the route underneath.
+        void close(bool value) {
+          if (popped) return;
+          popped = true;
+          Navigator.pop(ctx, value);
+        }
+
+        void digit(String d) {
+          if (popped || pin.length >= 8) return;
+          if (AdultGate.pinLocked) {
+            setLocal(() {
+              wrong = true;
+              pin = '';
+            });
+            return;
+          }
+          setLocal(() {
+            pin += d;
+            wrong = false;
+          });
+          if (pin.length >= 4 && AdultGate.checkPin(pin)) {
+            close(true);
+          } else if (pin.length >= 8) {
+            // 8 is the maximum: a full pad that did not match is
+            // wrong now, no extra Unlock tap to learn it.
+            AdultGate.notePinFailure();
+            setLocal(() {
+              wrong = true;
+              pin = '';
+            });
+          }
+        }
+
+        void submit() {
+          if (popped || pin.length < 4) return;
+          if (AdultGate.checkPin(pin)) {
+            close(true);
+          } else {
+            if (!AdultGate.pinLocked) AdultGate.notePinFailure();
+            setLocal(() {
+              wrong = true;
+              pin = '';
+            });
+          }
+        }
+
+        Widget key(String label, VoidCallback? onTap,
+            {VoidCallback? onLongPress}) {
+          return SizedBox(
+            height: 52,
+            child: FilledButton.tonal(
+              onPressed: onTap,
+              onLongPress: onLongPress,
+              style: FilledButton.styleFrom(
+                padding: EdgeInsets.zero,
+                textStyle:
+                    const TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+              ),
+              child: Text(label),
+            ),
+          );
+        }
+
+        final int slots = pin.length < 4 ? 4 : pin.length;
+        return GlassSheet(
+          child: AlertDialog(
+            title: Text(title),
+            content: SizedBox(
+              width: 280,
+              child: SingleChildScrollView(
+                child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      for (int i = 0; i < slots; i++)
+                        Container(
+                          width: 14,
+                          height: 14,
+                          margin: const EdgeInsets.symmetric(horizontal: 6),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: i < pin.length
+                                ? Theme.of(ctx).colorScheme.primary
+                                : Colors.transparent,
+                            border: Border.all(
+                                color: Theme.of(ctx)
+                                    .colorScheme
+                                    .onSurfaceVariant),
+                          ),
+                        ),
+                    ],
+                    ),
+                  ),
+                  SizedBox(
+                    height: 28,
+                    child: wrong
+                        ? Center(
+                            child: Text(tr('Wrong PIN'),
+                                style: TextStyle(
+                                    color:
+                                        Theme.of(ctx).colorScheme.error)))
+                        : null,
+                  ),
+                  for (final List<String> row in const <List<String>>[
+                    <String>['1', '2', '3'],
+                    <String>['4', '5', '6'],
+                    <String>['7', '8', '9'],
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Row(
+                        children: <Widget>[
+                          for (final String d in row)
+                            Expanded(
+                              child: Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 4),
+                                child: key(d, () => digit(d)),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  Row(
+                    children: <Widget>[
+                      const Expanded(child: SizedBox()),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          child: key('0', () => digit('0')),
+                        ),
+                      ),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          child: key(
+                            '⌫',
+                            pin.isEmpty
+                                ? null
+                                : () => setLocal(() {
+                                      pin = pin.substring(0, pin.length - 1);
+                                      wrong = false;
+                                    }),
+                            onLongPress: pin.isEmpty
+                                ? null
+                                : () => setLocal(() {
+                                      pin = '';
+                                      wrong = false;
+                                    }),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                ),
+              ),
+            ),
+            actions: <Widget>[
+              TextButton(
+                  onPressed: () => close(false),
+                  child: Text(tr('Cancel'))),
+              FilledButton(
+                  onPressed: pin.length >= 4 ? submit : null,
+                  child: Text(tr('Unlock'))),
+            ],
+          ),
+        );
+      },
     ),
   );
-  // Dialog exit animation still rebuilds the TextField after the
-  // future completes; disposing now crashed it (community/manga).
-  Future<void>.delayed(const Duration(milliseconds: 400), c.dispose);
   return ok == true;
 }
+
+Future<bool> _askPin(BuildContext context, String title) =>
+    showAdultPinDialog(context, title);
 
 /// Public PIN prompt for other screens that must not bypass the PIN
 /// (Settings clear-all wiped the PIN without asking).
@@ -330,7 +525,7 @@ Future<void> _openHub(BuildContext context) async {
   if (!await _askPin(context, 'Adult PIN')) return;
   if (!context.mounted) return;
   await pushOnce(context,
-      MaterialPageRoute<void>(builder: (_) => const AdultHubScreen()));
+      opaqueRoute<void>((_) => const AdultHubScreen()));
 }
 
 /// Every adult screen builds through this: gate OFF *or PIN locked*
@@ -422,23 +617,251 @@ Uint8List? _logoBytes(String data) {
 /// Image.network/memory cannot decode SVG, so in Flutter those exact
 /// logos errored and fell back to a domain favicon / letter — the
 /// "wrong logos seated" the user saw (13 of the first 24 western
-/// strip logos are SVG). SVG goes through flutter_svg, raster keeps
-/// Image; contain + centre, never crop/stretch. On any error the
+/// strip logos are SVG). SVG goes through flutter_svg, raster is
+/// decoded once and painted trimmed (below). On any error the
 /// caller's letter placeholder shows, never a favicon substitute.
-Widget _exactLogoImage(String url, Widget Function() fallback,
-        {bool lightInk = false, String referer = ''}) =>
+///
+/// Fill (52/60: letter, then tiny/dark/cut logos not filling the
+/// square box): plain BoxFit.contain honours the file's own
+/// margins, so a wordmark centred in a mostly-empty transparent
+/// canvas (or a white-margin JPG) painted tiny inside the tile,
+/// the un-clipped rectangle poked square corners over the rounded
+/// card (cut look), and a wrong recorded bg made light ink vanish
+/// on a light card (dark/blank look). Raster logos are therefore
+/// analysed once per URL: content bounding box (alpha, or pixels
+/// differing from the baked edge colour) is painted contain into
+/// the full box with 2px padding — largest size that cuts
+/// nothing, never stretched — the card takes the baked edge
+/// colour when margins were trimmed, and a transparent logo whose
+/// measured ink would vanish on the recorded bg flips the card
+/// to the contrasting colour. SVG has no pixels to trim; it
+/// paints contain at full box and flips bg by its explicit fill
+/// luminance the same way.
+Widget _exactLogoImage(String url, Widget Function(Color ink) fallback,
+        {required Color bg,
+        double radius = 20,
+        double padding = 2,
+        Color? border,
+        bool priority = false,
+        String referer = ''}) =>
     _ExactLogoImage(
-        url: url, fallback: fallback, lightInk: lightInk, referer: referer);
+        url: url,
+        fallback: fallback,
+        bg: bg,
+        radius: radius,
+        padding: padding,
+        border: border,
+        priority: priority,
+        referer: referer);
+
+/// One analysed raster logo: decoded image + content box.
+class _LogoRaster {
+  const _LogoRaster(this.image, this.src, this.edgeBg, this.contentLum,
+      this.transparentBg);
+  final ui.Image image;
+  final Rect src; // content bbox in image pixels
+  final Color? edgeBg; // baked margin colour, when trustworthy
+  final double contentLum; // 0 dark .. 1 light, alpha-weighted
+  final bool transparentBg;
+}
+
+final Map<String, _LogoRaster?> _logoRasterCache =
+    <String, _LogoRaster?>{};
+final Map<String, Future<_LogoRaster?>> _logoRasterInFlight =
+    <String, Future<_LogoRaster?>>{};
+
+Future<_LogoRaster?> _analyseLogo(String key, Uint8List bytes) {
+  if (_logoRasterCache.containsKey(key)) {
+    // LRU touch: visible tiles must not be the eviction victims.
+    final _LogoRaster? hit = _logoRasterCache.remove(key);
+    _logoRasterCache[key] = hit;
+    return Future<_LogoRaster?>.value(hit);
+  }
+  return _logoRasterInFlight[key] ??= () async {
+    _LogoRaster? out;
+    try {
+      out = await _decodeLogoRaster(bytes);
+    } catch (_) {
+      out = null;
+    }
+    _logoRasterInFlight.remove(key);
+    _logoRasterCache[key] = out;
+    while (_logoRasterCache.length > 96) {
+      // No explicit dispose: a mounted tile may still paint the
+      // evicted image; unreachable ui.Images are GC-collected.
+      _logoRasterCache.remove(_logoRasterCache.keys.first);
+    }
+    return out;
+  }();
+}
+
+Future<_LogoRaster?> _decodeLogoRaster(Uint8List bytes) async {
+  // 360px covers the largest tile (~115dp) at 3x; decoding a
+  // 4000px wikimedia original per tile was scroll jank + GPU.
+  final ui.Codec codec =
+      await ui.instantiateImageCodec(bytes, targetWidth: 360);
+  final ui.FrameInfo frame = await codec.getNextFrame();
+  codec.dispose();
+  final ui.Image image = frame.image;
+  final ByteData? data =
+      await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+  if (data == null) {
+    image.dispose();
+    return null;
+  }
+  final int w = image.width;
+  final int h = image.height;
+  final Uint8List px = data.buffer.asUint8List();
+  int at(int x, int y, int c) => px[(y * w + x) * 4 + c];
+  // Border sample: baked margin colour + transparency share.
+  int borderN = 0, borderClear = 0;
+  double er = 0, eg = 0, eb = 0;
+  void border(int x, int y) {
+    borderN++;
+    if (at(x, y, 3) < 30) {
+      borderClear++;
+    } else {
+      er += at(x, y, 0);
+      eg += at(x, y, 1);
+      eb += at(x, y, 2);
+    }
+  }
+
+  for (int x = 0; x < w; x += 2) {
+    border(x, 0);
+    if (h > 1) border(x, h - 1);
+  }
+  for (int y = 0; y < h; y += 2) {
+    border(0, y);
+    if (w > 1) border(w - 1, y);
+  }
+  final bool transparentBg =
+      borderN > 0 && borderClear / borderN > 0.6;
+  final int opaqueBorder = borderN - borderClear;
+  final double edgeR = opaqueBorder > 0 ? er / opaqueBorder : 255;
+  final double edgeG = opaqueBorder > 0 ? eg / opaqueBorder : 255;
+  final double edgeB = opaqueBorder > 0 ? eb / opaqueBorder : 255;
+  // Content bbox + ink luminance, sampled every 2px.
+  int minX = w, minY = h, maxX = -1, maxY = -1;
+  double lumSum = 0, alphaSum = 0;
+  int edgeLike = 0, borderSeen = 0;
+  for (int y = 0; y < h; y += 2) {
+    for (int x = 0; x < w; x += 2) {
+      final int a = at(x, y, 3);
+      if (a < 40) continue;
+      final int r = at(x, y, 0), g = at(x, y, 1), b = at(x, y, 2);
+      final double dist = (r - edgeR).abs() +
+          (g - edgeG).abs() +
+          (b - edgeB).abs();
+      final bool isBorder = x < 2 || y < 2 || x >= w - 2 || y >= h - 2;
+      if (isBorder) {
+        borderSeen++;
+        if (dist <= 60) edgeLike++;
+      }
+      if (!transparentBg && dist <= 60) continue; // baked margin
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+      final double lum =
+          (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      lumSum += lum * a;
+      alphaSum += a;
+    }
+  }
+  if (alphaSum == 0) {
+    image.dispose();
+    return null; // fully transparent file: letter is honest
+  }
+  if (maxX < 0) {
+    // Opaque but uniform (full-bleed flat logo): paint the whole
+    // frame contain instead of dropping to the letter.
+    return _LogoRaster(
+        image,
+        Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+        null,
+        (0.2126 * edgeR + 0.7152 * edgeG + 0.0722 * edgeB) / 255,
+        transparentBg);
+  }
+  // Trust the edge colour as card bg only when the border really
+  // is one flat margin colour; a logo bleeding to its edges must
+  // not tint the card with averaged content.
+  final bool flatEdge =
+      !transparentBg && borderSeen > 0 && edgeLike / borderSeen > 0.85;
+  final Rect src = Rect.fromLTRB(
+    (minX - 2).clamp(0, w - 1).toDouble(),
+    (minY - 2).clamp(0, h - 1).toDouble(),
+    (maxX + 3).clamp(1, w).toDouble(),
+    (maxY + 3).clamp(1, h).toDouble(),
+  );
+  return _LogoRaster(
+    image,
+    src,
+    flatEdge
+        ? Color.fromARGB(
+            255, edgeR.round(), edgeG.round(), edgeB.round())
+        : null,
+    lumSum / alphaSum,
+    transparentBg,
+  );
+}
+
+class _LogoPainter extends CustomPainter {
+  const _LogoPainter(this.raster, this.padding);
+  final _LogoRaster raster;
+  final double padding;
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Rect box = Rect.fromLTWH(padding, padding,
+        size.width - padding * 2, size.height - padding * 2);
+    if (box.width <= 0 || box.height <= 0) return;
+    final Rect dst = Alignment.center
+        .inscribe(
+            Size(raster.src.width, raster.src.height)
+                .scaleToFit(box.size),
+            box);
+    canvas.drawImageRect(
+        raster.image,
+        raster.src,
+        dst,
+        Paint()
+          ..filterQuality = FilterQuality.medium
+          ..isAntiAlias = true);
+  }
+
+  @override
+  bool shouldRepaint(_LogoPainter old) =>
+      old.raster != raster || old.padding != padding;
+}
+
+extension on Size {
+  Size scaleToFit(Size box) {
+    if (width <= 0 || height <= 0) return box;
+    final double s =
+        (box.width / width) < (box.height / height)
+            ? box.width / width
+            : box.height / height;
+    return Size(width * s, height * s);
+  }
+}
 
 class _ExactLogoImage extends StatefulWidget {
   const _ExactLogoImage(
       {required this.url,
       required this.fallback,
-      required this.lightInk,
+      required this.bg,
+      required this.radius,
+      required this.padding,
+      required this.border,
+      required this.priority,
       required this.referer});
   final String url;
-  final Widget Function() fallback;
-  final bool lightInk;
+  final Widget Function(Color ink) fallback;
+  final Color bg;
+  final double radius;
+  final double padding;
+  final Color? border;
+  final bool priority;
   final String referer;
   @override
   State<_ExactLogoImage> createState() => _ExactLogoImageState();
@@ -463,17 +886,55 @@ class _ExactLogoImageState extends State<_ExactLogoImage> {
     final String u = widget.url.trim();
     _bytes = u.toLowerCase().startsWith('data:')
         ? Future<Uint8List?>.value(null)
-        : fetchLogoBytes(u, referer: widget.referer);
+        : fetchLogoBytes(u,
+            referer: widget.referer, priority: widget.priority);
+  }
+
+  Widget _card(Color bg, Widget child) => Container(
+        width: double.infinity,
+        height: double.infinity,
+        // Clip: the logo rectangle used to poke square corners
+        // over the rounded card (the "cut" edge in 52/60).
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(widget.radius),
+          border: widget.border == null
+              ? null
+              : Border.all(color: widget.border!),
+        ),
+        child: child,
+      );
+
+  Widget _letter(Color bg) => _card(bg, widget.fallback(_letterInk(bg)));
+
+  /// Card colour that keeps measured ink visible: baked margin
+  /// colour wins; transparent ink that would vanish on the
+  /// recorded bg flips the card; everything else keeps the
+  /// collected bg exactly as seated.
+  Color _effectiveBg(_LogoRaster r) {
+    if (r.edgeBg != null) return r.edgeBg!;
+    if (r.transparentBg) {
+      final double bgLum = widget.bg.computeLuminance();
+      if (r.contentLum > 0.75 && bgLum > 0.5) {
+        return const Color(0xFF111111);
+      }
+      if (r.contentLum < 0.25 && bgLum <= 0.5) {
+        return const Color(0xFFF2F2EE);
+      }
+    }
+    return widget.bg;
   }
 
   /// SVG ink fix: currentColor (and a fill-less root on a dark
   /// card) renders black in flutter_svg — Team Skeet's exact logo
   /// loaded fine and showed as a blank black card. Point
   /// currentColor at the card ink; explicit fills stay untouched.
-  String _svgInk(String svg) {
-    final String ink = widget.lightInk ? '#ffffff' : '#111111';
+  String _svgInk(String svg, Color bg) {
+    final bool lightInk = bg.computeLuminance() <= 0.5;
+    final String ink = lightInk ? '#ffffff' : '#111111';
     String out = svg.replaceAll('currentColor', ink);
-    if (widget.lightInk &&
+    if (lightInk &&
         !out.toLowerCase().contains('fill') &&
         !out.toLowerCase().contains('<style')) {
       out = out.replaceFirstMapped(
@@ -483,26 +944,113 @@ class _ExactLogoImageState extends State<_ExactLogoImage> {
     return out;
   }
 
+  /// Mean luminance of explicit SVG fills, -1 when none (the
+  /// currentColor path above already follows the card).
+  double _svgFillLum(String svg) {
+    double sum = 0;
+    int n = 0;
+    for (final RegExpMatch m in RegExp(
+            r'fill\s*[:=]\s*"?#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b')
+        .allMatches(svg)) {
+      String hex = m.group(1)!;
+      if (hex.length == 3) {
+        hex = hex.split('').map((String c) => '$c$c').join();
+      }
+      final int v = int.parse(hex, radix: 16);
+      sum += (0.2126 * ((v >> 16) & 255) +
+              0.7152 * ((v >> 8) & 255) +
+              0.0722 * (v & 255)) /
+          255;
+      n++;
+    }
+    return n == 0 ? -1 : sum / n;
+  }
+
   // width/height infinity: without them SvgPicture sized to its
   // intrinsic viewBox and floated small inside the tile instead
   // of filling it (Blacked/Tushy/Pure Taboo letter/small tiles).
-  Widget _svg(String svg) => SvgPicture.string(_svgInk(svg),
-      width: double.infinity,
-      height: double.infinity,
-      fit: BoxFit.contain,
-      alignment: Alignment.center,
-      placeholderBuilder: (BuildContext c) => widget.fallback(),
-      errorBuilder: (BuildContext c, Object e, StackTrace st) =>
-          widget.fallback());
+  Widget _svg(String svg) {
+    Color bg = widget.bg;
+    final double fillLum = _svgFillLum(svg);
+    if (fillLum > 0.75 && bg.computeLuminance() > 0.5) {
+      bg = const Color(0xFF111111);
+    } else if (fillLum >= 0 &&
+        fillLum < 0.25 &&
+        bg.computeLuminance() <= 0.5) {
+      bg = const Color(0xFFF2F2EE);
+    }
+    return _card(
+        bg,
+        Padding(
+          padding: EdgeInsets.all(widget.padding),
+          child: SvgPicture.string(_svgInk(svg, bg),
+              width: double.infinity,
+              height: double.infinity,
+              fit: BoxFit.contain,
+              alignment: Alignment.center,
+              placeholderBuilder: (BuildContext c) =>
+                  widget.fallback(_letterInk(bg)),
+              errorBuilder: (BuildContext c, Object e, StackTrace st) =>
+                  widget.fallback(_letterInk(bg))),
+        ));
+  }
 
-  Widget _raster(Uint8List bytes) => Image.memory(bytes,
-      width: double.infinity,
-      height: double.infinity,
-      fit: BoxFit.contain,
-      alignment: Alignment.center,
-      cacheWidth: 240,
-      errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-          widget.fallback());
+  Widget _raster(String key, Uint8List bytes) {
+    // Animated GIF logos (302 JAV) keep Image.memory animation;
+    // a trimmed first frame would freeze them.
+    final bool gif = bytes.length > 3 &&
+        bytes[0] == 0x47 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46;
+    if (gif) {
+      return _card(
+          widget.bg,
+          Padding(
+            padding: EdgeInsets.all(widget.padding),
+            child: Image.memory(bytes,
+                width: double.infinity,
+                height: double.infinity,
+                fit: BoxFit.contain,
+                alignment: Alignment.center,
+                cacheWidth: 360,
+                errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+                    widget.fallback(_letterInk(widget.bg))),
+          ));
+    }
+    return FutureBuilder<_LogoRaster?>(
+      future: _analyseLogo(key, bytes),
+      builder: (BuildContext c, AsyncSnapshot<_LogoRaster?> snap) {
+        final _LogoRaster? r = snap.data;
+        if (r == null) {
+          // Analysis pending/failed: plain contain now, trimmed
+          // fill swaps in when ready; a decode failure is the
+          // letter, never a blank card.
+          if (snap.connectionState == ConnectionState.done) {
+            return _letter(widget.bg);
+          }
+          return _card(
+              widget.bg,
+              Padding(
+                padding: EdgeInsets.all(widget.padding),
+                child: Image.memory(bytes,
+                    width: double.infinity,
+                    height: double.infinity,
+                    fit: BoxFit.contain,
+                    alignment: Alignment.center,
+                    cacheWidth: 360,
+                    errorBuilder:
+                        (BuildContext c, Object e, StackTrace? st) =>
+                            widget.fallback(_letterInk(widget.bg))),
+              ));
+        }
+        return _card(
+            _effectiveBg(r),
+            CustomPaint(
+                size: Size.infinite,
+                painter: _LogoPainter(r, widget.padding)));
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -520,33 +1068,32 @@ class _ExactLogoImageState extends State<_ExactLogoImage> {
               : Uri.decodeComponent(payload);
           return _svg(svg);
         } catch (_) {
-          return widget.fallback();
+          return _letter(widget.bg);
         }
       }
       final Uint8List? bytes = _logoBytes(u);
-      return bytes == null ? widget.fallback() : _raster(bytes);
+      return bytes == null ? _letter(widget.bg) : _raster(u, bytes);
     }
     // Remote exact logo: bytes via fetchLogoBytes (browser UA +
-    // studio Referer + Worker /img fallback). Image.network /
-    // SvgPicture.network sent neither and 403'd into letters.
-    // While loading and on real failure the letter shows — never
-    // a blank card.
+    // studio Referer + Worker /img hedge + disk cache). While
+    // loading and on real failure the letter shows — never a
+    // blank card.
     return FutureBuilder<Uint8List?>(
       future: _bytes,
       builder: (BuildContext c, AsyncSnapshot<Uint8List?> snap) {
         final Uint8List? bytes = snap.data;
-        if (bytes == null) return widget.fallback();
+        if (bytes == null) return _letter(widget.bg);
         final String head = String.fromCharCodes(
-                bytes.take(512).where((int b) => b < 128))
+                bytes.take(1024).where((int b) => b < 128))
             .toLowerCase();
         if (isSvg || head.contains('<svg')) {
           try {
             return _svg(utf8.decode(bytes));
           } catch (_) {
-            return widget.fallback();
+            return _letter(widget.bg);
           }
         }
-        return _raster(bytes);
+        return _raster(u, bytes);
       },
     );
   }
@@ -580,7 +1127,7 @@ class LocalMarks {
               .toSet();
         }
       } catch (e) {
-        debugPrint('marks $prefKey load failed: $e');
+        if (kDebugMode) debugPrint('marks $prefKey load failed: $e');
       }
     }();
   }
@@ -643,7 +1190,7 @@ class ShortsMeta {
             }
           }
         } catch (e) {
-          debugPrint('shorts meta $key load failed: $e');
+          if (kDebugMode) debugPrint('shorts meta $key load failed: $e');
         }
       }
 
@@ -659,7 +1206,7 @@ class ShortsMeta {
         await setPref('shortMeta', jsonEncode(items));
         await setPref('shortFollowingMeta', jsonEncode(following));
       } catch (e) {
-        debugPrint('shorts meta persist failed: $e');
+        if (kDebugMode) debugPrint('shorts meta persist failed: $e');
       }
       tick.value++;
     });
@@ -807,7 +1354,7 @@ class VaultMeta {
                     e.value as Map<dynamic, dynamic>),
           };
         } catch (e) {
-          debugPrint('vault meta $key load failed: $e');
+          if (kDebugMode) debugPrint('vault meta $key load failed: $e');
           return <String, Map<String, dynamic>>{};
         }
       }
@@ -846,7 +1393,7 @@ class VaultMeta {
       Future<bool> Function() body) {
     final Future<bool> run = _chain.then((_) => body());
     _chain = run.then((_) {}, onError: (Object e) {
-      debugPrint('vault toggle failed: $e');
+      if (kDebugMode) debugPrint('vault toggle failed: $e');
     });
     return run;
   }
@@ -1112,6 +1659,150 @@ class ServerDot extends StatelessWidget {
 String _cardTitle(JavItem item) => cleanListingTitle(item.title,
     siteName: item.siteName, code: item.isProvenJav ? item.code : '');
 
+/// Per-item display-code memo (101): every hub rebuild (live
+/// landing, scroll page, duration bump) re-ran normalizeCode +
+/// codeInText/provenWesternJavCode regexes for every visible
+/// card. Key covers everything the result can change with:
+/// source count (live merge), javProven, catalogue loaded.
+final Expando<(int, String)> _displayCodeCache =
+    Expando<(int, String)>('displayCode');
+
+/// Card code row, one shape for every site (Part1/100): live
+/// listings arrive as sone620 / SONE 620 / [SONE-620] / FC2-PPV-…
+/// and the raw string rendered verbatim, so neighbouring cards
+/// disagreed and long raw forms ellipsised. Display is the
+/// catalogue-normalised code; a proven-JAV card whose parser
+/// left code empty (GIGA/JavGuru slug-only cards) recovers it
+/// from its own title/URL with the JAV-site extractor, and a
+/// western card only from a title code with a known prefix —
+/// never a tube id invented as a code.
+String _displayCode(JavItem item) {
+  final int key = (item.sources.length << 2) |
+      (item.javProven ? 2 : 0) |
+      (JavCatalogue.instance.loaded ? 1 : 0);
+  final (int, String)? hit = _displayCodeCache[item];
+  if (hit != null && hit.$1 == key) return hit.$2;
+  final String out = _displayCodeUncached(item);
+  _displayCodeCache[item] = (key, out);
+  return out;
+}
+
+String _displayCodeUncached(JavItem item) {
+  final String norm = normalizeCode(item.code);
+  // Proven only: a western tube id also normalises to a
+  // code shape (GAXO-542) and must never become the headline.
+  if (norm.isNotEmpty && item.isProvenJav) return norm;
+  if (item.code.trim().isNotEmpty && item.isProvenJav) {
+    return item.code.trim().toUpperCase();
+  }
+  if (item.isProvenJav) {
+    final String derived = codeInText('${item.title} ${item.url}');
+    if (derived.isNotEmpty) return derived;
+  }
+  return provenWesternJavCode(item.title);
+}
+
+/// Duration learned from any same-code listing this session
+/// (Part1/99): catalogue rows carry no duration and some live
+/// parsers (GIGA/JavGuru) leave it 0 because the badge sits
+/// outside the anchor, while another site's card for the same
+/// code carries it. The badge then shows on every card of that
+/// code instead of only the site that printed it. Never
+/// invented: only a real listing duration is recorded.
+final Map<String, int> _knownDuration = <String, int>{};
+
+/// Bumped (post-frame, learning happens inside build) when a new
+/// duration is learned, so a card already on screen gains its
+/// badge the moment a twin listing proves it instead of only
+/// after some unrelated rebuild (53: badge inconsistent).
+final ValueNotifier<int> _durationRev = ValueNotifier<int>(0);
+bool _durationBumpQueued = false;
+void _bumpDurations() {
+  if (_durationBumpQueued) return;
+  _durationBumpQueued = true;
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    _durationBumpQueued = false;
+    _durationRev.value++;
+  });
+}
+
+/// Western cards carry no code, so the same video from another
+/// site in the same row/grid was the only duration evidence and
+/// the badge showed on one card but not its twin (Part2/91).
+/// Key = exact normalised clean title, long enough that a
+/// generic short title cannot borrow a stranger's duration.
+/// Title/code are final, so the key never changes (101): the
+/// badge builder runs for every visible card on each duration
+/// bump and used to redo clean-title + regex strip each time.
+final Expando<String> _durationKeyCache =
+    Expando<String>('durationKey');
+final RegExp _nonAlnumRe = RegExp(r'[^a-z0-9]+');
+
+String _durationTitleKey(JavItem item) {
+  final String? hit = _durationKeyCache[item];
+  if (hit != null) return hit;
+  final String t =
+      _cardTitle(item).toLowerCase().replaceAll(_nonAlnumRe, '');
+  return _durationKeyCache[item] = t.length >= 16 ? 't:$t' : '';
+}
+
+/// Items already learned at the current [_knownDuration]
+/// generation (101): _gridSliver/_grid call _learnDurations over
+/// the WHOLE shown list on every hub build, and the list grows
+/// by 60 a page — each rebuild re-ran normalize + title-key
+/// regexes for hundreds of already-known cards on the scroll
+/// path (identical-frame stalls). durationSec is final, so one
+/// learn per item per generation is enough; the generation
+/// bumps when the map clears so relearn still happens then.
+final Expando<int> _durationLearned = Expando<int>('durationLearned');
+int _durationGen = 0;
+
+void _learnDuration(JavItem item) {
+  if (item.durationSec <= 0) return;
+  if (_durationLearned[item] == _durationGen) return;
+  _durationLearned[item] = _durationGen;
+  // Learn under BOTH keys: a coded listing taught only the code
+  // key while its codeless twin looked up only the title key
+  // (and vice versa), so one card badged and the other did not.
+  final String code = normalizeCode(item.code);
+  final String titleKey = _durationTitleKey(item);
+  bool changed = false;
+  for (final String key in <String>[
+    if (code.isNotEmpty) code,
+    if (titleKey.isNotEmpty) titleKey,
+  ]) {
+    if ((_knownDuration[key] ?? 0) < item.durationSec) {
+      if (_knownDuration.length > 4000) {
+        _knownDuration.clear();
+        _durationGen++;
+        _durationLearned[item] = _durationGen;
+      }
+      _knownDuration[key] = item.durationSec;
+      changed = true;
+    }
+  }
+  if (changed) _bumpDurations();
+}
+
+int _durationFor(JavItem item) {
+  if (item.durationSec > 0) return item.durationSec;
+  final String code = normalizeCode(item.code);
+  if (code.isNotEmpty && (_knownDuration[code] ?? 0) > 0) {
+    return _knownDuration[code]!;
+  }
+  final String key = _durationTitleKey(item);
+  return key.isEmpty ? 0 : (_knownDuration[key] ?? 0);
+}
+
+/// Learn every duration in the list BEFORE its cards build, so
+/// a twin card built earlier in the same row/grid already sees
+/// the badge evidence instead of only after a later rebuild.
+void _learnDurations(List<JavItem> items) {
+  for (final JavItem it in items) {
+    _learnDuration(it);
+  }
+}
+
 String _fmtDuration(int sec) {
   if (sec <= 0) return '';
   final int h = sec ~/ 3600;
@@ -1186,6 +1877,13 @@ class _PosterShimmerState extends State<_PosterShimmer>
   late final AnimationController _c = AnimationController(
       vsync: this, duration: const Duration(milliseconds: 1400))
     ..repeat();
+  // 101: a dozen-plus loading cards each rebuilt + repainted a
+  // gradient at full frame rate while scrolling. Quantise to
+  // 16 steps/cycle and hand back the identical widget between
+  // steps, so the element short-circuits (no rebuild/repaint);
+  // the sweep still reads as moving.
+  int _step = -1;
+  Widget? _cached;
 
   @override
   void dispose() {
@@ -1198,8 +1896,11 @@ class _PosterShimmerState extends State<_PosterShimmer>
     return AnimatedBuilder(
       animation: _c,
       builder: (BuildContext c, Widget? child) {
-        final double t = _c.value;
-        return Container(
+        final int step = (_c.value * 16).floor();
+        if (step == _step && _cached != null) return _cached!;
+        _step = step;
+        final double t = step / 16;
+        return _cached = Container(
           decoration: BoxDecoration(
             gradient: LinearGradient(
               begin: Alignment(-1.6 + 3.2 * t, -0.35),
@@ -1227,7 +1928,9 @@ class _ChainImage extends StatefulWidget {
       required this.candidates,
       required this.placeholder,
       this.cacheWidth = 360,
-      this.fit = BoxFit.cover});
+      this.fit = BoxFit.cover,
+      this.alignment = Alignment.center,
+      this.hedge = const Duration(milliseconds: 3000)});
   // (url, headers) as (direct, proxy) pairs in try order;
   // placeholder(loading: true) shows until the first frame,
   // placeholder(loading: false) when every candidate failed.
@@ -1235,6 +1938,15 @@ class _ChainImage extends StatefulWidget {
   final Widget Function(BuildContext, bool loading) placeholder;
   final int cacheWidth;
   final BoxFit fit;
+  final Alignment alignment;
+  // Proxy hedge delay (Part1/94-98): at the provider default
+  // 1.4s nearly every hub card launched its Worker-proxy copy
+  // while the direct poster was merely queued/slow, doubling
+  // downloads and splitting the line ~30 ways — actress,
+  // Shorts and Latest all sat on placeholders ~24s. A fast
+  // direct failure (403/404) still launches the proxy at once;
+  // only a hanging direct waits this long.
+  final Duration hedge;
   @override
   State<_ChainImage> createState() => _ChainImageState();
 }
@@ -1320,13 +2032,21 @@ class _ChainImageState extends State<_ChainImage> {
       // the errored stream.
       key: ValueKey<int>(_attempt),
       image: ResizeImage(
-        RacingDiskImage(<DiskImage>[
-          for (final (String url, Map<String, String> headers) in _active)
-            DiskImage(url, headers: headers.isEmpty ? null : headers),
-        ]),
+        RacingDiskImage(
+            <DiskImage>[
+              for (final (String url, Map<String, String> headers)
+                  in _active)
+                DiskImage(url,
+                    headers: headers.isEmpty ? null : headers),
+            ],
+            hedge: widget.hedge),
         width: widget.cacheWidth,
       ),
       fit: widget.fit,
+      alignment: widget.alignment,
+      // Default low filter made small Shorts/actress thumbs
+      // dark/blurry when a large poster downscaled (Part1/97).
+      filterQuality: FilterQuality.medium,
       width: double.infinity,
       height: double.infinity,
       // A provider swap keeps the previous frame instead of
@@ -1387,23 +2107,59 @@ List<(String, Map<String, String>)> _photoCandidates(String url,
 }
 
 List<(String, Map<String, String>)> _posterCandidates(JavItem item) {
-  final List<(String, Map<String, String>)> out =
+  final List<(String, Map<String, String>)> directs =
+      <(String, Map<String, String>)>[];
+  final List<(String, Map<String, String>)> proxies =
       <(String, Map<String, String>)>[];
   final Set<String> seen = <String>{};
   void add(String url, Map<String, String> headers) {
     if (url.isEmpty || !seen.add(url)) return;
-    out.add((url, headers));
+    directs.add((url, headers));
+    final String proxy = workerImgProxy(url);
+    if (seen.add(proxy)) {
+      proxies.add((proxy, const <String, String>{}));
+    }
+  }
+
+  Map<String, String> headersFor(String url, {bool ownSite = false}) {
+    final Map<String, String> h =
+        imageHeadersFor(url, siteId: ownSite ? item.site : '');
+    // Shorts thumbs live on avtik/javtiful hosts that gate on
+    // the Shorts page Referer, not the site root the generic
+    // header sends (Part1/96: whole row clapper placeholders).
+    if (item.shortMedia.isNotEmpty) {
+      h['Referer'] = 'https://javtiful.com/shorts';
+    }
+    return h;
   }
 
   if (isRealPosterUrl(item.poster)) {
-    add(item.poster, imageHeadersFor(item.poster, siteId: item.site));
-    add(workerImgProxy(item.poster), const <String, String>{});
+    add(item.poster, headersFor(item.poster, ownSite: true));
   }
   if (isRealPosterUrl(item.posterAlt)) {
-    add(item.posterAlt, imageHeadersFor(item.posterAlt));
-    add(workerImgProxy(item.posterAlt), const <String, String>{});
+    add(item.posterAlt, headersFor(item.posterAlt));
   }
-  return out;
+  // Live card whose own poster is empty/junk: the catalogue
+  // twin of the same code carries a real poster (Part1/98 —
+  // Latest live cards sat on site-name placeholders while the
+  // catalogue row had the poster all along).
+  final String code = normalizeCode(item.code);
+  if (code.isNotEmpty) {
+    final JavItem? twin = JavCatalogue.instance.exact(code);
+    if (twin != null && !identical(twin, item)) {
+      if (isRealPosterUrl(twin.poster)) {
+        add(twin.poster, headersFor(twin.poster));
+      }
+      if (isRealPosterUrl(twin.posterAlt)) {
+        add(twin.posterAlt, headersFor(twin.posterAlt));
+      }
+    }
+  }
+  // Directs of every host race first, proxies only after
+  // (Part1/98): the old poster->its proxy->alt order made a
+  // blocked primary host + slow proxy starve the good alt
+  // poster for the whole timeout, so the grid never filled.
+  return <(String, Map<String, String>)>[...directs, ...proxies];
 }
 
 Widget _itemPoster(JavItem item, {int cacheWidth = 360}) => _ChainImage(
@@ -1414,6 +2170,13 @@ Widget _itemPoster(JavItem item, {int cacheWidth = 360}) => _ChainImage(
       key: ValueKey<String>('poster:${item.code}:${item.url}'),
       candidates: _posterCandidates(item),
       cacheWidth: cacheWidth,
+      // Part2/19: card poster always fills its tile edge-to-edge
+      // (cover, never contain/letterbox). A portrait poster in a
+      // landscape tile crops top-weighted so the subject/title
+      // band survives instead of the empty middle; landscape
+      // thumbs in a 16:9 tile crop ~nothing either way.
+      fit: BoxFit.cover,
+      alignment: const Alignment(0, -0.35),
       // Poster source name admin-only: placeholder label is the
       // code for normal users, site name only for verified admin.
       placeholder: (BuildContext c, bool loading) =>
@@ -1445,23 +2208,33 @@ Widget _letterPlaceholder(BuildContext context, String name) {
   );
 }
 
-Widget _durationBadge(int sec) {
-  final String d = _fmtDuration(sec);
-  if (d.isEmpty) return const SizedBox.shrink();
+/// Duration badge, consistent when known (53): listens for a
+/// duration learned later from a twin listing, so the badge
+/// appears on this card too; unknown stays no badge (never
+/// invented). Always a Positioned (direct Stack child); the
+/// listener lives inside it.
+Widget _durationBadgeFor(JavItem item) {
   return Positioned(
     right: 5,
     bottom: 5,
-    child: Container(
-      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-      decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.72),
-        borderRadius: BorderRadius.circular(5),
-      ),
-      child: Text(d,
-          style: const TextStyle(
-              color: Colors.white,
-              fontSize: 10,
-              fontWeight: FontWeight.w700)),
+    child: ValueListenableBuilder<int>(
+      valueListenable: _durationRev,
+      builder: (BuildContext c, int rev, Widget? w) {
+        final String d = _fmtDuration(_durationFor(item));
+        if (d.isEmpty) return const SizedBox.shrink();
+        return Container(
+          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.72),
+            borderRadius: BorderRadius.circular(5),
+          ),
+          child: Text(d,
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 10,
+                  fontWeight: FontWeight.w700)),
+        );
+      },
     ),
   );
 }
@@ -1477,12 +2250,17 @@ class JavCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final VoidCallback tap = onTap ??
         () => pushOnce(context,
-            MaterialPageRoute<void>(
-                builder: (_) => JavDetailScreen(item: item)));
-    final String cardTitle = _cardTitle(item);
-    // Code row only for proven JAV; a western card's heading is
-    // its real title (its URL id is not a code).
-    final bool showCode = item.isProvenJav && item.code.isNotEmpty;
+            opaqueRoute<void>((_) => JavDetailScreen(item: item)));
+    _learnDuration(item);
+    // Code row only for a real code (normalised/derived above);
+    // a western card's heading is its real title (its URL id
+    // is not a code).
+    final String displayCode = _displayCode(item);
+    final bool showCode = displayCode.isNotEmpty;
+    // Strip the displayed (derived/normalised) code from the
+    // subtitle too, not only the raw parser code.
+    final String cardTitle = cleanListingTitle(item.title,
+        siteName: item.siteName, code: displayCode);
     final Widget thumb = ClipRRect(
               borderRadius: BorderRadius.circular(10),
               child: Stack(
@@ -1490,7 +2268,7 @@ class JavCard extends StatelessWidget {
                 children: <Widget>[
                   const ColoredBox(color: Color(0xFF1B2030)),
                   _itemPoster(item),
-                  _durationBadge(item.durationSec),
+                  _durationBadgeFor(item),
                   Positioned(
                     top: 2,
                     right: 2,
@@ -1498,7 +2276,7 @@ class JavCard extends StatelessWidget {
                       valueListenable: javSaved.ids,
                       builder: (BuildContext c, Set<String> ids, Widget? w) {
                         final String id =
-                            showCode ? item.code : item.url;
+                            showCode ? displayCode : item.url;
                         final bool fav = ids.contains(id);
                         return IconButton(
                           tooltip: fav ? 'Remove favourite' : 'Favourite',
@@ -1519,7 +2297,7 @@ class JavCard extends StatelessWidget {
             );
     // Clean label instead of merged 'U CODE 3 <title>' fragments.
     return PosterSemantics(
-      label: '${showCode ? item.code : cardTitle}'
+      label: '${showCode ? displayCode : cardTitle}'
           '${item.isUncensored ? ', uncensored' : ''}'
           '${item.sources.length > 1 ? ', ${item.sources.length} sources' : ''}'
           '${showCode && cardTitle.isNotEmpty ? ', $cardTitle' : ''}',
@@ -1541,17 +2319,31 @@ class JavCard extends StatelessWidget {
                 const SizedBox(width: 4),
               ],
               Expanded(
-                child: Text(
-                  // Never the site name as a fake code ("JavSeen"
-                  // code row): no code -> title is the heading.
-                  showCode ? item.code : cardTitle,
-                  // Western heading is the real title: 2 lines
-                  // (same height budget as code + subtitle).
-                  maxLines: showCode ? 1 : 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      fontSize: 12, fontWeight: FontWeight.w700),
-                ),
+                child: showCode
+                    // Code never truncates (Part1/100): long codes
+                    // (FC2PPV-…, CARIBBEANCOM-…_001) scale down
+                    // to fit the cell instead of ellipsising.
+                    ? FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(displayCode,
+                            maxLines: 1,
+                            softWrap: false,
+                            style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700)),
+                      )
+                    : Text(
+                        // Never the site name as a fake code
+                        // ("JavSeen" code row): no code -> title
+                        // is the heading, 2 lines (same height
+                        // budget as code + subtitle).
+                        cardTitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 12, fontWeight: FontWeight.w700),
+                      ),
               ),
 
             ],
@@ -1581,11 +2373,18 @@ bool _itemHidden(JavItem it) =>
 /// made the thumbnail ~4:3 on Ruposh's phone, not 16:9.
 SliverGridDelegate _wideDelegate(BuildContext context) {
   final double cellW = (MediaQuery.sizeOf(context).width - 30) / 2;
+  // Part2/91 card cut: the fixed +54 text block (4 gap + code
+  // row + 2 title lines) overflowed the cell at larger system
+  // font scales, clipping the title. Grow the cell with the
+  // text scale; at scale 1.0 the extent is unchanged.
+  final TextScaler scaler = MediaQuery.textScalerOf(context);
+  final double textBlock =
+      4 + scaler.scale(12) * 1.35 + scaler.scale(11) * 2 * 1.35 + 4;
   return SliverGridDelegateWithFixedCrossAxisCount(
     crossAxisCount: 2,
     crossAxisSpacing: 10,
     mainAxisSpacing: 12,
-    mainAxisExtent: cellW * 9 / 16 + 54,
+    mainAxisExtent: cellW * 9 / 16 + (textBlock > 54 ? textBlock : 54),
   );
 }
 
@@ -1606,7 +2405,7 @@ void _prefetchGridPosters(List<JavItem> items, int from) {
   if (from % 4 != 0) return;
   final List<(String, Map<String, String>)> entries =
       <(String, Map<String, String>)>[];
-  for (int i = from + 8; i < items.length && entries.length < 8; i++) {
+  for (int i = from + 4; i < items.length && entries.length < 6; i++) {
     final JavItem it = items[i];
     if (!isRealPosterUrl(it.poster)) continue;
     if (_gridPrefetched.add(it.poster)) {
@@ -1619,28 +2418,103 @@ void _prefetchGridPosters(List<JavItem> items, int from) {
   DiskImage.prefetchEntries(entries);
 }
 
+/// Scroll position that survives back/re-enter (62): a plain
+/// ScrollController starts at 0 and also defeats PageStorageKey
+/// restore (initialScrollOffset 0 counts as hasPixels), so the
+/// offset is saved per screen identity in-session and handed
+/// back as the next controller's initial offset. In-route the
+/// live controller also keeps position across grid remounts
+/// (busy/filter swaps) instead of resetting to the top.
+class _RestoreScroll {
+  _RestoreScroll(this.key)
+      : controller =
+            ScrollController(initialScrollOffset: _offsets[key] ?? 0) {
+    if (_offsets.length > 200) _offsets.clear();
+    controller.addListener(_save);
+  }
+  static final Map<String, double> _offsets = <String, double>{};
+  final String key;
+  final ScrollController controller;
+
+  void _save() {
+    if (controller.hasClients) _offsets[key] = controller.offset;
+  }
+
+  /// Prefetch trigger (62 batch late): ~9 rows before the end,
+  /// and true for a short page that cannot scroll at all, so a
+  /// small first batch chains the next page by itself.
+  bool get nearEnd =>
+      controller.hasClients &&
+      controller.position.pixels >=
+          controller.position.maxScrollExtent - 1400;
+
+  /// New search/load starts at the top on purpose; back does not.
+  void jumpTop() {
+    _offsets[key] = 0;
+    if (controller.hasClients) controller.jumpTo(0);
+  }
+
+  void dispose() {
+    controller.removeListener(_save);
+    controller.dispose();
+  }
+}
+
+/// Next-batch placeholder cell (62): the incoming page paints as
+/// two shimmering cards in-grid instead of a 'Load more /
+/// Loading…' button under it. No duration badge: the batch has
+/// not landed, so no duration is known yet and none is invented;
+/// landed cards badge over their poster placeholder via JavCard.
+Widget _morePlaceholder(BuildContext context) => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        AspectRatio(
+          aspectRatio: 16 / 9,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: _posterPlaceholder(context, '', loading: true),
+          ),
+        ),
+        const SizedBox(height: 4),
+        const SizedBox(height: 12),
+        const SizedBox(height: 11),
+      ],
+    );
+
 Widget _grid(BuildContext context, List<JavItem> items,
-    {bool shrink = false, bool wide = false}) {
+    {bool shrink = false,
+    bool wide = false,
+    ScrollController? controller,
+    bool loadingMore = false}) {
   // Blank/junk cards (URL subtitle, no title, no code) never show.
   final List<JavItem> shown = items
       .where((JavItem it) =>
           (it.code.isNotEmpty || _cardTitle(it).isNotEmpty) &&
           !_itemHidden(it))
       .toList();
+  _learnDurations(shown);
   return GridView.builder(
+    controller: controller,
     shrinkWrap: shrink,
     physics: shrink ? const NeverScrollableScrollPhysics() : null,
+    // 160 (~one row), not the 250 default (Part2/86): every
+    // cacheExtent card loads at visible priority and queues
+    // ahead of cards scrolled to next — black placeholder
+    // cards that popped in very late. _prefetchGridPosters
+    // warms further rows at spare capacity instead.
+    cacheExtent: 160,
     padding: const EdgeInsets.all(10),
     // Every adult video grid: 2 per row, thumbnail exactly 16:9
     // (the portrait 3-col grid is gone; [wide] kept for callers).
     gridDelegate: _wideDelegate(context),
-    itemCount: shown.length,
+    itemCount: shown.length + (loadingMore ? 2 : 0),
     // Manual boundary below; the grid's own boundaries/keep-alives
     // doubled layers per card. Key by code/url so prepend/reset
     // reuses the right element (no poster remount flash).
     addRepaintBoundaries: false,
     addAutomaticKeepAlives: false,
     itemBuilder: (BuildContext context, int i) {
+      if (i >= shown.length) return _morePlaceholder(context);
       _prefetchGridPosters(shown, i);
       return RepaintBoundary(
           // Code alone collided for duplicate-code cards from
@@ -1663,6 +2537,7 @@ Widget _gridSliver(BuildContext context, List<JavItem> items,
               (it.code.isNotEmpty || _cardTitle(it).isNotEmpty) &&
               !_itemHidden(it))
           .toList();
+  _learnDurations(shown);
   return SliverPadding(
     padding: const EdgeInsets.all(10),
     sliver: SliverGrid.builder(
@@ -1898,6 +2773,23 @@ List<JavItem> _javtifulOnly(List<JavItem> items) => items
 final Uint8List _javBannerBytes = base64Decode(javBannerB64);
 final Uint8List _javLogoBytes = base64Decode(javLogoB64);
 
+/// Spare-capacity warming for the hub's horizontal rows
+/// (actress circles / Shorts cards just offscreen), deduped
+/// per session like the grid prefetch. Visible row images are
+/// normal priority loads and always win the queue.
+final Set<String> _rowPrefetched = <String>{};
+
+void _prefetchRowImages(List<(String, Map<String, String>)> entries) {
+  final List<(String, Map<String, String>)> fresh =
+      <(String, Map<String, String>)>[
+    for (final (String, Map<String, String>) e in entries)
+      if (_rowPrefetched.add(e.$1)) e,
+  ];
+  if (fresh.isEmpty) return;
+  if (_rowPrefetched.length > 1000) _rowPrefetched.clear();
+  DiskImage.prefetchEntries(fresh);
+}
+
 class JavHubScreen extends StatefulWidget {
   const JavHubScreen(
       {super.key, this.initialQuery = '', this.initialSection = ''});
@@ -1933,6 +2825,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   List<AdultSite> _verify = <AdultSite>[];
   Timer? _debounce;
   Timer? _liveRebuild;
+  int _liveRebuildDeferrals = 0;
+  bool _loadMoreQueued = false;
   List<JavItem>? _visCache;
   String _visKey = '';
   String _hitKey = '';
@@ -1940,12 +2834,12 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   String _studioHit = '';
   int _liveGen = 0;
   final Set<String> _verifyOpened = <String>{};
+  bool _supWasBlocked = false;
   List<StarItem> _hubStars = <StarItem>[];
   // Shorts row = Javtiful shorts only (old hub). Catalogue poster
   // cards (SONE-620...) here were wrong; failure shows Retry.
   List<JavItem> _hubShorts = <JavItem>[];
   bool _hubShortsBusy = true;
-  bool _verifyChecked = false;
   bool _uncOnly = false;
   final ValueNotifier<int> _aiLine = ValueNotifier<int>(0);
   Timer? _aiTimer;
@@ -1975,13 +2869,26 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     _liveBusy = _query.isNotEmpty;
     _hubScroll.addListener(_onHubScroll);
     _VerifyState.load();
+    _VerifyState.rev.addListener(_onVerifyRev);
     javSaved.load();
     fetchStars().then((List<StarItem> r) {
-      if (mounted) {
-        setState(() => _hubStars =
-            r.where((StarItem st) => st.cat == 'jv' && (st.photo.isNotEmpty || st.photoFallback.isNotEmpty)).take(18).toList());
-      }
-    }).catchError((Object e) => debugPrint('hub stars failed: $e'));
+      if (!mounted) return;
+      final List<StarItem> stars = r
+          .where((StarItem st) =>
+              st.cat == 'jv' &&
+              (st.photo.isNotEmpty || st.photoFallback.isNotEmpty))
+          .take(18)
+          .toList();
+      setState(() => _hubStars = stars);
+      // Warm the next circles while the visible ones load:
+      // prefetch runs at spare capacity only, so it never
+      // steals from the visible row (Part1/94).
+      _prefetchRowImages(<(String, Map<String, String>)>[
+        for (final StarItem st in stars.skip(5).take(8))
+          if (st.photo.isNotEmpty)
+            (st.photo, imageHeadersFor(st.photo)),
+      ]);
+    }).catchError((Object e) { if (kDebugMode) debugPrint('hub stars failed: $e'); });
     // Only the AI line itself rebuilds (it used to setState the whole
     // hub every 4s: banner, rows, every grid card).
     _aiTimer = Timer.periodic(const Duration(seconds: 4), (_) {
@@ -1991,6 +2898,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     });
     gateLoad(() {
       _loadHubShorts();
+      JavCatalogue.instance.loadLogos();
       JavCatalogue.instance.load().then((_) {
         if (!mounted) return;
         setState(() {
@@ -2024,8 +2932,30 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     }
   }
 
+  /// SupJav chip/row cleared by the return auto-recheck: fetch
+  /// the live browse again so SupJav cards actually arrive.
+  void _onVerifyRev() {
+    if (!mounted) return;
+    if (_VerifyState.blocked.containsKey('supjav') &&
+        !_VerifyState.isOk('supjav')) {
+      _supWasBlocked = true;
+    } else if (_supWasBlocked && _VerifyState.isOk('supjav')) {
+      _supWasBlocked = false;
+      // If SupJav was a chip in _verify, the chips' own reload
+      // callback already refreshes; do not run browse twice.
+      if (_query.isEmpty &&
+          !_verify.any((AdultSite s) => s.id == 'supjav')) {
+        _browseStarted = false;
+        _browseEnd = false;
+        _browseStale = 0;
+        _runBrowseLive(refresh: true);
+      }
+    }
+  }
+
   @override
   void dispose() {
+    _VerifyState.rev.removeListener(_onVerifyRev);
     _liveGen++;
     _debounce?.cancel();
     _liveRebuild?.cancel();
@@ -2058,6 +2988,23 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
           }
         }
         if (added == 0) break;
+        // Show page 1 at once (Part1/96): waiting for all 16
+        // kept the whole row on the loading placeholder while
+        // later feed pages were still fetching.
+        if (mounted && acc.isNotEmpty) {
+          setState(() => _hubShorts = acc.take(16).toList());
+          _prefetchRowImages(<(String, Map<String, String>)>[
+            for (final JavItem it in acc.skip(4).take(8))
+              if (isRealPosterUrl(it.poster))
+                (
+                  it.poster,
+                  <String, String>{
+                    ...imageHeadersFor(it.poster, siteId: it.site),
+                    'Referer': 'https://javtiful.com/shorts',
+                  }
+                ),
+          ]);
+        }
       }
       if (!mounted) return;
       setState(() {
@@ -2065,7 +3012,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         _hubShortsBusy = false;
       });
     } catch (e) {
-      debugPrint('hub shorts failed: $e');
+      if (kDebugMode) debugPrint('hub shorts failed: $e');
       if (mounted) setState(() => _hubShortsBusy = false);
     }
   }
@@ -2085,9 +3032,18 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   }
 
   void _onHubScroll() {
-    if (!_hubScroll.hasClients) return;
+    if (!_hubScroll.hasClients || _loadMoreQueued) return;
     final ScrollPosition pos = _hubScroll.position;
-    if (pos.pixels >= pos.maxScrollExtent - 1600) _loadMoreHub();
+    if (pos.pixels < pos.maxScrollExtent - 1600) return;
+    // 101: never fill+setState synchronously inside the scroll
+    // listener (mid-gesture, every tick near the end); coalesce
+    // to one post-frame page load. The footer path already
+    // queues post-frame and calls _loadMoreHub directly.
+    _loadMoreQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _loadMoreQueued = false;
+      if (mounted) _loadMoreHub();
+    });
   }
 
   /// Live sites land one by one (12 in parallel); a setState per
@@ -2099,7 +3055,22 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     if (_liveRebuild != null) return;
     _liveRebuild = Timer(const Duration(milliseconds: 90), () {
       _liveRebuild = null;
-      if (mounted) setState(() {});
+      if (!mounted) return;
+      // 101: a whole-hub rebuild (header, rows, every visible
+      // card) landing mid-fling froze identical frames; live
+      // cards prepend above the viewport anyway, so defer the
+      // rebuild until the scroll settles (capped ~0.7s so new
+      // cards/Verify chips never wait indefinitely; the run's
+      // finally setState still flushes the tail).
+      final bool scrolling = _hubScroll.hasClients &&
+          _hubScroll.position.isScrollingNotifier.value;
+      if (scrolling && _liveRebuildDeferrals < 8) {
+        _liveRebuildDeferrals++;
+        _scheduleLiveRebuild();
+        return;
+      }
+      _liveRebuildDeferrals = 0;
+      setState(() {});
     });
   }
 
@@ -2151,6 +3122,12 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   void _loadMoreHub() {
     if (!mounted || !AdultGate.open) return;
     if (!JavCatalogue.instance.loaded) return;
+    // The footer sits in a SliverToBoxAdapter, so it is built even when
+    // far below the screen. Without this check every new page asked for
+    // the next one, loading the whole catalogue frame after frame.
+    if (_hubScroll.hasClients && _hubScroll.position.extentAfter > 1600) {
+      return;
+    }
     final int added = _fillHub(60);
     if (added > 0 && mounted) setState(() {});
     if (_query.isNotEmpty) {
@@ -2229,6 +3206,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   /// fewer sources); live-only appends as its own card.
   /// Returns 1 when a new card landed, 0 when folded/duplicate.
   bool _foldLiveItem(JavItem i) {
+    _learnDuration(i);
     // JAV hub is the 12 javSites only: a western/adult item or
     // source (Sxyprn & co) never folds into a JAV card.
     if (!isJavSiteId(i.site)) return true;
@@ -2255,13 +3233,19 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   /// Folds one site's whole batch, then copies the hub list only once.
   /// Order matches the old one-by-one prepend (last item on top).
   /// Returns the cards that landed, in arrival order.
-  List<JavItem> _mergeLiveItems(Iterable<JavItem> items) {
+  List<JavItem> _mergeLiveItems(Iterable<JavItem> items,
+      {bool appendOnly = false}) {
     final List<JavItem> landed = <JavItem>[
       for (final JavItem i in items)
         if (!_foldLiveItem(i) && _hubSeen.add(_hubKeyOf(i))) i,
     ];
     if (landed.isNotEmpty) {
-      _hubItems = <JavItem>[...landed.reversed, ..._hubItems];
+      // appendOnly = Verify-return refresh (problems 58/66): new
+      // cards land below, so the exact cards/scroll/query the user
+      // left stay put. Prepending shifted everything under them.
+      _hubItems = appendOnly
+          ? <JavItem>[..._hubItems, ...landed]
+          : <JavItem>[...landed.reversed, ..._hubItems];
     }
     return landed;
   }
@@ -2269,7 +3253,9 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   /// Live browse-latest from all 12 JAV sites in parallel (hub
   /// open + each scroll page), merged with the catalogue above.
   Future<void> _runBrowseLive(
-      {bool more = false, bool refresh = false}) async {
+      {bool more = false,
+      bool refresh = false,
+      bool appendOnly = false}) async {
     if (!AdultGate.open || _browseRunning || _query.isNotEmpty) return;
     if (more && _browseEnd) return;
     // refresh re-fetches page 1 from every site (daily new videos
@@ -2304,9 +3290,11 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
           };
           if (hubIsBrowse) {
             final bool uncOnly = _uncOnly || _chip == 'Uncensored';
-            final List<JavItem> landed = _mergeLiveItems(uncOnly
-                ? r.items.where((JavItem i) => i.isUncensored)
-                : r.items);
+            final List<JavItem> landed = _mergeLiveItems(
+                uncOnly
+                    ? r.items.where((JavItem i) => i.isUncensored)
+                    : r.items,
+                appendOnly: appendOnly);
             fresh += landed.length;
             for (final JavItem i in landed) {
               if (cached.add(i.url)) _browseCache.add(i);
@@ -2352,7 +3340,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     }
   }
 
-  Future<void> _runLive({bool more = false}) async {
+  Future<void> _runLive({bool more = false, bool appendOnly = false}) async {
     if (!AdultGate.open) return;
     // Submit before the debounce fires must search the typed text, not
     // the previous query still sitting in _query.
@@ -2393,7 +3381,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         // Stale query results must not append under a newer query.
         if (!mounted || gen != _liveGen) return;
         raw += r.items.length;
-        fresh += _mergeLiveItems(r.items).length;
+        fresh += _mergeLiveItems(r.items, appendOnly: appendOnly).length;
         if (!more &&
             r.verify &&
             !_verify.any((AdultSite s) => s.id == r.site.id)) {
@@ -2424,7 +3412,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   }
 
   void _push(Widget w) {
-    pushOnce(context, MaterialPageRoute<void>(builder: (_) => w));
+    pushOnce(context, opaqueRoute<void>((_) => w));
   }
 
   // Visible-card list, rebuilt only when the hub list (or the admin
@@ -2505,7 +3493,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         // 2026-12-24 00:00).
         child: CustomScrollView(
         controller: _hubScroll,
-        cacheExtent: 800,
+        // 300, not 800 (Part1/94-98): 800 built ~5 offscreen
+        // grid rows whose posters competed with the visible
+        // actress/Shorts/Latest cards for the same line.
+        cacheExtent: 300,
         slivers: <Widget>[
           SliverToBoxAdapter(
             child: Column(children: <Widget>[
@@ -2540,8 +3531,11 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                   // single row, not two tall rows (Ruposh 23:59:
                   // wordmark/banner still much bigger than old).
                   Row(children: <Widget>[
-                    _jhCircle(Icons.chevron_left,
-                        () => Navigator.of(context).maybePop()),
+                    _jhCircle(Icons.chevron_left, () async {
+                      if (!await Navigator.of(context).maybePop()) {
+                        shellBackRequest?.call();
+                      }
+                    }),
                     const SizedBox(width: 8),
                     Image.memory(_javLogoBytes, height: 22),
                     const Spacer(),
@@ -2557,8 +3551,23 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                         _resetHub();
                       });
                       _runBrowseLive(refresh: true);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text(tr('Latest JAV videos'))));
+                      // 102: fixed full-width banner sat over the
+                      // bottom cards until it timed out. Floating,
+                      // safe-area margined, closeable/swipeable,
+                      // short-lived; a repeat tap replaces it.
+                      ScaffoldMessenger.of(context)
+                        ..hideCurrentSnackBar()
+                        ..showSnackBar(SnackBar(
+                          content: Text(tr('Latest JAV videos')),
+                          behavior: SnackBarBehavior.floating,
+                          margin: EdgeInsets.fromLTRB(12, 0, 12,
+                              MediaQuery.of(context).padding.bottom +
+                                  12),
+                          showCloseIcon: true,
+                          dismissDirection:
+                              DismissDirection.horizontal,
+                          duration: const Duration(seconds: 2),
+                        ));
                     }),
                     const SizedBox(width: 8),
                     _jhCircle(Icons.settings_outlined,
@@ -2568,8 +3577,21 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                 TextField(
                   controller: _search,
                   decoration: InputDecoration(
-                    hintText: tr('Search actresses, studios, codes…'),
-                    hintStyle: const TextStyle(color: Colors.white54),
+                    // Shorter hint + smaller type + compact icons
+                    // (93): the long hint truncated behind the
+                    // prefix/filter icons on a phone-width pill.
+                    hintText: _uiText('Search actress, studio, code…',
+                        'অভিনেত্রী, স্টুডিও, কোড খুঁজুন…',
+                        '女優・スタジオ・コード検索…'),
+                    hintStyle: const TextStyle(
+                        color: Colors.white54, fontSize: 13.5),
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 4, vertical: 13),
+                    prefixIconConstraints: const BoxConstraints(
+                        minWidth: 40, minHeight: 40),
+                    suffixIconConstraints: const BoxConstraints(
+                        minWidth: 36, minHeight: 40),
                     filled: true,
                     fillColor: const Color(0x8C280A32),
                     prefixIcon: const Icon(Icons.search, color: Colors.white70),
@@ -2591,6 +3613,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                         if (_search.text.isNotEmpty)
                           IconButton(
                             tooltip: 'Clear',
+                            visualDensity: VisualDensity.compact,
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                                minWidth: 36, minHeight: 40),
                             icon: const Icon(Icons.close, color: Colors.white70),
                             onPressed: () {
                               _debounce?.cancel();
@@ -2610,6 +3636,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                           ),
                         IconButton(
                           tooltip: tr('Filters'),
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                              minWidth: 36, minHeight: 40),
                           icon: Icon(Icons.tune,
                               color: _uncOnly ? const Color(0xFFFF2FB3) : Colors.white70),
                           onPressed: _openFilter,
@@ -2687,17 +3717,39 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                       builder: (BuildContext c, int line, Widget? w) =>
                           AnimatedSwitcher(
                       duration: const Duration(milliseconds: 400),
+                      // Sequential, never blended (85): the default
+                      // crossfade stacked old+new tagline text into
+                      // one ghosted double line for 400ms.
+                      switchOutCurve: const Interval(0, 0.45),
+                      switchInCurve: const Interval(0.55, 1),
+                      // Top-aligned stack: a 2-line tagline grows
+                      // the box instead of clipping mid-switch.
+                      layoutBuilder: (Widget? cur, List<Widget> prev) =>
+                          Stack(alignment: Alignment.centerLeft,
+                              children: <Widget>[...prev, if (cur != null) cur]),
                       child: Text(
-                        tr(const <String>[
-                          'Not sure which JAV to watch? Ask me 🫦',
-                          'Tell me the story, I will find the code',
-                          'Uncensored, amateur, married wife — whatever you want, just say it',
-                          'Ask me — chat to find your video',
-                        ][line]),
+                        <String>[
+                          _uiText('Not sure which JAV to watch? Ask me 🫦',
+                              'বুঝতে পারছো না কোন JAV দেখবে? আমাকে জিজ্ঞেস করো 🫦',
+                              'どのJAVを観るか迷ってる？聞いて 🫦'),
+                          _uiText('Tell me the story, I will find the code',
+                              'কাহিনীটা বলো, আমি কোড খুঁজে দিচ্ছি',
+                              'ストーリーを言って、コードを探すよ'),
+                          _uiText(
+                              'Uncensored, amateur, married wife — whatever you want, just say it',
+                              'আনসেন্সরড, অ্যামেচার, বিবাহিত স্ত্রী — যা চাও শুধু বলো',
+                              '無修正、アマチュア、人妻 ― 何でも言って'),
+                          _uiText('Ask me — chat to find your video',
+                              'আমাকে জিজ্ঞেস করো — কথা বললেই ভিডিও খুঁজে দেব',
+                              '聞いて ― チャットで動画を探すよ'),
+                        ][line],
                         key: ValueKey<int>(line),
+                        maxLines: 3,
+                        softWrap: true,
                         style: const TextStyle(
                             color: Colors.white,
-                            fontSize: 15,
+                            fontSize: 14.5,
+                            height: 1.25,
                             fontWeight: FontWeight.w700),
                       ),
                     ))),
@@ -2706,55 +3758,94 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                 ),
               ),
             ),
-            // SupJav Verify row ONLY when SupJav truly answered
-            // blocked and is not already verified, and never
-            // duplicated beside its Verify chip. It used to render
-            // unconditionally forever (sthayi chip, video 22:36),
-            // never rechecked after the browser, so it could
-            // never disappear. After Verify: recheck; reachable
-            // clears it everywhere (persisted) + live refresh.
-            ValueListenableBuilder<int>(
+          ],
+          // ONE reserved Verify slot (95): the SupJav row / Verify
+          // chips used to insert above Studios when a blocked site
+          // registered mid-scroll, pushing every row below down
+          // (first Studios tile cut mid-push) and collapsing again
+          // when cleared. The slot is always 56 high; the row or
+          // the chips fill it in place, clearing leaves it empty —
+          // Studios never moves. SupJav row only when SupJav truly
+          // answered blocked, is not verified, and is not already
+          // a chip; row + other chips = chips with SupJav first.
+          SizedBox(
+            height: 56,
+            child: ValueListenableBuilder<int>(
               valueListenable: _VerifyState.rev,
               builder: (BuildContext c, int rev, Widget? w) {
-                final bool show = _VerifyState.blocked
-                        .containsKey('supjav') &&
+                final AdultSite sup = javSites
+                    .firstWhere((AdultSite s) => s.id == 'supjav');
+                final bool supRow = _query.isEmpty &&
+                    _VerifyState.blocked.containsKey('supjav') &&
                     !_VerifyState.isOk('supjav') &&
                     !_verify.any((AdultSite s) => s.id == 'supjav');
-                if (!show) return const SizedBox.shrink();
-                Future<void> verifySupJav() async {
-                  if (!AdultGate.open || _verifyChecked) return;
-                  setState(() => _verifyChecked = true);
-                  _VerifyState.opened.add('supjav');
-                  await browse('https://supjav.com/');
-                  if (!mounted) return;
-                  final AdultSite site = javSites.firstWhere(
-                      (AdultSite s) => s.id == 'supjav');
-                  final bool ok =
-                      await _VerifyState.recheck(site, '');
-                  if (!mounted) return;
-                  setState(() => _verifyChecked = false);
-                  if (ok) _runBrowseLive(refresh: true);
+                final bool hasChips = _verify.any((AdultSite s) =>
+                    s.id != 'hqporner' && !_VerifyState.isOk(s.id));
+                if (hasChips) {
+                  return Align(
+                    alignment: Alignment.centerLeft,
+                    child: _verifyChips(
+                        supRow
+                            ? <AdultSite>[sup, ..._verify]
+                            : _verify,
+                        _verifyOpened, _query, () async {
+                      if (_query.isNotEmpty) {
+                        await _runLive(appendOnly: true);
+                      } else {
+                        _browseStarted = false;
+                        _browseEnd = false;
+                        _browseStale = 0;
+                        await _runBrowseLive(refresh: true, appendOnly: true);
+                      }
+                    }),
+                  );
                 }
-
+                if (!supRow) return const SizedBox.shrink();
+                final bool checking =
+                    _VerifyState.checking.contains('supjav');
+                final bool still =
+                    _VerifyState.stillBlocked.contains('supjav');
                 return Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
                   child: InkWell(
-                    onTap: verifySupJav,
+                    onTap: checking
+                        ? null
+                        : () {
+                            if (AdultGate.open) {
+                              _VerifyState.openVerify(sup, '');
+                            }
+                          },
                     child: Row(children: <Widget>[
                       Checkbox(
-                        value: _verifyChecked,
-                        onChanged: (bool? v) => verifySupJav(),
+                        value: checking,
+                        onChanged: checking
+                            ? null
+                            : (bool? v) {
+                                if (AdultGate.open) {
+                                  _VerifyState.openVerify(sup, '');
+                                }
+                              },
                       ),
-                      Expanded(child: Text(
-                          tr('Please complete the human verification to get started') +
-                              ' — ' +
-                              tr('Verify · SupJav'))),
+                      Expanded(
+                          child: Text(
+                        checking
+                            ? tr('Checking SupJav…')
+                            : still
+                                ? tr('Still blocked') +
+                                    ' — ' +
+                                    tr('Verify · SupJav')
+                                : tr('Please complete the human verification to get started') +
+                                    ' — ' +
+                                    tr('Verify · SupJav'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      )),
                     ]),
                   ),
                 );
               },
             ),
-          ],
+          ),
           if (actressHit.isNotEmpty)
             ListTile(
               leading: const CircleAvatar(child: Icon(Icons.person)),
@@ -2770,16 +3861,6 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               subtitle: const Text('Studio'),
               onTap: () => _push(StudioVideosScreen(prefix: studioHit)),
             ),
-          _verifyChips(_verify, _verifyOpened, _query, () async {
-            if (_query.isNotEmpty) {
-              await _runLive();
-            } else {
-              _browseStarted = false;
-              _browseEnd = false;
-              _browseStale = 0;
-              await _runBrowseLive(refresh: true);
-            }
-          }),
             ])),
           // Catalogue still parsing: Studios/Actresses/Shorts do
           // not need it, so the whole hub must not sit behind one
@@ -2809,9 +3890,15 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
           ] else ...<Widget>[
             SliverToBoxAdapter(
                 child: Column(children: <Widget>[
-              _hubRow(context, tr('Studios'), tr('See All'),
+              _hubRow(
+                  context,
+                  tr('Studios'),
+                  tr('See All'),
                   () => _push(const JavStudiosScreen()),
-                  _studioTiles(context)),
+                  ValueListenableBuilder<int>(
+                      valueListenable: JavCatalogue.instance.logoTick,
+                      builder: (BuildContext c, int tick, Widget? child) =>
+                          _studioTiles(context))),
               _hubRow(context, tr('Actresses'), tr('See All'),
                   // JAV hub See All = JAV actresses only, JAV theme
                   // (old app) — never the generic all-Stars page.
@@ -2905,7 +3992,11 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   Widget _hubRow(BuildContext context, String title, String seeAll,
       VoidCallback onSeeAll, Widget child) {
     // Old .jh-sec panel: translucent, pink border, pink bar title.
-    return Container(
+    // RepaintBoundary (101): the Studios marquee and loading
+    // shimmers repaint continuously; without a boundary each
+    // repaint dragged the whole header sliver with it.
+    return RepaintBoundary(
+        child: Container(
       margin: const EdgeInsets.fromLTRB(12, 14, 12, 0),
       padding: const EdgeInsets.fromLTRB(0, 12, 0, 10),
       decoration: BoxDecoration(
@@ -2952,12 +4043,12 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             ),
             child,
           ]),
-    );
+        ));
   }
 
   // JAV studios: old JVH_STU_ORD/JVH_LOGO seed (996/647).
 
-  Widget _javStudioLogo(String name) {
+  Widget _javStudioLogo(String name, {bool priority = false}) {
     final JavCatalogue cat = JavCatalogue.instance;
     final String url = cat.javStudioLogoFor(name);
     final String bgHex = cat.javStudioLogoBg[name] ?? '';
@@ -2966,28 +4057,39 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       final int? n = int.tryParse(bgHex.substring(1), radix: 16);
       if (n != null) bg = Color(0xFF000000 | n);
     }
-    Widget letter() => Center(
-        child: Text(name,
-            maxLines: 2,
-            textAlign: TextAlign.center,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-                color: _letterInk(bg),
-                fontSize: 13,
-                fontWeight: FontWeight.w900)));
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white24),
-      ),
-      child: url.isEmpty
-          ? letter()
-          : _exactLogoImage(url, letter,
-              lightInk: bg.computeLuminance() <= 0.5),
-    );
+    // Plain-text tile (no exact logo): the name inside IS the
+    // tile, shrunk to fit on up to 3 lines — 'Tameike Goro…'
+    // truncated at 13px in the 84px tile (93).
+    Widget letter(Color ink) => Padding(
+        padding: const EdgeInsets.all(6),
+        child: Center(
+            child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: SizedBox(
+                    width: 72,
+                    child: Text(name,
+                        maxLines: 3,
+                        textAlign: TextAlign.center,
+                        softWrap: true,
+                        style: TextStyle(
+                            color: ink,
+                            fontSize: 14,
+                            height: 1.15,
+                            fontWeight: FontWeight.w900))))));
+    if (url.isEmpty) {
+      return Container(
+        width: double.infinity,
+        height: double.infinity,
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: Colors.white24),
+        ),
+        child: letter(_letterInk(bg)),
+      );
+    }
+    return _exactLogoImage(url, letter,
+        bg: bg, radius: 16, border: Colors.white24, priority: priority);
   }
 
   Widget _studioTiles(BuildContext context) {
@@ -3015,16 +4117,13 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
           padding: const EdgeInsets.only(right: 10),
           child: InkWell(
             onTap: () => _push(JavStudioVideosScreen(name: tiles[i])),
+            // Logo fills the whole tile (93): the name printed
+            // below duplicated the plain-text tile's own name
+            // and truncated long studio names.
             child: SizedBox(
               width: 84,
-              child: Column(children: <Widget>[
-                Expanded(child: _javStudioLogo(tiles[i])),
-                const SizedBox(height: 3),
-                Text(tiles[i],
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 11)),
-              ]),
+              height: 92,
+              child: _javStudioLogo(tiles[i], priority: i < 5),
             ),
           ),
         ),
@@ -3039,11 +4138,17 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       for (final StarItem st in _hubStars)
         <String>[st.name, st.photo, st.photoFallback],
     ];
+    // 103: name box is a fixed two-line height (below), so the
+    // row height is exact at any text scale instead of names
+    // wrapping 1-vs-2 lines unevenly inside a fixed 104.
+    final double nameH =
+        MediaQuery.textScalerOf(context).scale(11) * 2 * 1.3;
+    final double rowH = 76 + nameH;
     if (tiles.isEmpty) {
       // Same height as the loaded row: no layout jump when the
       // stars feed lands.
-      return const SizedBox(
-          height: 104,
+      return SizedBox(
+          height: rowH,
           child: Padding(
               padding: EdgeInsets.symmetric(horizontal: 14),
               child: Align(
@@ -3051,9 +4156,13 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                   child: Text('Actresses loading…'))));
     }
     return SizedBox(
-      height: 104,
+      height: rowH,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
+        // Visible circles only (Part1/94): the default cache
+        // built offscreen circles whose photos queued ahead
+        // of the ones on screen.
+        cacheExtent: 0,
         padding: const EdgeInsets.symmetric(horizontal: 10),
         itemCount: tiles.length,
         itemBuilder: (BuildContext c, int i) {
@@ -3065,7 +4174,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               onTap: () => _push(ActressProfileScreen(
                   name: name, star: star, javTheme: true)),
               child: SizedBox(
-                width: 72,
+                width: 80,
                 child: Column(children: <Widget>[
                   Container(
                     decoration: BoxDecoration(
@@ -3086,14 +4195,25 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                       child: SizedBox(
                         width: 64,
                         height: 64,
-                        child: _starPhoto(star),
+                        child: _starPhoto(star, cacheWidth: 192),
                       ),
                     ),
                   ),
                   const SizedBox(height: 4),
-                  Text(name, maxLines: 2, textAlign: TextAlign.center,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 11)),
+SizedBox(
+                    height: nameH,
+                    child: Text(name,
+                        maxLines: 2,
+                        textAlign: TextAlign.center,
+                        softWrap: true,
+                        overflow: TextOverflow.ellipsis,
+                        strutStyle: const StrutStyle(
+                            fontSize: 10.5,
+                            height: 1.3,
+                            forceStrutHeight: true),
+                        style: const TextStyle(
+                            fontSize: 10.5, height: 1.3)),
+                  ),
                 ]),
               ),
             ),
@@ -3140,7 +4260,12 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     const List<String> tabs = <String>[
       'Latest', 'Popular', 'Most Viewed', 'Top Rated'
     ];
-    return Padding(
+    // 103: a plain Row cut the last tab off the right edge
+    // (worse in Bangla/Japanese labels / large text scale).
+    // Same look, horizontally scrollable with end padding so
+    // the last tab is fully reachable, never clipped.
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
       padding: const EdgeInsets.fromLTRB(12, 16, 12, 0),
       child: Row(
         children: <Widget>[
@@ -3168,6 +4293,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                             width: 2)),
                   ),
                   child: Text(tr(t),
+                      maxLines: 1,
+                      softWrap: false,
                       style: TextStyle(
                           fontSize: 14,
                           fontWeight: _chip == t
@@ -3199,15 +4326,24 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
 
   Widget _categoryChips(BuildContext context) {
     return SizedBox(
-      height: 44,
+      // 103: 44 with 10 top padding left 34 for the chip, so
+      // labels clipped at larger text scales; 48 with balanced
+      // padding keeps the whole chip + label inside the row.
+      height: 48,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+        // Visible chips only (101): offscreen chips built on
+        // every hub rebuild for no benefit.
+        cacheExtent: 0,
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
         itemCount: _javCategories.length,
         itemBuilder: (BuildContext c, int i) => Padding(
           padding: const EdgeInsets.only(right: 8),
           child: ActionChip(
-            label: Text(tr(_javCategories[i])),
+            label: Text(tr(_javCategories[i]),
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.ellipsis),
             backgroundColor: _catSel == _javCategories[i]
                 ? const Color(0xFFFF2FB3)
                 : const Color(0xFF1A0A20),
@@ -3254,6 +4390,18 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
 /// scale) and their chip disappears everywhere at once; the
 /// Adult hub category rows no longer repeat the same chip in
 /// every row — they register here and the hub shows it once.
+///
+/// Return flow (56/59/95): tapping a chip opens the site HOME in
+/// the browser (fewest redirects — the search URL bounced through
+/// challenge + search + language hops and the address bar
+/// flickered for ~7 s; clearance is host-wide, search is not
+/// needed to verify). A GLOBAL lifecycle observer (not per-chip:
+/// the chip widget can be disposed while the browser is up, and
+/// the resumed event then reached nobody) auto-rechecks every
+/// opened site on return — cookie-flush delay, one retry — and
+/// clears the chip only on proven reachability. Still blocked
+/// is said honestly and the chip reopens the browser; a timeout
+/// is neither cleared nor called blocked, it stays Recheck.
 class _VerifyState {
   static final ValueNotifier<int> rev = ValueNotifier<int>(0);
   static final Map<String, AdultSite> blocked =
@@ -3261,8 +4409,16 @@ class _VerifyState {
   static final Map<String, String> blockedQuery =
       <String, String>{};
   static final Set<String> opened = <String>{};
+  // Recheck in flight / proven still blocked after a return.
+  static final Set<String> checking = <String>{};
+  static final Set<String> stillBlocked = <String>{};
+  static final Set<String> _awaitingReturn = <String>{};
+  static final Map<String, Future<bool>> _inFlight =
+      <String, Future<bool>>{};
   static final Map<String, int> _okUntil = <String, int>{};
   static bool _loaded = false;
+  static bool _observerOn = false;
+  static final _VerifyLifecycle _lifecycle = _VerifyLifecycle();
 
   static bool isOk(String id) =>
       (_okUntil[id] ?? 0) > DateTime.now().millisecondsSinceEpoch;
@@ -3280,7 +4436,14 @@ class _VerifyState {
     });
   }
 
+  static void _ensureObserver() {
+    if (_observerOn) return;
+    _observerOn = true;
+    WidgetsBinding.instance.addObserver(_lifecycle);
+  }
+
   static Future<void> load() async {
+    _ensureObserver();
     if (_loaded) return;
     _loaded = true;
     try {
@@ -3297,7 +4460,7 @@ class _VerifyState {
         }
       }
     } catch (e) {
-      debugPrint('verify state load failed: $e');
+      if (kDebugMode) debugPrint('verify state load failed: $e');
     }
     // Anything verified in a past session never chips again
     // until its clearance window expires.
@@ -3318,32 +4481,137 @@ class _VerifyState {
     blocked.remove(id);
     blockedQuery.remove(id);
     opened.remove(id);
+    stillBlocked.remove(id);
+    _awaitingReturn.remove(id);
     _okUntil[id] = DateTime.now().millisecondsSinceEpoch +
         const Duration(hours: 6).inMilliseconds;
     setPref('onair_verify_ok_v1', jsonEncode(_okUntil));
     _bump();
   }
 
-  /// Recheck one site after Verify: reachable (items or a plain
-  /// non-blocked answer) clears the chip everywhere and persists;
-  /// still blocked keeps exactly one chip.
-  static Future<bool> recheck(AdultSite s, String query) async {
-    final LiveSiteResult r = await liveSearchSite(
-        s, query.isEmpty ? 'a' : query);
-    if (!r.verify) {
-      markOk(s.id);
-      return true;
-    }
+  /// Open the Verify browser on the site home and arm the
+  /// auto-recheck for the return. browse() may complete on
+  /// launch, not on close, so nothing rechecks on its return —
+  /// rechecking then raced the user still solving the challenge
+  /// (and a timeout verdict could false-clear the chip).
+  static Future<void> openVerify(AdultSite s, String query) async {
+    _ensureObserver();
+    if (query.isNotEmpty) blockedQuery[s.id] = query;
     opened.add(s.id);
+    stillBlocked.remove(s.id);
+    _awaitingReturn.add(s.id);
     _bump();
-    return false;
+    await browse('${s.base}/', returnToCaller: true);
+  }
+
+  /// Back from the Verify browser (app resumed): auto-recheck
+  /// every opened site without another tap. Short delay first —
+  /// the WebView clearance cookie may not be flushed to the
+  /// cookie jar the native fetch reads the instant we resume —
+  /// and one retry, so a slow flush never leaves a stale
+  /// "Verify done? Recheck" chip behind (59).
+  static void onReturned() {
+    if (_awaitingReturn.isEmpty) return;
+    final List<AdultSite> sites = <AdultSite>[
+      for (final String id in _awaitingReturn)
+        if (blocked[id] != null)
+          blocked[id]!
+        else
+          for (final AdultSite s in allAdultSites)
+            if (s.id == id) s,
+    ];
+    _awaitingReturn.clear();
+    if (sites.isEmpty) return;
+    () async {
+      await Future<void>.delayed(
+          const Duration(milliseconds: 900));
+      await Future.wait(sites.map((AdultSite s) async {
+        if (await recheck(s, blockedQuery[s.id] ?? '')) return;
+        await Future<void>.delayed(
+            const Duration(milliseconds: 3500));
+        await recheck(s, blockedQuery[s.id] ?? '');
+      }));
+    }();
+  }
+
+  /// Recheck one site after Verify. True only on proven
+  /// reachability (items, a non-blocked answer, or the site home
+  /// answering non-blocked — a zero-card JAV search is not a
+  /// block wall). Proven blocked keeps exactly one honest chip;
+  /// timeout/unreachable keeps Recheck, never a false clear.
+  /// Concurrent callers (many chip instances) share one flight.
+  static Future<bool> recheck(AdultSite s, String query) {
+    final Future<bool>? running = _inFlight[s.id];
+    if (running != null) return running;
+    _ensureObserver();
+    final Future<bool> flight = _recheckInner(s, query);
+    _inFlight[s.id] = flight;
+    flight.whenComplete(() => _inFlight.remove(s.id));
+    return flight;
+  }
+
+  static Future<bool> _recheckInner(
+      AdultSite s, String query) async {
+    checking.add(s.id);
+    _bump();
+    try {
+      final LiveSiteResult r = await liveSearchSite(
+          s, query.isEmpty ? 'a' : query);
+      if (r.items.isNotEmpty || r.reachable) {
+        markOk(s.id);
+        return true;
+      }
+      if (r.verify) {
+        // Search still walled: confirm on the home the user
+        // actually verified. Home non-blocked = clearance took,
+        // the search wall was a zero-card/path artefact.
+        final AdultFetchResult home =
+            await adultGet('${s.base}/', timeoutSec: 8);
+        if (home.ok && !home.blocked) {
+          markOk(s.id);
+          return true;
+        }
+        if (home.blocked) {
+          opened.add(s.id);
+          stillBlocked.add(s.id);
+          return false;
+        }
+        // Home unreachable: unknown, not proven blocked.
+        opened.add(s.id);
+        stillBlocked.remove(s.id);
+        return false;
+      }
+      // Timeout / unreachable: neither cleared nor blocked.
+      opened.add(s.id);
+      stillBlocked.remove(s.id);
+      return false;
+    } catch (e) {
+      if (kDebugMode) debugPrint('verify recheck ${s.id} failed: $e');
+      opened.add(s.id);
+      return false;
+    } finally {
+      checking.remove(s.id);
+      _bump();
+    }
+  }
+}
+
+class _VerifyLifecycle with WidgetsBindingObserver {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _VerifyState.onReturned();
+    }
   }
 }
 
 /// Verify chips for blocked live sites (never silently dropped):
-/// tap opens the site in the browser; on return (app resumed) or
-/// second tap the site is rechecked and, once reachable, the
-/// chip is removed everywhere (persisted via [_VerifyState]).
+/// tap opens the site home in the browser; the global observer
+/// auto-rechecks on return and the chip clears everywhere once
+/// reachable (persisted via [_VerifyState]). Fixed 48-high
+/// single row, horizontally scrollable: label changes
+/// (Verify → Checking → Still blocked) and chip count never
+/// grow the row and push the content below (95).
 class _VerifyChips extends StatefulWidget {
   const _VerifyChips(this.sites, this.opened, this.query, this.recheck);
   final List<AdultSite> sites;
@@ -3354,18 +4622,21 @@ class _VerifyChips extends StatefulWidget {
   State<_VerifyChips> createState() => _VerifyChipsState();
 }
 
-class _VerifyChipsState extends State<_VerifyChips>
-    with WidgetsBindingObserver {
-  bool _rechecking = false;
+class _VerifyChipsState extends State<_VerifyChips> {
+  // Sites already reloaded for after their chip cleared, so the
+  // rev listener fires the page reload once per clearing.
+  final Set<String> _reloadedFor = <String>{};
+  final Set<String> _seenBlocked = <String>{};
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     _VerifyState.load();
     for (final AdultSite s in widget.sites) {
       _VerifyState.markBlocked(s, widget.query);
+      if (!_VerifyState.isOk(s.id)) _seenBlocked.add(s.id);
     }
+    _VerifyState.rev.addListener(_onRev);
   }
 
   @override
@@ -3373,42 +4644,34 @@ class _VerifyChipsState extends State<_VerifyChips>
     super.didUpdateWidget(old);
     for (final AdultSite s in widget.sites) {
       _VerifyState.markBlocked(s, widget.query);
+      if (!_VerifyState.isOk(s.id)) _seenBlocked.add(s.id);
     }
   }
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
+    _VerifyState.rev.removeListener(_onRev);
     super.dispose();
   }
 
-  /// Back from the Verify browser: recheck opened sites without
-  /// waiting for another tap; success clears every chip.
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed || _rechecking) return;
-    final List<AdultSite> pending = widget.sites
-        .where((AdultSite s) =>
-            widget.opened.contains(s.id) ||
-            _VerifyState.opened.contains(s.id))
-        .toList();
-    if (pending.isEmpty) return;
-    _rechecking = true;
-    () async {
-      bool anyOk = false;
-      for (final AdultSite s in pending) {
-        if (await _VerifyState.recheck(
-            s,
-            widget.query.isEmpty
-                ? (_VerifyState.blockedQuery[s.id] ?? '')
-                : widget.query)) {
-          anyOk = true;
+  /// A chip cleared (auto-recheck on return, or another page's
+  /// recheck): reload this page's live lane once so the site's
+  /// cards actually arrive, not just its chip vanishing.
+  void _onRev() {
+    if (!mounted) return;
+    bool fire = false;
+    for (final AdultSite s in widget.sites) {
+      if (_VerifyState.isOk(s.id)) {
+        if (_seenBlocked.contains(s.id) && _reloadedFor.add(s.id)) {
           widget.opened.remove(s.id);
+          fire = true;
         }
+      } else {
+        _seenBlocked.add(s.id);
+        _reloadedFor.remove(s.id);
       }
-      _rechecking = false;
-      if (anyOk && mounted) await widget.recheck();
-    }();
+    }
+    if (fire) widget.recheck();
   }
 
   @override
@@ -3423,42 +4686,64 @@ class _VerifyChipsState extends State<_VerifyChips>
                 s.id != 'hqporner' && !_VerifyState.isOk(s.id))
             .toList();
         if (shown.isEmpty) return const SizedBox.shrink();
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(14, 4, 14, 4),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 4,
+        return SizedBox(
+          height: 48,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
             children: shown.map((AdultSite s) {
+              final bool checking =
+                  _VerifyState.checking.contains(s.id);
+              final bool still =
+                  _VerifyState.stillBlocked.contains(s.id);
               final bool wasOpened = widget.opened.contains(s.id) ||
                   _VerifyState.opened.contains(s.id);
-              return ActionChip(
-                avatar: const Icon(Icons.verified_user, size: 16),
-                label: Text(wasOpened
-                    ? 'Verify done? Recheck ${s.name}'
-                    : 'Verify ${s.name}'),
-                onPressed: () async {
-                  if (!AdultGate.open) return;
-                  if (wasOpened) {
-                    final bool ok = await _VerifyState.recheck(
-                        s,
-                        widget.query.isEmpty
-                            ? (_VerifyState.blockedQuery[s.id] ?? '')
-                            : widget.query);
-                    if (ok) {
-                      widget.opened.remove(s.id);
-                      await widget.recheck();
-                    }
-                  } else {
-                    widget.opened.add(s.id);
-                    _VerifyState.opened.add(s.id);
-                    _VerifyState._bump();
-                    final String q = widget.query.isEmpty
-                        ? (_VerifyState.blockedQuery[s.id] ?? '')
-                        : widget.query;
-                    await browse(
-                        q.isEmpty ? s.browseUrl() : s.searchUrl(q));
-                  }
-                },
+              return Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: Center(
+                  child: ActionChip(
+                    avatar: checking
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 2))
+                        : const Icon(Icons.verified_user, size: 16),
+                    label: Text(checking
+                        ? 'Checking ${s.name}…'
+                        : still
+                            ? 'Still blocked · Verify ${s.name}'
+                            : wasOpened
+                                ? 'Verify done? Recheck ${s.name}'
+                                : 'Verify ${s.name}'),
+                    onPressed: checking
+                        ? null
+                        : () async {
+                            if (!AdultGate.open) return;
+                            final String q = widget.query.isEmpty
+                                ? (_VerifyState.blockedQuery[s.id] ??
+                                    '')
+                                : widget.query;
+                            if (wasOpened && !still) {
+                              // Manual recheck (auto-recheck on
+                              // return is the normal path).
+                              final bool ok =
+                                  await _VerifyState.recheck(s, q);
+                              if (ok) {
+                                widget.opened.remove(s.id);
+                                await widget.recheck();
+                              }
+                            } else {
+                              // First tap, or still blocked after
+                              // a return: (re)open the browser —
+                              // a failed verify must never trap
+                              // the user in recheck-only taps.
+                              widget.opened.add(s.id);
+                              await _VerifyState.openVerify(s, q);
+                            }
+                          },
+                  ),
+                ),
               );
             }).toList(),
           ),
@@ -3474,18 +4759,27 @@ Widget _verifyChips(List<AdultSite> sites, Set<String> opened,
 
 /// Hub-level chips, shown ONCE under the Adult tiles: category
 /// rows register blocked sites here instead of repeating the
-/// same Verify chip in every row.
+/// same Verify chip in every row. Reserved slot is exactly the
+/// chip row height (48): a blocked site registering mid-scroll
+/// fills it in place instead of pushing Studios/rows down, and
+/// clearing leaves the same empty slot (95).
 Widget _hubVerifyChips() {
-  return ValueListenableBuilder<int>(
-    valueListenable: _VerifyState.rev,
-    builder: (BuildContext c, int rev, Widget? w) {
-      final List<AdultSite> sites = _VerifyState.blocked.values
-          .where((AdultSite s) => !_VerifyState.isOk(s.id))
-          .toList();
-      if (sites.isEmpty) return const SizedBox.shrink();
-      return _VerifyChips(
-          sites, _VerifyState.opened, '', () async {});
-    },
+  return SizedBox(
+    height: 48,
+    child: ValueListenableBuilder<int>(
+      valueListenable: _VerifyState.rev,
+      builder: (BuildContext c, int rev, Widget? w) {
+        final List<AdultSite> sites = _VerifyState.blocked.values
+            .where((AdultSite s) => !_VerifyState.isOk(s.id))
+            .toList();
+        if (sites.isEmpty) return const SizedBox.shrink();
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: _VerifyChips(
+              sites, _VerifyState.opened, '', () async {}),
+        );
+      },
+    ),
   );
 }
 
@@ -3541,6 +4835,11 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
       if (mounted) setState(() {});
     });
     gateLoad(() {
+      // Logo-first: strip paints when logo data lands, not after
+      // the full catalogue build (16/51/89/90).
+      JavCatalogue.instance.loadLogos().then((_) {
+        if (mounted) setState(() {});
+      });
       JavCatalogue.instance.load().then((_) {
         if (mounted) setState(() {});
       });
@@ -3548,7 +4847,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
   }
 
   void _push(Widget w) => pushOnce(
-      context, MaterialPageRoute<void>(builder: (_) => w));
+      context, opaqueRoute<void>((_) => w));
 
   Widget _tile(String label, IconData icon, Color a, Color b,
       VoidCallback onTap) {
@@ -3626,18 +4925,48 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
     ].take(24).toList();
     final List<List<String>> strip =
         logoStudios.isNotEmpty ? logoStudios : cat.studioList.take(24).toList();
+    // No fixed AppBar (53): the header is the first list item
+    // and scrolls away with the content instead of staying
+    // pinned over it; bottom padding below already clears the
+    // floating nav.
     return Scaffold(
-      appBar: AppBar(title: const Text('Adult 18+')),
       body: ListView.builder(
-        // Build/fetch rows just ahead of the viewport (old IO
-        // lazy), not the whole 40-row hub at once.
-        cacheExtent: 700,
+        // 300, not 700 (Part2/16,51,89): offscreen rows fired
+        // 14-site searches competing with visible thumbnails.
+        cacheExtent: 300,
+        // Part2/89: bottom padding clears floating nav.
+        padding: EdgeInsets.only(
+            bottom: 96 + MediaQuery.paddingOf(context).bottom),
         itemCount: 2 + _adultCategories.length,
         itemBuilder: (BuildContext context, int i) {
           if (i == 0) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                  4, MediaQuery.paddingOf(context).top + 4, 14, 0),
+              child: Row(
+                children: <Widget>[
+                  IconButton(
+                    tooltip: tr('Back'),
+                    icon: const Icon(Icons.arrow_back),
+                    // Pushed hub pops to its parent; hub as the
+                    // Adult tab has no route to pop — the arrow was
+                    // dead there while system Back went Home
+                    // (problem 66). Same step as system Back now.
+                    onPressed: () async {
+                      if (!await Navigator.of(context).maybePop()) {
+                        shellBackRequest?.call();
+                      }
+                    },
+                  ),
+                  const Text('Adult 18+',
+                      style: TextStyle(
+                          fontSize: 20, fontWeight: FontWeight.w800)),
+                ],
+              ),
+            ),
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 12, 14, 0),
               child: GridView.count(
@@ -3679,9 +5008,22 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
               children: <Widget>[
                 _header('Studios', () => _push(const StudiosScreen())),
                 if (strip.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 14),
-                    child: Text('Studio logos loading…'),
+                  // Same height as the 2 marquee rows it becomes
+                  // (22/53): logos landing used to grow this
+                  // block from one text line to 184px and shove
+                  // every category row down mid-scroll.
+                  SizedBox(
+                    height: 184,
+                    child: Padding(
+                      padding:
+                          const EdgeInsets.symmetric(horizontal: 14),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(cat.loaded && !cat.logosReady
+                            ? 'Studio logos unavailable'
+                            : 'Studio logos loading…'),
+                      ),
+                    ),
                   )
                 else
                   // Old Adult hub marquee: 2 rows opposite ways —
@@ -3713,8 +5055,10 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                                   children: <Widget>[
                                     Expanded(
                                         child: _StudioLogo(
+                                            key: ValueKey<String>(name),
                                             name: name,
-                                            domain: strip[idx][1])),
+                                            domain: strip[idx][1],
+                                            priority: j < 5)),
                                     const SizedBox(height: 3),
                                     Text(
                                         name.isEmpty ? 'Javtiful' : name,
@@ -3783,12 +5127,18 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
     }
   }
   List<JavItem> _items = <JavItem>[];
+  // Over-cap cards held back while sites are still landing;
+  // appended (never inserted) once the search settles.
+  List<JavItem> _reserve = <JavItem>[];
+  bool _settled = false;
   bool _busy = true;
   bool _started = false;
+  final Set<String> _verifySeenHere = <String>{};
 
   @override
   void initState() {
     super.initState();
+    _VerifyState.rev.addListener(_onVerifyRev);
     final List<JavItem>? cached = _rowCache[widget.name];
     if (cached != null && cached.isNotEmpty) {
       _items = cached;
@@ -3804,9 +5154,34 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
 
   bool _loading = false;
 
+  /// A site this row saw blocked (Trexporn chip, 59) verified
+  /// and cleared: reload once so its cards land in the row,
+  /// append-only merge keeps shown cards in place.
+  void _onVerifyRev() {
+    if (!mounted || _loading || !AdultGate.open) return;
+    final List<String> cleared = _verifySeenHere
+        .where((String id) => _VerifyState.isOk(id))
+        .toList();
+    if (cleared.isEmpty) return;
+    _verifySeenHere.removeAll(cleared);
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _VerifyState.rev.removeListener(_onVerifyRev);
+    super.dispose();
+  }
+
   Future<void> _load() async {
     if (_loading) return;
     _loading = true;
+    if (_items.isEmpty) {
+      // Fresh/Retry load re-arms the per-site cap; a refresh
+      // behind shown cards keeps their order untouched.
+      _settled = false;
+      _reserve = <JavItem>[];
+    }
     if (mounted && !_busy && _items.isEmpty) {
       setState(() => _busy = true);
     }
@@ -3822,32 +5197,53 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
       // row sat on skeleton cards until the slowest site answered
       // (root cause of the long 'X loading...' rows). Each site's
       // cards now render the moment that site lands.
-      void merge(List<JavItem> incoming) {
-        if (!mounted || incoming.isEmpty) return;
-        final Set<String> seen =
-            _items.map((JavItem it) => it.url).toSet();
+      // Append-only, stable order (20/22/53): a shown card never
+      // moves or drops. The old balanced rebuild re-ran its cap
+      // over [...shown, ...new] on every site landing: the cap
+      // only bit once 12 cards existed, so the fastest site
+      // (Sxyprn on Anime/Arab/Asian) filled the first 12, and a
+      // later merge could then drop already-shown cards whose
+      // site count crossed the cap — cards visibly reordered/
+      // vanished while scrolling. Now each site shows at most
+      // 4 while others are still landing, over-cap cards wait
+      // in reserve, and the settle fill appends them at the end.
+      void merge(List<JavItem> incoming, {bool fill = false}) {
+        if (!mounted) return;
+        if (incoming.isEmpty && !fill) return;
+        final Set<String> seen = <String>{
+          for (final JavItem it in _items) it.url,
+          for (final JavItem it in _reserve) it.url,
+        };
         final List<JavItem> add = incoming
             .where((JavItem it) =>
                 isRealPosterUrl(it.poster) &&
                 _cardTitle(it).isNotEmpty &&
                 seen.add(it.url))
             .toList();
-        if (add.isEmpty) return;
+        if (add.isEmpty && !(fill && _reserve.isNotEmpty)) return;
         setState(() {
-          // Balanced row: cap each site at 4 of the 24, so the
-          // first 1-2 sites to answer cannot fill the whole row
-          // and every later site's daily-new cards vanish.
-          final Map<String, int> perSite = <String, int>{};
-          final List<JavItem> balanced = <JavItem>[];
-          for (final JavItem it in <JavItem>[..._items, ...add]) {
-            final int n = perSite[it.site] ?? 0;
-            if (n >= 4 && balanced.length >= 12) continue;
-            perSite[it.site] = n + 1;
-            balanced.add(it);
-            if (balanced.length >= 24) break;
+          if (fill) {
+            _settled = true;
+            for (final JavItem it in _reserve) {
+              if (_items.length >= 24) break;
+              _items = <JavItem>[..._items, it];
+            }
+            _reserve = <JavItem>[];
           }
-          _items = balanced;
-          _busy = false;
+          final Map<String, int> perSite = <String, int>{};
+          for (final JavItem it in _items) {
+            perSite[it.site] = (perSite[it.site] ?? 0) + 1;
+          }
+          for (final JavItem it in add) {
+            if (_items.length >= 24) break;
+            if (!_settled && (perSite[it.site] ?? 0) >= 4) {
+              _reserve = <JavItem>[..._reserve, it];
+            } else {
+              _items = <JavItem>[..._items, it];
+              perSite[it.site] = (perSite[it.site] ?? 0) + 1;
+            }
+          }
+          if (_items.isNotEmpty) _busy = false;
         });
         _rowCache[widget.name] = _items;
       }
@@ -3859,6 +5255,7 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
           onVerify: (AdultSite s) {
         // No chip in every category row: register once, the hub
         // shows a single chip per blocked site at the top.
+        _verifySeenHere.add(s.id);
         _VerifyState.markBlocked(
             s,
             widget.name == 'Anime'
@@ -3870,15 +5267,18 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
         // Only real cards render: a row item with no poster and
         // no clean title showed as a blank black card. A timeout/
         // empty final list never wipes cards already shown.
-        merge(r);
+        // Settle fill: reserve appends after the shown cards.
+        merge(r, fill: true);
         if (mounted) setState(() => _busy = false);
       }
     } catch (e) {
-      debugPrint('adult row ${widget.name} failed: $e');
+      if (kDebugMode) debugPrint('adult row ${widget.name} failed: $e');
       if (mounted) setState(() => _busy = false);
     } finally {
       _loading = false;
       _release();
+      // Drop the skeleton pads (22) once loading ends.
+      if (mounted) setState(() {});
     }
   }
 
@@ -3888,6 +5288,55 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
       _started = true;
       WidgetsBinding.instance.addPostFrameCallback((_) => _load());
     }
+    // Part2/91: title gets the same 2 lines as the grid card
+    // (was 1 line at 190 wide, so most western titles truncated)
+    // in a fixed reserve, so every card in the row is the same
+    // height and none is cut. Thumb height stays ~110 as before;
+    // the row grows by the second title line only.
+    final double titleH =
+        MediaQuery.textScalerOf(context).scale(11) * 2 * 1.35;
+    _learnDurations(_items);
+    // Skeleton in the real card's exact shape/width (22): while
+    // sites are still landing the row pads to 6 slots, so a
+    // landing card fills a placeholder in place instead of the
+    // row jumping from 6 blanks to 2 cards to more cards.
+    Widget skeletonCard(BuildContext c) => Container(
+          width: 190,
+          margin: const EdgeInsets.only(right: 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              AspectRatio(
+                aspectRatio: 16 / 9,
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: Theme.of(c).colorScheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                        color: Theme.of(c).colorScheme.outlineVariant),
+                  ),
+                  child: const Center(
+                    child: SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(strokeWidth: 2.5),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 4),
+              SizedBox(
+                height: titleH,
+                child: Text('${widget.name} loading…',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 11)),
+              ),
+            ],
+          ),
+        );
+    final int padCount =
+        (_loading || _busy) && _items.length < 6 ? 6 - _items.length : 0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
@@ -3897,8 +5346,7 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
           // full category search.
           onTap: () => pushOnce(
               context,
-              MaterialPageRoute<void>(
-                  builder: (_) => widget.name == 'Anime'
+              opaqueRoute<void>((_) => widget.name == 'Anime'
                       ? const GenericAdultScreen(
                           title: 'Hentai', sites: hentaiSites)
                       : widget.name == 'Indian'
@@ -3917,7 +5365,7 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
           ),
         ),
         SizedBox(
-          height: 128,
+          height: 114 + titleH,
           child: _busy
               // Labelled skeleton, never blank black cards: rows
               // queue 3-at-a-time, so Asian/BBC/BBW sat as empty
@@ -3926,45 +5374,7 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
                   scrollDirection: Axis.horizontal,
                   padding: const EdgeInsets.symmetric(horizontal: 10),
                   itemCount: 6,
-                  // Skeleton in the real card's shape (16:9 thumb
-                  // + title line), not a full-height loading box.
-                  itemBuilder: (BuildContext c, int j) => Container(
-                    width: 190,
-                    margin: const EdgeInsets.only(right: 10),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        AspectRatio(
-                          aspectRatio: 16 / 9,
-                          child: Container(
-                            decoration: BoxDecoration(
-                              color: Theme.of(c)
-                                  .colorScheme
-                                  .surfaceContainerHighest,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                  color: Theme.of(c)
-                                      .colorScheme
-                                      .outlineVariant),
-                            ),
-                            child: const Center(
-                              child: SizedBox(
-                                width: 22,
-                                height: 22,
-                                child: CircularProgressIndicator(
-                                    strokeWidth: 2.5),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text('${widget.name} loading…',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 11)),
-                      ],
-                    ),
-                  ),
+                  itemBuilder: (BuildContext c, int j) => skeletonCard(c),
                 )
               : _items.isEmpty
                   ? Padding(
@@ -3985,17 +5395,38 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
                     )
                   : ListView.builder(
                       scrollDirection: Axis.horizontal,
+                      // 160, not the 250 default: extra built
+                      // cards load at visible priority and steal
+                      // the queue from the cards on screen
+                      // (Part2/16,18,51,89). Cards further right
+                      // warm at spare capacity below instead.
+                      cacheExtent: 160,
                       padding: const EdgeInsets.symmetric(horizontal: 10),
-                      itemCount: _items.length,
+                      itemCount: _items.length + padCount,
                       itemBuilder: (BuildContext c, int j) {
+                        if (j >= _items.length) return skeletonCard(c);
                         final JavItem it = _items[j];
+                        _prefetchRowImages(<(String, Map<String, String>)>[
+                          for (int k = j + 3;
+                              k < _items.length && k < j + 7;
+                              k++)
+                            if (isRealPosterUrl(_items[k].poster))
+                              (
+                                _items[k].poster,
+                                imageHeadersFor(_items[k].poster,
+                                    siteId: _items[k].site)
+                              ),
+                        ]);
                         return Padding(
+                          // Key follows the card, not the slot:
+                          // poster state can never be reused for
+                          // a different video (20).
+                          key: ValueKey<String>(it.url),
                           padding: const EdgeInsets.only(right: 10),
                           child: InkWell(
                             onTap: () => pushOnce(
                                 c,
-                                MaterialPageRoute<void>(
-                                    builder: (_) =>
+                                opaqueRoute<void>((_) =>
                                         JavDetailScreen(item: it))),
                             child: SizedBox(
                               width: 190,
@@ -4009,7 +5440,12 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
                                         fit: StackFit.expand,
                                         children: <Widget>[
                                           _itemPoster(it, cacheWidth: 320),
-                                          _durationBadge(it.durationSec),
+                                          // Same learned-duration
+                                          // badge as JavCard (was raw
+                                          // durationSec only, so the
+                                          // hub row disagreed with
+                                          // the grid for one video).
+                                          _durationBadgeFor(it),
                                           // Poster source name is
                                           // admin-only everywhere.
                                           Positioned(
@@ -4044,10 +5480,14 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
                                     ),
                                   ),
                                   const SizedBox(height: 4),
-                                  Text(_cardTitle(it),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(fontSize: 11)),
+                                  SizedBox(
+                                    height: titleH,
+                                    child: Text(_cardTitle(it),
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style:
+                                            const TextStyle(fontSize: 11)),
+                                  ),
                                 ],
                               ),
                             ),
@@ -4071,11 +5511,14 @@ class _AdultCategoryScreen extends StatefulWidget {
 
 class _AdultCategoryState extends State<_AdultCategoryScreen>
     with _GateLoad {
+  late final _RestoreScroll _scroll =
+      _RestoreScroll('adultcat:${widget.name}');
   List<JavItem> _items = <JavItem>[];
   bool _busy = true;
   int _page = 1;
   bool _moreBusy = false;
   bool _moreEnd = false;
+  int _moreFails = 0;
   List<AdultSite> _verify = <AdultSite>[];
   final Set<String> _verifyOpened = <String>{};
   String get _q =>
@@ -4084,18 +5527,45 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
   @override
   void initState() {
     super.initState();
+    _scroll.controller.addListener(_maybeMore);
     gateLoad(_load);
   }
 
-  Future<void> _load() async {
+  @override
+  void dispose() {
+    _scroll.controller.removeListener(_maybeMore);
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  /// Infinite scroll (62, no Load more button): prefetch the
+  /// next page ~9 rows before the end / on a short page.
+  void _maybeMore() {
+    if (_busy || _moreBusy || _moreEnd || _items.isEmpty) return;
+    if (_scroll.nearEnd) _more();
+  }
+
+  void _queueMaybeMore() =>
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _maybeMore();
+      });
+
+  Future<void> _load({bool preserve = false}) async {
     if (!AdultGate.open) return;
+    // preserve = back from the Verify browser (58/66): keep the
+    // exact list/scroll/page the user left; the cleared site's
+    // cards append below instead of the grid resetting to empty.
     setState(() {
       _busy = true;
-      _page = 1;
-      _moreEnd = false;
-      _items = <JavItem>[];
-      _verify = <AdultSite>[];
+      if (!preserve) {
+        _page = 1;
+        _moreEnd = false;
+        _moreFails = 0;
+        _items = <JavItem>[];
+        _verify = <AdultSite>[];
+      }
     });
+    if (!preserve) _scroll.jumpTop();
     try {
       final List<JavItem> r = await westernSearch(_q,
           enabled: AdultGate.enabledSiteIds,
@@ -4124,31 +5594,64 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
             ]);
       }
     } catch (e) {
-      debugPrint('adult category ${widget.name} failed: $e');
+      if (kDebugMode) debugPrint('adult category ${widget.name} failed: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
+      _queueMaybeMore();
     }
   }
 
   Future<void> _more() async {
-    if (_moreBusy || _moreEnd || !AdultGate.open) return;
+    if (_busy || _moreBusy || _moreEnd || !AdultGate.open) return;
     setState(() => _moreBusy = true);
+    // Cards already shown before this page: fresh = growth, so a
+    // progressive landing counts even though the final list then
+    // dedupes to nothing new.
+    final int before = _items.length;
     try {
+      // Progressive like page 1 (62 batch late): each site's cards
+      // append as it lands, url-deduped, instead of the whole
+      // mixed batch arriving after the slowest site.
       final List<JavItem> r = await westernSearch(_q,
-          enabled: AdultGate.enabledSiteIds, page: _page + 1);
+          enabled: AdultGate.enabledSiteIds,
+          page: _page + 1, onItems: (List<JavItem> incoming) {
+        if (!mounted) return;
+        final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
+        final List<JavItem> add =
+            incoming.where((JavItem e) => seen.add(e.url)).toList();
+        if (add.isNotEmpty) {
+          _learnDurations(add);
+          setState(() => _items = <JavItem>[..._items, ...add]);
+        }
+      });
       if (!mounted) return;
       final Set<String> seen = _items.map((JavItem i) => i.url).toSet();
       final List<JavItem> fresh =
           r.where((JavItem i) => seen.add(i.url)).toList();
       setState(() {
-        _page++;
         _items = <JavItem>[..._items, ...fresh];
-        if (fresh.isEmpty) _moreEnd = true;
+        if (_items.length > before) {
+          _moreFails = 0;
+          _page++;
+        } else if (r.isEmpty) {
+          // Transient empty is not the end (no button left to
+          // retry with): retry the same page, end after 3.
+          if (++_moreFails >= 3) _moreEnd = true;
+        } else {
+          // Page answered but every card was a duplicate (site
+          // ignoring the page param): advance, end after 2 stale.
+          _page++;
+          if (++_moreFails >= 2) _moreEnd = true;
+        }
       });
     } catch (e) {
-      debugPrint('adult category more failed: $e');
+      if (kDebugMode) debugPrint('adult category more failed: $e');
+      if (mounted && ++_moreFails >= 3) {
+        setState(() => _moreEnd = true);
+      }
     } finally {
       if (mounted) setState(() => _moreBusy = false);
+      _queueMaybeMore();
     }
   }
 
@@ -4161,7 +5664,8 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
       appBar: AppBar(title: Text(widget.name)),
       body: Column(
         children: <Widget>[
-          _verifyChips(_verify, _verifyOpened, _q, _load),
+          _verifyChips(_verify, _verifyOpened, _q,
+              () => _load(preserve: true)),
           if (_busy) const LinearProgressIndicator(),
           Expanded(
             child: _busy && _items.isEmpty
@@ -4178,12 +5682,10 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
                           ],
                         ),
                       )
-                    : _grid(context, _items),
+                    : _grid(context, _items,
+                        controller: _scroll.controller,
+                        loadingMore: _moreBusy),
           ),
-          if (_items.isNotEmpty && !_moreEnd)
-            TextButton(
-                onPressed: _moreBusy ? null : _more,
-                child: Text(_moreBusy ? 'Loading…' : 'Load more')),
         ],
       ),
     );
@@ -4592,7 +6094,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
         }
         if (out.isNotEmpty) return out;
       } catch (e) {
-        debugPrint('jerk json parse failed: $e');
+        if (kDebugMode) debugPrint('jerk json parse failed: $e');
       }
     }
     final List<_GalleryCard> out = <_GalleryCard>[];
@@ -4701,7 +6203,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
         ];
       }
     } catch (e) {
-      debugPrint('mitaku worker failed: $e');
+      if (kDebugMode) debugPrint('mitaku worker failed: $e');
     }
     return <_GalleryCard>[];
   }
@@ -4760,7 +6262,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           cards.isNotEmpty ? 'ok' : (r.blocked || !r.ok ? 'failed' : 'empty');
       return cards;
     } catch (e) {
-      debugPrint('jerk frames $src failed: $e');
+      if (kDebugMode) debugPrint('jerk frames $src failed: $e');
       _srcState[src] = 'failed';
       return <_GalleryCard>[];
     }
@@ -4838,7 +6340,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           landed++;
           paint();
         }).catchError((Object e) {
-          debugPrint('jerk load ${srcs[i]} failed: $e');
+          if (kDebugMode) debugPrint('jerk load ${srcs[i]} failed: $e');
           landed++;
           paint();
         }),
@@ -4859,8 +6361,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     }
     showDialog<void>(
       context: context,
-      barrierDismissible: false,
-      builder: (_) => const Center(child: CircularProgressIndicator()),
+        builder: (_) => const Center(child: CircularProgressIndicator()),
     );
     List<String> photos = <String>[];
     try {
@@ -4902,7 +6403,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
         }
       }
     } catch (e) {
-      debugPrint('jerk gallery failed: $e');
+      if (kDebugMode) debugPrint('jerk gallery failed: $e');
     }
     if (!mounted) return;
     Navigator.of(context).pop();
@@ -4913,15 +6414,14 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
         action: SnackBarAction(
             label: 'Verify',
             onPressed: () {
-              if (AdultGate.open) browse(card.url);
+              if (AdultGate.open) browse(card.url, returnToCaller: true);
             }),
       ));
       return;
     }
     pushOnce(
         context,
-        MaterialPageRoute<void>(
-            builder: (_) => _GalleryScreen(
+        opaqueRoute<void>((_) => _GalleryScreen(
                 title: card.title,
                 photos: photos,
                 url: card.url,
@@ -5052,7 +6552,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                       avatar: const Icon(Icons.verified_user, size: 16),
                       label: Text('$s ' + tr('could not be loaded') + ' — Verify'),
                       onPressed: () {
-                        if (AdultGate.open) browse(_urlFor(s));
+                        if (AdultGate.open) browse(_urlFor(s), returnToCaller: true);
                       },
                     ),
                 ],
@@ -5072,7 +6572,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                         if (_bases[_src] != null)
                           TextButton(
                               onPressed: () {
-                                if (AdultGate.open) browse(_urlFor(_src));
+                                if (AdultGate.open) browse(_urlFor(_src), returnToCaller: true);
                               },
                               child: const Text('Open site (Verify)')),
                       ],
@@ -5292,8 +6792,7 @@ class _GalleryScreen extends StatelessWidget {
             itemBuilder: (BuildContext c, int i) => InkWell(
               onTap: () => pushOnce(
                   c,
-                  MaterialPageRoute<void>(
-                      builder: (_) => _PhotoViewer(
+                  opaqueRoute<void>((_) => _PhotoViewer(
                           photos: photos,
                           start: i,
                           title: title,
@@ -5348,7 +6847,7 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
                 .toList();
           });
         } catch (e) {
-          debugPrint('cum vault reels failed: $e');
+          if (kDebugMode) debugPrint('cum vault reels failed: $e');
         }
       });
     });
@@ -5455,8 +6954,7 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
     if (!url.startsWith('http')) return;
     showDialog<void>(
       context: context,
-      barrierDismissible: false,
-      builder: (_) => const Center(child: CircularProgressIndicator()),
+        builder: (_) => const Center(child: CircularProgressIndicator()),
     );
     List<String> photos = <String>[];
     try {
@@ -5482,7 +6980,7 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
         }
       }
     } catch (e) {
-      debugPrint('vault gallery failed: $e');
+      if (kDebugMode) debugPrint('vault gallery failed: $e');
     }
     if (!mounted) return;
     Navigator.of(context).pop();
@@ -5492,15 +6990,14 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
         action: SnackBarAction(
             label: 'Verify',
             onPressed: () {
-              if (AdultGate.open) browse(url);
+              if (AdultGate.open) browse(url, returnToCaller: true);
             }),
       ));
       return;
     }
     pushOnce(
         context,
-        MaterialPageRoute<void>(
-            builder: (_) => _GalleryScreen(
+        opaqueRoute<void>((_) => _GalleryScreen(
                 title: title, photos: photos, url: url, source: source)));
   }
 
@@ -5603,8 +7100,7 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
                   sub: src,
                   onTap: () => pushOnce(
                       cc,
-                      MaterialPageRoute<void>(
-                          builder: (_) => _PhotoViewer(
+                      opaqueRoute<void>((_) => _PhotoViewer(
                               photos: urls,
                               start: i,
                               title: gt,
@@ -5760,12 +7256,39 @@ List<JavSource> _dedupeSources(List<JavSource> list) {
   ];
 }
 
+/// Noodlemagazine same-site ladder order (Part8/29): quality
+/// before probe status when both rungs are usable (status >= 1,
+/// never red). The cookieless Dart probe 403'd on the CDN while
+/// the native player played it, so only the 240p rung painted
+/// green and status-first sorting headed the queue with 240p
+/// labelled Best match under a green 720p, dropping playback
+/// 720P -> 240P. A yellow higher rung is tried first and
+/// auto-nexts to the proven lower rung on a real error; red
+/// still never outranks anything. Scoped to this one site:
+/// JAV/multi-site green-first ordering is unchanged.
+/// Returns null when the pair is not a Noodle ladder pair.
+int? _ladderFirst(AdultServer a, AdultServer b) {
+  if (a.site != 'noodlemagazine' || b.site != 'noodlemagazine') {
+    return null;
+  }
+  if (a.status < 1 || b.status < 1) return null;
+  if (a.quality <= 0 || b.quality <= 0 || a.quality == b.quality) {
+    return null;
+  }
+  final int aq = a.quality > 1080 ? 1080 : a.quality;
+  final int bq = b.quality > 1080 ? 1080 : b.quality;
+  if (aq != bq) return bq.compareTo(aq);
+  return a.quality.compareTo(b.quality);
+}
+
 List<AdultServer> _dedupeServers(List<AdultServer> listIn) {
   // Best first BEFORE dedupe: append order let a yellow row claim
   // the site+name slot and the later green twin was dropped, so
   // Source showed yellow on top while a proven server existed.
   final List<AdultServer> list = <AdultServer>[...listIn]
     ..sort((AdultServer a, AdultServer b) {
+      final int? ladder = _ladderFirst(a, b);
+      if (ladder != null) return ladder;
       if (a.status != b.status) return b.status.compareTo(a.status);
       if (a.uncensored != b.uncensored) return a.uncensored ? -1 : 1;
       final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
@@ -5838,6 +7361,56 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   Future<void>? _resolveFuture;
   final Set<String> _verifyOpened = <String>{};
   String _note = '';
+  // Mini player proved no playable queue (its Stream not
+  // found): the detail behind it must stop claiming Found /
+  // Play Now as if nothing happened (55/80). Cleared when a
+  // green server lands or a fresh queue exists.
+  bool _miniFailed = false;
+  // Western silent auto-retry is pending: still Checking,
+  // never a Failed flash between the two attempts.
+  bool _retryPending = false;
+
+  bool get _checking =>
+      _busy ||
+      _resolving ||
+      _activeResolves > 0 ||
+      _pendingSources.isNotEmpty ||
+      _liveMerging ||
+      _retryPending;
+
+  /// A server that can actually enter the play queue (mirrors
+  /// _toVariants: stream, or a non-landing embed).
+  bool _usableServer(AdultServer s) =>
+      s.status >= 1 &&
+      !isAdStreamUrl(s.playUrl) &&
+      (s.streamUrl.isNotEmpty ||
+          (s.embedUrl.isNotEmpty &&
+              !isLandingEmbedUrl(s.embedUrl) &&
+              !s.embedUrl.contains('/searcho/')));
+
+  /// Settled with nothing playable, or the mini already proved
+  /// it: Play Now becomes Retry, Where rows read Failed.
+  bool get _detailFailed =>
+      _miniFailed ||
+      (!_checking &&
+          _sources.isNotEmpty &&
+          !_servers.any(_usableServer));
+
+  /// Honest per-site Where status (55/80/82): 2 green only
+  /// stream-proven, 1 yellow usable-but-unproven, -1 checking,
+  /// 0 red failed (all dead, landing-only after settle, or no
+  /// server at all once resolve finished — the old row said
+  /// Found forever in exactly that case).
+  int _whereStatus(JavSource src) {
+    final List<AdultServer> mine = _servers
+        .where((AdultServer x) => x.site == src.site)
+        .toList();
+    if (mine.any((AdultServer x) => x.status == 2)) return 2;
+    if (mine.any(_usableServer)) return _miniFailed ? 0 : 1;
+    if (mine.any((AdultServer x) => x.status < 0)) return -1;
+    if (_checking && mine.isEmpty) return -1;
+    return 0;
+  }
   // Live queue feed for the mini player: servers proven after
   // Play Now (probe queue can take >40 s with 17 sources) must
   // join the playing queue. Without it the mini page took one
@@ -5849,7 +7422,16 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   void _emitVariants() {
     if (_variantFeed.isClosed) return;
     final List<MiniVariant> v = _orderedVariants();
-    if (v.isNotEmpty) _variantFeed.add(v);
+    // Pre-probe rows (status -1, raceResolve's first onServer)
+    // must not feed the player: the unproven head started
+    // black, then the probed re-order replaced the queue
+    // mid-buffer and playback dropped a quality (Part8/29,
+    // black ~14 s then 720P -> 240P). Play Now's own
+    // initialVariants snapshot is untouched (fast tap), and
+    // the first probed emit (any status >= 1) still lands.
+    if (v.any((MiniVariant x) => (x.status ?? 1) >= 1)) {
+      _variantFeed.add(v);
+    }
   }
 
   @override
@@ -5858,6 +7440,24 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     super.dispose();
   }
   final Set<String> _selTags = <String>{};
+  bool _titleExpanded = false;
+
+  /// '1 source', never '1 sources' (Part6/54).
+  String get _sourceCountLabel {
+    // xMovies: count its embed servers, not the title-page
+    // fallback source appended beside them.
+    int n = _sources.length;
+    if (_xm) {
+      final int embeds = _sources
+          .where((JavSource s) =>
+              !(Uri.tryParse(s.url)?.host ?? '').contains('xmovies'))
+          .length;
+      if (embeds > 0) n = embeds;
+    }
+    return n == 1
+        ? tr('{n} source').replaceAll('{n}', '1')
+        : tr('{n} sources').replaceAll('{n}', '$n');
+  }
   bool _retried = false;
 
   /// Western main video comes from ONE website (Ruposh 2026-12-24):
@@ -5866,6 +7466,26 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   /// (catalogue + live merge as before).
   bool get _western => westernSites
       .any((AdultSite s) => s.id == widget.item.site.toLowerCase());
+
+  /// xMovies is western (one website) but its catalogue card
+  /// carries that site's OWN embed servers (mixdrop/streamtape/
+  /// dood) as separate sources. The western take(1) below kept
+  /// only the first (dood/myvidplay, Cloudflare-blocked) and
+  /// dropped the playable servers: '1 source, URL myvidplay
+  /// mismatch, Stream not found' (Problems 28/65).
+  bool get _xm => widget.item.site.toLowerCase() == 'xmovies';
+
+  /// Where rows: one website row for xMovies (title page), never
+  /// one row per embed host. Other lanes unchanged.
+  List<JavSource> get _whereSources {
+    if (!_xm) return _sources;
+    final String u = widget.item.url;
+    if (u.startsWith('http') &&
+        (Uri.tryParse(u)?.host ?? '').contains('xmovies')) {
+      return <JavSource>[JavSource('xmovies', u, 0)];
+    }
+    return _sources.take(1).toList();
+  }
 
   /// Detail lane, from the item itself: 'jav' (the 12 javSites
   /// only), 'adult' (western only), another tag, or '' unknown.
@@ -5894,19 +7514,49 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   /// Search/Verify identity: the code for proven JAV, the real
   /// title for western (Verify used to search HQPorner for the
   /// fake tube-id code GAXO-542).
-  String get _detailQuery => _provenJav && widget.item.code.isNotEmpty
-      ? widget.item.code
-      : widget.item.title;
+  String get _detailQuery {
+    if (_provenJav && widget.item.code.isNotEmpty) {
+      return widget.item.code;
+    }
+    // Proven JAV with no code field: the code recovered from the
+    // title/URL is the search identity (the cleaned headline has
+    // that code stripped as a duplicate). Western: the cleaned
+    // headline, never the raw URL/hashtag junk title.
+    if (_provenJav) {
+      final String derived = _displayCode(widget.item);
+      if (derived.isNotEmpty) return derived;
+    }
+    return _headline;
+  }
 
   /// Detail/mini headline: code for proven JAV, real title for
   /// western, site name only when no real title exists (never a
-  /// URL, never a tube-id code).
+  /// URL, never a tube-id code). The raw title is NOT trusted:
+  /// a Sxyprn/FullPorn/xMovies title carrying an embedded URL +
+  /// hashtags (or date/username meta) rendered verbatim over 12
+  /// lines while its card was cleaned (Part6/21,54,63,72,83).
+  /// Same cleaner as the card, with the card's displayed code,
+  /// so card and detail agree; slug fallback second, site name
+  /// only when neither yields a real title.
   String get _headline {
     final JavItem item = widget.item;
     if (_provenJav && item.code.isNotEmpty) return item.code;
-    final String t = item.title.trim();
-    if (t.isNotEmpty && !t.startsWith('http')) return t;
-    return item.siteName;
+    final String t = cleanListingTitle(item.title,
+        siteName: item.siteName, code: _displayCode(item));
+    if (t.isNotEmpty) return t;
+    final String slug =
+        slugTitleFromUrl(item.url, siteName: item.siteName);
+    return slug.isNotEmpty ? slug : item.siteName;
+  }
+
+  /// Detail description / mini about (proven JAV only): the
+  /// catalogue title cleaned the same way, '' when nothing real
+  /// remains — never the raw URL/hashtag/date/username junk.
+  String get _description {
+    final JavItem item = widget.item;
+    if (!_provenJav) return '';
+    return cleanListingTitle(item.title,
+        siteName: item.siteName, code: item.code);
   }
 
   /// Where/Source rows stay inside the detail's lane: JAV detail
@@ -5943,13 +7593,28 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     if (_western) {
       // Single Where row: own site only, even if an earlier merge
       // seated other sites (XNXX + Sxyprn ...) on this item.
+      // xMovies keeps ALL own-site sources: they are that one
+      // site's embed servers, not other websites.
       final String own = widget.item.site.toLowerCase();
       _sources = _sources
           .where((JavSource s) => s.site.toLowerCase() == own)
-          .take(1)
           .toList();
+      if (!_xm) _sources = _sources.take(1).toList();
       if (_sources.isEmpty && widget.item.url.startsWith('http')) {
         _sources = <JavSource>[JavSource(own, widget.item.url, 0)];
+      }
+      // Catalogue embeds can go stale while the title page RSC
+      // carries the fresh server list: resolve the title page
+      // beside the embeds (parallel, servers dedupe by URL).
+      if (_xm &&
+          widget.item.url.startsWith('http') &&
+          (Uri.tryParse(widget.item.url)?.host ?? '')
+              .contains('xmovies') &&
+          !_sources.any((JavSource s) => s.url == widget.item.url)) {
+        _sources = <JavSource>[
+          ..._sources,
+          JavSource(own, widget.item.url, 0),
+        ];
       }
     }
     gateLoad(() => _afterRoute(() {
@@ -6119,8 +7784,10 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       final String own = widget.item.site.toLowerCase();
       sources = sources
           .where((JavSource s) => s.site.toLowerCase() == own)
-          .take(1)
           .toList();
+      // xMovies: every own embed server resolves in parallel;
+      // take(1) was the 1-source myvidplay bug (28/65).
+      if (!_xm) sources = sources.take(1).toList();
       if (sources.isEmpty) return Future<void>.value();
     }
     if (_resolving && replace) {
@@ -6141,7 +7808,12 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     if (mounted) {
       setState(() {
         _busy = true;
-        if (replace) _servers = <AdultServer>[];
+        if (replace) {
+          _servers = <AdultServer>[];
+          // Fresh attempt: Checking until it settles, the old
+          // failure no longer describes this resolve.
+          _miniFailed = false;
+        }
       });
     }
     try {
@@ -6150,6 +7822,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
         if (!mounted) return;
         setState(() {
           _servers = _dedupeServers(<AdultServer>[..._servers, s]);
+          if (_usableServer(s)) _miniFailed = false;
         });
         _emitVariants();
       });
@@ -6164,6 +7837,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           ...servers,
         ])
           ..sort((AdultServer a, AdultServer b) {
+            final int? ladder = _ladderFirst(a, b);
+            if (ladder != null) return ladder;
             if (a.status != b.status) return b.status.compareTo(a.status);
             final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
             final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
@@ -6171,6 +7846,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             if (a.rank != b.rank) return a.rank.compareTo(b.rank);
             return b.quality.compareTo(a.quality);
           });
+        if (_servers.any((AdultServer s) => s.status == 2)) {
+          _miniFailed = false;
+        }
         _note = _servers.any((AdultServer s) => s.status == 2)
             ? ''
             : _western
@@ -6179,14 +7857,16 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       });
       _emitVariants();
     } catch (e) {
-      debugPrint('detail resolve failed: $e');
+      if (kDebugMode) debugPrint('detail resolve failed: $e');
       if (_western) {
         // No 'Server check failed' text: retry the own site once,
         // silently; Refresh stays for a manual retry (old style).
         if (mounted) setState(() => _note = '');
         if (!_retried && mounted) {
           _retried = true;
+          setState(() => _retryPending = true);
           Future<void>.delayed(const Duration(seconds: 2), () {
+            _retryPending = false;
             if (mounted && AdultGate.open) _resolveAll();
           });
         }
@@ -6248,8 +7928,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             onVerify: () async {
               if (!AdultGate.open) return false;
               if (_VerifyState.isOk(site.id)) return true;
-              final bool wasOpened = _verifyOpened.contains(site.id) ||
-                  _VerifyState.opened.contains(site.id);
+              final bool wasOpened = (_verifyOpened.contains(site.id) ||
+                      _VerifyState.opened.contains(site.id)) &&
+                  !_VerifyState.stillBlocked.contains(site.id);
               if (wasOpened) {
                 final bool ok =
                     await _VerifyState.recheck(site, _detailQuery);
@@ -6260,32 +7941,26 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 return ok;
               }
               _verifyOpened.add(site.id);
-              _VerifyState.opened.add(site.id);
-              _VerifyState._bump();
-              await browse(_detailQuery.isEmpty
-                  ? site.browseUrl()
-                  : site.searchUrl(_detailQuery));
+              await _VerifyState.openVerify(site, _detailQuery);
               return _VerifyState.isOk(site.id);
             },
           ),
     ];
     pushOnce(
         context,
-        MaterialPageRoute<void>(
-            builder: (_) => MiniWatchScreen(
+        opaqueRoute<void>((_) => MiniWatchScreen(
                   title: _headline,
                   poster: item.poster,
                   // Western headline IS the title; repeating it as
                   // the description was the screenshot layout.
-                  about: _provenJav ? item.title : '',
+                  about: _description,
                   meta: <String>[
                     tr('ADULT 18+'),
                     item.siteName,
-                    if (item.durationSec > 0)
-                      tr('{n} min')
-                          .replaceAll('{n}', '${item.durationSec ~/ 60}'),
-                    tr('{n} sources')
-                        .replaceAll('{n}', '${_sources.length}'),
+                    if (_durationFor(item) > 0)
+                      tr('{n} min').replaceAll(
+                          '{n}', '${_durationFor(item) ~/ 60}'),
+                    _sourceCountLabel,
                   ].join(' · '),
                   emptyNote: _western
                       ? tr('Stream not found — tap Refresh')
@@ -6330,7 +8005,12 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                     await _resolveAll()
                         .timeout(const Duration(seconds: 45),
                             onTimeout: () {});
-                    return _orderedVariants(first: first);
+                    final List<MiniVariant> v =
+                        _orderedVariants(first: first);
+                    if (mounted) {
+                      setState(() => _miniFailed = v.isEmpty);
+                    }
+                    return v;
                   },
                   onRemoveAdmin: () => hidesSet(<Map>[
                     for (final JavSource s in _sources)
@@ -6345,6 +8025,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   }
 
   static int _serverOrder(AdultServer a, AdultServer b) {
+    final int? ladder = _ladderFirst(a, b);
+    if (ladder != null) return ladder;
     if (a.status != b.status) return b.status.compareTo(a.status);
     if (a.uncensored != b.uncensored) return a.uncensored ? -1 : 1;
     final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
@@ -6379,9 +8061,18 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 !s.embedUrl.contains('/searcho/')
             ? s.embedUrl
             : '');
+    // Only-red queue: _orderedVariants already falls back to
+    // every playUrl row when nothing usable exists ("only-red
+    // rows still try natively last"), but this status!=0 filter
+    // then dropped them all — a Dart-probe 404 (CDN token bound
+    // to the native UA/cookie jar the probe does not send)
+    // became Stream not found without the player ever trying
+    // (Part7/24). Red beside any green/yellow still never queues.
+    final bool onlyRed = ordered.isNotEmpty &&
+        ordered.every((AdultServer s) => s.status == 0);
     return <MiniVariant>[
       for (final AdultServer s in ordered)
-        if (s.status != 0 &&
+        if ((s.status != 0 || onlyRed) &&
             urlOf(s).isNotEmpty &&
             !isAdStreamUrl(urlOf(s)) &&
             seenUrl.add(urlOf(s)))
@@ -6487,8 +8178,13 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       if (!mounted || !AdultGate.open) return const <MiniVariant>[];
     }
     final List<MiniVariant> variants = _orderedVariants(first: first);
-    if (variants.isEmpty && mounted) {
-      setState(() => _note = tr('Stream not found — try Refresh / Verify'));
+    if (mounted) {
+      setState(() {
+        _miniFailed = variants.isEmpty;
+        if (variants.isEmpty) {
+          _note = tr('Stream not found — try Refresh / Verify');
+        }
+      });
     }
     return variants;
   }
@@ -6499,11 +8195,18 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   /// server exists and the click was not proven; a red click
   /// queues last. Only-red rows still try natively last.
   List<MiniVariant> _orderedVariants({AdultServer? first}) {
-    final List<AdultServer> usable = _servers
+    List<AdultServer> usable = _servers
         .where((AdultServer s) =>
             s != first && s.status != 0 && !isAdStreamUrl(s.playUrl))
         .toList()
       ..sort(_serverOrder);
+    // Checking rows (status -1) never sit in a probed queue:
+    // beside a proven/yellow rung they only re-head the queue
+    // unproven on the next emit (Part8/29). All-checking keeps
+    // them (Play Now fast start before any probe lands).
+    if (usable.any((AdultServer s) => s.status >= 1)) {
+      usable = usable.where((AdultServer s) => s.status >= 1).toList();
+    }
     final List<AdultServer> ordered = first == null
         ? (usable.isNotEmpty
             ? usable
@@ -6512,6 +8215,12 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 .toList()
               ..sort(_serverOrder))
         : (first.status == 2 ||
+                // A manually tapped Noodle rung plays first even
+                // when a lower rung is the only green: the old
+                // rule queued the tap LAST behind green 240p, so
+                // manual 720P sat black behind the wrong rung
+                // (Part8/29). Red taps still queue last.
+                (first.site == 'noodlemagazine' && first.status >= 1) ||
                 !usable.any((AdultServer s) => s.status == 2)
             ? <AdultServer>[first, ...usable]
             : <AdultServer>[...usable, first]);
@@ -6556,15 +8265,29 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
               style: const TextStyle(fontWeight: FontWeight.w800)),
         );
     if (host.isEmpty) return letter();
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(10),
-      child: CachedImage(
-        'https://www.google.com/s2/favicons?sz=64&domain=$host',
-        width: 38,
-        height: 38,
-        cacheWidth: 76,
-        fit: BoxFit.cover,
-        errorBuilder: (BuildContext c, Object e, StackTrace? s) => letter(),
+    // Letter tile behind the favicon (Part6/64): the Google
+    // favicon fetch landed late and the icon slot sat blank;
+    // now the letter shows instantly and the favicon swaps in.
+    return SizedBox(
+      width: 38,
+      height: 38,
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          letter(),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: CachedImage(
+              'https://www.google.com/s2/favicons?sz=64&domain=$host',
+              width: 38,
+              height: 38,
+              cacheWidth: 76,
+              fit: BoxFit.cover,
+              errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
+                  letter(),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -6593,12 +8316,35 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     final String meta = <String>[
       tr('ADULT 18+'),
       item.siteName,
-      if (item.durationSec > 0)
-        tr('{n} min').replaceAll('{n}', '${item.durationSec ~/ 60}'),
-      tr('{n} sources').replaceAll('{n}', '${_sources.length}'),
+      if (_durationFor(item) > 0)
+        tr('{n} min').replaceAll('{n}', '${_durationFor(item) ~/ 60}'),
+      _sourceCountLabel,
     ].join(' · ');
     void push(Widget w) =>
-        pushOnce(context, MaterialPageRoute<void>(builder: (_) => w));
+        pushOnce(context, opaqueRoute<void>((_) => w));
+    // Backdrop vs portrait dedupe (Part6/63): both used the same
+    // _itemPoster, so one image showed twice. A distinct alt
+    // poster becomes the backdrop; with no distinct image a
+    // western detail drops the duplicate portrait overlay (JAV
+    // keeps the old hero exactly).
+    final bool hasAltPoster = isRealPosterUrl(item.posterAlt) &&
+        item.posterAlt != item.poster;
+    final bool showPortrait = _provenJav || hasAltPoster;
+    final JavItem backdropItem = hasAltPoster
+        ? (JavItem(
+            code: item.code,
+            site: item.site,
+            title: item.title,
+            poster: item.posterAlt,
+            url: item.url,
+            siteName: item.siteName,
+            sources: item.sources,
+            durationSec: item.durationSec,
+          )
+            ..posterAlt = item.poster
+            ..javProven = item.javProven
+            ..shortMedia = item.shortMedia)
+        : item;
     return Scaffold(
       body: ListView(
         padding: EdgeInsets.zero,
@@ -6614,7 +8360,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 child: Stack(
                   fit: StackFit.expand,
                   children: <Widget>[
-                    _itemPoster(item, cacheWidth: 780),
+                    _itemPoster(backdropItem, cacheWidth: 780),
                     DecoratedBox(
                       decoration: BoxDecoration(
                         gradient: LinearGradient(
@@ -6649,7 +8395,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                   ),
                 ),
               ),
-              Positioned(
+              if (showPortrait)
+                Positioned(
                 left: 16,
                 bottom: -44,
                 child: ClipRRect(
@@ -6670,7 +8417,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             ],
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(136, 10, 16, 0),
+            padding: EdgeInsets.fromLTRB(showPortrait ? 136 : 16, 10, 16, 0),
             child: ConstrainedBox(
               constraints: const BoxConstraints(minHeight: 58),
               child: Column(
@@ -6683,17 +8430,35 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                         const SizedBox(width: 6),
                       ],
                       Expanded(
-                        child: Text(_headline,
-                            // Western real title wraps in full (it
-                            // is not repeated below); a proven JAV
-                            // code stays one line.
-                            maxLines: _provenJav ? 1 : null,
-                            overflow: _provenJav
-                                ? TextOverflow.ellipsis
-                                : TextOverflow.visible,
-                            style: const TextStyle(
-                                fontSize: 20, fontWeight: FontWeight.w800)),
+                        child: GestureDetector(
+                          // Long western titles capped at 3 lines
+                          // (a 12-line title pushed everything
+                          // below off screen); tap expands.
+                          onTap: _provenJav
+                              ? null
+                              : () => setState(
+                                  () => _titleExpanded = !_titleExpanded),
+                          child: Text(_headline,
+                              maxLines: _provenJav
+                                  ? 1
+                                  : (_titleExpanded ? null : 3),
+                              overflow: _titleExpanded && !_provenJav
+                                  ? TextOverflow.visible
+                                  : TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w800)),
+                        ),
                       ),
+                      if (!_provenJav && _headline.length > 80)
+                        IconButton(
+                          tooltip: tr(_titleExpanded ? 'Less' : 'More'),
+                          icon: Icon(_titleExpanded
+                              ? Icons.expand_less
+                              : Icons.expand_more),
+                          onPressed: () => setState(
+                              () => _titleExpanded = !_titleExpanded),
+                        ),
                       if (_provenJav && item.code.isNotEmpty)
                         IconButton(
                           tooltip: tr('Copy code'),
@@ -6727,8 +8492,10 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 // description data that exists (no invented story).
                 // Western headline already is that title, so it is
                 // not repeated below as a fake description.
-                if (_provenJav && item.title.isNotEmpty)
-                  Text(item.title),
+                // Cleaned (Part6): raw title junk never renders.
+                if (_description.isNotEmpty)
+                  Text(_description,
+                      maxLines: 4, overflow: TextOverflow.ellipsis),
                 if (actress.isNotEmpty || studio.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 12),
                   Wrap(spacing: 8, runSpacing: 8, children: <Widget>[
@@ -6771,14 +8538,15 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                           }
                         }),
                       ),
-                    FilledButton.icon(
-                      onPressed: _selTags.isEmpty
-                          ? null
-                          : () => push(JavHubScreen(
-                              initialQuery: _selTags.join(' '))),
-                      icon: const Icon(Icons.search, size: 18),
-                      label: Text(tr('Search')),
-                    ),
+                    // Search appears only once a tag is picked:
+                    // a permanently greyed button read as broken.
+                    if (_selTags.isNotEmpty)
+                      FilledButton.icon(
+                        onPressed: () => push(JavHubScreen(
+                            initialQuery: _selTags.join(' '))),
+                        icon: const Icon(Icons.search, size: 18),
+                        label: Text(tr('Search')),
+                      ),
                   ]),
                 ],
                 const SizedBox(height: 20),
@@ -6786,7 +8554,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                   children: <Widget>[
                     Expanded(
                       child: Text(
-                          '${tr('Where to watch')} · ${_sources.length}',
+                          '${tr('Where to watch')} · ${_whereSources.length}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -6797,36 +8565,71 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                       icon: const Icon(Icons.refresh),
                       onPressed: _busy ? null : _resolveAll,
                     ),
+                    // Honest state (80): after a proven failure
+                    // this is Retry (fresh resolve + mini), not
+                    // an unchanged Play Now pretending the last
+                    // attempt never happened. While checking or
+                    // playable it stays Play Now (fast start).
                     FilledButton.icon(
-                      onPressed: _playNow,
-                      icon: const Icon(Icons.play_arrow),
-                      label: Text(tr('Play Now')),
+                      onPressed: _detailFailed
+                          ? () {
+                              _resolveAll();
+                              _playNow();
+                            }
+                          : _playNow,
+                      icon: Icon(_detailFailed
+                          ? Icons.refresh
+                          : Icons.play_arrow),
+                      label: Text(
+                          tr(_detailFailed ? 'Retry' : 'Play Now')),
                     ),
                   ],
                 ),
                 if (_busy) const LinearProgressIndicator(),
-                if (_note.isNotEmpty)
+                if (_detailFailed || _note.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.only(top: 8),
-                    child: Text(_note, style: const TextStyle(fontSize: 12)),
+                    child: Text(
+                        _detailFailed
+                            ? tr(_western || _verify.isEmpty
+                                ? 'Stream not found — tap Retry'
+                                : 'Stream not found — tap Retry / Verify')
+                            : _note,
+                        style: const TextStyle(fontSize: 12)),
                   ),
                 const SizedBox(height: 10),
-                // No fake/Not-found Where rows: a site whose servers
-                // all probed dead drops out; unresolved sites stay
-                // (live merge may still land) but never claim Found
-                // before a server from that site exists.
-                for (final JavSource s in _sources.where((JavSource s) =>
-                    _busy ||
-                    !_servers.any((AdultServer x) => x.site == s.site) ||
-                    _servers.any((AdultServer x) =>
-                        x.site == s.site && x.status != 0))) ...<Widget>[
-                  Glass(
+                // Every Where site stays visible with its real
+                // state (55/80/82): Checking spinner, yellow
+                // Found (usable, unproven), green Verified
+                // (stream-proven only), red Failed. The old row
+                // printed Found unconditionally and hid dead
+                // sites, so Stream not found sat above Found.
+                for (final JavSource s in _whereSources) ...<Widget>[
+                  Builder(builder: (BuildContext context) {
+                    // Quality/duration/host, never the raw URL
+                    // truncated mid-path (Part6/83).
+                    int bestQ = 0;
+                    for (final AdultServer x in _servers) {
+                      if (x.site == s.site && x.quality > bestQ) {
+                        bestQ = x.quality;
+                      }
+                    }
+                    final String host =
+                        Uri.tryParse(s.url)?.host ?? '';
+                    final int status = _whereStatus(s);
+                    final String sub = <String>[
+                      if (bestQ > 0) '${bestQ}p',
+                      if (_durationFor(item) > 0)
+                        _fmtDuration(_durationFor(item)),
+                      if (host.isNotEmpty) host,
+                    ].join(' · ');
+                    return Glass(
                     radius: 18,
                     padding: const EdgeInsets.symmetric(
                         horizontal: 12, vertical: 10),
                     onTap: () {
                       if (AdultGate.open && s.url.startsWith('http')) {
-                        browse(s.url);
+                        browse(s.url, returnToCaller: true);
                       }
                     },
                     child: Row(
@@ -6850,26 +8653,39 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                                   ),
                                 ],
                               ),
-                              Text(s.url,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                      fontSize: 12,
-                                      color: c.onSurfaceVariant)),
+                              if (sub.isNotEmpty)
+                                Text(sub,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                        fontSize: 12,
+                                        color: c.onSurfaceVariant)),
                             ],
                           ),
                         ),
                         const SizedBox(width: 8),
+                        ServerDot(status: status),
+                        const SizedBox(width: 6),
                         Text(
-                            _provenJav && s.uncensored
-                                ? tr('Uncensored')
-                                : tr('Found'),
-                            style: const TextStyle(fontSize: 11)),
+                            tr(status == 2
+                                ? 'Verified'
+                                : status == 1
+                                    ? 'Found'
+                                    : status < 0
+                                        ? 'Checking'
+                                        : 'Failed'),
+                            style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: status == 0
+                                    ? const Color(0xFFE5484D)
+                                    : null)),
                         const SizedBox(width: 4),
                         const Icon(Icons.open_in_browser, size: 18),
                       ],
                     ),
-                  ),
+                    );
+                  }),
                   const SizedBox(height: 8),
                 ],
                 if (!_western)
@@ -6951,6 +8767,9 @@ class _JavStudiosState extends State<JavStudiosScreen> with _GateLoad {
   void initState() {
     super.initState();
     gateLoad(() {
+      JavCatalogue.instance.loadLogos().then((_) {
+        if (mounted) setState(() {});
+      });
       JavCatalogue.instance.load().then((_) {
         if (mounted) setState(() {});
       });
@@ -6981,7 +8800,7 @@ class _JavStudiosState extends State<JavStudiosScreen> with _GateLoad {
             Expanded(
               child: list.isEmpty
                   ? Center(
-                      child: Text(cat.javStudios.isEmpty
+                      child: Text(!cat.logosReady
                           ? 'Studio logos loading…'
                           : 'Studio not found: "${_q.trim()}"'))
                   : GridView.builder(
@@ -6997,19 +8816,13 @@ class _JavStudiosState extends State<JavStudiosScreen> with _GateLoad {
                       itemBuilder: (BuildContext c, int i) => InkWell(
                         onTap: () => pushOnce(
                             context,
-                            MaterialPageRoute<void>(
-                                builder: (_) =>
+                            opaqueRoute<void>((_) =>
                                     JavStudioVideosScreen(name: list[i]))),
-                        child: Column(children: <Widget>[
-                          Expanded(
-                              child: _JavStudioLogoTile(name: list[i])),
-                          const SizedBox(height: 5),
-                          Text(list[i],
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                  fontSize: 11, fontWeight: FontWeight.w700)),
-                        ]),
+                        // Logo fills the cell, no name duplicated
+                        // below it (93, same as the hub row).
+                        child: _JavStudioLogoTile(
+                            key: ValueKey<String>(list[i]),
+                            name: list[i]),
                       ),
                     ),
             ),
@@ -7019,7 +8832,7 @@ class _JavStudiosState extends State<JavStudiosScreen> with _GateLoad {
 }
 
 class _JavStudioLogoTile extends StatelessWidget {
-  const _JavStudioLogoTile({required this.name});
+  const _JavStudioLogoTile({super.key, required this.name});
   final String name;
   @override
   Widget build(BuildContext context) {
@@ -7031,25 +8844,32 @@ class _JavStudioLogoTile extends StatelessWidget {
       final int? n = int.tryParse(bgHex.substring(1), radix: 16);
       if (n != null) bg = Color(0xFF000000 | n);
     }
-    Widget letter() => Center(
-        child: Text(name,
-            maxLines: 2,
-            textAlign: TextAlign.center,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-                color: _letterInk(bg),
-                fontSize: 13,
-                fontWeight: FontWeight.w900)));
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(4),
-      decoration:
-          BoxDecoration(color: bg, borderRadius: BorderRadius.circular(20)),
-      child: url.isEmpty
-          ? letter()
-          : _exactLogoImage(url, letter,
-              lightInk: bg.computeLuminance() <= 0.5),
-    );
+    Widget letter(Color ink) => Padding(
+        padding: const EdgeInsets.all(8),
+        child: Center(
+            child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: SizedBox(
+                    width: 96,
+                    child: Text(name,
+                        maxLines: 3,
+                        textAlign: TextAlign.center,
+                        softWrap: true,
+                        style: TextStyle(
+                            color: ink,
+                            fontSize: 15,
+                            height: 1.15,
+                            fontWeight: FontWeight.w900))))));
+    if (url.isEmpty) {
+      return Container(
+        width: double.infinity,
+        height: double.infinity,
+        decoration: BoxDecoration(
+            color: bg, borderRadius: BorderRadius.circular(20)),
+        child: letter(_letterInk(bg)),
+      );
+    }
+    return _exactLogoImage(url, letter, bg: bg);
   }
 }
 
@@ -7095,7 +8915,7 @@ class _JavStudioVideosState extends State<JavStudioVideosScreen>
         setState(() => _items = <JavItem>[..._items, ...extra]);
       }
     } catch (e) {
-      debugPrint('jav studio live failed: $e');
+      if (kDebugMode) debugPrint('jav studio live failed: $e');
     }
   }
 
@@ -7110,6 +8930,20 @@ class _JavStudioVideosState extends State<JavStudioVideosScreen>
       ));
 }
 
+/// Progressive studio-search list in rule order
+/// (FullPorn > xMovies > others) from the per-site batches
+/// landed so far, deduped by url. The final studioSearch return
+/// replaces it with the same set globally matched-first.
+List<JavItem> _studioProgressive(
+    Map<String, List<JavItem>> bySite) {
+  final Set<String> seen = <String>{};
+  return <JavItem>[
+    for (final String id in studioSearchOrder)
+      for (final JavItem it in bySite[id] ?? const <JavItem>[])
+        if (seen.add(it.url)) it,
+  ];
+}
+
 class StudiosScreen extends StatefulWidget {
   const StudiosScreen({super.key});
   @override
@@ -7118,6 +8952,10 @@ class StudiosScreen extends StatefulWidget {
 
 class _StudiosState extends State<StudiosScreen> with _GateLoad {
   final TextEditingController _box = TextEditingController();
+  // Separate positions: results grid and logo grid must not
+  // inherit each other's offset; both survive back/re-enter.
+  final _RestoreScroll _scroll = _RestoreScroll('studios:results');
+  final _RestoreScroll _logoScroll = _RestoreScroll('studios:logos');
   String _q = '';
   bool _searched = false;
   List<List<String>>? _studiosCache;
@@ -7128,16 +8966,33 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
   int _page = 1;
   bool _moreBusy = false;
   bool _moreEnd = false;
+  int _moreFails = 0;
 
   @override
   void initState() {
     super.initState();
+    _scroll.controller.addListener(_maybeMore);
     gateLoad(() {
+      JavCatalogue.instance.loadLogos().then((_) {
+        if (mounted) setState(() {});
+      });
       JavCatalogue.instance.load().then((_) {
         if (mounted) setState(() {});
       });
     });
   }
+
+  /// Infinite scroll (62): next studio page prefetches ~9 rows
+  /// before the end / on a short page, no Load more tap.
+  void _maybeMore() {
+    if (_busy || _moreBusy || _moreEnd || _western.isEmpty) return;
+    if (_scroll.nearEnd) _moreStudio();
+  }
+
+  void _queueMaybeMore() =>
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _maybeMore();
+      });
 
   Future<void> _studioSearch() async {
     final String q = _q.trim();
@@ -7149,49 +9004,97 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
       _searched = false;
       _page = 1;
       _moreEnd = false;
+      _moreFails = 0;
+      _western = <JavItem>[];
     });
+    _scroll.jumpTop();
     try {
       // Rule: adult-tag sites only, FullPorn > xMovies > others, no JAV.
-      final List<JavItem> r =
-          await studioSearch(q, enabled: AdultGate.enabledSiteIds);
+      // Progressive (Part2/61): cards paint as each site lands
+      // instead of after the slowest of 6; thumbnails start
+      // with the first site, not all at once at the end.
+      final Map<String, List<JavItem>> bySite =
+          <String, List<JavItem>>{};
+      final List<JavItem> r = await studioSearch(q,
+          enabled: AdultGate.enabledSiteIds,
+          onItems: (String siteId, List<JavItem> items) {
+        if (!mounted || gen != _searchGen) return;
+        bySite[siteId] = <JavItem>[
+          ...?bySite[siteId],
+          ...items,
+        ];
+        setState(() => _western = _studioProgressive(bySite));
+      });
       if (!mounted || gen != _searchGen) return;
       setState(() {
         _western = r;
         _searched = true;
       });
     } catch (e) {
-      debugPrint('studio search failed: $e');
+      if (kDebugMode) debugPrint('studio search failed: $e');
     } finally {
       if (mounted && gen == _searchGen) setState(() => _busy = false);
+      _queueMaybeMore();
     }
   }
 
   Future<void> _moreStudio() async {
     final String q = _q.trim();
-    if (q.isEmpty || _moreBusy || _moreEnd || !AdultGate.open) return;
+    if (q.isEmpty || _busy || _moreBusy || _moreEnd || !AdultGate.open) {
+      return;
+    }
     final int gen = _searchGen;
     setState(() => _moreBusy = true);
+    final int before = _western.length;
     try {
+      // Progressive like page 1 (62 batch late / mixed sources):
+      // append each site's deduped cards as it lands; already
+      // visible cards never reshuffle, final list only fills gaps.
       final List<JavItem> r = await studioSearch(q,
-          enabled: AdultGate.enabledSiteIds, page: _page + 1);
+          enabled: AdultGate.enabledSiteIds,
+          page: _page + 1,
+          onItems: (String siteId, List<JavItem> items) {
+        if (!mounted || gen != _searchGen) return;
+        final Set<String> seen = _western.map((JavItem e) => e.url).toSet();
+        final List<JavItem> add =
+            items.where((JavItem e) => seen.add(e.url)).toList();
+        if (add.isNotEmpty) {
+          _learnDurations(add);
+          setState(() => _western = <JavItem>[..._western, ...add]);
+        }
+      });
       if (!mounted || gen != _searchGen) return;
       final Set<String> seen = _western.map((JavItem e) => e.url).toSet();
       final List<JavItem> fresh =
           r.where((JavItem e) => seen.add(e.url)).toList();
       setState(() {
-        _page++;
         _western = <JavItem>[..._western, ...fresh];
-        if (fresh.isEmpty) _moreEnd = true;
+        if (_western.length > before) {
+          _moreFails = 0;
+          _page++;
+        } else if (r.isEmpty) {
+          if (++_moreFails >= 3) _moreEnd = true;
+        } else {
+          _page++;
+          if (++_moreFails >= 2) _moreEnd = true;
+        }
       });
     } catch (e) {
-      debugPrint('studio more failed: $e');
+      if (kDebugMode) debugPrint('studio more failed: $e');
+      if (mounted && gen == _searchGen && ++_moreFails >= 3) {
+        setState(() => _moreEnd = true);
+      }
     } finally {
       if (mounted) setState(() => _moreBusy = false);
+      _queueMaybeMore();
     }
   }
 
   @override
   void dispose() {
+    _scroll.controller.removeListener(_maybeMore);
+    _scroll.dispose();
+    _logoScroll.dispose();
     _box.dispose();
     super.dispose();
   }
@@ -7262,13 +9165,13 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
             ),
           ),
           if (_busy) const LinearProgressIndicator(),
-          if (_western.isNotEmpty) ...<Widget>[
-            Expanded(child: _grid(context, _western, wide: true)),
-            if (!_moreEnd)
-              TextButton(
-                  onPressed: _moreBusy ? null : _moreStudio,
-                  child: Text(_moreBusy ? 'Loading…' : 'Load more')),
-          ] else if (_searched && !_busy && studios.isEmpty)
+          if (_western.isNotEmpty)
+            Expanded(
+                child: _grid(context, _western,
+                    wide: true,
+                    controller: _scroll.controller,
+                    loadingMore: _moreBusy))
+          else if (_searched && !_busy && studios.isEmpty)
             Expanded(
                 child: Center(
                     child: Padding(
@@ -7289,14 +9192,17 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
           else if (studios.isEmpty)
             Expanded(
                 child: Center(
-                    child: Text(!cat.loaded && _q.trim().isEmpty
+                    child: Text(!cat.logosReady && _q.trim().isEmpty
                         ? 'Studio logos loading…'
                         : _searched || _q.trim().isNotEmpty
                             ? tr('Studio not found') + ': "${_q.trim()}"'
-                            : 'Studio logos loading…')))
+                            : cat.loaded
+                                ? 'Studio logos unavailable'
+                                : 'Studio logos loading…')))
           else
             Expanded(
               child: GridView.builder(
+                controller: _logoScroll.controller,
                 padding: const EdgeInsets.all(10),
                 gridDelegate:
                     SliverGridDelegateWithFixedCrossAxisCount(
@@ -7312,12 +9218,15 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
                   return InkWell(
                     onTap: () => pushOnce(
                         context,
-                        MaterialPageRoute<void>(
-                            builder: (_) =>
+                        opaqueRoute<void>((_) =>
                                 _PlatformSearchScreen(name: name))),
                     child: Column(
                       children: <Widget>[
-                        Expanded(child: _StudioLogo(name: name, domain: domain)),
+                        Expanded(
+                            child: _StudioLogo(
+                                key: ValueKey<String>(name),
+                                name: name,
+                                domain: domain)),
                         const SizedBox(height: 5),
                         Text(name,
                             maxLines: 1,
@@ -7360,9 +9269,14 @@ const Set<String> _stLogoFixPad = <String>{
 /// chain seated generic/wrong marks for every studio without an
 /// exact logo (and for every SVG exact logo Image could not decode).
 class _StudioLogo extends StatelessWidget {
-  const _StudioLogo({required this.name, required this.domain});
+  const _StudioLogo(
+      {super.key,
+      required this.name,
+      required this.domain,
+      this.priority = false});
   final String name;
   final String domain;
+  final bool priority;
 
   Color? _hex(String v) {
     final String h = v.replaceAll('#', '');
@@ -7388,31 +9302,31 @@ class _StudioLogo extends StatelessWidget {
     }
     final String? fixBg = _stLogoFixBg[name];
     if (fixBg != null) bg = _hex(fixBg) ?? bg;
-    Widget letter() => Center(
+    Widget letter(Color ink) => Center(
           child: Text(name.isEmpty ? '?' : name[0].toUpperCase(),
               style: TextStyle(
-                  fontSize: 30,
-                  fontWeight: FontWeight.w900,
-                  color: _letterInk(bg))),
+                  fontSize: 30, fontWeight: FontWeight.w900, color: ink)),
         );
     // Exact collected logo first (SVG included), then the exact
     // collected Indian-platform logo, else letter placeholder.
     final String ref = domain.contains('.')
         ? 'https://${domain.replaceAll(RegExp(r'^https?://'), '').split('/').first}/'
         : '';
-    final bool lightInk = bg.computeLuminance() <= 0.5;
-    final Widget inner = url.isNotEmpty
-        ? _exactLogoImage(url, letter, lightInk: lightInk, referer: ref)
-        : indian.isNotEmpty
-            ? _exactLogoImage(indian, letter,
-                lightInk: lightInk, referer: ref)
-            : letter();
+    final double pad = _stLogoFixPad.contains(name) ? 0 : 2;
+    if (url.isNotEmpty) {
+      return _exactLogoImage(url, letter,
+          bg: bg, padding: pad, priority: priority, referer: ref);
+    }
+    if (indian.isNotEmpty) {
+      return _exactLogoImage(indian, letter,
+          bg: bg, padding: pad, priority: priority, referer: ref);
+    }
     return Container(
       width: double.infinity,
-      padding: EdgeInsets.all(_stLogoFixPad.contains(name) ? 2 : 4),
-      decoration: BoxDecoration(
-          color: bg, borderRadius: BorderRadius.circular(20)),
-      child: inner,
+      height: double.infinity,
+      decoration:
+          BoxDecoration(color: bg, borderRadius: BorderRadius.circular(20)),
+      child: letter(_letterInk(bg)),
     );
   }
 }
@@ -7483,7 +9397,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
         _busy = false;
       });
     }).catchError((Object e) {
-      debugPrint('stars load failed: $e');
+      if (kDebugMode) debugPrint('stars load failed: $e');
       if (mounted) setState(() => _busy = false);
     });
   }
@@ -7748,8 +9662,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                       return InkWell(
                         onTap: () => pushOnce(
                             context,
-                            MaterialPageRoute<void>(
-                                builder: (_) => ActressProfileScreen(
+                            opaqueRoute<void>((_) => ActressProfileScreen(
                                     name: st.name,
                                     star: st,
                                     javTheme: _jav))),
@@ -8250,8 +10163,9 @@ Future<String> _starTmdbPic(StarItem st) async {
 }
 
 class _StarPhoto extends StatefulWidget {
-  const _StarPhoto(this.st, {super.key});
+  const _StarPhoto(this.st, {super.key, this.cacheWidth = 300});
   final StarItem st;
+  final int cacheWidth;
   @override
   State<_StarPhoto> createState() => _StarPhotoState();
 }
@@ -8305,15 +10219,21 @@ class _StarPhotoState extends State<_StarPhoto> {
     // DP photo first, fi fallback, each direct (Referer+UA) then
     // Worker proxy; TMDB only when the seed has no photo. Bare
     // Image.network blanked hotlink-guarded DP hosts.
-    final List<(String, Map<String, String>)> cands =
+    // Directs of every source race first, proxies after
+    // (Part1/94): photo->its proxy->fallback starved the good
+    // fallback behind a blocked primary + slow proxy, so the
+    // letter circle stayed while a working photo existed.
+    final List<(String, Map<String, String>)> directs =
+        <(String, Map<String, String>)>[];
+    final List<(String, Map<String, String>)> proxies =
         <(String, Map<String, String>)>[];
     final Set<String> seen = <String>{};
     void add(String u) {
       if (u.isEmpty || !seen.add(u)) return;
-      cands.add((u, imageHeadersFor(u)));
+      directs.add((u, imageHeadersFor(u)));
       final String proxy = workerImgProxy(u);
       if (seen.add(proxy)) {
-        cands.add((proxy, const <String, String>{}));
+        proxies.add((proxy, const <String, String>{}));
       }
     }
 
@@ -8322,17 +10242,22 @@ class _StarPhotoState extends State<_StarPhoto> {
     add(_tmdb);
     return _ChainImage(
       key: ValueKey<String>('star:${st.id}:${st.photo}:${st.photoFallback}'),
-      candidates: cands,
-      cacheWidth: 300,
+      candidates: <(String, Map<String, String>)>[
+        ...directs,
+        ...proxies
+      ],
+      cacheWidth: widget.cacheWidth,
+      hedge: const Duration(milliseconds: 2500),
       placeholder: (BuildContext c, bool loading) =>
           _letterPlaceholder(c, st.name),
     );
   }
 }
 
-Widget _starPhoto(StarItem st) => _StarPhoto(st,
+Widget _starPhoto(StarItem st, {int cacheWidth = 300}) => _StarPhoto(st,
     key: ValueKey<String>(
-        'starphoto:${st.id}:${st.name}:${st.photo}:${st.photoFallback}'));
+        'starphoto:${st.id}:${st.name}:${st.photo}:${st.photoFallback}'),
+    cacheWidth: cacheWidth);
 
 /// Old SO_SVG / SO_NAME / SO_ORDER / SO_ALIAS (build-91 index),
 /// verbatim: 58 real brand icons, not generic camera/@/music.
@@ -8601,6 +10526,8 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
   final Set<String> _verifyOpened = <String>{};
   int _catShown = 0; // catalogue rows paged in so far
   int _catTotal = 0;
+  late final _RestoreScroll _scroll =
+      _RestoreScroll('actress:${widget.name.toLowerCase()}');
   // Live gallery photos (old phxStarLoad sources), merged as each
   // source lands; seed photo alone showed "1 photo".
   List<StarGallery> _galleries = <StarGallery>[];
@@ -8615,6 +10542,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
   @override
   void initState() {
     super.initState();
+    _scroll.controller.addListener(_maybeMoreCatalogue);
     actressSaved.load();
     if (widget.star == null) {
       fetchStars().then((List<StarItem> r) {
@@ -8634,9 +10562,23 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
           if (!_jav) break;
         }
         if (hit != null) setState(() => _starByName = hit);
-      }).catchError((Object e) => debugPrint('star lookup failed: $e'));
+      }).catchError((Object e) { if (kDebugMode) debugPrint('star lookup failed: $e'); });
     }
     gateLoad(_load);
+  }
+
+  @override
+  void dispose() {
+    _scroll.controller.removeListener(_maybeMoreCatalogue);
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  /// Infinite catalogue paging (62): near the end of the Videos
+  /// tab the next 300 catalogue rows page in by themselves.
+  void _maybeMoreCatalogue() {
+    if (_photosTab || _catShown >= _catTotal) return;
+    if (_scroll.nearEnd) _moreCatalogue();
   }
 
   Future<void> _load() async {
@@ -8674,7 +10616,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
       });
       _vidsCache[widget.name.toLowerCase()] = _vids;
     }).catchError((Object e) {
-      debugPrint('star catalogue failed: $e');
+      if (kDebugMode) debugPrint('star catalogue failed: $e');
     });
     // Live merge, old spLoad way: JAV stars search JAV sites,
     // western/web-series stars search adult-tag sites, cards land
@@ -8695,7 +10637,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     }).then((_) {
       if (mounted) setState(() => _photosBusy = false);
     }).catchError((Object e) {
-      debugPrint('star photos failed: $e');
+      if (kDebugMode) debugPrint('star photos failed: $e');
       if (mounted) setState(() => _photosBusy = false);
     });
     void mergeLive(List<JavItem> items) {
@@ -8750,7 +10692,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
         await searchName(alias);
       }
     } catch (e) {
-      debugPrint('actress live merge failed: $e');
+      if (kDebugMode) debugPrint('actress live merge failed: $e');
     } finally {
       if (mounted) {
         setState(() {
@@ -8761,19 +10703,30 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     }
   }
 
-  /// Next catalogue page (85 lazy): appended before live rows would
-  /// duplicate — url-deduped against everything already shown.
+  /// Next catalogue page (85 lazy, 62 infinite): appended at the
+  /// end (inserting above the viewport would shift the scroll
+  /// position) — url-deduped against everything already shown.
   void _moreCatalogue() {
+    if (_catShown >= _catTotal) return;
     final List<JavItem> more = JavCatalogue.instance
         .byActress(widget.name, limit: 300, offset: _catShown);
     _catShown += more.length;
     final Set<String> seen = _vids.map((JavItem i) => i.url).toSet();
+    final List<JavItem> fresh =
+        more.where((JavItem i) => seen.add(i.url)).toList();
+    _learnDurations(fresh);
     setState(() {
-      _vids = <JavItem>[
-        ..._vids,
-        ...more.where((JavItem i) => seen.add(i.url)),
-      ];
+      if (more.isEmpty) _catTotal = _catShown; // count mismatch: stop
+      _vids = <JavItem>[..._vids, ...fresh];
     });
+    _vidsCache[widget.name.toLowerCase()] = _vids;
+    // An all-duplicate page grew nothing: keep paging while the
+    // user is still near the end instead of stalling there.
+    if (fresh.isEmpty && _catShown < _catTotal) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _maybeMoreCatalogue();
+      });
+    }
   }
 
   /// Photos tab = gallery folders (old phxStarLoad): the seed
@@ -8818,8 +10771,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     if (photos.isEmpty) {
       showDialog<void>(
         context: context,
-        barrierDismissible: false,
-        builder: (_) => const Center(child: CircularProgressIndicator()),
+            builder: (_) => const Center(child: CircularProgressIndicator()),
       );
       photos = await fetchGalleryPics(g);
       if (!mounted) return;
@@ -8833,8 +10785,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     }
     pushOnce(
         context,
-        MaterialPageRoute<void>(
-            builder: (_) => _GalleryScreen(
+        opaqueRoute<void>((_) => _GalleryScreen(
                 title: g.title,
                 photos: photos,
                 url: g.url.startsWith('http') ? g.url : '',
@@ -9091,6 +11042,10 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
   Widget _buildOpen(BuildContext context) {
     final StarItem? st = _star;
     final List<StarGallery> gals = _galleryList;
+    // Same learn-before-build as _grid (62): a twin listing's
+    // known duration badges every card of that code/title,
+    // placeholder included, not only the site that printed it.
+    _learnDurations(_vids);
     // Header photo when no star row resolved: the seed profile
     // photos already in the gallery list (was undefined `photos`).
     final List<String> photos = <String>[
@@ -9159,13 +11114,13 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
             icon: const Icon(Icons.swipe_vertical),
             onPressed: () => pushOnce(
                 context,
-                MaterialPageRoute<void>(
-                    builder: (_) =>
+                opaqueRoute<void>((_) =>
                         JavShortsScreen(actress: widget.name))),
           ),
         ],
       ),
       body: _javWrap(CustomScrollView(
+        controller: _scroll.controller,
         slivers: <Widget>[
           SliverToBoxAdapter(
             child: Padding(
@@ -9555,10 +11510,23 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                     _verifyChips(_verify, _verifyOpened, widget.name, _load)),
           if (!_photosTab && _catShown < _catTotal)
             SliverToBoxAdapter(
-              child: TextButton(
-                  onPressed: _moreCatalogue,
-                  child: Text(
-                      'Load more ($_catShown/$_catTotal)')),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 18),
+                child: Center(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                              strokeWidth: 2.2)),
+                      const SizedBox(width: 10),
+                      Text('$_catShown/$_catTotal'),
+                    ],
+                  ),
+                ),
+              ),
             ),
         ],
       )),
@@ -9790,7 +11758,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
         final Uint8List bytes = bb.takeBytes();
         if (bytes.length > 512) return bytes;
       } catch (e) {
-        debugPrint('photo fetch failed: $e');
+        if (kDebugMode) debugPrint('photo fetch failed: $e');
       } finally {
         client.close(force: true);
       }
@@ -9805,7 +11773,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
       codec.dispose();
       return frame.image;
     } catch (e) {
-      debugPrint('photo decode failed: $e');
+      if (kDebugMode) debugPrint('photo decode failed: $e');
       return null;
     }
   }
@@ -9854,7 +11822,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
           px, w, h, ui.PixelFormat.rgba8888, done.complete);
       return await done.future;
     } catch (e) {
-      debugPrint('local enhance failed: $e');
+      if (kDebugMode) debugPrint('local enhance failed: $e');
       return null;
     } finally {
       src?.dispose();
@@ -10343,7 +12311,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
           }
         }
       });
-    }).catchError((Object e) => debugPrint('shorts stars failed: $e'));
+    }).catchError((Object e) { if (kDebugMode) debugPrint('shorts stars failed: $e'); });
     getPref('javShortsComments').then((String? v) {
       if (v == null || v.isEmpty) return;
       try {
@@ -10413,7 +12381,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
         _prefetch(0);
         _armAutoplay(0);
       }).catchError((Object e) {
-        debugPrint('shorts load failed: $e');
+        if (kDebugMode) debugPrint('shorts load failed: $e');
         if (mounted && gen == _loadGen) setState(() => _busy = false);
       });
   }
@@ -10466,7 +12434,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
         setState(() => _streams[j] = srv);
         if (j == _page) _armAutoplay(j);
       }).catchError((Object e) {
-        debugPrint('short stream failed: $e');
+        if (kDebugMode) debugPrint('short stream failed: $e');
         // A throw left the index in _resolving forever: spinner
         // stuck, that short never retried. Stale gen must not
         // unmark the new list's resolve (see above).
@@ -10508,7 +12476,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
           }
           _growEnd = true;
         } catch (e) {
-          debugPrint('shorts grow failed: $e');
+          if (kDebugMode) debugPrint('shorts grow failed: $e');
         } finally {
           _growingShorts = false;
         }
@@ -10558,8 +12526,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     if (name.trim().isEmpty) return;
     pushOnce(
         context,
-        MaterialPageRoute<void>(
-            builder: (_) => JavShortsProfileScreen(name: name, photo: photo)));
+        opaqueRoute<void>((_) => JavShortsProfileScreen(name: name, photo: photo)));
   }
 
   Future<void> _sheet(WidgetBuilder b) => showModalBottomSheet<void>(
@@ -10613,8 +12580,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
   void _openLibrary(String tab) {
     pushOnce(
         context,
-        MaterialPageRoute<void>(
-            builder: (_) => JavShortsLibraryScreen(initialTab: tab)));
+        opaqueRoute<void>((_) => JavShortsLibraryScreen(initialTab: tab)));
   }
 
   /// Old hamburger nav destinations: Home/Videos/Browse = JAV hub
@@ -10627,11 +12593,9 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
       case 'home':
       case 'videos':
       case 'browse':
-        nav.pushReplacement(MaterialPageRoute<void>(
-            builder: (_) => JavHubScreen(initialSection: dest)));
+        nav.pushReplacement(opaqueRoute<void>((_) => JavHubScreen(initialSection: dest)));
       case 'shorts':
-        nav.pushReplacement(MaterialPageRoute<void>(
-            builder: (_) => const JavShortsScreen()));
+        nav.pushReplacement(opaqueRoute<void>((_) => const JavShortsScreen()));
       case 'profile':
         _openLibrary('saved');
       case 'saved':
@@ -10821,8 +12785,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
   void _openSearch([String query = '']) {
     pushOnce(
         context,
-        MaterialPageRoute<void>(
-            builder: (_) =>
+        opaqueRoute<void>((_) =>
                 JavShortsSearchScreen(initialQuery: query, seed: _items)));
   }
 
@@ -11486,7 +13449,7 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
       });
       _maybeFill();
     } catch (e) {
-      debugPrint('shorts profile load failed: $e');
+      if (kDebugMode) debugPrint('shorts profile load failed: $e');
       if (mounted && gen == _gen) {
         setState(() {
           _busy = false;
@@ -11532,7 +13495,7 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
       if (mounted && gen == _gen) setState(() => _exhausted = true);
     } catch (e) {
       // A failed page is not the end: footer offers Retry.
-      debugPrint('shorts profile page failed: $e');
+      if (kDebugMode) debugPrint('shorts profile page failed: $e');
       if (mounted && gen == _gen) setState(() => _error = true);
     } finally {
       _loadingMore = false;
@@ -11651,8 +13614,7 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
                     // Star profile in JAV theme, never generic.
                     onPressed: () => pushOnce(
                         context,
-                        MaterialPageRoute<void>(
-                            builder: (_) => ActressProfileScreen(
+                        opaqueRoute<void>((_) => ActressProfileScreen(
                                 name: widget.name,
                                 javTheme: true,
                                 // The photo this profile already
@@ -11811,8 +13773,7 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
                       return InkWell(
                         onTap: () => pushOnce(
                             context,
-                            MaterialPageRoute<void>(
-                                builder: (_) => JavShortsScreen(
+                            opaqueRoute<void>((_) => JavShortsScreen(
                                       actress: widget.name,
                                       initialItems: shown,
                                       startIndex: i,
@@ -11987,8 +13948,7 @@ class _JavShortsLibraryState extends State<JavShortsLibraryScreen> {
           trailing: const Icon(Icons.chevron_right, color: Colors.white54),
           onTap: () => pushOnce(
               context,
-              MaterialPageRoute<void>(
-                  builder: (_) =>
+              opaqueRoute<void>((_) =>
                       JavShortsProfileScreen(name: name, photo: photo))),
         );
       },
@@ -12012,8 +13972,7 @@ class _JavShortsLibraryState extends State<JavShortsLibraryScreen> {
         return InkWell(
           onTap: () => pushOnce(
               context,
-              MaterialPageRoute<void>(
-                  builder: (_) => JavShortsScreen(
+              opaqueRoute<void>((_) => JavShortsScreen(
                       initialItems: items, startIndex: i, finite: true))),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(6),
@@ -12301,7 +14260,7 @@ class _JavShortsSearchState extends State<JavShortsSearchScreen>
       }
       return more.length;
     } catch (e) {
-      debugPrint('shorts search feed failed: $e');
+      if (kDebugMode) debugPrint('shorts search feed failed: $e');
       return 0;
     } finally {
       _loading = false;
@@ -12330,17 +14289,14 @@ class _JavShortsSearchState extends State<JavShortsSearchScreen>
   void _navGo(String dest) {
     final NavigatorState nav = Navigator.of(context);
     if (dest == 'shorts') {
-      nav.pushReplacement(MaterialPageRoute<void>(
-          builder: (_) => const JavShortsScreen()));
+      nav.pushReplacement(opaqueRoute<void>((_) => const JavShortsScreen()));
     } else if (dest == 'profile') {
       pushOnce(
           context,
-          MaterialPageRoute<void>(
-              builder: (_) =>
+          opaqueRoute<void>((_) =>
                   const JavShortsLibraryScreen(initialTab: 'saved')));
     } else {
-      nav.pushReplacement(MaterialPageRoute<void>(
-          builder: (_) => JavHubScreen(initialSection: dest)));
+      nav.pushReplacement(opaqueRoute<void>((_) => JavHubScreen(initialSection: dest)));
     }
   }
 
@@ -12439,8 +14395,7 @@ class _JavShortsSearchState extends State<JavShortsSearchScreen>
                             return InkWell(
                               onTap: () => pushOnce(
                                   context,
-                                  MaterialPageRoute<void>(
-                                      builder: (_) => JavShortsScreen(
+                                  opaqueRoute<void>((_) => JavShortsScreen(
                                             initialItems: shown,
                                             startIndex: i,
                                             finite: _q.isNotEmpty,
@@ -12569,19 +14524,40 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
   final List<Map<String, dynamic>> _chat = <Map<String, dynamic>>[];
   bool _busy = false;
 
-  static const List<String> _taglines = <String>[
-    'কী ধরনের ভিডিও খুঁজছো, বলো তো?',
-    'Actress-এর নাম বললেই তার ভিডিও এনে দিচ্ছি',
-    'Uncensored চাইলে শুধু বলো',
-    'Code জানা থাকলে code-টাই দাও',
-  ];
+  // Greeting/taglines follow the UI language (92): the old
+  // greeting mixed Bangla with English words in every UI.
+  List<String> get _taglines => <String>[
+        _uiText('What kind of video are you looking for?',
+            'কী ধরনের ভিডিও খুঁজছো, বলো তো?',
+            'どんな動画を探してる？'),
+        _uiText('Tell me an actress name and I will bring her videos',
+            'অভিনেত্রীর নাম বললেই তার ভিডিও এনে দিচ্ছি',
+            '女優の名前を言えば動画を持ってくるよ'),
+        _uiText('Want uncensored? Just say so',
+            'আনসেন্সরড চাইলে শুধু বলো', '無修正が欲しければ言って'),
+        _uiText('Know the code? Just give me the code',
+            'কোড জানা থাকলে কোডটাই দাও',
+            'コードが分かればコードだけちょうだい'),
+      ];
+
+  List<String> get _chips => <String>[
+        _uiText('Suggest uncensored videos', 'আনসেন্সরড সাজেস্ট করো',
+            '無修正をおすすめして'),
+        _uiText('Suggest married wife videos', 'বিবাহিত স্ত্রীর ভিডিও দাও',
+            '人妻の動画をおすすめして'),
+        _uiText('Suggest big bust actress videos',
+            'বড় বুকের অভিনেত্রীর ভিডিও দাও', '巨乳女優の動画をおすすめして'),
+        _uiText('Surprise me', 'চমকে দাও', 'おまかせでおすすめして'),
+      ];
 
   @override
   void initState() {
     super.initState();
+    final List<String> lines = _taglines;
     _chat.add(<String, dynamic>{
       'r': 'm',
-      't': 'হাই Ruposh! ${_taglines[DateTime.now().minute % _taglines.length]}',
+      't': '${_uiText('Hi Ruposh!', 'হাই Ruposh!', 'やあ Ruposh!')} '
+          '${lines[DateTime.now().minute % lines.length]}',
       'cards': <JavItem>[],
     });
     gateLoad(() {
@@ -12607,7 +14583,12 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
             final String text = '${e['t']}';
             // Saved history includes the greeting; skip it or every
             // restart stacks another greeting into the 40-message cap.
-            if (e['r'] == 'm' && text.startsWith('হাই Ruposh!')) continue;
+            if (e['r'] == 'm' &&
+                (text.startsWith('হাই Ruposh!') ||
+                    text.startsWith('Hi Ruposh!') ||
+                    text.startsWith('やあ Ruposh!'))) {
+              continue;
+            }
             restored.add(<String, dynamic>{
               'r': '${e['r']}',
               't': text,
@@ -12618,7 +14599,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
         _chat.insertAll(_chat.isEmpty ? 0 : 1, restored);
       });
     } catch (e) {
-      debugPrint('JAV AI history restore failed: $e');
+      if (kDebugMode) debugPrint('JAV AI history restore failed: $e');
     }
   }
 
@@ -12654,13 +14635,15 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     try {
       await _sendInner(q);
     } catch (e) {
-      debugPrint('JAV AI send failed: $e');
+      if (kDebugMode) debugPrint('JAV AI send failed: $e');
       if (mounted) {
         setState(() {
           _busy = false;
           _chat.add(<String, dynamic>{
             'r': 'm',
-            't': 'উত্তর আনা গেল না। আবার চেষ্টা করো।',
+            't': _uiText('Could not bring an answer. Try again.',
+                'উত্তর আনা গেল না। আবার চেষ্টা করো।',
+                '答えを持ってこられなかった。もう一度試して。'),
             'cards': <JavItem>[],
           });
         });
@@ -12689,6 +14672,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
       final String ql = q.toLowerCase();
       final bool wantUnc = ql.contains('uncensored') ||
           q.contains('আনসেন্সর') ||
+          q.contains('無修正') ||
           ql.contains('no mosaic') ||
           q.contains('মোজাইক নেই');
       if (evidence.isEmpty &&
@@ -12701,7 +14685,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
         evidence = evidence.where((JavItem i) => i.isUncensored).toList();
       }
       final bool askedType = RegExp(
-              r'দাও|দেখাও|সাজেস্ট|suggest|recommend|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর',
+              r'দাও|দেখাও|সাজেস্ট|চমক|suggest|recommend|surprise|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর|おすすめ|動画|無修正',
               caseSensitive: false)
           .hasMatch(q);
       if (evidence.isEmpty && askedType && cat.items.isNotEmpty) {
@@ -12750,7 +14734,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
       if (it != null && seen.add(it.code) && cards.length < 6) cards.add(it);
     }
     final bool asked = RegExp(
-            r'দাও|দেখাও|সাজেস্ট|suggest|recommend|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর|married|wife',
+            r'দাও|দেখাও|সাজেস্ট|চমক|suggest|recommend|surprise|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর|married|wife|おすすめ|動画|無修正|人妻',
             caseSensitive: false)
         .hasMatch(q);
     if (cards.isEmpty && asked && evidence.isNotEmpty) {
@@ -12770,18 +14754,34 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     }
     if (reply.isEmpty) {
       reply = greeting
-          ? 'হাই! কী ধরনের ভিডিও খুঁজছো বলো, আমি catalogue থেকে verified '
-              'code এনে দিচ্ছি।'
+          ? _uiText(
+              'Hi! Tell me what kind of video you want and I will '
+                  'bring verified codes from the catalogue.',
+              'হাই! কী ধরনের ভিডিও খুঁজছো বলো, আমি ক্যাটালগ থেকে '
+                  'যাচাই করা কোড এনে দিচ্ছি।',
+              'やあ！どんな動画が欲しいか言って、カタログから確認済みコードを持ってくるよ。')
           : cards.isNotEmpty
               // Honest: this text means the AI reply did not arrive
               // (Worker/provider failure) — never dress a local
               // fallback up as the AI talking (Ruposh 2026-12-24).
-              ? 'AI-এর উত্তরটা এইবার আসেনি, আবার পাঠালে গল্পসহ '
-                  'উত্তর দেব। ততক্ষণ catalogue থেকে verified '
-                  'এইগুলো রেখে দিলাম:'
-              : 'AI-এর উত্তরটা এইবার আসেনি। আরেকবার পাঠাও, '
-                  'আমি আছি — actress বা ধরনটা বললেই verified '
-                  'code এনে দিচ্ছি।';
+              ? _uiText(
+                  'My answer did not arrive this time — send again '
+                      'and I will reply with the story. Meanwhile, '
+                      'here are verified ones from the catalogue:',
+                  'AI-এর উত্তরটা এইবার আসেনি, আবার পাঠালে গল্পসহ '
+                      'উত্তর দেব। ততক্ষণ ক্যাটালগ থেকে যাচাই করা '
+                      'এইগুলো রেখে দিলাম:',
+                  '今回は答えが届かなかった ― もう一度送ればストーリー付きで答えるよ。'
+                      'とりあえずカタログの確認済みを置いておくね：')
+              : _uiText(
+                  'My answer did not arrive this time. Send once '
+                      'more — tell me an actress or a type and I '
+                      'will bring verified codes.',
+                  'AI-এর উত্তরটা এইবার আসেনি। আরেকবার পাঠাও, '
+                      'আমি আছি — অভিনেত্রী বা ধরনটা বললেই যাচাই করা '
+                      'কোড এনে দিচ্ছি।',
+                  '今回は答えが届かなかった。もう一度送って ― 女優かタイプを言えば'
+                      '確認済みコードを持ってくるよ。');
     }
     if (!mounted) return;
     setState(() {
@@ -12806,7 +14806,40 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
   Widget build(BuildContext context) =>
       _gateGuard(() => _buildOpen(context));
 
+  /// Suggestion chips (92): wrap in the welcome panel so none
+  /// is cut at the right edge; once chatting, one scrollable
+  /// row with end padding so the last chip scrolls fully in.
+  Widget _chipRow() => SizedBox(
+        height: 44,
+        child: ListView(
+          scrollDirection: Axis.horizontal,
+          physics: const BouncingScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(10, 4, 16, 4),
+          children: <Widget>[
+            for (final String c in _chips)
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: ActionChip(
+                    label: Text(c), onPressed: () => _send(c)),
+              ),
+          ],
+        ),
+      );
+
+  Widget _chipWrap() => Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: <Widget>[
+          for (final String c in _chips)
+            ActionChip(label: Text(c), onPressed: () => _send(c)),
+        ],
+      );
+
   Widget _buildOpen(BuildContext context) {
+    // Greeting-only chat gets a welcome panel under it (92: one
+    // small card over a huge empty black screen). Once the chat
+    // grows the panel goes and the chips sit above the input.
+    final bool fresh = _chat.length <= 1 && !_busy;
     return Scaffold(
       appBar: AppBar(title: const Text('JAV AI')),
       body: Column(
@@ -12815,8 +14848,39 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
             child: ListView.builder(
               controller: _scroll,
               padding: const EdgeInsets.all(12),
-              itemCount: _chat.length,
+              itemCount: _chat.length + (fresh ? 1 : 0),
               itemBuilder: (BuildContext context, int i) {
+                if (i >= _chat.length) {
+                  return Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 40, 8, 8),
+                    child: Column(children: <Widget>[
+                      Container(
+                        width: 64,
+                        height: 64,
+                        decoration: const BoxDecoration(
+                          gradient: LinearGradient(colors: <Color>[
+                            Color(0xFFFF2FB3), Color(0xFFC4128A)]),
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(Icons.auto_awesome,
+                            color: Colors.white, size: 30),
+                      ),
+                      const SizedBox(height: 14),
+                      Text(
+                        _uiText(
+                            'Tell me a type, an actress or a code — '
+                                'I will bring verified videos.',
+                            'ধরন, অভিনেত্রী বা কোড বলো — যাচাই করা '
+                                'ভিডিও এনে দিচ্ছি।',
+                            'タイプ、女優、コードを言って ― 確認済み動画を持ってくるよ。'),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 15, height: 1.35),
+                      ),
+                      const SizedBox(height: 18),
+                      _chipWrap(),
+                    ]),
+                  );
+                }
                 final Map<String, dynamic> m = _chat[i];
                 final bool user = m['r'] == 'u';
                 final List<JavItem> cards =
@@ -12848,22 +14912,25 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
                                       style: const TextStyle(
                                           fontWeight: FontWeight.w800)),
                                   IconButton(
-                                    tooltip: 'Copy code',
+                                    tooltip: tr('Copy code'),
                                     icon: const Icon(Icons.copy, size: 16),
                                     onPressed: () => Clipboard.setData(
                                         ClipboardData(text: it.code)),
                                   ),
                                 ],
                               ),
+                              // Cleaned card title (Part6): the raw
+                              // catalogue title could carry URL /
+                              // hashtag / date / username junk.
                               subtitle: Text(
-                                '${it.isUncensored ? 'Uncensored' : 'Censored/unknown'} · ${it.title}',
+                                '${it.isUncensored ? tr('Uncensored') : _uiText('Censored/unknown', 'সেন্সরড/অজানা', 'モザイクあり/不明')}'
+                                '${_cardTitle(it).isEmpty ? '' : ' · ${_cardTitle(it)}'}',
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                               ),
                               onTap: () => pushOnce(
                                   context,
-                                  MaterialPageRoute<void>(
-                                      builder: (_) =>
+                                  opaqueRoute<void>((_) =>
                                           JavDetailScreen(item: it))),
                             ),
                         ],
@@ -12875,43 +14942,28 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
             ),
           ),
           if (_busy)
-            const Align(
+            Align(
               alignment: Alignment.centerLeft,
               child: Padding(
-                padding: EdgeInsets.fromLTRB(12, 4, 12, 4),
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
                 child: Card(
                   child: Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                    child: _TypingDots(label: 'ভাবছি'),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 10),
+                    child: _TypingDots(
+                        label: _uiText('Thinking', 'ভাবছি', '考え中')),
                   ),
                 ),
               ),
             ),
-          SizedBox(
-            height: 44,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: <String>[
-                'Uncensored সাজেস্ট করো',
-                'Married wife ধরনের ভিডিও দাও',
-                'Big bust actress-এর ভিডিও দাও',
-                'Surprise me',
-              ].map((String c) {
-                return Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ActionChip(
-                      label: Text(c), onPressed: () => _send(c)),
-                );
-              }).toList(),
-            ),
-          ),
+          if (!fresh) _chipRow(),
           Padding(
             padding: const EdgeInsets.all(10),
             child: TextField(
               controller: _box,
               decoration: InputDecoration(
-                hintText: 'বাংলায় জিজ্ঞেস করো…',
+                hintText: _uiText('Ask in English…', 'বাংলায় জিজ্ঞেস করো…',
+                    '日本語で聞いて…'),
                 border: const OutlineInputBorder(),
                 suffixIcon: IconButton(
                     icon: const Icon(Icons.send),
@@ -12941,6 +14993,8 @@ class WesternScreen extends StatefulWidget {
 
 class _WesternState extends State<WesternScreen> with _GateLoad {
   final TextEditingController _box = TextEditingController();
+  late final _RestoreScroll _scroll = _RestoreScroll(
+      'western:${widget.title}:${widget.initialQuery.trim()}');
   List<JavItem> _items = <JavItem>[];
   // Busy from frame one when a query arrives: no not-found flash.
   bool _busy = false;
@@ -12953,12 +15007,14 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
   int _page = 1;
   bool _moreBusy = false;
   bool _moreEnd = false;
+  int _moreFails = 0;
   List<AdultSite> _verify = <AdultSite>[];
   final Set<String> _verifyOpened = <String>{};
 
   @override
   void initState() {
     super.initState();
+    _scroll.controller.addListener(_maybeMore);
     _box.text = widget.initialQuery.trim();
     _busy = _box.text.isNotEmpty;
     gateLoad(() async {
@@ -12984,7 +15040,7 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
         }
       });
     } catch (e) {
-      debugPrint('adult filter load failed: $e');
+      if (kDebugMode) debugPrint('adult filter load failed: $e');
     }
   }
 
@@ -13001,21 +15057,25 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
   /// (0) is kept: dropping it would silently hide sources whose
   /// length the site never printed.
   List<JavItem> get _shown {
+    // Known duration = own or twin-learned (62): a card badged
+    // from its twin listing must filter/sort by that same
+    // duration, not as unknown. Learn first (learn-once, cheap).
+    _learnDurations(_items);
     final List<JavItem> out = <JavItem>[
       for (final JavItem i in _items)
-        if (i.durationSec <= 0 ||
-            ((_minMin <= 0 || i.durationSec >= _minMin * 60) &&
-                (_maxMin <= 0 || i.durationSec <= _maxMin * 60)))
+        if (_durationFor(i) <= 0 ||
+            ((_minMin <= 0 || _durationFor(i) >= _minMin * 60) &&
+                (_maxMin <= 0 || _durationFor(i) <= _maxMin * 60)))
           i,
     ];
     switch (_sort) {
       case 'longest':
         out.sort((JavItem a, JavItem b) =>
-            b.durationSec.compareTo(a.durationSec));
+            _durationFor(b).compareTo(_durationFor(a)));
       case 'shortest':
         out.sort((JavItem a, JavItem b) =>
-            (a.durationSec <= 0 ? 1 << 30 : a.durationSec)
-                .compareTo(b.durationSec <= 0 ? 1 << 30 : b.durationSec));
+            (_durationFor(a) <= 0 ? 1 << 30 : _durationFor(a))
+                .compareTo(_durationFor(b) <= 0 ? 1 << 30 : _durationFor(b)));
       case 'sources':
         out.sort((JavItem a, JavItem b) =>
             b.sources.length.compareTo(a.sources.length));
@@ -13124,22 +15184,54 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
     });
   }
 
-  Future<void> _search() async {
+  /// Infinite scroll (62): next page prefetches ~9 rows before
+  /// the end / on a short (filtered) page, no Load more tap.
+  void _maybeMore() {
+    if (_busy || _moreBusy || _moreEnd || _items.isEmpty) return;
+    if (_scroll.nearEnd) _more();
+  }
+
+  void _queueMaybeMore() =>
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _maybeMore();
+      });
+
+  Future<void> _search({bool preserve = false}) async {
     final String q = _box.text.trim();
     if (q.isEmpty || !AdultGate.open) return;
     final int gen = ++_searchGen;
+    // preserve = back from the Verify browser (58/66): same query,
+    // same list/scroll/page; cleared-site cards append below.
     setState(() {
       _busy = true;
-      _searched = false;
-      _page = 1;
-      _moreEnd = false;
-      _verify = <AdultSite>[];
+      if (!preserve) {
+        _searched = false;
+        _page = 1;
+        _moreEnd = false;
+        _moreFails = 0;
+        _verify = <AdultSite>[];
+        _items = <JavItem>[];
+      }
     });
+    if (!preserve) _scroll.jumpTop();
     try {
+      // Progressive (Part2/57,86): this screen waited for all
+      // ~14 sites, then the whole grid's thumbnails started at
+      // once and popped in very late. Cards now paint (and
+      // thumbnails load) as each site lands, like the category
+      // screen already did.
       final List<JavItem> r = await westernSearch(q,
           enabled: AdultGate.enabledSiteIds,
           keepTrailers: _keepTrailers,
-          onVerify: (AdultSite s) {
+          onItems: (List<JavItem> incoming) {
+        if (!mounted || gen != _searchGen) return;
+        final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
+        final List<JavItem> add =
+            incoming.where((JavItem e) => seen.add(e.url)).toList();
+        if (add.isNotEmpty) {
+          setState(() => _items = <JavItem>[..._items, ...add]);
+        }
+      }, onVerify: (AdultSite s) {
         if (!mounted || gen != _searchGen) return;
         if (!_verify.any((AdultSite e) => e.id == s.id)) {
           setState(() => _verify = <AdultSite>[..._verify, s]);
@@ -13147,11 +15239,21 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
       });
       if (!mounted || gen != _searchGen) return;
       setState(() {
-        _items = r;
+        if (preserve) {
+          final Set<String> seen =
+              _items.map((JavItem e) => e.url).toSet();
+          _items = <JavItem>[
+            ..._items,
+            for (final JavItem e in r)
+              if (seen.add(e.url)) e,
+          ];
+        } else {
+          _items = r;
+        }
         _searched = true;
       });
     } catch (e) {
-      debugPrint('western search failed: $e');
+      if (kDebugMode) debugPrint('western search failed: $e');
     } finally {
       if (mounted && gen == _searchGen) {
         setState(() {
@@ -13159,37 +15261,71 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
           _searched = true;
         });
       }
+      _queueMaybeMore();
     }
   }
 
   Future<void> _more() async {
     final String q = _box.text.trim();
-    if (q.isEmpty || _moreBusy || _moreEnd || !AdultGate.open) return;
+    if (q.isEmpty || _busy || _moreBusy || _moreEnd || !AdultGate.open) {
+      return;
+    }
     final int gen = _searchGen;
     setState(() => _moreBusy = true);
+    final int before = _items.length;
+    final int shownBefore = _shown.length;
     try {
+      // Progressive like page 1 (62 batch late): per-site cards
+      // append deduped as they land, not one late mixed batch.
       final List<JavItem> r = await westernSearch(q,
           enabled: AdultGate.enabledSiteIds,
           keepTrailers: _keepTrailers,
-          page: _page + 1);
+          page: _page + 1, onItems: (List<JavItem> incoming) {
+        if (!mounted || gen != _searchGen) return;
+        final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
+        final List<JavItem> add =
+            incoming.where((JavItem e) => seen.add(e.url)).toList();
+        if (add.isNotEmpty) {
+          _learnDurations(add);
+          setState(() => _items = <JavItem>[..._items, ...add]);
+        }
+      });
       if (!mounted || gen != _searchGen) return;
       final Set<String> seen = _items.map((JavItem i) => i.url).toSet();
       final List<JavItem> fresh =
           r.where((JavItem i) => seen.add(i.url)).toList();
       setState(() {
-        _page++;
         _items = <JavItem>[..._items, ...fresh];
-        if (fresh.isEmpty) _moreEnd = true;
+        if (_items.length > before) {
+          _moreFails = 0;
+          _page++;
+        } else if (r.isEmpty) {
+          if (++_moreFails >= 3) _moreEnd = true;
+        } else {
+          _page++;
+          if (++_moreFails >= 2) _moreEnd = true;
+        }
       });
     } catch (e) {
-      debugPrint('western more failed: $e');
+      if (kDebugMode) debugPrint('western more failed: $e');
+      if (mounted && gen == _searchGen && ++_moreFails >= 3) {
+        setState(() => _moreEnd = true);
+      }
     } finally {
       if (mounted) setState(() => _moreBusy = false);
+      // Chain only if the filtered grid actually grew (or a
+      // bounded retry is owed): a page the duration filter hides
+      // whole must not auto-fetch every remaining page.
+      if (_shown.length > shownBefore || _moreFails > 0) {
+        _queueMaybeMore();
+      }
     }
   }
 
   @override
   void dispose() {
+    _scroll.controller.removeListener(_maybeMore);
+    _scroll.dispose();
     _box.dispose();
     super.dispose();
   }
@@ -13256,7 +15392,7 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
           ),
           _verifyChips(_verify, _verifyOpened, _box.text.trim(),
               () async {
-            await _search();
+            await _search(preserve: true);
           }),
           if (_busy) const LinearProgressIndicator(),
           Expanded(
@@ -13276,12 +15412,10 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
                                 ? tr('Nothing found')
                                 : tr('Nothing matches the filter — widen the duration'))
                             : 'Search to load videos'))
-                : _grid(context, _shown),
+                : _grid(context, _shown,
+                    controller: _scroll.controller,
+                    loadingMore: _moreBusy),
           ),
-          if (_items.isNotEmpty && !_moreEnd && !_busy)
-            TextButton(
-                onPressed: _moreBusy ? null : _more,
-                child: Text(_moreBusy ? 'Loading…' : 'Load more')),
         ],
       ),
     );
@@ -13303,6 +15437,10 @@ class GenericAdultScreen extends StatefulWidget {
 
 class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   final TextEditingController _box = TextEditingController();
+  late final _RestoreScroll _scroll =
+      _RestoreScroll('generic:${widget.title}');
+  late final _RestoreScroll _pordaxScroll =
+      _RestoreScroll('generic:${widget.title}:pordax');
   List<JavItem> _items = <JavItem>[];
   bool _busy = true; // load starts in gateLoad: no not-found flash
   int _loadGen = 0;
@@ -13310,6 +15448,10 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   int _page = 1;
   bool _moreBusy = false;
   bool _moreEnd = false;
+  int _moreFails = 0;
+  // Page-1 fetch still running even after progressive paint
+  // cleared _busy: _more must not interleave page 2 into it.
+  bool _page1Busy = false;
   String _query = '';
   List<AdultSite> _verify = <AdultSite>[];
   final Set<String> _verifyOpened = <String>{};
@@ -13329,8 +15471,30 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   @override
   void initState() {
     super.initState();
+    _scroll.controller.addListener(_maybeMore);
+    _pordaxScroll.controller.addListener(_maybeMorePordax);
     gateLoad(() => _load(''));
   }
+
+  /// Infinite scroll (62): next page prefetches ~9 rows before
+  /// the end / on a short page; Pordax mode pages its own grid.
+  void _maybeMore() {
+    if (_page1Busy || _moreBusy || _moreEnd || _items.isEmpty) return;
+    if (widget.title == 'Hentai' && _pordaxFilter.isNotEmpty) return;
+    if (_scroll.nearEnd) _more();
+  }
+
+  void _maybeMorePordax() {
+    if (_pordaxFilter.isEmpty || _pordaxItems.isEmpty) return;
+    if (_pordaxScroll.nearEnd) _morePordax();
+  }
+
+  void _queueMaybeMore() =>
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _maybeMore();
+        _maybeMorePordax();
+      });
 
   Future<void> _loadPordax(String filter) async {
     if (!AdultGate.open) return;
@@ -13339,8 +15503,10 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
       _pordaxBusy = true;
       _pordaxPage = 1;
       _pordaxMoreEnd = false;
+      _pordaxMoreFails = 0;
       _pordaxItems = <PordaxPost>[];
     });
+    _pordaxScroll.jumpTop();
     if (filter.isEmpty) {
       setState(() => _pordaxBusy = false);
       return;
@@ -13353,6 +15519,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
       _pordaxBusy = false;
       _pordaxMoreEnd = r.isEmpty;
     });
+    _queueMaybeMore();
   }
 
   Future<void> _morePordax() async {
@@ -13387,6 +15554,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
         _pordaxItems = <PordaxPost>[..._pordaxItems, ...fresh];
       }
     });
+    _queueMaybeMore();
   }
 
   Future<List<JavItem>> _fetchPage(String q, int page, int gen) async {
@@ -13403,7 +15571,8 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
           enabled: AdultGate.enabledSiteIds,
           page: page,
           onItems: (List<JavItem> incoming) {
-        if (!mounted || gen != _loadGen || page > 1) return;
+        // Progressive on every page (62 batch late), not only 1.
+        if (!mounted || gen != _loadGen) return;
         final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
         final List<JavItem> add =
             incoming.where((JavItem e) => seen.add(e.url)).toList();
@@ -13433,7 +15602,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                 setState(() => _verify = <AdultSite>[..._verify, v]);
               }
             }).then((List<JavItem> items) {
-              if (mounted && gen == _loadGen && page <= 1 && items.isNotEmpty) {
+              if (mounted && gen == _loadGen && items.isNotEmpty) {
                 final Set<String> seen =
                     _items.map((JavItem e) => e.url).toSet();
                 final List<JavItem> add =
@@ -13454,48 +15623,92 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
         .toList();
   }
 
-  Future<void> _load(String q) async {
+  Future<void> _load(String q, {bool preserve = false}) async {
     if (!AdultGate.open) return;
     final int gen = ++_loadGen;
+    // preserve = back from the Verify browser (58/62): keep the
+    // exact list/scroll/page; cleared-site cards append below
+    // instead of the grid resetting to page 1 at the top.
     setState(() {
       _busy = true;
+      _page1Busy = true;
       _query = q;
-      _page = 1;
-      _moreEnd = false;
-      _items = <JavItem>[];
-      _verify = <AdultSite>[];
+      if (!preserve) {
+        _page = 1;
+        _moreEnd = false;
+        _moreFails = 0;
+        _items = <JavItem>[];
+        _verify = <AdultSite>[];
+      }
     });
+    if (!preserve) _scroll.jumpTop();
     try {
       final List<JavItem> r = await _fetchPage(q, 1, gen);
       if (!mounted || gen != _loadGen) return;
-      setState(() => _items = r);
+      if (preserve) {
+        final Set<String> seen = _items.map((JavItem i) => i.url).toSet();
+        setState(() => _items = <JavItem>[
+              ..._items,
+              for (final JavItem e in r)
+                if (seen.add(e.url)) e,
+            ]);
+      } else {
+        setState(() => _items = r);
+      }
     } finally {
-      if (mounted && gen == _loadGen) setState(() => _busy = false);
+      if (mounted && gen == _loadGen) {
+        setState(() {
+          _busy = false;
+          _page1Busy = false;
+        });
+      }
+      _queueMaybeMore();
     }
   }
 
   Future<void> _more() async {
-    if (_moreBusy || _moreEnd || !AdultGate.open) return;
+    if (_page1Busy || _moreBusy || _moreEnd || !AdultGate.open) return;
+    if (widget.title == 'Hentai' && _pordaxFilter.isNotEmpty) return;
     final int gen = _loadGen;
     setState(() => _moreBusy = true);
+    final int before = _items.length;
     try {
+      // _fetchPage paints per site as it lands (62 batch late);
+      // this final list only fills deduped gaps.
       final List<JavItem> r = await _fetchPage(_query, _page + 1, gen);
       if (!mounted || gen != _loadGen) return;
       final Set<String> seen = _items.map((JavItem i) => i.url).toSet();
       final List<JavItem> fresh =
           r.where((JavItem i) => seen.add(i.url)).toList();
       setState(() {
-        _page++;
         _items = <JavItem>[..._items, ...fresh];
-        if (fresh.isEmpty) _moreEnd = true;
+        if (_items.length > before) {
+          _moreFails = 0;
+          _page++;
+        } else if (r.isEmpty) {
+          if (++_moreFails >= 3) _moreEnd = true;
+        } else {
+          _page++;
+          if (++_moreFails >= 2) _moreEnd = true;
+        }
       });
+    } catch (e) {
+      if (kDebugMode) debugPrint('generic more failed: $e');
+      if (mounted && gen == _loadGen && ++_moreFails >= 3) {
+        setState(() => _moreEnd = true);
+      }
     } finally {
       if (mounted) setState(() => _moreBusy = false);
+      _queueMaybeMore();
     }
   }
 
   @override
   void dispose() {
+    _scroll.controller.removeListener(_maybeMore);
+    _pordaxScroll.controller.removeListener(_maybeMorePordax);
+    _scroll.dispose();
+    _pordaxScroll.dispose();
     _box.dispose();
     super.dispose();
   }
@@ -13635,7 +15848,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
           ),
           _verifyChips(_verify, _verifyOpened, _box.text.trim(),
               () async {
-            await _load(_box.text.trim());
+            await _load(_box.text.trim(), preserve: true);
           }),
           if (_busy || _pordaxBusy) const LinearProgressIndicator(),
           if (widget.title == 'Hentai' &&
@@ -13661,6 +15874,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                 ? (_pordaxItems.isEmpty && !_pordaxBusy
                     ? Center(child: Text(tr('Nothing found')))
                     : GridView.builder(
+                        controller: _pordaxScroll.controller,
                         padding: const EdgeInsets.all(10),
                         gridDelegate:
                             const SliverGridDelegateWithFixedCrossAxisCount(
@@ -13670,15 +15884,8 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                           childAspectRatio: 1.18,
                         ),
                         itemCount: _pordaxItems.length,
-                        itemBuilder: (BuildContext context, int i) {
-                          if (i > _pordaxItems.length - 6 &&
-                              !_pordaxBusy &&
-                              !_pordaxMoreEnd) {
-                            WidgetsBinding.instance
-                                .addPostFrameCallback((_) => _morePordax());
-                          }
-                          return PordaxCard(post: _pordaxItems[i]);
-                        },
+                        itemBuilder: (BuildContext context, int i) =>
+                            PordaxCard(post: _pordaxItems[i]),
                       ))
                 : _items.isEmpty && !_busy
                 ? Center(
@@ -13710,7 +15917,9 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                       ),
                     ),
                   )
-                : _grid(context, _items),
+                : _grid(context, _items,
+                    controller: _scroll.controller,
+                    loadingMore: _moreBusy),
           ),
           if (widget.title == 'Hentai' &&
               _pordaxFilter.isNotEmpty &&
@@ -13719,11 +15928,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
             const Padding(
               padding: EdgeInsets.all(12),
               child: Center(child: CircularProgressIndicator()),
-            )
-          else if (_items.isNotEmpty && !_moreEnd && !_busy)
-            TextButton(
-                onPressed: _moreBusy ? null : _more,
-                child: Text(_moreBusy ? 'Loading…' : 'Load more')),
+            ),
         ],
       ),
     );
@@ -13783,8 +15988,7 @@ class _IndianPlatformsState extends State<IndianPlatformsScreen>
               if (!AdultGate.open) return;
               pushOnce(
                   context,
-                  MaterialPageRoute<void>(
-                      builder: (_) => PordaxTitlesScreen(
+                  opaqueRoute<void>((_) => PordaxTitlesScreen(
                             title: p.name,
                             section: 'webseries',
                             platform: p.slug,
@@ -13841,8 +16045,7 @@ class PordaxCard extends StatelessWidget {
         if (!AdultGate.open) return;
         pushOnce(
             context,
-            MaterialPageRoute<void>(
-                builder: (_) => PordaxDetailScreen(post: post)));
+            opaqueRoute<void>((_) => PordaxDetailScreen(post: post)));
       },
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -14519,8 +16722,7 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
             : episode;
     pushOnce(
         context,
-        MaterialPageRoute<void>(
-            builder: (_) => MiniWatchScreen(
+        opaqueRoute<void>((_) => MiniWatchScreen(
                   title: _meta?.title.isNotEmpty == true
                       ? _meta!.title
                       : post.title,
@@ -14790,50 +16992,113 @@ class _PlatformSearchScreen extends StatefulWidget {
 }
 
 class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
+  late final _RestoreScroll _scroll =
+      _RestoreScroll('studio:${widget.name}');
   List<JavItem> _items = <JavItem>[];
   bool _busy = true;
   int _page = 1;
   bool _moreBusy = false;
   bool _moreEnd = false;
+  int _moreFails = 0;
+
+  /// Infinite scroll (62, Blacked): next page prefetches ~9 rows
+  /// before the end / on a short page, no Load more tap, and the
+  /// scroll position survives back from a card / re-enter.
+  void _maybeMore() {
+    if (_busy || _moreBusy || _moreEnd || _items.isEmpty) return;
+    if (_scroll.nearEnd) _more();
+  }
+
+  void _queueMaybeMore() =>
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _maybeMore();
+      });
 
   Future<void> _more() async {
-    if (_moreBusy || _moreEnd || !AdultGate.open) return;
+    if (_busy || _moreBusy || _moreEnd || !AdultGate.open) return;
     setState(() => _moreBusy = true);
+    final int before = _items.length;
     try {
+      // Progressive like page 1 (62 batch late / mixed xMovies):
+      // each site's deduped cards append as it lands (durations
+      // learned at once so twin cards badge over placeholders);
+      // visible cards never reshuffle, final list fills gaps.
       final List<JavItem> r = await studioSearch(widget.name,
-          enabled: AdultGate.enabledSiteIds, page: _page + 1);
+          enabled: AdultGate.enabledSiteIds,
+          page: _page + 1,
+          onItems: (String siteId, List<JavItem> items) {
+        if (!mounted) return;
+        final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
+        final List<JavItem> add =
+            items.where((JavItem e) => seen.add(e.url)).toList();
+        if (add.isNotEmpty) {
+          _learnDurations(add);
+          setState(() => _items = <JavItem>[..._items, ...add]);
+        }
+      });
       if (!mounted) return;
       final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
       final List<JavItem> fresh =
           r.where((JavItem e) => seen.add(e.url)).toList();
       setState(() {
-        _page++;
         _items = <JavItem>[..._items, ...fresh];
-        if (fresh.isEmpty) _moreEnd = true;
+        if (_items.length > before) {
+          _moreFails = 0;
+          _page++;
+        } else if (r.isEmpty) {
+          if (++_moreFails >= 3) _moreEnd = true;
+        } else {
+          _page++;
+          if (++_moreFails >= 2) _moreEnd = true;
+        }
       });
     } catch (e) {
-      debugPrint('platform more failed: $e');
+      if (kDebugMode) debugPrint('platform more failed: $e');
+      if (mounted && ++_moreFails >= 3) {
+        setState(() => _moreEnd = true);
+      }
     } finally {
       if (mounted) setState(() => _moreBusy = false);
+      _queueMaybeMore();
     }
   }
 
   @override
   void initState() {
     super.initState();
+    _scroll.controller.addListener(_maybeMore);
     gateLoad(() {
-      studioSearch(widget.name, enabled: AdultGate.enabledSiteIds)
-          .then((List<JavItem> r) {
+      // Progressive (Part2/61): Blacked blank-spinnered until
+      // the slowest studio site answered, then 8 FullPorn
+      // placeholders landed together. Cards now paint per site
+      // in rule order; thumbnails start with the first site.
+      final Map<String, List<JavItem>> bySite =
+          <String, List<JavItem>>{};
+      studioSearch(widget.name,
+              enabled: AdultGate.enabledSiteIds,
+              onItems: (String siteId, List<JavItem> items) {
+        if (!mounted) return;
+        bySite[siteId] = <JavItem>[...?bySite[siteId], ...items];
+        setState(() => _items = _studioProgressive(bySite));
+      }).then((List<JavItem> r) {
         if (!mounted) return;
         setState(() {
           _items = r;
           _busy = false;
         });
+        _queueMaybeMore();
       }).catchError((Object e) {
-        debugPrint('platform search failed: $e');
+        if (kDebugMode) debugPrint('platform search failed: $e');
         if (mounted) setState(() => _busy = false);
       });
     });
+  }
+
+  @override
+  void dispose() {
+    _scroll.controller.removeListener(_maybeMore);
+    _scroll.dispose();
+    super.dispose();
   }
 
   @override
@@ -14845,7 +17110,7 @@ class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
       appBar: AppBar(
           title: Text(widget.name,
               maxLines: 1, overflow: TextOverflow.ellipsis)),
-      body: _busy
+      body: _busy && _items.isEmpty
           ? const Center(child: CircularProgressIndicator())
           : _items.isEmpty
               ? Center(
@@ -14857,11 +17122,12 @@ class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
                   ),
                 )
               : Column(children: <Widget>[
-                  Expanded(child: _grid(context, _items, wide: true)),
-                  if (!_moreEnd)
-                    TextButton(
-                        onPressed: _moreBusy ? null : _more,
-                        child: Text(_moreBusy ? 'Loading…' : 'Load more')),
+                  if (_busy) const LinearProgressIndicator(),
+                  Expanded(
+                      child: _grid(context, _items,
+                          wide: true,
+                          controller: _scroll.controller,
+                          loadingMore: _moreBusy)),
                 ]),
     );
   }
@@ -14904,7 +17170,7 @@ class _AdultCollectState extends State<AdultCollectScreen> with _GateLoad {
                         MapEntry<String, String>('$k', '$v'))))
             .toList();
       } catch (e) {
-        debugPrint('Collect restore failed: $e');
+        if (kDebugMode) debugPrint('Collect restore failed: $e');
       }
     }
     _restored = true;
@@ -15032,7 +17298,7 @@ class _AdultCollectState extends State<AdultCollectScreen> with _GateLoad {
                 label: Text('Verify ${s.name}'),
                 onPressed: () {
                   if (AdultGate.open && AdultGate.siteOn(s.id)) {
-                    browse(s.browseUrl());
+                    _VerifyState.openVerify(s, '');
                   }
                 },
               );
@@ -15073,8 +17339,7 @@ class _AdultCollectState extends State<AdultCollectScreen> with _GateLoad {
                     final String code = e['code'] ?? '';
                     pushOnce(
                         context,
-                        MaterialPageRoute<void>(
-                            builder: (_) => JavDetailScreen(
+                        opaqueRoute<void>((_) => JavDetailScreen(
                                 item: JavItem(
                                   code: code,
                                   site: match?.id ?? host,
@@ -15179,7 +17444,7 @@ class _JavAirState extends State<JavAirScreen> with _GateLoad {
     try {
       await _playChannelInner(ch);
     } catch (e) {
-      debugPrint('JAVair play failed: $e');
+      if (kDebugMode) debugPrint('JAVair play failed: $e');
       if (mounted) {
         setState(() {
           _note = '${ch.name} ' + tr('stream is not available right now, try again.');
@@ -15349,7 +17614,10 @@ class _JavAirState extends State<JavAirScreen> with _GateLoad {
                 label: const Text('Verify SupJav'),
                 onPressed: () {
                   if (AdultGate.open && AdultGate.siteOn('supjav')) {
-                    browse('https://supjav.com/');
+                    _VerifyState.openVerify(
+                        javSites.firstWhere(
+                            (AdultSite s) => s.id == 'supjav'),
+                        '');
                   } else {
                     // Was a dead tap when SupJav site toggle is OFF.
                     setState(() => _note =
@@ -15417,7 +17685,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
               .toList();
         });
       } catch (e) {
-        debugPrint('exclusiveCreatorMeta load failed: $e');
+        if (kDebugMode) debugPrint('exclusiveCreatorMeta load failed: $e');
       }
     });
     _loadCreators('');
@@ -15453,7 +17721,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
         _busy = false;
       });
     }).catchError((Object e) {
-      debugPrint('exclusive load failed: $e');
+      if (kDebugMode) debugPrint('exclusive load failed: $e');
       if (mounted && gen == _loadGen) setState(() => _busy = false);
     });
   }
@@ -15623,7 +17891,8 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                                     TextButton(
                                       onPressed: () {
                                         if (!AdultGate.open) return;
-                                        browse(site.base);
+                                        _VerifyState.openVerify(
+                                            site, '');
                                       },
                                       child: Text('Verify ${site.name}'),
                                     ),
@@ -15650,8 +17919,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                       return InkWell(
                         onTap: () => pushOnce(
                             context,
-                            MaterialPageRoute<void>(
-                                builder: (_) => _CreatorScreen(
+                            opaqueRoute<void>((_) => _CreatorScreen(
                                     creator: c,
                                     onMetaChanged: () =>
                                         _persistCreatorMeta(c)))),
@@ -15802,8 +18070,7 @@ class _CreatorScreen extends StatelessWidget {
                                     if (at < 0) return;
                                     pushOnce(
                                         context,
-                                        MaterialPageRoute<void>(
-                                            builder: (_) => _PhotoViewer(
+                                        opaqueRoute<void>((_) => _PhotoViewer(
                                                 photos: urls,
                                                 start: at,
                                                 title: creator.name,
@@ -16072,7 +18339,7 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
           _savedMeta = byUrl.values.toList();
         });
       } catch (e) {
-        debugPrint('reelSavedMeta load failed: $e');
+        if (kDebugMode) debugPrint('reelSavedMeta load failed: $e');
       }
     });
     gateLoad(_load);
@@ -16120,7 +18387,7 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
     _metaChain = _metaChain
         .then((_) => _persistSavedMetaInner(r))
         .catchError((Object e) {
-      debugPrint('reelSavedMeta persist failed: $e');
+      if (kDebugMode) debugPrint('reelSavedMeta persist failed: $e');
     });
     return _metaChain;
   }
@@ -16187,7 +18454,7 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
       });
       _armAutoplay(0);
     } catch (e) {
-      debugPrint('wetreel load failed: $e');
+      if (kDebugMode) debugPrint('wetreel load failed: $e');
       if (mounted && gen == _loadGen) setState(() => _busy = false);
     }
   }
@@ -16234,7 +18501,7 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
       return;
       }
     } catch (e) {
-      debugPrint('wetreel more failed: $e');
+      if (kDebugMode) debugPrint('wetreel more failed: $e');
     } finally {
       _loadingMore = false;
     }
@@ -16353,13 +18620,15 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
                         TextButton(
                             onPressed: () {
                               if (!AdultGate.open) return;
-                              browse(_source == 'Reddit'
-                                  ? 'https://www.reddit.com/r/nsfw/'
-                                  : _source == 'TikPorn'
-                                      ? 'https://tik.porn/'
-                                      : _source == 'Shorties'
-                                          ? 'https://www.pornhub.com/shorties/'
-                                          : 'https://www.redgifs.com/');
+                              browse(
+                                  _source == 'Reddit'
+                                      ? 'https://www.reddit.com/r/nsfw/'
+                                      : _source == 'TikPorn'
+                                          ? 'https://tik.porn/'
+                                          : _source == 'Shorties'
+                                              ? 'https://www.pornhub.com/shorties/'
+                                              : 'https://www.redgifs.com/',
+                                  returnToCaller: true);
                             },
                             child: const Text('Open site (Verify)')),
                       ],
@@ -16546,6 +18815,9 @@ class _HubShortsRowState extends State<_HubShortsRow> {
           child: ListView.builder(
             controller: _sc,
             scrollDirection: Axis.horizontal,
+            // Visible cards only (Part1/96/97): offscreen
+            // thumbs queued ahead of the 4 on screen.
+            cacheExtent: 0,
             padding: const EdgeInsets.symmetric(horizontal: _pad),
             itemCount: widget.items.length,
             itemBuilder: (BuildContext c, int i) {
@@ -16570,14 +18842,18 @@ class _HubShortsRowState extends State<_HubShortsRow> {
                           ),
                         ),
                         _itemPoster(it, cacheWidth: 300),
+                        // Views scrim only (Part1/97): 60dp at
+                        // 72% black darkened ~40% of the small
+                        // card; 34dp at 45% keeps views readable
+                        // without dimming the thumbnail.
                         const Positioned(
-                          left: 0, right: 0, bottom: 0, height: 60,
+                          left: 0, right: 0, bottom: 0, height: 34,
                           child: DecoratedBox(
                             decoration: BoxDecoration(
                               gradient: LinearGradient(
                                 begin: Alignment.bottomCenter,
                                 end: Alignment.topCenter,
-                                colors: <Color>[Color(0xB8000000), Color(0x00000000)],
+                                colors: <Color>[Color(0x73000000), Color(0x00000000)],
                               ),
                             ),
                           ),

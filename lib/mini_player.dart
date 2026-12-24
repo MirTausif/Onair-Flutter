@@ -3,6 +3,7 @@ import 'dart:convert' show utf8;
 import 'dart:io' show HttpClient, Platform;
 
 import 'net_image.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -97,6 +98,7 @@ class MiniReportSource {
     this.streamUrl = '',
     this.failed = false,
     this.best = false,
+    this.state = '',
   });
   final String name; // website name (old e.name)
   final String title; // server/title text (old e.t, cut to 60)
@@ -104,6 +106,12 @@ class MiniReportSource {
   final String streamUrl; // queued stream, matched to failures
   final bool failed; // proven dead before queueing (red dot)
   final bool best; // old e.b "best" marker
+  // Live resolve progress (Part 11 problem 12): '' not tried,
+  // 'checking' resolving now, 'found' ready stream resolved
+  // (yellow until probe-proven, never green by itself),
+  // 'failed' tried, no stream. Read fresh on every rebuild
+  // while Finding, so the lower half shows each website move.
+  final String state;
 }
 
 /// Old watch page: small player on top; below it ONLY the old
@@ -141,6 +149,8 @@ class MiniWatchScreen extends StatefulWidget {
     this.onRemoveEpisodeAdmin,
     this.verifySites = const <MiniVerifySite>[],
     this.reportSources,
+    this.claimedRuntimeMin = 0,
+    this.onDurationKnown,
     this.seasons = const <int>[],
     this.season = 0,
     this.episode = 1,
@@ -184,6 +194,15 @@ class MiniWatchScreen extends StatefulWidget {
   /// Old pp-vf Verify rows (blocked websites), between the meta
   /// line and the storyline. Empty = no section.
   final List<MiniVerifySite> verifySites;
+
+  /// Detail-page runtime claim (TMDB minutes, 0 = unknown). The
+  /// file itself is the truth (problem 43: detail 1h43m, player
+  /// 1:53:17 — an extended cut): once the stream reports its real
+  /// duration, [onDurationKnown] hands the actual minutes back so
+  /// the detail stops contradicting the player, and the meta line
+  /// below shows the actual length when it differs materially.
+  final int claimedRuntimeMin;
+  final void Function(int minutes)? onDurationKnown;
 
   /// Every source tried, for the old Play Now report shown
   /// after ALL sources fail. Null = report lists the queue.
@@ -253,6 +272,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   int _lastBufferedMs = -1;
   bool _everPlayed = false; // this server produced a frame/position
   int _loadGen = 0; // stale loader completion must not clobber Retry
+  DateTime? _loadStarted; // Finding elapsed shown in the source list
   StreamSubscription<List<MiniVariant>>? _updatesSub;
   bool _autoRefreshed = false; // one all-failed re-resolve per queue
   bool _info = false; // old pp-info: storyline 3 lines -> full
@@ -273,7 +293,18 @@ class _MiniWatchState extends State<MiniWatchScreen>
   double _speed = 1; // old gear Play Speed (pp-sv)
   int _videoH = 0; // decoded height for the pp-ql label
   int _videoW = 0;
+  // Which stream _videoH was decoded from: a stale height from
+  // the previous server labelled the new one (bar 720P while the
+  // Quality menu ticked the claimed 1080P, problem 44).
+  String _videoForUrl = '';
+  String _durReportedFor = ''; // duration callback once per stream
+
+  /// Decoded height of the CURRENT stream only (0 = unproven).
+  int get _effVideoH =>
+      _current != null && _videoForUrl == _current!.url ? _videoH : 0;
   bool _handedOff = false; // main player owns the shared player
+  bool _leaving = false; // route moving: poster, no platform-view ghost
+  Animation<double>? _routeAnim;
   bool _menu = false;
   String _tab = '';
   bool _mirror = false;
@@ -310,8 +341,33 @@ class _MiniWatchState extends State<MiniWatchScreen>
     _armHide();
   }
 
+  void _onRouteAnim() {
+    // Entry too (85): a ready stream (adult Play Now) mounted the
+    // AndroidView during the 180ms slide-in, and a platform view
+    // does not follow the slide — fixed video rectangle over the
+    // detail. Poster covers the moving frames both ways; the
+    // player mounts the frame the route settles.
+    final AnimationStatus? st = _routeAnim?.status;
+    final bool moving = st == AnimationStatus.forward ||
+        st == AnimationStatus.reverse;
+    if (moving != _leaving && mounted) setState(() => _leaving = moving);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final Animation<double>? a = ModalRoute.of(context)?.animation;
+    if (a != _routeAnim) {
+      _routeAnim?.removeListener(_onRouteAnim);
+      _routeAnim = a;
+      a?.addListener(_onRouteAnim);
+      _onRouteAnim();
+    }
+  }
+
   @override
   void dispose() {
+    _routeAnim?.removeListener(_onRouteAnim);
     _reportOpen = false;
     miniPlaybackActive = false;
     WidgetsBinding.instance.removeObserver(this);
@@ -532,6 +588,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
         : widget.loadVariants;
     if (loader == null || _loading) return;
     final gen = ++_loadGen;
+    _loadStarted = DateTime.now();
     setState(() {
       _loading = true;
       _empty = false;
@@ -633,7 +690,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
         });
       }
     } catch (e) {
-      debugPrint('Mini watch load failed: $e');
+      if (kDebugMode) debugPrint('Mini watch load failed: $e');
       if (!mounted || gen != _loadGen) return;
       setState(() {
         _loading = false;
@@ -716,6 +773,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
     final loader = widget.loadEpisode;
     if (loader == null || _loading) return;
     final gen = ++_loadGen;
+    _loadStarted = DateTime.now();
     setState(() {
       _season = season;
       _episode = episode;
@@ -781,7 +839,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       });
       _beginTrace(_current);
     } catch (e) {
-      debugPrint('Mini episode load failed: $e');
+      if (kDebugMode) debugPrint('Mini episode load failed: $e');
       if (!mounted || gen != _loadGen) return;
       setState(() {
         _loading = false;
@@ -842,7 +900,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
         ],
       ),
     );
-    if (ok != true || !mounted) return;
+    // Re-check after the dialog: admin revoked while it was open
+    // must not still remove for everyone.
+    if (ok != true || !mounted || !adminVerified.value) return;
     setState(() => _removing = true);
     final done = episodeOnly
         ? await removeEpisode!(_season, _episode)
@@ -927,7 +987,15 @@ class _MiniWatchState extends State<MiniWatchScreen>
       }
     }
     final ch = _viewCh;
-    if (ch == null) return;
+    if (ch == null) {
+      // Finding with no stream yet: no platform view exists, so
+      // this poll is the only rebuild clock. Without it the
+      // per-source progress list (checking/found/failed) and the
+      // elapsed counter froze at their first frame for the whole
+      // resolve (Part 11 problem 12: 21 s of static Finding).
+      if (_loading && _current == null && mounted) setState(() {});
+      return;
+    }
     try {
       // A hung native state call wedged _ticking forever: no
       // poll, no watchdog, black 0:00 freeze. Bound it.
@@ -1064,8 +1132,20 @@ class _MiniWatchState extends State<MiniWatchScreen>
       // screen, no ExoPlayer error). ~4 s then auto-next server.
       final videoW = st['videoWidth'];
       final videoH = st['videoHeight'];
-      if (videoH is num && videoH.toInt() > 0) _videoH = videoH.toInt();
+      if (videoH is num && videoH.toInt() > 0) {
+        _videoH = videoH.toInt();
+        _videoForUrl = _current?.url ?? '';
+      }
       if (videoW is num && videoW.toInt() > 0) _videoW = videoW.toInt();
+      // Real file duration -> detail (problem 43), once per stream.
+      final String curUrl = _current?.url ?? '';
+      if (_durMs > 0 &&
+          curUrl.isNotEmpty &&
+          _durReportedFor != curUrl &&
+          widget.onDurationKnown != null) {
+        _durReportedFor = curUrl;
+        widget.onDurationKnown!((_durMs / 60000).round());
+      }
       if (err.isEmpty &&
           _playing &&
           !_buffering &&
@@ -1433,9 +1513,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
     _send('setSpeed', {'speed': speed});
   }
 
-  /// Old ppQLabel: nearest standard height, e.g. 1072 -> 1080P.
-  static String _qLabel(int h) {
-    if (h <= 0) return '';
+  /// Nearest standard height, e.g. 1072 -> 1080 (0 = unknown).
+  static int _qSnap(int h) {
+    if (h <= 0) return 0;
     var best = 2160;
     var diff = 1 << 30;
     for (final t in const [2160, 1440, 1080, 720, 480, 360, 240]) {
@@ -1445,8 +1525,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
         best = t;
       }
     }
-    return '${diff <= (best * .18 > 60 ? best * .18 : 60) ? best : h}P';
+    return diff <= (best * .18 > 60 ? best * .18 : 60) ? best : h;
   }
+
+  /// Old ppQLabel: nearest standard height, e.g. 1072 -> 1080P.
+  static String _qLabel(int h) => h <= 0 ? '' : '${_qSnap(h)}P';
 
   /// Best queue index matching [test]: current site first, then
   /// unfailed in queue order (position preserved by _switchTo).
@@ -1708,14 +1791,26 @@ class _MiniWatchState extends State<MiniWatchScreen>
     final auto = _tracks['videoAuto'] != false;
     // A metadata claim of 1440/2160 is not proof (upscale labels):
     // show the decoded height, or Auto until a frame proves it.
+    // Decoded height is the truth, the variant quality is only a
+    // website label claim (1080p button = 720p file): header, bar
+    // and tick must all read the same number (problem 44).
     final int claimed = cur?.quality ?? 0;
-    final quality = claimed > 0 && claimed <= 1080 && qualities.length > 1
-        ? '${claimed}P'
-        : '${auto ? '${tr('Auto')} ' : ''}${_qLabel(_videoH)}';
-    String audioNow = cur?.audio.trim() ?? '';
+    final int effQ = _qSnap(_effVideoH);
+    final quality = effQ > 0
+        ? '${effQ}P'
+        : claimed > 0 && claimed <= 1080 && qualities.length > 1
+            ? '${claimed}P'
+            : '${auto ? '${tr('Auto')} ' : ''}${_qLabel(_effVideoH)}';
+    // Actual selected native track beats the catalogue audio
+    // claim for the header (problem 47).
+    String audioNow = '';
     for (final t in audioTracks) {
-      if (audioNow.isEmpty && t['selected'] == true) audioNow = '${t['label']}';
+      if (t['selected'] == true) {
+        audioNow = '${t['label']}';
+        break;
+      }
     }
+    if (audioNow.isEmpty) audioNow = cur?.audio.trim() ?? '';
 
     final rows = <Widget>[];
     switch (_tab) {
@@ -1728,20 +1823,32 @@ class _MiniWatchState extends State<MiniWatchScreen>
           }));
         }
       case 'Audio':
-        for (final a in audios) {
-          final i = _bestMatch((v) => v.audio.trim() == a);
-          rows.add(_mRow(a,
-              value: i >= 0 ? _variants[i].siteName : '',
-              selected: cur?.audio.trim() == a, onTap: () {
-            _closeMenu();
-            if (i >= 0) _switchTo(i);
-          }));
-        }
+        // ONE authority (problem 47: English + Hindi both
+        // ticked). Variant rows (catalogue claim, tick = current
+        // file) and native track rows (actual embedded tracks,
+        // tick = selected track) were listed together, so the
+        // claim tick and the track tick showed at once. Embedded
+        // tracks > 1: they are the truth, list only them (first
+        // selected ticked, multi-group reports tick once).
+        // Otherwise variant rows only; a dual-audio file stays
+        // one 'English + Hindi' row, one tick.
         if (audioTracks.length > 1) {
+          var ticked = false;
           for (final t in audioTracks) {
+            final bool sel = !ticked && t['selected'] == true;
+            if (sel) ticked = true;
             rows.add(_mRow('${t['label']}',
-                selected: t['selected'] == true,
-                onTap: () => _selectTrack(1, t)));
+                selected: sel, onTap: () => _selectTrack(1, t)));
+          }
+        } else {
+          for (final a in audios) {
+            final i = _bestMatch((v) => v.audio.trim() == a);
+            rows.add(_mRow(a,
+                value: i >= 0 ? _variants[i].siteName : '',
+                selected: cur?.audio.trim() == a, onTap: () {
+              _closeMenu();
+              if (i >= 0) _switchTo(i);
+            }));
           }
         }
         if (rows.isEmpty) rows.add(_mRow(tr('No other audio')));
@@ -1770,9 +1877,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
           }));
         }
         rows.add(_mRow(tr('Search subtitles'), onTap: _searchSubs));
+        var subTicked = false;
         for (final t in textTracks) {
-          rows.add(_mRow('${t['label']}', selected: t['selected'] == true,
-              onTap: () {
+          final bool sel = !subTicked && t['selected'] == true;
+          if (sel) subTicked = true;
+          rows.add(_mRow('${t['label']}', selected: sel, onTap: () {
             setState(() => _sub = '${t['label']}');
             _selectTrack(3, t);
           }));
@@ -1787,11 +1896,27 @@ class _MiniWatchState extends State<MiniWatchScreen>
         }
         if (_found.isEmpty) rows.add(_mRow(tr('Nothing found.')));
       case 'Quality':
-        if (qualities.length > 1) {
-          for (final q in qualities) {
-            rows.add(_mRow(q > 1080 ? '${q}P (claimed)' : '${q}P',
-                selected: cur?.quality == q, onTap: () {
+        // Tick = decoded quality when a frame proved it, never
+        // the claimed label (problem 44: 1080P ticked, bar 720P).
+        // The decoded row joins the list even when no variant
+        // claims it; tapping it just closes (already playing it).
+        final qRows = <int>{
+          ...qualities,
+          if (effQ > 0) effQ,
+        }.toList()
+          ..sort((a, b) => b.compareTo(a));
+        if (qRows.length > 1) {
+          final int tickQ = effQ > 0 ? effQ : claimed;
+          for (final q in qRows) {
+            rows.add(_mRow(
+                q > 1080
+                    ? '${q}P (claimed)'
+                    : effQ > 0 && q == effQ && q != claimed
+                        ? '${q}P (actual)'
+                        : '${q}P',
+                selected: tickQ == q, onTap: () {
               _closeMenu();
+              if (q == tickQ) return; // already this quality
               final i = _bestMatch((v) => v.quality == q);
               if (i >= 0) _switchTo(i);
             }));
@@ -1799,10 +1924,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
         } else {
           rows.add(_mRow(tr('Auto'),
               selected: auto, onTap: () => _selectTrack(2)));
+          var vTicked = false;
           for (final t in videoTracks) {
+            final bool sel = !auto && !vTicked && t['selected'] == true;
+            if (sel) vTicked = true;
             rows.add(_mRow('${t['height']}P',
-                selected: !auto && t['selected'] == true,
-                onTap: () => _selectTrack(2, t)));
+                selected: sel, onTap: () => _selectTrack(2, t)));
           }
         }
       case 'Source':
@@ -1815,6 +1942,19 @@ class _MiniWatchState extends State<MiniWatchScreen>
           for (var i = 0; i < _variants.length; i++)
             if (!_failed.contains(_variants[i].url) &&
                 _variants[i].status != 0)
+              i,
+        ];
+        // Every Where website must appear in Source (problem 45:
+        // Rtally in Where, absent here): a site whose only rows
+        // probed red / failed in-player still shows its first
+        // row with the red dot; extra red rows of a site that
+        // already has a visible row stay hidden (no duplicates).
+        final Set<String> visibleSites = <String>{
+          for (final int i in visible) _variants[i].siteName,
+        };
+        visible = <int>[
+          for (var i = 0; i < _variants.length; i++)
+            if (visible.contains(i) || visibleSites.add(_variants[i].siteName))
               i,
         ];
         if (visible.isEmpty && _current != null) visible = <int>[_index];
@@ -2027,6 +2167,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
         if (_menu) _closeMenu();
       },
       child: Scaffold(
+      // Opaque page (Part 11 problem 11): a translucent surface
+      // let the detail show through the player during the route
+      // transition (detail/player ghost overlap). Same hue,
+      // alpha forced to 1; playing layout unchanged.
+      backgroundColor: c.surface.withValues(alpha: 1),
       body: SafeArea(
         child: LayoutBuilder(builder: (_, box) => Column(children: [
           SizedBox(
@@ -2035,7 +2180,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
             child: ColoredBox(
               color: Colors.black,
               child: Stack(fit: StackFit.expand, children: [
-                if (cur != null && _error.isEmpty)
+                // Back ghosting (30): a platform view does not
+                // follow the route pop animation and overlapped
+                // the detail underneath; poster takes its place
+                // for the leaving frames only.
+                if (cur != null && _error.isEmpty && !_leaving)
                   AndroidView(
                     key: ValueKey('mini-${cur.url}-$_nonce'),
                     viewType: 'onair/inline',
@@ -2189,8 +2338,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
           onPressed: onTap,
         );
     final int claimedQ = cur?.quality ?? 0;
-    final q = _videoH > 0
-        ? _qLabel(_videoH)
+    final q = _effVideoH > 0
+        ? _qLabel(_effVideoH)
         : (claimedQ > 0 && claimedQ <= 1080 ? '${claimedQ}P' : '');
     return Positioned.fill(
       child: Column(children: [
@@ -2276,22 +2425,50 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // the Show or the Adult/JAV path (same widget); switching
     // stays inside the player gear menu only.
     final about = _decodeHtml(widget.about).trim();
-    final meta = _decodeHtml(_meta).trim();
+    String meta = _decodeHtml(_meta).trim();
+    // Actual file length when it materially differs from the
+    // detail claim (problem 43), so the two pages agree.
+    if (_durMs > 0 && widget.claimedRuntimeMin > 0) {
+      final int actualMin = (_durMs / 60000).round();
+      if ((actualMin - widget.claimedRuntimeMin).abs() > 3) {
+        final String len = tr('{h}h {m}m')
+            .replaceAll('{h}', '${actualMin ~/ 60}')
+            .replaceAll('{m}', '${actualMin % 60}');
+        meta = meta.isEmpty ? len : '$meta · $len';
+      }
+    }
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
       children: [
         Row(children: [
           Expanded(
-              child: _actBtn(Icons.refresh, tr('Refresh'),
-                  _loading ? null : _refresh)),
+              child: _actBtn(
+                  Icons.refresh,
+                  tr('Refresh'),
+                  // Refresh must really re-resolve/remount; with no
+                  // loader and no stream it was a dead dimmed tap
+                  // (81), so it disables with the reason instead.
+                  _loading ||
+                          (cur == null &&
+                              widget.loadVariants == null &&
+                              widget.refreshVariants == null &&
+                              widget.loadEpisode == null)
+                      ? null
+                      : _refresh,
+                  disabledReason: _loading
+                      ? tr('Already finding a stream…')
+                      : tr('Nothing to refresh yet — no source found.'))),
           Expanded(
               child: _actBtn(
                   Icons.download_outlined,
                   tr('Download'),
-                  // Old pp-dl: disabled until playback has started.
+                  // Old pp-dl: disabled until playback has started,
+                  // and a tap says why instead of doing nothing.
                   cur == null || (_durMs <= 0 && !_playing)
                       ? null
-                      : () => _download(cur))),
+                      : () => _download(cur),
+                  disabledReason:
+                      tr('Download needs a playing stream first.'))),
           // Old pp-pv / pp-nx sit in this same action row.
           if (widget.loadEpisode != null && _epTotal > 1) ...[
             Expanded(
@@ -2342,6 +2519,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
         // is a compact row under the storyline (below); only
         // an empty queue shows the prominent block here.
         if (_variants.isEmpty) _verifySection(c, compact: false),
+        if (_error.isNotEmpty || (_loading && _variants.isEmpty))
+          _failedSection(c),
         if (about.isNotEmpty) ...[
           const SizedBox(height: 10),
           InkWell(
@@ -2399,6 +2578,140 @@ class _MiniWatchState extends State<MiniWatchScreen>
                 : const SizedBox.shrink(),
           ),
       ],
+    );
+  }
+
+  /// Failed / still-finding state (30/81): the lower half was
+  /// empty black under a poster — only dimmed Refresh/Download,
+  /// title, Remove. Now it lists every source tried (queue rows
+  /// tappable to retry that server, report-only rows honest
+  /// failed/not-tried), plus Retry and the old report. Playing
+  /// state never builds this: old pp-body stays exact.
+  Widget _failedSection(ColorScheme c) {
+    final List<MiniReportSource> extra =
+        widget.reportSources?.call() ?? const <MiniReportSource>[];
+    final Set<String> queued = <String>{
+      for (final MiniVariant v in _variants) v.url,
+    };
+    final List<MiniReportSource> reportOnly = <MiniReportSource>[
+      for (final MiniReportSource e in extra)
+        if (!queued.contains(e.streamUrl) && !queued.contains(e.url)) e,
+    ];
+    Widget dot(Color color) => Padding(
+        padding: const EdgeInsets.only(right: 8),
+        child: Icon(Icons.circle, size: 8, color: color));
+    return Padding(
+      padding: const EdgeInsets.only(top: 14),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(
+            _loading && _error.isEmpty
+                ? '${tr('Finding…')}'
+                    '${_loadStarted == null ? '' : ' ${DateTime.now().difference(_loadStarted!).inSeconds}s'}'
+                : tr('Sources tried'),
+            style:
+                const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 4),
+        Text(
+            _loading && _error.isEmpty
+                ? tr('Checking each website — the first working '
+                    'stream plays automatically.')
+                : _variants.isEmpty && reportOnly.isEmpty
+                    ? tr('No source could be played yet.')
+                    : tr('Tap a source to try it again.'),
+            style: TextStyle(fontSize: 12.5, color: c.onSurfaceVariant)),
+        if (_loading && _error.isEmpty) ...[
+          const SizedBox(height: 8),
+          const LinearProgressIndicator(minHeight: 3),
+        ],
+        const SizedBox(height: 8),
+        for (int i = 0; i < _variants.length && i < 30; i++)
+          ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: dot(_failed.contains(_variants[i].url)
+                ? const Color(0xFFE5484D)
+                : switch (_variants[i].status) {
+                    2 => const Color(0xFF2ECC71),
+                    0 => const Color(0xFFE5484D),
+                    _ => const Color(0xFFF5C518),
+                  }),
+            title: Text(
+                _decodeHtml(_variants[i].label.trim().isEmpty
+                    ? _variants[i].siteName
+                    : _variants[i].label),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 13)),
+            subtitle: Text(
+                '${_variants[i].siteName}'
+                '${_variants[i].quality > 0 && _variants[i].quality <= 1080 ? ' · ${_variants[i].quality}P' : ''}'
+                '${_failed.contains(_variants[i].url) ? ' · ${tr('failed')}' : ''}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 11.5)),
+            trailing: const Icon(Icons.refresh, size: 18),
+            onTap: _loading
+                ? null
+                : () {
+                    if (i == _index) {
+                      _refresh();
+                    } else {
+                      _failed.remove(_variants[i].url);
+                      _switchTo(i);
+                    }
+                  },
+          ),
+        for (final MiniReportSource e in reportOnly.take(30))
+          ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            // Dot honesty: green is probe-proven playable only,
+            // so a merely 'found' (resolved, unprobed) source is
+            // yellow; checking amber, failed red, untried grey.
+            leading: dot(switch (e.state) {
+              'failed' => const Color(0xFFE5484D),
+              'checking' => const Color(0xFFF5C518),
+              'found' => const Color(0xFFF5C518),
+              _ => e.failed
+                  ? const Color(0xFFE5484D)
+                  : const Color(0xFF8A8F98),
+            }),
+            title: Text(e.title.isEmpty ? e.name : e.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 13)),
+            subtitle: Text(
+                '${e.name} · ${switch (e.state) {
+                  'checking' => tr('checking…'),
+                  'found' => tr('found'),
+                  'failed' => tr('failed'),
+                  _ => e.failed ? tr('failed') : tr('not tried'),
+                }}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 11.5)),
+          ),
+        const SizedBox(height: 6),
+        Row(children: [
+          Expanded(
+            child: FilledButton.icon(
+              onPressed: _loading ? null : _refresh,
+              icon: const Icon(Icons.refresh, size: 18),
+              label: Text(tr('Retry')),
+            ),
+          ),
+          if (_siteReports.isNotEmpty || extra.isNotEmpty) ...[
+            const SizedBox(width: 10),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: _showReport,
+                icon: const Icon(Icons.list_alt_outlined, size: 18),
+                label: Text(tr('Report')),
+              ),
+            ),
+          ],
+        ]),
+      ]),
     );
   }
 
@@ -2620,10 +2933,20 @@ class _MiniWatchState extends State<MiniWatchScreen>
 
   /// Old pp-act button: icon over label, disabled at 35% (the
   /// Download button before a stream exists).
-  Widget _actBtn(IconData icon, String label, VoidCallback? onTap) {
+  Widget _actBtn(IconData icon, String label, VoidCallback? onTap,
+      {String disabledReason = ''}) {
     final color = Theme.of(context).colorScheme.onSurface;
     return InkWell(
-      onTap: onTap,
+      // Dimmed must not mean dead-silent: a tap explains why.
+      onTap: onTap ??
+          (disabledReason.isEmpty
+              ? null
+              : () => ScaffoldMessenger.of(context)
+                ..hideCurrentSnackBar()
+                ..showSnackBar(SnackBar(
+                  content: Text(disabledReason),
+                  behavior: SnackBarBehavior.floating,
+                ))),
       child: Opacity(
         opacity: onTap == null ? .35 : 1,
         child: Padding(

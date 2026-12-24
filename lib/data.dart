@@ -80,31 +80,143 @@ Future<void> loadRecent() async {
         if (known.length == wanted.length) break;
       }
     }
+    // Merge, never replace: a library match with no tvg-logo used
+    // to discard the saved entry's own poster/logo, leaving the
+    // Home Recently card a blank initials tile (problems 1/32).
+    // The saved stream url/name always win; only empty fields
+    // are filled from the library channel.
     final next = [
       for (final m in saved)
-        known[m['u']] ??
+        _fillRecent(
             Channel(m['n'] as String, m['u'] as String,
                 '${m['g'] ?? ''}', '${m['c'] ?? ''}', '${m['l'] ?? ''}',
-                '${m['co'] ?? ''}', '${m['tid'] ?? ''}')
+                '${m['co'] ?? ''}', '${m['tid'] ?? ''}'),
+            known[m['u']])
     ];
-    // Identical history must not notify: every resume rebuilt
-    // Home's hero/recent/favourites listeners for no change.
-    final prev = recent.value;
-    var same = prev.length == next.length;
-    for (var i = 0; same && i < next.length; i++) {
-      final a = prev[i], b = next[i];
-      same = a.url == b.url &&
-          a.name == b.name &&
-          a.group == b.group &&
-          a.category == b.category &&
-          a.logo == b.logo &&
-          a.country == b.country &&
-          a.tvgId == b.tvgId;
-    }
-    if (!same) recent.value = next;
+    _publishRecent(next);
+    // The library may already be loaded (resume), or a Show title
+    // played in the native player may only have its poster in the
+    // Continue list: fill both before Home paints the row.
+    _enrichRecentFromLibrary();
+    _enrichRecentPosters();
   } catch (e) {
-    debugPrint('History load failed: $e');
+    if (kDebugMode) debugPrint('History load failed: $e');
   }
+}
+
+bool _sameRecent(List<Channel> a, List<Channel> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    final x = a[i], y = b[i];
+    if (x.url != y.url ||
+        x.name != y.name ||
+        x.group != y.group ||
+        x.category != y.category ||
+        x.logo != y.logo ||
+        x.country != y.country ||
+        x.tvgId != y.tvgId) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Identical history must not notify: every resume rebuilt
+/// Home's hero/recent/favourites listeners for no change.
+void _publishRecent(List<Channel> next) {
+  if (!_sameRecent(recent.value, next)) recent.value = next;
+}
+
+Channel _fillRecent(Channel c, Channel? known) {
+  if (known == null) return c;
+  String pick(String a, String b) => a.trim().isNotEmpty ? a : b;
+  return Channel(
+      pick(c.name, known.name),
+      c.url,
+      pick(c.group, known.group),
+      pick(c.category, known.category),
+      c.logo.startsWith('http') ? c.logo : known.logo,
+      pick(c.country, known.country),
+      pick(c.tvgId, known.tvgId));
+}
+
+String _recentNameKey(String name) => name
+    .toLowerCase()
+    .replaceAll(_nameBracket, '')
+    .replaceAll(_nameNonAlnum, '');
+
+/// loadRecent usually runs before the library exists (startup:
+/// loadLibrary fires it, then nulls the library), so its url
+/// lookup found nothing and saved entries with no logo stayed
+/// blank initials tiles forever — nothing re-ran it when the
+/// library landed. Fill logo/category from the library now,
+/// by url first, then by same-name variant (the parseM3u
+/// byName rule); the tapped stream url is never swapped.
+void _enrichRecentFromLibrary() {
+  final lib = library.value;
+  final cur = recent.value;
+  if (lib == null || cur.isEmpty) return;
+  if (cur.every(
+      (c) => c.logo.startsWith('http') && c.category.trim().isNotEmpty)) {
+    return;
+  }
+  final wantedUrls = {
+    for (final c in cur)
+      if (!c.logo.startsWith('http') || c.category.trim().isEmpty) c.url
+  };
+  final wantedNames = {
+    for (final c in cur)
+      if (!c.logo.startsWith('http')) _recentNameKey(c.name)
+  }..remove('');
+  final byUrl = <String, Channel>{};
+  final byName = <String, Channel>{};
+  for (final ch in lib.channels) {
+    if (wantedUrls.contains(ch.url)) byUrl.putIfAbsent(ch.url, () => ch);
+    if (wantedNames.isNotEmpty && ch.logo.startsWith('http')) {
+      final k = _recentNameKey(ch.name);
+      if (wantedNames.contains(k)) byName.putIfAbsent(k, () => ch);
+    }
+  }
+  if (byUrl.isEmpty && byName.isEmpty) return;
+  _publishRecent([
+    for (final c in cur)
+      _fillRecent(c, byUrl[c.url] ?? byName[_recentNameKey(c.name)])
+  ]);
+}
+
+/// A Show/movie title played in the native player is written to
+/// 'recent' with no poster; its saved Continue entry has one.
+/// Exact clean-title match only — never a guessed poster.
+Future<void> _enrichRecentPosters() async {
+  final cur = recent.value;
+  if (cur.isEmpty || cur.every((c) => c.logo.startsWith('http'))) return;
+  try {
+    final entries = await loadContinue();
+    // History changed while reading: the newer list owns the row
+    // (its own load/play path re-enriches); do not resurrect this.
+    if (entries.isEmpty || !identical(recent.value, cur)) return;
+    final byKey = {
+      for (final e in entries)
+        if (e.poster.startsWith('http')) showCleanKey(e.title): e
+    };
+    if (byKey.isEmpty) return;
+    _publishRecent([
+      for (final c in cur)
+        if (c.logo.startsWith('http') || byKey[showCleanKey(c.name)] == null)
+          c
+        else
+          Channel(
+              c.name,
+              c.url,
+              c.group,
+              c.category.trim().isNotEmpty
+                  ? c.category
+                  : byKey[showCleanKey(c.name)]!.type,
+              byKey[showCleanKey(c.name)]!.poster,
+              c.country,
+              c.tvgId)
+    ]);
+  } catch (_) {}
 }
 
 /// Small line under the channel name in the player (old pgText).
@@ -203,7 +315,7 @@ Future<void> loadLibrary() async {
           _builtInChannels()
         else
           fetchPlaylist(link).catchError((Object e) {
-            debugPrint('Imported playlist failed: $e');
+            if (kDebugMode) debugPrint('Imported playlist failed: $e');
             return <Channel>[];
           }),
     ]);
@@ -214,9 +326,15 @@ Future<void> loadLibrary() async {
     if (merged.isEmpty) add(await _builtInChannels());
     final gone = await removedChannels();
     merged.removeWhere((c) => gone.contains(c.url));
-    if (gen == _libraryGen) library.value = Library(merged);
+    if (gen == _libraryGen) {
+      library.value = Library(merged);
+      // Recent loaded before the library existed: give its blank
+      // tiles their real logo/category now (problems 1/32).
+      _enrichRecentFromLibrary();
+      _enrichRecentPosters();
+    }
   } catch (e) {
-    debugPrint('Playlist load failed: $e');
+    if (kDebugMode) debugPrint('Playlist load failed: $e');
     if (gen == _libraryGen) libraryError.value = true;
   }
 }
@@ -279,11 +397,19 @@ Future<List<Channel>> fetchPlaylist(String url) async {
 List<Channel> _decode(Uint8List bytes) =>
     parseM3u(utf8.decode(gzip.decode(bytes), allowMalformed: true));
 
-// Adult entries are never loaded, including from imported playlists.
-final _blocked = RegExp(
+/// The ONE adult-channel pattern (parse, Recent and the Live list
+/// all use this): live.dart kept its own wider copy (dorcel,
+/// \badult without the swim guard, \bsex without the end guard),
+/// so Dorcel TV was in the library/Home count (16,515) but hidden
+/// in Live (16,514) — and Adult Swim/Sexton were hidden too.
+/// Dorcel belongs to the gated Adult 107, never the open library.
+final adultChannelPattern = RegExp(
     // sex\b / adult-swim guard: "Sexton" and "Adult Swim" are not adult.
-    r'xxx|mycam|\bmilf|porn|\badult(?!\s*swim)|18\s*\+|\+\s*18|hentai|erotic|\bsex\b|\bjav|playboy|brazzers|redlight',
+    r'xxx|mycam|\bmilf|porn|\badult(?!\s*swim)|18\s*\+|\+\s*18|hentai|erotic|\bsex\b|\bjav|playboy|brazzers|redlight|dorcel',
     caseSensitive: false);
+
+// Adult entries are never loaded, including from imported playlists.
+final _blocked = adultChannelPattern;
 
 // tvg-id looks like "Name.bd@SD": the two letters are the country.
 final _country = RegExp(r'\.([a-zA-Z]{2})(?:@|$)');
@@ -300,22 +426,25 @@ final _nameBracket = RegExp(r'\([^)]*\)|\[[^\]]*\]');
 final _nameNonAlnum = RegExp(r'[^a-z0-9]');
 
 const _rules = {
-  'Sports': r'sport',
-  'News': r'news',
-  'Music': r'music',
-  'Movies': r'movie|cinema|film',
+  'Sports': r'\bsport|football|soccer|cricket|tennis|golf|racing|motorsport|olympic',
+  'News': r'\bnews\b|noticias|nachrichten',
+  'Music': r'music|musik|musica|\bmtv\b|vh1|\bradio\b',
+  'Movies': r'movie|cinema|film|pelicula',
   'Anime': r'anime',
-  'Kids': r'kid|child|cartoon|animation',
-  'Religion': r'relig|islam|christ',
-  'Documentary': r'documentary',
-  'Education': r'educat',
-  'Entertainment': r'entertain|comedy|series',
-  'Lifestyle': r'lifestyle|fashion',
-  'Culture': r'culture',
-  'Travel': r'travel',
-  'Food': r'food|cook',
-  'Information': r'info|weather|legislat',
+  'Kids': r'kid|child|cartoon|animation|animated|junior',
+  'Religion': r'relig|islam|christ|quran|bible|church|gospel',
+  'Documentary':
+      r'documentary|nature|wildlife|\banimals?\b|science|history|discovery|national geographic|nat geo',
+  'Education': r'educat|school|learn',
+  'Food': r'food|cook|kitchen|recipe',
+  'Travel': r'travel|tourism|outdoor',
+  'Lifestyle':
+      r'lifestyle|fashion|home & design|home and design|garden|\bshop|shopping|\bauto\b|motor',
+  'Culture': r'culture|\barts?\b',
+  'Information': r'info|weather|legislat|business|finance|economy',
   'International': r'international',
+  'Entertainment':
+      r'entertain|comedy|series|drama|reality|crime|horror|sci-fi|family|classic|action|game show',
   'General': r'general',
 };
 final _compiled = _rules.map((k, v) => MapEntry(k, RegExp(v, caseSensitive: false)));
@@ -323,6 +452,32 @@ final _compiled = _rules.map((k, v) => MapEntry(k, RegExp(v, caseSensitive: fals
 String categoryOf(String group) {
   for (final e in _compiled.entries) {
     if (e.value.hasMatch(group)) return e.key;
+  }
+  return 'Uncategorized';
+}
+
+// Group-title is often just a country ("Italy", "NZ") or a platform
+// bundle (VIDAA/LocalNow/XUMO): those are general TV, not unknown.
+// With group-only keywords 7,979 of 16,514 sat in Uncategorized.
+final _countryGroups = <String>{
+  for (final e in _countries.entries) ...[e.key, e.value.toLowerCase()],
+};
+final _platformGroup =
+    RegExp(r'\b(vidaa|localnow|xumo|plex|pluto|tubi|roku)\b|local channels',
+        caseSensitive: false);
+
+/// Category for one channel: group keyword first, then the channel
+/// name (a "Rai News" in group "Italy" is News), then country /
+/// platform groups as General. Junk groups (Undefined/-/Backup)
+/// with no keyword anywhere stay honestly Uncategorized.
+String categoryFor(String name, String group) {
+  final byGroup = categoryOf(group);
+  if (byGroup != 'Uncategorized') return byGroup;
+  final byName = categoryOf(name);
+  if (byName != 'Uncategorized') return byName;
+  final g = group.trim().toLowerCase();
+  if (_countryGroups.contains(g) || _platformGroup.hasMatch(group)) {
+    return 'General';
   }
   return 'Uncategorized';
 }
@@ -337,6 +492,7 @@ List<Channel> parseM3u(String text) {
   // ran up to 17 regexes per channel. Memoised per parse (the
   // compute isolate is one-shot, so the cache dies with it).
   final catCache = <String, String>{};
+  final nameCatCache = <(String, String), String>{};
   String? info;
   String extGroup = '';
   for (final raw in const LineSplitter().convert(text)) {
@@ -361,7 +517,13 @@ List<Channel> parseM3u(String text) {
             name,
             line,
             group,
-            catCache.putIfAbsent(group, () => categoryOf(group)),
+            // Group result cached per group; the name pass runs
+            // only for uncategorised groups, cached per name.
+            catCache.putIfAbsent(group, () => categoryOf(group)) ==
+                    'Uncategorized'
+                ? nameCatCache.putIfAbsent(
+                    (name, group), () => categoryFor(name, group))
+                : catCache[group]!,
             (a['tvg-logo'] ?? '').trim(), code.toLowerCase(),
             (a['tvg-id'] ?? '').trim()));
       }
@@ -383,16 +545,37 @@ List<Channel> parseM3u(String text) {
           .toLowerCase()
           .replaceAll(_nameBracket, '')
           .replaceAll(_nameNonAlnum, ''));
-  final byName = <String, String>{};
+  // Fill ONLY when unambiguous: the old first-logo-wins map put the
+  // same (red) logo on different same-name channels from other
+  // countries/variants. Same normalised name + same country (or a
+  // country-less donor/recipient) with exactly ONE distinct logo.
+  final byNameCountry = <(String, String), Set<String>>{};
+  final byName = <String, Set<String>>{};
   for (final c in out) {
-    if (c.logo.startsWith('http')) byName.putIfAbsent(key(c.name), () => c.logo);
+    if (!c.logo.startsWith('http')) continue;
+    (byNameCountry[(key(c.name), c.country)] ??= {}).add(c.logo);
+    (byName[key(c.name)] ??= {}).add(c.logo);
   }
+  String? fillFor(Channel c) {
+    final same = byNameCountry[(key(c.name), c.country)];
+    if (same != null && same.length == 1) return same.single;
+    if (c.country.isNotEmpty) {
+      final noCountry = byNameCountry[(key(c.name), '')];
+      if (noCountry != null && noCountry.length == 1) {
+        return noCountry.single;
+      }
+      return null;
+    }
+    final all = byName[key(c.name)];
+    return all != null && all.length == 1 ? all.single : null;
+  }
+
   return [
     for (final c in out)
-      if (c.logo.startsWith('http') || byName[key(c.name)] == null)
+      if (c.logo.startsWith('http') || fillFor(c) == null)
         c
       else
-        Channel(c.name, c.url, c.group, c.category, byName[key(c.name)]!,
+        Channel(c.name, c.url, c.group, c.category, fillFor(c)!,
             c.country, c.tvgId)
   ];
 }

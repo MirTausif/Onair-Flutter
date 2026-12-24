@@ -235,8 +235,8 @@ class ChannelLogo extends StatelessWidget {
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: [
-            a.withValues(alpha: dark ? .55 : .38),
-            b.withValues(alpha: dark ? .35 : .24),
+            a.withValues(alpha: dark ? .75 : .5),
+            b.withValues(alpha: dark ? .5 : .32),
           ],
         ),
         border: OnairGlass.border(context),
@@ -244,7 +244,7 @@ class ChannelLogo extends StatelessWidget {
       ),
       child: Text(channelInitials(name),
           style: TextStyle(
-              fontSize: size * .34,
+              fontSize: size * .4,
               fontWeight: FontWeight.w800,
               color: dark ? Colors.white : const Color(0xFF241B4D))),
     );
@@ -264,12 +264,22 @@ class ChannelLogo extends StatelessWidget {
           gaplessPlayback: true,
           // Initials only while loading; a loaded logo sits on a plain
           // tile so no letters show through transparent parts.
+          // No padding: the logo fills the tile edge-to-edge (the
+          // 8% inset + contain left it floating small inside the
+          // letter tile's box). Fade in over the placeholder so a
+          // late logo does not hard-pop.
           frameBuilder: (_, child, frame, sync) => !sync && frame == null
               ? placeholder
               : Container(
-                  padding: EdgeInsets.all(size * .08),
                   decoration: placeholder.decoration,
-                  child: child),
+                  child: sync
+                      ? child
+                      : TweenAnimationBuilder<double>(
+                          tween: Tween(begin: 0, end: 1),
+                          duration: const Duration(milliseconds: 180),
+                          builder: (_, t, c) =>
+                              Opacity(opacity: t, child: c),
+                          child: child)),
           errorBuilder: (_, __, ___) => placeholder,
         ),
       ),
@@ -825,8 +835,7 @@ class _ChannelState extends State<ChannelPage> {
               return GestureDetector(
                 onTap: () => pushOnce(
                     context,
-                    MaterialPageRoute(
-                        builder: (_) =>
+                    opaqueRoute((_) =>
                             ChannelPage(slug: slug, fetch: widget.fetch))),
                 child: SizedBox(
                   width: 76,

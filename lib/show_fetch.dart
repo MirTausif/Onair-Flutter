@@ -140,11 +140,40 @@ class ShowItem {
   /// backdrop_path w780, poster_path w500 fallback).
   final String backdrop;
 
-  bool get dub => sources.any((s) => s.dub);
+  // DUB badge = what Play Now (the primary source) actually is:
+  // an actual dub flag on that source, or proven multiple audio
+  // (2+ language codes). Any-source made almost every card DUB
+  // because one backup edition was dubbed (problem 39); backup
+  // rows still carry their own DUB label in Source.
+  bool get dub =>
+      sources.isNotEmpty &&
+      (sources.first.dub || _multiAudioLangs(sources.first.langs));
   String get primarySite =>
       sources.isEmpty ? '' : sources.first.siteName;
   String get id => '${showCleanKey(title)}|$type|s$season';
 }
+
+/// Proven multiple audio from catalogue language codes only
+/// (e.g. 'hi,en'); a single/unknown code proves nothing.
+bool _multiAudioLangs(String langs) =>
+    langs
+        .toLowerCase()
+        .split(RegExp(r'[,+/ ]+'))
+        .where((c) => c.length == 2)
+        .toSet()
+        .length >=
+    2;
+
+/// WWE/wrestling event title (problem 40): catalogue rows type
+/// these 'movie', so they landed in movie rows/grids. Title
+/// evidence only — a WWE Studios film without an event title
+/// is untouched, and search still finds every event.
+bool isWrestlingEventTitle(String title) => RegExp(
+        r'^\s*wwe\b|\bwrestlemania\b|\bsmackdown\b|'
+        r'\bwwe\s+(raw|nxt|main event|superstars)\b|'
+        r'\b(royal rumble|survivor series|summer ?slam)\b',
+        caseSensitive: false)
+    .hasMatch(title);
 
 /// Show AI must NEVER suggest adult (Ruposh 2026-12-23 23:09): the two
 /// AIs are separate. Catalogue search does not filter the adult lane,
@@ -235,6 +264,14 @@ bool isDirectStreamUrl(String url) {
   if (RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts)$').hasMatch(path)) {
     return true;
   }
+  // KVS get_file (FullPorn/HQPorner): /get_file/0/<token>.mp4/ —
+  // the trailing slash is required (slash-less = 404 live), so
+  // the extension never ends the path and the row read as a
+  // landing page instead of the direct file it redirects to.
+  if (path.contains('/get_file/') &&
+      RegExp(r'\.(mp4|m3u8)/$').hasMatch(path)) {
+    return true;
+  }
   if (path.endsWith('/get_video') &&
       RegExp(r'(^|\.)streamtape\.[a-z]+$').hasMatch(uri.host.toLowerCase())) {
     return true;
@@ -250,6 +287,20 @@ bool isDirectStreamUrl(String url) {
   // Treating it as a landing page sent the resolver fetching a
   // multi-GB file as HTML and the row stayed "download pack only".
   final host = uri.host.toLowerCase();
+  // Sxyprn's decoded file is /cdn8/<token>/.../<file>.vid on
+  // sxyprn.com, redirecting to *.trafficdeposit.com/*.vid
+  // (live 2026-12-25: 206 video/mp4). .vid was in no direct
+  // list, so the row read as a landing/embed page: embed
+  // resolve fetched the file as HTML and the bridge/player
+  // landing gate could drop the only queue row. Scoped to
+  // those hosts so a stray .vid page elsewhere stays landing.
+  if (path.endsWith('.vid') &&
+      (host == 'sxyprn.com' ||
+          host.endsWith('.sxyprn.com') ||
+          host == 'trafficdeposit.com' ||
+          host.endsWith('.trafficdeposit.com'))) {
+    return true;
+  }
   if ((host == 'cdn.fnckcdn.com' && path.startsWith('/d/')) ||
       (RegExp(r'^fsl-cdn\.movielinkbdcdn\d*\.workers\.dev$')
               .hasMatch(host) &&
@@ -495,7 +546,11 @@ bool _mediaEvidence(String type, List<int> bytes) {
 String? _absProbe(String base, String rel) {
   try {
     final u = Uri.parse(base).resolve(rel);
-    return (u.scheme == 'http' || u.scheme == 'https') ? '$u' : null;
+    return ((u.scheme == 'http' || u.scheme == 'https') &&
+            u.host.isNotEmpty &&
+            !isLoopbackOrMetadataHost(u.host))
+        ? '$u'
+        : null;
   } catch (_) {
     return null;
   }
@@ -1839,7 +1894,7 @@ Future<void> loadPlatformLogos() {
         }
       }
     } catch (e) {
-      debugPrint('platform logos failed: $e');
+      if (kDebugMode) debugPrint('platform logos failed: $e');
     }
   }();
 }
@@ -2055,7 +2110,7 @@ class ShowCatalogue {
     final deepto = deeptoSources();
     counts['deeptoplay'] = deepto.length;
     sources.addAll(deepto);
-    debugPrint('Show catalogue: $counts total=${sources.length}');
+    if (kDebugMode) debugPrint('Show catalogue: $counts total=${sources.length}');
     return ShowCatalogue(sources, counts);
   }
 
@@ -2154,12 +2209,21 @@ class ShowCatalogue {
           preferredSite: 'deeptoplay');
     }
     final y = int.tryParse(year) ?? 0;
+    // Anime sites year a title by its season/airing year, not the
+    // series year (Demon Slayer S1: Anix/AnimeSuge 2019, ToonWorld
+    // Season 1 row 2021), so the ±1 guard dropped real anime-site
+    // rows from Where/Source (problem 9: only 2 sites shown).
+    // Exact clean-key already matched; anime-site rows get ±3,
+    // every other row keeps ±1 (remake safety: same-title anime
+    // remakes are a decade apart, e.g. Hunter x Hunter 1999/2011).
+    final animeTitle = type == 'anime' || hits.any((s) => s.isAnime);
     // Junk year (0 / far future from a static/TMDB row) must not
     // filter the real sources out; only a plausible year narrows.
     if (y >= 1900 && y <= DateTime.now().year + 5) {
       final near = hits.where((s) {
         final sy = int.tryParse(s.year) ?? 0;
-        return sy == 0 || (sy - y).abs() <= 1;
+        final tol = animeTitle && animeSites.contains(s.site) ? 3 : 1;
+        return sy == 0 || (sy - y).abs() <= tol;
       }).toList();
       if (near.isNotEmpty) hits = near;
     }
@@ -2180,8 +2244,21 @@ class ShowCatalogue {
             preferredSite != 'katdrama'
         ? ''
         : preferredSite;
+    // deeptoApplies was false (same-name Deepto row of another
+    // type/season): sourceRank still ranks deeptoplay -20, so
+    // leaving it here hijacked a MovieLinkBD title into
+    // Deepto-first playback with unrestricted backups — neither
+    // the MLBD-favourite rule nor the Deepto backup-only rule.
+    // Drop the mismatched row when real sources remain; a
+    // Deepto-only title keeps its only source.
+    final nonDeepto = [
+      for (final s in hits)
+        if (s.site != 'deeptoplay' && !isHiddenUrl(s.pageUrl)) s
+    ];
     return sortSources(
-        [for (final s in hits) if (!isHiddenUrl(s.pageUrl)) s],
+        nonDeepto.isNotEmpty
+            ? nonDeepto
+            : [for (final s in hits) if (!isHiddenUrl(s.pageUrl)) s],
         anime: anime, preferredSite: preferred);
   }
 
@@ -2225,10 +2302,14 @@ class ShowCatalogue {
     var year = first.year;
     if (year.isEmpty) {
       for (final s in sorted) {
-        if (s.year.isNotEmpty) {
-          year = s.year;
-          break;
-        }
+        if (s.year.isEmpty) continue;
+        // A future year borrowed from a backup with no video
+        // proof labelled an old/undated card as an unreleased
+        // title (problem 39); proven future rows keep theirs.
+        final sy = int.tryParse(s.year) ?? 0;
+        if (sy > DateTime.now().year && !s.hasVideo) continue;
+        year = s.year;
+        break;
       }
     }
     // Card shows "Season N" separately; don't repeat it in the title.
@@ -2453,6 +2534,7 @@ class ShowCatalogue {
     for (final s in sources) {
       if (!s.posterOk || !s.hasVideo) continue;
       if (type.isNotEmpty && s.type != type) continue;
+      if (isWrestlingEventTitle(s.title)) continue;
       if (site.isNotEmpty && s.site != site) continue;
       if (word.isNotEmpty) {
         final hay = s.browseHay;
@@ -2487,12 +2569,26 @@ class ShowCatalogue {
   /// 1,250 + ToonWorld 769 + Aniwatch 509 rows were seated but no
   /// Anime row ever surfaced them. Cards still merge all sources.
   List<ShowItem> browseAnime(
-      {String type = '', String word = '', int skip = 0, int limit = 24}) {
+      {String type = '',
+      String word = '',
+      int skip = 0,
+      int limit = 24,
+      Set<String> exclude = const {}}) {
     if (limit <= 0) return const [];
     if (skip < 0) skip = 0;
+    // [exclude] carries the cards already seated in earlier Anime
+    // rows on the same page (group keys `key|type|season` and item
+    // ids): a multi-genre title legitimately belongs to Comedy AND
+    // Fantasy, but showing the same card at the head of every row
+    // read as repetition (problem 8), so later rows fill with the
+    // next matching titles instead. Search/detail are untouched and
+    // a different season is a different card, never excluded. The
+    // result depends on [exclude], so it bypasses the browse cache.
     final cacheKey = 'anime|$type|$word|$skip|$limit';
-    final cached = _browseCache[cacheKey];
-    if (cached != null) return cached;
+    if (exclude.isEmpty) {
+      final cached = _browseCache[cacheKey];
+      if (cached != null) return cached;
+    }
     const order = [
       'anix', 'aniwatch', 'animesuge', 'animelok', 'animedekho',
       'toonworld', 'movielinkbd',
@@ -2508,8 +2604,13 @@ class ShowCatalogue {
         for (final site in order) site: <ShowSource>[],
       };
       for (final s in sources) {
-        if (!s.posterOk || !s.hasVideo) continue;
-        if (!s.isAnime) continue;
+        // Cheap field checks first, poster verdict NOT here: the
+        // old order ran badPoster (Uri parse + regex) over all
+        // ~87k rows to build this index, most of them non-anime,
+        // inside the first Anime row's frame (problem 5). The
+        // walk below checks posterOk only for candidates it
+        // actually visits; the seated rows are identical.
+        if (!s.isAnime || !s.hasVideo) continue;
         perSite[s.site]?.add(s);
       }
       _animePerSite = perSite;
@@ -2527,6 +2628,7 @@ class ShowCatalogue {
           final s = list[at[site]!];
           at[site] = at[site]! + 1;
           progressed = true;
+          if (!s.posterOk) continue;
           if (type.isNotEmpty && s.type != type) continue;
           // Website genre division (old AN_G rows): genre word in
           // the catalogue meta haystack, same match rule as browse.
@@ -2542,18 +2644,27 @@ class ShowCatalogue {
             skipped++;
             break;
           }
+          // Already seated in an earlier row: keep scanning this
+          // site for the replacement instead of ending its
+          // round-robin turn short (problem 8 fill).
+          if (exclude.contains(gk)) continue;
           final group = sourcesFor(s.title,
               year: s.year,
               type: s.type,
               season: s.season,
               preferredSite: s.site);
-          out.add(_item(group.isEmpty ? [s] : group, anime: true));
+          final item = _item(group.isEmpty ? [s] : group, anime: true);
+          // Card type/season come from the sorted group, which can
+          // differ from this row's: the id check catches the repeat
+          // the group-key check above could not see.
+          if (exclude.contains(item.id)) continue;
+          out.add(item);
           break;
         }
         if (out.length >= limit) break;
       }
     }
-    _browseCache[cacheKey] = out;
+    if (exclude.isEmpty) _browseCache[cacheKey] = out;
     return out;
   }
 
@@ -3255,7 +3366,9 @@ Future<FetchOutcome> _fetchTextDetailedInner(String url,
       ..connectionTimeout = const Duration(seconds: 8);
     try {
       final uri = Uri.parse(url);
-      if (uri.scheme != 'http' && uri.scheme != 'https') {
+      if ((uri.scheme != 'http' && uri.scheme != 'https') ||
+          uri.host.isEmpty ||
+          isLoopbackOrMetadataHost(uri.host)) {
         return const FetchOutcome(null, 'badUrl', 0);
       }
       final req = await client.getUrl(uri)
@@ -3318,7 +3431,7 @@ Future<FetchOutcome> _fetchTextDetailedInner(String url,
     } on SocketException {
       last = const FetchOutcome(null, 'network', 0);
     } catch (e) {
-      debugPrint('fetchText $url failed: $e');
+      if (kDebugMode) debugPrint('fetchText $url failed: $e');
       last = const FetchOutcome(null, 'network', 0);
     } finally {
       client.close(force: true);
@@ -3595,14 +3708,25 @@ Future<String?> resolveDoodPassMd5(String html, String pageUrl) async {
   }
   final text = _unescapeEmbed(html);
   final pass = RegExp(r'/pass_md5/([A-Za-z0-9/_-]+)').firstMatch(text);
+  // Token charset/order vary by dood mirror (url-safe -_ tokens,
+  // expiry before token); the old [A-Za-z0-9]+ token-then-expiry
+  // shape missed those pages and the row stayed embed-only.
   final tok =
-      RegExp(r'[?&]token=([A-Za-z0-9]+)&expiry=(\d+)').firstMatch(text);
+      RegExp(r'[?&]token=([A-Za-z0-9_-]+)&expiry=(\d+)').firstMatch(text) ??
+          RegExp(r'[?&]expiry=(\d+)&token=([A-Za-z0-9_-]+)')
+              .firstMatch(text);
   if (pass == null || tok == null) return null;
+  final bool expiryFirst = tok.group(0)!.contains('expiry=') &&
+      tok.group(0)!.indexOf('expiry=') < tok.group(0)!.indexOf('token=');
+  final String token = expiryFirst ? tok.group(2)! : tok.group(1)!;
+  final String expiry = expiryFirst ? tok.group(1)! : tok.group(2)!;
   final origin = Uri.tryParse(pageUrl)?.origin ?? '';
   if (origin.isEmpty) return null;
   final page =
       await _fetchEmbedPage('$origin/pass_md5/${pass.group(1)}', pageUrl);
-  final base = page.html.trim();
+  String base = page.html.trim();
+  // Some mirrors answer the CDN base protocol-relative.
+  if (base.startsWith('//')) base = 'https:$base';
   if (!base.startsWith('http') || base.length > 2048) return null;
   if (_junkStream(base)) return null;
   const chars =
@@ -3611,7 +3735,7 @@ Future<String?> resolveDoodPassMd5(String html, String pageUrl) async {
   final suffix = String.fromCharCodes(List<int>.generate(
       10, (int i) => chars.codeUnitAt((rnd >> (i % 6 * 5)) % chars.length)));
   final sep = base.contains('?') ? '&' : '?';
-  final u = '$base$suffix${sep}token=${tok.group(1)}&expiry=${tok.group(2)}';
+  final u = '$base$suffix${sep}token=$token&expiry=$expiry';
   return _junkStream(u) ? null : u;
 }
 
@@ -4182,11 +4306,12 @@ Future<List<StreamOption>> resolveLandingOptions(
     for (final o in options)
       if (o.isLanding && ++landingSeen <= 8)
         // One hung embed host must not hold every other server.
-        // Anime embeds need fetch + hop + hidden render (12s), so
-        // their cap is 28s; the old flat 12s cap killed the hidden
-        // fallback (14s) before it could ever return. Others 16s.
+        // Anime embeds need fetch + hop + hidden render (12s):
+        // live Demon Slayer hops measured ~2.5-3.7s each, so
+        // fetch+hop+render fits 20s; the old 28s cap alone
+        // exceeded the whole filmed Finding. Others 16s.
         _resolveEmbedUrl(o.url, o.referer).timeout(
-            Duration(seconds: _isAnimeLandingUrl(o.url) ? 28 : 16),
+            Duration(seconds: _isAnimeLandingUrl(o.url) ? 20 : 16),
             onTimeout: () => null)
       else
         Future<(String, String)?>.value(null)
@@ -5478,6 +5603,7 @@ Future<String?> _animeFetch(String url, String referer,
     {String method = 'GET',
     String body = '',
     Map<String, String> headers = const <String, String>{}}) async {
+  final watch = Stopwatch()..start();
   final native = await nativeHttpText(url,
       referer: referer,
       method: method,
@@ -5489,7 +5615,11 @@ Future<String?> _animeFetch(String url, String referer,
     final text = '${native['body'] ?? ''}';
     if (status >= 200 && status < 400 && text.isNotEmpty) return text;
     if (status >= 400 && status < 500) return null;
-    // 5xx / empty: Dart retry below.
+    // 5xx / empty: Dart retry below — only if native answered
+    // fast. Native-then-Dart sequential retries made ONE hop
+    // cost up to ~22s (8 native + 6 connect + 8 read), and the
+    // Anix/AnimeSuge chain has four such hops.
+    if (watch.elapsed > const Duration(seconds: 6)) return null;
   }
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
   try {
@@ -5534,6 +5664,11 @@ const Map<String, String> _ajaxHeaders = {
   'X-Requested-With': 'XMLHttpRequest',
 };
 
+/// Anix/AnimeSuge title data-id by page URL: stable per title,
+/// and the title page fetch is one of four ~3s AJAX hops.
+/// Pre-resolve + Play race + Retry re-ran it every time.
+final Map<String, String> _animeTitleIdCache = <String, String>{};
+
 String _animeAttr(String tag, String name) {
   final m = RegExp('$name\\s*=\\s*["\']([^"\']*)["\']', caseSensitive: false)
       .firstMatch(tag);
@@ -5546,14 +5681,28 @@ Future<List<StreamOption>> _anixSugeOptions(
     ShowSource s, int episode, int season) async {
   final page = s.pageUrl.replaceAll(RegExp(r'/$'), '');
   final epUrl = '$page/ep-$episode';
-  final titleHtml = await _animeFetch(s.pageUrl, '${s.origin}/');
-  if (titleHtml == null) return const [];
-  final mid = RegExp(r'data-(?:manga-)?id="(\d+)"').firstMatch(titleHtml);
-  if (mid == null) return const [];
+  var titleId = _animeTitleIdCache[page] ?? '';
+  if (titleId.isEmpty) {
+    final titleHtml = await _animeFetch(s.pageUrl, '${s.origin}/');
+    if (titleHtml == null) return const [];
+    final mid =
+        RegExp(r'data-(?:manga-)?id="(\d+)"').firstMatch(titleHtml);
+    if (mid == null) return const [];
+    titleId = mid.group(1)!;
+    if (_animeTitleIdCache.length >= 200) {
+      _animeTitleIdCache.remove(_animeTitleIdCache.keys.first);
+    }
+    _animeTitleIdCache[page] = titleId;
+  }
   final epList = await _animeFetch(
-      '${s.origin}/ajax/episode/list/${mid.group(1)}', epUrl,
+      '${s.origin}/ajax/episode/list/$titleId', epUrl,
       headers: _ajaxHeaders);
-  if (epList == null) return const [];
+  if (epList == null) {
+    // A cached id the site no longer honours must not poison
+    // every later try: evict, next resolve re-reads the page.
+    _animeTitleIdCache.remove(page);
+    return const [];
+  }
   String epHtml = epList;
   try {
     final j = jsonDecode(epList);
@@ -6135,7 +6284,7 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
                         'animedekho',
                         'animelok'
                       }.contains(s.site)
-                  ? 55
+                  ? 40
                   : 35),
           onTimeout: () => ResolveOutcome(const [],
               note: fetchErrorNote('timeout', s.siteName),
@@ -6161,7 +6310,7 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
         !exactGate.contains(episode);
     if (!gatedOut) {
       final anime = await _resolveAnimeOptions(s, episode, effSeason)
-          .timeout(const Duration(seconds: 20),
+          .timeout(const Duration(seconds: 14),
               onTimeout: () => const <StreamOption>[]);
       if (anime.isNotEmpty) {
         final resolvedAnime = await resolveLandingOptions(anime);
@@ -6897,9 +7046,25 @@ Future<List<ContinueEntry>> loadContinue() async {
   try {
     final raw = await getPref('continueWatching');
     if (raw == null || raw.isEmpty) return [];
-    return [
+    final entries = [
       for (final m in jsonDecode(raw) as List)
         if (m is Map) ContinueEntry.fromJson(m),
+    ];
+    // Stable order (problem 7): newest first by the saved
+    // timestamp, stored order as the tie-break (Dart sort is not
+    // stable, so equal/zero timestamps swapped between visits),
+    // and one card per title/season — an old stored duplicate
+    // showed the same Continue card twice. Save/remove rewrite
+    // through this same order, so it cannot drift back.
+    final order = [for (var i = 0; i < entries.length; i++) i]
+      ..sort((a, b) {
+        final c = entries[b].updated.compareTo(entries[a].updated);
+        return c != 0 ? c : a.compareTo(b);
+      });
+    final seen = <String>{};
+    return [
+      for (final i in order)
+        if (seen.add(entries[i].id)) entries[i],
     ];
   } catch (_) {
     return [];
@@ -7214,6 +7379,191 @@ Future<Map<String, String>?> tmdbPosterFor(
     _tmdbCache[cacheKey] = best;
   }
   return best;
+}
+
+final Map<String, String?> _tmdbOverviewCache = {};
+
+/// TMDB storyline only via Worker (problem 9): anime detail was
+/// excluded from BOTH TMDB paths (poster rule: anime posters stay
+/// the website's), and catalogue meta carries no description, so
+/// every anime showed "No storyline available yet." This returns
+/// the overview WITHOUT touching the poster. Same guards as
+/// [tmdbPosterFor]: exact title (incl. original-language name),
+/// year ±1, ambiguous exact/near matches with different
+/// storylines return null rather than another title's plot.
+/// No API key in app: Worker only, like every TMDB call here.
+Future<String?> tmdbOverviewFor(
+    String title, String year, String type) async {
+  if (!workerReady) return null;
+  var clean = title
+      .replaceAll(
+          RegExp(r'\s*[-–:]?\s*(season\s*\d{1,2}|s\d{1,2})\s*$',
+              caseSensitive: false),
+          '')
+      .trim();
+  if (clean.isEmpty) clean = title.trim();
+  if (clean.isEmpty) return null;
+  final safeYear = _yearOf(year);
+  final kind = type == 'movie' ? 'movie' : 'tv';
+  final cacheKey = '$kind|${showNorm(clean)}|$safeYear';
+  if (_tmdbOverviewCache.containsKey(cacheKey)) {
+    return _tmdbOverviewCache[cacheKey];
+  }
+  final data = await tmdbViaWorker('search/$kind', {
+    'query': clean,
+    'include_adult': 'false',
+    if (safeYear.isNotEmpty)
+      (kind == 'movie' ? 'primary_release_year' : 'first_air_date_year'):
+          safeYear,
+  });
+  String? best;
+  var ambiguous = false;
+  if (data is Map && data['results'] is List) {
+    final wantYear = int.tryParse(safeYear) ?? 0;
+    final want = showNorm(clean);
+    final exact = <(String, int)>[]; // (overview, year)
+    final near = <String>[];
+    for (final r in data['results'] as List) {
+      if (r is! Map || r['adult'] == true) continue;
+      final overview = _titleOf(r['overview']).trim();
+      if (overview.isEmpty) continue;
+      final date = _titleOf(r['release_date']).isNotEmpty
+          ? _titleOf(r['release_date'])
+          : _titleOf(r['first_air_date']);
+      final gotYear =
+          date.length >= 4 ? int.tryParse(date.substring(0, 4)) ?? 0 : 0;
+      if (wantYear > 0 && gotYear > 0 && (gotYear - wantYear).abs() > 1) {
+        continue;
+      }
+      final names = [
+        _titleOf(r['title']),
+        _titleOf(r['name']),
+        _titleOf(r['original_title']),
+        _titleOf(r['original_name']),
+      ].map(showNorm).where((n) => n.isNotEmpty).toList();
+      if (names.contains(want)) {
+        exact.add((overview, gotYear));
+      } else if (wantYear > 0 &&
+          gotYear > 0 &&
+          names.any(
+              (got) => got.startsWith('$want ') || want.startsWith('$got '))) {
+        // Subtitle variant ("Demon Slayer" card, TMDB
+        // "Demon Slayer: Kimetsu no Yaiba") only with a year guard
+        // and only when every near match tells the same story.
+        near.add(overview);
+      }
+    }
+    if (exact.isNotEmpty) {
+      final yearHits = wantYear > 0
+          ? exact.where((e) => e.$2 == wantYear).map((e) => e.$1).toSet()
+          : const <String>{};
+      final all = exact.map((e) => e.$1).toSet();
+      if (yearHits.length == 1) {
+        best = yearHits.first;
+      } else if (all.length == 1) {
+        best = all.first;
+      } else {
+        ambiguous = true;
+      }
+    } else if (near.isNotEmpty) {
+      if (near.toSet().length == 1) {
+        best = near.first;
+      } else {
+        ambiguous = true;
+      }
+    }
+  }
+  if (best != null ||
+      ambiguous ||
+      (data is Map && data['results'] is List)) {
+    if (_tmdbOverviewCache.length >= 300) {
+      _tmdbOverviewCache.remove(_tmdbOverviewCache.keys.first);
+    }
+    _tmdbOverviewCache[cacheKey] = best;
+  }
+  return best;
+}
+
+final Map<String, String?> _websiteOverviewCache = {};
+
+String _cleanOverviewText(String raw) {
+  var t = raw
+      .replaceAll(RegExp(r'<[^>]*>'), ' ')
+      .replaceAll('&amp;', '&')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&#39;', "'")
+      .replaceAll('&apos;', "'")
+      .replaceAll('&nbsp;', ' ')
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>');
+  t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return t;
+}
+
+/// Real storyline text from a website title page (problem 9
+/// fallback when TMDB has no guarded match): og/twitter/meta
+/// description or a synopsis block, never invented. Generic
+/// "Watch X online free..." boilerplate and short junk are
+/// rejected, so the honest placeholder stays instead of a fake
+/// storyline. Pure parser, fixture-tested.
+String? parseWebsiteOverview(String html) {
+  String? pick(String? raw) {
+    if (raw == null) return null;
+    final t = _cleanOverviewText(raw);
+    if (t.length < 60) return null;
+    final low = t.toLowerCase();
+    if (low.startsWith('watch ') &&
+        (low.contains(' online') || low.contains('free'))) {
+      return null;
+    }
+    if (low.contains('watch online') && low.contains('free') &&
+        t.length < 160) {
+      return null;
+    }
+    return t;
+  }
+
+  for (final pattern in [
+    RegExp(
+        r'''<meta[^>]+(?:property|name)\s*=\s*["'](?:og:description|twitter:description|description)["'][^>]+content\s*=\s*["']([^"']+)["']''',
+        caseSensitive: false),
+    RegExp(
+        r'''<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]+(?:property|name)\s*=\s*["'](?:og:description|twitter:description|description)["']''',
+        caseSensitive: false),
+    RegExp(r'"description"\s*:\s*"((?:[^"\\]|\\.)*)"'),
+    RegExp(
+        r'''<[^>]+class\s*=\s*["'][^"']*(?:synopsis|description|overview)[^"']*["'][^>]*>(.*?)</(?:div|p|section)>''',
+        caseSensitive: false, dotAll: true),
+  ]) {
+    for (final m in pattern.allMatches(html)) {
+      var raw = m.group(1) ?? '';
+      raw = raw.replaceAll(r'\"', '"').replaceAll(r'\n', ' ');
+      final hit = pick(raw);
+      if (hit != null) return hit;
+    }
+  }
+  return null;
+}
+
+/// Website storyline for one catalogue source, cached per page.
+/// Any fetch failure returns null (honest placeholder), never a
+/// guessed plot.
+Future<String?> websiteOverviewFor(ShowSource s) async {
+  if (s.pageUrl.isEmpty) return null;
+  if (_websiteOverviewCache.containsKey(s.pageUrl)) {
+    return _websiteOverviewCache[s.pageUrl];
+  }
+  final html = await fetchText(s.pageUrl, referer: s.origin);
+  final hit = html == null ? null : parseWebsiteOverview(html);
+  if (_websiteOverviewCache.length >= 200) {
+    _websiteOverviewCache.remove(_websiteOverviewCache.keys.first);
+  }
+  // Only cache a real hit or a page that actually arrived; a
+  // network miss must retry next visit, not stick empty.
+  if (hit != null || html != null) {
+    _websiteOverviewCache[s.pageUrl] = hit;
+  }
+  return hit;
 }
 
 /// Last line of defence: an answer carrying adult markers never

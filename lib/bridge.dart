@@ -9,6 +9,36 @@ import 'net_image.dart';
 /// Dart side of the Kotlin bridge (MainActivity.kt).
 const _ch = MethodChannel('onair');
 
+/// Opaque slide route (Part 16 problem 85, transition ghosting).
+/// The theme sets no pageTransitionsTheme, so every default
+/// MaterialPageRoute ran Android's zoom transition: the incoming
+/// page fades/scales in OVER the outgoing one and both show
+/// blended for ~300ms — the filmed ghost overlap on detail,
+/// player and Back. Part 11 fixed only Show -> mini player; this
+/// is the same route for every staged push (adult detail/player
+/// included). Both pages stay fully opaque, the new page simply
+/// covers the old; the ColoredBox backing keeps a transparent-
+/// Scaffold page (JAV hub) from showing the page underneath at
+/// its edges mid-slide. Same hue as the Scaffold, alpha forced
+/// to 1, settled layout unchanged.
+PageRouteBuilder<T> opaqueRoute<T>(WidgetBuilder builder) =>
+    PageRouteBuilder<T>(
+      opaque: true,
+      transitionDuration: const Duration(milliseconds: 180),
+      reverseTransitionDuration: const Duration(milliseconds: 150),
+      transitionsBuilder: (_, Animation<double> anim, __, Widget child) =>
+          SlideTransition(
+        position: Tween<Offset>(begin: const Offset(1, 0), end: Offset.zero)
+            .animate(
+                CurvedAnimation(parent: anim, curve: Curves.easeOutCubic)),
+        child: child,
+      ),
+      pageBuilder: (BuildContext context, __, ___) => ColoredBox(
+        color: Theme.of(context).scaffoldBackgroundColor.withValues(alpha: 1),
+        child: builder(context),
+      ),
+    );
+
 /// Sound state of the inline Shorts reel (true = muted). Shared so the
 /// reel's right-rail Mute/Unmute button stays in sync with the player.
 /// Old app persisted this (`onairJavShortsMute`): the choice survives
@@ -68,7 +98,22 @@ class _AuthMode extends ValueNotifier<String> {
 
 final authMode = _AuthMode();
 final profileName = ValueNotifier<String>('Guest');
-final profileEmail = ValueNotifier<String>('');
+
+/// Profile email is half of the admin gate: changing it to a
+/// non-allowlist address (account switch, stale profile restore)
+/// drops admin in the same frame, so a previously verified admin
+/// session can never leave Remove/admin rows visible to the next
+/// normal/guest profile (Problems 13/30/81).
+class _ProfileEmail extends ValueNotifier<String> {
+  _ProfileEmail() : super('');
+  @override
+  set value(String v) {
+    super.value = v;
+    if (!isAdminEmail(v)) adminVerified.value = false;
+  }
+}
+
+final profileEmail = _ProfileEmail();
 final profilePhoto = ValueNotifier<String>(''); // Google avatar URL
 
 /// Admin is ONLY these two emails (Ruposh 2026-12-24). Enforced
@@ -95,6 +140,14 @@ bool isAdminEmail(String? email) =>
 /// turn admin rows on for a guest / signed-out profile.
 class _AdminVerified extends ValueNotifier<bool> {
   _AdminVerified() : super(false);
+  // Live re-check on every read: even a stored true left by an
+  // older writer reads false the moment auth mode or the profile
+  // email stops matching the exact allowlist.
+  @override
+  bool get value =>
+      super.value &&
+      authMode.value == 'google' &&
+      isAdminEmail(profileEmail.value);
   @override
   set value(bool v) {
     // The setter is the last line for every writer: google mode
@@ -602,7 +655,7 @@ Future<void> loadFavorites() {
       // Same: a transient channel failure must not pin an empty set
       // for the whole session (toggle would clobber the real pref).
       _favoritesLoading = null;
-      debugPrint('Favorites load failed: $e');
+      if (kDebugMode) debugPrint('Favorites load failed: $e');
     }
   }();
 }
@@ -672,11 +725,59 @@ Future<String?> nativeHiddenPage(String url,
   }
 }
 
+/// Loopback / link-local / cloud-metadata hosts are never a real
+/// catalogue, stream or page in this app: a malicious playlist,
+/// catalogue row or redirect must not make the phone probe itself
+/// or the metadata endpoint (SSRF). Private LAN hosts (192.168.*,
+/// 10.*, 172.16.*) stay allowed on purpose — a user's own LAN IPTV
+/// server is a legit source, so this is a narrow guard, not a
+/// private-IP ban. Obfuscated numeric forms (single decimal/hex
+/// integer, leading-zero octets) are blocked too: resolvers may
+/// read them as loopback even though the text does not say so.
+bool isLoopbackOrMetadataHost(String host) {
+  final String h = host.trim().toLowerCase();
+  if (h == 'localhost' ||
+      h.endsWith('.localhost') ||
+      h == 'metadata.google.internal') {
+    return true;
+  }
+  if (RegExp(r'^(0x[0-9a-f]+|\d+)$').hasMatch(h) ||
+      h.startsWith('0x') ||
+      h.contains('.0x')) {
+    return true;
+  }
+  final RegExpMatch? v4 =
+      RegExp(r'^(\d{1,4})\.(\d{1,4})\.(\d{1,4})\.(\d{1,4})$')
+          .firstMatch(h);
+  if (v4 != null) {
+    final List<String> parts = <String>[
+      v4.group(1)!,
+      v4.group(2)!,
+      v4.group(3)!,
+      v4.group(4)!
+    ];
+    if (parts.any((String p) => p.length > 1 && p.startsWith('0'))) {
+      return true;
+    }
+    final int a = int.parse(parts[0]);
+    final int b = int.parse(parts[1]);
+    return a == 127 || a == 0 || (a == 169 && b == 254);
+  }
+  return h.contains(':') &&
+      (h == '::1' ||
+          h == '::' ||
+          h.startsWith('fe8') ||
+          h.startsWith('fe9') ||
+          h.startsWith('fea') ||
+          h.startsWith('feb'));
+}
+
 bool _isWebUrl(String url) {
   final Uri? uri = Uri.tryParse(url.trim());
   return uri != null &&
       (uri.scheme == 'http' || uri.scheme == 'https') &&
-      uri.host.isNotEmpty;
+      uri.host.isNotEmpty &&
+      !isLoopbackOrMetadataHost(uri.host);
 }
 
 /// ------------------------------------------------------------------
@@ -1082,24 +1183,61 @@ Future<void> openBrowser() async {
   try {
     await _ch.invokeMethod('browse', <String, dynamic>{});
   } catch (e) {
-    debugPrint('browse failed: $e');
+    if (kDebugMode) debugPrint('browse failed: $e');
   }
 }
 
 /// Opens the in-app browser. [hideBar] = fullscreen, no URL bar (Kick/embeds).
 /// [undercover] = BrowsOn private tab: no history, wiped on close.
+/// [returnToCaller] = a Verify detour (problem 58): the user opened
+/// this page only to clear a site's human check, so Close / Back at
+/// the WebView root must land back on the exact Onair page that sent
+/// them (Adult/JAV hub, list, detail — state untouched underneath),
+/// never on the browser's own home/start page. BrowserActivity is
+/// standard launchMode, so tabs stack: finishing only the top one
+/// revealed an older browser tab (home) instead of Adult. Native
+/// contract: MainActivity forwards the extra, and BrowserActivity's
+/// close/back-at-root then returns to MainActivity with
+/// FLAG_ACTIVITY_CLEAR_TOP | FLAG_ACTIVITY_SINGLE_TOP (popping every
+/// stacked browser tab) before finish(). Without the flag the
+/// browser keeps its normal tab behaviour (home, + tab, history).
 Future<void> browse(String url,
-    {bool hideBar = false, bool undercover = false}) async {
+    {bool hideBar = false,
+    bool undercover = false,
+    bool returnToCaller = false}) async {
   // Never hand javascript:/file:/intent: URLs to the WebView.
   if (url.length > 8192 || !_isWebUrl(url)) return;
-  if (_duplicateLaunch('browse|$url|$hideBar|$undercover')) return;
+  if (_duplicateLaunch('browse|$url|$hideBar|$undercover|$returnToCaller')) {
+    return;
+  }
   try {
-    await _ch.invokeMethod(
-        'browse', {'url': url, 'hideBar': hideBar, 'undercover': undercover});
+    await _ch.invokeMethod('browse', {
+      'url': url,
+      'hideBar': hideBar,
+      'undercover': undercover,
+      'returnToCaller': returnToCaller,
+    });
   } catch (e) {
-    debugPrint('browse failed: $e');
+    if (kDebugMode) debugPrint('browse failed: $e');
   }
 }
+
+/// Back-stack layers inside a shell tab (problem 66). A tab page
+/// with an open layer (Show search) registers [layerBackHandler]:
+/// system Back at the shell root offers the press to it first, and
+/// only when it declines does the shell walk its tab history.
+/// [layerBackArmed] mirrors "a layer is open right now" so the
+/// shell's PopScope can refuse the pop (exit) while one is open —
+/// a nested PopScope cannot do this alone, because every PopScope
+/// on the route is invoked, the shell's included.
+bool Function()? layerBackHandler;
+final ValueNotifier<bool> layerBackArmed = ValueNotifier<bool>(false);
+
+/// The shell's own Back step (previous tab, else Home), for a tab
+/// root page whose back arrow has no route to pop (Adult hub opened
+/// as the Adult tab): the arrow used to be dead there while system
+/// Back dumped the user on Home. Returns true when it moved.
+bool Function()? shellBackRequest;
 
 /// Opens [url] in the phone's external Chrome (Google Lens needs a
 /// real browser, not the in-app WebView). Native side tries Chrome
@@ -1120,7 +1258,7 @@ Future<bool> openExternalChrome(String url) async {
       return false;
     }
   } catch (e) {
-    debugPrint('openExternalChrome failed: $e');
+    if (kDebugMode) debugPrint('openExternalChrome failed: $e');
     return false;
   }
 }
@@ -1144,7 +1282,7 @@ Future<bool> openSocialApp(String url) async {
       return false;
     }
   } catch (e) {
-    debugPrint('openSocialApp failed: $e');
+    if (kDebugMode) debugPrint('openSocialApp failed: $e');
     return false;
   }
 }
@@ -1324,7 +1462,7 @@ Future<bool> play(List<String> urls, List<String> names, int index,
     });
     return launched ?? true;
   } catch (e) {
-    debugPrint('play failed: $e');
+    if (kDebugMode) debugPrint('play failed: $e');
     return false;
   }
 }
@@ -1344,7 +1482,7 @@ bool miniPlaybackActive = false;
 void preloadReels(List<String> urls, {String referer = ''}) {
   final List<String> fresh = <String>[
     for (final String u in urls)
-      if (u.startsWith('http') && _reelPreloaded.add(u)) u,
+      if (_isWebUrl(u) && _reelPreloaded.add(u)) u,
   ];
   if (fresh.isEmpty) return;
   if (_reelPreloaded.length > 300) _reelPreloaded.clear();
@@ -1400,6 +1538,8 @@ class _InlineReelVideoState extends State<InlineReelVideo>
   bool _failed = false;
   bool _dragging = false;
   bool _pausedAway = false; // route covered / app backgrounded
+  bool _leaving = false; // own route popping: poster, no platform-view ghost
+  Animation<double>? _routeAnim;
   bool _userPaused = false; // single-tap pause (old reel gesture)
   IconData? _flashIcon; // centre play/pause flash, 450ms (old reel)
   Timer? _flashTimer;
@@ -1427,6 +1567,29 @@ class _InlineReelVideoState extends State<InlineReelVideo>
       await _viewCh?.invokeMethod<void>(method, args);
     } catch (_) {
       // View disposed mid-call (swipe): nothing to command any more.
+    }
+  }
+
+  // Back ghosting (85): a platform view does not follow the route
+  // pop animation, so the reel rectangle hung over the page
+  // underneath while the Shorts page slid away (mini player got
+  // this guard in Part 10; the reel never did). Poster/black takes
+  // its place for the leaving frames only. Covering pushes keep
+  // the view mounted on purpose: unmounting would release the
+  // native player and restart the reel on return from a profile.
+  void _onRouteAnim() {
+    final bool rev = _routeAnim?.status == AnimationStatus.reverse;
+    if (rev != _leaving && mounted) setState(() => _leaving = rev);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final Animation<double>? a = ModalRoute.of(context)?.animation;
+    if (a != _routeAnim) {
+      _routeAnim?.removeListener(_onRouteAnim);
+      _routeAnim = a;
+      a?.addListener(_onRouteAnim);
     }
   }
 
@@ -1562,6 +1725,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
 
   @override
   void dispose() {
+    _routeAnim?.removeListener(_onRouteAnim);
     reelMuted.removeListener(_onMuteChanged);
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
@@ -1605,6 +1769,25 @@ class _InlineReelVideoState extends State<InlineReelVideo>
             label: Text(tr('Inline did not play — tap Play')),
           ),
         ),
+      );
+    }
+    if (_leaving) {
+      // Leaving frames only (85): never the fixed platform view.
+      return ColoredBox(
+        color: Colors.black,
+        child: widget.posterUrl.isEmpty
+            ? const SizedBox.expand()
+            : Image(
+                image: ResizeImage(
+                    RacingDiskImage(<DiskImage>[
+                      DiskImage(widget.posterUrl,
+                          headers: const <String, String>{
+                            'Referer': 'https://javtiful.com/shorts'
+                          }),
+                    ]),
+                    width: 720),
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) => const SizedBox.expand()),
       );
     }
     return Stack(
@@ -1831,7 +2014,7 @@ Future<void> clearAllPrefs() async {
   try {
     await _ch.invokeMethod('clearPrefs');
   } catch (e) {
-    debugPrint('clearPrefs failed: $e');
+    if (kDebugMode) debugPrint('clearPrefs failed: $e');
   }
 }
 
@@ -1865,6 +2048,6 @@ Future<void> setPref(String key, String value) async {
   try {
     await _ch.invokeMethod('set', {'key': key, 'value': value});
   } catch (e) {
-    debugPrint('setPref $key failed: $e');
+    if (kDebugMode) debugPrint('setPref $key failed: $e');
   }
 }

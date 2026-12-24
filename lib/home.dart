@@ -55,6 +55,17 @@ List<Channel> _visibleRecent(List<Channel> list, bool gateOn) => gateOn
           if (!_adultRecent.hasMatch('${c.name} ${c.category} ${c.group}')) c
       ];
 
+/// Scroll clearance under the floating nav (shell.dart: 62dp bar
+/// + 12dp bottom margin + shadow). 96 left the Wrapped card and
+/// the last Favorites/count cards cut by the nav at the end of
+/// the scroll (problems 32/87): the list could not scroll far
+/// enough to lift them clear. 124 = nav + margin + breathing
+/// room, on top of whatever bottom inset the Scaffold reports.
+const _navClearance = 50.0; // +74 shell-injected = 124 total
+
+/// Collapses native-history name whitespace for display.
+final _wsRe = RegExp(r'\s+');
+
 /// 16545 -> 16,545 (old Home count style).
 final _commaRe = RegExp(r'\B(?=(\d{3})+(?!\d))');
 String _comma(int n) =>
@@ -151,6 +162,23 @@ class HomeScreen extends StatelessWidget {
           itemBuilder: (context, i) {
             final ch = list[i];
             final c = Theme.of(context).colorScheme;
+            // Native-player history names can carry newlines/extra
+            // spaces, which pushed the real title out of the
+            // 2-line box and left a blank tile under the initials
+            // (problems 1/32). One cleaned line set, explicit
+            // colour/size, and a real fallback label — a card
+            // must never render title-less.
+            final title = ch.name.trim().replaceAll(_wsRe, ' ');
+            final shownTitle = title.isNotEmpty
+                ? title
+                : (ch.category.trim().isNotEmpty
+                    ? ch.category.trim()
+                    : (ch.group.trim().isNotEmpty
+                        ? ch.group.trim()
+                        : 'Channel'));
+            final shownSub = ch.category.trim().isNotEmpty
+                ? ch.category.trim()
+                : (ch.group.trim().isNotEmpty ? ch.group.trim() : 'Channel');
             return RepaintBoundary(
               // Keyed by url: unfavouriting shifted every later card
               // into the previous card's element, re-decoding its
@@ -167,7 +195,11 @@ class HomeScreen extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Row(children: [
-                        ChannelLogo(name: ch.name, logo: ch.logo, size: 44, radius: 12),
+                        ChannelLogo(
+                            name: shownTitle,
+                            logo: ch.logo,
+                            size: 52,
+                            radius: 14),
                         const Spacer(),
                         // Real toggle, not a dead star: tapping it used
                         // to play the channel like the rest of the card.
@@ -176,8 +208,8 @@ class HomeScreen extends StatelessWidget {
                           builder: (_, f, __) => Semantics(
                             button: true,
                             label: f.contains(ch.url)
-                                ? 'Remove favorite ${ch.name}'
-                                : 'Favorite ${ch.name}',
+                                ? 'Remove favorite $shownTitle'
+                                : 'Favorite $shownTitle',
                             onTap: () => toggleFavorite(ch.url),
                             child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
@@ -198,11 +230,16 @@ class HomeScreen extends StatelessWidget {
                         ),
                       ]),
                       const Spacer(),
-                      Text(ch.name,
+                      Text(shownTitle,
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.w700)),
-                      Text(ch.category,
+                          style: TextStyle(
+                              fontSize: 15,
+                              height: 1.25,
+                              fontWeight: FontWeight.w700,
+                              color: c.onSurface)),
+                      const SizedBox(height: 2),
+                      Text(shownSub,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -302,22 +339,71 @@ class HomeScreen extends StatelessWidget {
                 builder: (context, all, _) => ListenableBuilder(
                   // unlockTick too: PIN unlock changes AdultGate.open
                   // without enabled changing, so recent stayed hidden.
+                  // library too: its arrival enriches the recent
+                  // logo (data.dart), and the hero must repaint with
+                  // the real poster instead of staying black.
                   listenable: Listenable.merge(
-                      [AdultGate.enabled, AdultGate.unlockTick]),
+                      [AdultGate.enabled, AdultGate.unlockTick, library]),
                   builder: (context, __) {
                     final r = _visibleRecent(all, AdultGate.open);
+                    // Cleaned like the Recent cards: raw native
+                    // names carried newlines that overlapped the
+                    // pill below (problems 32/48).
+                    final heroSub = r.isEmpty
+                        ? ''
+                        : (r.first.category.trim().isNotEmpty
+                            ? r.first.category.trim()
+                            : r.first.group.trim());
+                    final rawHeroTitle = r.isEmpty
+                        ? 'Pick a channel'
+                        : r.first.name.trim().replaceAll(_wsRe, ' ');
+                    final heroTitle = rawHeroTitle.isNotEmpty
+                        ? rawHeroTitle
+                        : (heroSub.isNotEmpty ? heroSub : 'Channel');
                     return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // Old hero: one big title only — recent name,
-                    // else 'Pick a channel' (was both, stacked).
-                    Text(r.isEmpty ? 'Pick a channel' : r.first.name,
-                        maxLines: 4,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            fontSize: 26,
-                            height: 1.2,
-                            fontWeight: FontWeight.w800)),
+                    // Poster beside the title, never under it: the
+                    // hero was a mostly-black card with the title
+                    // alone (32) and long titles ran into the
+                    // Continue pill (48). Title is capped at 3
+                    // lines in its own Expanded column, pill stays
+                    // full-width below with clear spacing.
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (r.isNotEmpty) ...[
+                          ChannelLogo(
+                              name: heroTitle,
+                              logo: r.first.logo,
+                              size: 60,
+                              radius: 16),
+                          const SizedBox(width: 14),
+                        ],
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(heroTitle,
+                                  maxLines: 3,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 26,
+                                      height: 1.2,
+                                      fontWeight: FontWeight.w800,
+                                      color: c.onSurface)),
+                              if (heroSub.isNotEmpty) ...[
+                                const SizedBox(height: 4),
+                                Text(heroSub,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: muted.copyWith(fontSize: 13)),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
                     const SizedBox(height: 18),
                     if (r.isNotEmpty) ...[
                       _Pill('▶  Continue watching',
@@ -353,7 +439,7 @@ class HomeScreen extends StatelessWidget {
         const SizedBox(height: 12),
         Glass(
           onTap: () => pushOnce(context,
-              MaterialPageRoute(builder: (_) => const YouTubeScreen())),
+              opaqueRoute((_) => const YouTubeScreen())),
           padding: const EdgeInsets.all(16),
           child: Row(children: [
             const _YouTubeLogo(),
@@ -383,8 +469,10 @@ class HomeScreen extends StatelessWidget {
         ValueListenableBuilder(
           valueListenable: recent,
           builder: (context, all, _) => ListenableBuilder(
-            listenable:
-                Listenable.merge([AdultGate.enabled, AdultGate.unlockTick]),
+            // library: enrichment on its arrival must repaint the
+            // row with real posters, not leave blank tiles (1/32).
+            listenable: Listenable.merge(
+                [AdultGate.enabled, AdultGate.unlockTick, library]),
             builder: (context, __) {
               final r = _visibleRecent(all, AdultGate.open);
               return r.isEmpty
@@ -434,7 +522,7 @@ class HomeScreen extends StatelessWidget {
       // 800 built every section (incl. the favorites library scan) at
       // startup; 300 keeps one section ready below the fold.
       cacheExtent: 300,
-      padding: EdgeInsets.fromLTRB(14, p.top + 14, 14, p.bottom + 96),
+      padding: EdgeInsets.fromLTRB(14, p.top + 14, 14, p.bottom + _navClearance),
       itemCount: sections.length,
       itemBuilder: (_, i) => RepaintBoundary(child: sections[i]()),
     );
@@ -492,7 +580,7 @@ class CategoriesScreen extends StatelessWidget {
           addAutomaticKeepAlives: false,
           physics: const BouncingScrollPhysics(),
           cacheExtent: 400,
-          padding: EdgeInsets.fromLTRB(14, 0, 14, p.bottom + 96),
+          padding: EdgeInsets.fromLTRB(14, 0, 14, p.bottom + _navClearance),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: gridCols(context, target: 175),
             mainAxisSpacing: 14,
@@ -515,8 +603,7 @@ class CategoriesScreen extends StatelessWidget {
               child: Glass(
                 onTap: () => tab < 0
                     ? pushOnce(context,
-                        MaterialPageRoute(
-                            builder: (_) => const YouTubeScreen()))
+                        opaqueRoute((_) => const YouTubeScreen()))
                     : onOpenTab(tab),
                 radius: 24,
                 padding: const EdgeInsets.all(18),
@@ -665,7 +752,7 @@ class _WrappedCardState extends State<_WrappedCard>
   Widget build(BuildContext context) => Glass(
         onTap: () async {
           await pushOnce(context,
-              MaterialPageRoute<void>(builder: (_) => const WrappedScreen()));
+              opaqueRoute<void>((_) => const WrappedScreen()));
           _load();
         },
         padding: const EdgeInsets.all(16),
@@ -931,8 +1018,7 @@ class _CountsRowState extends State<_CountsRow>
           _Pill(_shows == null ? 'My Shows (…)' : 'My Shows (${_comma(_shows!)})',
               onTap: () async {
             await pushOnce(context,
-                MaterialPageRoute<void>(
-                    builder: (_) => const ShowsScreen()));
+                opaqueRoute<void>((_) => const ShowsScreen()));
             _load();
           }),
         ],
