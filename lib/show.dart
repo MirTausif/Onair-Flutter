@@ -10,7 +10,14 @@ import 'package:flutter/scheduler.dart' show Priority, SchedulerBinding;
 
 import 'adult.dart';
 import 'adult_fetch.dart'
-    show JavCatalogue, JavItem, hentaiSites, liveSearchJav, westernSearch;
+    show
+        JavCatalogue,
+        JavItem,
+        PordaxPost,
+        hentaiSites,
+        liveSearchJav,
+        pordaxSearch,
+        westernSearch;
 import 'ai.dart';
 import 'cast.dart';
 import 'drama_rush.dart' show DramaRushSection;
@@ -51,6 +58,26 @@ Future<dynamic> getJson(Uri url) async {
 
 // Platforms (part 26, old OTT_LIST) and Indian platforms (part 27)
 // live in show_fetch.dart: platformNames / indianPlatformNames.
+
+/// Adult Platforms order (Ruposh 2026-12-24): Vivamax + TBONX
+/// first, then Ullu / ALTT / Kooku / PrimeShots. All six are
+/// Pordax live-fetch now (Worker /pordax/*), never the old Show
+/// catalogue adult lane. Shown only when AdultGate.open
+/// (18+ ON + PIN), at the bottom of Platforms.
+const List<String> _adultPlatformOrder = <String>[
+  'Vivamax', 'TBONX', 'Ullu', 'ALTT', 'Kooku', 'PrimeShots',
+];
+
+/// Pordax route per Adult Platform: (section, platform slug).
+const Map<String, (String, String)> _adultPlatformPordax =
+    <String, (String, String)>{
+  'Vivamax': ('vivamax', ''),
+  'TBONX': ('tbonx', ''),
+  'Ullu': ('webseries', 'ullu-web-series-download'),
+  'ALTT': ('webseries', 'altt'),
+  'Kooku': ('webseries', 'kooku'),
+  'PrimeShots': ('webseries', 'prime-shorts'),
+};
 
 /// Old Show chip rail, in old order (phone videos 2026-12-23):
 /// Trending / Movies / Series / Anime / Asian / Drama Rush / Deshi /
@@ -741,6 +768,9 @@ class _ShowScreenState extends State<ShowScreen> {
   // used to push the JAV hub / Western page the moment a kind
   // was picked, even with an empty query).
   List<JavItem> _adultResults = const [];
+  // 'Adult Web Series' kind: Pordax live search results (the old
+  // catalogue adult-lane surfacing for Indian OTT is removed).
+  List<PordaxPost> _pordaxResults = const [];
   bool _adultBusy = false;
   String _adultKey = '';
   int _adultGen = 0;
@@ -751,6 +781,7 @@ class _ShowScreenState extends State<ShowScreen> {
     _adultKey = key;
     final gen = ++_adultGen;
     _adultResults = const [];
+    _pordaxResults = const [];
     _adultBusy = true;
     Future<void>(() async {
       try {
@@ -776,6 +807,13 @@ class _ShowScreenState extends State<ShowScreen> {
             addAll(r.items);
             setState(() => _adultResults = List.of(merged));
           });
+        } else if (kind == 'Adult Web Series') {
+          if (!AdultGate.open) return;
+          final List<PordaxPost> r =
+              await pordaxSearch(q, section: 'webseries');
+          if (mounted && gen == _adultGen && AdultGate.open) {
+            setState(() => _pordaxResults = r);
+          }
         } else {
           final seen = <String>{};
           final merged = <JavItem>[];
@@ -1337,12 +1375,27 @@ class _ShowScreenState extends State<ShowScreen> {
     // reading adult18 alone let a PIN-locked user straight into
     // Ullu/ALTT titles and adult-flagged rows on other platforms.
     final adult = AdultGate.open;
-    if (adultPlatforms.contains(name) && !adult) {
+    if (_adultPlatformOrder.contains(name) && !adult) {
       _note(AdultGate.enabled.value
           ? tr('{name} is an 18+ platform — enter the PIN in the Adult tab')
               .replaceAll('{name}', name)
           : tr('{name} is an 18+ platform — turn on Adult 18+ in Settings')
               .replaceAll('{name}', name));
+      return;
+    }
+    // Adult Platforms are Pordax live-fetch only; the old catalogue
+    // adultSources/platformItems surfacing for Indian OTT is gone.
+    final (String, String)? pordax = _adultPlatformPordax[name];
+    if (pordax != null) {
+      if (!mounted) return;
+      pushOnce(
+          context,
+          MaterialPageRoute<void>(
+              builder: (_) => PordaxTitlesScreen(
+                    title: name,
+                    section: pordax.$1,
+                    platform: pordax.$2,
+                  )));
       return;
     }
     final items = c.platformItems(name, adult: adult);
@@ -1363,7 +1416,15 @@ class _ShowScreenState extends State<ShowScreen> {
   static final Map<String, Uint8List> _logoBytes = {};
 
   Widget _platformLogo(String name) {
-    final String data = platformLogos[name] ?? '';
+    // Vivamax/TBONX are not in platform-logos.js; their exact logo
+    // is in indian-logos.js (VivaMax.net / TBONX) once loaded.
+    String data = platformLogos[name] ?? '';
+    if (data.isEmpty) {
+      data = JavCatalogue.instance.indianLogoFor(name);
+      if (data.isEmpty && name == 'Vivamax') {
+        data = JavCatalogue.instance.indianLogoFor('VivaMax.net');
+      }
+    }
     final int comma = data.indexOf(',');
     if (data.startsWith('data:') && comma > 0) {
       try {
@@ -1428,10 +1489,10 @@ class _ShowScreenState extends State<ShowScreen> {
       for (final n in platformNames)
         if (!adultPlatforms.contains(n)) n,
     ];
-    final adultNames = [
-      for (final n in platformNames)
-        if (adultPlatforms.contains(n)) n,
-    ];
+    // Vivamax, TBONX, Ullu, ALTT, Kooku, PrimeShots (exact order).
+    const adultNames = _adultPlatformOrder;
+    // Exact Vivamax/TBONX logos live in indian-logos.js.
+    JavCatalogue.instance.load();
     Widget grid(List<String> names) => GridView.builder(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
@@ -1574,15 +1635,12 @@ class _ShowScreenState extends State<ShowScreen> {
             for (final i in found)
               if (i.sources.any((x) => x.isAnime)) i
           ],
-        // Adult web series live in the catalogue on Ullu/ALTT/…:
-        // search the typed query, keep only adult-platform sources.
-        'Adult Web Series' => [
-            for (final i in found)
-              if (i.sources.any((x) =>
-                  x.adult || adultPlatforms.contains(x.siteName)))
-                i
-          ],
-        'JAV' || 'Adult Content' => const <ShowItem>[],
+        // Adult web series = Pordax live search (inline below),
+        // never Show catalogue adult-lane rows.
+        'Adult Web Series' ||
+        'JAV' ||
+        'Adult Content' =>
+          const <ShowItem>[],
         _ => found,
       };
     }
@@ -1729,7 +1787,9 @@ class _ShowScreenState extends State<ShowScreen> {
             sliver: SliverToBoxAdapter(
                 child: _heading('Results: ${query.trim()}')),
           ),
-          if ((searchKind == 'JAV' || searchKind == 'Adult Content') &&
+          if ((searchKind == 'JAV' ||
+                  searchKind == 'Adult Content' ||
+                  searchKind == 'Adult Web Series') &&
               AdultGate.open) ...[
             // Kick the inline search once per kind+query; results
             // land here on Show, 2 per row, 16:9 like the hub.
@@ -1741,7 +1801,9 @@ class _ShowScreenState extends State<ShowScreen> {
                     (_) => _runAdultSearch(searchKind, query.trim()));
                 return const SizedBox.shrink();
               })),
-            if (_adultResults.isEmpty)
+            if ((searchKind == 'Adult Web Series'
+                    ? _pordaxResults.isEmpty
+                    : _adultResults.isEmpty))
               SliverPadding(
                 padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
                 sliver: SliverToBoxAdapter(
@@ -1764,6 +1826,9 @@ class _ShowScreenState extends State<ShowScreen> {
                           childAspectRatio: 1.18),
                   delegate: SliverChildBuilderDelegate(
                     (_, i) {
+                      if (searchKind == 'Adult Web Series') {
+                        return PordaxCard(post: _pordaxResults[i]);
+                      }
                       final it = _adultResults[i];
                       return GestureDetector(
                         onTap: () => pushOnce(
@@ -1800,7 +1865,9 @@ class _ShowScreenState extends State<ShowScreen> {
                             ]),
                       );
                     },
-                    childCount: _adultResults.length,
+                    childCount: searchKind == 'Adult Web Series'
+                        ? _pordaxResults.length
+                        : _adultResults.length,
                   ),
                 ),
               ),
@@ -1894,9 +1961,10 @@ class _ShowScreenState extends State<ShowScreen> {
             builder: (_, __, ___) => ValueListenableBuilder<bool>(
               valueListenable: AdultGate.enabled,
               builder: (_, __, ___) {
-                final names = [
+                final names = <String>[
                   for (final n in platformNames)
-                    if (AdultGate.open || !adultPlatforms.contains(n)) n,
+                    if (!adultPlatforms.contains(n)) n,
+                  if (AdultGate.open) ..._adultPlatformOrder,
                 ];
                 // Old otSection marquee: split in half, row 1
                 // left-to-right 22px/s, row 2 right-to-left

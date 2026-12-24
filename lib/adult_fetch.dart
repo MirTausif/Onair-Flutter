@@ -5717,3 +5717,338 @@ Future<List<String>> fetchGalleryPics(StarGallery g) async {
   }
   return g.cover.isNotEmpty ? <String>[g.cover] : <String>[];
 }
+
+// ---------------------------------------------------------------- Pordax
+// Indian OTT (55 Pordax platforms), Vivamax/TBONX and adult Anime
+// (Ecchi/Harem/Erotica/Hentai) live-fetch through the Onair Worker
+// /pordax/* routes. Signing keys/passwords live in the Worker only;
+// nothing secret is in the app. Every caller checks AdultGate.open
+// before calling (18+ ON + PIN); this client never fetches on its own.
+
+class PordaxPlatform {
+  const PordaxPlatform(this.name, this.slug, this.logo);
+  final String name;
+  final String slug;
+  final String logo; // exact logo URL, '' = letter placeholder only
+}
+
+/// The ONLY Indian Platforms list (Ruposh 2026-12-24): the 55 Pordax
+/// Indian OTT platforms, exact Pordax order/names/logos
+/// (providers_webseries.json). The old 113 OTT_AG list is deleted.
+const List<PordaxPlatform> pordaxIndianPlatforms = <PordaxPlatform>[
+  PordaxPlatform('Ullu', 'ullu-web-series-download', 'https://pordax.pages.dev/adult-logos/ullu.webp'),
+  PordaxPlatform('MoodX', 'moodx-web-series', 'https://pordax.pages.dev/adult-logos/moodx.webp'),
+  PordaxPlatform('ALTT', 'altt', 'https://pordax.pages.dev/adult-logos/altt.webp'),
+  PordaxPlatform('Atrangii', 'atrangii', 'https://pordax.pages.dev/adult-logos/atrangii.webp'),
+  PordaxPlatform('Chill', 'chill-originals', 'https://pordax.pages.dev/adult-logos/chill.webp'),
+  PordaxPlatform('BoomEx', 'boomex', 'https://pordax.pages.dev/adult-logos/boomex.webp'),
+  PordaxPlatform('Bulbul', 'bulbul-play', 'https://pordax.pages.dev/adult-logos/bulbul.webp'),
+  PordaxPlatform('Feneo', 'feneomovies', 'https://pordax.pages.dev/adult-logos/feneo.webp'),
+  PordaxPlatform('Fliz Movies', 'filz-movies', 'https://pordax.pages.dev/adult-logos/filz-movies.webp'),
+  PordaxPlatform('Fugi', 'fugi', 'https://pordax.pages.dev/adult-logos/fugi.webp'),
+  PordaxPlatform('GupChup', 'gupchup', 'https://pordax.pages.dev/adult-logos/gupchup.webp'),
+  PordaxPlatform('Hindi Hot', 'hindi-hot-web-series', 'https://pordax.pages.dev/adult-logos/hindi-hot-web-series.webp'),
+  PordaxPlatform('HoopDigital', 'hoopdigital', 'https://pordax.pages.dev/adult-logos/hoopdigital.webp'),
+  PordaxPlatform('Hot', 'hot-web-series', 'https://pordax.pages.dev/adult-logos/hot-web-series.webp'),
+  PordaxPlatform('HitPrime', 'hitprime', 'https://pordax.pages.dev/adult-logos/hitprime.webp'),
+  PordaxPlatform('HotHit', 'hothit', 'https://pordax.pages.dev/adult-logos/hothit.webp'),
+  PordaxPlatform('HotShots', 'hotshots', 'https://pordax.pages.dev/adult-logos/hotshots.webp'),
+  PordaxPlatform('HotX', 'hotx', 'https://pordax.pages.dev/adult-logos/hotx.webp'),
+  PordaxPlatform('Hulchul', 'hulchul', 'https://pordax.pages.dev/adult-logos/hulchul.webp'),
+  PordaxPlatform('Hunters', 'hunters', 'https://pordax.pages.dev/adult-logos/hunters.webp'),
+  PordaxPlatform('IBA Movies', 'iba-movies', 'https://pordax.pages.dev/adult-logos/iba-movies.webp'),
+  PordaxPlatform('Indhriya', 'indhriya', 'https://pordax.pages.dev/adult-logos/indhriya.webp'),
+  PordaxPlatform('Indian Uncut', 'indian-uncut-web-series', 'https://pordax.pages.dev/adult-logos/indian-uncut-web-series.webp'),
+  PordaxPlatform('Jugnu', 'jugnu', 'https://pordax.pages.dev/adult-logos/jugnu.webp'),
+  PordaxPlatform('KahaniPlay', 'kahaniplay', 'https://pordax.pages.dev/adult-logos/kahaniplay.webp'),
+  PordaxPlatform('Jalva', 'jalva', 'https://pordax.pages.dev/adult-logos/jalva.webp'),
+  PordaxPlatform('KooKu', 'kooku', 'https://pordax.pages.dev/adult-logos/kooku.webp'),
+  PordaxPlatform('Mirchi', 'mirchi-ott', 'https://pordax.pages.dev/adult-logos/mirchi.webp'),
+  PordaxPlatform('MooviPlay', 'mooviplay', 'https://pordax.pages.dev/adult-logos/mooviplay.webp'),
+  PordaxPlatform('NeonX VIP', 'neonx-vip', 'https://pordax.pages.dev/adult-logos/neonx-vip.webp'),
+  PordaxPlatform('Nude Indian', 'nude-indian-girls', 'https://pordax.pages.dev/adult-logos/nude-indian-girls.webp'),
+  PordaxPlatform('PrimePlay', 'prime-play', 'https://pordax.pages.dev/adult-logos/primeplay.webp'),
+  PordaxPlatform('PrimeShots', 'prime-shorts', 'https://pordax.pages.dev/adult-logos/prime-shorts.webp'),
+  PordaxPlatform('PulsePrime', 'pulseprime', 'https://pordax.pages.dev/adult-logos/pulseprime.webp'),
+  PordaxPlatform('Reshmi Nair', 'reshmi-nair-nude', 'https://pordax.pages.dev/adult-logos/reshmi-nair.webp'),
+  PordaxPlatform('Sigma Series', 'sigma-series', 'https://pordax.pages.dev/adult-logos/sigma-series.webp'),
+  PordaxPlatform('Triflicks', 'triflicks', 'https://pordax.pages.dev/adult-logos/triflicks.webp'),
+  PordaxPlatform('UncutAdda', 'uncutadda', 'https://pordax.pages.dev/adult-logos/uncutadda.webp'),
+  PordaxPlatform('Yessma', 'yessma-web-series', 'https://pordax.pages.dev/adult-logos/yessma-web-series.webp'),
+  PordaxPlatform('Rabbit', 'rabbit', 'https://pordax.pages.dev/adult-logos/rabbit.webp'),
+  PordaxPlatform('VOOVI', 'voovi', 'https://pordax.pages.dev/adult-logos/voovi.webp'),
+  PordaxPlatform('Besharams', 'besharams', 'https://pordax.pages.dev/adult-logos/besharams.webp'),
+  PordaxPlatform('AKKU', 'akku', 'https://pordax.pages.dev/adult-logos/akku.webp'),
+  PordaxPlatform('Makhan', 'makhan', 'https://pordax.pages.dev/adult-logos/makhan.webp'),
+  PordaxPlatform('WOOW', 'woow', 'https://pordax.pages.dev/adult-logos/woow.webp'),
+  PordaxPlatform('BigShots', 'bigshots', 'https://pordax.pages.dev/adult-logos/bigshots.webp'),
+  PordaxPlatform('BULL', 'bull', 'https://pordax.pages.dev/adult-logos/bull.webp'),
+  PordaxPlatform('9Red', '9-red-movies', 'https://pordax.pages.dev/adult-logos/9-red-movies.webp'),
+  PordaxPlatform('BigMovieZoo', 'big-movie-zoo', 'https://pordax.pages.dev/adult-logos/big-movie-zoo.webp'),
+  PordaxPlatform('BigPlay', 'bigplay', 'https://pordax.pages.dev/adult-logos/bigplay.webp'),
+  PordaxPlatform('Uncut', 'uncut', 'https://pordax.pages.dev/adult-logos/uncut.webp'),
+  PordaxPlatform('Funtyy', 'funtyy', ''),
+  PordaxPlatform('Xtreme', 'xtreme', ''),
+  PordaxPlatform('Nuefliks', 'nuefliks', ''),
+  PordaxPlatform('MojFlix', 'mojflix', ''),
+];
+
+class PordaxPost {
+  const PordaxPost({
+    required this.title,
+    required this.link,
+    required this.image,
+    required this.language,
+    required this.pill,
+    required this.provider,
+    required this.platform,
+    required this.section,
+  });
+  final String title;
+  final String link;
+  final String image;
+  final String language;
+  final String pill;
+  final String provider;
+  final String platform;
+  final String section; // webseries | vivamax | tbonx | anime
+}
+
+class PordaxDirectLink {
+  const PordaxDirectLink(this.title, this.link);
+  final String title;
+  final String link;
+}
+
+class PordaxLinkGroup {
+  const PordaxLinkGroup({
+    required this.title,
+    required this.quality,
+    required this.episodesLink,
+    required this.directLinks,
+  });
+  final String title;
+  final String quality;
+  final String episodesLink;
+  final List<PordaxDirectLink> directLinks;
+}
+
+class PordaxMeta {
+  const PordaxMeta({
+    required this.title,
+    required this.synopsis,
+    required this.image,
+    required this.type,
+    required this.linkList,
+  });
+  final String title;
+  final String synopsis;
+  final String image;
+  final String type; // movie | series
+  final List<PordaxLinkGroup> linkList;
+}
+
+class PordaxEpisode {
+  const PordaxEpisode(this.title, this.link);
+  final String title;
+  final String link;
+}
+
+class PordaxSub {
+  const PordaxSub(this.label, this.url);
+  final String label;
+  final String url;
+}
+
+class PordaxStream {
+  const PordaxStream({
+    required this.server,
+    required this.link,
+    required this.type,
+    required this.quality,
+    required this.subs,
+  });
+  final String server;
+  final String link;
+  final String type; // hls | mp4
+  final String quality;
+  final List<PordaxSub> subs;
+}
+
+/// Bounded JSON GET against the Worker /pordax/* contract. Returns
+/// null on any failure (caller shows empty/retry, never a fake row).
+Future<dynamic> _pordaxGet(String path, Map<String, String> query) async {
+  final Uri url = Uri.parse('$adultWorkerUrl$path')
+      .replace(queryParameters: query.isEmpty ? null : query);
+  final HttpClient client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 12);
+  try {
+    final HttpClientRequest req = await client.getUrl(url);
+    req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+    final HttpClientResponse res =
+        await req.close().timeout(const Duration(seconds: 30));
+    if (res.statusCode != 200) return null;
+    final StringBuffer buf = StringBuffer();
+    int bytes = 0;
+    await for (final String chunk
+        in res.transform(utf8.decoder).timeout(const Duration(seconds: 30))) {
+      bytes += chunk.length;
+      if (bytes > 4 * 1024 * 1024) return null;
+      buf.write(chunk);
+    }
+    return jsonDecode(buf.toString());
+  } catch (e) {
+    debugPrint('pordax $path failed: $e');
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Worker replies are a bare list or {posts|items|results|data: [...]}.
+List<dynamic> _pordaxRows(dynamic j) {
+  if (j is List) return j;
+  if (j is Map) {
+    for (final String k in <String>['posts', 'items', 'results', 'data']) {
+      final dynamic v = j[k];
+      if (v is List) return v;
+    }
+  }
+  return const <dynamic>[];
+}
+
+Map<String, dynamic> _pordaxMap(dynamic v) => v is Map
+    ? v.map((dynamic k, dynamic val) => MapEntry<String, dynamic>('$k', val))
+    : <String, dynamic>{};
+
+PordaxPost _pordaxPost(dynamic v, String section) {
+  final Map<String, dynamic> m = _pordaxMap(v);
+  return PordaxPost(
+    title: _str(m['title']),
+    link: _str(m['link']),
+    image: _str(m['image'] ?? m['poster']),
+    language: _str(m['language']),
+    pill: _str(m['pill']),
+    provider: _str(m['provider']),
+    platform: _str(m['platform']),
+    section: _str(m['section']).isEmpty ? section : _str(m['section']),
+  );
+}
+
+/// GET /pordax/platforms — logo refresh only; the grid stays the
+/// exact 55 above even if the Worker list differs/fails.
+Future<Map<String, String>> pordaxPlatformLogos() async {
+  final dynamic j = await _pordaxGet('/pordax/platforms', const {});
+  final Map<String, String> out = <String, String>{};
+  for (final dynamic v in _pordaxRows(j)) {
+    final Map<String, dynamic> m = _pordaxMap(v);
+    final String slug = _str(m['slug']);
+    String logo = _str(m['logo'] ?? m['image']);
+    if (slug.isEmpty || logo.isEmpty) continue;
+    if (logo.startsWith('/')) logo = 'https://pordax.pages.dev$logo';
+    out[slug] = logo;
+  }
+  return out;
+}
+
+/// GET /pordax/posts?section=&platform=&filter=&page=
+Future<List<PordaxPost>> pordaxPosts({
+  required String section,
+  String platform = '',
+  String filter = '',
+  int page = 1,
+}) async {
+  final dynamic j = await _pordaxGet('/pordax/posts', <String, String>{
+    'section': section,
+    if (platform.isNotEmpty) 'platform': platform,
+    if (filter.isNotEmpty) 'filter': filter,
+    'page': '$page',
+  });
+  return <PordaxPost>[
+    for (final dynamic v in _pordaxRows(j))
+      if (_str(_pordaxMap(v)['link']).isNotEmpty) _pordaxPost(v, section),
+  ];
+}
+
+/// GET /pordax/search?q=&section=
+Future<List<PordaxPost>> pordaxSearch(String q, {String section = ''}) async {
+  if (q.trim().isEmpty) return const <PordaxPost>[];
+  final dynamic j = await _pordaxGet('/pordax/search', <String, String>{
+    'q': q.trim(),
+    if (section.isNotEmpty) 'section': section,
+  });
+  return <PordaxPost>[
+    for (final dynamic v in _pordaxRows(j))
+      if (_str(_pordaxMap(v)['link']).isNotEmpty) _pordaxPost(v, section),
+  ];
+}
+
+/// GET /pordax/meta?provider=&link=
+Future<PordaxMeta?> pordaxMeta(String provider, String link) async {
+  final dynamic j = await _pordaxGet('/pordax/meta', <String, String>{
+    'provider': provider,
+    'link': link,
+  });
+  final Map<String, dynamic> m =
+      _pordaxMap(j is Map && j['meta'] is Map ? j['meta'] : j);
+  if (m.isEmpty) return null;
+  return PordaxMeta(
+    title: _str(m['title']),
+    synopsis: _str(m['synopsis'] ?? m['description']),
+    image: _str(m['image'] ?? m['poster']),
+    type: _str(m['type']).isEmpty ? 'series' : _str(m['type']),
+    linkList: <PordaxLinkGroup>[
+      for (final dynamic v in _pordaxRows(m['linkList']))
+        PordaxLinkGroup(
+          title: _str(_pordaxMap(v)['title']),
+          quality: _str(_pordaxMap(v)['quality']),
+          episodesLink: _str(_pordaxMap(v)['episodesLink']),
+          directLinks: <PordaxDirectLink>[
+            for (final dynamic d in _pordaxRows(_pordaxMap(v)['directLinks']))
+              if (_str(_pordaxMap(d)['link']).isNotEmpty)
+                PordaxDirectLink(
+                    _str(_pordaxMap(d)['title']), _str(_pordaxMap(d)['link'])),
+          ],
+        ),
+    ],
+  );
+}
+
+/// GET /pordax/episodes?provider=&url=
+Future<List<PordaxEpisode>> pordaxEpisodes(String provider, String url) async {
+  final dynamic j = await _pordaxGet('/pordax/episodes', <String, String>{
+    'provider': provider,
+    'url': url,
+  });
+  return <PordaxEpisode>[
+    for (final dynamic v in _pordaxRows(j))
+      if (_str(_pordaxMap(v)['link']).isNotEmpty)
+        PordaxEpisode(_str(_pordaxMap(v)['title']), _str(_pordaxMap(v)['link'])),
+  ];
+}
+
+/// GET /pordax/stream?provider=&link=&type=
+Future<List<PordaxStream>> pordaxStream(
+    String provider, String link, String type) async {
+  final dynamic j = await _pordaxGet('/pordax/stream', <String, String>{
+    'provider': provider,
+    'link': link,
+    'type': type,
+  });
+  return <PordaxStream>[
+    for (final dynamic v in _pordaxRows(j))
+      if (_str(_pordaxMap(v)['link']).isNotEmpty)
+        PordaxStream(
+          server: _str(_pordaxMap(v)['server']),
+          link: _str(_pordaxMap(v)['link']),
+          type: _str(_pordaxMap(v)['type']),
+          quality: _str(_pordaxMap(v)['quality']),
+          subs: <PordaxSub>[
+            for (final dynamic s in _pordaxRows(_pordaxMap(v)['subs']))
+              if (_str(_pordaxMap(s)['url']).isNotEmpty)
+                PordaxSub(
+                    _str(_pordaxMap(s)['label']), _str(_pordaxMap(s)['url'])),
+          ],
+        ),
+  ];
+}

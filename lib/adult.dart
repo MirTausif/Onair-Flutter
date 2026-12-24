@@ -23,15 +23,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import 'adult_fetch.dart';
-import 'show.dart' show ShowDetail;
-import 'show_fetch.dart'
-    show
-        ShowCatalogue,
-        ShowItem,
-        badPoster,
-        isLandingEmbedUrl,
-        showNorm,
-        tmdbViaWorker;
+import 'show_fetch.dart' show isLandingEmbedUrl, showNorm, tmdbViaWorker;
 import 'jav_hub_assets.dart';
 import 'i18n.dart' show tr;
 import 'bridge.dart';
@@ -11689,11 +11681,64 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   String _query = '';
   List<AdultSite> _verify = <AdultSite>[];
   final Set<String> _verifyOpened = <String>{};
+  // Pordax adult Anime (Hentai screen only, 18+ gate): '' = the
+  // existing Hanime/HentaiHaven browse; ecchi|harem|erotica|hentai
+  // = live Pordax anime rows for that category.
+  String _pordaxFilter = '';
+  List<PordaxPost> _pordaxItems = <PordaxPost>[];
+  bool _pordaxBusy = false;
+  bool _pordaxMoreEnd = false;
+  int _pordaxPage = 1;
 
   @override
   void initState() {
     super.initState();
     gateLoad(() => _load(''));
+  }
+
+  Future<void> _loadPordax(String filter) async {
+    if (!AdultGate.open) return;
+    setState(() {
+      _pordaxFilter = filter;
+      _pordaxBusy = true;
+      _pordaxPage = 1;
+      _pordaxMoreEnd = false;
+      _pordaxItems = <PordaxPost>[];
+    });
+    if (filter.isEmpty) {
+      setState(() => _pordaxBusy = false);
+      return;
+    }
+    final List<PordaxPost> r = await pordaxPosts(
+        section: 'anime', filter: filter, page: 1);
+    if (!mounted || !AdultGate.open || _pordaxFilter != filter) return;
+    setState(() {
+      _pordaxItems = r;
+      _pordaxBusy = false;
+      _pordaxMoreEnd = r.isEmpty;
+    });
+  }
+
+  Future<void> _morePordax() async {
+    if (_pordaxBusy || _pordaxMoreEnd || _pordaxFilter.isEmpty ||
+        !AdultGate.open) {
+      return;
+    }
+    final String filter = _pordaxFilter;
+    setState(() => _pordaxBusy = true);
+    final List<PordaxPost> r = await pordaxPosts(
+        section: 'anime', filter: filter, page: _pordaxPage + 1);
+    if (!mounted || _pordaxFilter != filter) return;
+    final Set<String> seen =
+        _pordaxItems.map((PordaxPost e) => '${e.provider}|${e.link}').toSet();
+    final List<PordaxPost> fresh =
+        r.where((PordaxPost e) => seen.add('${e.provider}|${e.link}')).toList();
+    setState(() {
+      _pordaxPage++;
+      _pordaxItems = <PordaxPost>[..._pordaxItems, ...fresh];
+      _pordaxBusy = false;
+      if (fresh.isEmpty) _pordaxMoreEnd = true;
+    });
   }
 
   Future<List<JavItem>> _fetchPage(String q, int page, int gen) async {
@@ -11826,16 +11871,43 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
               child: ListView(
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 10),
-                children: const <String>[
-                  'uncensored', 'censored', '3d', 'ahegao', 'big breasts',
-                  'creampie', 'harem', 'milf', 'schoolgirl', 'tentacle',
-                ].map((String t) {
-                  return Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: ActionChip(
-                        label: Text(t), onPressed: () => _load(t)),
-                  );
-                }).toList(),
+                children: <Widget>[
+                  // Pordax adult Anime categories (live-fetch,
+                  // Anime end / Hentai screen only, 18+ gate).
+                  for (final (String, String) c in const <(String, String)>[
+                    ('', 'All'),
+                    ('ecchi', 'Ecchi'),
+                    ('harem', 'Harem'),
+                    ('erotica', 'Erotica'),
+                    ('hentai', 'Hentai'),
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ActionChip(
+                        avatar: Icon(
+                            _pordaxFilter == c.$1
+                                ? Icons.check_circle
+                                : Icons.animation,
+                            size: 16),
+                        label: Text(c.$2),
+                        onPressed: () => _loadPordax(c.$1),
+                      ),
+                    ),
+                  for (final String t in const <String>[
+                    'uncensored', 'censored', '3d', 'ahegao',
+                    'big breasts', 'creampie', 'milf', 'schoolgirl',
+                    'tentacle',
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ActionChip(
+                          label: Text(t),
+                          onPressed: () {
+                            setState(() => _pordaxFilter = '');
+                            _load(t);
+                          }),
+                    ),
+                ],
               ),
             ),
           Padding(
@@ -11847,16 +11919,48 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                 prefixIcon: const Icon(Icons.search),
                 border: const OutlineInputBorder(),
               ),
-              onSubmitted: _load,
+              onSubmitted: (String q) async {
+                if (widget.title == 'Hentai' &&
+                    _pordaxFilter.isNotEmpty &&
+                    AdultGate.open) {
+                  setState(() => _pordaxBusy = true);
+                  final List<PordaxPost> r =
+                      await pordaxSearch(q, section: 'anime');
+                  if (!mounted) return;
+                  setState(() {
+                    _pordaxItems = r;
+                    _pordaxBusy = false;
+                    _pordaxMoreEnd = true;
+                  });
+                  return;
+                }
+                _load(q);
+              },
             ),
           ),
           _verifyChips(_verify, _verifyOpened, _box.text.trim(),
               () async {
             await _load(_box.text.trim());
           }),
-          if (_busy) const LinearProgressIndicator(),
+          if (_busy || _pordaxBusy) const LinearProgressIndicator(),
           Expanded(
-            child: _items.isEmpty && !_busy
+            child: widget.title == 'Hentai' && _pordaxFilter.isNotEmpty
+                ? (_pordaxItems.isEmpty && !_pordaxBusy
+                    ? Center(child: Text(tr('Nothing found')))
+                    : GridView.builder(
+                        padding: const EdgeInsets.all(10),
+                        gridDelegate:
+                            const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 2,
+                          crossAxisSpacing: 10,
+                          mainAxisSpacing: 12,
+                          childAspectRatio: 1.18,
+                        ),
+                        itemCount: _pordaxItems.length,
+                        itemBuilder: (BuildContext context, int i) =>
+                            PordaxCard(post: _pordaxItems[i]),
+                      ))
+                : _items.isEmpty && !_busy
                 ? Center(
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -11883,6 +11987,336 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                   )
                 : _grid(context, _items),
           ),
+          if (widget.title == 'Hentai' && _pordaxFilter.isNotEmpty)
+            if (_pordaxItems.isNotEmpty && !_pordaxMoreEnd)
+              TextButton(
+                  onPressed: _pordaxBusy ? null : _morePordax,
+                  child: Text(_pordaxBusy ? 'Loading…' : 'Load more'))
+            else
+              const SizedBox.shrink()
+          else if (_items.isNotEmpty && !_moreEnd && !_busy)
+            TextButton(
+                onPressed: _moreBusy ? null : _more,
+                child: Text(_moreBusy ? 'Loading…' : 'Load more')),
+        ],
+      ),
+    );
+  }
+}
+
+/// Indian Platforms: ONLY the 55 Pordax Indian OTT platforms
+/// (Ruposh 2026-12-24; old 113 OTT_AG list deleted). Exact logo
+/// fills the square box edge-to-edge; letter placeholder only when
+/// Pordax has no logo (Funtyy/Xtreme/Nuefliks/MojFlix), never a
+/// poster as logo. Tap = live Pordax titles for that platform.
+class IndianPlatformsScreen extends StatefulWidget {
+  const IndianPlatformsScreen({super.key});
+  @override
+  State<IndianPlatformsScreen> createState() => _IndianPlatformsState();
+}
+
+class _IndianPlatformsState extends State<IndianPlatformsScreen>
+    with _GateLoad {
+  Map<String, String> _logoOverride = const <String, String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    gateLoad(() async {
+      if (!AdultGate.open) return;
+      final Map<String, String> logos = await pordaxPlatformLogos();
+      if (mounted && AdultGate.open && logos.isNotEmpty) {
+        setState(() => _logoOverride = logos);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _gateGuard(() => _buildOpen(context));
+
+  Widget _buildOpen(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+          title: Text(
+              'Indian Platforms (${pordaxIndianPlatforms.length})')),
+      body: GridView.builder(
+        padding: const EdgeInsets.all(10),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: gridCols(context, target: 115),
+          crossAxisSpacing: 10,
+          mainAxisSpacing: 10,
+          childAspectRatio: 0.85,
+        ),
+        itemCount: pordaxIndianPlatforms.length,
+        itemBuilder: (BuildContext context, int i) {
+          final PordaxPlatform p = pordaxIndianPlatforms[i];
+          final String logo = _logoOverride[p.slug] ?? p.logo;
+          return InkWell(
+            onTap: () {
+              if (!AdultGate.open) return;
+              pushOnce(
+                  context,
+                  MaterialPageRoute<void>(
+                      builder: (_) => PordaxTitlesScreen(
+                            title: p.name,
+                            section: 'webseries',
+                            platform: p.slug,
+                          )));
+            },
+            child: Column(
+              children: <Widget>[
+                // Square logo box, exact logo fills it (cover,
+                // zero padding, rounded clip) like Show Platforms.
+                Expanded(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(18),
+                    child: logo.isEmpty
+                        ? _posterPlaceholder(context, p.name)
+                        : CachedImage(logo,
+                            fit: BoxFit.cover,
+                            width: double.infinity,
+                            height: double.infinity,
+                            cacheWidth: 240,
+                            errorBuilder: (BuildContext c, Object e,
+                                    StackTrace? s) =>
+                                _posterPlaceholder(c, p.name)),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(p.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 11, fontWeight: FontWeight.w700)),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// One Pordax post card (16:9 poster, title, pill/language).
+/// Shared by Indian Platforms titles, Vivamax/TBONX, Hentai anime
+/// rows and Show 'Adult Web Series' search.
+class PordaxCard extends StatelessWidget {
+  const PordaxCard({super.key, required this.post});
+  final PordaxPost post;
+
+  @override
+  Widget build(BuildContext context) {
+    final String sub = <String>[
+      if (post.pill.isNotEmpty) post.pill,
+      if (post.language.isNotEmpty) post.language,
+      if (post.platform.isNotEmpty) post.platform,
+    ].join(' · ');
+    return InkWell(
+      onTap: () {
+        if (!AdultGate.open) return;
+        pushOnce(
+            context,
+            MaterialPageRoute<void>(
+                builder: (_) => PordaxDetailScreen(post: post)));
+      },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          AspectRatio(
+            aspectRatio: 16 / 9,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: post.image.isEmpty
+                  ? _posterPlaceholder(context, post.title)
+                  : CachedImage(post.image,
+                      fit: BoxFit.cover,
+                      width: double.infinity,
+                      cacheWidth: 480,
+                      errorBuilder: (BuildContext c, Object e,
+                              StackTrace? s) =>
+                          _posterPlaceholder(c, post.title)),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(post.title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  fontSize: 12, fontWeight: FontWeight.w600)),
+          if (sub.isNotEmpty)
+            Text(sub,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 10, color: Colors.grey)),
+        ],
+      ),
+    );
+  }
+}
+
+/// Live Pordax titles for one section/platform (Indian platform,
+/// Vivamax, TBONX, anime category). Search stays inside the same
+/// section; Load more pages the Worker posts route.
+class PordaxTitlesScreen extends StatefulWidget {
+  const PordaxTitlesScreen({
+    super.key,
+    required this.title,
+    required this.section,
+    this.platform = '',
+    this.filter = '',
+  });
+  final String title;
+  final String section; // webseries | vivamax | tbonx | anime
+  final String platform; // Indian platform slug, '' otherwise
+  final String filter; // anime: ecchi | harem | erotica | hentai
+  @override
+  State<PordaxTitlesScreen> createState() => _PordaxTitlesState();
+}
+
+class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
+  final TextEditingController _box = TextEditingController();
+  List<PordaxPost> _items = <PordaxPost>[];
+  bool _busy = true;
+  bool _moreBusy = false;
+  bool _moreEnd = false;
+  bool _searched = false;
+  int _page = 1;
+  int _gen = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    gateLoad(() => _load());
+  }
+
+  Future<void> _load() async {
+    if (!AdultGate.open) return;
+    final int gen = ++_gen;
+    setState(() {
+      _busy = true;
+      _searched = false;
+      _page = 1;
+      _moreEnd = false;
+    });
+    final List<PordaxPost> r = await pordaxPosts(
+        section: widget.section,
+        platform: widget.platform,
+        filter: widget.filter,
+        page: 1);
+    if (!mounted || gen != _gen) return;
+    setState(() {
+      _items = r;
+      _busy = false;
+      _moreEnd = r.isEmpty;
+    });
+  }
+
+  Future<void> _search(String q) async {
+    if (!AdultGate.open) return;
+    if (q.trim().isEmpty) {
+      await _load();
+      return;
+    }
+    final int gen = ++_gen;
+    setState(() {
+      _busy = true;
+      _searched = true;
+    });
+    final List<PordaxPost> r =
+        await pordaxSearch(q, section: widget.section);
+    if (!mounted || gen != _gen) return;
+    setState(() {
+      _items = r;
+      _busy = false;
+      _moreEnd = true;
+    });
+  }
+
+  Future<void> _more() async {
+    if (_moreBusy || _moreEnd || _searched || !AdultGate.open) return;
+    final int gen = _gen;
+    setState(() => _moreBusy = true);
+    final List<PordaxPost> r = await pordaxPosts(
+        section: widget.section,
+        platform: widget.platform,
+        filter: widget.filter,
+        page: _page + 1);
+    if (!mounted || gen != _gen) return;
+    final Set<String> seen =
+        _items.map((PordaxPost p) => '${p.provider}|${p.link}').toSet();
+    final List<PordaxPost> fresh = r
+        .where((PordaxPost p) => seen.add('${p.provider}|${p.link}'))
+        .toList();
+    setState(() {
+      _page++;
+      _items = <PordaxPost>[..._items, ...fresh];
+      _moreBusy = false;
+      if (fresh.isEmpty) _moreEnd = true;
+    });
+  }
+
+  @override
+  void dispose() {
+    _box.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _gateGuard(() => _buildOpen(context));
+
+  Widget _buildOpen(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+          title: Text(widget.title,
+              maxLines: 1, overflow: TextOverflow.ellipsis)),
+      body: Column(
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+            child: TextField(
+              controller: _box,
+              decoration: InputDecoration(
+                hintText: 'Search ${widget.title}…',
+                prefixIcon: const Icon(Icons.search),
+                border: const OutlineInputBorder(),
+              ),
+              onSubmitted: _search,
+            ),
+          ),
+          if (_busy) const LinearProgressIndicator(),
+          Expanded(
+            child: _items.isEmpty && !_busy
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(tr('Nothing found'),
+                              textAlign: TextAlign.center),
+                          TextButton(
+                              onPressed: _load,
+                              child: Text(tr('Retry'))),
+                        ],
+                      ),
+                    ),
+                  )
+                : GridView.builder(
+                    padding: const EdgeInsets.all(10),
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 2,
+                      crossAxisSpacing: 10,
+                      mainAxisSpacing: 12,
+                      childAspectRatio: 1.18,
+                    ),
+                    itemCount: _items.length,
+                    itemBuilder: (BuildContext context, int i) =>
+                        PordaxCard(post: _items[i]),
+                  ),
+          ),
           if (_items.isNotEmpty && !_moreEnd && !_busy)
             TextButton(
                 onPressed: _moreBusy ? null : _more,
@@ -11893,165 +12327,21 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   }
 }
 
-/// Old OTT_AG adult Indian platforms (113, exact build-91 order).
-const List<String> _ottAgNames = <String>[
-  "Uncut", "NueFliks", "Neonx.Vip", "Moodx.tv",
-  "VivaMax.net", "BindasTime", "IndianXWorld", "Niksindian.com",
-  "Navarasa.App", "Atrangii.in", "GoddesMahi", "IBAMOVIES.COM",
-  "HotX.Vip", "XPrime", "Feneo", "Moovi.app",
-  "HabbitMovies", "OnlyFans", "Gupchup", "MeetX.Live",
-  "FlizMovies", "11UpMovies", "primeplay.co.in", "SexFantasy",
-  "Boomex.App", "Hotshots", "Nalla", "Fugi.App",
-  "HotHits", "TriFlicks", "Sigmaseries.com", "TBONX",
-  "Hunters.App", "Yessma.App", "DigiMoviePlex", "Showx.App",
-  "Hulchul.App", "Xtreme", "CliffMovies", "Faphouse",
-  "UncutAdda.App", "Bull.App", "LeoApp", "LookEntertainment.app",
-  "ShowHit.App", "WoowChannel", "Halkut.com", "HuntCinema",
-  "Besharams.App", "woworiginals.com", "Rassi.tv", "nmxseries.com",
-  "HotFM.app", "Kangan.App", "msspicy.com", "AahaFlix.com",
-  "HitPrime.App", "Jalva.App", "FENISERIES.COM", "Fukrey.App",
-  "DreamsFilms", "Kahaniplay.app", "GoldFlix App", "Cineprime",
-  "Rioplus.App", "Makhan.App", "Dzyreplay", "Kaama.App",
-  "8Flix", "CineOn", "BIGShots", "9RedMovies.App",
-  "HotMX.app", "Desiflix.App", "MPrime.app", "Bumbam.App",
-  "Crabflix.App", "ChikooFlix.App", "BigMovieZoo", "TeFlix.in",
-  "Nazar.Co.In", "Akku OTT", "MauziFilms", "Rangeen.app",
-  "Battameez.App", "bablutv.com", "Dunki.Net", "PulsePrime.App",
-  "Uncut Short Films", "CRF Studioz", "desiprime.vip", "Hottynaughty.app",
-  "Tygon.App", "HotSite.App", "Chuskitv.com", "fridayseries.in",
-  "Khufiya.com", "LustFlix.App", "HotMirchi", "Chillx.in",
-  "cukkuboo.com", "SundayHoliday.app", "LootLo.App", "BiJli.App",
-  "Chillapp.in", "Kaddu.App", "MangoTV.App", "HottyNotty",
-  "Rangmanch", "HotVolt.App", "Besharams", "Exoticindiax",
-  "tikutv.com",
-];
-
-/// Indian platforms: OTT_AG 113 + indian-logos.js names (exact
-/// logos where known, letter placeholder otherwise — never a
-/// poster as logo). Tap = that platform's catalogue titles
-/// (ShowCatalogue.platformItems adult lane), not western search.
-class IndianPlatformsScreen extends StatefulWidget {
-  const IndianPlatformsScreen({super.key});
+/// Pordax title detail: meta (synopsis/poster/linkList), episode
+/// list when the meta carries episodesLink, Play in the existing
+/// mini player. Stream servers resolve through the Worker; a
+/// failed server auto-nexts inside the mini player queue.
+class PordaxDetailScreen extends StatefulWidget {
+  const PordaxDetailScreen({super.key, required this.post});
+  final PordaxPost post;
   @override
-  State<IndianPlatformsScreen> createState() => _IndianPlatformsState();
+  State<PordaxDetailScreen> createState() => _PordaxDetailState();
 }
 
-class _IndianPlatformsState extends State<IndianPlatformsScreen>
-    with _GateLoad {
-  List<String>? _namesCache;
-  Object? _namesSrc;
-  @override
-  void initState() {
-    super.initState();
-    // Was stateless with no load trigger: opened before the catalogue
-    // finished, "Logos loading…" stayed forever.
-    gateLoad(() {
-      JavCatalogue.instance.load().then((_) {
-        if (mounted) setState(() {});
-      });
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) =>
-      _gateGuard(() => _buildOpen(context));
-
-  Widget _buildOpen(BuildContext context) {
-    final Map<String, String> logos = JavCatalogue.instance.indianLogos;
-    if (_namesCache == null || !identical(_namesSrc, logos)) {
-      _namesSrc = logos;
-      final Set<String> seen = <String>{};
-      _namesCache = <String>[
-        for (final String n in _ottAgNames)
-          if (seen.add(n.toLowerCase())) n,
-        for (final String n in logos.keys)
-          if (seen.add(n.toLowerCase())) n,
-      ];
-    }
-    final List<String> names = _namesCache!;
-    return Scaffold(
-      appBar: AppBar(title: Text('Indian Platforms (${names.length})')),
-      body: GridView.builder(
-              padding: const EdgeInsets.all(10),
-              gridDelegate:
-                  SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: gridCols(context, target: 115),
-                crossAxisSpacing: 10,
-                mainAxisSpacing: 10,
-                childAspectRatio: 1.1,
-              ),
-              itemCount: names.length,
-              itemBuilder: (BuildContext context, int i) {
-                final String name = names[i];
-                final String data = logos[name] ??
-                    logos.entries
-                        .where((MapEntry<String, String> e) =>
-                            e.key.toLowerCase() == name.toLowerCase())
-                        .map((MapEntry<String, String> e) => e.value)
-                        .firstOrNull ??
-                    '';
-                final Uint8List? bytes =
-                    data.isEmpty ? null : _logoBytes(data);
-                // Square logo box, contain + centre, name below
-                // (same platform-tile rule as Show Platforms).
-                final Widget logo = SizedBox(
-                    width: 64,
-                    height: 64,
-                    child: bytes == null
-                        ? CircleAvatar(
-                            child: Text(name.isEmpty ? '?' : name[0]))
-                        : Image.memory(bytes,
-                            cacheWidth: 192,
-                            width: double.infinity,
-                            height: double.infinity,
-                            fit: BoxFit.contain,
-                            alignment: Alignment.center,
-                            errorBuilder: (BuildContext c, Object e,
-                                    StackTrace? s) =>
-                                CircleAvatar(
-                                    child: Text(
-                                        name.isEmpty ? '?' : name[0]))));
-                return InkWell(
-                  onTap: () => pushOnce(
-                      context,
-                      MaterialPageRoute<void>(
-                          builder: (_) =>
-                              _IndianPlatformTitlesScreen(name: name))),
-                  child: Card(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: <Widget>[
-                        logo,
-                        const SizedBox(height: 6),
-                        Text(name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style:
-                                const TextStyle(fontWeight: FontWeight.w700)),
-                      ],
-                    ),
-                  ),
-                );
-              },
-            ),
-    );
-  }
-}
-
-/// Catalogue titles tagged with one Indian platform (adult lane,
-/// 18+ gate checked by caller + _gateGuard here). Card tap opens
-/// the normal Show detail (catalogue sources, own poster).
-class _IndianPlatformTitlesScreen extends StatefulWidget {
-  const _IndianPlatformTitlesScreen({required this.name});
-  final String name;
-  @override
-  State<_IndianPlatformTitlesScreen> createState() =>
-      _IndianPlatformTitlesState();
-}
-
-class _IndianPlatformTitlesState extends State<_IndianPlatformTitlesScreen>
-    with _GateLoad {
-  List<ShowItem> _items = <ShowItem>[];
+class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
+  PordaxMeta? _meta;
+  List<PordaxEpisode> _episodes = <PordaxEpisode>[];
+  String _episodesUrl = '';
   bool _busy = true;
 
   @override
@@ -12062,17 +12352,121 @@ class _IndianPlatformTitlesState extends State<_IndianPlatformTitlesScreen>
 
   Future<void> _load() async {
     if (!AdultGate.open) return;
-    try {
-      final ShowCatalogue cat = await ShowCatalogue.load();
-      if (!mounted || !AdultGate.open) return;
-      setState(() {
-        _items = cat.platformItems(widget.name, adult: true);
-        _busy = false;
-      });
-    } catch (e) {
-      debugPrint('indian platform titles failed: $e');
-      if (mounted) setState(() => _busy = false);
+    final PordaxMeta? meta =
+        await pordaxMeta(widget.post.provider, widget.post.link);
+    if (!mounted || !AdultGate.open) return;
+    List<PordaxEpisode> eps = <PordaxEpisode>[];
+    String epsUrl = '';
+    if (meta != null) {
+      for (final PordaxLinkGroup g in meta.linkList) {
+        if (g.episodesLink.isNotEmpty) {
+          epsUrl = g.episodesLink;
+          break;
+        }
+      }
+      if (epsUrl.isNotEmpty) {
+        eps = await pordaxEpisodes(widget.post.provider, epsUrl);
+      }
     }
+    if (!mounted || !AdultGate.open) return;
+    setState(() {
+      _meta = meta;
+      _episodes = eps;
+      _episodesUrl = epsUrl;
+      _busy = false;
+    });
+  }
+
+  String get _type => _meta?.type ?? 'series';
+
+  /// Stream variants for one playable link (directLink/episode/post
+  /// link): Worker stream servers best-first; a direct media link
+  /// itself only when the Worker returned no server for it.
+  Future<List<MiniVariant>> _variantsFor(String link) async {
+    if (!AdultGate.open) return const <MiniVariant>[];
+    List<PordaxStream> streams =
+        await pordaxStream(widget.post.provider, link, _type);
+    if (streams.isEmpty && _meta == null) {
+      // Meta failed, type unknown: try the other type once.
+      streams = await pordaxStream(widget.post.provider, link,
+          _type == 'movie' ? 'series' : 'movie');
+    }
+    final Set<String> seen = <String>{};
+    final List<MiniVariant> out = <MiniVariant>[
+      for (final PordaxStream s in streams)
+        if (seen.add(s.link))
+          MiniVariant(
+            url: s.link,
+            label: <String>[
+              if (s.server.isNotEmpty) s.server,
+              if (s.quality.isNotEmpty) s.quality,
+              if (s.subs.isNotEmpty)
+                '${s.subs.length} subs',
+            ].join(' · '),
+            siteName: widget.post.platform.isNotEmpty
+                ? widget.post.platform
+                : widget.post.provider,
+            quality:
+                int.tryParse(s.quality.replaceAll(RegExp(r'[^0-9]'), '')) ??
+                    0,
+            status: 2,
+          ),
+    ];
+    if (out.isEmpty &&
+        (link.contains('.mp4') || link.contains('.m3u8'))) {
+      out.add(MiniVariant(
+        url: link,
+        label: 'Direct',
+        siteName: widget.post.platform.isNotEmpty
+            ? widget.post.platform
+            : widget.post.provider,
+        status: 1,
+      ));
+    }
+    return out;
+  }
+
+  void _play(String link, {int episode = 1}) {
+    if (!AdultGate.open) return;
+    final PordaxPost post = widget.post;
+    pushOnce(
+        context,
+        MaterialPageRoute<void>(
+            builder: (_) => MiniWatchScreen(
+                  title: _meta?.title.isNotEmpty == true
+                      ? _meta!.title
+                      : post.title,
+                  poster: _meta?.image.isNotEmpty == true
+                      ? _meta!.image
+                      : post.image,
+                  about: _meta?.synopsis ?? '',
+                  meta: <String>[
+                    tr('ADULT 18+'),
+                    if (post.platform.isNotEmpty) post.platform,
+                    if (post.language.isNotEmpty) post.language,
+                    if (post.pill.isNotEmpty) post.pill,
+                  ].join(' · '),
+                  emptyNote: tr('Stream not found — try Refresh / Verify'),
+                  loadVariants: () => _variantsFor(link),
+                  seasons: _episodes.isEmpty ? const <int>[] : const <int>[1],
+                  season: _episodes.isEmpty ? 0 : 1,
+                  episode: episode,
+                  episodeTotal: _episodes.length,
+                  loadEpisode: _episodes.isEmpty
+                      ? null
+                      : (int season, int ep) async {
+                          final int i = ep - 1;
+                          if (i < 0 || i >= _episodes.length) {
+                            return const MiniEpisodeData(
+                                variants: <MiniVariant>[]);
+                          }
+                          return MiniEpisodeData(
+                            variants:
+                                await _variantsFor(_episodes[i].link),
+                            episodeTotal: _episodes.length,
+                          );
+                        },
+                )));
   }
 
   @override
@@ -12080,74 +12474,100 @@ class _IndianPlatformTitlesState extends State<_IndianPlatformTitlesScreen>
       _gateGuard(() => _buildOpen(context));
 
   Widget _buildOpen(BuildContext context) {
+    final PordaxPost post = widget.post;
+    final String poster =
+        _meta?.image.isNotEmpty == true ? _meta!.image : post.image;
+    final List<PordaxDirectLink> direct = <PordaxDirectLink>[
+      if (_meta != null)
+        for (final PordaxLinkGroup g in _meta!.linkList) ...g.directLinks,
+    ];
     return Scaffold(
       appBar: AppBar(
-          title: Text(widget.name,
+          title: Text(post.title,
               maxLines: 1, overflow: TextOverflow.ellipsis)),
-      body: _busy
-          ? const Center(child: CircularProgressIndicator())
-          : _items.isEmpty
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Text(
-                        'No catalogue titles tagged ${widget.name} yet',
-                        textAlign: TextAlign.center),
-                  ),
-                )
-              : GridView.builder(
-                  padding: const EdgeInsets.all(10),
-                  gridDelegate:
-                      SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: gridCols(context, target: 115),
-                    crossAxisSpacing: 10,
-                    mainAxisSpacing: 10,
-                    childAspectRatio: 0.62,
-                  ),
-                  itemCount: _items.length,
-                  itemBuilder: (BuildContext context, int i) {
-                    final ShowItem it = _items[i];
-                    return InkWell(
-                      onTap: () => pushOnce(
-                          context,
-                          MaterialPageRoute<void>(
-                              builder: (_) =>
-                                  ShowDetail(it, ownPoster: true))),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Expanded(
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(12),
-                              child: badPoster(it.poster)
-                                  ? _posterPlaceholder(
-                                      context, widget.name)
-                                  : CachedImage(it.poster,
-                                      fit: BoxFit.cover,
-                                      width: double.infinity,
-                                      cacheWidth: 360,
-                                      errorBuilder: (BuildContext c,
-                                              Object e,
-                                              StackTrace? st) =>
-                                          _posterPlaceholder(
-                                              c, widget.name)),
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(it.title,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 11)),
-                          if (it.year.isNotEmpty)
-                            Text(it.year,
-                                style: const TextStyle(
-                                    fontSize: 10,
-                                    color: Colors.grey)),
-                        ],
-                      ),
-                    );
-                  },
+      body: ListView(
+        padding: const EdgeInsets.all(12),
+        children: <Widget>[
+          AspectRatio(
+            aspectRatio: 16 / 9,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: poster.isEmpty
+                  ? _posterPlaceholder(context, post.title)
+                  : CachedImage(poster,
+                      fit: BoxFit.cover,
+                      width: double.infinity,
+                      cacheWidth: 720,
+                      errorBuilder: (BuildContext c, Object e,
+                              StackTrace? s) =>
+                          _posterPlaceholder(c, post.title)),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+              _meta?.title.isNotEmpty == true ? _meta!.title : post.title,
+              style: const TextStyle(
+                  fontSize: 17, fontWeight: FontWeight.w800)),
+          if (_busy) ...<Widget>[
+            const SizedBox(height: 10),
+            const LinearProgressIndicator(),
+          ],
+          if ((_meta?.synopsis ?? '').isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(_meta!.synopsis),
+          ],
+          const SizedBox(height: 14),
+          if (_episodes.isNotEmpty) ...<Widget>[
+            FilledButton.icon(
+              onPressed: () => _play(_episodes.first.link),
+              icon: const Icon(Icons.play_arrow),
+              label: Text(tr('Play Now')),
+            ),
+            const SizedBox(height: 12),
+            Text(tr('Episodes'),
+                style: const TextStyle(
+                    fontSize: 15, fontWeight: FontWeight.w700)),
+            for (int i = 0; i < _episodes.length; i++)
+              ListTile(
+                dense: true,
+                leading: const Icon(Icons.play_circle_outline),
+                title: Text(_episodes[i].title.isEmpty
+                    ? 'Episode ${i + 1}'
+                    : _episodes[i].title),
+                onTap: () => _play(_episodes[i].link, episode: i + 1),
+              ),
+          ] else if (direct.isNotEmpty) ...<Widget>[
+            FilledButton.icon(
+              onPressed: () => _play(direct.first.link),
+              icon: const Icon(Icons.play_arrow),
+              label: Text(tr('Play Now')),
+            ),
+            if (direct.length > 1)
+              for (final PordaxDirectLink d in direct)
+                ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.play_circle_outline),
+                  title: Text(d.title.isEmpty ? 'Server' : d.title),
+                  onTap: () => _play(d.link),
                 ),
+          ] else if (!_busy) ...<Widget>[
+            // Meta carried no playable group (or failed): one honest
+            // Play attempt straight from the post link; the mini
+            // player shows its empty note if no stream resolves.
+            FilledButton.icon(
+              onPressed: () => _play(post.link),
+              icon: const Icon(Icons.play_arrow),
+              label: Text(tr('Play Now')),
+            ),
+            if (_episodesUrl.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(tr('Nothing found'),
+                    style: const TextStyle(color: Colors.grey)),
+              ),
+          ],
+        ],
+      ),
     );
   }
 }
