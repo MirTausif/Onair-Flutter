@@ -4823,7 +4823,7 @@ List<StreamOption> extractOptions(String html, ShowSource s,
       'Multi Audio',
     ];
     for (final m in RegExp(
-            r'<a[^>]+href=["\'](https?://(?:[a-z0-9-]+\.)*movibdlink\.[a-z]+/file/[A-Za-z0-9_-]+)["\'][^>]*>(.*?)</a>',
+            r'''<a[^>]+href=["'](https?://(?:[a-z0-9-]+\.)*movibdlink\.[a-z]+/file/[A-Za-z0-9_-]+)["'][^>]*>(.*?)</a>''',
             caseSensitive: false, dotAll: true)
         .allMatches(text)) {
       final label = m
