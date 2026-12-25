@@ -73,7 +73,11 @@ class MiniEpisodeData {
 /// default) = no Verify section is ever built.
 class MiniVerifySite {
   const MiniVerifySite(
-      {required this.name, required this.onVerify, this.id = ''});
+      {required this.name,
+      required this.onVerify,
+      this.id = '',
+      this.verifyRev,
+      this.isVerified});
   final String name;
 
   /// Stable site id for removing this row once verified.
@@ -82,6 +86,14 @@ class MiniVerifySite {
   /// Existing Verify flow: first tap opens the blocked site,
   /// a later tap rechecks it. True = verified, row disappears.
   final Future<bool> Function() onVerify;
+
+  /// Live Verify-state revision + proven-ok probe: the auto-
+  /// recheck on return from the Verify browser clears the site
+  /// behind this page, but the row only listened to its own
+  /// tap result (first tap returns before the user solves the
+  /// check), so the button stayed after a successful Verify.
+  final Listenable? verifyRev;
+  final bool Function()? isVerified;
 }
 
 /// One source row for the old Play Now report (ppRepTxt
@@ -99,6 +111,7 @@ class MiniReportSource {
     this.failed = false,
     this.best = false,
     this.state = '',
+    this.uncensored = false,
   });
   final String name; // website name (old e.name)
   final String title; // server/title text (old e.t, cut to 60)
@@ -112,6 +125,10 @@ class MiniReportSource {
   // 'failed' tried, no stream. Read fresh on every rebuild
   // while Finding, so the lower half shows each website move.
   final String state;
+  // Proven-uncensored row (marker/flag proof from the detail
+  // screen): lite-green U badge before the server name, same
+  // as Where/Source. Never set for western/censored rows.
+  final bool uncensored;
 }
 
 /// Old watch page: small player on top; below it ONLY the old
@@ -339,6 +356,21 @@ class _MiniWatchState extends State<MiniWatchScreen>
     if (widget.loadVariants != null) _load();
     _beginTrace(_current);
     _armHide();
+    for (final MiniVerifySite s in widget.verifySites) {
+      s.verifyRev?.addListener(_onVerifyRev);
+    }
+    _onVerifyRev();
+  }
+
+  void _onVerifyRev() {
+    bool changed = false;
+    for (final MiniVerifySite s in widget.verifySites) {
+      if ((s.isVerified?.call() ?? false) &&
+          _verifyGone.add(s.id.isNotEmpty ? s.id : s.name)) {
+        changed = true;
+      }
+    }
+    if (changed && mounted) setState(() {});
   }
 
   void _onRouteAnim() {
@@ -367,6 +399,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
 
   @override
   void dispose() {
+    for (final MiniVerifySite s in widget.verifySites) {
+      s.verifyRev?.removeListener(_onVerifyRev);
+    }
     _routeAnim?.removeListener(_onRouteAnim);
     _reportOpen = false;
     miniPlaybackActive = false;
@@ -1749,12 +1784,50 @@ class _MiniWatchState extends State<MiniWatchScreen>
     if (mounted) setState(() => _found = list ?? const <String>[]);
   }
 
+  /// Lite-green U badge (same colour/size as adult.dart UBadge):
+  /// proven uncensored only, before the server name.
+  Widget _uBadge() => Container(
+        margin: const EdgeInsets.only(right: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+        decoration: BoxDecoration(
+            color: const Color(0xFF9BE15D),
+            borderRadius: BorderRadius.circular(4)),
+        child: Semantics(
+          label: 'Uncensored',
+          child: const ExcludeSemantics(
+            child: Text('U',
+                style: TextStyle(
+                    fontSize: 9,
+                    fontWeight: FontWeight.w900,
+                    color: Color(0xFF10240A))),
+          ),
+        ),
+      );
+
+  /// Display name for a server row: a real server name stays;
+  /// an unnamed/generic row ('', 'SERVER') becomes Server 1,
+  /// Server 2... in list order (Ruposh 2026-12-25), never a
+  /// row of identical 'SERVER' labels.
+  String _serverName(String label, int unnamedIndex) {
+    final String t = _decodeHtml(label).trim();
+    if (t.isEmpty || t.toUpperCase() == 'SERVER') {
+      return '${tr('Server')} $unnamedIndex';
+    }
+    return t;
+  }
+
+  bool _unnamedServer(String label) {
+    final String t = _decodeHtml(label).trim();
+    return t.isEmpty || t.toUpperCase() == 'SERVER';
+  }
+
   Widget _mRow(String label,
       {IconData? icon,
       String value = '',
       bool selected = false,
       bool chevron = false,
       Widget? mark,
+      bool uBadge = false,
       VoidCallback? onTap}) {
     final color = selected ? _green : Colors.white;
     return InkWell(
@@ -1768,6 +1841,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
               Icon(icon, size: 15, color: Colors.white),
               const SizedBox(width: 9),
             ],
+            if (uBadge) _uBadge(),
             Expanded(
                 child: Text(label,
                     maxLines: 1,
@@ -1986,8 +2060,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
         ];
         if (visible.isEmpty && _current != null) visible = <int>[_index];
         String? site;
+        int unnamed = 0;
         for (final int i in visible) {
           final v = _variants[i];
+          if (_unnamedServer(v.label)) unnamed++;
           if (v.siteName != site) {
             site = v.siteName;
             rows.add(Padding(
@@ -2009,10 +2085,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
                   1 => const Color(0xFFF5C518),
                   _ => null,
                 };
-          rows.add(_mRow(
-              _decodeHtml(v.label.trim().isEmpty ? v.siteName : v.label),
+          rows.add(_mRow(_serverName(v.label, unnamed),
+              uBadge: v.uncensored,
               value: [
-                if (v.uncensored) 'U',
                 if (v.quality > 0 && v.quality <= 1080) '${v.quality}P',
                 if (i == visible.first) tr('Best match'),
               ].join(' · '),
@@ -2624,6 +2699,22 @@ class _MiniWatchState extends State<MiniWatchScreen>
       for (final MiniReportSource e in extra)
         if (!queued.contains(e.streamUrl) && !queued.contains(e.url)) e,
     ];
+    // Unnamed servers numbered Server 1, Server 2... across
+    // both lists below, in shown order.
+    int unnamed = 0;
+    String nameFor(String label) {
+      if (_unnamedServer(label)) unnamed++;
+      return _serverName(label, unnamed);
+    }
+
+    Widget titleRow(String label, bool unc) => Row(children: [
+          if (unc) _uBadge(),
+          Expanded(
+              child: Text(nameFor(label),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13))),
+        ]);
     Widget dot(Color color) => Padding(
         padding: const EdgeInsets.only(right: 8),
         child: Icon(Icons.circle, size: 8, color: color));
@@ -2662,13 +2753,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                     0 => const Color(0xFFE5484D),
                     _ => const Color(0xFFF5C518),
                   }),
-            title: Text(
-                _decodeHtml(_variants[i].label.trim().isEmpty
-                    ? _variants[i].siteName
-                    : _variants[i].label),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 13)),
+            title: titleRow(_variants[i].label, _variants[i].uncensored),
             subtitle: Text(
                 '${_variants[i].siteName}'
                 '${_variants[i].quality > 0 && _variants[i].quality <= 1080 ? ' · ${_variants[i].quality}P' : ''}'
@@ -2703,10 +2788,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                   ? const Color(0xFFE5484D)
                   : const Color(0xFF8A8F98),
             }),
-            title: Text(e.title.isEmpty ? e.name : e.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 13)),
+            title: titleRow(e.title, e.uncensored),
             subtitle: Text(
                 '${e.name} · ${switch (e.state) {
                   'checking' => tr('checking…'),

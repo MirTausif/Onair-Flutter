@@ -1608,6 +1608,78 @@ try{var s=document.createElement('style');s.textContent='*,*::before,*::after{-w
 })();
 """
 
+// Click-under / popunder overlay guard (Block ads): a transparent or empty cross-site anchor
+// stretched over most of the screen is never the link the person meant to tap (the button or
+// player under it is). Kill that one click and remove the overlay, so the next tap reaches the
+// real page. Visible links (text/image, normal size) are never touched, same-site never touched.
+private val AD_GUARD_JS = """
+(function(){
+if(window.__onairAdGuard)return;window.__onairAdGuard=1;
+function on(){try{return !!(window.OnairStep&&OnairStep.ads())}catch(e){return false}}
+function site(h){var p=String(h||'').toLowerCase().split('.');if(p.length<=2)return p.join('.');var t=p[p.length-2];return (p[p.length-1].length==2&&/^(co|com|org|net|gov|ac)$/.test(t))?p.slice(-3).join('.'):p.slice(-2).join('.')}
+function bgImg(el){
+ try{
+  var cs=getComputedStyle(el);
+  if(cs.backgroundImage&&cs.backgroundImage!='none')return true;
+  var kids=el.querySelectorAll('*');
+  for(var i=0;i<kids.length&&i<40;i++){var k=getComputedStyle(kids[i]);if(k.backgroundImage&&k.backgroundImage!='none')return true}
+ }catch(e){}
+ return false;
+}
+function overlay(a){
+ try{
+  var r=a.getBoundingClientRect(),vw=window.innerWidth||0,vh=window.innerHeight||0;
+  if(!vw||!vh||r.width<vw*0.6||r.height<vh*0.35)return false;
+  var cs=getComputedStyle(a),op=parseFloat(cs.opacity||'1');
+  var txt=((a.innerText||a.textContent||'')+' '+(a.getAttribute('aria-label')||'')+' '+(a.getAttribute('title')||'')).trim();
+  var media=a.querySelector('img,video,canvas,svg,picture');
+  var bg=cs.backgroundColor||'';
+  var clearBg=(bg=='transparent'||/rgba\([^)]*,\s*0(?:\.0+)?\)/.test(bg));
+  var invisible=op<0.08||cs.visibility=='hidden'||(clearBg&&!bgImg(a)&&!media&&txt.length<3);
+  return invisible;
+ }catch(e){return false}
+}
+function visible(el){
+ try{
+  var r=el.getBoundingClientRect(),cs=getComputedStyle(el);
+  return r.width>4&&r.height>4&&parseFloat(cs.opacity||'1')>=0.08&&cs.visibility!='hidden'&&cs.display!='none';
+ }catch(e){return false}
+}
+function intent(u,k,label){
+ try{if(window.OnairStep&&OnairStep.intent)OnairStep.intent(String(u||''),k,String(label||'').slice(0,80),'__ONAIR_INTENT_TOKEN__')}catch(e){}
+}
+document.addEventListener('click',function(e){
+ try{
+  if(!e.isTrusted)return;
+  var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;
+  if(a){
+   var u;try{u=new URL(a.href,location.href)}catch(x){return}
+   if((u.protocol=='http:'||u.protocol=='https:')&&site(u.hostname)!=site(location.hostname)&&on()&&overlay(a)){
+    e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();
+    try{a.remove()}catch(x){a.style.display='none'}
+    return;
+   }
+   if(visible(a))intent(u.href,'link',(a.innerText||a.textContent||a.getAttribute('aria-label')||'').trim());
+   return;
+  }
+  var b=e.target&&e.target.closest?e.target.closest('button,input[type=submit],input[type=button],[role=button]'):null;
+  if(b&&visible(b)){
+   var f=b.form||(b.closest?b.closest('form'):null);
+   var act='';try{if(f&&f.action)act=new URL(f.action,location.href).href}catch(x){}
+   intent(act,f?'form':'button',(b.innerText||b.value||b.getAttribute('aria-label')||'').trim());
+  }
+ }catch(x){}
+},true);
+document.addEventListener('submit',function(e){
+ try{
+  if(!e.isTrusted)return;
+  var f=e.target;if(!f||!f.action)return;
+  intent(new URL(f.action,location.href).href,'form','');
+ }catch(x){}
+},true);
+})();
+"""
+
 // Well-known ad and tracking servers. Only used when "Block ads" is on. It is a basic list, not every ad is caught.
 // Pages run under the floating glass bars. These empty spacers (not shown on the home page) let the page start below the top bar and end above the bottom bar.
 private val PAD_JS = """
@@ -1636,7 +1708,8 @@ private val AD_HOSTS = listOf(
     "ad-maven.com", "clickaine.com", "evadav.com", "rollerads.com", "pushground.com", "richads.com",
     "popmyads.com", "galaksion.com", "bidvertiser.com", "yllix.com", "adversal.com", "infolinks.com",
     "content.ad", "zergnet.com", "plista.com", "ligatus.com", "teads.tv", "sharethrough.com",
-    "triplelift.com", "sovrn.com", "onesignal.com", "pushwoosh.com", "popunder.net", "adpop.me"
+    "triplelift.com", "sovrn.com", "onesignal.com", "pushwoosh.com", "popunder.net", "adpop.me",
+    "cardiaccrystaleternity.com"   // popunder redirect seen on Ruposh phone 2026-12-25 (123av click)
 )
 
 /** Playmogo / Dood: reads the player page and its /pass_md5/ answer from inside the page itself and returns "OK|video address|player page" (or "NO:reason"). */
@@ -1691,6 +1764,36 @@ private val PUSH_HOSTS = listOf(
 private fun isPushHost(h: String): Boolean {
     val host = h.lowercase()
     for (d in PUSH_HOSTS) if (host == d || host.endsWith(".$d")) return true
+    return false
+}
+
+// Destinations a deliberate tap legitimately goes cross-site to: sign-in / OAuth,
+// payment checkout, video embeds and link shorteners (whose redirect chain is then
+// followed). Social hosts count only on their login/share paths, never as a bare
+// push destination. A download file extension in the path also counts.
+private val LEGIT_HOP_HOSTS = listOf(
+    "accounts.google.com", "appleid.apple.com", "login.microsoftonline.com", "login.live.com",
+    "accounts.spotify.com", "id.twitch.tv", "discord.com", "github.com",
+    "paypal.com", "checkout.stripe.com", "razorpay.com", "paddle.com", "gumroad.com",
+    "lemonsqueezy.com", "sslcommerz.com", "aamarpay.com", "shurjopay.com", "bkash.com", "nagad.com.bd",
+    "youtube.com", "youtube-nocookie.com", "youtu.be", "player.vimeo.com", "dailymotion.com",
+    "streamable.com", "player.twitch.tv",
+    "bit.ly", "tinyurl.com", "t.co", "goo.gl", "rb.gy", "cutt.ly", "shorturl.at", "is.gd", "v.gd",
+    "ow.ly", "buff.ly", "rebrand.ly", "bl.ink", "short.io", "lnkd.in", "amzn.to", "s.id"
+)
+private val LEGIT_HOP_PATH = Regex("(?i)/(oauth2?|auth|login|signin|sign-in|dialog|sharer|checkout|payment|pay|embed)(/|\\?|$)")
+private val DOWNLOAD_PATH = Regex("(?i)\\.(zip|rar|7z|apk|mp4|mkv|avi|mov|mp3|pdf|exe|dmg|iso|tar|gz|epub)(\\?|#|$)")
+private fun isLegitHop(h: String, path: String): Boolean {
+    val host = h.lowercase()
+    if (host.startsWith("auth.") || host.startsWith("login.") || host.startsWith("accounts.") ||
+        host.startsWith("sso.") || host.startsWith("oauth.") || host.startsWith("checkout.")) return true
+    for (d in LEGIT_HOP_HOSTS) if (host == d || host.endsWith(".$d")) {
+        // discord/github main pages are push-like; only their auth paths are legit hops
+        if ((d == "discord.com" || d == "github.com") && !LEGIT_HOP_PATH.containsMatchIn(path)) continue
+        return true
+    }
+    if (isPushHost(host)) return LEGIT_HOP_PATH.containsMatchIn(path)
+    if (DOWNLOAD_PATH.containsMatchIn(path)) return true
     return false
 }
 
@@ -3306,6 +3409,13 @@ class BrowserOverlay(
     private val prefs = ctx.getSharedPreferences("onair_browser", Context.MODE_PRIVATE)
     private var voiceLauncher: ActivityResultLauncher<Intent>? = null
     private var adsOn = prefs.getBoolean("ads", true)   // Block ads ON by default (old app); an explicit OFF in the menu is remembered
+    private var adsExplicitOff = prefs.contains("ads") && !adsOn   // user chose OFF: the JS overlay guard stays off even in Play Now
+    @Volatile private var intentUrl = ""      // destination of the last trusted tap (visible link / form), reported by AD_GUARD_JS
+    @Volatile private var intentKind = ""     // link | form | button
+    @Volatile private var intentLabel = ""
+    @Volatile private var intentAt = 0L
+    @Volatile private var chainUntil = 0L     // server-redirect chain off a deliberate tap (shortener / download wrapper) may finish
+    private val intentToken = kotlin.random.Random.nextLong().toString(16) + kotlin.random.Random.nextLong().toString(16)   // page script cannot forge a trusted-tap intent without it
     private var darkOn = prefs.getBoolean("dark", false)
     private val findBar = LinearLayout(ctx)
     private val findBox = EditText(ctx)
@@ -4355,6 +4465,19 @@ class BrowserOverlay(
             @JavascriptInterface
             fun armed(): Boolean = autoPlay
 
+            /** Block ads switch for the click-under overlay guard. An explicit user OFF is
+                respected even in Play Now; the Kotlin redirect guard still protects resolve. */
+            @JavascriptInterface
+            fun ads(): Boolean = adsOn || (autoPlay && !adsExplicitOff)
+
+            /** A trusted tap on a visible link/button/form (AD_GUARD_JS): fresh intent,
+                so the redirect guard never has to trust the stale hit-test result. */
+            @JavascriptInterface
+            fun intent(u: String, k: String, label: String, token: String) {
+                if (token != intentToken) return
+                intentUrl = u.take(2000); intentKind = k; intentLabel = label.lowercase(); intentAt = System.currentTimeMillis()
+            }
+
             /** The hidden page shows a human check (on = true) or it is gone (on = false). */
             @JavascriptInterface
             fun human(on: Boolean) { ui.post { if (autoPlay) humanChange(on) } }
@@ -4368,6 +4491,7 @@ class BrowserOverlay(
                 WebViewCompat.addDocumentStartJavaScript(web, MEDIA_JS, setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(web, BLOB_JS, setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(web, TAP_JS, setOf("*"))
+                WebViewCompat.addDocumentStartJavaScript(web, AD_GUARD_JS.replace("__ONAIR_INTENT_TOKEN__", intentToken), setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(web, AUTO_JS, setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(web, HUMAN_JS, setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(web, YT_JS, setOf("https://www.youtube.com", "https://m.youtube.com", "https://music.youtube.com"))
@@ -4426,21 +4550,46 @@ class BrowserOverlay(
                     }
                 }
                 // Block ads ON: a page that throws you to another website on its own (no real link tapped) is stopped
-                if ((adsOn || autoPlay) && request.isForMainFrame && (!request.isRedirect || isAdHost(request.url.host ?: "")) && (s == "http" || s == "https") && !isStart(pageUrl)) {
+                if ((adsOn || autoPlay) && request.isForMainFrame && (s == "http" || s == "https") && !isStart(pageUrl)) {
                     val th = request.url.host ?: ""
                     val ch = hostOf(pageUrl)
                     if (th.isNotEmpty() && ch.isNotEmpty() && siteOf(th) != siteOf(ch)) {
-                        val tapped = try { view.hitTestResult.extra ?: "" } catch (_: Throwable) { "" }
-                        val realLink = tapped == request.url.toString()
+                        val now = System.currentTimeMillis()
+                        // Fresh trusted-tap intent (AD_GUARD_JS), never the stale hit-test
+                        // result, which keeps naming an old link long after the tap.
+                        val freshIntent = intentAt > 0L && now - intentAt < 5000L
+                        val realLink = freshIntent && intentKind == "link" && intentUrl == request.url.toString()
+                        val formHop = freshIntent && (intentKind == "form" || intentKind == "button") &&
+                            intentUrl.isNotEmpty() && siteOf(hostOf(intentUrl)) == siteOf(th)
+                        // A button whose label says what it does (download / login / pay ...)
+                        // may navigate by script; a play/server button throwing the page to
+                        // an unknown site is the popunder shape and stays blocked.
+                        val buttonHop = freshIntent && intentKind == "button" &&
+                            Regex("download|login|log in|sign in|continue|checkout|pay|get link|open link|verify").containsMatchIn(intentLabel)
                         // "Play Now": the page hop right after the helper pressed a button is wanted, not an ad redirect
-                        val stepNav = autoPlay && System.currentTimeMillis() - stepClickAt < 8000L
-                        // An ad host is never a real destination, even when a transparent click-under
-                        // overlay makes the tapped link look real (realLink). Push hosts and
-                        // no-gesture hops keep the old rule, so a deliberate tap still works.
-                        if (isAdHost(th) || (autoPlay && siteOf(ch) == "animelok.cc") || (!realLink && (isPushHost(th) || (!request.hasGesture() && !stepNav)))) {
+                        val stepNav = autoPlay && now - stepClickAt < 8000L
+                        // Server-redirect chain off a deliberate tap: shortener, same-site
+                        // download wrapper, payment/login bounce. Script hops do not count.
+                        val chainHop = request.isRedirect && (now < chainUntil ||
+                            (freshIntent && intentUrl.isNotEmpty() && siteOf(hostOf(intentUrl)) == siteOf(ch)))
+                        // Verify / sign-in / payment / embed / shortener / download hops
+                        // are never ad redirects when a finger or a chain started them.
+                        val verifyHop = th == "cloudflare.com" || th.endsWith(".cloudflare.com")
+                        val legitHop = verifyHop || (isLegitHop(th, path) &&
+                            (request.hasGesture() || freshIntent || chainHop || stepNav))
+                        val deliberate = realLink || formHop || buttonHop || legitHop || chainHop
+                        // An ad host is never a real destination, even under a click-under
+                        // overlay. Everything else cross-site is blocked only when it is a
+                        // push host nobody deliberately chose, a hop with no finger at all,
+                        // or a script throw after a non-link tap that was not a labelled
+                        // action button. Deliberate visible link/button/form/JS hops pass.
+                        if (isAdHost(th) || (autoPlay && siteOf(ch) == "animelok.cc") || (!deliberate && !stepNav &&
+                            (isPushHost(th) || !request.hasGesture() ||
+                                (freshIntent && intentKind == "button" && !autoPlay)))) {
                             if (autoPlay) PlayTrace.add("redirect BLOCKED -> " + th + (if (isAdHost(th)) " [ad host]" else ""))
                             return true
                         }
+                        if (deliberate) chainUntil = now + 15000L   // let its redirect chain finish
                     }
                 }
                 if (s != "http" && s != "https") {
@@ -4612,6 +4761,7 @@ class BrowserOverlay(
                 view.evaluateJavascript(MEDIA_JS, null)
                 view.evaluateJavascript(PAD_JS, null)
                 view.evaluateJavascript(DESKTOP_JS, null)
+                view.evaluateJavascript(AD_GUARD_JS.replace("__ONAIR_INTENT_TOKEN__", intentToken), null)
                 if (autoPlay && expectCode.isNotEmpty()) {
                     val _ttl = (view.title ?: "") + " " + (url ?: "")
                     val _m = Regex("(?i)\\b(?:\\d{2,4})?([a-z]{2,8})[-_ ]0*(\\d{2,5})(?!\\d)").find(_ttl)
@@ -4690,8 +4840,13 @@ class BrowserOverlay(
                         if (adsOn || autoPlay) {   // "Play Now" page is hidden: pop-up ads are always dropped
                             val th = r.url.host ?: ""
                             val ch = hostOf(pageUrl)
-                            val tapped = try { web.hitTestResult.extra ?: "" } catch (_: Throwable) { "" }
-                            if (th.isNotEmpty() && !(th.equals("api.dramacool.rest", true) && ch.contains("dramacool", true)) && ((autoPlay && ch.contains("missav.", true) && siteOf(th) != siteOf(ch)) || (autoPlay && DirectVideo.supports(pageUrl) && siteOf(th) != siteOf(ch)) || isAdHost(th) || isPushHost(th) && siteOf(th) != siteOf(ch) || siteOf(th) != siteOf(ch) && tapped != target && !stepPop || autoPlay && System.currentTimeMillis() - tapAt < 6000L && siteOf(th) != siteOf(ch) || autoPlay && siteOf(th) != siteOf(ch) && (ch.contains("dramacool", true) || ch.contains("kissasian", true) || th.contains("dramacool", true)))) {
+                            // Fresh trusted-tap intent, not the stale hit-test result.
+                            val freshIntent = intentAt > 0L && System.currentTimeMillis() - intentAt < 5000L
+                            val tappedOk = freshIntent && intentKind == "link" && intentUrl == target
+                            val legitPop = !autoPlay && freshIntent && (isLegitHop(th, r.url.path ?: "") ||
+                                ((intentKind == "form" || intentKind == "button") && intentUrl.isNotEmpty() && siteOf(hostOf(intentUrl)) == siteOf(th)) ||
+                                (intentKind == "button" && Regex("download|login|log in|sign in|continue|checkout|pay|get link|open link|verify").containsMatchIn(intentLabel)))
+                            if (th.isNotEmpty() && !(th.equals("api.dramacool.rest", true) && ch.contains("dramacool", true)) && ((autoPlay && ch.contains("missav.", true) && siteOf(th) != siteOf(ch)) || (autoPlay && DirectVideo.supports(pageUrl) && siteOf(th) != siteOf(ch)) || isAdHost(th) || (isPushHost(th) && siteOf(th) != siteOf(ch) && !tappedOk && !legitPop) || (siteOf(th) != siteOf(ch) && !tappedOk && !legitPop && !stepPop) || autoPlay && System.currentTimeMillis() - tapAt < 6000L && siteOf(th) != siteOf(ch) || autoPlay && siteOf(th) != siteOf(ch) && (ch.contains("dramacool", true) || ch.contains("kissasian", true) || th.contains("dramacool", true)))) {
                                 if (autoPlay) PlayTrace.add("popup BLOCKED -> " + th + (if (isAdHost(th)) " [ad host]" else ""))
                                 if (autoPlay && popupRetaps < 2 && (System.currentTimeMillis() - tapAt < 6000L || ch.contains("missav.", true))) {   // MissAV central play opens one popunder: kill it, keep original page, retap capped
                                     popupRetaps++
@@ -8457,6 +8612,7 @@ return best}catch(e){return ''}})()
 
     private fun toggleAds() {
         adsOn = !adsOn
+        adsExplicitOff = !adsOn
         prefs.edit().putBoolean("ads", adsOn).apply()
         hideSheet()
         web.reload()

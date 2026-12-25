@@ -5002,9 +5002,17 @@ class _VerifyState {
         // Search still walled: confirm on the home the user
         // actually verified. Home non-blocked = clearance took,
         // the search wall was a zero-card/path artefact.
+        // SupJav/MissAV excepted: home answering cleared the
+        // chip for 6 h while search still seated no card/poster
+        // (MBRAA-364) — for these two, only search items /
+        // reachable search (hidden-browser render included)
+        // proves Verify success; home alone never clears.
         final AdultFetchResult home =
             await adultGet('${s.base}/', timeoutSec: 8);
-        if (home.ok && !home.blocked) {
+        if (home.ok &&
+            !home.blocked &&
+            s.id != 'supjav' &&
+            s.id != 'missav') {
           markOk(s.id);
           return true;
         }
@@ -8272,6 +8280,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   }
 
   bool _liveMerging = false;
+  bool _liveMergeAgain = false;
   int _activeResolves = 0;
 
   /// Progressive merge: each site folds into Where/Source the
@@ -8282,7 +8291,13 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   /// /post/ rows) into the JAV Where/Source. Other lanes
   /// (webseries/hentai/...) keep their own rows, no live lane.
   Future<void> _liveMerge() async {
-    if (_western || !AdultGate.open || _liveMerging) return;
+    if (_western || !AdultGate.open) return;
+    if (_liveMerging) {
+      // Verify-clear reload landing mid-merge was dropped, so
+      // the just-verified site never refetched on this detail.
+      _liveMergeAgain = true;
+      return;
+    }
     _liveMerging = true;
     try {
       void fold(List<JavItem> items, List<AdultSite> verify) {
@@ -8310,10 +8325,20 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
         }
         final List<AdultSite> newVerify = <AdultSite>[
           for (final AdultSite v in verify)
-            if (!_verify.any((AdultSite x) => x.id == v.id)) v,
+            if (!_VerifyState.isOk(v.id) &&
+                !_verify.any((AdultSite x) => x.id == v.id))
+              v,
         ];
+        // A site that just seated a source is not blocked:
+        // its stale Verify row goes (success disappears).
+        final Set<String> seated = added
+            .map((JavSource s) => canonicalSiteId(s.site))
+            .toSet();
+        final bool verifyChanged = newVerify.isNotEmpty ||
+            _verify.any(
+                (AdultSite v) => seated.contains(canonicalSiteId(v.id)));
         if (added.isEmpty &&
-            newVerify.isEmpty &&
+            !verifyChanged &&
             widget.item.posterAlt == altBefore) {
           return;
         }
@@ -8321,7 +8346,11 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           // Dedupe by site+canonical URL on every fold, so a
           // repeated fold can never re-add a Where row.
           _sources = _dedupeSources(<JavSource>[..._sources, ...added]);
-          _verify = <AdultSite>[..._verify, ...newVerify];
+          _verify = <AdultSite>[
+            for (final AdultSite v in _verify)
+              if (!seated.contains(canonicalSiteId(v.id))) v,
+            ...newVerify,
+          ];
         });
         if (added.isNotEmpty) _resolveSources(added);
       }
@@ -8391,6 +8420,10 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       }
     } finally {
       _liveMerging = false;
+      if (_liveMergeAgain && mounted) {
+        _liveMergeAgain = false;
+        unawaited(_liveMerge());
+      }
     }
   }
 
@@ -8546,6 +8579,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           MiniVerifySite(
             id: site.id,
             name: site.name,
+            verifyRev: _VerifyState.rev,
+            isVerified: () => _VerifyState.isOk(site.id),
             onVerify: () async {
               if (!AdultGate.open) return false;
               if (_VerifyState.isOk(site.id)) return true;
@@ -8604,6 +8639,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                           url: srv.pageUrl,
                           streamUrl: srv.playUrl,
                           failed: srv.status == 0,
+                          uncensored: _provenJav && srv.uncensored,
                           best: bestUrl.isNotEmpty &&
                               srv.playUrl == bestUrl,
                         ),
