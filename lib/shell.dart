@@ -946,6 +946,16 @@ class _NavBarState extends State<_NavBar> {
 /// is always a multiple of itemW (max extent = 5 x itemW), so
 /// exactly 5 full labels show and the capsule stays centred
 /// in its item.
+///
+/// Fast slide (Ruposh 2026-12-25): the old snap sent every
+/// fling to the NEXT tab only (ceil/floor), however hard the
+/// swipe, and the default spring (stiffness 100, damping 10)
+/// settled slowly — a light slide barely moved. Now the
+/// resting tab is projected from fling velocity (momentum:
+/// ~0.42s of travel), so a light flick carries several tabs
+/// and a hard one reaches the end, still landing on a whole
+/// tab. The spring is near-critically damped and stiffer, so
+/// the glide is quick with no bounce/wobble past the target.
 class _NavSnapPhysics extends ScrollPhysics {
   const _NavSnapPhysics(this.itemW, {super.parent});
   final double itemW;
@@ -954,17 +964,36 @@ class _NavSnapPhysics extends ScrollPhysics {
   _NavSnapPhysics applyTo(ScrollPhysics? ancestor) =>
       _NavSnapPhysics(itemW, parent: buildParent(ancestor));
 
+  // Stiffer + near-critical damping (2*sqrt(240) ~= 31): fast
+  // settle, no overshoot bounce. Default was 100/10 (slow,
+  // underdamped wobble).
+  @override
+  SpringDescription get spring =>
+      const SpringDescription(mass: 1, stiffness: 240, damping: 32);
+
+  // Start sliding after a shorter finger move than the
+  // default touch slop, so a light slide responds at once.
+  // Taps are unaffected: a stationary press never crosses it.
+  @override
+  double get dragStartDistanceMotionThreshold => 6;
+
   @override
   Simulation? createBallisticSimulation(
       ScrollMetrics position, double velocity) {
     if (itemW <= 0) return super.createBallisticSimulation(position, velocity);
-    var page = position.pixels / itemW;
-    if (velocity > 120) {
-      page = page.ceilToDouble();
-    } else if (velocity < -120) {
-      page = page.floorToDouble();
-    } else {
-      page = page.roundToDouble();
+    // Momentum projection: where the fling would coast to,
+    // snapped to the nearest whole tab. Slow release (<120)
+    // just settles to the nearest tab, as before.
+    final projected = velocity.abs() > 120
+        ? position.pixels + velocity * 0.42
+        : position.pixels;
+    var page = (projected / itemW).roundToDouble();
+    // A real fling always moves at least one tab its way.
+    final here = position.pixels / itemW;
+    if (velocity > 120 && page <= here.floorToDouble()) {
+      page = here.floorToDouble() + 1;
+    } else if (velocity < -120 && page >= here.ceilToDouble()) {
+      page = here.ceilToDouble() - 1;
     }
     final target =
         (page * itemW).clamp(position.minScrollExtent, position.maxScrollExtent);

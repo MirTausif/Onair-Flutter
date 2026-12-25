@@ -525,13 +525,21 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // Green-first: a yellow server that has not produced a
     // frame yet yields to a newly proven green server instead
     // of staying pinned black while green sits in the tail.
+    // Only when the queue HEAD actually changes to a green
+    // row: a yellow top rung (xHamster 2160 / XNXX 1080) with
+    // a green lower rung in the tail kept remounting ITSELF
+    // on every variant emit, restarting buffering forever.
+    final MiniVariant? head = merged
+        .where((MiniVariant v) => !_failed.contains(v.url))
+        .firstOrNull;
     final bool greenArrived = cur != null &&
         cur.status != null &&
         cur.status != 2 &&
         !_everPlayed &&
         !_playing &&
-        merged.any((MiniVariant v) =>
-            v.status == 2 && !_failed.contains(v.url));
+        head != null &&
+        head.status == 2 &&
+        _variantKey(head) != _variantKey(cur);
     final bool curFailed = cur == null ||
         _failed.contains(cur.url) ||
         _error.isNotEmpty ||
@@ -1186,7 +1194,26 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // yellow/checking, then red/Show rows. Queue order (best
     // first) is kept inside each tier.
     var next = -1;
+    // Single-site queue (western ladder / xMovies SR3>SR4>SR5):
+    // queue order IS the intended order (highest rung first,
+    // descending auto-next). Tier-jumping to a green lower
+    // rung skipped untried higher rungs / SR4 entirely.
+    final bool singleSite = cur.status != null &&
+        _variants.every((MiniVariant v) =>
+            _failed.contains(v.url) ||
+            v.siteName.toLowerCase() ==
+                cur.siteName.toLowerCase());
+    if (singleSite) {
+      for (var step = 1; step <= _variants.length; step++) {
+        final i = (_index + step) % _variants.length;
+        if (!_failed.contains(_variants[i].url)) {
+          next = i;
+          break;
+        }
+      }
+    }
     for (final int tier in const <int>[2, -1, 1, 0]) {
+      if (next >= 0) break;
       for (var step = 1; step <= _variants.length; step++) {
         final i = (_index + step) % _variants.length;
         final v = _variants[i];

@@ -2240,12 +2240,22 @@ Widget _durationBadgeFor(JavItem item) {
 }
 
 class JavCard extends StatelessWidget {
-  const JavCard({super.key, required this.item, this.onTap, this.wide = false});
+  const JavCard(
+      {super.key,
+      required this.item,
+      this.onTap,
+      this.wide = false,
+      this.portrait = false});
   final JavItem item;
   final VoidCallback? onTap;
   // Old studio/hub video card: thumbnail exactly 16:9, two per
   // row. Portrait grids keep the Expanded poster.
   final bool wide;
+  // Hentai only (Ruposh 2026-12-25): old app hentai card was a
+  // portrait poster, aspect-ratio 3/4 (#nf-hentai .nf-card.tbw),
+  // site/views chip on the poster, heart top-right, no title row
+  // under it. The 16:9 wide card cropped the portrait poster.
+  final bool portrait;
   @override
   Widget build(BuildContext context) {
     final VoidCallback tap = onTap ??
@@ -2269,6 +2279,30 @@ class JavCard extends StatelessWidget {
                   const ColoredBox(color: Color(0xFF1B2030)),
                   _itemPoster(item),
                   _durationBadgeFor(item),
+                  if (portrait && item.siteName.isNotEmpty)
+                    Positioned(
+                      left: 6,
+                      bottom: 6,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.62),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.18)),
+                        ),
+                        child: Text(
+                            item.views > 0
+                                ? '${item.siteName} · ${item.views >= 1000 ? '${(item.views / 1000).toStringAsFixed(1)}K' : item.views} views'
+                                : item.siteName,
+                            maxLines: 1,
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600)),
+                      ),
+                    ),
                   Positioned(
                     top: 2,
                     right: 2,
@@ -2307,12 +2341,15 @@ class JavCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          if (wide)
+          if (portrait)
+            AspectRatio(aspectRatio: 3 / 4, child: thumb)
+          else if (wide)
             AspectRatio(aspectRatio: 16 / 9, child: thumb)
           else
             Expanded(child: thumb),
-          const SizedBox(height: 4),
-          Row(
+          if (!portrait) const SizedBox(height: 4),
+          if (!portrait)
+            Row(
             children: <Widget>[
               if (item.isUncensored) ...<Widget>[
                 const UBadge(),
@@ -2348,7 +2385,7 @@ class JavCard extends StatelessWidget {
 
             ],
           ),
-          if (showCode && cardTitle.isNotEmpty)
+          if (!portrait && showCode && cardTitle.isNotEmpty)
             Text(cardTitle,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
@@ -2448,6 +2485,17 @@ class _RestoreScroll {
       controller.position.pixels >=
           controller.position.maxScrollExtent - 1400;
 
+  /// Adult SEARCH pagination trigger (Ruposh 2026-12-25): the
+  /// next page loads only when the scroll reaches the very
+  /// bottom — never the 1400 px prefetch above, which fetched
+  /// page after page while he was still reading and lagged.
+  /// 64 px is the last row's tail, not a prefetch window; a
+  /// page shorter than the screen is already at its bottom.
+  bool get atBottom =>
+      controller.hasClients &&
+      controller.position.pixels >=
+          controller.position.maxScrollExtent - 64;
+
   /// New search/load starts at the top on purpose; back does not.
   void jumpTop() {
     _offsets[key] = 0;
@@ -2465,25 +2513,30 @@ class _RestoreScroll {
 /// Loading…' button under it. No duration badge: the batch has
 /// not landed, so no duration is known yet and none is invented;
 /// landed cards badge over their poster placeholder via JavCard.
-Widget _morePlaceholder(BuildContext context) => Column(
+Widget _morePlaceholder(BuildContext context, {bool portrait = false}) =>
+    Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         AspectRatio(
-          aspectRatio: 16 / 9,
+          aspectRatio: portrait ? 3 / 4 : 16 / 9,
           child: ClipRRect(
             borderRadius: BorderRadius.circular(10),
             child: _posterPlaceholder(context, '', loading: true),
           ),
         ),
-        const SizedBox(height: 4),
-        const SizedBox(height: 12),
-        const SizedBox(height: 11),
+        if (!portrait) ...<Widget>[
+          const SizedBox(height: 4),
+          const SizedBox(height: 12),
+          const SizedBox(height: 11),
+        ],
       ],
     );
 
 Widget _grid(BuildContext context, List<JavItem> items,
     {bool shrink = false,
     bool wide = false,
+    bool portrait = false,
+    bool bottomPad = false,
     ScrollController? controller,
     bool loadingMore = false}) {
   // Blank/junk cards (URL subtitle, no title, no code) never show.
@@ -2496,17 +2549,38 @@ Widget _grid(BuildContext context, List<JavItem> items,
   return GridView.builder(
     controller: controller,
     shrinkWrap: shrink,
-    physics: shrink ? const NeverScrollableScrollPhysics() : null,
+    physics: shrink
+        ? const NeverScrollableScrollPhysics()
+        : bottomPad
+            ? const AlwaysScrollableScrollPhysics()
+            : null,
     // 160 (~one row), not the 250 default (Part2/86): every
     // cacheExtent card loads at visible priority and queues
     // ahead of cards scrolled to next — black placeholder
     // cards that popped in very late. _prefetchGridPosters
     // warms further rows at spare capacity instead.
     cacheExtent: 160,
-    padding: const EdgeInsets.all(10),
+    // Filtered-few search grid (<=10 cards, extent may be 0):
+    // padding makes it scrollable to the bottom so page 2+
+    // can trigger; long grids keep normal padding.
+    padding: EdgeInsets.fromLTRB(
+        10,
+        10,
+        10,
+        bottomPad && shown.length <= 10
+            ? MediaQuery.sizeOf(context).height * 0.8
+            : 10),
     // Every adult video grid: 2 per row, thumbnail exactly 16:9
     // (the portrait 3-col grid is gone; [wide] kept for callers).
-    gridDelegate: _wideDelegate(context),
+    // Hentai is the one exception: portrait 3/4 poster, 2 per row.
+    gridDelegate: portrait
+        ? SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 2,
+            crossAxisSpacing: 10,
+            mainAxisSpacing: 12,
+            mainAxisExtent: (MediaQuery.sizeOf(context).width - 30) / 2 * 4 / 3,
+          )
+        : _wideDelegate(context),
     itemCount: shown.length + (loadingMore ? 2 : 0),
     // Manual boundary below; the grid's own boundaries/keep-alives
     // doubled layers per card. Key by code/url so prepend/reset
@@ -2514,14 +2588,16 @@ Widget _grid(BuildContext context, List<JavItem> items,
     addRepaintBoundaries: false,
     addAutomaticKeepAlives: false,
     itemBuilder: (BuildContext context, int i) {
-      if (i >= shown.length) return _morePlaceholder(context);
+      if (i >= shown.length) {
+        return _morePlaceholder(context, portrait: portrait);
+      }
       _prefetchGridPosters(shown, i);
       return RepaintBoundary(
           // Code alone collided for duplicate-code cards from
           // different sources (element reused for the wrong
           // poster); code+url is stable and unique per source.
           key: ValueKey<String>('${shown[i].code}|${shown[i].url}'),
-          child: JavCard(item: shown[i], wide: true));
+          child: JavCard(item: shown[i], wide: true, portrait: portrait));
     },
   );
 }
@@ -4756,6 +4832,13 @@ Widget _verifyChips(List<AdultSite> sites, Set<String> opened,
         String query, Future<void> Function() recheck) =>
     _VerifyChips(sites, opened, query, recheck);
 
+/// Same Verify chips for Show's inline Adult search, which ran
+/// westernSearch without onVerify: blocked sites (Pornhub,
+/// Trexporn...) vanished silently there instead of surfacing.
+Widget adultVerifyChips(List<AdultSite> sites, Set<String> opened,
+        String query, Future<void> Function() recheck) =>
+    _VerifyChips(sites, opened, query, recheck);
+
 /// Hub-level chips, shown ONCE under the Adult tiles: category
 /// rows register blocked sites here instead of repeating the
 /// same Verify chip in every row. Reserved slot is exactly the
@@ -4819,6 +4902,9 @@ String _categoryQuery(String name) => switch (name) {
       'BBC' => 'bbc',
       _ => name.toLowerCase(),
     };
+
+/// Public wrapper for Show adult search (same mapping).
+String adultCategoryQuery(String name) => _categoryQuery(name);
 
 class AdultHubScreen extends StatefulWidget {
   const AdultHubScreen({super.key});
@@ -5534,6 +5620,20 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
   int _moreFails = 0;
   List<AdultSite> _verify = <AdultSite>[];
   final Set<String> _verifyOpened = <String>{};
+  final AdultSearchFilter _filter = AdultSearchFilter();
+  bool _savedOnly = false;
+  List<JavItem> get _shown {
+    List<JavItem> out = adultFilterApply(_items, _filter);
+    if (_savedOnly) {
+      out = <JavItem>[
+        for (final JavItem i in out)
+          if (javSaved.has(i.url) ||
+              (i.code.isNotEmpty && javSaved.has(i.code)))
+            i,
+      ];
+    }
+    return out;
+  }
   String get _q =>
       _categoryQuery(widget.name);
 
@@ -5541,6 +5641,8 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
   void initState() {
     super.initState();
     _scroll.controller.addListener(_maybeMore);
+    _filter.load().then((_) { if (mounted) setState(() {}); });
+    javSaved.load();
     gateLoad(_load);
   }
 
@@ -5551,17 +5653,13 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
     super.dispose();
   }
 
-  /// Infinite scroll (62, no Load more button): prefetch the
-  /// next page ~9 rows before the end / on a short page.
+  /// Bottom-scroll pagination (Ruposh 2026-12-25): page 2,3,4...
+  /// load only at the very bottom, never prefetched mid-scroll.
   void _maybeMore() {
     if (_busy || _moreBusy || _moreEnd || _items.isEmpty) return;
-    if (_scroll.nearEnd) _more();
+    if (_scroll.atBottom) _more();
   }
 
-  void _queueMaybeMore() =>
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _maybeMore();
-      });
 
   Future<void> _load({bool preserve = false}) async {
     if (!AdultGate.open) return;
@@ -5580,8 +5678,10 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
     });
     if (!preserve) _scroll.jumpTop();
     try {
+      if (!_filter.loaded) await _filter.load();
       final List<JavItem> r = await westernSearch(_q,
           enabled: AdultGate.enabledSiteIds,
+          keepTrailers: _filter.trailerOnly,
           onItems: (List<JavItem> incoming) {
         // Progressive: cards paint as each site lands instead of
         // waiting for the slowest of 14 sites.
@@ -5610,7 +5710,6 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
       if (kDebugMode) debugPrint('adult category ${widget.name} failed: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
-      _queueMaybeMore();
     }
   }
 
@@ -5625,8 +5724,10 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
       // Progressive like page 1 (62 batch late): each site's cards
       // append as it lands, url-deduped, instead of the whole
       // mixed batch arriving after the slowest site.
+      if (!_filter.loaded) await _filter.load();
       final List<JavItem> r = await westernSearch(_q,
           enabled: AdultGate.enabledSiteIds,
+          keepTrailers: _filter.trailerOnly,
           page: _page + 1, onItems: (List<JavItem> incoming) {
         if (!mounted) return;
         final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
@@ -5664,7 +5765,6 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
       }
     } finally {
       if (mounted) setState(() => _moreBusy = false);
-      _queueMaybeMore();
     }
   }
 
@@ -5677,25 +5777,69 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
       appBar: AppBar(title: Text(widget.name)),
       body: Column(
         children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+            child: AdultFilterBar(
+              filter: _filter,
+              savedOnly: _savedOnly,
+              onChanged: (bool trailerChanged) {
+                setState(() {});
+                if (trailerChanged) _load();
+              },
+              onSavedOnly: (bool v) =>
+                  setState(() => _savedOnly = v),
+              onCategory: () async {
+                final String? name =
+                    await adultCategorySheet(context);
+                if (name == null || !mounted) return;
+                pushOnce(
+                    context,
+                    opaqueRoute<void>(
+                        (_) => _AdultCategoryScreen(name: name)));
+              },
+            ),
+          ),
           _verifyChips(_verify, _verifyOpened, _q,
               () => _load(preserve: true)),
           if (_busy) const LinearProgressIndicator(),
           Expanded(
             child: _busy && _items.isEmpty
                 ? const Center(child: CircularProgressIndicator())
-                : _items.isEmpty
-                    ? Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            const Text('No videos found'),
-                            TextButton(
-                                onPressed: _load,
-                                child: const Text('Retry')),
-                          ],
-                        ),
-                      )
-                    : _grid(context, _items,
+                : _shown.isEmpty
+                    ? (_items.isNotEmpty && !_moreEnd
+                        // Filtered-empty: scrollable surface so
+                        // bottom-scroll can fetch page 2+.
+                        ? ListView(
+                            controller: _scroll.controller,
+                            physics:
+                                const AlwaysScrollableScrollPhysics(),
+                            children: <Widget>[
+                              const Padding(
+                                  padding: EdgeInsets.only(top: 24),
+                                  child: Center(
+                                      child: Text(
+                                          'Nothing matches the filter — widen the duration'))),
+                              SizedBox(
+                                  height: MediaQuery.sizeOf(context)
+                                          .height *
+                                      1.2),
+                            ],
+                          )
+                        : Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Text(_items.isEmpty
+                                    ? 'No videos found'
+                                    : 'Nothing matches the filter — widen the duration'),
+                                TextButton(
+                                    onPressed: _load,
+                                    child: const Text('Retry')),
+                              ],
+                            ),
+                          ))
+                    : _grid(context, _shown,
+                        bottomPad: true,
                         controller: _scroll.controller,
                         loadingMore: _moreBusy),
           ),
@@ -6630,12 +6774,34 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                                     placeholder: (BuildContext cc,
                                             bool loading) =>
                                         _letterPlaceholder(cc, card.title)),
+                              // Source always visible (All mixes
+                              // western + JAV cards; the old
+                              // title\nsource text lost the
+                              // source line under long titles).
+                              Positioned(
+                                left: 8,
+                                top: 8,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(
+                                        alpha: 0.55),
+                                    borderRadius:
+                                        BorderRadius.circular(999),
+                                  ),
+                                  child: Text(card.source,
+                                      style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700)),
+                                ),
+                              ),
                               Positioned(
                                 left: 8,
                                 right: 8,
                                 bottom: 8,
-                                child: Text(
-                                    '${card.title}\n${card.source}',
+                                child: Text(card.title,
                                     maxLines: 3,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
@@ -7280,16 +7446,65 @@ List<JavSource> _dedupeSources(List<JavSource> list) {
 /// still never outranks anything. Scoped to this one site:
 /// JAV/multi-site green-first ordering is unchanged.
 /// Returns null when the pair is not a Noodle ladder pair.
+/// Effective status for ordering: a usable fixed ladder rung
+/// (yellow, quality known, not adaptive) counts as green
+/// cross-site, else ladder pair + status + rank preferences
+/// cycle in mixed-site queues (XNXX 2160y < XNXX HLSg <
+/// other-site yellow rank0 < XNXX 2160y). Single-site ladder
+/// order itself is _ladderFirst below, unchanged.
+int _effStatus(AdultServer s) =>
+    s.status == 1 &&
+            s.quality > 0 &&
+            !s.name.endsWith(' HLS') &&
+            (s.site == 'xhamster' || s.site == 'xnxx')
+        ? 2
+        : s.status;
+
 int? _ladderFirst(AdultServer a, AdultServer b) {
-  if (a.site != 'noodlemagazine' || b.site != 'noodlemagazine') {
+  // Noodlemagazine (Part8/29), xHamster (2026-12-25, highest
+  // rung up to 2160p first) and XNXX (2026-12-25, highest HLS
+  // rung first, mp4_sd 360p was heading the queue) ladders only.
+  if (a.site != b.site ||
+      (a.site != 'noodlemagazine' &&
+          a.site != 'xhamster' &&
+          a.site != 'xnxx')) {
     return null;
   }
   if (a.status < 1 || b.status < 1) return null;
-  if (a.quality <= 0 || b.quality <= 0 || a.quality == b.quality) {
+  // Adaptive master/auto rows (label ends ' HLS', quality 0 or
+  // copied from the top rung) sort BEHIND every fixed rung,
+  // whatever their probe colour: returning null here let
+  // status decide, so a green master headed the queue over a
+  // yellow top rung (ABR ramp from low = the reported bug)
+  // and the comparator cycled (2160y<1080g<autog<2160y).
+  // Noodlemagazine keeps its ORIGINAL rule exactly.
+  if (a.site == 'noodlemagazine' &&
+      (a.quality <= 0 || b.quality <= 0 || a.quality == b.quality)) {
     return null;
   }
-  final int aq = a.quality > 1080 ? 1080 : a.quality;
-  final int bq = b.quality > 1080 ? 1080 : b.quality;
+  final bool aAuto = a.name.endsWith(' HLS') || a.quality <= 0;
+  final bool bAuto = b.name.endsWith(' HLS') || b.quality <= 0;
+  if (aAuto != bAuto) return aAuto ? 1 : -1;
+  if (aAuto && bAuto) {
+    // Master HLS ahead of the quality-0 mp4_sd (XNXX miss
+    // fallback: green 360p mp4 must not head over the master).
+    final bool aHls = a.name.endsWith(' HLS');
+    final bool bHls = b.name.endsWith(' HLS');
+    if (aHls != bHls) return aHls ? -1 : 1;
+    return null;
+  }
+  if (a.quality == b.quality) return null;
+  // 1080 cap is Noodle's; xHamster/XNXX order by real quality.
+  final int aq = a.site == 'xhamster' ||
+          a.site == 'xnxx' ||
+          a.quality <= 1080
+      ? a.quality
+      : 1080;
+  final int bq = b.site == 'xhamster' ||
+          b.site == 'xnxx' ||
+          b.quality <= 1080
+      ? b.quality
+      : 1080;
   if (aq != bq) return bq.compareTo(aq);
   return a.quality.compareTo(b.quality);
 }
@@ -7302,7 +7517,9 @@ List<AdultServer> _dedupeServers(List<AdultServer> listIn) {
     ..sort((AdultServer a, AdultServer b) {
       final int? ladder = _ladderFirst(a, b);
       if (ladder != null) return ladder;
-      if (a.status != b.status) return b.status.compareTo(a.status);
+      if (_effStatus(a) != _effStatus(b)) {
+        return _effStatus(b).compareTo(_effStatus(a));
+      }
       if (a.uncensored != b.uncensored) return a.uncensored ? -1 : 1;
       final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
       final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
@@ -7632,6 +7849,33 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     }
     gateLoad(() => _afterRoute(() {
       _resolveAll();
+      // xHamster card with empty / 16x9-pixel listing poster:
+      // rescue the real detail poster (thumbBig/og:image
+      // 526-640 wide) into posterAlt so the hero is not the
+      // blank placeholder (phone 2026-12-25). xHamster only;
+      // a real listing poster never triggers the fetch.
+      if (widget.item.site.toLowerCase() == 'xhamster' &&
+          widget.item.url.startsWith('http')) {
+        int posterW(String u) =>
+            int.tryParse(
+                RegExp(r's\(w:(\d+),').firstMatch(u)?.group(1) ??
+                    '') ??
+            0;
+        bool bad(String u) =>
+            !isRealPosterUrl(u) ||
+            (posterW(u) > 0 && posterW(u) <= 16);
+        if (bad(widget.item.poster) && bad(widget.item.posterAlt)) {
+          xhamsterDetailPoster(widget.item.url).then((String url) {
+            if (!mounted || url.isEmpty) return;
+            // Both slots: backdrop (alt) AND portrait overlay
+            // (poster) — alt-only left the 16px poster showing.
+            setState(() {
+              widget.item.posterAlt = url;
+              widget.item.poster = url;
+            });
+          }).catchError((Object _) {});
+        }
+      }
       // JAV merges by code; adult merges by title. Western main
       // video comes from ONE website: no cross-site live merge.
       if (!_western && (_kind == 'jav' || _kind == 'adult')) {
@@ -7852,7 +8096,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           ..sort((AdultServer a, AdultServer b) {
             final int? ladder = _ladderFirst(a, b);
             if (ladder != null) return ladder;
-            if (a.status != b.status) return b.status.compareTo(a.status);
+            if (_effStatus(a) != _effStatus(b)) {
+        return _effStatus(b).compareTo(_effStatus(a));
+      }
             final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
             final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
             if (sa != sb) return sb.compareTo(sa);
@@ -8040,7 +8286,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   static int _serverOrder(AdultServer a, AdultServer b) {
     final int? ladder = _ladderFirst(a, b);
     if (ladder != null) return ladder;
-    if (a.status != b.status) return b.status.compareTo(a.status);
+    if (_effStatus(a) != _effStatus(b)) {
+        return _effStatus(b).compareTo(_effStatus(a));
+      }
     if (a.uncensored != b.uncensored) return a.uncensored ? -1 : 1;
     final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
     final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
@@ -8239,7 +8487,10 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 // rule queued the tap LAST behind green 240p, so
                 // manual 720P sat black behind the wrong rung
                 // (Part8/29). Red taps still queue last.
-                (first.site == 'noodlemagazine' && first.status >= 1) ||
+                ((first.site == 'noodlemagazine' ||
+                        first.site == 'xhamster' ||
+                        first.site == 'xnxx') &&
+                    first.status >= 1) ||
                 !usable.any((AdultServer s) => s.status == 2)
             ? <AdultServer>[first, ...usable]
             : <AdultServer>[...usable, first]);
@@ -8523,7 +8774,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                         avatar: const Icon(Icons.person, size: 16),
                         label: Text(actress),
                         onPressed: () =>
-                            push(ActressProfileScreen(name: actress)),
+                            push(ActressProfileScreen(
+                                name: actress, javTheme: true)),
                       ),
                     if (studio.isNotEmpty)
                       ActionChip(
@@ -8610,9 +8862,12 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                     padding: const EdgeInsets.only(top: 8),
                     child: Text(
                         _detailFailed
-                            ? tr(_western || _verify.isEmpty
-                                ? 'Stream not found — tap Retry'
-                                : 'Stream not found — tap Retry / Verify')
+                            ? tr(item.site == 'hqporner' &&
+                                    hqpornerDeadKnown(item.url)
+                                ? 'This video was removed from HQPorner'
+                                : _western || _verify.isEmpty
+                                    ? 'Stream not found — tap Retry'
+                                    : 'Stream not found — tap Retry / Verify')
                             : _note,
                         style: const TextStyle(fontSize: 12)),
                   ),
@@ -8729,7 +8984,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                       children: <Widget>[
                         GestureDetector(
                           onTap: () =>
-                              push(ActressProfileScreen(name: actress)),
+                              push(ActressProfileScreen(
+                                name: actress, javTheme: true)),
                           child: SizedBox(
                             width: 84,
                             child: Column(
@@ -8986,11 +9242,27 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
   bool _moreBusy = false;
   bool _moreEnd = false;
   int _moreFails = 0;
+  final AdultSearchFilter _filter = AdultSearchFilter();
+  bool _savedOnly = false;
+  List<JavItem> get _shown {
+    List<JavItem> out = adultFilterApply(_western, _filter, ignoreTrailer: true);
+    if (_savedOnly) {
+      out = <JavItem>[
+        for (final JavItem i in out)
+          if (javSaved.has(i.url) ||
+              (i.code.isNotEmpty && javSaved.has(i.code)))
+            i,
+      ];
+    }
+    return out;
+  }
 
   @override
   void initState() {
     super.initState();
     _scroll.controller.addListener(_maybeMore);
+    _filter.load().then((_) { if (mounted) setState(() {}); });
+    javSaved.load();
     gateLoad(() {
       JavCatalogue.instance.loadLogos().then((_) {
         if (mounted) setState(() {});
@@ -9005,13 +9277,9 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
   /// before the end / on a short page, no Load more tap.
   void _maybeMore() {
     if (_busy || _moreBusy || _moreEnd || _western.isEmpty) return;
-    if (_scroll.nearEnd) _moreStudio();
+    if (_scroll.atBottom) _moreStudio();
   }
 
-  void _queueMaybeMore() =>
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _maybeMore();
-      });
 
   Future<void> _studioSearch() async {
     final String q = _q.trim();
@@ -9053,7 +9321,6 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
       if (kDebugMode) debugPrint('studio search failed: $e');
     } finally {
       if (mounted && gen == _searchGen) setState(() => _busy = false);
-      _queueMaybeMore();
     }
   }
 
@@ -9105,7 +9372,6 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
       }
     } finally {
       if (mounted) setState(() => _moreBusy = false);
-      _queueMaybeMore();
     }
   }
 
@@ -9183,13 +9449,59 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
               onSubmitted: (_) => _studioSearch(),
             ),
           ),
+          if (_q.trim().isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              child: AdultFilterBar(
+                showTrailer: false,
+                filter: _filter,
+                savedOnly: _savedOnly,
+                onChanged: (bool trailerChanged) {
+                  setState(() {});
+                  if (trailerChanged) _studioSearch();
+                },
+                onSavedOnly: (bool v) =>
+                    setState(() => _savedOnly = v),
+                onCategory: () async {
+                  final String? name =
+                      await adultCategorySheet(context);
+                  if (name == null || !mounted) return;
+                  pushOnce(
+                      context,
+                      opaqueRoute<void>(
+                          (_) => _AdultCategoryScreen(name: name)));
+                },
+              ),
+            ),
           if (_busy) const LinearProgressIndicator(),
-          if (_western.isNotEmpty)
+          if (_shown.isNotEmpty)
             Expanded(
-                child: _grid(context, _western,
+                child: _grid(context, _shown,
                     wide: true,
+                    bottomPad: true,
                     controller: _scroll.controller,
                     loadingMore: _moreBusy))
+          else if (_searched &&
+              !_busy &&
+              _western.isNotEmpty &&
+              !_moreEnd)
+            // Filtered-empty: scrollable surface on the results
+            // controller so bottom-scroll can fetch page 2+
+            // (logo grid / Center left pagination dead).
+            Expanded(
+                child: ListView(
+              controller: _scroll.controller,
+              physics: const AlwaysScrollableScrollPhysics(),
+              children: <Widget>[
+                const Padding(
+                    padding: EdgeInsets.only(top: 24),
+                    child: Center(
+                        child: Text(
+                            'Nothing matches the filter — widen the duration'))),
+                SizedBox(
+                    height: MediaQuery.sizeOf(context).height * 1.2),
+              ],
+            ))
           else if (_searched && !_busy && studios.isEmpty)
             Expanded(
                 child: Center(
@@ -10666,21 +10978,67 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     // Catalogue rows stay first, no dup urls. Photos fetch in
     // parallel (old phxStarLoad), merged per source.
     final bool jav = _jav || _star == null || _star!.cat == 'jv';
-    fetchStarGalleries(widget.name, _star?.aliases ?? <String>[],
-        jav: jav, onGalleries: (List<StarGallery> fresh) {
-      if (!mounted || !AdultGate.open) return;
-      final Set<String> seen =
-          _galleries.map((StarGallery g) => g.url).toSet();
-      setState(() => _galleries = <StarGallery>[
-            ..._galleries,
-            ...fresh.where((StarGallery g) => seen.add(g.url)),
-          ]);
-    }).then((_) {
-      if (mounted) setState(() => _photosBusy = false);
-    }).catchError((Object e) {
-      if (kDebugMode) debugPrint('star photos failed: $e');
-      if (mounted) setState(() => _photosBusy = false);
-    });
+    // Photo source set is strict (Ruposh 2026-12-25): JAV =
+    // EroPuru/JavPics/Mitaku only, western = PornPics/Babepedia/
+    // Freeones only. Type evidence order: seed cat when the star
+    // row is known; JAV context (javTheme) when name-only; a
+    // name-only unknown resolves through the stars seed first
+    // (exact name/alias) instead of defaulting to JAV, so a
+    // western actress never gets JAV sources or vice versa.
+    void startPhotos(bool photoJav, List<String> aliases) {
+      fetchStarGalleries(widget.name, aliases,
+          jav: photoJav, onGalleries: (List<StarGallery> fresh) {
+        if (!mounted || !AdultGate.open) return;
+        final Set<String> seen =
+            _galleries.map((StarGallery g) => g.url).toSet();
+        setState(() => _galleries = <StarGallery>[
+              ..._galleries,
+              ...fresh.where((StarGallery g) => seen.add(g.url)),
+            ]);
+      }).then((_) {
+        if (mounted) setState(() => _photosBusy = false);
+      }).catchError((Object e) {
+        if (kDebugMode) debugPrint('star photos failed: $e');
+        if (mounted) setState(() => _photosBusy = false);
+      });
+    }
+
+    if (_star != null) {
+      startPhotos(_star!.cat == 'jv', _star!.aliases);
+    } else if (_jav) {
+      startPhotos(true, const <String>[]);
+    } else {
+      fetchStars()
+          .timeout(const Duration(seconds: 3),
+              onTimeout: () => <StarItem>[])
+          .then((List<StarItem> r) {
+        if (!mounted || !AdultGate.open) return;
+        final String want = widget.name.trim().toLowerCase();
+        StarItem? hit;
+        for (final StarItem st in r) {
+          final bool match = st.name.trim().toLowerCase() == want ||
+              st.aliases
+                  .any((String a) => a.trim().toLowerCase() == want);
+          if (!match) continue;
+          // Same name in both industries: non-JAV context takes
+          // the non-JAV row, never a mixed source set.
+          if (st.cat != 'jv') {
+            hit = st;
+            break;
+          }
+          hit ??= st;
+        }
+        if (hit != null && _starByName == null) {
+          setState(() => _starByName = hit);
+        }
+        startPhotos(hit?.cat == 'jv', hit?.aliases ?? const <String>[]);
+      }).catchError((Object e) {
+        if (kDebugMode) debugPrint('star photo type failed: $e');
+        if (mounted && AdultGate.open) {
+          startPhotos(false, const <String>[]);
+        }
+      });
+    }
     void mergeLive(List<JavItem> items) {
       if (!mounted || !AdultGate.open || items.isEmpty) return;
       final Set<String> seen = _vids.map((JavItem i) => i.url).toSet();
@@ -15019,6 +15377,333 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
   }
 }
 
+// ------------------------------------- adult search filter (old app)
+// Old index.html tf* system (nf-dur panel): Filter toggle expands
+// Duration Min-Max custom inputs + clear, preset chips
+// Any/10+/20+/30+/60+, Trailer 0-3 min chip, sort chips
+// Best/Views/Longest/Shortest (tap active sort again = Best),
+// heart saved chip with count, Category button beside Filter.
+// tfOk applied ONLY to adult/studio search (anime exempt, JAV/
+// Movie never); client-side over seated cards, persisted in
+// settings (S.dmin/dmax/dtr/tsort). Trailer mode: only 0-3 min,
+// PissVids/AnalVids always fully shown; duration mode: known
+// duration inside min-max (unknown duration dropped, old tfOk).
+class AdultSearchFilter {
+  bool loaded = false;
+  int minMin = 0;
+  int maxMin = 0;
+  bool trailerOnly = false;
+  String sort = 'best'; // best | views | long | short
+  bool get active =>
+      trailerOnly || minMin > 0 || maxMin > 0 || sort != 'best';
+
+  Future<void> load() async {
+    try {
+      final String? raw = await getPref('adultFilter');
+      if (raw == null || raw.isEmpty) return;
+      final dynamic j = jsonDecode(raw);
+      if (j is! Map) return;
+      minMin = ((j['min'] as num?)?.toInt() ?? 0).clamp(0, 9999);
+      maxMin = ((j['max'] as num?)?.toInt() ?? 0).clamp(0, 9999);
+      trailerOnly = j['trailerOnly'] == true;
+      final String s = '${j['sort'] ?? 'best'}';
+      sort = switch (s) {
+        'views' || 'long' || 'short' => s,
+        'longest' => 'long',
+        'shortest' => 'short',
+        _ => 'best',
+      };
+    } catch (e) {
+      if (kDebugMode) debugPrint('adult filter load failed: $e');
+    } finally {
+      loaded = true;
+    }
+  }
+
+  Future<void> save() => setPref(
+      'adultFilter',
+      jsonEncode(<String, dynamic>{
+        'min': minMin,
+        'max': maxMin,
+        'trailerOnly': trailerOnly,
+        'sort': sort,
+      }));
+}
+
+/// Old tfOk + tfCmp over seated adult-search cards. Best keeps
+/// the search order; Views/Longest/Shortest sort by the real
+/// listing values (unknown views last, unknown duration last
+/// for Shortest), stable for ties.
+List<JavItem> adultFilterApply(
+    List<JavItem> items, AdultSearchFilter f,
+    {bool ignoreTrailer = false}) {
+  _learnDurations(items);
+  bool ok(JavItem i) {
+    if (f.trailerOnly) {
+      if (ignoreTrailer) return true;
+      if (i.site == 'pissvids' || i.site == 'analvids') return true;
+      final int d = _durationFor(i);
+      return d > 0 && d <= 180;
+    }
+    if (f.minMin <= 0 && f.maxMin <= 0) return true;
+    final int d = _durationFor(i);
+    return d > 0 &&
+        (f.minMin <= 0 || d >= f.minMin * 60) &&
+        (f.maxMin <= 0 || d <= f.maxMin * 60);
+  }
+
+  final List<(int, JavItem)> rows = <(int, JavItem)>[
+    for (int n = 0; n < items.length; n++)
+      if (ok(items[n])) (n, items[n]),
+  ];
+  int cmp((int, JavItem) a, (int, JavItem) b) {
+    final int r = switch (f.sort) {
+      'views' => (b.$2.views <= 0 ? -1 : b.$2.views)
+          .compareTo(a.$2.views <= 0 ? -1 : a.$2.views),
+      'long' => _durationFor(b.$2).compareTo(_durationFor(a.$2)),
+      'short' => (_durationFor(a.$2) <= 0
+              ? 1 << 30
+              : _durationFor(a.$2))
+          .compareTo(
+              _durationFor(b.$2) <= 0 ? 1 << 30 : _durationFor(b.$2)),
+      _ => 0,
+    };
+    return r != 0 ? r : a.$1.compareTo(b.$1);
+  }
+
+  rows.sort(cmp);
+  return <JavItem>[for (final (int, JavItem) r in rows) r.$2];
+}
+
+/// Old nf-dur bar: [Filter] [Category] buttons; Filter expands
+/// the duration/preset/trailer/sort/saved panel in place.
+/// onChanged fires after every real change (already persisted);
+/// trailerChanged tells the parent a re-search is owed because
+/// trailer cards are only fetched in trailer mode.
+class AdultFilterBar extends StatefulWidget {
+  const AdultFilterBar(
+      {super.key,
+      required this.filter,
+      required this.savedOnly,
+      required this.onChanged,
+      required this.onSavedOnly,
+      required this.onCategory,
+      this.showTrailer = true});
+  final bool showTrailer;
+  final AdultSearchFilter filter;
+  final bool savedOnly;
+  final void Function(bool trailerChanged) onChanged;
+  final void Function(bool savedOnly) onSavedOnly;
+  final VoidCallback onCategory;
+  @override
+  State<AdultFilterBar> createState() => _AdultFilterBarState();
+}
+
+class _AdultFilterBarState extends State<AdultFilterBar> {
+  bool _open = false;
+  late final TextEditingController _minBox =
+      TextEditingController(text: _txt(widget.filter.minMin));
+  late final TextEditingController _maxBox =
+      TextEditingController(text: _txt(widget.filter.maxMin));
+  static String _txt(int v) => v > 0 ? '$v' : '';
+  final FocusNode _minF = FocusNode();
+  final FocusNode _maxF = FocusNode();
+
+  @override
+  void didUpdateWidget(AdultFilterBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Persisted filter may load after first build: resync the
+    // Min/Max boxes (only when not being edited into a
+    // different value than the filter already holds).
+    if (!_minF.hasFocus && _minBox.text != _txt(widget.filter.minMin)) {
+      _minBox.text = _txt(widget.filter.minMin);
+    }
+    if (!_maxF.hasFocus && _maxBox.text != _txt(widget.filter.maxMin)) {
+      _maxBox.text = _txt(widget.filter.maxMin);
+    }
+  }
+
+  @override
+  void dispose() {
+    _minF.dispose();
+    _maxF.dispose();
+    _minBox.dispose();
+    _maxBox.dispose();
+    super.dispose();
+  }
+
+  void _syncBoxes() {
+    _minBox.text = _txt(widget.filter.minMin);
+    _maxBox.text = _txt(widget.filter.maxMin);
+  }
+
+  void _changed({bool trailerChanged = false}) {
+    widget.filter.save();
+    setState(_syncBoxes);
+    widget.onChanged(trailerChanged);
+  }
+
+  Widget _chip(String label, bool on, VoidCallback tap) =>
+      ChoiceChip(
+        label: Text(label),
+        selected: on,
+        visualDensity: VisualDensity.compact,
+        onSelected: (_) => tap(),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final AdultSearchFilter f = widget.filter;
+    return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(children: <Widget>[
+            ChoiceChip(
+              label: Text(tr('Filter')),
+              selected: _open || f.active || widget.savedOnly,
+              onSelected: (_) => setState(() => _open = !_open),
+            ),
+            const SizedBox(width: 8),
+            ActionChip(
+              label: Text(tr('Category')),
+              onPressed: widget.onCategory,
+            ),
+          ]),
+          if (_open) ...<Widget>[
+            const SizedBox(height: 10),
+            Row(children: <Widget>[
+              Text(tr('Duration')),
+              const SizedBox(width: 10),
+              SizedBox(
+                width: 76,
+                child: TextField(
+                  controller: _minBox,
+                  focusNode: _minF,
+                  keyboardType: TextInputType.number,
+                  decoration: InputDecoration(
+                      hintText: tr('Min'), isDense: true),
+                  onSubmitted: (String v) {
+                    final bool wasTrailer = f.trailerOnly;
+                    f.minMin =
+                        (int.tryParse(v.trim()) ?? 0).clamp(0, 9999);
+                    f.trailerOnly = false;
+                    _changed(trailerChanged: wasTrailer);
+                  },
+                ),
+              ),
+              const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 6),
+                  child: Text('–')),
+              SizedBox(
+                width: 76,
+                child: TextField(
+                  controller: _maxBox,
+                  focusNode: _maxF,
+                  keyboardType: TextInputType.number,
+                  decoration: InputDecoration(
+                      hintText: tr('Max'), isDense: true),
+                  onSubmitted: (String v) {
+                    final bool wasTrailer = f.trailerOnly;
+                    f.maxMin =
+                        (int.tryParse(v.trim()) ?? 0).clamp(0, 9999);
+                    f.trailerOnly = false;
+                    _changed(trailerChanged: wasTrailer);
+                  },
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(tr('min')),
+              const Spacer(),
+              IconButton(
+                tooltip: tr('Clear'),
+                icon: const Icon(Icons.close),
+                onPressed: () {
+                  // Old tf-dur-clear: duration, trailer and sort
+                  // all reset to Best/Any.
+                  final bool wasTrailer = f.trailerOnly;
+                  f.minMin = 0;
+                  f.maxMin = 0;
+                  f.trailerOnly = false;
+                  f.sort = 'best';
+                  _changed(trailerChanged: wasTrailer);
+                },
+              ),
+            ]),
+            Wrap(spacing: 8, runSpacing: 4, children: <Widget>[
+              for (final int p in const <int>[0, 10, 20, 30, 60])
+                _chip(p == 0 ? tr('Any') : '$p+',
+                    !f.trailerOnly &&
+                        ((p == 0 && f.minMin <= 0 && f.maxMin <= 0) ||
+                            (p > 0 && f.minMin == p && f.maxMin <= 0)), () {
+                  final bool wasTrailer = f.trailerOnly;
+                  // Tap the active preset again = Any (old).
+                  f.minMin =
+                      (p > 0 && f.minMin == p && f.maxMin <= 0)
+                          ? 0
+                          : p;
+                  f.maxMin = 0;
+                  f.trailerOnly = false;
+                  _changed(trailerChanged: wasTrailer);
+                }),
+              if (widget.showTrailer)
+              _chip('${tr('Trailer')} 0–3 ${tr('min')}', f.trailerOnly,
+                  () {
+                f.trailerOnly = !f.trailerOnly;
+                f.minMin = 0;
+                f.maxMin = f.trailerOnly ? 3 : 0;
+                _changed(trailerChanged: true);
+              }),
+            ]),
+            const SizedBox(height: 4),
+            Wrap(spacing: 8, runSpacing: 4, children: <Widget>[
+              for (final (String, String) o
+                  in const <(String, String)>[
+                ('best', 'Best'),
+                ('views', 'Views'),
+                ('long', 'Longest'),
+                ('short', 'Shortest'),
+              ])
+                _chip(tr(o.$2), f.sort == o.$1, () {
+                  // Tap active sort again = Best (old).
+                  f.sort = f.sort == o.$1 ? 'best' : o.$1;
+                  _changed();
+                }),
+              ValueListenableBuilder<Set<String>>(
+                valueListenable: javSaved.ids,
+                builder: (BuildContext c, Set<String> ids,
+                        Widget? w) =>
+                    _chip('♥ ${ids.length}', widget.savedOnly,
+                        () => widget.onSavedOnly(!widget.savedOnly)),
+              ),
+            ]),
+          ],
+        ]);
+  }
+}
+
+/// Old Category sheet (catSheet): pick a category, it becomes
+/// the adult search query. Names are the hub's real 55.
+Future<String?> adultCategorySheet(BuildContext context) =>
+    showModalBottomSheet<String>(
+      context: context,
+      builder: (BuildContext c) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: <Widget>[
+            ListTile(
+                title: Text(tr('Category'),
+                    style: const TextStyle(
+                        fontWeight: FontWeight.w800))),
+            for (final String name in _adultCategories)
+              ListTile(
+                title: Text(name),
+                onTap: () => Navigator.of(c).pop(name),
+              ),
+          ],
+        ),
+      ),
+    );
+
 // ------------------------------------------- western / generic / indian
 
 class WesternScreen extends StatefulWidget {
@@ -15040,10 +15725,9 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
   // Busy from frame one when a query arrives: no not-found flash.
   bool _busy = false;
   bool _searched = false;
-  bool _keepTrailers = false;
-  int _minMin = 0; // duration filter, minutes; 0 = any
-  int _maxMin = 0;
-  String _sort = 'relevance'; // relevance | longest | shortest | sources
+  // Old-app adult filter (shared with Show Adult Content).
+  final AdultSearchFilter _filter = AdultSearchFilter();
+  bool _savedOnly = false;
   int _searchGen = 0;
   int _page = 1;
   bool _moreBusy = false;
@@ -15065,177 +15749,32 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
   }
 
   Future<void> _loadFilter() async {
-    try {
-      final String? raw = await getPref('adultFilter');
-      if (raw == null || raw.isEmpty) return;
-      final dynamic j = jsonDecode(raw);
-      if (j is! Map || !mounted) return;
-      setState(() {
-        _minMin = (j['min'] as num?)?.toInt() ?? 0;
-        _maxMin = (j['max'] as num?)?.toInt() ?? 0;
-        _keepTrailers = j['trailers'] == true;
-        final String sort = '${j['sort'] ?? 'relevance'}';
-        if (const <String>['relevance', 'longest', 'shortest', 'sources']
-            .contains(sort)) {
-          _sort = sort;
-        }
-      });
-    } catch (e) {
-      if (kDebugMode) debugPrint('adult filter load failed: $e');
-    }
+    await _filter.load();
+    await javSaved.load();
+    if (mounted) setState(() {});
   }
 
-  Future<void> _saveFilter() => setPref(
-      'adultFilter',
-      jsonEncode(<String, dynamic>{
-        'min': _minMin,
-        'max': _maxMin,
-        'trailers': _keepTrailers,
-        'sort': _sort,
-      }));
-
-  /// Duration min-max + sort over the fetched list. Unknown duration
-  /// (0) is kept: dropping it would silently hide sources whose
-  /// length the site never printed.
+  /// Old tfOk/tfCmp over the fetched list (+ heart saved-only).
   List<JavItem> get _shown {
-    // Known duration = own or twin-learned (62): a card badged
-    // from its twin listing must filter/sort by that same
-    // duration, not as unknown. Learn first (learn-once, cheap).
-    _learnDurations(_items);
-    final List<JavItem> out = <JavItem>[
-      for (final JavItem i in _items)
-        if (_durationFor(i) <= 0 ||
-            ((_minMin <= 0 || _durationFor(i) >= _minMin * 60) &&
-                (_maxMin <= 0 || _durationFor(i) <= _maxMin * 60)))
-          i,
-    ];
-    switch (_sort) {
-      case 'longest':
-        out.sort((JavItem a, JavItem b) =>
-            _durationFor(b).compareTo(_durationFor(a)));
-      case 'shortest':
-        out.sort((JavItem a, JavItem b) =>
-            (_durationFor(a) <= 0 ? 1 << 30 : _durationFor(a))
-                .compareTo(_durationFor(b) <= 0 ? 1 << 30 : _durationFor(b)));
-      case 'sources':
-        out.sort((JavItem a, JavItem b) =>
-            b.sources.length.compareTo(a.sources.length));
+    List<JavItem> out = adultFilterApply(_items, _filter);
+    if (_savedOnly) {
+      out = <JavItem>[
+        for (final JavItem i in out)
+          if (javSaved.has(i.url) ||
+              (i.code.isNotEmpty && javSaved.has(i.code)))
+            i,
+      ];
     }
     return out;
   }
 
-  void _openFilter() {
-    final TextEditingController minBox =
-        TextEditingController(text: _minMin > 0 ? '$_minMin' : '');
-    final TextEditingController maxBox =
-        TextEditingController(text: _maxMin > 0 ? '$_maxMin' : '');
-    String sort = _sort;
-    bool trailers = _keepTrailers;
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (BuildContext c) => StatefulBuilder(
-        builder: (BuildContext c, StateSetter setSheet) => Padding(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
-          child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
-            const Text('Filter',
-                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
-            const SizedBox(height: 12),
-            Row(children: <Widget>[
-              Expanded(
-                child: TextField(
-                  controller: minBox,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                      labelText: 'Min minutes', border: OutlineInputBorder()),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: TextField(
-                  controller: maxBox,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                      labelText: 'Max minutes', border: OutlineInputBorder()),
-                ),
-              ),
-            ]),
-            SwitchListTile(
-              title: const Text('Show trailers (0-3 min)'),
-              subtitle:
-                  const Text('PissVids/AnalVids always fully shown'),
-              value: trailers,
-              onChanged: (bool v) => setSheet(() => trailers = v),
-            ),
-            Wrap(spacing: 8, children: <Widget>[
-              for (final (String, String) o in const <(String, String)>[
-                ('relevance', 'Relevance'),
-                ('longest', 'Longest'),
-                ('shortest', 'Shortest'),
-                ('sources', 'Most sources'),
-              ])
-                ChoiceChip(
-                  label: Text(o.$2),
-                  selected: sort == o.$1,
-                  onSelected: (_) => setSheet(() => sort = o.$1),
-                ),
-            ]),
-            const SizedBox(height: 14),
-            Row(children: <Widget>[
-              TextButton(
-                onPressed: () {
-                  setSheet(() {
-                    minBox.clear();
-                    maxBox.clear();
-                    sort = 'relevance';
-                    trailers = false;
-                  });
-                },
-                child: const Text('Reset'),
-              ),
-              const Spacer(),
-              FilledButton(
-                onPressed: () {
-                  final bool trailerChanged = trailers != _keepTrailers;
-                  setState(() {
-                    _minMin = int.tryParse(minBox.text.trim()) ?? 0;
-                    _maxMin = int.tryParse(maxBox.text.trim()) ?? 0;
-                    if (_maxMin > 0 && _minMin > _maxMin) {
-                      final int t = _minMin;
-                      _minMin = _maxMin;
-                      _maxMin = t;
-                    }
-                    _sort = sort;
-                    _keepTrailers = trailers;
-                  });
-                  _saveFilter();
-                  Navigator.of(c).pop();
-                  if (trailerChanged && _box.text.trim().isNotEmpty) {
-                    _search();
-                  }
-                },
-                child: const Text('Apply'),
-              ),
-            ]),
-          ]),
-        ),
-      ),
-    ).whenComplete(() {
-      minBox.dispose();
-      maxBox.dispose();
-    });
-  }
-
-  /// Infinite scroll (62): next page prefetches ~9 rows before
-  /// the end / on a short (filtered) page, no Load more tap.
+  /// Bottom-scroll pagination (Ruposh 2026-12-25): page 2,3,4...
+  /// load only at the very bottom, never prefetched mid-scroll.
   void _maybeMore() {
     if (_busy || _moreBusy || _moreEnd || _items.isEmpty) return;
-    if (_scroll.nearEnd) _more();
+    if (_scroll.atBottom) _more();
   }
 
-  void _queueMaybeMore() =>
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _maybeMore();
-      });
 
   Future<void> _search({bool preserve = false}) async {
     final String q = _box.text.trim();
@@ -15263,7 +15802,7 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
       // screen already did.
       final List<JavItem> r = await westernSearch(q,
           enabled: AdultGate.enabledSiteIds,
-          keepTrailers: _keepTrailers,
+          keepTrailers: _filter.trailerOnly,
           onItems: (List<JavItem> incoming) {
         if (!mounted || gen != _searchGen) return;
         final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
@@ -15302,7 +15841,6 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
           _searched = true;
         });
       }
-      _queueMaybeMore();
     }
   }
 
@@ -15314,13 +15852,12 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
     final int gen = _searchGen;
     setState(() => _moreBusy = true);
     final int before = _items.length;
-    final int shownBefore = _shown.length;
     try {
       // Progressive like page 1 (62 batch late): per-site cards
       // append deduped as they land, not one late mixed batch.
       final List<JavItem> r = await westernSearch(q,
           enabled: AdultGate.enabledSiteIds,
-          keepTrailers: _keepTrailers,
+          keepTrailers: _filter.trailerOnly,
           page: _page + 1, onItems: (List<JavItem> incoming) {
         if (!mounted || gen != _searchGen) return;
         final Set<String> seen = _items.map((JavItem e) => e.url).toSet();
@@ -15354,12 +15891,8 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
       }
     } finally {
       if (mounted) setState(() => _moreBusy = false);
-      // Chain only if the filtered grid actually grew (or a
-      // bounded retry is owed): a page the duration filter hides
-      // whole must not auto-fetch every remaining page.
-      if (_shown.length > shownBefore || _moreFails > 0) {
-        _queueMaybeMore();
-      }
+      // No auto-chain (Ruposh 2026-12-25): next page only on
+      // the next bottom scroll, never by itself.
     }
   }
 
@@ -15405,10 +15938,6 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
                           },
                         ),
                       IconButton(
-                          tooltip: 'Filter',
-                          icon: const Icon(Icons.tune),
-                          onPressed: _openFilter),
-                      IconButton(
                           icon: const Icon(Icons.travel_explore),
                           onPressed: _search),
                     ]),
@@ -15418,18 +15947,27 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
               onSubmitted: (_) => _search(),
             ),
           ),
-          SwitchListTile(
-            dense: true,
-            title: const Text('Show trailers (0-3 min)'),
-            subtitle:
-                const Text('PissVids/AnalVids always fully shown'),
-            value: _keepTrailers,
-            onChanged: (bool v) {
-              setState(() => _keepTrailers = v);
-              _saveFilter();
-              // Toggle used to do nothing until a manual re-search.
-              if (_box.text.trim().isNotEmpty) _search();
-            },
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+            child: AdultFilterBar(
+              filter: _filter,
+              savedOnly: _savedOnly,
+              onChanged: (bool trailerChanged) {
+                setState(() {});
+                // Trailer cards are only fetched in trailer
+                // mode: toggling it re-runs the search.
+                if (trailerChanged && _box.text.trim().isNotEmpty) {
+                  _search();
+                }
+              },
+              onSavedOnly: (bool v) => setState(() => _savedOnly = v),
+              onCategory: () async {
+                final String? name = await adultCategorySheet(context);
+                if (name == null || !mounted) return;
+                _box.text = _categoryQuery(name);
+                _search();
+              },
+            ),
           ),
           _verifyChips(_verify, _verifyOpened, _box.text.trim(),
               () async {
@@ -15438,7 +15976,27 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
           if (_busy) const LinearProgressIndicator(),
           Expanded(
             child: _shown.isEmpty
-                ? Center(
+                ? (_items.isNotEmpty && !_moreEnd
+                    // Filtered-empty: keep a scrollable surface
+                    // so bottom-scroll can still fetch page 2+
+                    // (unmounted grid = pagination dead).
+                    ? ListView(
+                        controller: _scroll.controller,
+                        physics:
+                            const AlwaysScrollableScrollPhysics(),
+                        children: <Widget>[
+                          const Padding(
+                              padding: EdgeInsets.only(top: 24),
+                              child: Center(
+                                  child: Text(
+                                      'Nothing matches the filter — widen the duration'))),
+                          SizedBox(
+                              height: MediaQuery.sizeOf(context)
+                                      .height *
+                                  1.2),
+                        ],
+                      )
+                    : Center(
                     child: _busy
                         ? const Column(
                             mainAxisSize: MainAxisSize.min,
@@ -15452,8 +16010,9 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
                             ? (_items.isEmpty
                                 ? tr('Nothing found')
                                 : tr('Nothing matches the filter — widen the duration'))
-                            : 'Search to load videos'))
+                            : 'Search to load videos')))
                 : _grid(context, _shown,
+                    bottomPad: true,
                     controller: _scroll.controller,
                     loadingMore: _moreBusy),
           ),
@@ -15517,12 +16076,17 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
     gateLoad(() => _load(''));
   }
 
-  /// Infinite scroll (62): next page prefetches ~9 rows before
-  /// the end / on a short page; Pordax mode pages its own grid.
+  /// Browse infinite scroll (62): next page prefetches ~9 rows
+  /// before the end / on a short page. SEARCH is bottom-only
+  /// (Ruposh 2026-12-25): page 2+ loads only at the very
+  /// bottom, never prefetched while reading. Pordax category
+  /// browse pages its own grid below.
   void _maybeMore() {
     if (_page1Busy || _moreBusy || _moreEnd || _items.isEmpty) return;
     if (widget.title == 'Hentai' && _pordaxFilter.isNotEmpty) return;
-    if (_scroll.nearEnd) _more();
+    if (_query.isNotEmpty ? _scroll.atBottom : _scroll.nearEnd) {
+      _more();
+    }
   }
 
   void _maybeMorePordax() {
@@ -15533,7 +16097,9 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   void _queueMaybeMore() =>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        _maybeMore();
+        // Search never auto-chains (bottom-scroll only, Ruposh
+        // 2026-12-25); browse short-page chaining kept.
+        if (_query.isEmpty) _maybeMore();
         _maybeMorePordax();
       });
 
@@ -15902,10 +16468,12 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 itemCount: _pordaxSearchItems.length,
                 itemBuilder: (BuildContext context, int i) => SizedBox(
-                  width: 190,
+                  // Portrait 3/4 poster in the 168-high strip.
+                  width: 126,
                   child: Padding(
                     padding: const EdgeInsets.only(right: 10),
-                    child: PordaxCard(post: _pordaxSearchItems[i]),
+                    child: PordaxCard(
+                        post: _pordaxSearchItems[i], portrait: true),
                   ),
                 ),
               ),
@@ -15922,11 +16490,14 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                           crossAxisCount: 2,
                           crossAxisSpacing: 10,
                           mainAxisSpacing: 12,
-                          childAspectRatio: 1.18,
+                          // Hentai anime rows: portrait 3/4 poster
+                          // like the Hanime/HentaiHaven grid.
+                          childAspectRatio: 3 / 4,
                         ),
                         itemCount: _pordaxItems.length,
                         itemBuilder: (BuildContext context, int i) =>
-                            PordaxCard(post: _pordaxItems[i]),
+                            PordaxCard(
+                                post: _pordaxItems[i], portrait: true),
                       ))
                 : _items.isEmpty && !_busy
                 ? Center(
@@ -15959,6 +16530,8 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                     ),
                   )
                 : _grid(context, _items,
+                    portrait: widget.title == 'Hentai',
+                    bottomPad: _query.isNotEmpty,
                     controller: _scroll.controller,
                     loadingMore: _moreBusy),
           ),
@@ -16071,8 +16644,12 @@ class _IndianPlatformsState extends State<IndianPlatformsScreen>
 /// Shared by Indian Platforms titles, Vivamax/TBONX, Hentai anime
 /// rows and Show 'Adult Web Series' search.
 class PordaxCard extends StatelessWidget {
-  const PordaxCard({super.key, required this.post});
+  const PordaxCard({super.key, required this.post, this.portrait = false});
   final PordaxPost post;
+  // Hentai anime rows only: portrait 3/4 poster, chip on poster,
+  // no title row under it (same card as Hanime/HentaiHaven).
+  // Indian/Vivamax/TBONX/web-series keep 16:9 + title.
+  final bool portrait;
 
   @override
   Widget build(BuildContext context) {
@@ -16092,26 +16669,55 @@ class PordaxCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           AspectRatio(
-            aspectRatio: 16 / 9,
+            aspectRatio: portrait ? 3 / 4 : 16 / 9,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(12),
-              child: post.image.isEmpty
-                  ? _posterPlaceholder(context, post.title)
-                  : _ChainImage(
-                      candidates: _photoCandidates(post.image),
-                      cacheWidth: 480,
-                      placeholder: (BuildContext c, bool loading) =>
-                          _posterPlaceholder(c, post.title,
-                              loading: loading)),
+              child: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  if (post.image.isEmpty)
+                    _posterPlaceholder(context, post.title)
+                  else
+                    _ChainImage(
+                        candidates: _photoCandidates(post.image),
+                        cacheWidth: 480,
+                        placeholder: (BuildContext c, bool loading) =>
+                            _posterPlaceholder(c, post.title,
+                                loading: loading)),
+                  if (portrait && sub.isNotEmpty)
+                    Positioned(
+                      left: 6,
+                      bottom: 6,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.62),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.18)),
+                        ),
+                        child: Text(sub,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600)),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
-          const SizedBox(height: 4),
-          Text(post.title,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                  fontSize: 12, fontWeight: FontWeight.w600)),
-          if (sub.isNotEmpty)
+          if (!portrait) const SizedBox(height: 4),
+          if (!portrait)
+            Text(post.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 12, fontWeight: FontWeight.w600)),
+          if (!portrait && sub.isNotEmpty)
             Text(sub,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
@@ -16353,16 +16959,19 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
                 : GridView.builder(
                     controller: _scroll,
                     padding: const EdgeInsets.all(10),
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                       crossAxisCount: 2,
                       crossAxisSpacing: 10,
                       mainAxisSpacing: 12,
-                      childAspectRatio: 1.18,
+                      // Anime (hentai) rows portrait 3/4; Indian/
+                      // Vivamax/TBONX keep the 16:9 card extent.
+                      childAspectRatio:
+                          widget.section == 'anime' ? 3 / 4 : 1.18,
                     ),
                     itemCount: _items.length,
-                    itemBuilder: (BuildContext context, int i) =>
-                        PordaxCard(post: _items[i]),
+                    itemBuilder: (BuildContext context, int i) => PordaxCard(
+                        post: _items[i],
+                        portrait: widget.section == 'anime'),
                   ),
           ),
           if (_moreBusy)
@@ -17041,19 +17650,57 @@ class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
   bool _moreBusy = false;
   bool _moreEnd = false;
   int _moreFails = 0;
+  final AdultSearchFilter _filter = AdultSearchFilter();
+  bool _savedOnly = false;
+  List<JavItem> get _shown {
+    List<JavItem> out = adultFilterApply(_items, _filter, ignoreTrailer: true);
+    if (_savedOnly) {
+      out = <JavItem>[
+        for (final JavItem i in out)
+          if (javSaved.has(i.url) ||
+              (i.code.isNotEmpty && javSaved.has(i.code)))
+            i,
+      ];
+    }
+    return out;
+  }
 
-  /// Infinite scroll (62, Blacked): next page prefetches ~9 rows
-  /// before the end / on a short page, no Load more tap, and the
+  void _load() {
+    if (!AdultGate.open) return;
+    setState(() {
+      _busy = true;
+      _page = 1;
+      _moreEnd = false;
+      _moreFails = 0;
+      _items = <JavItem>[];
+    });
+    final Map<String, List<JavItem>> bySite =
+        <String, List<JavItem>>{};
+    studioSearch(widget.name,
+            enabled: AdultGate.enabledSiteIds,
+            onItems: (String siteId, List<JavItem> items) {
+      if (!mounted) return;
+      bySite[siteId] = <JavItem>[...?bySite[siteId], ...items];
+      setState(() => _items = _studioProgressive(bySite));
+    }).then((List<JavItem> r) {
+      if (!mounted) return;
+      setState(() {
+        _items = r;
+        _busy = false;
+      });
+    }).catchError((Object e) {
+      if (kDebugMode) debugPrint('platform search failed: $e');
+      if (mounted) setState(() => _busy = false);
+    });
+  }
+
+  /// Bottom-scroll pagination (Ruposh 2026-12-25): next page
+  /// only at the very bottom, never prefetched mid-scroll; the
   /// scroll position survives back from a card / re-enter.
   void _maybeMore() {
     if (_busy || _moreBusy || _moreEnd || _items.isEmpty) return;
-    if (_scroll.nearEnd) _more();
+    if (_scroll.atBottom) _more();
   }
-
-  void _queueMaybeMore() =>
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _maybeMore();
-      });
 
   Future<void> _more() async {
     if (_busy || _moreBusy || _moreEnd || !AdultGate.open) return;
@@ -17100,7 +17747,6 @@ class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
       }
     } finally {
       if (mounted) setState(() => _moreBusy = false);
-      _queueMaybeMore();
     }
   }
 
@@ -17108,31 +17754,9 @@ class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
   void initState() {
     super.initState();
     _scroll.controller.addListener(_maybeMore);
-    gateLoad(() {
-      // Progressive (Part2/61): Blacked blank-spinnered until
-      // the slowest studio site answered, then 8 FullPorn
-      // placeholders landed together. Cards now paint per site
-      // in rule order; thumbnails start with the first site.
-      final Map<String, List<JavItem>> bySite =
-          <String, List<JavItem>>{};
-      studioSearch(widget.name,
-              enabled: AdultGate.enabledSiteIds,
-              onItems: (String siteId, List<JavItem> items) {
-        if (!mounted) return;
-        bySite[siteId] = <JavItem>[...?bySite[siteId], ...items];
-        setState(() => _items = _studioProgressive(bySite));
-      }).then((List<JavItem> r) {
-        if (!mounted) return;
-        setState(() {
-          _items = r;
-          _busy = false;
-        });
-        _queueMaybeMore();
-      }).catchError((Object e) {
-        if (kDebugMode) debugPrint('platform search failed: $e');
-        if (mounted) setState(() => _busy = false);
-      });
-    });
+    _filter.load().then((_) { if (mounted) setState(() {}); });
+    javSaved.load();
+    gateLoad(_load);
   }
 
   @override
@@ -17163,12 +17787,60 @@ class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
                   ),
                 )
               : Column(children: <Widget>[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                    child: AdultFilterBar(
+                      showTrailer: false,
+                      filter: _filter,
+                      savedOnly: _savedOnly,
+                      onChanged: (bool trailerChanged) {
+                        setState(() {});
+                        if (trailerChanged) _load();
+                      },
+                      onSavedOnly: (bool v) =>
+                          setState(() => _savedOnly = v),
+                      onCategory: () async {
+                        final String? name =
+                            await adultCategorySheet(context);
+                        if (name == null || !mounted) return;
+                        pushOnce(
+                            context,
+                            opaqueRoute<void>((_) =>
+                                _AdultCategoryScreen(name: name)));
+                      },
+                    ),
+                  ),
                   if (_busy) const LinearProgressIndicator(),
                   Expanded(
-                      child: _grid(context, _items,
-                          wide: true,
-                          controller: _scroll.controller,
-                          loadingMore: _moreBusy)),
+                      child: _shown.isEmpty
+                          ? (_items.isNotEmpty && !_moreEnd
+                              // Filtered-empty: scrollable so
+                              // bottom-scroll fetches page 2+.
+                              ? ListView(
+                                  controller: _scroll.controller,
+                                  physics:
+                                      const AlwaysScrollableScrollPhysics(),
+                                  children: <Widget>[
+                                    const Padding(
+                                        padding: EdgeInsets.only(top: 24),
+                                        child: Center(
+                                            child: Text(
+                                                'Nothing matches the filter — widen the duration'))),
+                                    SizedBox(
+                                        height:
+                                            MediaQuery.sizeOf(context)
+                                                    .height *
+                                                1.2),
+                                  ],
+                                )
+                              : const Center(
+                                  child: Text(
+                                      'Nothing matches the filter — widen the duration')))
+                          : _grid(context, _shown,
+                              wide: true,
+                              bottomPad: true,
+                              controller: _scroll.controller,
+                              loadingMore: _moreBusy)),
                 ]),
     );
   }

@@ -12,6 +12,7 @@ import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'adult.dart';
 import 'adult_fetch.dart'
     show
+        AdultSite,
         JavCatalogue,
         JavItem,
         PordaxPost,
@@ -1004,6 +1005,35 @@ class _ShowScreenState extends State<ShowScreen> {
   bool _adultBusy = false;
   String _adultKey = '';
   int _adultGen = 0;
+  // Adult Content bottom-scroll pagination (Ruposh 2026-12-25):
+  // page 2,3,4... from every adult website, fetched ONLY when
+  // the results scroll reaches the very bottom. Blocked sites
+  // surface Verify chips here too (they used to vanish).
+  int _adultPage = 1;
+  bool _adultMoreBusy = false;
+  bool _adultMoreEnd = false;
+  int _adultMoreFails = 0;
+  List<AdultSite> _adultVerify = const [];
+  final Set<String> _adultVerifyOpened = <String>{};
+  // Old-app adult filter (nf-dur): Adult Content scope only,
+  // never JAV/Movie. Persisted, applied client-side over every
+  // seated page; pagination stays bottom-only.
+  final AdultSearchFilter _adultFilter = AdultSearchFilter();
+  bool _adultSavedOnly = false;
+
+  List<JavItem> get _adultShown {
+    if (searchKind != 'Adult Content') return _adultResults;
+    List<JavItem> out = adultFilterApply(_adultResults, _adultFilter);
+    if (_adultSavedOnly) {
+      out = <JavItem>[
+        for (final JavItem i in out)
+          if (javSaved.has(i.url) ||
+              (i.code.isNotEmpty && javSaved.has(i.code)))
+            i,
+      ];
+    }
+    return out;
+  }
 
   // Problem 69: warm the next adult-search posters (exact URL +
   // headers the card race loads) so scrolling does not meet a
@@ -1036,6 +1066,11 @@ class _ShowScreenState extends State<ShowScreen> {
     final gen = ++_adultGen;
     _adultResults = const [];
     _pordaxResults = const [];
+    _adultPage = 1;
+    _adultMoreBusy = false;
+    _adultMoreEnd = false;
+    _adultMoreFails = 0;
+    _adultVerify = const [];
     _adultBusy = true;
     Future<void>(() async {
       try {
@@ -1076,7 +1111,8 @@ class _ShowScreenState extends State<ShowScreen> {
           if (mounted && gen == _adultGen) {
             setState(() => _adultResults = List.of(merged));
           }
-          await liveSearchJav(q, onSite: (r) {
+          await liveSearchJav(q,
+              enabled: AdultGate.enabledSiteIds, onSite: (r) {
             if (!mounted || gen != _adultGen) return;
             addAll(r.items);
             _adultResults = List.of(merged);
@@ -1095,7 +1131,9 @@ class _ShowScreenState extends State<ShowScreen> {
                 setState(() => _pordaxResults = r);
               }
             }),
-            webSeriesSearch(q, onItems: (List<JavItem> items) {
+            webSeriesSearch(q,
+                enabled: AdultGate.enabledSiteIds,
+                onItems: (List<JavItem> items) {
               if (!mounted || gen != _adultGen || !AdultGate.open) return;
               for (final JavItem it in items) {
                 if (seen.add(it.url)) merged.add(it);
@@ -1111,15 +1149,29 @@ class _ShowScreenState extends State<ShowScreen> {
             }),
           ]);
         } else {
+          // Persisted filter first: searching before it loads
+          // fetched without keepTrailers, then the trailer
+          // filter emptied that pool until toggled.
+          if (!_adultFilter.loaded) await _adultFilter.load();
+          if (!mounted || gen != _adultGen) return;
           final seen = <String>{};
           final merged = <JavItem>[];
-          await westernSearch(q, onItems: (items) {
+          await westernSearch(q,
+              enabled: AdultGate.enabledSiteIds,
+              keepTrailers: _adultFilter.trailerOnly, onItems: (items) {
             if (!mounted || gen != _adultGen) return;
             for (final it in items) {
               if (seen.add(it.url)) merged.add(it);
             }
             _adultResults = List.of(merged);
             _scheduleRebuild();
+          }, onVerify: (AdultSite s) {
+            // Blocked site surfaces Verify, never silently drops.
+            if (!mounted || gen != _adultGen) return;
+            if (!_adultVerify.any((AdultSite e) => e.id == s.id)) {
+              _adultVerify = <AdultSite>[..._adultVerify, s];
+              _scheduleRebuild();
+            }
           });
         }
       } catch (_) {
@@ -1132,6 +1184,114 @@ class _ShowScreenState extends State<ShowScreen> {
       }
     });
   }
+  /// Next Adult Content page (2,3,4... from every adult
+  /// website). Called ONLY from the bottom-scroll listener
+  /// below — no prefetch, no chaining while reading, so it
+  /// cannot lag the scroll (Ruposh 2026-12-25). Single-flight;
+  /// a page that adds nothing twice (or answers empty 3x) is
+  /// the end, a transient empty retries on the next bottom hit.
+  Future<void> _loadMoreAdult() async {
+    if (_adultBusy ||
+        _adultMoreBusy ||
+        _adultMoreEnd ||
+        searchKind != 'Adult Content' ||
+        query.trim().isEmpty ||
+        _adultResults.isEmpty ||
+        !AdultGate.open) {
+      return;
+    }
+    final int gen = _adultGen;
+    final String q = query.trim();
+    _adultMoreBusy = true;
+    _scheduleRebuild();
+    final int before = _adultResults.length;
+    try {
+      final List<JavItem> r = await westernSearch(q,
+              enabled: AdultGate.enabledSiteIds,
+              keepTrailers: _adultFilter.trailerOnly,
+          page: _adultPage + 1, onItems: (items) {
+        if (!mounted || gen != _adultGen) return;
+        final Set<String> seen =
+            _adultResults.map((JavItem e) => e.url).toSet();
+        final List<JavItem> add =
+            items.where((JavItem e) => seen.add(e.url)).toList();
+        if (add.isNotEmpty) {
+          _adultResults = <JavItem>[..._adultResults, ...add];
+          _scheduleRebuild();
+        }
+      });
+      if (!mounted || gen != _adultGen) return;
+      final Set<String> seen =
+          _adultResults.map((JavItem e) => e.url).toSet();
+      final List<JavItem> fresh =
+          r.where((JavItem e) => seen.add(e.url)).toList();
+      setState(() {
+        _adultResults = <JavItem>[..._adultResults, ...fresh];
+        if (_adultResults.length > before) {
+          _adultMoreFails = 0;
+          _adultPage++;
+        } else if (r.isEmpty) {
+          if (++_adultMoreFails >= 3) _adultMoreEnd = true;
+        } else {
+          // Answered but all duplicates (site ignoring page):
+          // advance, end after 2 stale pages.
+          _adultPage++;
+          if (++_adultMoreFails >= 2) _adultMoreEnd = true;
+        }
+      });
+    } catch (_) {
+      if (mounted && gen == _adultGen && ++_adultMoreFails >= 3) {
+        _adultMoreEnd = true;
+      }
+    } finally {
+      // Stale-gen completion must not clear a newer search's
+      // busy flag (double page fetch).
+      if (gen == _adultGen) _adultMoreBusy = false;
+      if (mounted && gen == _adultGen) setState(() {});
+    }
+  }
+
+  /// Verify recheck: retry only the blocked sites for this
+  /// query and append what lands; cleared sites leave the chip
+  /// row, still-blocked sites stay.
+  bool _adultVerifyBusy = false;
+  Future<void> _retryAdultVerify() async {
+    if (_adultVerifyBusy ||
+        _adultVerify.isEmpty ||
+        query.trim().isEmpty) {
+      return;
+    }
+    _adultVerifyBusy = true;
+    final int gen = _adultGen;
+    final Set<String> ids =
+        _adultVerify.map((AdultSite s) => s.id).toSet();
+    final Set<String> still = <String>{};
+    try {
+      await westernSearch(query.trim(),
+        keepTrailers: _adultFilter.trailerOnly,
+        enabled: ids, onItems: (items) {
+      if (!mounted || gen != _adultGen) return;
+      final Set<String> seen =
+          _adultResults.map((JavItem e) => e.url).toSet();
+      final List<JavItem> add =
+          items.where((JavItem e) => seen.add(e.url)).toList();
+      if (add.isNotEmpty) {
+        _adultResults = <JavItem>[..._adultResults, ...add];
+        _scheduleRebuild();
+      }
+      }, onVerify: (AdultSite s) => still.add(s.id));
+    } catch (_) {
+      // Recheck failed: chips stay for another tap.
+      still.addAll(ids);
+    } finally {
+      _adultVerifyBusy = false;
+    }
+    if (!mounted || gen != _adultGen) return;
+    setState(() => _adultVerify = _adultVerify
+        .where((AdultSite s) => still.contains(s.id))
+        .toList());
+  }
+
   bool get _adultKind =>
       searchKind == 'JAV' ||
       searchKind == 'Adult Content' ||
@@ -1147,6 +1307,11 @@ class _ShowScreenState extends State<ShowScreen> {
     _adultGen++;
     _adultKey = '';
     _adultBusy = false;
+    _adultPage = 1;
+    _adultMoreBusy = false;
+    _adultMoreEnd = false;
+    _adultMoreFails = 0;
+    _adultVerify = const [];
     _adultResults = const [];
     _pordaxResults = const [];
     if (!mounted) return;
@@ -1186,6 +1351,8 @@ class _ShowScreenState extends State<ShowScreen> {
     AdultGate.enabled.addListener(_gateChanged);
     AdultGate.unlockTick.addListener(_gateChanged);
     loadPlatformLogos().then((_) { if (mounted) setState(() {}); });
+    _adultFilter.load().then((_) { if (mounted) setState(() {}); });
+    javSaved.load();
     _heroTimer = Timer.periodic(const Duration(seconds: 4), (_) {
       if (!mounted ||
           !_tabVisible ||
@@ -2549,10 +2716,25 @@ class _ShowScreenState extends State<ShowScreen> {
       };
     }
     final results = _searchCache;
+    final List<JavItem> adultShown = _adultShown;
     // CustomScrollView + SliverGrid: the search GridView was
     // shrinkWrap inside a ListView, building all 60 poster cards
     // (and decoding 60 posters) on every keystroke.
-    return CustomScrollView(
+    // Bottom-scroll pagination (Ruposh 2026-12-25): the next
+    // Adult Content page loads ONLY when this scroll reaches
+    // the very bottom (extentAfter ~0) — never prefetched while
+    // reading, so it cannot lag. _loadMoreAdult guards kind,
+    // query, busy and end state; every other scroll is ignored.
+    return NotificationListener<ScrollNotification>(
+      onNotification: (ScrollNotification n) {
+        if (n.depth == 0 &&
+            n.metrics.axis == Axis.vertical &&
+            n.metrics.extentAfter <= 64) {
+          _loadMoreAdult();
+        }
+        return false;
+      },
+      child: CustomScrollView(
       // Dragging results dismisses the keyboard instead of it
       // covering them (problem 67); wider cache while searching
       // so scroll-back does not rebuild placeholder cards (69).
@@ -2708,6 +2890,39 @@ class _ShowScreenState extends State<ShowScreen> {
         ],
           ]),
         ),
+        if (searchKind == 'Adult Content' &&
+            AdultGate.open &&
+            (searchOpen || query.trim().isNotEmpty))
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+            sliver: SliverToBoxAdapter(
+                child: AdultFilterBar(
+              filter: _adultFilter,
+              savedOnly: _adultSavedOnly,
+              onChanged: (bool trailerChanged) {
+                setState(() {});
+                // Trailer cards are only fetched in trailer
+                // mode: toggling it re-runs this search.
+                if (trailerChanged && query.trim().isNotEmpty) {
+                  _adultKey = '';
+                  _runAdultSearch('Adult Content', query.trim());
+                }
+              },
+              onSavedOnly: (bool v) =>
+                  setState(() => _adultSavedOnly = v),
+              onCategory: () async {
+                final String? name = await adultCategorySheet(context);
+                if (name == null || !mounted) return;
+                _searchDebounce?.cancel();
+                final String cq = adultCategoryQuery(name);
+                setState(() {
+                  searchBox.text = cq;
+                  _pendingQuery = cq;
+                  query = cq;
+                });
+              },
+            )),
+          ),
         if (query.trim().isNotEmpty) ...[
           SliverPadding(
             padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -2716,13 +2931,23 @@ class _ShowScreenState extends State<ShowScreen> {
               Expanded(
                   child: _heading(
                       'Results: ${_searchPending ? _pendingQuery.trim() : query.trim()}')),
-              if (_searchPending || _adultBusy)
+              if (_searchPending || _adultBusy || _adultMoreBusy)
                 const SizedBox(
                     width: 16,
                     height: 16,
                     child: CircularProgressIndicator(strokeWidth: 2)),
             ])),
           ),
+          if (searchKind == 'Adult Content' &&
+              AdultGate.open &&
+              _adultVerify.isNotEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              sliver: SliverToBoxAdapter(
+                  child: adultVerifyChips(_adultVerify,
+                      _adultVerifyOpened, query.trim(),
+                      _retryAdultVerify)),
+            ),
           if ((searchKind == 'JAV' ||
                   searchKind == 'Adult Content' ||
                   searchKind == 'Adult Web Series') &&
@@ -2739,7 +2964,7 @@ class _ShowScreenState extends State<ShowScreen> {
               })),
             if ((searchKind == 'Adult Web Series'
                     ? _pordaxResults.isEmpty && _adultResults.isEmpty
-                    : _adultResults.isEmpty))
+                    : adultShown.isEmpty))
               SliverPadding(
                 padding: EdgeInsets.fromLTRB(14, 0, 14, searchBottomPad),
                 sliver: SliverToBoxAdapter(
@@ -2753,7 +2978,27 @@ class _ShowScreenState extends State<ShowScreen> {
                             child: Padding(
                                 padding: EdgeInsets.all(24),
                                 child: CircularProgressIndicator()))
-                        : Text(tr('Nothing found'))),
+                        : Column(
+                            crossAxisAlignment:
+                                CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(_adultResults.isNotEmpty &&
+                                      searchKind == 'Adult Content'
+                                  ? tr('Nothing matches the filter — widen the duration')
+                                  : tr('Nothing found')),
+                              // Filtered-empty must stay scrollable
+                              // to the bottom or page 2+ can never
+                              // trigger (short page = no scroll).
+                              if (_adultResults.isNotEmpty &&
+                                  searchKind == 'Adult Content' &&
+                                  !_adultMoreEnd)
+                                SizedBox(
+                                    height:
+                                        MediaQuery.sizeOf(context)
+                                                .height *
+                                            0.6),
+                            ],
+                          )),
               )
             else
               SliverPadding(
@@ -2772,8 +3017,8 @@ class _ShowScreenState extends State<ShowScreen> {
                         return PordaxCard(
                             post: _pordaxResults[i - _adultResults.length]);
                       }
-                      final it = _adultResults[i];
-                      _prefetchAdultPosters(_adultResults, i + 4);
+                      final it = adultShown[i];
+                      _prefetchAdultPosters(adultShown, i + 4);
                       final String dur = _searchDurLabel(it.durationSec);
                       final String src = it.siteName.isNotEmpty
                           ? it.siteName
@@ -2864,7 +3109,7 @@ class _ShowScreenState extends State<ShowScreen> {
                     },
                     childCount: searchKind == 'Adult Web Series'
                         ? _adultResults.length + _pordaxResults.length
-                        : _adultResults.length,
+                        : adultShown.length,
                     addAutomaticKeepAlives: false,
                   ),
                 ),
@@ -3145,6 +3390,7 @@ class _ShowScreenState extends State<ShowScreen> {
             ),
         ],
       ],
+      ),
     );
   }
 }
