@@ -164,7 +164,8 @@ String canonicalSiteId(String raw) {
       'missavlive': 'missav', 'javggnet': 'javgg',
       'javggcom': 'javgg', 'javgigaicu': 'javgiga',
       'javgigacom': 'javgiga', 'bestjavporncom': 'bestjavporn',
-      'bestjavpornme': 'bestjavporn', 'fullpornto': 'fullporn',
+      'bestjavpornme': 'bestjavporn', 'bestjavporntv': 'bestjavporn',
+      'fullpornto': 'fullporn',
       'xmoviesite': 'xmovies', 'supjavcom': 'supjav',
       'javmostws': 'javmost',
     };
@@ -3162,40 +3163,58 @@ int _xhPosterWidth(String url) =>
     0;
 
 /// Real detail poster for an xHamster card whose listing
-/// poster is empty or the 16x9-pixel search preview: the
-/// mobile title page carries videoEntity.thumbBig /
-/// thumbs s(w:526,h:298) and og:image s(w:640,h:360)
-/// (live 2026-12-25), while desktop initials thumbBig is
-/// the same 16x9 tiny. Largest given URL wins; '' when
+/// poster is empty or the 16x9-pixel blurred preview.
+/// Phone proof 2026-12-25 (hero blank, 2160p verified):
+/// the mobile title page answers a ~35 KB shell with no
+/// videoEntity/og:image at all, so the old single mobile
+/// fetch rescued nothing; the DESKTOP title page carries
+/// thumbBig s(w:526,h:298) + thumbURL s(w:1280,h:720)
+/// (live: xhfi6ng). Desktop also A/B-serves the shell
+/// sometimes, so retry up to 3 fetches, alternating
+/// desktop/mobile UA. Largest given URL wins; '' when
 /// none is a real size — never a rewritten transform
-/// (signed, 403) and never a sprite/avatar.
+/// (signed, 403), never the b(2) blurred preview, never
+/// a sprite/avatar.
 Future<String> xhamsterDetailPoster(String pageUrl) async {
-  final AdultFetchResult r = await adultGet(pageUrl, timeoutSec: 8);
-  if (!r.ok) return '';
-  final List<String> cands = <String>[];
-  final Map<String, dynamic>? init = _xhamsterInitials(r.body);
-  final Object? entity = init?['videoEntity'];
-  if (entity is Map) {
-    cands.add('${entity['thumbBig'] ?? ''}'.trim());
-    final Object? thumbs = entity['thumbs'];
-    if (thumbs is Map) {
-      for (final Object? v in thumbs.values) {
-        cands.add('$v'.trim());
+  for (int attempt = 0; attempt < 3; attempt++) {
+    final AdultFetchResult r = await adultGet(pageUrl,
+        timeoutSec: 8,
+        headers: attempt == 1
+            ? const <String, String>{}
+            : const <String, String>{'User-Agent': _desktopUa});
+    if (!r.ok) continue;
+    final List<String> cands = <String>[];
+    final Map<String, dynamic>? init = _xhamsterInitials(r.body);
+    final Object? entity = init?['videoEntity'];
+    if (entity is Map) {
+      cands.add('${entity['thumbBig'] ?? ''}'.trim());
+      cands.add('${entity['thumbURL'] ?? ''}'.trim());
+      final Object? thumbs = entity['thumbs'];
+      if (thumbs is Map) {
+        for (final Object? v in thumbs.values) {
+          cands.add('$v'.trim());
+        }
       }
     }
+    final String? og = RegExp(
+            r'''<meta[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']''',
+            caseSensitive: false)
+        .firstMatch(r.body)
+        ?.group(1);
+    if (og != null) cands.add(og.trim());
+    final List<String> real = cands
+        .where((String u) =>
+            isRealPosterUrl(u) &&
+            _xhPosterWidth(u) >= 320 &&
+            !u.contains('b(2)'))
+        .toList()
+      ..sort((String a, String b) =>
+          _xhPosterWidth(b).compareTo(_xhPosterWidth(a)));
+    if (real.isNotEmpty) return real.first;
+    // Shell page / blurred-only answer: retry, the next
+    // fetch may land the full page (A/B observed live).
   }
-  final String? og = RegExp(
-          r'''<meta[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']''',
-          caseSensitive: false)
-      .firstMatch(r.body)
-      ?.group(1);
-  if (og != null) cands.add(og.trim());
-  final List<String> real = cands
-      .where((String u) => isRealPosterUrl(u) && _xhPosterWidth(u) >= 320)
-      .toList()
-    ..sort((String a, String b) =>
-        _xhPosterWidth(b).compareTo(_xhPosterWidth(a)));
-  return real.isEmpty ? '' : real.first;
+  return '';
 }
 
 /// xHamster player URL decipher (xplayerSettings.sources):
@@ -3665,6 +3684,137 @@ Future<List<JavItem>> _epornerApiSearch(String query, int page) async {
   }
 }
 
+/// Bounded body read: size cap (stop once [limit] bytes are held)
+/// AND an overall deadline. Stream.timeout alone is only a gap
+/// timer — a server that sends headers then drips or stalls kept
+/// the read alive. On deadline this throws TimeoutException, which
+/// every caller already treats as its normal "no answer" path.
+Future<Uint8List> _readBodyBounded(Stream<List<int>> stream,
+    {required int limit, required Duration overall}) {
+  final BytesBuilder buf = BytesBuilder(copy: false);
+  return (() async {
+    await for (final List<int> chunk in stream) {
+      buf.add(chunk);
+      if (buf.length >= limit) break;
+    }
+    return buf.takeBytes();
+  })()
+      .timeout(overall);
+}
+
+/// Pornhub only: is this zero-card answer a real wall (Verify)
+/// or a genuine empty result? Wall = page 1 only, and either no
+/// usable answer at all, or a body with no video cards that
+/// shows a block/age wall. A real empty search, or an empty
+/// last page (page 2+), is "no result", never a Verify chip.
+bool _pornhubIsWall(AdultFetchResult r, int page) {
+  if (page > 1) return false;
+  if (!r.ok) return true;
+  if (r.body.contains('viewkey=')) return false;
+  if (r.blocked) return true;
+  // Wall pages are small (~19 KB live); a real results page is
+  // far larger, so the phrase test only applies to small bodies.
+  if (r.body.length > 60000) return false;
+  final String low = r.body.toLowerCase();
+  return low.contains('service unavailable') ||
+      low.contains('access denied') ||
+      low.contains('verify your age') ||
+      low.contains('age verification') ||
+      low.contains('are you 18') ||
+      low.contains('you must be 18');
+}
+
+/// Pornhub-only search/browse fetch. Phone proof 2026-12-25:
+/// every other western site seated search cards, Pornhub never
+/// did. Live VM probe same day: the phone UA intermittently
+/// answers 403 'Service Unavailable' (19 KB, 0 viewkeys) while
+/// the DESKTOP UA answers 200 with ~30 parseable cards every
+/// time (search + page 2 + browse). Worse, adultGet's native
+/// WebView answer is authoritative — a native 403 returns at
+/// once and the Dart client never retries, so one walled
+/// native answer silently ended Pornhub for that search.
+/// So Pornhub listing fetches go Dart-first with the desktop
+/// UA + the site's own age-disclaimer cookie (the app's 18+
+/// gate is already open when this runs); only if that yields
+/// no video cards does the native route (Verify clearance
+/// cookies) get its turn, and the caller's hidden-render /
+/// Verify surface stays behind both. No other site changes.
+Future<AdultFetchResult> _pornhubGet(String url,
+    {int timeoutSec = 6}) async {
+  final HttpClient client = HttpClient()
+    ..connectionTimeout = Duration(seconds: timeoutSec)
+    ..userAgent = _desktopUa;
+  final Stopwatch deadline = Stopwatch()..start();
+  Duration left() {
+    final int ms =
+        timeoutSec * 1000 - deadline.elapsedMilliseconds;
+    return Duration(milliseconds: ms < 1 ? 1 : ms);
+  }
+
+  AdultFetchResult dart = AdultFetchResult(0, '', url);
+  try {
+    Uri current = Uri.parse(url);
+    for (int hop = 0; hop <= 5; hop++) {
+      if ((current.scheme != 'http' && current.scheme != 'https') ||
+          current.host.isEmpty ||
+          isLoopbackOrMetadataHost(current.host)) {
+        break;
+      }
+      final HttpClientRequest req =
+          await client.getUrl(current).timeout(left());
+      req.followRedirects = false;
+      req.headers.set(HttpHeaders.acceptHeader,
+          'text/html,application/xhtml+xml,application/json,*/*');
+      req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
+      req.headers.set(HttpHeaders.cookieHeader,
+          'accessAgeDisclaimerPH=1; platform=pc');
+      final HttpClientResponse res =
+          await req.close().timeout(left());
+      final String? location =
+          res.headers.value(HttpHeaders.locationHeader);
+      final bool redirect = res.statusCode == 301 ||
+          res.statusCode == 302 ||
+          res.statusCode == 303 ||
+          res.statusCode == 307 ||
+          res.statusCode == 308;
+      if (redirect && location != null && location.isNotEmpty && hop < 5) {
+        try {
+          await res.drain<void>().timeout(const Duration(seconds: 3));
+        } catch (_) {}
+        current = current.resolve(location);
+        continue;
+      }
+      final Uint8List bodyBytes = await _readBodyBounded(
+          res.timeout(left()),
+          limit: 6 * 1024 * 1024 + 1,
+          overall: left());
+      dart = AdultFetchResult(res.statusCode,
+          utf8.decode(bodyBytes, allowMalformed: true),
+          current.toString());
+      break;
+    }
+  } catch (_) {
+    dart = AdultFetchResult(0, '', url);
+  } finally {
+    client.close(force: true);
+  }
+  // Real listing = video cards in the body. A 200 age wall /
+  // region page carries none and must not count as reachable.
+  if (dart.ok && dart.body.contains('viewkey=')) return dart;
+  final AdultFetchResult native =
+      await adultGet(url, timeoutSec: 5);
+  if (native.ok && native.body.contains('viewkey=')) return native;
+  // Neither seated cards: hand back the proven wall if there
+  // is one so the caller renders / surfaces Verify honestly.
+  if (dart.blocked) return dart;
+  // A genuine empty result (no wall) from the Dart leg must not be
+  // replaced by a walled native answer: that showed Verify on a
+  // real "no result" search.
+  if (dart.ok && !_pornhubIsWall(dart, 1)) return dart;
+  if (native.blocked) return native;
+  return dart.ok ? dart : native;
+}
+
 Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
     {int page = 1}) async {
   final String code = normalizeCode(query);
@@ -3682,11 +3832,13 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
   // 6 s per domain: main + two mirrors (MissAV ws/ai/live) must
   // fit inside liveSearchSite's 25 s cap — at 12 s each the cap
   // fired before the first backup was even tried.
-  AdultFetchResult r = await adultGet(site.searchUrl(query, page: page),
-      timeoutSec: 6,
-      headers: site.id == 'xhamster'
-          ? const <String, String>{'User-Agent': _desktopUa}
-          : const <String, String>{});
+  AdultFetchResult r = site.id == 'pornhub'
+      ? await _pornhubGet(site.searchUrl(query, page: page))
+      : await adultGet(site.searchUrl(query, page: page),
+          timeoutSec: 6,
+          headers: site.id == 'xhamster'
+              ? const <String, String>{'User-Agent': _desktopUa}
+              : const <String, String>{});
   // A search that redirected to the site/language home did not
   // search: its homepage cards are not results for this query.
   bool landedHome(String url) {
@@ -3706,6 +3858,13 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
   // reachable-but-empty used to keep showing Verify forever.
   bool reachable = r.ok && !r.blocked;
   bool blocked = r.blocked;
+  // Pornhub only: a 200 age/region wall with zero cards is a
+  // wall, not a reachable empty search — without this it
+  // neither rendered nor surfaced Verify, it just vanished.
+  if (site.id == 'pornhub' && items.isEmpty && _pornhubIsWall(r, page)) {
+    reachable = false;
+    blocked = true;
+  }
   // Backup domains are page-1 only (old FB block: listing/page>1
   // patterns were never verified on the fallback domains).
   if (items.isEmpty && page <= 1) {
@@ -4680,19 +4839,21 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
   final String waitFor = site.id == 'hanime' ? '/videos/hentai/' : '/watch/';
   AdultFetchResult r = (hentai && _needsBrowser.contains(site.id))
       ? AdultFetchResult(0, '', url)
-      : await adultGet(url,
-          timeoutSec: 8,
-          // Desktop UA for xHamster LISTING (search + browse):
-          // mobile browse is the same 35 KB shell as mobile
-          // search (0 videoThumbProps, live 2026-12-25), so
-          // browse cards came from the hidden render with
-          // blank/junk posters. Desktop browse initials carry
-          // 51 cards with real 526/1280 posters. Detail keeps
-          // mobile — desktop detail serves
-          // xplayerSettings:null (live 2026-12-25).
-          headers: site.id == 'xhamster'
-              ? const <String, String>{'User-Agent': _desktopUa}
-              : const <String, String>{});
+      : site.id == 'pornhub'
+          ? await _pornhubGet(url, timeoutSec: 8)
+          : await adultGet(url,
+              timeoutSec: 8,
+              // Desktop UA for xHamster LISTING (search + browse):
+              // mobile browse is the same 35 KB shell as mobile
+              // search (0 videoThumbProps, live 2026-12-25), so
+              // browse cards came from the hidden render with
+              // blank/junk posters. Desktop browse initials carry
+              // 51 cards with real 526/1280 posters. Detail keeps
+              // mobile — desktop detail serves
+              // xplayerSettings:null (live 2026-12-25).
+              headers: site.id == 'xhamster'
+                  ? const <String, String>{'User-Agent': _desktopUa}
+                  : const <String, String>{});
   List<JavItem> items =
       r.ok ? await parseListingBg(r.body, site, r.url, limit: 80) : <JavItem>[];
   // Hanime / HentaiHaven: their own list shape when the generic
@@ -4702,6 +4863,11 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
   }
   bool reachable = r.ok && !r.blocked;
   bool blocked = r.blocked;
+  // Pornhub only: zero-card 200 wall = blocked (see search).
+  if (site.id == 'pornhub' && items.isEmpty && _pornhubIsWall(r, page)) {
+    reachable = false;
+    blocked = true;
+  }
   String diag = '${site.name}: '
       '${r.status == 0 ? 'no direct answer' : 'HTTP ${r.status}'}, '
       '${r.body.length} bytes, ${items.length} cards';
@@ -4862,7 +5028,21 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
           !(s.site == 'sxyprn' &&
               RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
                       caseSensitive: false)
-                  .hasMatch(s.playUrl)))
+                  .hasMatch(s.playUrl)) &&
+          // BestJavPorn/mirrors (phone 2026-12-25, SNIS-281):
+          // title pages carry an obfuscated fake-player ad
+          // script ("Inside video player advertising",
+          // .fakeplayer) and data-server-urls=[] on titles
+          // with no real server; the hidden render's ad
+          // stream seated as a generic rank-6/60 row named
+          // BestJavPorn and probed green as Best match
+          // (240P, 0:09). Real BestJavPorn servers are the
+          // named datalink/embed rows (rank < 60, server
+          // label); generic scrape rows from this site are
+          // the ad, never a server.
+          !(s.site == 'bestjavporn' &&
+              (s.rank >= 60 ||
+                  (s.rank >= 6 && s.name == 'BestJavPorn'))))
       .toList();
   final List<AdultServer> main =
       clean(await _resolveServersPage(source, source.url));
@@ -6072,6 +6252,19 @@ Future<List<AdultServer>> _resolveServersPage(
     return out;
   }
 
+  // JavMost only (phone 2026-12-25, MVSD-337 yellow Found,
+  // 0:00/0:00, website plays): its SERVER 1/2 + part buttons
+  // carry no URL at all, only encrypted select_part codes the
+  // page POSTs to its own ajax endpoint for the embed URL.
+  // The generic scrape seated one streamless row and the
+  // hidden render never pressed a server button. Replay the
+  // site's own ajax per part button so every server/part is
+  // its own Source row; failure seats nothing and the generic
+  // path below runs exactly as before. No other site (JavHD
+  // included) enters this branch.
+  if (source.site == 'javmost') {
+    out.addAll(await _javmostServers(source, html, seen));
+  }
   // Site server parsers first (old jvmParse/javServers): these rows
   // are the site's own named servers, ranked old order, ahead of the
   // generic stream/embed scrape below.
@@ -7100,6 +7293,365 @@ Future<bool> _xmResolveEmbed(AdultServer server) async {
   return true;
 }
 
+/// nJAV (123av.com) only, live 2026-12-25 (MVSD-337 + leaked
+/// twin + SONE-620): the sadie-shop.site/e/<id> embed is a JS
+/// shell (1.8 KB, no stream in HTML); its player JS fetches
+/// GET <embed-origin>/stream?id=<id> and plays media.stream
+/// (HLS master, one variant). The generic resolver fetched the
+/// shell, found no file, and sadie-shop is not a known landing
+/// host, so no hidden render either: the row painted Failed
+/// while the website played. The CDN answers the playlist and
+/// segments 403 without a sadie-shop Referer and 200 with the
+/// embed origin, so referer is seated to that origin (probe and
+/// player fetch exactly as the website does). API failure falls
+/// through to the generic path; never a guessed stream.
+Future<bool> _njavResolveEmbed(AdultServer server) async {
+  final Uri? embedUri = Uri.tryParse(server.embedUrl);
+  if (embedUri == null || _hostOf(server.embedUrl) != 'sadie-shop.site') {
+    return false;
+  }
+  final RegExpMatch? m =
+      RegExp(r'^/e/([A-Za-z0-9_]+)$').firstMatch(embedUri.path);
+  if (m == null) return false;
+  final AdultFetchResult r = await adultGet(
+      '${embedUri.origin}/stream?id=${m.group(1)}',
+      timeoutSec: 8,
+      referer: server.embedUrl);
+  if (!r.ok) return false;
+  String stream = '';
+  try {
+    final dynamic decoded = jsonDecode(r.body);
+    if (decoded is Map && decoded['media'] is Map) {
+      stream = '${(decoded['media'] as Map)['stream'] ?? ''}'.trim();
+    }
+  } catch (e) {
+    return false;
+  }
+  final Uri? streamUri = Uri.tryParse(stream);
+  if (streamUri == null ||
+      streamUri.scheme != 'https' ||
+      streamUri.host.isEmpty ||
+      isLoopbackOrMetadataHost(streamUri.host) ||
+      !stream.toLowerCase().contains('.m3u8') ||
+      _isJunkStreamUrl(stream) ||
+      isAdStreamUrl(stream)) {
+    return false;
+  }
+  server.streamUrl = stream;
+  server.referer = '${embedUri.origin}/';
+  return true;
+}
+
+/// JavMost only, live 2026-12-25 (MVSD-337 + uncensored twin +
+/// SONE-620): title-page server buttons are
+/// select_part(part, group, this, 'parent'|'child', code, code2,
+/// code3) with encrypted codes and no URL anywhere in the HTML.
+/// The page POSTs {group, part, code, code2, code3, value,
+/// sound:'av'} form-encoded to url_source (YREdIr base +
+/// 'ri3123o235r/') and gets {status:'success', data:[embedUrl]}
+/// (mostplayer / dooplayer / emturbovid / playersb embeds).
+/// Parent buttons carry the SERVER n label per group; child
+/// buttons are the part rows (one group can carry two part-1
+/// children with different codes = two real embeds, SONE-620).
+/// Replay that ajax per child (parallel, capped) and seat every
+/// returned embed as its own row, website order first. The
+/// endpoint/value var names are read from the page itself, so a
+/// rotation does not silently seat a guessed URL; any failure
+/// seats nothing and the generic path runs as before.
+Future<List<AdultServer>> _javmostServers(
+    JavSource source, String html, Set<String> seen) async {
+  final RegExp btnRe = RegExp(
+      r'''select_part\('(\d+)','(\d+)',this,'(parent|child)','([^']+)','([^']+)','([^']+)'\)"[^>]*>([\s\S]*?)</button>''',
+      caseSensitive: false);
+  final Map<String, String> labels = <String, String>{};
+  final List<List<String>> children = <List<String>>[];
+  for (final RegExpMatch m in btnRe.allMatches(html)) {
+    final String part = m.group(1) ?? '1';
+    final String group = m.group(2) ?? '';
+    final String kind = m.group(3) ?? '';
+    if (kind == 'parent') {
+      final String lab = _stripTags(m.group(7) ?? '').toUpperCase();
+      if (lab.isNotEmpty) labels[group] = lab;
+    } else if (children.length < 12) {
+      children.add(<String>[
+        part,
+        group,
+        m.group(4) ?? '',
+        m.group(5) ?? '',
+        m.group(6) ?? '',
+      ]);
+    }
+  }
+  if (children.isEmpty) return const <AdultServer>[];
+  // Page-carried ajax endpoint + value token (names rotate):
+  // var YREdIr='https://www.javmost.ws/'; url_source=YREdIr+'x/';
+  // data:{...'value':YWRzMQo,...}; var YWRzMQo='...';
+  String endpoint = '';
+  final RegExpMatch? srcM =
+      RegExp(r"url_source\s*=\s*([A-Za-z0-9_$]+)\s*\+\s*'([^']+)'")
+          .firstMatch(html);
+  if (srcM != null) {
+    final String baseVar = srcM.group(1) ?? '';
+    final String? base = RegExp(
+            'var\\s+${RegExp.escape(baseVar)}\\s*=\\s*\'([^\']+)\'')
+        .firstMatch(html)
+        ?.group(1);
+    if (base != null && base.startsWith('http')) {
+      endpoint = '$base${srcM.group(2) ?? ''}';
+    }
+  }
+  if (endpoint.isEmpty) {
+    final Uri? u = Uri.tryParse(source.url);
+    if (u == null || u.host.isEmpty) return const <AdultServer>[];
+    endpoint = '${u.origin}/ri3123o235r/';
+  }
+  String value = '';
+  final String? valueVar =
+      RegExp(r"'value'\s*:\s*([A-Za-z0-9_$]+)").firstMatch(html)?.group(1);
+  if (valueVar != null) {
+    value = RegExp(
+            'var\\s+${RegExp.escape(valueVar)}\\s*=\\s*\'([^\']+)\'')
+        .firstMatch(html)
+            ?.group(1) ??
+        '';
+  }
+  if (value.isEmpty) return const <AdultServer>[];
+  final List<AdultServer> rows = <AdultServer>[];
+  final Map<String, int> groupSeen = <String, int>{};
+  await Future.wait(children.map((List<String> c) async {
+    final String part = c[0];
+    final String group = c[1];
+    final String body = <String, String>{
+      'group': group,
+      'part': part,
+      'code': c[2],
+      'code2': c[3],
+      'code3': c[4],
+      'value': value,
+      'sound': 'av',
+    }
+        .entries
+        .map((MapEntry<String, String> e) =>
+            '${Uri.encodeQueryComponent(e.key)}='
+            '${Uri.encodeQueryComponent(e.value)}')
+        .join('&');
+    final (int status, String text) = await _javmostPost(
+        endpoint, body, 'application/x-www-form-urlencoded',
+        referer: source.url,
+        headers: const <String, String>{
+          'X-Requested-With': 'XMLHttpRequest',
+        });
+    if (status != 200 || text.isEmpty) return;
+    List<dynamic> data = const <dynamic>[];
+    try {
+      final dynamic decoded = jsonDecode(text);
+      if (decoded is Map && decoded['data'] is List) {
+        data = decoded['data'] as List<dynamic>;
+      }
+    } catch (e) {
+      return; // Not the ajax JSON: no row, never a guessed embed.
+    }
+    for (final dynamic e in data) {
+      String u = '$e'.replaceAll(r'\/', '/').trim();
+      if (u.startsWith('//')) u = 'https:$u';
+      final Uri? uri = Uri.tryParse(u);
+      if (uri == null ||
+          uri.scheme != 'https' ||
+          uri.host.isEmpty ||
+          isLoopbackOrMetadataHost(uri.host) ||
+          _isJunkStreamUrl(u) ||
+          isAdStreamUrl(u) ||
+          !seen.add(u)) {
+        continue;
+      }
+      final String serverLab = labels[group] ?? 'SERVER';
+      final int serverNo =
+          int.tryParse(serverLab.replaceAll(RegExp(r'[^0-9]'), '')) ?? 9;
+      final int nth = (groupSeen[group] = (groupSeen[group] ?? 0) + 1);
+      final bool multiPart = part != '1' || nth > 1;
+      rows.add(AdultServer(
+        site: source.site,
+        pageUrl: source.url,
+        name: multiPart ? '$serverLab part $part' : serverLab,
+        embedUrl: u,
+        uncensored: source.uncensored,
+        // Website order inside JavMost (SERVER 1 first); 20+
+        // keeps proven fast servers of other sites ahead.
+        rank: 20 + serverNo,
+        // The embed sat in an iframe on the title page; that
+        // Referer is what its player checks (frame-ancestors).
+        referer: source.url,
+      ));
+    }
+  }));
+  rows.sort((AdultServer a, AdultServer b) {
+    if (a.rank != b.rank) return a.rank.compareTo(b.rank);
+    return a.name.compareTo(b.name);
+  });
+  return rows;
+}
+
+/// JavMost mostplayer/dooplayer embed, live 2026-12-25: a plain
+/// fetch answers 204 empty; with Sec-Fetch-Dest: iframe (the
+/// request the website's iframe makes) it answers the player
+/// page carrying x-embed-token/api/et/sig meta. Its player JS
+/// POSTs {ref: embed-origin} to <api>/<token> with X-Embed-*
+/// headers and plays the returned HLS url; the CDN playlist
+/// answers 403 without the embed Referer and 200 with it, so
+/// referer is seated to the embed URL (probe and player fetch
+/// exactly as the website does). The embed page's ad script is
+/// never read; only the API stream seats. Failure falls through
+/// to the generic path; never a guessed stream.
+Future<bool> _javmostResolveEmbed(AdultServer server) async {
+  final String host = _hostOf(server.embedUrl);
+  if (!host.contains('mostplayer') && !host.contains('dooplayer')) {
+    return false;
+  }
+  final String ref =
+      server.referer.isNotEmpty ? server.referer : server.pageUrl;
+  final (int status, String page) = await _javmostGet(server.embedUrl,
+      referer: ref,
+      headers: const <String, String>{
+        'Sec-Fetch-Dest': 'iframe',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-Site': 'cross-site',
+      });
+  if (status != 200 || page.isEmpty) return false;
+  String meta(String name) {
+    final RegExpMatch? m = RegExp(
+            'content="([^"]*)"\\s*name="?${RegExp.escape(name)}"?',
+            caseSensitive: false)
+        .firstMatch(page);
+    if (m != null) return m.group(1) ?? '';
+    return RegExp(
+                'name="?${RegExp.escape(name)}"?\\s*content="([^"]*)"',
+                caseSensitive: false)
+            .firstMatch(page)
+            ?.group(1) ??
+        '';
+  }
+
+  final String api = meta('x-embed-api').replaceAll(RegExp(r'/+$'), '');
+  final String token = meta('x-embed-token');
+  final Uri? apiUri = Uri.tryParse(api);
+  if (api.isEmpty ||
+      token.isEmpty ||
+      apiUri == null ||
+      apiUri.scheme != 'https' ||
+      apiUri.host.isEmpty ||
+      isLoopbackOrMetadataHost(apiUri.host)) {
+    return false;
+  }
+  final Uri? embedUri = Uri.tryParse(server.embedUrl);
+  if (embedUri == null) return false;
+  final (int apiStatus, String apiText) = await _javmostPost(
+      '$api/${Uri.encodeComponent(token)}',
+      jsonEncode(<String, String>{'ref': embedUri.origin}),
+      'application/json',
+      referer: server.embedUrl,
+      headers: <String, String>{
+        'X-Embed-Auth': '1',
+        'X-Embed-ET': meta('x-embed-et'),
+        'X-Embed-SIG': meta('x-embed-sig'),
+      });
+  if (apiStatus != 200 || apiText.isEmpty) return false;
+  String stream = '';
+  try {
+    final dynamic decoded = jsonDecode(apiText);
+    if (decoded is Map && decoded['ok'] == true) {
+      stream = '${decoded['url'] ?? ''}'.trim();
+    }
+  } catch (e) {
+    return false;
+  }
+  final Uri? streamUri = Uri.tryParse(stream);
+  final String lower = stream.toLowerCase();
+  if (streamUri == null ||
+      streamUri.scheme != 'https' ||
+      streamUri.host.isEmpty ||
+      isLoopbackOrMetadataHost(streamUri.host) ||
+      !(lower.contains('.m3u8') || lower.contains('.mp4')) ||
+      _isJunkStreamUrl(stream) ||
+      isAdStreamUrl(stream)) {
+    return false;
+  }
+  server.streamUrl = stream;
+  server.referer = server.embedUrl;
+  return true;
+}
+
+/// JavMost-lane plain Dart GET/POST (phone UA, whole-fetch
+/// deadline, capped body, no redirect following: a redirect
+/// target is never re-POSTed the ajax codes). Cookieless by
+/// design: the site ajax + embed API answered cookieless live
+/// 2026-12-25, and the native jar answer is authoritative in
+/// adultGet, which cannot POST or send Sec-Fetch-Dest.
+Future<(int, String)> _javmostGet(String url,
+        {String referer = '',
+        Map<String, String> headers = const <String, String>{}}) =>
+    _javmostRequest('GET', url, '',
+        referer: referer, headers: headers);
+
+Future<(int, String)> _javmostPost(String url, String body,
+        String contentType,
+        {String referer = '',
+        Map<String, String> headers = const <String, String>{}}) =>
+    _javmostRequest('POST', url, body,
+        contentType: contentType, referer: referer, headers: headers);
+
+Future<(int, String)> _javmostRequest(String method, String url,
+    String body,
+    {String contentType = '',
+    String referer = '',
+    Map<String, String> headers = const <String, String>{}}) async {
+  final Uri? uri = Uri.tryParse(url);
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty ||
+      isLoopbackOrMetadataHost(uri.host)) {
+    return (0, '');
+  }
+  final HttpClient client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 8)
+    ..userAgent = _ua;
+  final Stopwatch deadline = Stopwatch()..start();
+  Duration left() {
+    final int ms = 10000 - deadline.elapsedMilliseconds;
+    return Duration(milliseconds: ms < 1 ? 1 : ms);
+  }
+
+  try {
+    final HttpClientRequest req = method == 'POST'
+        ? await client.postUrl(uri).timeout(left())
+        : await client.getUrl(uri).timeout(left());
+    req.followRedirects = false;
+    req.headers.set(HttpHeaders.acceptHeader,
+        'text/html,application/xhtml+xml,application/json,*/*');
+    req.headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.9');
+    if (referer.isNotEmpty) {
+      req.headers.set(HttpHeaders.refererHeader, referer);
+    }
+    headers.forEach(req.headers.set);
+    if (method == 'POST') {
+      req.headers.set(HttpHeaders.contentTypeHeader, contentType);
+      req.add(utf8.encode(body));
+    }
+    final HttpClientResponse res = await req.close().timeout(left());
+    final Uint8List bodyBytes = await _readBodyBounded(
+        res.timeout(left()),
+        limit: 2 * 1024 * 1024 + 1,
+        overall: left());
+    return (
+      res.statusCode,
+      utf8.decode(bodyBytes, allowMalformed: true)
+    );
+  } catch (e) {
+    return (0, '');
+  } finally {
+    client.close(force: true);
+  }
+}
+
 Future<void> _resolveEmbedServer(AdultServer server) async {
   if (server.streamUrl.isNotEmpty || server.embedUrl.isEmpty) return;
   final String embed = server.embedUrl;
@@ -7111,6 +7663,14 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   // xMovies SR3/SR4/SR5 first (real streamtape token, plain
   // Dart embed fetch); every other site skips this untouched.
   if (server.site == 'xmovies' && await _xmResolveEmbed(server)) return;
+  // nJAV (123av) sadie-shop embed: /stream?id= API first; every
+  // other site (JavHD included) skips this untouched.
+  if (server.site == 'njav' && await _njavResolveEmbed(server)) return;
+  // JavMost mostplayer/dooplayer embed: x-embed API first;
+  // every other site (JavHD included) skips this untouched.
+  if (server.site == 'javmost' && await _javmostResolveEmbed(server)) {
+    return;
+  }
   final String ref =
       server.referer.isNotEmpty ? server.referer : server.pageUrl;
   final Set<String> seen = <String>{embed};
@@ -7210,6 +7770,80 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   }
 }
 
+/// BestJavPorn/mirror ad proof by duration: the fake-player
+/// preroll is a seconds-long clip (phone SNIS-281: 0:09,
+/// 240P) while a catalogue JAV title is a full video.
+/// Proven short only: HLS VOD total < 120 s, MP4 mvhd
+/// duration < 120 s, or a whole MP4 file under 8 MB.
+/// Unknown (timeout, moov at end with no size, master
+/// playlist) is NOT proof and never blocks a real stream.
+Future<bool> _bjpProvenShortAd(AdultServer server) async {
+  final HttpClient client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 6);
+  try {
+    final HttpClientRequest req =
+        await client.getUrl(Uri.parse(server.streamUrl));
+    req.headers.set(HttpHeaders.userAgentHeader, _ua);
+    final String ref =
+        server.referer.isNotEmpty ? server.referer : server.pageUrl;
+    if (ref.isNotEmpty) req.headers.set(HttpHeaders.refererHeader, ref);
+    req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-262143');
+    final HttpClientResponse resp =
+        await req.close().timeout(const Duration(seconds: 8));
+    if (resp.statusCode != 200 && resp.statusCode != 206) {
+      try {
+        await resp.drain<void>().timeout(const Duration(seconds: 3));
+      } catch (_) {}
+      return false;
+    }
+    // Whole-file size from Content-Range (206) or length (200).
+    int total = resp.contentLength;
+    final String range =
+        resp.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+    final RegExpMatch? rm = RegExp(r'/(\d+)\s*$').firstMatch(range);
+    if (rm != null) total = int.tryParse(rm.group(1) ?? '') ?? total;
+    // Bounded: size cap kept, plus a 6 s overall deadline (a
+    // stall = unknown = false, same as every other failure).
+    final Uint8List bytes = await _readBodyBounded(resp,
+        limit: 262144, overall: const Duration(seconds: 6));
+    final String text = String.fromCharCodes(bytes.take(65536));
+    if (text.contains('#EXTM3U')) {
+      if (!text.contains('#EXT-X-ENDLIST')) return false;
+      double vod = 0;
+      for (final RegExpMatch m
+          in RegExp(r'#EXTINF:([0-9.]+)').allMatches(text)) {
+        vod += double.tryParse(m.group(1) ?? '') ?? 0;
+      }
+      return vod > 0 && vod < 120;
+    }
+    // MP4 mvhd: version 0 timescale/duration at +12/+16,
+    // version 1 at +20/+24 (64-bit duration).
+    for (int i = 0; i + 36 < bytes.length; i++) {
+      if (bytes[i] == 0x6d && bytes[i + 1] == 0x76 &&
+          bytes[i + 2] == 0x68 && bytes[i + 3] == 0x64) {
+        int u32(int o) =>
+            (bytes[o] << 24) | (bytes[o + 1] << 16) |
+            (bytes[o + 2] << 8) | bytes[o + 3];
+        final int version = bytes[i + 4];
+        final int timescale = u32(i + (version == 1 ? 24 : 16));
+        final int duration = version == 1
+            ? (u32(i + 28) << 32) | u32(i + 32)
+            : u32(i + 20);
+        if (timescale > 0 && duration > 0) {
+          return duration / timescale < 120;
+        }
+        break;
+      }
+    }
+    return total > 0 && total < 8 * 1024 * 1024 &&
+        server.streamUrl.toLowerCase().contains('.mp4');
+  } catch (e) {
+    return false;
+  } finally {
+    client.close(force: true);
+  }
+}
+
 /// Probe a stream URL. Green (2) ONLY on real media evidence
 /// (show_fetch probeStreamUrl: HLS playlist + its first segment,
 /// ftyp, TS sync, non-HTML video type). 404/410 = red (0).
@@ -7234,6 +7868,16 @@ Future<int> probeStream(AdultServer server,
           !_junkStreamUrlRe.hasMatch(server.streamUrl))) {
     server.status = 0;
     return 0;
+  }
+  // BestJavPorn/mirrors: a named embed can still resolve to
+  // the fake-player preroll file; proven-short = ad, red,
+  // never green/Best match, queue auto-nexts to a real
+  // source. Other sites keep their probe exactly.
+  if (server.site == 'bestjavporn' && !allowPreview) {
+    if (await _bjpProvenShortAd(server)) {
+      server.status = 0;
+      return 0;
+    }
   }
   // Streamtape get_video answers a dead file with HTTP 200 and a
   // JSON error body ({"status":500,...}, live 2026-12-24 x3): the

@@ -1631,7 +1631,12 @@ private val AD_HOSTS = listOf(
     "mgid.com", "revcontent.com", "yandex.ru", "an.yandex.ru", "adform.net", "smartadserver.com",
     "cdn.pornfhd.com", "ad.gt", "serving-sys.com", "advertising.com", "bidswitch.net", "contextweb.com", "lijit.com",
     "2mdn.net", "zedo.com", "adskeeper.com", "monetag.com", "a-ads.com", "ero-advertising.com",
-    "velvetloom.net", "havenclick.com", "defeated.xxx", "jaya9bangla.com", "turbohost65.online", "luugy.com"   // AnimeLok click-under (dating survey, 2026-12-13)   // Hanime / HentaiHaven advert videos; jaya9bangla.com = betting/casino popup (MLSBD incident 2026-12-05)
+    "velvetloom.net", "havenclick.com", "defeated.xxx", "jaya9bangla.com", "turbohost65.online", "luugy.com",   // AnimeLok click-under (dating survey, 2026-12-13)   // Hanime / HentaiHaven advert videos; jaya9bangla.com = betting/casino popup (MLSBD incident 2026-12-05)
+    // Well-known popunder / push-ad networks (2026-12-25: button clicks redirected to other sites)
+    "ad-maven.com", "clickaine.com", "evadav.com", "rollerads.com", "pushground.com", "richads.com",
+    "popmyads.com", "galaksion.com", "bidvertiser.com", "yllix.com", "adversal.com", "infolinks.com",
+    "content.ad", "zergnet.com", "plista.com", "ligatus.com", "teads.tv", "sharethrough.com",
+    "triplelift.com", "sovrn.com", "onesignal.com", "pushwoosh.com", "popunder.net", "adpop.me"
 )
 
 /** Playmogo / Dood: reads the player page and its /pass_md5/ answer from inside the page itself and returns "OK|video address|player page" (or "NO:reason"). */
@@ -3300,7 +3305,7 @@ class BrowserOverlay(
     private class Entry(val url: String, val title: String)
     private val prefs = ctx.getSharedPreferences("onair_browser", Context.MODE_PRIVATE)
     private var voiceLauncher: ActivityResultLauncher<Intent>? = null
-    private var adsOn = prefs.getBoolean("ads", false)
+    private var adsOn = prefs.getBoolean("ads", true)   // Block ads ON by default (old app); an explicit OFF in the menu is remembered
     private var darkOn = prefs.getBoolean("dark", false)
     private val findBar = LinearLayout(ctx)
     private val findBox = EditText(ctx)
@@ -4429,7 +4434,10 @@ class BrowserOverlay(
                         val realLink = tapped == request.url.toString()
                         // "Play Now": the page hop right after the helper pressed a button is wanted, not an ad redirect
                         val stepNav = autoPlay && System.currentTimeMillis() - stepClickAt < 8000L
-                        if ((autoPlay && isAdHost(th)) || (autoPlay && siteOf(ch) == "animelok.cc") || (!realLink && (isPushHost(th) || isAdHost(th) || (!request.hasGesture() && !stepNav)))) {
+                        // An ad host is never a real destination, even when a transparent click-under
+                        // overlay makes the tapped link look real (realLink). Push hosts and
+                        // no-gesture hops keep the old rule, so a deliberate tap still works.
+                        if (isAdHost(th) || (autoPlay && siteOf(ch) == "animelok.cc") || (!realLink && (isPushHost(th) || (!request.hasGesture() && !stepNav)))) {
                             if (autoPlay) PlayTrace.add("redirect BLOCKED -> " + th + (if (isAdHost(th)) " [ad host]" else ""))
                             return true
                         }
