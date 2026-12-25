@@ -1097,9 +1097,8 @@ class JavCatalogue {
   /// keep items/byCode so exact lookup and open cards keep working.
   /// Search/studios/actresses lazily rebuild what they need.
   void shedMemory() {
-    _hay = null;
-    _byPrefix = null;
-    _byActress = null;
+    // The prefix/actress/search indexes stay: dropping them made the
+    // next page or profile rebuild all 96k rows on the main thread.
     _scanned.clear();
     _studiosCache = null;
     _actressesCache = null;
@@ -1275,7 +1274,10 @@ class JavCatalogue {
   }
 
   bool hasPrefix(String prefix) =>
+      _workerPrefixes?.contains(prefix.toUpperCase()) ??
       _prefixIndex.containsKey(prefix.toUpperCase());
+
+  Set<String> get prefixes => _prefixIndex.keys.toSet();
 
   /// Text search over code/title/site. Exact code always first.
   List<JavItem> search(String query, {int limit = 120}) {
@@ -3231,6 +3233,48 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
   return out;
 }
 
+/// Set only inside a parsing worker: the catalogue is not loaded
+/// there, so the known code prefixes travel with the page.
+Set<String>? _workerPrefixes;
+int _parsing = 0;
+final List<Completer<void>> _parseQueue = <Completer<void>>[];
+
+List<JavItem> _parseInWorker(
+    (String, AdultSite, String, String, int, Set<String>) m) {
+  _workerPrefixes = m.$6;
+  return _parseListing(m.$1, m.$2, m.$3, exactCode: m.$4, limit: m.$5);
+}
+
+/// [parseListing] off the main thread, so a heavy page never freezes
+/// the screen. At most two pages are read at once.
+Future<List<JavItem>> parseListingBg(
+    String html, AdultSite site, String pageUrl,
+    {String exactCode = '', int limit = 60}) async {
+  if (_parsing >= 2) {
+    final Completer<void> turn = Completer<void>();
+    _parseQueue.add(turn);
+    await turn.future;
+  } else {
+    _parsing++;
+  }
+  try {
+    return await compute(_parseInWorker, (
+      html,
+      site,
+      pageUrl,
+      exactCode,
+      limit,
+      JavCatalogue.instance.prefixes,
+    ));
+  } finally {
+    if (_parseQueue.isNotEmpty) {
+      _parseQueue.removeAt(0).complete();
+    } else {
+      _parsing--;
+    }
+  }
+}
+
 List<JavItem> _parseListing(String html, AdultSite site, String pageUrl,
     {required String exactCode, required int limit}) {
   // Ajax browse payloads (JavHD/JavSeen ?ajax=...) wrap the listing
@@ -3584,7 +3628,7 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
   }
 
   List<JavItem> items = r.ok && !landedHome(r.url)
-      ? parseListing(r.body, site, r.url, exactCode: code)
+      ? await parseListingBg(r.body, site, r.url, exactCode: code)
       : <JavItem>[];
   bool backup = false;
   // Verify only when NO domain was reachable: main blocked + backup
@@ -3603,7 +3647,7 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
       if (!br.ok) continue;
       final List<JavItem> bi = landedHome(br.url)
           ? <JavItem>[]
-          : parseListing(br.body, site, br.url, exactCode: code);
+          : await parseListingBg(br.body, site, br.url, exactCode: code);
       if (bi.isNotEmpty) {
         items = bi;
         r = br;
@@ -3630,14 +3674,14 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
       r.ok &&
       !r.blocked &&
       !landedHome(r.url) &&
-      parseListing(r.body, site, r.url).isEmpty) {
+      (await parseListingBg(r.body, site, r.url)).isEmpty) {
     zeroCard = true;
     final String? rendered = await nativeHiddenPage(
         site.searchUrl(query, page: page),
         waitFor: 'video',
         timeoutSec: 10);
     if (rendered != null && rendered.isNotEmpty) {
-      items = parseListing(rendered, site, r.url, exactCode: code);
+      items = await parseListingBg(rendered, site, r.url, exactCode: code);
       if (items.isNotEmpty) zeroCard = false;
     }
   }
@@ -3664,7 +3708,7 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
         waitFor: 'video',
         timeoutSec: 12);
     if (rendered != null && rendered.isNotEmpty) {
-      items = parseListing(rendered, site, site.searchUrl(query),
+      items = await parseListingBg(rendered, site, site.searchUrl(query),
           exactCode: code);
       if (items.isNotEmpty) {
         reachable = true;
@@ -4281,7 +4325,7 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
               ? const <String, String>{'User-Agent': _desktopUa}
               : const <String, String>{});
   List<JavItem> items =
-      r.ok ? parseListing(r.body, site, r.url, limit: 80) : <JavItem>[];
+      r.ok ? await parseListingBg(r.body, site, r.url, limit: 80) : <JavItem>[];
   // Hanime / HentaiHaven: their own list shape when the generic
   // parser finds no card in a page that did load.
   if (hentai && items.isEmpty && r.ok && !r.blocked) {
@@ -4323,10 +4367,10 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
     if (hp != null) {
       items = hentai
           ? parseHentaiListing(hp, site, url)
-          : parseListing(hp, site, url, limit: 80);
+          : await parseListingBg(hp, site, url, limit: 80);
       if (items.isEmpty) {
         items = hentai
-            ? parseListing(hp, site, url, limit: 80)
+            ? await parseListingBg(hp, site, url, limit: 80)
             : parseHentaiListing(hp, site, url);
       }
       diag += ' · browser: ${hp.length} bytes, ${items.length} cards';
@@ -4352,7 +4396,7 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
       if (r.blocked) blocked = true;
       if (r.ok && !r.blocked) reachable = true;
       if (!r.ok) continue;
-      items = parseListing(r.body, site, r.url, limit: 80);
+      items = await parseListingBg(r.body, site, r.url, limit: 80);
       if (items.isNotEmpty) break;
     }
   }

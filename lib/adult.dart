@@ -5104,7 +5104,7 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
       rowLoad = 'ROWS loading $_inFlight  queued ${_queue.length}';
 
   static Future<bool> _acquire() async {
-    if (_inFlight < 6) {
+    if (_inFlight < 2) {
       _inFlight++;
       _noteRows();
       return true;
@@ -5115,7 +5115,7 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
     try {
       // A queued row must not sit on loading cards forever
       // behind hung rows: give up to the Retry state instead.
-      await c.future.timeout(const Duration(seconds: 35));
+      await c.future.timeout(const Duration(minutes: 4));
       return true;
     } on TimeoutException {
       _queue.remove(c);
@@ -5194,6 +5194,13 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
     if (!await _acquire()) {
       _loading = false;
       if (mounted) setState(() => _busy = false);
+      return;
+    }
+    // Scrolled away while waiting: give the turn straight to the
+    // next row instead of searching for a row that is gone.
+    if (!mounted) {
+      _loading = false;
+      _release();
       return;
     }
     try {
@@ -9385,6 +9392,33 @@ final Expando<(String, int, num)> _starSortKeys =
       num.tryParse('${st.raw['v'] ?? 0}') ?? 0,
     );
 
+final Expando<Map<String, List<StarItem>>> _sortedStars =
+    Expando<Map<String, List<StarItem>>>('sortedStars');
+final Expando<String> _starText = Expando<String>('starText');
+
+List<StarItem> _sortStars(List<StarItem> all, String sort) {
+  // Worker order is newest-last in the old feed; reversed.
+  if (sort == 'new') return all.reversed.toList();
+  final List<StarItem> list = all.toList();
+  switch (sort) {
+    case 'az':
+      list.sort((StarItem a, StarItem b) =>
+          _starKey(a).$1.compareTo(_starKey(b).$1));
+    case 'za':
+      list.sort((StarItem a, StarItem b) =>
+          _starKey(b).$1.compareTo(_starKey(a).$1));
+    default: // pop: sources, then videos, then name
+      list.sort((StarItem a, StarItem b) {
+        final (String, int, num) x = _starKey(a);
+        final (String, int, num) y = _starKey(b);
+        if (y.$2 != x.$2) return y.$2 - x.$2;
+        if (y.$3 != x.$3) return y.$3.compareTo(x.$3);
+        return x.$1.compareTo(y.$1);
+      });
+  }
+  return list;
+}
+
 class _ActressesState extends State<ActressesScreen> with _GateLoad {
   List<StarItem> _stars = <StarItem>[];
   bool _busy = true;
@@ -9450,41 +9484,24 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
     if (_shownKey != shownKey || _shownCache == null) {
       _shownKey = shownKey;
       final int t0 = slowClockUs();
-      final List<StarItem> list = _stars
+      // Sorted once per loaded list and order; typing and filters
+      // then only pick from it, which keeps the same order.
+      final List<StarItem> base =
+          (_sortedStars[_stars] ??= <String, List<StarItem>>{})[_sort] ??=
+              _sortStars(_stars, _sort);
+      final List<StarItem> list = base
           .where((StarItem st) =>
               (!_jav || st.cat == 'jv') &&
               (_cat == 'all' ||
                   st.cat == _cat ||
                   (_cat == 'saved' && actressSaved.has(st.name))) &&
               (_q.isEmpty ||
-                  st.name.toLowerCase().contains(_q) ||
-                  st.aliases
-                      .any((String a) => a.toLowerCase().contains(_q))) &&
+                  (_starText[st] ??=
+                          '${st.name}\n${st.aliases.join('\n')}'.toLowerCase())
+                      .contains(_q)) &&
               _filters.entries.every((MapEntry<String, String> e) =>
                   _starField(st, e.key) == e.value))
           .toList();
-      switch (_sort) {
-        case 'az':
-          list.sort((StarItem a, StarItem b) =>
-              _starKey(a).$1.compareTo(_starKey(b).$1));
-        case 'za':
-          list.sort((StarItem a, StarItem b) =>
-              _starKey(b).$1.compareTo(_starKey(a).$1));
-        case 'new':
-          // Worker order is newest-last in the old feed; reversed.
-          final List<StarItem> rev = list.reversed.toList();
-          list
-            ..clear()
-            ..addAll(rev);
-        default: // pop: old POP = sources, then videos, then name
-          list.sort((StarItem a, StarItem b) {
-            final (String, int, num) x = _starKey(a);
-            final (String, int, num) y = _starKey(b);
-            if (y.$2 != x.$2) return y.$2 - x.$2;
-            if (y.$3 != x.$3) return y.$3.compareTo(x.$3);
-            return x.$1.compareTo(y.$1);
-          });
-      }
       noteSlow('stars filter+sort', t0);
       _shownCache = list;
     }
