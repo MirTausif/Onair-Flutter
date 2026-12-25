@@ -5100,13 +5100,18 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
   static int _inFlight = 0;
   static final List<Completer<void>> _queue = <Completer<void>>[];
 
+  static void _noteRows() =>
+      rowLoad = 'ROWS loading $_inFlight  queued ${_queue.length}';
+
   static Future<bool> _acquire() async {
     if (_inFlight < 6) {
       _inFlight++;
+      _noteRows();
       return true;
     }
     final Completer<void> c = Completer<void>();
     _queue.add(c);
+    _noteRows();
     try {
       // A queued row must not sit on loading cards forever
       // behind hung rows: give up to the Retry state instead.
@@ -5114,6 +5119,7 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
       return true;
     } on TimeoutException {
       _queue.remove(c);
+      _noteRows();
       return false;
     }
   }
@@ -5124,6 +5130,7 @@ class _AdultCategoryRowState extends State<_AdultCategoryRow> {
     } else {
       _inFlight--;
     }
+    _noteRows();
   }
   List<JavItem> _items = <JavItem>[];
   // Over-cap cards held back while sites are still landing;
@@ -10614,7 +10621,8 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     // contacting a website, so Videos arrived very late.
     // Catalogue rows merge in front when they land, live cards
     // merge per site as each answers (fastest first).
-    JavCatalogue.instance.load().then((_) {
+    JavCatalogue.instance.load().then((_) async {
+      await JavCatalogue.instance.prepareActress(widget.name);
       if (!mounted || !AdultGate.open) return;
       final JavCatalogue cat0 = JavCatalogue.instance;
       _catTotal = cat0.actressCount(widget.name);

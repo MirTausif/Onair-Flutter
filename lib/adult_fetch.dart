@@ -68,7 +68,10 @@ bool hasUncensoredMarker(String text) => _uncMarkerRe.hasMatch(text);
 /// Last time reading a website page blocked the screen for 150 ms or
 /// more: shown in the FPS meter.
 String slowPage = '';
-final List<String> _slowLog = <String>[];
+final List<(int, String)> _slowLog = <(int, String)>[];
+
+/// Adult category rows loading / queued, for the FPS meter.
+String rowLoad = '';
 DateTime? slowPageAt;
 final Stopwatch _pageClock = Stopwatch()..start();
 int _pageNotedUs = -1;
@@ -82,9 +85,12 @@ void noteSlow(String label, int startUs) {
   // An outer block that contains an already noted one is skipped.
   if (ms < 150 || startUs <= _pageNotedUs) return;
   _pageNotedUs = now;
-  _slowLog.add('$label ${ms}ms');
-  if (_slowLog.length > 4) _slowLog.removeAt(0);
-  slowPage = _slowLog.join('\n');
+  // The 8 worst of the whole session (@ = seconds since the first
+  // timed work), so one final screenshot shows everything.
+  _slowLog.add((ms, '$label ${ms}ms @${now ~/ 1000000}s'));
+  _slowLog.sort(((int, String) a, (int, String) b) => b.$1 - a.$1);
+  if (_slowLog.length > 8) _slowLog.removeLast();
+  slowPage = _slowLog.map(((int, String) e) => e.$2).join('\n');
   slowPageAt = DateTime.now();
 }
 
@@ -1094,6 +1100,7 @@ class JavCatalogue {
     _hay = null;
     _byPrefix = null;
     _byActress = null;
+    _scanned.clear();
     _studiosCache = null;
     _actressesCache = null;
     _studioLogosNorm = null;
@@ -1373,11 +1380,33 @@ class JavCatalogue {
       (_hay == null || _hay![i].contains(n)) &&
       items[i].title.toLowerCase().contains(n);
 
+  final Map<String, List<JavItem>> _scanned = <String, List<JavItem>>{};
+
+  /// Finds a name that is not in the index without freezing the
+  /// screen: scans for 4 ms, lets a frame draw, carries on.
+  Future<void> prepareActress(String name) async {
+    final String n = name.trim().toLowerCase();
+    if (n.isEmpty || _actressIndex[n] != null || _scanned[n] != null) return;
+    final List<JavItem> all = items;
+    final List<JavItem> out = <JavItem>[];
+    final Stopwatch slice = Stopwatch()..start();
+    for (int i = 0; i < all.length; i++) {
+      if (all[i].title.toLowerCase().contains(n)) out.add(all[i]);
+      if (slice.elapsedMilliseconds >= 4) {
+        await Future<void>.delayed(const Duration(milliseconds: 4));
+        slice.reset();
+      }
+    }
+    if (_scanned.length > 30) _scanned.clear();
+    _scanned[n] = out;
+  }
+
   List<JavItem> byActress(String name, {int limit = 200, int offset = 0}) {
     // Empty name: title.contains('') matched the whole catalogue.
     if (name.trim().isEmpty || limit <= 0) return const <JavItem>[];
     if (offset < 0) offset = 0;
-    final List<JavItem>? indexed = _actressIndex[name.trim().toLowerCase()];
+    final String key = name.trim().toLowerCase();
+    final List<JavItem>? indexed = _actressIndex[key] ?? _scanned[key];
     if (indexed != null) return indexed.skip(offset).take(limit).toList();
     final String n = name.trim().toLowerCase();
     final List<JavItem> out = <JavItem>[];
@@ -1395,7 +1424,8 @@ class JavCatalogue {
 
   int actressCount(String name) {
     if (name.trim().isEmpty) return 0;
-    final List<JavItem>? indexed = _actressIndex[name.trim().toLowerCase()];
+    final String key = name.trim().toLowerCase();
+    final List<JavItem>? indexed = _actressIndex[key] ?? _scanned[key];
     if (indexed != null) return indexed.length;
     final String n = name.trim().toLowerCase();
     int count = 0;
@@ -3193,11 +3223,13 @@ String _xhamsterDecipher(String value) {
 }
 
 List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
-        {String exactCode = '', int limit = 60}) =>
-    _timedPage(
-        'parse ${site.id} ${html.length >> 10}KB',
-        () => _parseListing(html, site, pageUrl,
-            exactCode: exactCode, limit: limit));
+        {String exactCode = '', int limit = 60}) {
+  final int t0 = slowClockUs();
+  final List<JavItem> out = _parseListing(html, site, pageUrl,
+      exactCode: exactCode, limit: limit);
+  noteSlow('parse ${site.id} ${html.length >> 10}KB', t0);
+  return out;
+}
 
 List<JavItem> _parseListing(String html, AdultSite site, String pageUrl,
     {required String exactCode, required int limit}) {
@@ -3446,7 +3478,15 @@ Future<LiveSiteResult> liveSearchSite(AdultSite site, String query,
       () => _liveSearchSiteInner(site, query, page: page).timeout(
           const Duration(seconds: 25),
           onTimeout: () =>
-              LiveSiteResult(site, <JavItem>[], false, false)));
+              LiveSiteResult(site, <JavItem>[], false, false))).then(
+      (LiveSiteResult r) {
+    return LiveSiteResult(
+        r.site,
+        r.items,
+        r.verify,
+        r.usedBackup,
+        reachable: r.reachable);
+  });
 }
 
 /// Eporner official API search. The HTML search page's category

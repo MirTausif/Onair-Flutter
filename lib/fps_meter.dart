@@ -3,7 +3,7 @@ import 'dart:io' show ProcessInfo;
 import 'dart:ui' show FontFeature, FrameTiming;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
-import 'adult_fetch.dart' show JavCatalogue, slowPage, slowPageAt;
+import 'adult_fetch.dart' show JavCatalogue, rowLoad, slowPage, slowPageAt;
 import 'net_image.dart' show DiskImage;
 
 /// Performance overlay (Settings > FPS toggle). Sits above the whole
@@ -99,6 +99,7 @@ class _FpsMeterState extends State<FpsMeter> {
       'IMG ${DiskImage.loadStats}',
       'IMG RAM ${cache.currentSizeBytes >> 20}MB   APP ${ProcessInfo.currentRss >> 20}MB',
       'CAT ${cat.loaded ? '${cat.items.length} in ${cat.loadMs}ms' : cat.loading ? 'loading...' : '-'}',
+      if (rowLoad.isNotEmpty) rowLoad,
       if (slowPage.isNotEmpty)
         'PAGE $slowPage (${DateTime.now().difference(slowPageAt!).inSeconds}s ago)',
     ].join('\n');
