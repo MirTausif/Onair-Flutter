@@ -8204,7 +8204,13 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     // unproven on the next emit (Part8/29). All-checking keeps
     // them (Play Now fast start before any probe lands).
     if (usable.any((AdultServer s) => s.status >= 1)) {
-      usable = usable.where((AdultServer s) => s.status >= 1).toList();
+      // Checking row WITH an extracted file (probe still
+      // running, xMovies Mixdrop Part1) is a real queue row;
+      // only stream-less checking rows drop beside probed ones.
+      usable = usable
+          .where((AdultServer s) =>
+              s.status >= 1 || s.streamUrl.isNotEmpty)
+          .toList();
     }
     final List<AdultServer> ordered = first == null
         ? (usable.isNotEmpty
@@ -9436,6 +9442,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
         '${identityHashCode(actressSaved.ids.value)}';
     if (_shownKey != shownKey || _shownCache == null) {
       _shownKey = shownKey;
+      final int t0 = slowClockUs();
       final List<StarItem> list = _stars
           .where((StarItem st) =>
               (!_jav || st.cat == 'jv') &&
@@ -9471,6 +9478,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
             return x.$1.compareTo(y.$1);
           });
       }
+      noteSlow('stars filter+sort', t0);
       _shownCache = list;
     }
     final List<StarItem> shown = _shownCache!;

@@ -44,6 +44,14 @@ const String _ua =
     'Mozilla/5.0 (Linux; Android 13; RMX3363) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
 
+/// xHamster serves its mobile UA a 35 KB shell on /search/<q>
+/// (no videoThumbProps, no cards; live 2026-12-25) while the
+/// desktop UA gets the full initials JSON. Only xHamster fetches
+/// carry this; every other site keeps the phone UA/cookies.
+const String _desktopUa =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+
 // ---------------------------------------------------------------- models
 
 /// Proven uncensored markers only. 'Mosaic' in these listings means
@@ -60,17 +68,23 @@ bool hasUncensoredMarker(String text) => _uncMarkerRe.hasMatch(text);
 /// Last time reading a website page blocked the screen for 150 ms or
 /// more: shown in the FPS meter.
 String slowPage = '';
+final List<String> _slowLog = <String>[];
 DateTime? slowPageAt;
 final Stopwatch _pageClock = Stopwatch()..start();
 int _pageNotedUs = -1;
 
-void _notePage(String label, int startUs) {
+/// Clock for [noteSlow] callers outside this file.
+int slowClockUs() => _pageClock.elapsedMicroseconds;
+
+void noteSlow(String label, int startUs) {
   final int now = _pageClock.elapsedMicroseconds;
   final int ms = (now - startUs) ~/ 1000;
   // An outer block that contains an already noted one is skipped.
   if (ms < 150 || startUs <= _pageNotedUs) return;
   _pageNotedUs = now;
-  slowPage = '$label ${ms}ms';
+  _slowLog.add('$label ${ms}ms');
+  if (_slowLog.length > 4) _slowLog.removeAt(0);
+  slowPage = _slowLog.join('\n');
   slowPageAt = DateTime.now();
 }
 
@@ -84,7 +98,7 @@ R _timedPage<R>(String label, R Function() body) {
           try {
             return parent.run(zone, f);
           } finally {
-            _notePage(label, start);
+            noteSlow(label, start);
           }
         },
         runUnary: <T, A>(Zone self, ZoneDelegate parent, Zone zone,
@@ -93,7 +107,7 @@ R _timedPage<R>(String label, R Function() body) {
           try {
             return parent.runUnary(zone, f, a);
           } finally {
-            _notePage(label, start);
+            noteSlow(label, start);
           }
         },
         runBinary: <T, A, B>(Zone self, ZoneDelegate parent, Zone zone,
@@ -102,7 +116,7 @@ R _timedPage<R>(String label, R Function() body) {
           try {
             return parent.runBinary(zone, f, a, b);
           } finally {
-            _notePage(label, start);
+            noteSlow(label, start);
           }
         },
       ));
@@ -2957,8 +2971,236 @@ int _viewsOf(String inner) {
   return (n * (suf == 'k' ? 1000 : suf == 'm' ? 1000000 : 1)).round();
 }
 
+
+/// xHamster initials JSON (window.initials={...}; in
+/// #initials-script). Browse/search cards and the player sources
+/// live ONLY there — the rendered anchors are few and their
+/// region poster scrape picked avatar/sprite chrome, so cards
+/// showed broken thumbnails and detail resolved no real server
+/// (Part2, live 2026-12-25). Null when absent/unparseable; the
+/// generic parser/render stays the fallback, never a fake card.
+Map<String, dynamic>? _xhamsterInitials(String html) {
+  final int at = html.indexOf('window.initials=');
+  if (at < 0) return null;
+  final int start = html.indexOf('{', at);
+  if (start < 0) return null;
+  // Brace-match, string-aware: initials is one JSON object and
+  // the script tag / trailing JS must not enter the decode.
+  int depth = 0;
+  bool inStr = false;
+  bool esc = false;
+  for (int i = start; i < html.length; i++) {
+    final String c = html[i];
+    if (inStr) {
+      if (esc) {
+        esc = false;
+      } else if (c == r'\') {
+        esc = true;
+      } else if (c == '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      inStr = true;
+    } else if (c == '{') {
+      depth++;
+    } else if (c == '}') {
+      depth--;
+      if (depth == 0) {
+        try {
+          final dynamic v = jsonDecode(html.substring(start, i + 1));
+          return v is Map<String, dynamic> ? v : null;
+        } catch (e) {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/// Every videoThumbProps list in initials (browse layoutPage,
+/// search searchResult, related rails), flattened in page order.
+List<Map<String, dynamic>> _xhamsterThumbProps(Object? node) {
+  final List<Map<String, dynamic>> out = <Map<String, dynamic>>[];
+  void walk(Object? n) {
+    if (n is Map) {
+      final Object? props = n['videoThumbProps'];
+      if (props is List) {
+        for (final Object? it in props) {
+          if (it is Map<String, dynamic>) out.add(it);
+        }
+      }
+      for (final Object? v in n.values) {
+        walk(v);
+      }
+    } else if (n is List) {
+      for (final Object? v in n) {
+        walk(v);
+      }
+    }
+  }
+
+  walk(node);
+  return out;
+}
+
+/// xHamster cards from initials: real title, thumbURL poster
+/// (526x298 webp, fetch-proven 200), real duration/views.
+/// spriteURL/trailerURL/avatar landing logos are never posters.
+/// Exact-code search keeps only title-proven code hits, same
+/// lane rule as the generic western parser.
+List<JavItem> _xhamsterListing(
+    String html, AdultSite site, int limit, String exactCode) {
+  final Map<String, dynamic>? init = _xhamsterInitials(html);
+  if (init == null) return <JavItem>[];
+  final List<JavItem> out = <JavItem>[];
+  final Set<String> seen = <String>{};
+  for (final Map<String, dynamic> it in _xhamsterThumbProps(init)) {
+    if (out.length >= limit) break;
+    final String url = '${it['pageURL'] ?? ''}'.trim();
+    final String rawTitle = '${it['title'] ?? ''}'.trim();
+    if (url.isEmpty || rawTitle.isEmpty || !seen.add(url)) continue;
+    if (!url.contains('/videos/')) continue;
+    String poster = '${it['thumbURL'] ?? ''}'.trim();
+    if (!isRealPosterUrl(poster)) {
+      poster = '${it['imageURL'] ?? ''}'.trim();
+    }
+    if (!isRealPosterUrl(poster)) continue;
+    final String code = provenWesternJavCode(rawTitle);
+    if (exactCode.isNotEmpty &&
+        code.replaceAll('-MR', '') != exactCode.replaceAll('-MR', '')) {
+      continue;
+    }
+    final String title =
+        cleanListingTitle(rawTitle, siteName: site.name, code: code);
+    if (title.isEmpty) continue;
+    out.add(JavItem(
+      code: code,
+      site: site.id,
+      title: title,
+      poster: poster,
+      url: url,
+      siteName: site.name,
+      sources: <JavSource>[
+        JavSource(site.id, url, 0,
+            proven: code.isNotEmpty &&
+                hasUncensoredMarker('$rawTitle $url'))
+      ],
+      durationSec: (it['duration'] as num?)?.toInt() ?? 0,
+      views: (it['views'] as num?)?.toInt() ?? 0,
+    )..javProven = code.isNotEmpty);
+  }
+  return out;
+}
+
+/// xHamster player URL decipher (xplayerSettings.sources):
+/// site-alphabet base64 of ciphertext + 4-byte seed tail; the
+/// seed picks one of six seeded byte generators XORed onto the
+/// URL, last plaintext byte is a check byte and drops. Live-
+/// verified 2026-12-25: every h264 rung deciphers to a
+/// video-nss-h.xhcdn.com .h264.mp4.m3u8 answering 200.
+/// '' when the value is not that form / not a URL — the caller
+/// seats nothing rather than a guessed stream. Alphabet/key/
+/// order are the site's and may rotate; a rotation yields ''
+/// and the hidden-render route stays as fallback.
+String _xhamsterDecipher(String value) {
+  const String table =
+      'mK5kEwoGMevnTQcqLdYz-jt394J6xy_10hSIPAROBW8lCUrZiHVDp2gNufsbX7aF';
+  const int key = 1237489019;
+  const List<int> order = <int>[4, 5, 1, 0, 2, 3];
+  const int mask = 0xffffffff;
+  final List<int> data = <int>[];
+  for (int i = 0; i < value.length; i += 4) {
+    final int len = (value.length - i).clamp(0, 4);
+    int n = 0;
+    for (int j = 0; j < 4; j++) {
+      final int digit =
+          j < len ? table.indexOf(value[i + j]) : 0;
+      if (digit < 0) return '';
+      n = (n << 6) | digit;
+    }
+    for (int j = 1; j < len; j++) {
+      data.add((n >> (8 * (3 - j))) & 0xff);
+    }
+  }
+  if (data.length <= 5) return '';
+  final int tail = data.length - 4;
+  final int seed = (data[tail] |
+          (data[tail + 1] << 8) |
+          (data[tail + 2] << 16) |
+          (data[tail + 3] << 24)) ^
+      key;
+  final int algo = order[(((seed * 0xe8980ba3) & mask) >> 16) % 6];
+  int state = (seed + key) & mask;
+  int nextByte() {
+    int s = state;
+    int out;
+    switch (algo) {
+      case 0:
+        s = (s + 0x8164d35d) & mask;
+        state = s;
+        int e = ((s ^ (s >> 15)) * 0x37c82373) & mask;
+        e = ((e ^ (e >> 13)) * 0x0a4955d1) & mask;
+        out = e ^ (e >> 16);
+        break;
+      case 1:
+        s = (s * 0xc2569a5d + 0x0299b133) & mask;
+        state = s;
+        out = (s ^ (s >> 17)) >> (((s >> 28) + 8) % 32);
+        break;
+      case 2:
+        s = (s + 0x697d0bb7) & mask;
+        state = s;
+        final int e = (s ^ ((s << 7) & mask)) & mask;
+        out = (((e ^ (e >> 11)) * 0xfb43a483) & mask) >> 19;
+        break;
+      case 3:
+        s = (s + 0xe5939839) & mask;
+        state = s;
+        int e = ((((s << 11) & mask) | (s >> 21)) ^ s) & mask;
+        e = (e + 0x2965c351) & mask;
+        out = (((e ^ (e >> 12)) * 0x0228ce65) & mask) >> 21;
+        break;
+      case 4:
+        s = (s * 0xaadad1e9 + 0xec5e86a1) & mask;
+        state = s;
+        final int y = s ^ (s >> 13);
+        final int r = (32 - (s >> 27)) % 32;
+        out = r == 0 ? y : (((y << r) & mask) | (y >> (32 - r)));
+        break;
+      default:
+        s = (s + 0xa645b893) & mask;
+        state = s;
+        int e = (s * 0x6a077c9d) & mask;
+        e = ((e ^ (e >> 16)) * 0xd6ea4269) & mask;
+        out = (((e ^ (e >> 12)) + (s >> 7)) & mask) >> 8;
+    }
+    return out & 0xff;
+  }
+
+  final List<int> plain = <int>[
+    for (int i = 0; i < tail; i++) data[i] ^ nextByte(),
+  ];
+  plain.removeLast(); // check byte
+  try {
+    final String url = utf8.decode(plain).trim();
+    return url.startsWith('http') ? url : '';
+  } catch (e) {
+    return '';
+  }
+}
+
 List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
-    {String exactCode = '', int limit = 60}) {
+        {String exactCode = '', int limit = 60}) =>
+    _timedPage(
+        'parse ${site.id} ${html.length >> 10}KB',
+        () => _parseListing(html, site, pageUrl,
+            exactCode: exactCode, limit: limit));
+
+List<JavItem> _parseListing(String html, AdultSite site, String pageUrl,
+    {required String exactCode, required int limit}) {
   // Ajax browse payloads (JavHD/JavSeen ?ajax=...) wrap the listing
   // as JSON-escaped HTML: \" and \/ everywhere. Unescape first or
   // no anchor ever matches and the site contributes 0 live cards.
@@ -2972,6 +3214,12 @@ List<JavItem> parseListing(String html, AdultSite site, String pageUrl,
   }
   if (site.tag == 'webseries') {
     return _parseArticleListing(html, site, pageUrl, limit);
+  }
+  if (site.id == 'xhamster') {
+    final List<JavItem> xh = _xhamsterListing(html, site, limit, exactCode);
+    if (xh.isNotEmpty) return xh;
+    // Shell page (mobile search): fall through to the generic
+    // parser / hidden render, never invent cards.
   }
   final Map<String, JavItem> byHref = <String, JavItem>{};
   final List<String> order = <String>[];
@@ -3279,8 +3527,11 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
   // 6 s per domain: main + two mirrors (MissAV ws/ai/live) must
   // fit inside liveSearchSite's 25 s cap — at 12 s each the cap
   // fired before the first backup was even tried.
-  AdultFetchResult r =
-      await adultGet(site.searchUrl(query, page: page), timeoutSec: 6);
+  AdultFetchResult r = await adultGet(site.searchUrl(query, page: page),
+      timeoutSec: 6,
+      headers: site.id == 'xhamster'
+          ? const <String, String>{'User-Agent': _desktopUa}
+          : const <String, String>{});
   // A search that redirected to the site/language home did not
   // search: its homepage cards are not results for this query.
   bool landedHome(String url) {
@@ -3348,6 +3599,37 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
     if (rendered != null && rendered.isNotEmpty) {
       items = parseListing(rendered, site, r.url, exactCode: code);
       if (items.isNotEmpty) zeroCard = false;
+    }
+  }
+  // Western search had NO hidden-render rescue (browse did):
+  // Trexporn plain fetch answers a Cloudflare wall on the phone
+  // even after a successful Verify — the clearance lives in the
+  // WebView cookie jar/UA, the plain fetch never sees it — so
+  // recheck kept proving "Still blocked", the chip never
+  // cleared and no Trexporn card/poster ever landed (Part3,
+  // phone 2026-12-25; VM plain fetch is 200 with 60 SSR cards,
+  // posters c.trexporn.net/ip/*.jpg 200 no-referer). Render the
+  // search page in the hidden browser (same jar/UA as Verify)
+  // when the plain answer was a proven wall; cards from the
+  // render are real reachability and clear Verify. Adult tag
+  // only, page 1, proven wall only — a legit empty/slow search
+  // never pays a render, JAV lane unchanged.
+  if (items.isEmpty &&
+      page <= 1 &&
+      site.tag == 'adult' &&
+      blocked &&
+      !reachable) {
+    final String? rendered = await nativeHiddenPage(
+        site.searchUrl(query, page: page),
+        waitFor: 'video',
+        timeoutSec: 12);
+    if (rendered != null && rendered.isNotEmpty) {
+      items = parseListing(rendered, site, site.searchUrl(query),
+          exactCode: code);
+      if (items.isNotEmpty) {
+        reachable = true;
+        blocked = false;
+      }
     }
   }
   // Verify ONLY on a proven block wall (403/503/challenge body on
@@ -3950,7 +4232,14 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
   final String waitFor = site.id == 'hanime' ? '/videos/hentai/' : '/watch/';
   AdultFetchResult r = (hentai && _needsBrowser.contains(site.id))
       ? AdultFetchResult(0, '', url)
-      : await adultGet(url, timeoutSec: 8);
+      : await adultGet(url,
+          timeoutSec: 8,
+          // Desktop UA only for xHamster SEARCH (mobile shell);
+          // browse/detail keep mobile — desktop detail serves
+          // xplayerSettings:null (live 2026-12-25).
+          headers: site.id == 'xhamster' && query.trim().isNotEmpty
+              ? const <String, String>{'User-Agent': _desktopUa}
+              : const <String, String>{});
   List<JavItem> items =
       r.ok ? parseListing(r.body, site, r.url, limit: 80) : <JavItem>[];
   // Hanime / HentaiHaven: their own list shape when the generic
@@ -3970,8 +4259,15 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
   // sometimes serves a 35 KB shell) render in the hidden browser
   // exactly like hentai; a truly blocked site renders nothing and
   // still surfaces Verify below, never a fake card.
+  // Blocked western SEARCH also renders (Part3 Trexporn): the
+  // Verify clearance is in the WebView jar, plain fetch stays
+  // walled, so without this the site never contributed a card
+  // even after Verify succeeded. Proven wall only.
   final bool western = site.tag == 'adult' &&
-      (query.trim().isEmpty || site.id == 'xnxx' || site.id == 'xhamster');
+      (query.trim().isEmpty ||
+          site.id == 'xnxx' ||
+          site.id == 'xhamster' ||
+          blocked);
   // JAV Latest browse had NO hidden-browser rescue (search did):
   // a blocked/JS-shell browse page contributed 0 live cards, so
   // Latest fell back to catalogue rows whose poster/duration the
@@ -4860,6 +5156,59 @@ Future<List<AdultServer>> _westernServers(
           tmp[5] = '${expiry - digitSum(tmp[6]) - digitSum(tmp[7])}';
           add('https://$host${tmp.join('/')}', 0, 5);
         }
+      }
+      break;
+
+    case 'xhamster':
+      // initials xplayerSettings.sources: ciphered h264 HLS
+      // rungs only. AV1/VP9 groups (when present) are skipped —
+      // the phone decoder rendered them black while time ran
+      // (Part2). 'auto' is the master playlist (up to 2160p):
+      // fallback behind the fixed <=1080 rungs, never first tap.
+      final Map<String, dynamic>? init = _xhamsterInitials(html);
+      final Object? srcs =
+          (init?['xplayerSettings'] as Map?)?['sources'];
+      if (srcs is Map) {
+        final List<(int, String)> rungs = <(int, String)>[];
+        String auto = '';
+        void take(Object? node) {
+          if (node is Map) {
+            final String q = '${node['quality'] ?? ''}'.trim();
+            for (final String field in <String>['url', 'fallback']) {
+              final String raw = '${node[field] ?? ''}'.trim();
+              if (raw.isEmpty) continue;
+              final String u =
+                  raw.startsWith('http') ? raw : _xhamsterDecipher(raw);
+              if (u.isEmpty || _isJunkStreamUrl(u)) continue;
+              if (q == 'auto') {
+                if (auto.isEmpty) auto = u;
+              } else {
+                final int h = int.tryParse(
+                        RegExp(r'^(\d+)').firstMatch(q)?.group(1) ??
+                            '') ??
+                    0;
+                if (h > 0 && !rungs.any(((int, String) r) => r.$1 == h)) {
+                  rungs.add((h, u));
+                }
+              }
+              break; // url proven; fallback is its twin
+            }
+          } else if (node is List) {
+            for (final Object? v in node) {
+              take(v);
+            }
+          }
+        }
+
+        for (final MapEntry<dynamic, dynamic> kind in srcs.entries) {
+          final Object? groups = kind.value;
+          if (groups is Map) {
+            // h264 only, by codec key; other codecs black on phone.
+            take(groups['h264']);
+          }
+        }
+        ladder(rungs);
+        if (auto.isNotEmpty) add(auto, 0, 6, label: 'HLS');
       }
       break;
     case 'analvids':
@@ -5927,6 +6276,11 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   final String ref =
       server.referer.isNotEmpty ? server.referer : server.pageUrl;
   final Set<String> seen = <String>{embed};
+  // Definitive embed death (Streamtape /e/ 404 live 2026-12-25,
+  // xMovies Part1): the hidden render below then burned 10 s of
+  // native WebView + line on a page already proven gone, while
+  // the playable Mixdrop row waited behind it. 404/410 skips it.
+  bool embedDead = false;
   Future<String?> fromPage(String pageUrl, String pageRef, int depth) async {
     // Known embed hosts get 12 s: mxdrop.st took 7.2-7.6 s live
     // (2026-12-25) and the flat 7 s cap killed the fetch just
@@ -5934,6 +6288,9 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
     final AdultFetchResult r = await adultGet(pageUrl,
         timeoutSec: isLandingEmbedUrl(pageUrl) ? 12 : 7,
         referer: pageRef);
+    if (depth == 0 && (r.status == 404 || r.status == 410)) {
+      embedDead = true;
+    }
     if (!r.ok) return null;
     // Redirect landed on the file itself (never an ad/preview file).
     if (isDirectStreamUrl(r.url) && !_isJunkStreamUrl(r.url)) return r.url;
@@ -5976,6 +6333,7 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   // isLandingEmbedUrl does not know it, so without this the row
   // stayed yellow forever and the queue seated its HTML.
   if (direct == null &&
+      !embedDead &&
       (isLandingEmbedUrl(embed) || embed.contains('/searcho/'))) {
     final String? rendered =
         await nativeHiddenPage(embed, waitFor: 'video', timeoutSec: 10);
@@ -5988,7 +6346,16 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
       }
     }
   }
-  if (direct == null) return;
+  if (direct == null) {
+    // xMovies' three servers were all really tried by here
+    // (plain fetch + hidden render): a row that still has no
+    // file is tried-and-failed, not 'not tried' yellow forever
+    // (phone report 2026-12-25: MIXDROP/DOOD 'not tried', queue
+    // held one dead row). Red keeps it out of the play queue
+    // and the report honest; Refresh re-resolves fresh.
+    if (server.site == 'xmovies') server.status = 0;
+    return;
+  }
   server.streamUrl = direct;
   if (!_hostOf(embed).contains('javhdz')) {
     final String origin = Uri.tryParse(embed)?.origin ?? '';
@@ -6004,8 +6371,10 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
 Future<int> probeStream(AdultServer server,
     {bool allowPreview = false}) async {
   if (server.streamUrl.isEmpty) {
-    server.status = 1;
-    return 1;
+    // A row already proven dead (xMovies embed tried + failed)
+    // stays red; the old unconditional yellow resurrected it.
+    if (server.status != 0) server.status = 1;
+    return server.status;
   }
   // A preview/sample/ad file is real media and probes green, but it
   // is not the full video: red (never green, never queued), not the
@@ -6244,6 +6613,17 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
       // never green, slot released for the next server.
       await _resolveEmbedServer(s)
           .timeout(const Duration(seconds: 25), onTimeout: () {});
+      // Extracted file queues NOW, probe paints the dot after:
+      // mxcontent first byte took ~4 s live (2026-12-25) on top
+      // of the 7 s embed fetch, and onServer only after probe
+      // meant Play Now's queue never held the playable Mixdrop
+      // row while a dead Streamtape row was the one 'tried'.
+      if (s.streamUrl.isNotEmpty) {
+        // Yellow until probe proves green/red: checking (-1)
+        // sorted below red in every queue order.
+        if (s.status < 0) s.status = 1;
+        if (onServer != null) onServer(s);
+      }
       await probeStream(s)
           .timeout(const Duration(seconds: 12), onTimeout: () {
         if (s.status < 0) s.status = 1;
@@ -6946,7 +7326,9 @@ Future<List<StarItem>> _loadStarsSeed() async {
       bb.add(part.buffer
           .asUint8List(part.offsetInBytes, part.lengthInBytes));
     }
+    final int t0 = slowClockUs();
     final String body = utf8.decode(bb.takeBytes());
+    noteSlow('stars decode', t0);
     if (body.trim().isEmpty) return <StarItem>[];
     final List<Map<String, dynamic>> rows =
         await compute(_parseStarsSeed, body);
@@ -7332,7 +7714,9 @@ Future<List<StarItem>> fetchStars() {
           _starsWorkerRefreshStarted = true;
           _fetchStarsWorker().then((List<StarItem> worker) {
             if (worker.isNotEmpty) {
+              final int t0 = slowClockUs();
               _starsCache = _mergeStars(seed, worker);
+              noteSlow('stars merge', t0);
             }
           }).catchError((Object e) {
               if (kDebugMode) debugPrint('stars worker refresh failed: $e');
