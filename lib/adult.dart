@@ -2346,7 +2346,9 @@ class _ChainImageState extends State<_ChainImage> {
         _mkBytes!,
         fit: widget.fit,
         alignment: widget.alignment,
-        filterQuality: FilterQuality.medium,
+        filterQuality: widget.cacheWidth >= 540
+            ? FilterQuality.high
+            : FilterQuality.medium,
         width: double.infinity,
         height: double.infinity,
         gaplessPlayback: true,
@@ -2388,7 +2390,9 @@ class _ChainImageState extends State<_ChainImage> {
       alignment: widget.alignment,
       // Default low filter made small Shorts/actress thumbs
       // dark/blurry when a large poster downscaled (Part1/97).
-      filterQuality: FilterQuality.medium,
+      filterQuality: widget.cacheWidth >= 540
+            ? FilterQuality.high
+            : FilterQuality.medium,
       width: double.infinity,
       height: double.infinity,
       // A provider swap keeps the previous frame instead of
@@ -4408,7 +4412,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     !_VerifyState.isOk('supjav') &&
                     !_verify.any((AdultSite s) => s.id == 'supjav');
                 final bool hasChips = _verify.any((AdultSite s) =>
-                    s.id != 'hqporner' && !_VerifyState.isOk(s.id));
+                    s.id != 'hqporner' &&
+                s.id != 'javmost' &&
+                s.id != 'porntrex' &&
+                !_VerifyState.isOk(s.id));
                 if (hasChips) {
                   return Align(
                     alignment: Alignment.centerLeft,
@@ -5304,6 +5311,10 @@ class _VerifyState {
   }
 
   static void markBlocked(AdultSite s, String query) {
+    // JavMost/Porntrex only (phone 2026-12-26): neither
+    // ever asks Verify; a stale/fake blocked entry must
+    // not chip anywhere (incl. Checking Porntrex).
+    if (s.id == 'javmost' || s.id == 'porntrex') return;
     load();
     if (isOk(s.id)) return;
     final bool fresh = !blocked.containsKey(s.id);
@@ -5392,6 +5403,18 @@ class _VerifyState {
     try {
       final LiveSiteResult r = await liveSearchSite(
           s, query.isEmpty ? 'a' : query);
+      // SupJav/MissAV only: reachable-empty is an unparsed shell,
+      // not proof. Clear only on seated items or the site's
+      // own proven genuine-empty; otherwise the chip stays
+      // Recheck and the next tap re-runs the strong lane
+      // (phone 2026-12-26: button vanished, no source).
+      if ((s.id == 'supjav' || s.id == 'missav') &&
+          r.items.isEmpty &&
+          !r.genuineEmpty) {
+        opened.add(s.id);
+        stillBlocked.remove(s.id);
+        return false;
+      }
       if (r.items.isNotEmpty || r.reachable) {
         markOk(s.id);
         return true;
@@ -5522,11 +5545,14 @@ class _VerifyChipsState extends State<_VerifyChips> {
     return ValueListenableBuilder<int>(
       valueListenable: _VerifyState.rev,
       builder: (BuildContext c, int rev, Widget? w) {
-        // No Verify HQPorner anywhere, incl. a persisted blocked
-        // entry from an older build.
+        // No Verify HQPorner/Porntrex anywhere, incl. a
+        // persisted/stale blocked entry from an older build.
         final List<AdultSite> shown = widget.sites
             .where((AdultSite s) =>
-                s.id != 'hqporner' && !_VerifyState.isOk(s.id))
+                s.id != 'hqporner' &&
+                s.id != 'javmost' &&
+                s.id != 'porntrex' &&
+                !_VerifyState.isOk(s.id))
             .toList();
         if (shown.isEmpty) return const SizedBox.shrink();
         return SizedBox(
@@ -5627,7 +5653,10 @@ Widget _hubVerifyChips() {
       valueListenable: _VerifyState.rev,
       builder: (BuildContext c, int rev, Widget? w) {
         final List<AdultSite> sites = _VerifyState.blocked.values
-            .where((AdultSite s) => !_VerifyState.isOk(s.id))
+            .where((AdultSite s) =>
+                s.id != 'javmost' &&
+                s.id != 'porntrex' &&
+                !_VerifyState.isOk(s.id))
             .toList();
         if (sites.isEmpty) return const SizedBox.shrink();
         return SizedBox(
@@ -7692,7 +7721,10 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                                 _ChainImage(
                                     candidates:
                                         _photoCandidates(card.thumb),
-                                    cacheWidth: 320,
+                                    // 320 decoded blurry on a
+                                    // ~170dp card at phone DPR;
+                                    // preview must stay clear.
+                                    cacheWidth: 720,
                                     placeholder: (BuildContext cc,
                                             bool loading) =>
                                         _letterPlaceholder(cc, card.title)),
@@ -7790,7 +7822,7 @@ class _StarGalleryCard extends StatelessWidget {
                           const <String, String>{}),
                     ],
                   ],
-                  cacheWidth: 360,
+                  cacheWidth: 720,
                   placeholder: (BuildContext c, bool loading) =>
                       _posterPlaceholder(c, '', loading: loading))
             else
@@ -7905,7 +7937,7 @@ class _GalleryScreen extends StatelessWidget {
               child: _ChainImage(
                   key: ValueKey<String>('gpic:${photos[i]}'),
                   candidates: _photoCandidates(photos[i]),
-                  cacheWidth: 360,
+                  cacheWidth: 540,
                   placeholder: (BuildContext cc, bool loading) =>
                       _posterPlaceholder(cc, '', loading: loading)),
             ),
@@ -9174,7 +9206,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       // this title is not blocked, no Verify row.
       for (final AdultSite site in _western
           ? const <AdultSite>[]
-          : _verify.where((AdultSite v) => v.id != 'hqporner'))
+          : _verify.where((AdultSite v) => v.id != 'hqporner' && v.id != 'javmost' && v.id != 'porntrex'))
         if (!_VerifyState.isOk(site.id) &&
             !_sources.any((JavSource s) =>
                 canonicalSiteId(s.site) == canonicalSiteId(site.id)) &&
@@ -9971,7 +10003,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 if (!_western)
                   _verifyChips(
                       _verify
-                          .where((AdultSite v) => v.id != 'hqporner')
+                          .where((AdultSite v) => v.id != 'hqporner' && v.id != 'javmost' && v.id != 'porntrex')
                           .toList(),
                       _verifyOpened,
                       _detailQuery,
@@ -13508,7 +13540,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                     child: ClipRRect(
                 borderRadius: BorderRadius.circular(24),
                 child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                  filter: ui.ImageFilter.blur(sigmaX: 8, sigmaY: 8),
                   child: Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
@@ -13516,9 +13548,11 @@ class _PhotoViewerState extends State<_PhotoViewer>
                   gradient: LinearGradient(
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
+                    // Light watercolor wash (Ruposh: halka
+                    // watercolor blur, ash/black noy).
                     colors: <Color>[
-                      Colors.white.withValues(alpha: 0.16),
-                      Colors.black.withValues(alpha: 0.28),
+                      Colors.white.withValues(alpha: 0.10),
+                      const Color(0xFFFFC7DD).withValues(alpha: 0.08),
                     ],
                   ),
                   borderRadius: BorderRadius.circular(24),
@@ -13526,7 +13560,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                       color: Colors.white.withValues(alpha: 0.30)),
                   boxShadow: <BoxShadow>[
                     BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.35),
+                        color: Colors.black.withValues(alpha: 0.18),
                         blurRadius: 18,
                         offset: const Offset(0, 6)),
                   ],

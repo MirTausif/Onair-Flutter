@@ -2905,75 +2905,145 @@ List<StreamOption> sortOptions(List<StreamOption> list) {
   return out;
 }
 
-/// Rtally only: highest PROVEN quality first (Ruposh phone FAIL
-/// 2026-12-26: Rtally played, but low quality). Embed rows carry
-/// quality 0, so sortOptions (1080-first, then label) seated an
-/// unknown/low-bitrate embed while the proven 1080p/HQ file sat
-/// behind it or never merged. Probe each Rtally HLS master for
-/// its real RESOLUTION (1920x920 crop = 1080 class), seat that
-/// quality on the row (the mini Quality menu switches on it),
-/// then order quality descending. Unknown stays unlabelled and
-/// ranks below proven 720p+, above proven 480p. Other sites
-/// never reach here.
+/// Rtally only: highest PROVEN quality first, and the player must
+/// actually RECEIVE that quality (Ruposh phone FAIL 2026-12-26
+/// twice: Rtally played low). Fix2 seated the HLS master first,
+/// but ExoPlayer adaptive selection starts on a low variant and
+/// on the phone VPN often stays there, so a proven-1080 master
+/// still decoded 480p. Now each Rtally master is rewritten to
+/// its best variant playlist (1080 class first, then 720, then
+/// the highest below; a lone >1080 variant is used as-is), the
+/// variant is probe-verified as a real playlist before seating,
+/// and the row quality is that variant's real RESOLUTION class
+/// (1920x920 crop = 1080). Non-HLS rows take quality only from
+/// an explicit 1080p/720p/... token in label/URL. Unknown stays
+/// unlabelled, ranks below proven 720p+, above proven 480p.
+/// Other sites never reach here.
 Future<List<StreamOption>> _rtallySeatHighest(
     List<StreamOption> list) async {
-  final out = <StreamOption>[];
+  int qClass(int w, int h) => w >= 3840 || h >= 2000
+      ? 2160
+      : w >= 2560 || h >= 1400
+          ? 1440
+          : w >= 1920 || h >= 1000
+              ? 1080
+              : w >= 1280 || h >= 700
+                  ? 720
+                  : w >= 854 || h >= 460
+                      ? 480
+                      : w >= 640 || h >= 340
+                          ? 360
+                          : 0;
+  StreamOption seat(StreamOption o, String url, int q) {
+    final seated = StreamOption(
+        label: o.label,
+        url: url,
+        quality: q,
+        server: o.server,
+        referer: o.referer,
+        isDownload: o.isDownload,
+        episode: o.episode,
+        season: o.season);
+    seated.status = o.status;
+    return seated;
+  }
+
   var probed = 0;
   final jobs = <Future<StreamOption>>[
     for (final o in list)
       () async {
-        if (o.quality > 0 ||
-            !o.isReadyStream ||
-            probed >= 10 ||
-            !o.url.toLowerCase().contains('.m3u8')) {
-          return o;
+        if (!o.isReadyStream) return o;
+        final lower = o.url.toLowerCase();
+        final isHls = lower.contains('.m3u8') ||
+            (lower.contains('.txt') &&
+                RegExp(r'hls|playlist|index|stream').hasMatch(lower));
+        if (!isHls) {
+          if (o.quality > 0) return o;
+          final m = RegExp(r'(2160|1440|1080|720|480|360)p\b')
+              .firstMatch('${o.label} ${o.url}'.toLowerCase());
+          final q = m == null ? 0 : int.parse(m.group(1)!);
+          return q > 0 ? seat(o, o.url, q) : o;
         }
+        if (probed >= 12) return o;
         probed++;
-        final head = await _probeHead(o.url, o.referer, 65536)
-            .timeout(const Duration(seconds: 4), onTimeout: () => null);
+        final head = await _probeHead(o.url, o.referer, 65536,
+                range: false)
+            .timeout(const Duration(seconds: 3), onTimeout: () => null);
         if (head == null || (head.$1 != 200 && head.$1 != 206)) return o;
         final text = String.fromCharCodes(head.$3);
-        var q = 0;
-        for (final m
-            in RegExp(r'RESOLUTION=(\d+)x(\d+)').allMatches(text)) {
-          final w = int.tryParse(m.group(1)!) ?? 0;
-          final h = int.tryParse(m.group(2)!) ?? 0;
-          final cand = w >= 3840 || h >= 2000
-              ? 2160
-              : w >= 2560 || h >= 1400
-                  ? 1440
-                  : w >= 1920 || h >= 1000
-                      ? 1080
-                      : w >= 1280 || h >= 700
-                          ? 720
-                          : w >= 854 || h >= 460
-                              ? 480
-                              : w >= 640 || h >= 340
-                                  ? 360
-                                  : 0;
-          if (cand > q) q = cand;
+        if (!text.contains('#EXTM3U')) return o;
+        // Parse variants: EXT-X-STREAM-INF attrs + next URI line.
+        final variants = <(int, int, String)>[]; // quality, bw, uri
+        final lines = text.split('\n');
+        for (var i = 0; i < lines.length; i++) {
+          final line = lines[i].trim();
+          if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
+          final res =
+              RegExp(r'RESOLUTION=(\d+)x(\d+)').firstMatch(line);
+          final bw = int.tryParse(
+                  RegExp(r'BANDWIDTH=(\d+)').firstMatch(line)?.group(1) ??
+                      '') ??
+              0;
+          final q = res == null
+              ? 0
+              : qClass(int.parse(res.group(1)!),
+                  int.parse(res.group(2)!));
+          for (var j = i + 1; j < lines.length; j++) {
+            final uri = lines[j].trim();
+            if (uri.isEmpty || uri.startsWith('#')) continue;
+            variants.add((q, bw, uri));
+            break;
+          }
         }
-        if (q == 0) return o;
-        final seated = StreamOption(
-            label: o.label,
-            url: o.url,
-            quality: q,
-            server: o.server,
-            referer: o.referer,
-            isDownload: o.isDownload,
-            episode: o.episode,
-            season: o.season);
-        seated.status = o.status;
-        return seated;
+        if (variants.isEmpty) {
+          // Media playlist already (single quality): label it only
+          // from an explicit token, never guess.
+          if (o.quality > 0) return o;
+          final m = RegExp(r'(2160|1440|1080|720|480|360)p\b')
+              .firstMatch('${o.label} ${o.url}'.toLowerCase());
+          return m == null ? o : seat(o, o.url, int.parse(m.group(1)!));
+        }
+        // 1080 best, then 720, then highest below 1080; only if
+        // nothing <=1080 exists take the smallest above it.
+        variants.sort((a, b) {
+          int rank(int q) => q == 1080
+              ? 0
+              : q == 720
+                  ? 1
+                  : q > 0 && q < 1080
+                      ? 2 + (1080 - q) ~/ 120
+                      : q > 1080
+                          ? 20 + q ~/ 720
+                          : 30;
+          final r = rank(a.$1).compareTo(rank(b.$1));
+          return r != 0 ? r : b.$2.compareTo(a.$2);
+        });
+        final best = variants.first;
+        final target = _absProbe(head.$4, best.$3);
+        if (target == null || isAdStreamUrl(target)) return o;
+        // Variant must prove itself a playlist; a dead variant
+        // keeps the master (adaptive) instead of seating a corpse.
+        final vHead = await _probeHead(target, o.referer, 65536,
+                range: false)
+            .timeout(const Duration(seconds: 2), onTimeout: () => null);
+        if (vHead == null ||
+            (vHead.$1 != 200 && vHead.$1 != 206) ||
+            !String.fromCharCodes(vHead.$3).contains('#EXTM3U')) {
+          return best.$1 > 0 ? seat(o, o.url, best.$1) : o;
+        }
+        return seat(o, target, best.$1 > 0 ? best.$1 : o.quality);
       }(),
   ];
-  out.addAll(await Future.wait(jobs));
+  final out = await Future.wait(jobs);
   int eff(StreamOption o) => o.quality > 0 ? o.quality : 600;
   out.sort((a, b) {
     if (a.isPlayable != b.isPlayable) return a.isPlayable ? -1 : 1;
-    if (a.isDirect != b.isDirect) return a.isDirect ? -1 : 1;
+    // Quality before direct-ness: a proven 1080 embed variant must
+    // not sit behind a proven 480 direct file (fix2 sorted direct
+    // first, so the low file won Play Now).
     final q = eff(b).compareTo(eff(a));
     if (q != 0) return q;
+    if (a.isDirect != b.isDirect) return a.isDirect ? -1 : 1;
     if (a.status != b.status) return b.status.compareTo(a.status);
     return a.label.compareTo(b.label);
   });
@@ -4282,7 +4352,7 @@ Future<({String html, String direct})> _fetchEmbedPage(
 /// Positive-only embed resolution cache (10 min, old CG_PRE): a
 /// verified file is reused; a failure is never cached, so a retry
 /// after Verify / a transient timeout resolves fresh.
-final Map<String, (DateTime, String, String)> _embedCache = {};
+final Map<String, (DateTime, String, String, int)> _embedCache = {};
 
 /// Resolves one embed/landing URL to (direct file, embed URL the
 /// file was found on). The embed URL matters: the player referer
@@ -4426,7 +4496,267 @@ Future<String?> _drivecloudApiStream(
   return null;
 }
 
-Future<(String, String)?> _resolveEmbedUrl(String url, String referer,
+
+/// MegaPlay direct API (Anix/AnimeSuge/Aniwatch embeds, live
+/// 2026-12-26): the embed page carries data-id + type; its own
+/// player calls /stream/getSources?id=&type= and AES-CBC-decrypts
+/// `enc` with key/IV constants in its public e1-player JS. The
+/// hidden render of that player failed/timed out on the phone
+/// (Anix failed, AnimeSuge checking at 13s) while the chain was
+/// healthy, and adaptive playback stuck at 720p although the
+/// master carries 1080p. Replay the player's own call: key/IV
+/// are read from the player JS at runtime (never baked in, so a
+/// rotation self-heals), decrypt, then seat the highest proven
+/// variant playlist. Any failure returns null and the generic
+/// hop/hidden-render path continues unchanged.
+List<int> _aesInvSbox() {
+  int gfMul(int a, int b) {
+    var r = 0;
+    while (b != 0) {
+      if (b & 1 != 0) r ^= a;
+      a = ((a << 1) ^ ((a & 0x80) != 0 ? 0x11b : 0)) & 0xff;
+      b >>= 1;
+    }
+    return r & 0xff;
+  }
+
+  final sbox = List<int>.filled(256, 0);
+  for (var i = 0; i < 256; i++) {
+    var inv = 0;
+    if (i != 0) {
+      for (var j = 1; j < 256; j++) {
+        if (gfMul(i, j) == 1) {
+          inv = j;
+          break;
+        }
+      }
+    }
+    var x = inv;
+    for (var k = 0; k < 4; k++) {
+      x = ((x << 1) | (x >> 7)) & 0xff;
+      inv ^= x;
+    }
+    sbox[i] = (inv ^ 0x63) & 0xff;
+  }
+  final invSbox = List<int>.filled(256, 0);
+  for (var i = 0; i < 256; i++) {
+    invSbox[sbox[i]] = i;
+  }
+  return invSbox;
+}
+
+final List<int> _invSbox = _aesInvSbox();
+const List<int> _rcon = [1, 2, 4, 8, 16, 32, 64];
+
+/// AES-256-CBC decrypt (PKCS7 unpad), null on any bad shape.
+List<int>? _aes256CbcDecrypt(List<int> ct, List<int> key, List<int> iv) {
+  if (ct.isEmpty || ct.length % 16 != 0 || key.length != 32 || iv.length != 16) {
+    return null;
+  }
+  int gfMul(int a, int b) {
+    var r = 0;
+    while (b != 0) {
+      if (b & 1 != 0) r ^= a;
+      a = ((a << 1) ^ ((a & 0x80) != 0 ? 0x11b : 0)) & 0xff;
+      b >>= 1;
+    }
+    return r & 0xff;
+  }
+
+  // Forward S-box from the inverse table, for key expansion.
+  final sbox = List<int>.filled(256, 0);
+  for (var i = 0; i < 256; i++) {
+    sbox[_invSbox[i]] = i;
+  }
+  final w = List<int>.from(key);
+  for (var i = 8; i < 60; i++) {
+    var t = w.sublist((i - 1) * 4, i * 4);
+    if (i % 8 == 0) {
+      t = [sbox[t[1]] ^ _rcon[i ~/ 8 - 1], sbox[t[2]], sbox[t[3]], sbox[t[0]]];
+    } else if (i % 8 == 4) {
+      t = [sbox[t[0]], sbox[t[1]], sbox[t[2]], sbox[t[3]]];
+    }
+    for (var j = 0; j < 4; j++) {
+      w.add(w[(i - 8) * 4 + j] ^ t[j]);
+    }
+  }
+  List<int> decryptBlock(List<int> block) {
+    final st = List<int>.generate(16, (i) => block[i] ^ w[224 + i]);
+    for (var round = 13; round >= 1; round--) {
+      // InvShiftRows + InvSubBytes
+      final t = List<int>.filled(16, 0);
+      for (var r = 0; r < 4; r++) {
+        for (var c = 0; c < 4; c++) {
+          t[c * 4 + r] = _invSbox[st[((c - r) % 4) * 4 + r]];
+        }
+      }
+      for (var i = 0; i < 16; i++) {
+        st[i] = t[i] ^ w[round * 16 + i];
+      }
+      // InvMixColumns
+      for (var c = 0; c < 4; c++) {
+        final a = st.sublist(c * 4, c * 4 + 4);
+        st[c * 4] = gfMul(a[0], 14) ^ gfMul(a[1], 11) ^ gfMul(a[2], 13) ^ gfMul(a[3], 9);
+        st[c * 4 + 1] = gfMul(a[0], 9) ^ gfMul(a[1], 14) ^ gfMul(a[2], 11) ^ gfMul(a[3], 13);
+        st[c * 4 + 2] = gfMul(a[0], 13) ^ gfMul(a[1], 9) ^ gfMul(a[2], 14) ^ gfMul(a[3], 11);
+        st[c * 4 + 3] = gfMul(a[0], 11) ^ gfMul(a[1], 13) ^ gfMul(a[2], 9) ^ gfMul(a[3], 14);
+      }
+    }
+    final out = List<int>.filled(16, 0);
+    for (var r = 0; r < 4; r++) {
+      for (var c = 0; c < 4; c++) {
+        out[c * 4 + r] = _invSbox[st[((c - r) % 4) * 4 + r]] ^ w[c * 4 + r];
+      }
+    }
+    return out;
+  }
+
+  final pt = <int>[];
+  var prev = iv;
+  for (var off = 0; off < ct.length; off += 16) {
+    final block = ct.sublist(off, off + 16);
+    final dec = decryptBlock(block);
+    for (var i = 0; i < 16; i++) {
+      pt.add(dec[i] ^ prev[i]);
+    }
+    prev = block;
+  }
+  final pad = pt.last;
+  if (pad < 1 || pad > 16 || pad > pt.length) return null;
+  for (var i = pt.length - pad; i < pt.length; i++) {
+    if (pt[i] != pad) return null;
+  }
+  return pt.sublist(0, pt.length - pad);
+}
+
+(String, String)? _megaKeyIv;
+DateTime? _megaKeyIvAt;
+
+Future<(String, String)?> _megaplayKeyIv(String origin) async {
+  if (_megaKeyIv != null &&
+      _megaKeyIvAt != null &&
+      DateTime.now().difference(_megaKeyIvAt!) <
+          const Duration(hours: 6)) {
+    return _megaKeyIv;
+  }
+  final js = await _animeFetch('$origin/lib/e1-player.min.js', '$origin/');
+  if (js == null) return null;
+  final k = RegExp(r'SOURCE_ENC_KEY="([^"]*)"').firstMatch(js)?.group(1);
+  final v = RegExp(r'SOURCE_ENC_IV="([^"]*)"').firstMatch(js)?.group(1);
+  if (k == null || v == null || k.isEmpty || v.isEmpty) return null;
+  _megaKeyIv = (k, v);
+  _megaKeyIvAt = DateTime.now();
+  return _megaKeyIv;
+}
+
+/// Highest variant of an HLS master, probe-proven; master itself
+/// when it is already a media playlist or the variant is dead.
+int _heightClass(int h) => h >= 2000
+    ? 2160
+    : h >= 1400
+        ? 1440
+        : h >= 1000
+            ? 1080
+            : h >= 700
+                ? 720
+                : h >= 460
+                    ? 480
+                    : h >= 340
+                        ? 360
+                        : h;
+
+Future<(String, int)> _seatHighestVariant(String master, String referer) async {
+  final body = await _animeFetch(master, referer);
+  if (body == null || !body.contains('#EXT-X-STREAM-INF')) {
+    return (master, _qualityIn(master));
+  }
+  var bestQ = 0;
+  var bestUrl = '';
+  final lines = body.split('\n');
+  for (var i = 0; i < lines.length; i++) {
+    final m = RegExp(r'RESOLUTION=\d+x(\d+)').firstMatch(lines[i]);
+    if (m == null) continue;
+    final q = int.tryParse(m.group(1)!) ?? 0;
+    for (var j = i + 1; j < lines.length; j++) {
+      final u = lines[j].trim();
+      if (u.isEmpty || u.startsWith('#')) continue;
+      if (q > bestQ) {
+        try {
+          bestUrl = Uri.parse(master).resolve(u).toString();
+          bestQ = q;
+        } catch (_) {
+          // Bad variant line: skip it, never abort the resolve.
+        }
+      }
+      break;
+    }
+  }
+  if (bestUrl.isEmpty || bestQ <= 0) return (master, _qualityIn(master));
+  final probe = await _animeFetch(bestUrl, referer);
+  if (probe == null || !probe.contains('#EXTM3U')) {
+    return (master, _heightClass(bestQ));
+  }
+  return (bestUrl, _heightClass(bestQ));
+}
+
+Future<(String, int)?> _megaplayApiStream(
+    String url, String html, String referer) async {
+  final uri = Uri.tryParse(url);
+  if (uri == null ||
+      !RegExp(r'(^|\.)megaplay\.buzz$').hasMatch(uri.host.toLowerCase())) {
+    return null;
+  }
+  final id = RegExp(r'data-id="(\d+)"').firstMatch(html)?.group(1) ?? '';
+  if (id.isEmpty) return null;
+  final type = RegExp(r"type:\s*'(sub|dub|hsub)'").firstMatch(html)?.group(1) ??
+      (uri.path.contains('/dub') ? 'dub' : 'sub');
+  final sParam = uri.queryParameters['s'] ?? '';
+  final api = '${uri.origin}/stream/getSources?id=$id&type=$type'
+      '${sParam.isEmpty ? '' : '&s=${Uri.encodeQueryComponent(sParam)}'}';
+  final body = await _animeFetch(api, url, headers: _ajaxHeaders);
+  if (body == null) return null;
+  String file = '';
+  try {
+    final j = jsonDecode(body);
+    if (j is! Map) return null;
+    final src = j['sources'];
+    if (src is Map) file = '${src['file'] ?? ''}';
+    if (file.isEmpty && src is List && src.isNotEmpty && src.first is Map) {
+      file = '${(src.first as Map)['file'] ?? ''}';
+    }
+    final enc = '${j['enc'] ?? ''}';
+    if (file.isEmpty && enc.isNotEmpty) {
+      final kv = await _megaplayKeyIv(uri.origin);
+      if (kv == null) return null;
+      List<int> pad(String s, int n) {
+        final b = utf8.encode(s);
+        return List<int>.generate(n, (i) => i < b.length ? b[i] : 0);
+      }
+
+      final ct = base64Decode(_b64Norm(enc));
+      final pt = _aes256CbcDecrypt(ct, pad(kv.$1, 32), pad(kv.$2, 16));
+      if (pt == null) return null;
+      final payload = jsonDecode(utf8.decode(pt));
+      if (payload is Map) file = '${payload['file'] ?? ''}';
+    }
+  } catch (_) {
+    return null;
+  }
+  file = file.replaceAll(r'\/', '/').trim();
+  if (!file.startsWith('http') || _junkStream(file) || isAdStreamUrl(file)) {
+    return null;
+  }
+  if (file.contains('.m3u8')) {
+    try {
+      return await _seatHighestVariant(file, '${uri.origin}/');
+    } catch (_) {
+      return (file, _qualityIn(file));
+    }
+  }
+  return (file, _qualityIn(file));
+}
+
+Future<(String, String, int)?> _resolveEmbedUrl(String url, String referer,
     {int depth = 0, Set<String>? seen}) async {
   if (isAdStreamUrl(url)) return null;
   final unwrapped = _playerPhpUnwrap(url);
@@ -4438,13 +4768,14 @@ Future<(String, String)?> _resolveEmbedUrl(String url, String referer,
   final hit = _embedCache[url];
   if (hit != null &&
       DateTime.now().difference(hit.$1) < const Duration(minutes: 10)) {
-    return isAdStreamUrl(hit.$2) ? null : (hit.$2, hit.$3);
+    return isAdStreamUrl(hit.$2) ? null : (hit.$2, hit.$3, hit.$4);
   }
   final visited = seen ?? <String>{};
   if (!visited.add(url) || visited.length > 8) return null;
   final page = await _fetchEmbedPage(url, referer);
   String? direct = page.direct.isNotEmpty ? page.direct : null;
   var embedUrl = url;
+  var directQuality = 0;
   if (direct == null && page.html.isNotEmpty) {
     direct = extractDirectStream(page.html, url);
     // Vidara (Rtally SR 9): stream only exists after POST
@@ -4453,6 +4784,13 @@ Future<(String, String)?> _resolveEmbedUrl(String url, String referer,
     // hidden render was the only, slow, route.
     // Drivecloud (MoviBD Watch Online): click-to-start player,
     // stream only after POST /api/r2.php {drive_id}.
+    if (direct == null) {
+      final mega = await _megaplayApiStream(url, page.html, referer);
+      if (mega != null) {
+        direct = mega.$1;
+        directQuality = mega.$2;
+      }
+    }
     direct ??= await _drivecloudApiStream(url, page.html, referer);
     direct ??= await _vidaraApiStream(url, referer);
     // Doodstream family: file only exists after the pass_md5 call.
@@ -4470,6 +4808,7 @@ Future<(String, String)?> _resolveEmbedUrl(String url, String referer,
           if (t != null) {
             direct = t.$1;
             embedUrl = t.$2;
+            directQuality = t.$3;
             break;
           }
         }
@@ -4505,6 +4844,7 @@ Future<(String, String)?> _resolveEmbedUrl(String url, String referer,
           if (t != null) {
             direct = t.$1;
             embedUrl = t.$2;
+            directQuality = t.$3;
             break;
           }
         }
@@ -4515,8 +4855,8 @@ Future<(String, String)?> _resolveEmbedUrl(String url, String referer,
     if (_embedCache.length >= 60) {
       _embedCache.remove(_embedCache.keys.first);
     }
-    _embedCache[url] = (DateTime.now(), direct, embedUrl);
-    return (direct, embedUrl);
+    _embedCache[url] = (DateTime.now(), direct, embedUrl, directQuality);
+    return (direct, embedUrl, directQuality);
   }
   return null;
 }
@@ -4532,7 +4872,7 @@ Future<List<StreamOption>> resolveLandingOptions(
     List<StreamOption> options) async {
   if (!options.any((o) => o.isLanding)) return options;
   var landingSeen = 0;
-  final jobs = <Future<(String, String)?>>[
+  final jobs = <Future<(String, String, int)?>>[
     for (final o in options)
       if (o.isLanding && ++landingSeen <= 16) // Rtally seats 10 servers; 8 dropped SR10/SR12 (bug 5)
         // One hung embed host must not hold every other server.
@@ -4544,7 +4884,7 @@ Future<List<StreamOption>> resolveLandingOptions(
             Duration(seconds: _isAnimeLandingUrl(o.url) ? 20 : 16),
             onTimeout: () => null)
       else
-        Future<(String, String)?>.value(null)
+        Future<(String, String, int)?>.value(null)
   ];
   final resolved = await Future.wait(jobs);
   final out = <StreamOption>[];
@@ -4570,7 +4910,7 @@ Future<List<StreamOption>> resolveLandingOptions(
     out.add(StreamOption(
         label: o.label,
         url: direct,
-        quality: o.quality > 0 ? o.quality : _qualityIn(direct),
+        quality: hit.$3 > 0 ? hit.$3 : (o.quality > 0 ? o.quality : _qualityIn(direct)),
         server: o.server,
         referer: origin.isEmpty ? o.referer : '$origin/',
         episode: o.episode,
@@ -5438,7 +5778,14 @@ Future<_DlHit?> _movibdLinkHit(String url, String referer) async {
         _archiveRe.hasMatch(candidate)) {
       return null;
     }
-    final v = await _verifyDirectFile(candidate, ref);
+    // Live 2026-12-26: token+worker POSTs each take ~3.3s and
+    // the Range verify another ~4s; the full chain outran the
+    // download leg cap, the 1080p card was discarded, and the
+    // low Watch Online file played (phone FAIL). Bound verify
+    // to 2s: proven-dead still drops, slow proof seats yellow
+    // (player probe/auto-next still guards playback).
+    final v = await _verifyDirectFile(candidate, ref)
+        .timeout(const Duration(seconds: 2), onTimeout: () => 1);
     if (v == 0) return null;
     return (
       url: candidate,
@@ -5610,18 +5957,28 @@ Future<_DlHit?> _resolveDownloadUrl(String rawUrl, String referer,
       showSites['movielinkbd']!.origin,
       'https://f8vqrr.movielinkbd.de',
     };
-    result = await _firstDlHit([
-      for (final origin in origins)
-        () async {
-          final pageUrl = '$origin${uri.path}';
-          final out = await fetchTextDetailed(pageUrl,
-                  referer: referer, attempts: 1)
-              .timeout(const Duration(seconds: 11),
-                  onTimeout: () => const FetchOutcome(null, 'timeout', 0));
-          if (!out.ok) return null;
-          return fromHtml(out.text!, pageUrl);
-        }(),
-    ]);
+    // MLBD quality fix (phone 480p, 2026-12-26): racing all
+    // three mirrors for EACH quality (1080+720 batch = 6 file
+    // pages, then 6 FSL hops + verifies) collapsed the phone
+    // VPN; the high chains timed out and only 480p seated.
+    // The page's own origin first, mirrors only on failure.
+    Future<_DlHit?> tryOrigin(String origin) async {
+      final pageUrl = '$origin${uri.path}';
+      final out = await fetchTextDetailed(pageUrl,
+              referer: referer, attempts: 1)
+          .timeout(const Duration(seconds: 8),
+              onTimeout: () => const FetchOutcome(null, 'timeout', 0));
+      if (!out.ok) return null;
+      return fromHtml(out.text!, pageUrl);
+    }
+
+    result = await tryOrigin(uri.origin);
+    if (result == null) {
+      result = await _firstDlHit([
+        for (final origin in origins)
+          if (origin != uri.origin) tryOrigin(origin),
+      ]);
+    }
   } else {
     final out = await fetchTextDetailed(url, referer: referer, attempts: 1)
         .timeout(const Duration(seconds: 11),
@@ -5760,7 +6117,18 @@ Future<_DlHit?> _dlAnchors(String html, String pageUrl, int depth,
   // A Turbo/FSL/generate-direct button is the file route; racing
   // five host pages in parallel only collapses slow egress and
   // every chain times out together (Qodrat live test).
-  final tryCap = ranked.isNotEmpty && score(ranked.first) <= 2 ? 3 : 5;
+  // MLBD file page: FSL is the proven direct route; racing the
+  // High-Speed/Telegram /file hops beside it only burns the
+  // quality budget (phone 480p). FSL present = FSL only.
+  final mlbdFslOnly =
+      RegExp(r'(^|\.)movielinkbd\.(cx|de|com|one|tv|work|shop)$')
+              .hasMatch(Uri.tryParse(pageUrl)?.host.toLowerCase() ?? '') &&
+          ranked.any((a) => score(a) == 1);
+  final tryCap = mlbdFslOnly
+      ? 1
+      : ranked.isNotEmpty && score(ranked.first) <= 2
+          ? 3
+          : 5;
   for (final a in ranked) {
     if (triedUrls.add(a.href)) tries.add(a);
     if (tries.length >= tryCap) break;
@@ -5781,10 +6149,25 @@ Future<_DlHit?> _dlAnchors(String html, String pageUrl, int depth,
 /// proves it (Rtally 1080p button = 720p file); the pack label is
 /// only the fallback. A series batch pack (ZIP) never streams.
 Future<List<StreamOption>> resolveDownloadOptions(
-    List<StreamOption> options, ShowSource s) async {
+    List<StreamOption> options, ShowSource s,
+    {int budgetSec = 0}) async {
+  // budgetSec > 0: caller's hard budget. Every chain gets a timeout
+  // inside it, so a hung chain can never push the batch past the
+  // caller's cap and get proven results discarded whole.
+  final clock = Stopwatch()..start();
+  int chainSec() {
+    if (budgetSec <= 0) return 16;
+    final left = budgetSec - 1 - clock.elapsed.inSeconds;
+    return left < 2 ? 2 : (left > 16 ? 16 : left);
+  }
+
   final packs = <StreamOption>[];
   final perQuality = <int, int>{};
-  final cap = s.site == 'rtally' ? 6 : 4;
+  final cap = s.site == 'rtally'
+      ? 6
+      : (s.site == 'movibd' || s.site == 'movielinkbd')
+          ? 3
+          : 4;
   const perCap = 2;
   // Best hosts first per quality (MultiCloud/HubCloud before
   // Cloudflare-gated mirrors and the Rtally download page itself,
@@ -5807,7 +6190,12 @@ Future<List<StreamOption>> resolveDownloadOptions(
       // large before medium), host rank only inside one quality;
       // packRank-first spent the batch slots on demoted hosts
       // and the low file won (phone FAIL 2026-12-26).
-      if (s.site == 'rtally') {
+      if (s.site == 'rtally' ||
+          s.site == 'movibd' ||
+          s.site == 'movielinkbd') {
+        // MoviBD: 1080p cards first, then 720p (Ruposh rule:
+        // always 1080/720, 1080 best). Pack-rank-first raced
+        // the 480p card too and contention starved 1080p.
         final q = b.quality.compareTo(a.quality);
         if (q != 0) return q;
         return packRank(a).compareTo(packRank(b));
@@ -5816,8 +6204,22 @@ Future<List<StreamOption>> resolveDownloadOptions(
       if (r != 0) return r;
       return qualityRank(a.quality).compareTo(qualityRank(b.quality));
     });
+  // MoviBD: when a 720p+ card exists, a 480p card never races
+  // or seats — it only stole bandwidth/time from 1080p and
+  // could win the queue on a slow phone (phone FAIL).
+  final movibdHasHi = (s.site == 'movibd' || s.site == 'movielinkbd') &&
+      candidates.any((o) => o.isDownload && o.quality >= 720);
+  final mlbdLow = <StreamOption>[];
   for (final o in candidates) {
     if (!o.isDownload || o.isDirect) continue;
+    if (movibdHasHi && o.quality > 0 && o.quality < 720) {
+      // MLBD low is fallback only if every 720p+ chain dies.
+      if ((s.site == 'movielinkbd' || s.site == 'movibd') &&
+          mlbdLow.length < 2) {
+        mlbdLow.add(o);
+      }
+      continue;
+    }
     if (o.label.toLowerCase().contains(' pack')) continue;
     if (isAdStreamUrl(o.url)) continue;
     // Up to [perCap] servers per quality: a dead 1080p host must
@@ -5838,20 +6240,46 @@ Future<List<StreamOption>> resolveDownloadOptions(
   // MoviBD cards (480/720/1080/1080) race in one batch of 4 too:
   // batches of 2 sequential outran the UI's 16s source cap and
   // the whole outcome was discarded (phone FAIL 2026-12-26).
-  final batchSize = (s.site == 'rtally' || s.site == 'movibd') ? 4 : 2;
+  final batchSize =
+      (s.site == 'rtally' || s.site == 'movibd' || s.site == 'movielinkbd')
+          ? 4
+          : 2;
   for (var i = 0; i < packs.length; i += batchSize) {
+    if (budgetSec > 0 && i > 0 && clock.elapsed.inSeconds >= budgetSec - 2) {
+      break;
+    }
     final batch = packs.skip(i).take(batchSize).toList();
     resolved.addAll(await Future.wait([
       for (final o in batch)
         _resolveDownloadUrl(
                 o.url, o.referer.isNotEmpty ? o.referer : s.pageUrl,
                 episode: o.episode)
-            .timeout(const Duration(seconds: 16), onTimeout: () => null)
+            .timeout(Duration(seconds: chainSec()), onTimeout: () => null)
             .catchError((Object _) => null),
     ]));
     // Two files (best quality + backup) are enough queue; more
     // batches only burn the resolve budget on demoted hosts.
     if (resolved.whereType<_DlHit>().length >= 2) break;
+  }
+  if ((s.site == 'movielinkbd' || s.site == 'movibd') &&
+      resolved.whereType<_DlHit>().isEmpty &&
+      mlbdLow.isNotEmpty &&
+      (budgetSec <= 0 || clock.elapsed.inSeconds < budgetSec - 3)) {
+    final lowResolved = await Future.wait([
+      for (final o in mlbdLow)
+        _resolveDownloadUrl(
+                o.url, o.referer.isNotEmpty ? o.referer : s.pageUrl,
+                episode: o.episode)
+            .timeout(Duration(seconds: chainSec() > 8 ? 8 : chainSec()),
+                onTimeout: () => null)
+            .catchError((Object _) => null),
+    ]);
+    packs
+      ..clear()
+      ..addAll(mlbdLow);
+    resolved
+      ..clear()
+      ..addAll(lowResolved);
   }
   final out = <StreamOption>[];
   final seenUrls = <String>{};
@@ -7070,22 +7498,41 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   Future<List<StreamOption>>? rtallyDlFuture;
   if (rtallyDl) {
     rtallyDlFuture = () async {
-      var rows = spec;
+      // Catalogue packs resolve IMMEDIATELY, in parallel with the
+      // title-page fetch: page-first serialised up to 10s before
+      // the 1080p chain even started, so the caller's merge wait
+      // expired and only a low embed played (phone FAIL again).
+      final sw = Stopwatch()..start();
+      final specDl = resolveDownloadOptions(spec, s, budgetSec: 10)
+          .catchError((Object _) => const <StreamOption>[]);
+      var extras = const <StreamOption>[];
       try {
         final page = await _fetchPage(s.pageUrl, '${s.origin}/',
                 attempts: 1)
-            .timeout(const Duration(seconds: 10),
+            .timeout(const Duration(seconds: 6),
                 onTimeout: () => const FetchOutcome(null, 'timeout', 0));
         if (page.ok) {
-          final found = extractOptions(page.text!, s,
-              episode: episode, season: effSeason);
-          final seen = rows.map((o) => o.url).toSet();
-          rows = [...rows, for (final o in found) if (seen.add(o.url)) o];
+          final seen = spec.map((o) => o.url).toSet();
+          extras = [
+            for (final o in extractOptions(page.text!, s,
+                episode: episode, season: effSeason))
+              if (seen.add(o.url)) o
+          ];
         }
       } catch (_) {
         // Catalogue dlq rows still resolve without the page.
       }
-      return resolveDownloadOptions(rows, s);
+      final base = await specDl;
+      if (!extras.any((o) => o.isDownload && !o.isDirect)) return base;
+      final leftX = 10 - sw.elapsed.inSeconds;
+      if (leftX < 3) return base;
+      final extra = await resolveDownloadOptions(extras, s,
+              budgetSec: leftX)
+          .timeout(Duration(seconds: leftX),
+              onTimeout: () => const <StreamOption>[])
+          .catchError((Object _) => const <StreamOption>[]);
+      final seen = base.map((o) => o.url).toSet();
+      return [...base, for (final o in extra) if (seen.add(o.url)) o];
     }()
         .timeout(const Duration(seconds: 30),
             onTimeout: () => const <StreamOption>[])
@@ -7105,11 +7552,11 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
       // was discarded, and only a low embed ever played.
       final both = await Future.wait([
         resolveLandingOptions(spec).timeout(
-            const Duration(seconds: 12),
+            const Duration(seconds: 10),
             onTimeout: () => spec
                 .where((o) => o.isDownload || o.isDirect)
                 .toList()),
-        rtallyDlFuture.timeout(const Duration(seconds: 14),
+        rtallyDlFuture.timeout(const Duration(seconds: 11),
             onTimeout: () => const <StreamOption>[]),
       ]);
       spec = both[0];
@@ -7329,13 +7776,18 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   // file seats; a timed-out leg never discards the other.
   List<StreamOption>? movibdDlStreams;
   List<StreamOption> foundResolved;
-  if (s.site == 'movibd' && found.isNotEmpty) {
+  if ((s.site == 'movibd' || s.site == 'movielinkbd') && found.isNotEmpty) {
+    // Watch Online is the low fallback (live 720p file); the
+    // download cards hold 1080p, so they get the budget up to
+    // 15s of the UI's 16s cap, Watch only 8s.
+    final dlBudget = 15 - watch.elapsed.inSeconds;
+    final dlSec = dlBudget < 8 ? 8 : dlBudget;
     final both = await Future.wait([
-      resolveLandingOptions(found).timeout(const Duration(seconds: 11),
+      resolveLandingOptions(found).timeout(const Duration(seconds: 8),
           onTimeout: () =>
               found.where((o) => o.isDownload || o.isDirect).toList()),
-      resolveDownloadOptions(found, s)
-          .timeout(const Duration(seconds: 13),
+      resolveDownloadOptions(found, s, budgetSec: dlSec)
+          .timeout(Duration(seconds: dlSec),
               onTimeout: () => const <StreamOption>[])
           .catchError((Object _) => const <StreamOption>[]),
     ]);
@@ -7359,7 +7811,8 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   // not the answer while a host page holds a playable file.
   final hadStream = merged.any((o) => o.isReadyStream);
   var usedDownloadHost = false;
-  if (within(s.site == 'movibd' ? 28 : 24) &&
+  if ((movibdDlStreams != null ||
+          within(s.site == 'movibd' ? 28 : s.site == 'movielinkbd' ? 15 : 24)) &&
       merged.any((o) => o.isDownload) &&
       // Rtally extraction already runs as specDlFuture (catalogue
       // + title-page rows); re-resolving merged here only repeats
@@ -7372,12 +7825,19 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
           s.site == 'movielinkbd' ||
           s.site == 'rtally' ||
           s.site == 'movibd')) {
-    final remaining =
-        (s.site == 'movibd' ? 30 : 22) - watch.elapsed.inSeconds;
+    // MLBD: finish inside the UI's 16s primary cap; a 22s
+    // budget let the UI discard the outcome and play low.
+    final remaining = (s.site == 'movibd'
+            ? 30
+            : s.site == 'movielinkbd'
+                ? 15
+                : 22) -
+        watch.elapsed.inSeconds;
     // MoviBD download cards already resolved in parallel above;
     // re-resolving merged would repeat the signed-URL chains.
     final dlStreams = movibdDlStreams ??
-        await resolveDownloadOptions(merged, s)
+        await resolveDownloadOptions(merged, s,
+                budgetSec: remaining < 4 ? 4 : remaining)
             .timeout(Duration(seconds: remaining < 4 ? 4 : remaining),
                 onTimeout: () => const <StreamOption>[])
             .catchError((Object _) => const <StreamOption>[]);
