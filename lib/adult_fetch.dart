@@ -11900,7 +11900,7 @@ Future<bool> _njavResolveEmbed(AdultServer server,
     if (leftSec() < 3) break;
     final int mSec = leftSec() > 9 ? 9 : leftSec();
     String proven = '';
-    await Future.wait(streams.map((String stream) async {
+    await Future.wait<void>(streams.map((String stream) async {
       final (int status, String _, String body) = native
           ? await adultGet(stream,
                   timeoutSec: mSec, referer: cleanEmbed)
