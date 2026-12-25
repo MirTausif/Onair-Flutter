@@ -13467,46 +13467,6 @@ Future<bool> _javguruResolveEmbed(AdultServer server) async {
   if (!RegExp(r'^[A-Za-z0-9]+$').hasMatch(tok)) return false;
   final String real = '$base?${rtype}r=${tok.split('').reversed.join()}';
   int guruHops = 0;
-  // Hidden render of the REAL embed (Verify jar): DD vide0
-  // 403s plain Dart (Cloudflare) and a JS-shell embed yields
-  // no file in raw HTML. Never renders the searcho shell.
-  Future<String?> guruRender(String url) async {
-    // Phone fccadaf: SB+VI play, DD still dead. vide0 (and
-    // every dood mirror, live 2026-12-26) 403s plain Dart
-    // Cloudflare; the hidden WebView is the only route and
-    // one 10 s render can end inside the CF challenge. A
-    // second render reuses the jar the challenge just set,
-    // so retry once inside the same 24 s clock instead of
-    // settling yellow after a single attempt.
-    String? direct;
-    for (int attempt = 0; attempt < 2 && direct == null; attempt++) {
-      final int leftR = 24 - clock.elapsed.inSeconds;
-      if (leftR < 4) return null;
-      final int budget = attempt == 0 && leftR > 12 ? 9 : leftR;
-      final String? rendered = await nativeHiddenPage(url,
-          waitFor: 'video', timeoutSec: budget > 12 ? 12 : budget);
-      if (rendered == null || rendered.isEmpty) continue;
-      direct = extractDirectStream(rendered, url);
-      direct ??= guruVoe(rendered);
-      direct ??= await resolveDoodPassMd5(rendered, url);
-      if (direct != null &&
-          (isLandingEmbedUrl(direct) ||
-              _isJunkStreamUrl(direct) ||
-              isAdStreamUrl(direct))) {
-        direct = null;
-      }
-    }
-    if (direct == null ||
-        isLandingEmbedUrl(direct) ||
-        _isJunkStreamUrl(direct) ||
-        isAdStreamUrl(direct)) {
-      return null;
-    }
-    final String origin = Uri.tryParse(url)?.origin ?? '';
-    if (origin.isNotEmpty) server.referer = '$origin/';
-    return direct;
-  }
-
   // VOE (STREAM VO, live HRSM-173 2026-12-26): the
   // application/json payload is now a one-item LIST holding
   // the encoded string, not a map with 'source'. The shared
@@ -13567,6 +13527,46 @@ Future<bool> _javguruResolveEmbed(AdultServer server) async {
       }
     }
     return null;
+  }
+
+  // Hidden render of the REAL embed (Verify jar): DD vide0
+  // 403s plain Dart (Cloudflare) and a JS-shell embed yields
+  // no file in raw HTML. Never renders the searcho shell.
+  Future<String?> guruRender(String url) async {
+    // Phone fccadaf: SB+VI play, DD still dead. vide0 (and
+    // every dood mirror, live 2026-12-26) 403s plain Dart
+    // Cloudflare; the hidden WebView is the only route and
+    // one 10 s render can end inside the CF challenge. A
+    // second render reuses the jar the challenge just set,
+    // so retry once inside the same 24 s clock instead of
+    // settling yellow after a single attempt.
+    String? direct;
+    for (int attempt = 0; attempt < 2 && direct == null; attempt++) {
+      final int leftR = 24 - clock.elapsed.inSeconds;
+      if (leftR < 4) return null;
+      final int budget = attempt == 0 && leftR > 12 ? 9 : leftR;
+      final String? rendered = await nativeHiddenPage(url,
+          waitFor: 'video', timeoutSec: budget > 12 ? 12 : budget);
+      if (rendered == null || rendered.isEmpty) continue;
+      direct = extractDirectStream(rendered, url);
+      direct ??= guruVoe(rendered);
+      direct ??= await resolveDoodPassMd5(rendered, url);
+      if (direct != null &&
+          (isLandingEmbedUrl(direct) ||
+              _isJunkStreamUrl(direct) ||
+              isAdStreamUrl(direct))) {
+        direct = null;
+      }
+    }
+    if (direct == null ||
+        isLandingEmbedUrl(direct) ||
+        _isJunkStreamUrl(direct) ||
+        isAdStreamUrl(direct)) {
+      return null;
+    }
+    final String origin = Uri.tryParse(url)?.origin ?? '';
+    if (origin.isNotEmpty) server.referer = '$origin/';
+    return direct;
   }
 
   // Vidara (STREAM VI): file only from POST /api/stream
