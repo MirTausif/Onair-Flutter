@@ -402,7 +402,10 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
                         raw.startsWith("https://")) || raw.length > 200) continue
                 val uri = android.net.Uri.parse(raw)
                 val host = uri.authority ?: continue
-                val origin = (uri.scheme ?: "https") + "://" + host
+                // Keep path/query: a site under /path must not
+                // collapse to its bare root for everyone (bug 4).
+                // Fragment is dropped (never sent to a server).
+                val origin = raw.substringBefore('#')
                 var nm = o.optString("name").trim().take(35)
                 if (nm.isEmpty()) nm = host.removePrefix("www.").take(35)
                 val tg = o.optString("tag")
@@ -562,6 +565,75 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
                 }
                 .addOnFailureListener { replyError(result, "stats", it.message) }
         } catch (e: Exception) { replyError(result, "stats", e.message) }
+    }
+
+    // ---- adultPins/{uid}: own PIN hash + recovery, owner only ----
+    // Ruposh 2026-12-25: PIN set once per email survives a data
+    // clear + same-email login. Only salted hashes cross the
+    // channel (Dart AdultGate v1:salt:hash); plain PIN/answer
+    // never reach native or Firestore. Doc id is the live
+    // Firebase uid, never a Dart-supplied id, so one user cannot
+    // read/write another's PIN. Firestore rules must allow
+    // adultPins/{uid} read/write only when request.auth.uid==uid.
+    private val pinHashRe = Regex("^v1:[0-9a-f]{32}:[0-9a-f]{64}$")
+
+    // TRI-STATE (must-fix): state=found|none|error. Only a
+    // definitive "doc does not exist" is none; not-ready, no
+    // native user (Dart signed in), a corrupt doc, and every
+    // failure are error -- Dart must not set-new or upload on
+    // error, or a load failure bypasses/overwrites the PIN.
+    fun adultPinLoad(result: MethodChannel.Result) {
+        if (!readyQuiet())
+            return reply(result, mapOf("state" to "error"))
+        val u = auth.currentUser
+            ?: return reply(result, mapOf("state" to "error"))
+        try {
+            db.collection("adultPins").document(u.uid).get()
+                .addOnSuccessListener { d ->
+                    val hash = d.get("pinHash") as? String ?: ""
+                    if (!d.exists()) {
+                        reply(result, mapOf("state" to "none"))
+                    } else if (!pinHashRe.matches(hash)) {
+                        reply(result, mapOf("state" to "error"))
+                    } else {
+                        reply(result, mapOf(
+                            "state" to "found",
+                            "found" to true,
+                            "pinHash" to hash,
+                            "recoveryQ" to ((d.get("recoveryQ") as? String)
+                                ?.take(200) ?: ""),
+                            "recoveryAHash" to
+                                ((d.get("recoveryAHash") as? String)
+                                    ?.take(128) ?: "")))
+                    }
+                }
+                .addOnFailureListener {
+                    replyError(result, "adultPin", it.message)
+                }
+        } catch (e: Exception) { replyError(result, "adultPin", e.message) }
+    }
+
+    fun adultPinSave(json: String, result: MethodChannel.Result) {
+        if (!readyQuiet()) return reply(result, false)
+        val u = auth.currentUser ?: return reply(result, false)
+        try {
+            val o = org.json.JSONObject(json)
+            val hash = o.optString("pinHash")
+            val q = o.optString("recoveryQ").trim().take(200)
+            val a = o.optString("recoveryAHash").trim().take(128)
+            // Recovery hash must be the salted v1 form too: a
+            // legacy unsalted FNV answer hash never uploads.
+            if (!pinHashRe.matches(hash) || q.isEmpty() ||
+                !pinHashRe.matches(a))
+                return reply(result, false)
+            db.collection("adultPins").document(u.uid).set(hashMapOf<String, Any>(
+                "pinHash" to hash,
+                "recoveryQ" to q,
+                "recoveryAHash" to a,
+                "updatedAt" to FieldValue.serverTimestamp()))
+                .addOnSuccessListener { reply(result, true) }
+                .addOnFailureListener { reply(result, false) }
+        } catch (_: Exception) { reply(result, false) }
     }
 
     // The Dart sign-in call that is waiting for the picker/Firebase

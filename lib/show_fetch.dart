@@ -336,7 +336,9 @@ final RegExp _embedHostRe = RegExp(
     r'streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|'
     r'megaplay\.buzz|rabbitstream\.net|dokicloud\.one|'
     r'vidcloud\.[a-z]+|javclan\.com|javship\.tv|1anime\.site|'
-    r'vidup\.site|flixcloud\.[a-z]+)$');
+    r'vidup\.site|flixcloud\.[a-z]+|bysewihe\.com|framestream\.[a-z]+|'
+    r'embedorigin\.[a-z]+|turbonewvid\.com|hglink\.to|seekstream\.[a-z]+|'
+    r'drivecloud\.[a-z]+)$');
 
 /// Landing/embed HTML, not media: a known embed host (Vidara,
 /// LuluVid, FileMoon, VidHide, StreamWish, TurboVid, Vidmoly,
@@ -2861,15 +2863,19 @@ class ShowCatalogue {
 // ---------------------------------------------------------------------------
 
 const Map<String, List<String>> _embedHosts = {
-  'vh': ['https://morencius.com/v/', 'VidHide'],
-  'fm': ['https://filemoon.sx/e/', 'FileMoon'],
-  'sw': ['https://streamwish.com/e/', 'StreamWish'],
-  'lu': ['https://luluvid.com/e/', 'LuluVid'],
+  // Current hosts from the live rtally player chunk (2026-12-25):
+  // filemoon.sx/abyss.to/vidmoly.to catalogue hosts are dead/404.
+  'vh': ['https://vidhideplus.com/v/', 'VidHide'],
+  'fm': ['https://bysewihe.com/e/', 'FileMoon'],
+  'sw': ['https://hglink.to/e/', 'StreamWish'],
+  'lu': ['https://lulustream.com/e/', 'LuluVid'],
   'va': ['https://vidara.to/e/', 'Vidara'],
-  'tu': ['https://turbovidhls.com/t/', 'TurboVid'],
-  'vm': ['https://vidmoly.to/embed-', 'Vidmoly'],
-  'ab': ['https://abyss.to/e/', 'Abyss'],
+  'tu': ['https://turbonewvid.com/t/', 'TurboVid'],
+  'vm': ['https://vidmoly.org/embed-', 'Vidmoly'],
+  'ab': ['https://abyss.rtally.xyz/?v=', 'Abyss'],
   'su': ['https://strmup.cc/', 'StreamUp'],
+  'so': ['https://embedorigin.cc/e/', 'StreamOrigin'],
+  'xf': ['https://framestream.cv/e/', 'FrameStream'],
 };
 
 /// 1080p is the primary quality; higher/lower stay available after it.
@@ -3485,9 +3491,11 @@ String rtallyMirrorRewrite(String url) {
     next = 'vcloud.fit';
   } else if (host == 'xcloud.asia' || host.endsWith('.xcloud.asia')) {
     next = 'xcloud1.space';
-  } else if (host == 'hubcloud.mov' || host == 'hubcloud.foo' ||
-      host.endsWith('.hubcloud.mov') || host.endsWith('.hubcloud.foo')) {
-    next = 'hubcloud.one';
+  } else if (host == 'hubcloud.one' || host == 'hubcloud.foo' ||
+      host.endsWith('.hubcloud.one') || host.endsWith('.hubcloud.foo')) {
+    // Live 2026-12-25: hubcloud.mov serves, .one redirects to it,
+    // .foo is dead — rewrite TO .mov, never away from it.
+    next = 'hubcloud.mov';
   } else if (host == 'gdflix.vip' || host.endsWith('.gdflix.vip')) {
     next = 'gdflix.net';
   } else if (host == 'filebee.xyz' || host.endsWith('.filebee.xyz')) {
@@ -4204,6 +4212,143 @@ final Map<String, (DateTime, String, String)> _embedCache = {};
 /// must be the EMBED origin (MegaPlay master m3u8 403s without
 /// Referer https://megaplay.buzz/), not the episode-page origin
 /// the option started from.
+/// Vidara embed -> master m3u8 via its own /api/stream POST.
+/// Gated to vidara hosts; any failure returns null and the
+/// generic hop/hidden-render path continues unchanged.
+Future<String?> _vidaraApiStream(String url, String referer) async {
+  final uri = Uri.tryParse(url);
+  if (uri == null ||
+      !RegExp(r'(^|\.)vidara\.[a-z]+$').hasMatch(uri.host.toLowerCase())) {
+    return null;
+  }
+  final code = uri.pathSegments.where((e) => e.isNotEmpty).lastOrNull ?? '';
+  if (code.isEmpty) return null;
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 8);
+  try {
+    final req = await client
+        .postUrl(Uri.parse('${uri.origin}/api/stream'))
+        .timeout(const Duration(seconds: 10));
+    req.headers.set(HttpHeaders.userAgentHeader, _ua);
+    req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+    req.headers.set(HttpHeaders.refererHeader, url);
+    req.write(jsonEncode(
+        {'filecode': code, 'device': 'mobile', 'codecs': <String>[]}));
+    final res = await req.close().timeout(const Duration(seconds: 10));
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      await res.drain<void>().timeout(const Duration(seconds: 3),
+          onTimeout: () {});
+      return null;
+    }
+    final body = await res
+        .transform(utf8.decoder)
+        .join()
+        .timeout(const Duration(seconds: 10));
+    final m = RegExp(r'"streaming_url"\s*:\s*"([^"]+)"').firstMatch(body);
+    var u = (m?.group(1) ?? '').replaceAll(r'\/', '/');
+    if (u.startsWith('//')) u = 'https:$u';
+    return u.startsWith('http') && !_junkStream(u) ? u : null;
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Bounded multipart POST (Drivecloud / MoviBD-link plugin flow):
+/// returns the body text, null on any non-2xx/timeout. The site's
+/// own public button flow only — no login, no gate bypass.
+Future<String?> _postMultipart(
+    String url, Map<String, String> fields, String referer) async {
+  final uri = Uri.tryParse(url);
+  if (uri == null || uri.host.isEmpty) return null;
+  final boundary =
+      '----onair${DateTime.now().microsecondsSinceEpoch.toRadixString(16)}';
+  final body = StringBuffer();
+  fields.forEach((k, v) {
+    body.write('--$boundary\r\n'
+        'Content-Disposition: form-data; name="$k"\r\n\r\n$v\r\n');
+  });
+  body.write('--$boundary--\r\n');
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 8);
+  try {
+    final req = await client.postUrl(uri).timeout(const Duration(seconds: 8));
+    req.headers.set(HttpHeaders.userAgentHeader, _ua);
+    req.headers.set(HttpHeaders.contentTypeHeader,
+        'multipart/form-data; boundary=$boundary');
+    if (referer.isNotEmpty) {
+      req.headers.set(HttpHeaders.refererHeader, referer);
+    }
+    req.write(body.toString());
+    final res = await req.close().timeout(const Duration(seconds: 12));
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      await res.drain<void>().timeout(const Duration(seconds: 3),
+          onTimeout: () {});
+      return null;
+    }
+    return await res
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .join()
+        .timeout(const Duration(seconds: 12));
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Drivecloud embed (MoviBD Watch Online, live 2026-12-25): the
+/// player is click-to-start, so the static page and the hidden
+/// render hold no stream at all — the file only exists after
+/// POST /api/r2.php {drive_id} (DRIVE_ID in the page), which
+/// answers the R2 file URL or {status:processing} while it
+/// prepares. Replay that exact call, poll bounded, validate the
+/// file shape. Gated to drivecloud hosts; failure returns null
+/// and the generic hop/hidden path continues unchanged.
+Future<String?> _drivecloudApiStream(
+    String url, String html, String referer) async {
+  final uri = Uri.tryParse(url);
+  if (uri == null ||
+      !RegExp(r'(^|\.)drivecloud\.[a-z]+$')
+          .hasMatch(uri.host.toLowerCase())) {
+    return null;
+  }
+  final driveId = RegExp(r"DRIVE_ID\s*=\s*'([^']+)'").firstMatch(html)?.group(1) ??
+      RegExp(r'DRIVE_ID\s*=\s*"([^"]+)"').firstMatch(html)?.group(1) ??
+      '';
+  if (driveId.isEmpty) return null;
+  for (var poll = 0; poll < 3; poll++) {
+    if (poll > 0) {
+      await Future<void>.delayed(const Duration(seconds: 3));
+    }
+    final text = await _postMultipart(
+        '${uri.origin}/api/r2.php', {'drive_id': driveId}, url);
+    if (text == null) return null;
+    dynamic data;
+    try {
+      data = jsonDecode(text);
+    } catch (_) {
+      return null;
+    }
+    if (data is Map && data['status'] == 'processing') continue;
+    var u = data is String
+        ? data
+        : data is Map
+            ? '${data['url'] ?? data['download_url'] ?? ''}'
+            : '';
+    u = u.replaceAll(r'\/', '/').trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    return u.startsWith('http') &&
+            isDirectStreamUrl(u) &&
+            !_junkStream(u) &&
+            !isAdStreamUrl(u)
+        ? u
+        : null;
+  }
+  return null;
+}
+
 Future<(String, String)?> _resolveEmbedUrl(String url, String referer,
     {int depth = 0, Set<String>? seen}) async {
   if (isAdStreamUrl(url)) return null;
@@ -4225,6 +4370,14 @@ Future<(String, String)?> _resolveEmbedUrl(String url, String referer,
   var embedUrl = url;
   if (direct == null && page.html.isNotEmpty) {
     direct = extractDirectStream(page.html, url);
+    // Vidara (Rtally SR 9): stream only exists after POST
+    // /api/stream {filecode} (live-proven 2026-12-25, returns
+    // streaming_url master m3u8); the static page has none and
+    // hidden render was the only, slow, route.
+    // Drivecloud (MoviBD Watch Online): click-to-start player,
+    // stream only after POST /api/r2.php {drive_id}.
+    direct ??= await _drivecloudApiStream(url, page.html, referer);
+    direct ??= await _vidaraApiStream(url, referer);
     // Doodstream family: file only exists after the pass_md5 call.
     direct ??= await resolveDoodPassMd5(page.html, url);
     if (direct == null && depth < 2) {
@@ -4304,7 +4457,7 @@ Future<List<StreamOption>> resolveLandingOptions(
   var landingSeen = 0;
   final jobs = <Future<(String, String)?>>[
     for (final o in options)
-      if (o.isLanding && ++landingSeen <= 8)
+      if (o.isLanding && ++landingSeen <= 16) // Rtally seats 10 servers; 8 dropped SR10/SR12 (bug 5)
         // One hung embed host must not hold every other server.
         // Anime embeds need fetch + hop + hidden render (12s):
         // live Demon Slayer hops measured ~2.5-3.7s each, so
@@ -4641,6 +4794,84 @@ List<StreamOption> extractOptions(String html, ShowSource s,
     if (routes.isNotEmpty) return out;
   }
 
+  // MoviBD (live 2026-12-25): Watch Online is a Drivecloud embed
+  // (videoServers/iframe) and every quality card carries its own
+  // movibdlink /file/<id> behind BOTH Download and Watch Online
+  // anchors. Generic extraction seated the iframe unlabelled and
+  // the download anchors quality-less (label is just "Download"),
+  // so resolveDownloadOptions spent its cap on two unknown rows
+  // and no quality ever reached the player. Seat the embed named,
+  // and each download card with the quality/language/episode
+  // range its own card proves (last such marker before the
+  // anchor; the card header sits right above its buttons).
+  // Language is only claimed from that card text (Hindi+English
+  // dual / Hindi Dubbed), never guessed.
+  if (s.site == 'movibd') {
+    for (final m in RegExp(
+            r'https?://(?:[a-z0-9-]+\.)*drivecloud\.[a-z]+/embed/[A-Za-z0-9_-]+',
+            caseSensitive: false)
+        .allMatches(text)) {
+      add('Watch Online · Drivecloud', m.group(0)!,
+          server: 'Drivecloud');
+    }
+    const langPatterns = [
+      'Hindi+English',
+      'Hindi Dubbed',
+      'Bengali Dubbed',
+      'Bangla Dubbed',
+      'Dual Audio',
+      'Multi Audio',
+    ];
+    for (final m in RegExp(
+            r'<a[^>]+href=["\'](https?://(?:[a-z0-9-]+\.)*movibdlink\.[a-z]+/file/[A-Za-z0-9_-]+)["\'][^>]*>(.*?)</a>',
+            caseSensitive: false, dotAll: true)
+        .allMatches(text)) {
+      final label = m
+          .group(2)!
+          .replaceAll(RegExp(r'<[^>]+>'), ' ')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim()
+          .toLowerCase();
+      // The Download anchor seats the card; its Watch Online twin
+      // is the same file page (dedupe in add() would drop it, but
+      // its lookback context is the Download button, not the card).
+      if (!label.contains('download')) continue;
+      final from = m.start > 900 ? m.start - 900 : 0;
+      final ctx = text
+          .substring(from, m.start)
+          .replaceAll(RegExp(r'<[^>]+>'), ' ')
+          .replaceAll(RegExp(r'\s+'), ' ');
+      var q = 0;
+      for (final qm in RegExp(r'\b(480|720|1080|1440|2160)p\b',
+              caseSensitive: false)
+          .allMatches(ctx)) {
+        q = int.tryParse(qm.group(1)!) ?? q;
+      }
+      var lang = '';
+      var langAt = -1;
+      for (final p in langPatterns) {
+        final at = ctx.toLowerCase().lastIndexOf(p.toLowerCase());
+        if (at > langAt) {
+          langAt = at;
+          lang = p;
+        }
+      }
+      // Episode range on the card ("E65-68", "Epi 1-04"): label it
+      // Ep N-M so add()'s range guard seats only its own episodes.
+      var range = '';
+      for (final rm in RegExp(r'\b(?:episode|epi|ep|e)\s*(\d{1,4})\s*[-–]\s*(\d{1,4})\b',
+              caseSensitive: false)
+          .allMatches(ctx)) {
+        range = ' Ep ${rm.group(1)}-${rm.group(2)}';
+      }
+      add(
+          '${q > 0 ? '${q}p ' : ''}Download$range · MoviBD'
+          '${lang.isNotEmpty ? ' · $lang' : ''}',
+          m.group(1)!,
+          download: true);
+    }
+  }
+
   // Rtally RSC payload mirrors (live trace 2026-12-24): the title
   // page embeds small/medium/large/extraLarge backtick mirror
   // lists (stale domains, rewritten in add()) and *_single comma
@@ -4649,6 +4880,90 @@ List<StreamOption> extractOptions(String html, ShowSource s,
   // stream. Greyed-out quality spans carry no anchor/RSC entry,
   // so unavailable qualities never appear here.
   if (s.site == 'rtally') {
+    // Playback servers live in RSC post fields as bare ids
+    // (abyssUrl/filemoonUrl/vidaraUrl/...), never as anchors:
+    // generic extraction seated only the download mirrors, so
+    // SR 6/X/SR 1/SR 9/SR 12 never reached the player
+    // (Dune Part Three phone proof). Field->host/name/audio
+    // mapping is the site's own player chunk (2026-12-25).
+    // Single-Audio set = SR 5/SR 6 (+ quality MR/XR download
+    // players); every other SR/X server is Multi-Audio, labelled
+    // so DUB is only claimed where the site proves it.
+    const rtServers = <(String, String, String, bool)>[
+      ('abyssUrl', 'SR 6', 'https://abyss.rtally.xyz/?v=', false),
+      ('xUrl', 'X', 'https://framestream.cv/e/', true),
+      ('turboUrl', 'SR 5', 'https://turbonewvid.com/t/', false),
+      ('filemoonUrl', 'SR 1', 'https://bysewihe.com/e/', true),
+      ('vidhideUrl', 'SR 2', 'https://vidhideplus.com/v/', true),
+      ('streamwishUrl', 'SR 3', 'https://hglink.to/e/', true),
+      ('lulustreamUrl', 'SR 7', 'https://lulustream.com/e/', true),
+      ('vidaraUrl', 'SR 9', 'https://vidara.to/e/', true),
+      ('vidmolyUrl', 'SR 10', 'https://vidmoly.org/embed-', true),
+      ('streamoriginUrl', 'SR 12', 'https://embedorigin.cc/e/', true),
+    ];
+    // Related-title blocks can carry the same field earlier in
+    // the page: prefer the match whose context names this
+    // title (slug words), else first (deep recheck bug 6).
+    String? rtField(String key) {
+      final List<RegExpMatch> ms =
+          RegExp('"$key"\\s*:\\s*"([^"]+)"').allMatches(text).toList();
+      if (ms.isEmpty) return null;
+      if (ms.length == 1) return ms.first.group(1)?.trim();
+      final List<String> words = s.title
+          .toLowerCase()
+          .split(RegExp(r'[^a-z0-9]+'))
+          .where((String w) => w.length > 2)
+          .toList();
+      RegExpMatch best = ms.first;
+      int bestScore = -1;
+      for (final RegExpMatch m in ms) {
+        final int from = m.start > 3000 ? m.start - 3000 : 0;
+        final String ctx = text.substring(from, m.start).toLowerCase();
+        int score = 0;
+        for (final String w in words) {
+          if (ctx.contains(w)) score++;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          best = m;
+        }
+      }
+      return best.group(1)?.trim();
+    }
+    for (final (field, name, base, multi) in rtServers) {
+      var id = rtField(field) ?? '';
+      if (s.type != 'movie') {
+        // Series: <field>MultiUrl comma list, index = episode-1;
+        // the bare field is the movie/first-episode id only.
+        final multiKey = field.replaceAll('Url', 'MultiUrl');
+        final list = (rtField(multiKey) ?? '')
+            .split(',')
+            .map((e) => e.trim())
+            .toList();
+        // Short/empty MultiUrl: bare field is episode 1's id,
+        // never discard it for ep 1 (deep recheck bug 6).
+        id = episode >= 1 && episode <= list.length &&
+                list[episode - 1].isNotEmpty
+            ? list[episode - 1]
+            : (episode == 1 ? id : '');
+      }
+      if (id.isEmpty || id == 'null') continue;
+      final url = id.startsWith('http')
+          ? id
+          : '$base${id.replaceFirst(RegExp(r'^e/'), '')}'
+              '${field == 'vidmolyUrl' ? '.html' : ''}';
+      // Multi-Audio only with per-title proof on the page
+      // (dual/multi-audio wording or 2+ named languages);
+      // the server family alone does not prove this title
+      // carries multiple audio (deep recheck bug 9).
+      final bool multiProof = multi &&
+          RegExp(r'dual[\s-]?audio|multi[\s-]?audio|hindi\s*\+\s*english|english\s*\+\s*hindi',
+                  caseSensitive: false)
+              .hasMatch(text);
+      add('$name${multiProof ? ' Multi-Audio' : multi ? '' : ' Single-Audio'} · Rtally',
+          url,
+          server: name);
+    }
     const rscQuality = {
       'small': 480,
       'medium': 720,
@@ -5002,6 +5317,94 @@ List<_Anchor> _anchorsIn(String html, String baseUrl) {
   return out;
 }
 
+/// MoviBD download host (movibdlink, live 2026-12-25): the file
+/// page's server buttons are JS POSTs, not anchors — generic
+/// anchor following found no file at all. Replay the page's own
+/// public flow: POST /generate_token.php {unique_id} ->
+/// {token, fingerprint}, then POST /plugins/worker.php
+/// (Instant Download) -> {url} direct file (Range-proven mkv).
+/// Fallback /plugins/drivecloud_top_link.php -> Drivecloud file
+/// page -> the same r2.php stream call as Watch Online. Every
+/// candidate passes the verify gate; signed worker URLs are
+/// never cached (caller cache check below is bypassed here).
+Future<_DlHit?> _movibdLinkHit(String url, String referer) async {
+  final uri = Uri.tryParse(url);
+  if (uri == null ||
+      !RegExp(r'(^|\.)movibdlink\.[a-z]+$')
+          .hasMatch(uri.host.toLowerCase())) {
+    return null;
+  }
+  var uniqueId = uri.queryParameters['id'] ?? '';
+  if (uniqueId.isEmpty) {
+    final seg = uri.pathSegments.where((e) => e.isNotEmpty).toList();
+    if (seg.length >= 2 && seg.first == 'file') uniqueId = seg[1];
+  }
+  if (uniqueId.isEmpty) return null;
+  final tokenText = await _postMultipart(
+      '${uri.origin}/generate_token.php', {'unique_id': uniqueId}, url);
+  if (tokenText == null) return null;
+  dynamic tokenData;
+  try {
+    tokenData = jsonDecode(tokenText);
+  } catch (_) {
+    return null;
+  }
+  if (tokenData is! Map || tokenData['success'] != true) return null;
+  final fields = {
+    'unique_id': uniqueId,
+    'token': '${tokenData['token'] ?? ''}',
+    'fingerprint': '${tokenData['fingerprint'] ?? ''}',
+  };
+  Future<_DlHit?> gate(String candidate, String ref) async {
+    if (candidate.isEmpty ||
+        isAdStreamUrl(candidate) ||
+        _archiveRe.hasMatch(candidate)) {
+      return null;
+    }
+    final v = await _verifyDirectFile(candidate, ref);
+    if (v == 0) return null;
+    return (
+      url: candidate,
+      quality: _qualityIn(candidate),
+      verified: v == 2
+    );
+  }
+
+  String urlOf(String? text) {
+    if (text == null) return '';
+    try {
+      final d = jsonDecode(text);
+      final u = d is String
+          ? d
+          : d is Map
+              ? '${d['url'] ?? d['download_url'] ?? ''}'
+              : '';
+      return u.replaceAll(r'\/', '/').trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  final worker = urlOf(await _postMultipart(
+      '${uri.origin}/plugins/worker.php', fields, url));
+  if (worker.startsWith('http')) {
+    final hit = await gate(worker, url);
+    if (hit != null) return hit;
+  }
+  final dcPage = urlOf(await _postMultipart(
+      '${uri.origin}/plugins/drivecloud_top_link.php', fields, url));
+  if (dcPage.startsWith('http') &&
+      RegExp(r'(^|\.)drivecloud\.[a-z]+$')
+          .hasMatch(Uri.tryParse(dcPage)?.host.toLowerCase() ?? '')) {
+    final page = await _fetchEmbedPage(dcPage, url);
+    if (page.html.isNotEmpty) {
+      final stream = await _drivecloudApiStream(dcPage, page.html, url);
+      if (stream != null) return gate(stream, dcPage);
+    }
+  }
+  return null;
+}
+
 /// Follow one download-pack/host URL to its direct playable file.
 /// MLBD /file/ pages race the known mirrors (page origin, catalogue
 /// origin, f8vqrr.movielinkbd.de — old mlResolve0) and take the
@@ -5041,6 +5444,12 @@ Future<_DlHit?> _resolveDownloadUrl(String rawUrl, String referer,
   if (depth > 3) return null;
   final visited = seen ?? <String>{};
   if (!visited.add(url) || visited.length > 12) return null;
+  // MoviBD-link JS-button host: token + plugin POST flow, never
+  // the anchor scan (its buttons are onclick, not anchors).
+  if (RegExp(r'(^|\.)movibdlink\.[a-z]+$')
+      .hasMatch(Uri.tryParse(url)?.host.toLowerCase() ?? '')) {
+    return _movibdLinkHit(url, referer);
+  }
   final hit = _dlResolveCache[url];
   if (hit != null &&
       DateTime.now().difference(hit.$1) < const Duration(minutes: 10)) {
@@ -5360,9 +5769,17 @@ Future<List<StreamOption>> resolveDownloadOptions(
     }
     final q = hit.quality > 0 ? hit.quality : packs[i].quality;
     final host = downloadHostName(hit.url);
+    // MoviBD card language (Hindi+English dual / Hindi Dubbed)
+    // proven on the download card stays on its stream row.
+    final lang = s.site == 'movibd'
+        ? RegExp(r'·\s*(Hindi\+English|Hindi Dubbed|Bengali Dubbed|Bangla Dubbed|Dual Audio|Multi Audio)\s*$')
+                .firstMatch(packs[i].label)
+                ?.group(1) ??
+            ''
+        : '';
     final opt = StreamOption(
         label:
-            '${q > 0 ? '${q}p ' : ''}${s.siteName} stream${host.isNotEmpty ? ' · $host' : ''}',
+            '${q > 0 ? '${q}p ' : ''}${s.siteName} stream${host.isNotEmpty ? ' · $host' : ''}${lang.isNotEmpty ? ' · $lang' : ''}',
         url: hit.url,
         quality: q,
         server: host.isNotEmpty ? host : s.siteName,
@@ -5599,10 +6016,21 @@ Future<List<StreamOption>> _mlbdWorkerDownloads(ShowSource s,
 /// Bounded anime API/AJAX fetch: native first (WebView cookies/UA,
 /// method/body/headers for Dekho watch + AJAX header), Dart fallback
 /// only when native is unavailable. Null on any non-2xx/3xx.
+/// Anix only passes [dartFirst]: its four AJAX hops each carry a
+/// ~3s server floor (live 2026-12-25), and the native leg on the
+/// phone VPN burned the whole 14s chain cap before the embed was
+/// even seated; the site answers a plain Dart GET fine (no wall),
+/// so Dart leads and native is the fallback, never the reverse.
 Future<String?> _animeFetch(String url, String referer,
     {String method = 'GET',
     String body = '',
-    Map<String, String> headers = const <String, String>{}}) async {
+    Map<String, String> headers = const <String, String>{},
+    bool dartFirst = false}) async {
+  if (dartFirst) {
+    final dart = await _animeFetchDart(url, referer,
+        method: method, body: body, headers: headers);
+    if (dart != null) return dart;
+  }
   final watch = Stopwatch()..start();
   final native = await nativeHttpText(url,
       referer: referer,
@@ -5621,6 +6049,16 @@ Future<String?> _animeFetch(String url, String referer,
     // Anix/AnimeSuge chain has four such hops.
     if (watch.elapsed > const Duration(seconds: 6)) return null;
   }
+  if (dartFirst) return null; // Dart already tried above.
+  return _animeFetchDart(url, referer,
+      method: method, body: body, headers: headers);
+}
+
+/// Plain Dart leg of [_animeFetch], split out for Anix Dart-first.
+Future<String?> _animeFetchDart(String url, String referer,
+    {String method = 'GET',
+    String body = '',
+    Map<String, String> headers = const <String, String>{}}) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
   try {
     final uri = Uri.tryParse(url);
@@ -5669,6 +6107,20 @@ const Map<String, String> _ajaxHeaders = {
 /// Pre-resolve + Play race + Retry re-ran it every time.
 final Map<String, String> _animeTitleIdCache = <String, String>{};
 
+/// Anix seated embed rows by page|episode (30 min): the embed ep id
+/// is stable per episode, and re-running the four ~3s AJAX hops on
+/// every Retry / source re-tap is what starved playback. Positive
+/// only — a failure is never cached. Anix only; AnimeSuge keeps
+/// its exact old path.
+final Map<String, (DateTime, List<StreamOption>)> _anixEmbedCache =
+    <String, (DateTime, List<StreamOption>)>{};
+
+/// AnimeSuge seated embed rows, same positive-only 30-min rule as
+/// Anix above: its AJAX hops carry the same ~2.5s server floor
+/// (live 2026-12-25), so Retry/re-tap must not re-run the chain.
+final Map<String, (DateTime, List<StreamOption>)> _sugeEmbedCache =
+    <String, (DateTime, List<StreamOption>)>{};
+
 String _animeAttr(String tag, String name) {
   final m = RegExp('$name\\s*=\\s*["\']([^"\']*)["\']', caseSensitive: false)
       .firstMatch(tag);
@@ -5681,9 +6133,40 @@ Future<List<StreamOption>> _anixSugeOptions(
     ShowSource s, int episode, int season) async {
   final page = s.pageUrl.replaceAll(RegExp(r'/$'), '');
   final epUrl = '$page/ep-$episode';
+  final isAnix = s.site == 'anix';
+  final isSuge = s.site == 'animesuge';
+  final cacheKey = '$page|$episode';
+  if (isAnix || isSuge) {
+    final hit =
+        (isAnix ? _anixEmbedCache : _sugeEmbedCache)[cacheKey];
+    if (hit != null &&
+        DateTime.now().difference(hit.$1) < const Duration(minutes: 30)) {
+      // Season is the caller's; the seated rows are episode truth.
+      return [
+        for (final o in hit.$2)
+          StreamOption(
+              label: o.label,
+              url: o.url,
+              server: o.server,
+              referer: o.referer,
+              episode: episode,
+              season: season)
+      ];
+    }
+  }
   var titleId = _animeTitleIdCache[page] ?? '';
   if (titleId.isEmpty) {
-    final titleHtml = await _animeFetch(s.pageUrl, '${s.origin}/');
+    // Anix/AnimeSuge episode page carries the same data-id as
+    // the title page (live 2026-12-25, AnimeSuge Bungaku 3034 /
+    // One Piece 1642); movies keep the title page (no /ep-1).
+    // AnimeSuge hops are Dart-first like Anix: plain GET answers
+    // with no wall, each hop ~2.5s floor, and the native-first
+    // leg on the phone VPN burned the 14s chain cap mid-chain
+    // (zero rows, AnimeSuge failed) exactly as Anix did.
+    final titleHtml = await _animeFetch(
+        (isAnix || isSuge) && s.type != 'movie' ? epUrl : s.pageUrl,
+        '${s.origin}/',
+        dartFirst: isAnix || isSuge);
     if (titleHtml == null) return const [];
     final mid =
         RegExp(r'data-(?:manga-)?id="(\d+)"').firstMatch(titleHtml);
@@ -5696,7 +6179,7 @@ Future<List<StreamOption>> _anixSugeOptions(
   }
   final epList = await _animeFetch(
       '${s.origin}/ajax/episode/list/$titleId', epUrl,
-      headers: _ajaxHeaders);
+      headers: _ajaxHeaders, dartFirst: isAnix || isSuge);
   if (epList == null) {
     // A cached id the site no longer honours must not poison
     // every later try: evict, next resolve re-reads the page.
@@ -5723,7 +6206,7 @@ Future<List<StreamOption>> _anixSugeOptions(
   final srvList = await _animeFetch(
       '${s.origin}/ajax/server/list?servers=${Uri.encodeQueryComponent(ids)}',
       epUrl,
-      headers: _ajaxHeaders);
+      headers: _ajaxHeaders, dartFirst: isAnix || isSuge);
   if (srvList == null) return const [];
   String srvHtml = srvList;
   try {
@@ -5755,7 +6238,7 @@ Future<List<StreamOption>> _anixSugeOptions(
       _animeFetch(
           '${s.origin}/ajax/server?get=${Uri.encodeQueryComponent(sv.$3)}',
           epUrl,
-          headers: _ajaxHeaders)
+          headers: _ajaxHeaders, dartFirst: isAnix || isSuge)
   ]);
   final out = <StreamOption>[];
   for (var i = 0; i < picked.length; i++) {
@@ -5773,6 +6256,19 @@ Future<List<StreamOption>> _anixSugeOptions(
     if (url.startsWith('//')) url = 'https:$url';
     if (url.startsWith('/')) url = '${s.origin}$url';
     url = _playerPhpUnwrap(url) ?? url;
+    if (isAnix) {
+      // Anix gogo-player.php is a deterministic shell whose only
+      // iframe is megaplay.buzz/stream/s-2/{ep}/{sub|dub} (live
+      // 2026-12-25, Bungaku + One Piece): seat the embed directly
+      // and save a whole ~3.4s landing hop + render depth.
+      final gogo = RegExp(
+              r'/gogo-player\.php\?ep=(\d+)&type=(sub|dub)(?:[&#]|$)')
+          .firstMatch(url);
+      if (gogo != null) {
+        url =
+            'https://megaplay.buzz/stream/s-2/${gogo.group(1)}/${gogo.group(2)}';
+      }
+    }
     if (!url.startsWith('http') || isAdStreamUrl(url)) continue;
     if (out.any((o) => o.url == url)) continue;
     final type = picked[i].$1;
@@ -5785,6 +6281,13 @@ Future<List<StreamOption>> _anixSugeOptions(
         referer: epUrl,
         episode: episode,
         season: season));
+  }
+  if ((isAnix || isSuge) && out.isNotEmpty) {
+    final cache = isAnix ? _anixEmbedCache : _sugeEmbedCache;
+    if (cache.length >= 120) {
+      cache.remove(cache.keys.first);
+    }
+    cache[cacheKey] = (DateTime.now(), out);
   }
   return out;
 }
@@ -6262,30 +6765,126 @@ Future<List<StreamOption>> _resolveAnimeOptions(
   }
 }
 
+/// In-flight resolve share (anime mini crash guard, 2026-12-25):
+/// detail pre-resolve, auto-next race and the mini-player race
+/// all resolved the SAME anime source at once — each copy ran
+/// the 4-hop AJAX chain plus hidden-WebView embed renders, so
+/// opening the mini player stacked duplicate WebViews/ExoPlayer
+/// work on a phone already holding both catalogues and the
+/// image cache, and the app died. One shared future per
+/// site+page+episode+season; every caller keeps its own
+/// timeout below, the shared work itself runs once.
+final Map<String, Future<ResolveOutcome>> _resolveInFlight =
+    <String, Future<ResolveOutcome>>{};
+
+/// Anime resolve gate (same crash): at most 3 anime site
+/// resolves run at once (primary + 2 backups); the rest queue
+/// instead of each spawning embed fetches + hidden WebViews.
+/// Non-anime sites are untouched. A job that queued too long
+/// returns the honest timeout note instead of starting stale
+/// work nobody is waiting for any more.
+const Set<String> _animeResolveSites = <String>{
+  'anix',
+  'animesuge',
+  'aniwatch',
+  'animedekho',
+  'animelok',
+};
+int _animeResolveActive = 0;
+final List<Completer<bool>> _animeResolveQueue = <Completer<bool>>[];
+
+Future<ResolveOutcome> _animeGatedResolve(ShowSource s,
+    {required int episode,
+    required int season,
+    required bool allowSearchFallback}) async {
+  if (!_animeResolveSites.contains(s.site)) {
+    return _resolveSourceDetailedInner(s,
+        episode: episode,
+        season: season,
+        allowSearchFallback: allowSearchFallback);
+  }
+  final Stopwatch queued = Stopwatch()..start();
+  bool transferred = false;
+  if (_animeResolveActive >= 3) {
+    final Completer<bool> turn = Completer<bool>();
+    _animeResolveQueue.add(turn);
+    // Queue wait is capped: queue + chain + landing must fit
+    // the caller's 55 s backstop, else the seated stream is
+    // discarded by the caller timeout (deep recheck bug 5).
+    transferred = await turn.future
+        .timeout(const Duration(seconds: 8), onTimeout: () {
+      _animeResolveQueue.remove(turn);
+      return false;
+    });
+    if (!transferred &&
+        queued.elapsed > const Duration(seconds: 8)) {
+      return ResolveOutcome(const [],
+          note: fetchErrorNote('timeout', s.siteName),
+          episodeTotal: episodeCount(s, season: season));
+    }
+  }
+  // Slot transfer: a released slot goes straight to the next
+  // queued job (no decrement+increment race admitting a 4th).
+  if (!transferred) _animeResolveActive++;
+  try {
+    return await _resolveSourceDetailedInner(s,
+        episode: episode,
+        season: season,
+        allowSearchFallback: allowSearchFallback);
+  } finally {
+    if (_animeResolveQueue.isNotEmpty) {
+      _animeResolveQueue.removeAt(0).complete(true);
+    } else {
+      _animeResolveActive--;
+    }
+  }
+}
+
 Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
     {int episode = 1, int season = 0, bool allowSearchFallback = true}) {
+  final String flightKey =
+      '${s.site}|${s.pageUrl}|$episode|$season|$allowSearchFallback';
+  Future<ResolveOutcome>? shared = _resolveInFlight[flightKey];
+  if (shared == null) {
+    shared = _animeGatedResolve(s,
+        episode: episode,
+        season: season,
+        allowSearchFallback: allowSearchFallback);
+    _resolveInFlight[flightKey] = shared;
+    // Evict only this exact future; a caller timeout must not
+    // cancel the shared work other callers still wait on.
+    shared.then((_) {
+      if (identical(_resolveInFlight[flightKey], shared)) {
+        _resolveInFlight.remove(flightKey);
+      }
+    }, onError: (Object _) {
+      if (identical(_resolveInFlight[flightKey], shared)) {
+        _resolveInFlight.remove(flightKey);
+      }
+    });
+  }
   // Backstop cap: internal stage deadlines below normally finish
   // far sooner with whatever was found; this only stops a chain
   // of slow fetches stranding "Checking servers..." forever
   // (Bungaku Shoujo screenshot). Honest timeout, UI auto-nexts.
-  return _resolveSourceDetailedInner(s,
-          episode: episode,
-          season: season,
-          allowSearchFallback: allowSearchFallback)
+  return shared
       // Anime chain + embed hop + hidden render legitimately runs
       // longer than a catalogue embed resolve; 35s cut it mid-chain
       // and returned empty. Other sites keep the 35s backstop.
       .timeout(
           Duration(
-              seconds: const {
-                        'anix',
-                        'animesuge',
+              // Anix: four ~3s-floor AJAX hops + MegaPlay hidden
+              // render legitimately exceed 40s on a phone VPN;
+              // cutting there discarded a stream about to seat.
+              seconds: (s.site == 'anix' || s.site == 'animesuge')
+                  ? 55
+                  : const {
                         'aniwatch',
                         'animedekho',
                         'animelok'
                       }.contains(s.site)
-                  ? 40
-                  : 35),
+                      ? 40
+                      : 35),
           onTimeout: () => ResolveOutcome(const [],
               note: fetchErrorNote('timeout', s.siteName),
               episodeTotal: episodeCount(s, season: season)));
@@ -6310,7 +6909,17 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
         !exactGate.contains(episode);
     if (!gatedOut) {
       final anime = await _resolveAnimeOptions(s, episode, effSeason)
-          .timeout(const Duration(seconds: 14),
+          // Anix chain alone measured 12.7-14.4s live and
+          // AnimeSuge ~10s VM (four ~2.5s server-floor hops,
+          // server-get parallel) before any landing resolve, so
+          // the shared 14s cap killed both mid-chain on the
+          // phone VPN and they always showed failed. Anix and
+          // AnimeSuge get 26s; other anime sites keep 14s.
+          .timeout(
+              Duration(
+                  seconds: (s.site == 'anix' || s.site == 'animesuge')
+                      ? 26
+                      : 14),
               onTimeout: () => const <StreamOption>[]);
       if (anime.isNotEmpty) {
         final resolvedAnime = await resolveLandingOptions(anime);
@@ -6590,14 +7199,21 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   // not the answer while a host page holds a playable file.
   final hadStream = merged.any((o) => o.isReadyStream);
   var usedDownloadHost = false;
-  if (within(24) &&
+  if (within(s.site == 'movibd' ? 28 : 24) &&
       merged.any((o) => o.isDownload) &&
       // Rtally extraction already runs as specDlFuture (catalogue
       // + title-page rows); re-resolving merged here only repeats
       // signed-URL chains that cannot cache.
       !(s.site == 'rtally' && specDlFuture != null) &&
-      (!hadStream || s.site == 'movielinkbd' || s.site == 'rtally')) {
-    final remaining = 22 - watch.elapsed.inSeconds;
+      // MoviBD Watch Online is one Drivecloud quality; its
+      // download cards hold the other qualities (1080p etc.), so
+      // extract them even when the watch stream already plays.
+      (!hadStream ||
+          s.site == 'movielinkbd' ||
+          s.site == 'rtally' ||
+          s.site == 'movibd')) {
+    final remaining =
+        (s.site == 'movibd' ? 30 : 22) - watch.elapsed.inSeconds;
     final dlStreams = await resolveDownloadOptions(merged, s)
         .timeout(Duration(seconds: remaining < 4 ? 4 : remaining),
             onTimeout: () => const <StreamOption>[])

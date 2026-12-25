@@ -220,6 +220,40 @@ class AdultGate {
 
   static bool get hasPin => _pinHash.isNotEmpty;
 
+  /// Salted hash only ('v1:salt:hash'), for Firestore sync.
+  static String get pinHash => _pinHash;
+
+  /// Hash a recovery answer the same salted/iterated way as the
+  /// PIN (normalised trim+lowercase, case-insensitive check).
+  static String hashSecret(String secret) =>
+      _hashPin(secret.trim().toLowerCase());
+
+  static bool secretMatches(String secret, String stored) {
+    final String norm = secret.trim().toLowerCase();
+    if (_isPinHash(stored)) return _pinMatches(norm, stored);
+    // Legacy local answers were a bare FNV-1a hex (settings.dart
+    // _answerHash before 2026-12-25): still accept, upgraded to
+    // the salted form on the next save.
+    var h = 0x811c9dc5;
+    for (final int unit in norm.codeUnits) {
+      h = ((h ^ unit) * 0x01000193) & 0xffffffff;
+    }
+    return stored.isNotEmpty && h.toRadixString(16) == stored;
+  }
+
+  /// Adopt a PIN hash restored from Firestore (same email login
+  /// after a data clear): no new PIN set needed, Adult still
+  /// asks for the PIN. A corrupt hash is refused, local kept.
+  static Future<bool> restorePinHash(String hash) async {
+    if (!_isPinHash(hash)) return false;
+    if (hash == _pinHash) return true;
+    _pinHash = hash;
+    unlocked = false;
+    _bumpUnlock();
+    await setPref('adultPin', _pinHash);
+    return true;
+  }
+
   /// Gate truly open: 18+ ON and (no PIN, or PIN entered this session).
   /// Gaming/JAVair/mature-Kick/Home-recent must use this, not [enabled]
   /// alone, or a set PIN is bypassed outside the Adult hub (manga.dart
@@ -297,6 +331,27 @@ class AdultGate {
     }
   }
 
+  // Recovery-answer throttle (must-fix): answers are
+  // low-entropy, so Forgot PIN gets the same 5-fail / 30 s
+  // lock as the PIN pad, on its own counter.
+  static int _recoveryFails = 0;
+  static int _recoveryLockedUntilMs = 0;
+  static bool get recoveryLocked =>
+      DateTime.now().millisecondsSinceEpoch < _recoveryLockedUntilMs;
+
+  static void noteRecoveryFailure() {
+    if (++_recoveryFails >= 5) {
+      _recoveryFails = 0;
+      _recoveryLockedUntilMs =
+          DateTime.now().millisecondsSinceEpoch + 30 * 1000;
+    }
+  }
+
+  static void noteRecoverySuccess() {
+    _recoveryFails = 0;
+    _recoveryLockedUntilMs = 0;
+  }
+
   static bool checkPin(String pin) {
     if (_pinHash.isEmpty) return true; // no PIN: nothing to unlock
     if (pinLocked) return false;
@@ -316,6 +371,152 @@ class AdultGate {
   }
 }
 
+/// Forgot PIN (Ruposh 2026-12-25): recovery question from the
+/// PIN popup, reachable from the PIN pad itself — the Settings
+/// PIN rows are gone. Correct answer -> set a new PIN (repeat),
+/// saved local + Firestore for the signed-in email.
+Future<bool> _forgotAdultPin(BuildContext context) async {
+  if (AdultGate.recoveryLocked) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(tr('Too many wrong answers. Wait 30 seconds.')),
+        behavior: SnackBarBehavior.floating));
+    return false;
+  }
+  final String question = (await getPref('pinRecoveryQ')) ?? '';
+  final String want = (await getPref('pinRecoveryA')) ?? '';
+  if (!context.mounted) return false;
+  if (question.isEmpty || want.isEmpty) {
+    await showDialog<void>(
+      context: context,
+      builder: (BuildContext d) => AlertDialog(
+        title: Text(tr('No recovery question is set')),
+        content: Text(tr(
+            'No recovery question was set for this PIN, so the PIN cannot be changed by answering.')),
+        actions: <Widget>[
+          FilledButton(
+              onPressed: () => Navigator.pop(d), child: Text(tr('Got it'))),
+        ],
+      ),
+    );
+    return false;
+  }
+  final TextEditingController answer = TextEditingController();
+  final String? given = await showDialog<String>(
+    context: context,
+    builder: (BuildContext d) => AlertDialog(
+      title: Text(tr('Forgot PIN?')),
+      content: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
+        Text(tr(question)),
+        TextField(
+          controller: answer,
+          autofocus: true,
+          decoration:
+              InputDecoration(labelText: tr('Answer (case-insensitive)')),
+          onSubmitted: (String v) => Navigator.pop(d, v),
+        ),
+      ]),
+      actions: <Widget>[
+        TextButton(
+            onPressed: () => Navigator.pop(d), child: Text(tr('Cancel'))),
+        FilledButton(
+            onPressed: () => Navigator.pop(d, answer.text),
+            child: Text(tr('Check'))),
+      ],
+    ),
+  );
+  Future<void>.delayed(const Duration(milliseconds: 400), answer.dispose);
+  if (given == null || !context.mounted) return false;
+  if (!AdultGate.secretMatches(given, want)) {
+    AdultGate.noteRecoveryFailure();
+    if (!context.mounted) return false;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(AdultGate.recoveryLocked
+            ? tr('Too many wrong answers. Wait 30 seconds.')
+            : tr('Answer does not match')),
+        behavior: SnackBarBehavior.floating));
+    return false;
+  }
+  AdultGate.noteRecoverySuccess();
+  final TextEditingController pin = TextEditingController();
+  final TextEditingController repeat = TextEditingController();
+  String error = '';
+  final bool? ok = await showDialog<bool>(
+    context: context,
+    builder: (BuildContext d) => StatefulBuilder(
+      builder: (BuildContext d, StateSetter setD) => AlertDialog(
+        title: Text(tr('Set a new PIN')),
+        content: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
+          TextField(
+            controller: pin,
+            obscureText: true,
+            keyboardType: TextInputType.number,
+            maxLength: 8,
+            decoration: InputDecoration(labelText: tr('New PIN')),
+          ),
+          TextField(
+            controller: repeat,
+            obscureText: true,
+            keyboardType: TextInputType.number,
+            maxLength: 8,
+            decoration: InputDecoration(labelText: tr('Repeat PIN')),
+          ),
+          if (error.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(error,
+                  style: TextStyle(color: Theme.of(d).colorScheme.error)),
+            ),
+        ]),
+        actions: <Widget>[
+          TextButton(
+              onPressed: () => Navigator.pop(d, false),
+              child: Text(tr('Cancel'))),
+          FilledButton(
+              onPressed: () {
+                final String a = pin.text.trim();
+                if (a.length < 4 ||
+                    !RegExp(r'^\d+$').hasMatch(a)) {
+                  setD(() =>
+                      error = tr('PIN must be at least 4 digits'));
+                } else if (a != repeat.text.trim()) {
+                  setD(() => error = tr('Repeat PIN does not match'));
+                } else {
+                  Navigator.pop(d, true);
+                }
+              },
+              child: Text(tr('Save'))),
+        ],
+      ),
+    ),
+  );
+  final String pinText = pin.text.trim();
+  for (final TextEditingController ctl in <TextEditingController>[pin, repeat]) {
+    Future<void>.delayed(const Duration(milliseconds: 400), ctl.dispose);
+  }
+  if (ok != true || !context.mounted) return false;
+  await AdultGate.setPin(pinText);
+  // Upgrade a legacy FNV answer hash while we hold the answer.
+  final String aHash = AdultGate.hashSecret(given);
+  await setPref('pinRecoveryA', aHash);
+  if (authMode.value == 'google') {
+    await setPref(
+        'adultPinOwner', profileEmail.value.trim().toLowerCase());
+    final bool saved =
+        await adultPinSave(AdultGate.pinHash, question, aHash);
+    // Save failed: mark dirty so the next restore uploads this
+    // PIN instead of silently reverting to the old server PIN
+    // and locking the user out (deep recheck bug 3).
+    await setPref('adultPinDirty', saved ? '' : '1');
+    if (!saved && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(tr(
+              'PIN saved on this phone, but server save failed — check internet and turn 18+ off and on again.')),
+          behavior: SnackBarBehavior.floating));
+    }
+  }
+  return true;
+}
+
 /// PIN entry is an in-app numeric pad, never a TextField: the system
 /// keyboard covered the Adult page after unlock, showed comma/dot/dash
 /// keys, and briefly showed the last digit in plain text (problems
@@ -329,6 +530,7 @@ Future<bool> showAdultPinDialog(BuildContext context, String title) async {
   var pin = '';
   var wrong = false;
   var popped = false;
+  var forgot = false;
   final bool? ok = await showDialog<bool>(
     context: context,
     builder: (BuildContext ctx) => StatefulBuilder(
@@ -498,6 +700,12 @@ Future<bool> showAdultPinDialog(BuildContext context, String title) async {
             ),
             actions: <Widget>[
               TextButton(
+                  onPressed: () {
+                    forgot = true;
+                    close(false);
+                  },
+                  child: Text(tr('Forgot PIN?'))),
+              TextButton(
                   onPressed: () => close(false),
                   child: Text(tr('Cancel'))),
               FilledButton(
@@ -509,7 +717,9 @@ Future<bool> showAdultPinDialog(BuildContext context, String title) async {
       },
     ),
   );
-  return ok == true;
+  if (ok == true) return true;
+  if (forgot && context.mounted) return _forgotAdultPin(context);
+  return false;
 }
 
 Future<bool> _askPin(BuildContext context, String title) =>
@@ -1916,6 +2126,54 @@ class _PosterShimmerState extends State<_PosterShimmer>
   }
 }
 
+/// Mitaku covers/photos: mitaku.net 403s the Dart image client
+/// AND the Worker /img proxy (live 2026-12-25: direct 403,
+/// proxy 502, weserv/wp.com 403), so every Mitaku card sat on a
+/// letter placeholder while the kiutaku listing loaded fine.
+/// The native fetch (WebView UA + Verify cookie jar, the path
+/// that already rescues Cloudflare-gated pages) is tried first
+/// for mitaku.net hosts only; everything else is untouched.
+/// Small cache + 4-wide gate: a 20-card grid must not spawn 20
+/// native threads at once.
+final Map<String, Uint8List> _mitakuBytes = <String, Uint8List>{};
+final Map<String, Future<Uint8List?>> _mitakuInflight =
+    <String, Future<Uint8List?>>{};
+int _mitakuActive = 0;
+final List<Completer<void>> _mitakuQueue = <Completer<void>>[];
+
+bool _isMitakuImg(String url) {
+  final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+  return host == 'mitaku.net' || host.endsWith('.mitaku.net');
+}
+
+Future<Uint8List?> _mitakuLoad(String url) {
+  final Uint8List? hit = _mitakuBytes[url];
+  if (hit != null) return Future<Uint8List?>.value(hit);
+  return _mitakuInflight.putIfAbsent(url, () async {
+    if (_mitakuActive >= 4) {
+      final Completer<void> wait = Completer<void>();
+      _mitakuQueue.add(wait);
+      await wait.future;
+    }
+    _mitakuActive++;
+    try {
+      final Uint8List? bytes = await nativeHttpBytes(url,
+          referer: 'https://kiutaku.com/', timeoutSec: 15);
+      if (bytes != null && bytes.isNotEmpty) {
+        if (_mitakuBytes.length >= 80) _mitakuBytes.clear();
+        _mitakuBytes[url] = bytes;
+      }
+      return bytes;
+    } finally {
+      _mitakuActive--;
+      _mitakuInflight.remove(url);
+      if (_mitakuQueue.isNotEmpty) {
+        _mitakuQueue.removeAt(0).complete();
+      }
+    }
+  });
+}
+
 /// Poster/photo chain: direct (browser UA + site Referer) ->
 /// Worker /img proxy -> other-source poster -> its proxy -> only
 /// then the placeholder. Bare Image.network sent no Referer, so
@@ -1994,6 +2252,35 @@ class _ChainImageState extends State<_ChainImage> {
   // the same poster downloaded again.
   late List<(String, Map<String, String>)> _active = widget.candidates;
   bool _hasFrame = false;
+  // Mitaku native-bytes frame (see _mitakuLoad): tried once per
+  // URL; on failure the normal chain below still runs.
+  Uint8List? _mkBytes;
+  String _mkUrl = '';
+  bool _mkFailed = false;
+
+  void _tryMitaku() {
+    if (_active.isEmpty) return;
+    final String url = _active.first.$1;
+    if (!_isMitakuImg(url) || url == _mkUrl) return;
+    _mkUrl = url;
+    _mkBytes = _mitakuBytes[url];
+    if (_mkBytes != null) {
+      _hasFrame = true;
+      return;
+    }
+    _mitakuLoad(url).then((Uint8List? bytes) {
+      if (!mounted || _mkUrl != url) return;
+      setState(() {
+        if (bytes != null) {
+          _mkBytes = bytes;
+          _hasFrame = true;
+        } else {
+          // Native path failed: release the normal chain.
+          _mkFailed = true;
+        }
+      });
+    });
+  }
 
   @override
   void didUpdateWidget(_ChainImage old) {
@@ -2012,6 +2299,9 @@ class _ChainImageState extends State<_ChainImage> {
       _attempt = 0;
       _retryArmed = false;
       _retryTimer?.cancel();
+      _mkBytes = null;
+      _mkUrl = '';
+      _mkFailed = false;
     } else if (!_hasFrame) {
       // Same poster, more candidates than before: adopt the
       // longer chain. RacingDiskImage dedupes in-flight
@@ -2026,6 +2316,39 @@ class _ChainImageState extends State<_ChainImage> {
   @override
   Widget build(BuildContext context) {
     if (_active.isEmpty) return widget.placeholder(context, false);
+    _tryMitaku();
+    if (_mkUrl.isNotEmpty && _mkBytes == null && !_mkFailed) {
+      // Mitaku native load in flight: placeholder only, do not
+      // also burn the direct+proxy chain that 403/502s anyway.
+      return widget.placeholder(context, true);
+    }
+    if (_mkBytes != null) {
+      return Image.memory(
+        _mkBytes!,
+        fit: widget.fit,
+        alignment: widget.alignment,
+        filterQuality: FilterQuality.medium,
+        width: double.infinity,
+        height: double.infinity,
+        gaplessPlayback: true,
+        cacheWidth: widget.cacheWidth,
+        errorBuilder: (BuildContext c, Object e, StackTrace? st) {
+          // Magic bytes passed but decode failed: evict and
+          // release the normal chain instead of a placeholder
+          // forever (deep recheck bug 7).
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || _mkFailed) return;
+            _mitakuBytes.remove(_mkUrl);
+            setState(() {
+              _mkBytes = null;
+              _mkFailed = true;
+              _hasFrame = false;
+            });
+          });
+          return widget.placeholder(c, true);
+        },
+      );
+    }
     return Image(
       // Attempt in the key: bumping it remounts the Image state
       // so a retry really re-runs the chain instead of reusing
@@ -2304,8 +2627,8 @@ class JavCard extends StatelessWidget {
                       ),
                     ),
                   Positioned(
-                    top: 2,
-                    right: 2,
+                    top: 0,
+                    left: 0,
                     child: ValueListenableBuilder<Set<String>>(
                       valueListenable: javSaved.ids,
                       builder: (BuildContext c, Set<String> ids, Widget? w) {
@@ -2313,6 +2636,9 @@ class JavCard extends StatelessWidget {
                             showCode ? displayCode : item.url;
                         final bool fav = ids.contains(id);
                         return IconButton(
+                          padding: const EdgeInsets.all(6),
+                          constraints: const BoxConstraints(
+                              minWidth: 36, minHeight: 36),
                           tooltip: fav ? 'Remove favourite' : 'Favourite',
                           icon: Icon(
                               fav ? Icons.favorite : Icons.favorite_border,
@@ -2409,7 +2735,7 @@ bool _itemHidden(JavItem it) =>
 /// computed from the real cell width — a fixed childAspectRatio
 /// made the thumbnail ~4:3 on Ruposh's phone, not 16:9.
 SliverGridDelegate _wideDelegate(BuildContext context) {
-  final double cellW = (MediaQuery.sizeOf(context).width - 30) / 2;
+  final double cellW = (MediaQuery.sizeOf(context).width - 18) / 2;
   // Part2/91 card cut: the fixed +54 text block (4 gap + code
   // row + 2 title lines) overflowed the cell at larger system
   // font scales, clipping the title. Grow the cell with the
@@ -2419,8 +2745,8 @@ SliverGridDelegate _wideDelegate(BuildContext context) {
       4 + scaler.scale(12) * 1.35 + scaler.scale(11) * 2 * 1.35 + 4;
   return SliverGridDelegateWithFixedCrossAxisCount(
     crossAxisCount: 2,
-    crossAxisSpacing: 10,
-    mainAxisSpacing: 12,
+    crossAxisSpacing: 6,
+    mainAxisSpacing: 8,
     mainAxisExtent: cellW * 9 / 16 + (textBlock > 54 ? textBlock : 54),
   );
 }
@@ -2564,21 +2890,21 @@ Widget _grid(BuildContext context, List<JavItem> items,
     // padding makes it scrollable to the bottom so page 2+
     // can trigger; long grids keep normal padding.
     padding: EdgeInsets.fromLTRB(
-        10,
-        10,
-        10,
+        6,
+        6,
+        6,
         bottomPad && shown.length <= 10
             ? MediaQuery.sizeOf(context).height * 0.8
-            : 10),
+            : 6),
     // Every adult video grid: 2 per row, thumbnail exactly 16:9
     // (the portrait 3-col grid is gone; [wide] kept for callers).
     // Hentai is the one exception: portrait 3/4 poster, 2 per row.
     gridDelegate: portrait
         ? SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: 2,
-            crossAxisSpacing: 10,
-            mainAxisSpacing: 12,
-            mainAxisExtent: (MediaQuery.sizeOf(context).width - 30) / 2 * 4 / 3,
+            crossAxisSpacing: 6,
+            mainAxisSpacing: 8,
+            mainAxisExtent: (MediaQuery.sizeOf(context).width - 18) / 2 * 4 / 3,
           )
         : _wideDelegate(context),
     itemCount: shown.length + (loadingMore ? 2 : 0),
@@ -2615,7 +2941,7 @@ Widget _gridSliver(BuildContext context, List<JavItem> items,
           .toList();
   _learnDurations(shown);
   return SliverPadding(
-    padding: const EdgeInsets.all(10),
+    padding: const EdgeInsets.all(6),
     sliver: SliverGrid.builder(
       gridDelegate: _wideDelegate(context),
       itemCount: shown.length,
@@ -4229,8 +4555,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // repaint dragged the whole header sliver with it.
     return RepaintBoundary(
         child: Container(
-      margin: const EdgeInsets.fromLTRB(12, 14, 12, 0),
-      padding: const EdgeInsets.fromLTRB(0, 12, 0, 10),
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      padding: const EdgeInsets.fromLTRB(0, 8, 0, 6),
       decoration: BoxDecoration(
         color: Colors.white.withValues(alpha: 0.04),
         borderRadius: BorderRadius.circular(18),
@@ -4239,7 +4565,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       child: Column(crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 0, 8, 10),
+              padding: const EdgeInsets.fromLTRB(14, 0, 8, 6),
               child: Row(children: <Widget>[
                 Container(width: 4, height: 20,
                     color: const Color(0xFFFF2FB3)),
@@ -4330,7 +4656,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         JavCatalogue.instance.javStudios.take(24).toList();
     if (tiles.isEmpty) {
       return const SizedBox(
-          height: 92,
+          height: 72,
           child: Center(
               child: SizedBox(
                   width: 20,
@@ -4340,10 +4666,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // Old JAV hub marquee: single row, right-to-left, 24px/s
     // (data-d=1, data-v=24), looping with duplicated tiles.
     return MarqueeRow(
-      height: 92,
+      height: 72,
       direction: 1,
       speed: 24,
-      itemWidth: 94,
+      itemWidth: 80,
       itemCount: tiles.length,
       itemBuilder: (BuildContext c, int i) => Padding(
           padding: const EdgeInsets.only(right: 10),
@@ -4353,8 +4679,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             // below duplicated the plain-text tile's own name
             // and truncated long studio names.
             child: SizedBox(
-              width: 84,
-              height: 92,
+              width: 70,
+              height: 72,
               child: _javStudioLogo(tiles[i], priority: i < 5),
             ),
           ),
@@ -4375,7 +4701,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // wrapping 1-vs-2 lines unevenly inside a fixed 104.
     final double nameH =
         MediaQuery.textScalerOf(context).scale(11) * 2 * 1.3;
-    final double rowH = 76 + nameH;
+    final double rowH = 62 + nameH;
     if (tiles.isEmpty) {
       // Same height as the loaded row: no layout jump when the
       // stars feed lands.
@@ -4406,7 +4732,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               onTap: () => _push(ActressProfileScreen(
                   name: name, star: star, javTheme: true)),
               child: SizedBox(
-                width: 80,
+                width: 68,
                 child: Column(children: <Widget>[
                   Container(
                     decoration: BoxDecoration(
@@ -4425,8 +4751,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     child: ClipOval(
                       key: ValueKey<String>('hubact:$name'),
                       child: SizedBox(
-                        width: 64,
-                        height: 64,
+                        width: 52,
+                        height: 52,
                         child: _starPhoto(star, cacheWidth: 192),
                       ),
                     ),
@@ -4498,7 +4824,7 @@ SizedBox(
     // the last tab is fully reachable, never clipped.
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
-      padding: const EdgeInsets.fromLTRB(12, 16, 12, 0),
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
       child: Row(
         children: <Widget>[
           for (final String t in tabs)
@@ -4594,11 +4920,11 @@ SizedBox(
     // visible chips build, thousands never build at once.
     final List<_JavTag> tags = _javTags;
     return SizedBox(
-      height: 48,
+      height: 42,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
         cacheExtent: 0,
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
         itemCount: tags.length + 2,
         itemBuilder: (BuildContext c, int i) {
           final String label =
@@ -5216,23 +5542,23 @@ Widget adultVerifyChips(List<AdultSite> sites, Set<String> opened,
 /// fills it in place instead of pushing Studios/rows down, and
 /// clearing leaves the same empty slot (95).
 Widget _hubVerifyChips() {
-  return SizedBox(
-    height: 48,
-    child: ValueListenableBuilder<int>(
+  return ValueListenableBuilder<int>(
       valueListenable: _VerifyState.rev,
       builder: (BuildContext c, int rev, Widget? w) {
         final List<AdultSite> sites = _VerifyState.blocked.values
             .where((AdultSite s) => !_VerifyState.isOk(s.id))
             .toList();
         if (sites.isEmpty) return const SizedBox.shrink();
-        return Align(
-          alignment: Alignment.centerLeft,
-          child: _VerifyChips(
-              sites, _VerifyState.opened, '', () async {}),
+        return SizedBox(
+          height: 48,
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: _VerifyChips(
+                sites, _VerifyState.opened, '', () async {}),
+          ),
         );
       },
-    ),
-  );
+    );
 }
 
 // ------------------------------------------------------- Adult 18+ hub
@@ -5313,14 +5639,14 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
     // only flat surfaceContainerHighest boxes in the sections.
     return Glass(
       radius: 18,
-      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
+      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
       onTap: onTap,
       child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
             Container(
-              width: 52,
-              height: 52,
+              width: 46,
+              height: 46,
               decoration: BoxDecoration(
                 gradient: LinearGradient(
                     begin: Alignment.topLeft,
@@ -5333,12 +5659,12 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
               clipBehavior: Clip.antiAlias,
               child: label == 'JAV'
                   ? Image.memory(base64Decode(javTileB64),
-                      fit: BoxFit.cover, width: 52, height: 52)
+                      fit: BoxFit.cover, width: 46, height: 46)
                   : old != null && old[3].isNotEmpty
                       ? Center(child: _OldTileIcon(old[3], size: 30))
                       : Icon(icon, color: Colors.white, size: 27),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 5),
             Text(tr(label),
                 maxLines: 2,
                 textAlign: TextAlign.center,
@@ -5354,7 +5680,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
     return InkWell(
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 16, 14, 8),
+        padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
         child: Row(
           children: <Widget>[
             Text(label,
@@ -5400,7 +5726,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
               children: <Widget>[
             Padding(
               padding: EdgeInsets.fromLTRB(
-                  4, MediaQuery.paddingOf(context).top + 4, 14, 0),
+                  4, MediaQuery.paddingOf(context).top, 14, 0),
               child: Row(
                 children: <Widget>[
                   IconButton(
@@ -5423,14 +5749,14 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
               ),
             ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+              padding: const EdgeInsets.fromLTRB(14, 2, 14, 0),
               child: GridView.count(
                 crossAxisCount: 3,
                 shrinkWrap: true,
                 physics: const NeverScrollableScrollPhysics(),
                 crossAxisSpacing: 10,
                 mainAxisSpacing: 10,
-                childAspectRatio: 0.92,
+                childAspectRatio: 1.08,
                 children: <Widget>[
                   _tile('Stars', Icons.star, const Color(0xFFFF4D6D),
                       const Color(0xFF8A2BE2),
@@ -5468,7 +5794,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                   // block from one text line to 184px and shove
                   // every category row down mid-scroll.
                   SizedBox(
-                    height: 184,
+                    height: 158,
                     child: Padding(
                       padding:
                           const EdgeInsets.symmetric(horizontal: 14),
@@ -5485,11 +5811,17 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                   // row 1 left-to-right 22px/s, row 2 right-to-left
                   // 26px/s (data-d -1/1, data-v 22/26), looping.
                   for (int row = 0; row < 2; row++)
-                    MarqueeRow(
-                      height: 92,
+                    // Small gap between the two rows so the upper
+                    // row's studio name does not touch the lower
+                    // row's logo (Ruposh 2026-12-25).
+                    Padding(
+                      padding:
+                          EdgeInsets.only(bottom: row == 0 ? 6 : 0),
+                      child: MarqueeRow(
+                      height: 76,
                       direction: row == 0 ? -1 : 1,
                       speed: row == 0 ? 22 : 26,
-                      itemWidth: 94,
+                      itemWidth: 82,
                       itemCount: row == 0
                           ? (strip.length > 12 ? 12 : strip.length)
                           : (strip.length > 12 ? strip.length - 12 : 0),
@@ -5505,7 +5837,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                               onTap: () =>
                                   _push(_PlatformSearchScreen(name: name)),
                               child: SizedBox(
-                                width: 84,
+                                width: 72,
                                 child: Column(
                                   children: <Widget>[
                                     Expanded(
@@ -5526,6 +5858,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                             ),
                           );
                         },
+                      ),
                     ),
               ],
             );
@@ -7785,10 +8118,37 @@ String _rowUrlKey(String url) {
   }
   const Set<String> identity = <String>{
     'v', 'id', 'p', 'viewkey', 'video_id', 'vid', 'post_id',
+    // Generic embed identity (deep recheck bug 8): ?url=/?src=/
+    // ?c= servers collapsed to one row on other hosts too.
+    'url', 'src', 'c', 'link', 'file', 'video', 'embed',
+    'stream', 'server', 'ep', 'episode', 'part', 'key', 'code',
   };
+  const Set<String> tracking = <String>{
+    'utm_source', 'utm_medium', 'utm_campaign', 'token',
+    'expires', 'signature', 'sig', 'auth', 'session', 't',
+  };
+  // Generic script/player paths carry identity in the query:
+  // keep every non-tracking param there.
+  final bool genericPath = path.endsWith('.php') ||
+      path.endsWith('.aspx') ||
+      path.contains('/embed') ||
+      path.contains('/player') ||
+      path.contains('/watch');
+  // JavGuru searcho server identity is its query (?xd=/?td=/
+  // ...): dropping it collapsed six STREAM servers to one
+  // Source row (phone SKMJ-82, only STREAM SB).
+  final bool guruSearcho =
+      host == 'jav.guru' && path.startsWith('/searcho');
+  // SupJav lk1 server identity is its ?c= hex: dropping it
+  // collapsed every SupJav server to one Source row.
+  final bool supjavLk =
+      host.endsWith('supremejav.com') && path.endsWith('supjav.php');
   final List<String> keep = <String>[
     for (final MapEntry<String, String> e in uri.queryParameters.entries)
-      if (identity.contains(e.key.toLowerCase()))
+      if (guruSearcho ||
+          supjavLk ||
+          identity.contains(e.key.toLowerCase()) ||
+          (genericPath && !tracking.contains(e.key.toLowerCase())))
         '${e.key.toLowerCase()}=${e.value}',
   ]..sort();
   return '$host$path${keep.isEmpty ? '' : '?${keep.join('&')}'}';
@@ -7822,13 +8182,20 @@ List<JavSource> _dedupeSources(List<JavSource> list) {
 /// cycle in mixed-site queues (XNXX 2160y < XNXX HLSg <
 /// other-site yellow rank0 < XNXX 2160y). Single-site ladder
 /// order itself is _ladderFirst below, unchanged.
-int _effStatus(AdultServer s) =>
-    s.status == 1 &&
-            s.quality > 0 &&
-            !s.name.endsWith(' HLS') &&
-            (s.site == 'xhamster' || s.site == 'xnxx')
-        ? 2
-        : s.status;
+// Scaled: proven green (30) always ahead of a yellow ladder
+// rung (20), which stays ahead of plain yellow (10) so the
+// mixed-site comparator cannot cycle. Yellow never counts
+// as green/proven (deep recheck bug 9); dot stays yellow.
+int _effStatus(AdultServer s) => switch (s.status) {
+      2 => 30,
+      1 => s.quality > 0 &&
+              !s.name.endsWith(' HLS') &&
+              (s.site == 'xhamster' || s.site == 'xnxx')
+          ? 20
+          : 10,
+      0 => 0,
+      _ => -10,
+    };
 
 int? _ladderFirst(AdultServer a, AdultServer b) {
   // Noodlemagazine (Part8/29), xHamster (2026-12-25, highest
@@ -8323,17 +8690,22 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             }
           }
         }
+        // A site that seated a source is not blocked: its
+        // stale Verify row goes (success disappears). Seated
+        // includes catalogue sources already on the detail —
+        // only counting newly-added live rows left the Verify
+        // button up beside a seated source for the same site.
+        final Set<String> seated = <String>{
+          for (final JavSource s in _sources) canonicalSiteId(s.site),
+          for (final JavSource s in added) canonicalSiteId(s.site),
+        };
         final List<AdultSite> newVerify = <AdultSite>[
           for (final AdultSite v in verify)
             if (!_VerifyState.isOk(v.id) &&
+                !seated.contains(canonicalSiteId(v.id)) &&
                 !_verify.any((AdultSite x) => x.id == v.id))
               v,
         ];
-        // A site that just seated a source is not blocked:
-        // its stale Verify row goes (success disappears).
-        final Set<String> seated = added
-            .map((JavSource s) => canonicalSiteId(s.site))
-            .toSet();
         final bool verifyChanged = newVerify.isNotEmpty ||
             _verify.any(
                 (AdultSite v) => seated.contains(canonicalSiteId(v.id)));
@@ -8352,6 +8724,14 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             ...newVerify,
           ];
         });
+        // Live-seated source = proven reachable: clear the
+        // site's Verify chip everywhere, not just this detail.
+        for (final JavSource s in added) {
+          final String id = canonicalSiteId(s.site);
+          if (_VerifyState.blocked.containsKey(id)) {
+            _VerifyState.markOk(id);
+          }
+        }
         if (added.isNotEmpty) _resolveSources(added);
       }
 
@@ -8573,6 +8953,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           ? const <AdultSite>[]
           : _verify.where((AdultSite v) => v.id != 'hqporner'))
         if (!_VerifyState.isOk(site.id) &&
+            !_sources.any((JavSource s) =>
+                canonicalSiteId(s.site) == canonicalSiteId(site.id)) &&
             !_servers.any((AdultServer s) =>
                 s.site == site.id && s.status == 2) &&
             verifySeen.add(site.id))
@@ -12476,6 +12858,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
     // Auto-rotate like the gallery: phone horizontal = landscape
     // photo, vertical = portrait. Restored on close (dispose).
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    photoAutoRotate(true);
     _zoomAnim.addListener(() {
       final Animation<Matrix4>? t = _zoomTween;
       if (t != null) _zoom.value = t.value;
@@ -12494,6 +12877,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
   @override
   void dispose() {
     // Back to the app's portrait lock.
+    photoAutoRotate(false);
     SystemChrome.setPreferredOrientations(
         const <DeviceOrientation>[DeviceOrientation.portraitUp]);
     _zoomAnim.dispose();
@@ -12519,6 +12903,11 @@ class _PhotoViewerState extends State<_PhotoViewer>
 
   Future<Uint8List?> _fetchBytes(String url,
       {bool proxy = true, int timeoutSec = 25}) async {
+    // Mitaku enhancer: native jar path first (Dart/proxy 403).
+    if (_isMitakuImg(url)) {
+      final Uint8List? mk = await _mitakuLoad(url);
+      if (mk != null && mk.length > 512) return mk;
+    }
     final List<String> tries = <String>[
       if (proxy) _proxy(url),
       url,
@@ -12741,6 +13130,18 @@ class _PhotoViewerState extends State<_PhotoViewer>
             .firstMatch(url.toLowerCase())
             ?.group(1) ??
         'jpg';
+    // Mitaku download: native bytes (proxy/direct 403) saved
+    // straight to Pictures/Onair (deep recheck bug 7).
+    if (_isMitakuImg(url)) {
+      final Uint8List? bytes = await _mitakuLoad(url);
+      if (bytes != null &&
+          await savePhotoBytes(bytes, name, ext == 'jpeg' ? 'jpg' : ext)) {
+        if (!mounted) return;
+        setState(() => _dlBusy = false);
+        _toast('Download started');
+        return;
+      }
+    }
     // Real download through the native engine (Download/Onair).
     // Proxy first (referer/hotlink-proof), direct as fallback.
     Map r = await dlAdd(_proxy(url), name, ext == 'jpeg' ? 'jpg' : ext,
@@ -12870,31 +13271,62 @@ class _PhotoViewerState extends State<_PhotoViewer>
             // Old bottom pill bar: n / total, heart (Cum Vault),
             // Lens, download, quality enhancer, X (no expand button).
             Positioned(
-              left: 12,
-              right: 12,
-              bottom: 14,
-              child: Container(
+              left: 0,
+              right: 0,
+              bottom: 18,
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 430),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 26),
+                    child: ClipRRect(
+                borderRadius: BorderRadius.circular(24),
+                child: BackdropFilter(
+                  filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                  child: Container(
                 padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
                 decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.72),
-                  borderRadius: BorderRadius.circular(28),
-                  border: Border.all(color: Colors.white24),
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: <Color>[
+                      Colors.white.withValues(alpha: 0.16),
+                      Colors.black.withValues(alpha: 0.28),
+                    ],
+                  ),
+                  borderRadius: BorderRadius.circular(24),
+                  border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.30)),
+                  boxShadow: <BoxShadow>[
+                    BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.35),
+                        blurRadius: 18,
+                        offset: const Offset(0, 6)),
+                  ],
                 ),
                 child: Row(
                   children: <Widget>[
                     Text('${photos.isEmpty ? 0 : _page + 1} / ${photos.length}',
-                        style: const TextStyle(color: Colors.white)),
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600)),
                     const Spacer(),
                     ListenableBuilder(
                       listenable: vaultPics.ids,
                       builder: (BuildContext c, Widget? child) =>
                           IconButton(
                         tooltip: 'Cum Vault',
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.all(6),
+                        constraints: const BoxConstraints(
+                            minWidth: 36, minHeight: 36),
                         icon: Icon(
                             vaultPics.has(current)
-                                ? Icons.favorite
-                                : Icons.favorite_border,
+                                ? Icons.favorite_rounded
+                                : Icons.favorite_border_rounded,
+                            size: 20,
                             color: vaultPics.has(current)
                                 ? Colors.redAccent
                                 : Colors.white),
@@ -12915,29 +13347,38 @@ class _PhotoViewerState extends State<_PhotoViewer>
                     ),
                     IconButton(
                       tooltip: 'Google Lens',
-                      icon: const Icon(Icons.center_focus_strong,
-                          color: Colors.white),
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.all(6),
+                      constraints:
+                          const BoxConstraints(minWidth: 36, minHeight: 36),
+                      icon: const Icon(Icons.center_focus_strong_rounded,
+                          color: Colors.white, size: 20),
                       onPressed: current.isEmpty ? null : _openLens,
                     ),
                     IconButton(
                       tooltip: 'Download',
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.all(6),
+                      constraints:
+                          const BoxConstraints(minWidth: 36, minHeight: 36),
                       icon: _dlBusy
                           ? const SizedBox(
-                              width: 20,
-                              height: 20,
+                              width: 18,
+                              height: 18,
                               child: CircularProgressIndicator(
                                   strokeWidth: 2, color: Colors.white))
-                          : const Icon(Icons.download,
-                              color: Colors.white),
+                          : const Icon(Icons.download_rounded,
+                              color: Colors.white, size: 20),
                       onPressed: current.isEmpty ? null : _download,
                     ),
                     PopupMenuButton<String>(
                       tooltip: 'Quality enhancer',
+                      padding: const EdgeInsets.all(6),
                       icon: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
                           const Icon(Icons.auto_awesome,
-                              color: Colors.white),
+                              color: Colors.white, size: 20),
                           if (_enhancer != 'Off')
                             Text(' $_enhancer',
                                 style: const TextStyle(
@@ -12975,10 +13416,20 @@ class _PhotoViewerState extends State<_PhotoViewer>
                     ),
                     IconButton(
                       tooltip: 'Close',
-                      icon: const Icon(Icons.close, color: Colors.white),
+                      icon: const Icon(Icons.close_rounded,
+                          color: Colors.white, size: 20),
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.all(6),
+                      constraints:
+                          const BoxConstraints(minWidth: 36, minHeight: 36),
                       onPressed: () => Navigator.of(context).maybePop(),
                     ),
                   ],
+                ),
+                  ),
+                ),
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -16882,12 +17333,12 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                     ? Center(child: Text(tr('Nothing found')))
                     : GridView.builder(
                         controller: _pordaxScroll.controller,
-                        padding: const EdgeInsets.all(10),
+                        padding: const EdgeInsets.all(6),
                         gridDelegate:
                             const SliverGridDelegateWithFixedCrossAxisCount(
                           crossAxisCount: 2,
-                          crossAxisSpacing: 10,
-                          mainAxisSpacing: 12,
+                          crossAxisSpacing: 6,
+                          mainAxisSpacing: 8,
                           // Hentai anime rows: portrait 3/4 poster
                           // like the Hanime/HentaiHaven grid.
                           childAspectRatio: 3 / 4,
@@ -17356,11 +17807,11 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
                   )
                 : GridView.builder(
                     controller: _scroll,
-                    padding: const EdgeInsets.all(10),
+                    padding: const EdgeInsets.all(6),
                     gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                       crossAxisCount: 2,
-                      crossAxisSpacing: 10,
-                      mainAxisSpacing: 12,
+                      crossAxisSpacing: 6,
+                      mainAxisSpacing: 8,
                       // Anime (hentai) rows portrait 3/4; Indian/
                       // Vivamax/TBONX keep the 16:9 card extent.
                       childAspectRatio:
@@ -19922,7 +20373,7 @@ class _HubShortsRowState extends State<_HubShortsRow> {
       final int pages = (widget.items.length / 4).ceil();
       return Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
         SizedBox(
-          height: w * 16 / 9,
+          height: w * 1.45,
           child: ListView.builder(
             controller: _sc,
             scrollDirection: Axis.horizontal,
@@ -19995,7 +20446,7 @@ class _HubShortsRowState extends State<_HubShortsRow> {
           ValueListenableBuilder<int>(
             valueListenable: _active,
             builder: (BuildContext c, int a, Widget? _) => Padding(
-              padding: const EdgeInsets.only(top: 8, bottom: 2),
+              padding: const EdgeInsets.only(top: 5, bottom: 0),
               child: Row(mainAxisAlignment: MainAxisAlignment.center, children: <Widget>[
                 for (int i = 0; i < pages; i++)
                   AnimatedContainer(

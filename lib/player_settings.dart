@@ -32,7 +32,7 @@ class _PlayerSettingsState extends State<PlayerSettings> {
   final agent = TextEditingController();
   final referer = TextEditingController();
   String aspect = '1', quality = ''; // old default: Stretch
-  bool background = false, boost = false, pip = true;
+  bool boost = false, pip = true;
   final _dirty = <String>{}; // keys touched before _load finished
   final _waits = <String, Timer>{};
   final _pending = <String, String>{};
@@ -45,12 +45,12 @@ class _PlayerSettingsState extends State<PlayerSettings> {
 
   Future<void> _load() async {
     final vals = await Future.wait([
-      getPref('aspect'), getPref('quality'), getPref('background'),
+      getPref('aspect'), getPref('quality'),
       getPref('userAgent'), getPref('referer'), getPref('boost'),
       getPref('pip'),
     ]);
-    final a = vals[0], q = vals[1], b = vals[2], u = vals[3];
-    final r = vals[4], v = vals[5], pipPref = vals[6];
+    final a = vals[0], q = vals[1], u = vals[2];
+    final r = vals[3], v = vals[4], pipPref = vals[5];
     // A late load must not overwrite a choice/typing already made,
     // but discarding the whole load left every untouched control
     // showing defaults instead of its saved value. Merge per key.
@@ -62,7 +62,6 @@ class _PlayerSettingsState extends State<PlayerSettings> {
       if (!_dirty.contains('quality')) {
         quality = qualities.containsKey(q) ? q! : '';
       }
-      if (!_dirty.contains('background')) background = b == '1';
       if (!_dirty.contains('boost')) boost = v == '1';
       if (!_dirty.contains('pip')) pip = pipPref != '0';
       if (!_dirty.contains('userAgent')) {
@@ -138,6 +137,7 @@ class _PlayerSettingsState extends State<PlayerSettings> {
             setPref('aspect', v);
           }),
           _field('userAgent', 'Stream User-Agent', agent),
+          const SizedBox(height: 8),
           _field('referer', 'Stream Referer (optional)', referer,
               helper:
                   tr('Leave empty. If set, this address is sent to every stream server.')),
@@ -146,16 +146,6 @@ class _PlayerSettingsState extends State<PlayerSettings> {
             setState(() => quality = v);
             setPref('quality', v);
           }),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Keep playing when the screen is off'),
-            value: background,
-            onChanged: (v) {
-              _dirty.add('background');
-              setState(() => background = v);
-              setPref('background', v ? '1' : '');
-            },
-          ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Allow volume boost above 100%'),

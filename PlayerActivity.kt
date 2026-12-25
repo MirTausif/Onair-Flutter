@@ -300,6 +300,9 @@ class PlayerActivity : Activity() {
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                 android.window.OnBackInvokedCallback { handleBack() })
         }
+        // Main player page = screen always on, automatic, no
+        // Settings toggle (Ruposh 2026-12-25). Cleared in
+        // onDestroy; this window is gone then anyway.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= 28) window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -742,20 +745,30 @@ class PlayerActivity : Activity() {
             else pick(C.TRACK_TYPE_AUDIO, "Audio track", "Auto")
         }
         actions["cc"] = {
-            choose("Subtitles", listOf("Off", "Translate to Bangla", "Translate to Japanese",
+            // JAV code in the title gets its own first row: code
+            // search only, like the old app (Ruposh 2026-12-25).
+            val jav = SubSearch.javCode((heading?.text ?: "").toString())
+            val rows = mutableListOf("Off")
+            if (jav != null) rows.add("JAV subtitle · $jav")
+            rows.addAll(listOf("Translate subtitle…",
                 "Search subtitles", "Load from device…", "Tracks in this stream",
-                "Shift 0.5s earlier", "Shift 0.5s later"), subSel, leftAlign = true) {
-                when (it) {
-                    0 -> {
+                "Shift 0.5s earlier", "Shift 0.5s later"))
+            val off = if (jav != null) 1 else 0
+            choose("Subtitles", rows, subSel, leftAlign = true,
+                note = if (jav != null)
+                    "Code দিয়ে subtitle খুঁজবে · তারপর যেকোনো language-এ translate"
+                else null) {
+                when {
+                    it == 0 -> {
                         subSel = 0
                         subs.clear()
                         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
                     }
-                    1 -> { subSel = 1; subs.translate("bn") }
-                    2 -> { subSel = 2; subs.translate("ja") }
-                    3 -> searchSubs()
-                    4 -> {
+                    jav != null && it == 1 -> { subSel = 1; pickLanguage(jav) }
+                    it == 1 + off -> { subSel = 1 + off; pickTranslateLanguage() }
+                    it == 2 + off -> searchSubs()
+                    it == 3 + off -> {
                         resumeAfterPick = p.isPlaying
                         try {
                             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -769,8 +782,8 @@ class PlayerActivity : Activity() {
                     }
                     // Clear external subs only when a track is really
                     // picked: cancelling the sheet used to lose them.
-                    5 -> pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") { subs.clear() }
-                    6 -> { subs.shift(-500); toast("Subtitle 0.5s earlier") }
+                    it == 4 + off -> pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") { subs.clear() }
+                    it == 5 + off -> { subs.shift(-500); toast("Subtitle 0.5s earlier") }
                     else -> { subs.shift(500); toast("Subtitle 0.5s later") }
                 }
             }
@@ -938,7 +951,7 @@ class PlayerActivity : Activity() {
                 LinearLayout.LayoutParams(dp(size), dp(size)).apply {
                     setMargins(dp(8), 0, dp(8), 0)
                 })
-            prevButton = glassIcon("prev", 46, 20, "Previous") {
+            prevButton = glassIcon("prev", 54, 24, "Previous") {
                 if (hasMetas && p.currentMediaItemIndex > 0) {
                     val pos = p.currentPosition.coerceAtLeast(0L)
                     p.seekTo(p.currentMediaItemIndex - 1, pos); p.play()
@@ -946,10 +959,10 @@ class PlayerActivity : Activity() {
                     p.seekToPreviousMediaItem(); p.play()
                 }
                 showUi()
-            }.also { add(it, 46) }
-            playButton = glassIcon("pause", 58, 26, "Play or pause") { togglePlay() }
-                .also { add(it, 58) }
-            nextButton = glassIcon("next", 46, 20, "Next") {
+            }.also { add(it, 54) }
+            playButton = glassIcon("pause", 68, 32, "Play or pause") { togglePlay() }
+                .also { add(it, 68) }
+            nextButton = glassIcon("next", 54, 24, "Next") {
                 if (hasMetas &&
                     p.currentMediaItemIndex + 1 < p.mediaItemCount) {
                     val pos = p.currentPosition.coerceAtLeast(0L)
@@ -958,7 +971,7 @@ class PlayerActivity : Activity() {
                     p.seekToNextMediaItem(); p.play()
                 }
                 showUi()
-            }.also { add(it, 46) }
+            }.also { add(it, 54) }
         }
         centreCluster = centre
 
@@ -1067,7 +1080,6 @@ class PlayerActivity : Activity() {
         val muteB = ib("vol", "Mute", "mute"); muteBtn = muteB
         val lastB = ib("last", "Last channel"); lastBtn = lastB
         val audB = ib("aud", "Audio")
-        val srcB = ib("src", "Source")
         val ccB = ib("cc", "Subtitles")
         val slpB = ib("slp", "Sleep timer").apply {
             // Night dimmer (new-app extra) stays reachable: long-press Sleep.
@@ -1082,7 +1094,7 @@ class PlayerActivity : Activity() {
         val loopB = ib("loop", "Loop video"); loopBtn = loopB
         val fsB = ib("fs", "Fill screen")
         val lockB = ib("lock", "Lock screen")
-        val rowBItems = mutableListOf<View>(muteB, lastB, srcB, audB, ccB, slpB, enhB, mirB, loopB)
+        val rowBItems = mutableListOf<View>(muteB, lastB, audB, ccB, slpB, enhB, mirB, loopB)
         if (Build.VERSION.SDK_INT >= 26) rowBItems.add(ib("pip", "Picture in picture"))
         rowBItems.add(fsB); rowBItems.add(lockB)
         rowBItems.addAll(trio())
@@ -2473,21 +2485,52 @@ class PlayerActivity : Activity() {
         frame.setAspectRatio(if (ratio > 0f) ratio else if (own.isFinite()) own else 0f)
     }
 
+    // Old app enhancer presets (contrast, saturation, sharpen):
+    // slight colour boost only, never the heavy yellow cast.
     private fun enhance(level: Int) {
         val surface = playerView?.videoSurfaceView as? TextureView
         if (surface == null) { toast("এই stream-এ enhance চলবে না"); return }
-        if (level == 0) {
+        val preset = when (level) {
+            1 -> floatArrayOf(1.03f, 1.02f, 0.90f)
+            2 -> floatArrayOf(1.05f, 1.04f, 1.60f)
+            3 -> floatArrayOf(1.08f, 1.07f, 2.30f)
+            else -> null
+        }
+        if (preset == null) {
+            if (Build.VERSION.SDK_INT >= 31) surface.setRenderEffect(null)
             surface.setLayerPaint(null)
         } else {
-            val contrast = 1f + 0.06f * level
-            val shift = 128f * (1f - contrast)
-            val matrix = ColorMatrix().apply { setSaturation(1f + 0.12f * level) }
-            matrix.postConcat(ColorMatrix(floatArrayOf(
-                contrast, 0f, 0f, 0f, shift,
-                0f, contrast, 0f, 0f, shift,
-                0f, 0f, contrast, 0f, shift,
-                0f, 0f, 0f, 1f, 0f)))
-            surface.setLayerPaint(Paint().apply { colorFilter = ColorMatrixColorFilter(matrix) })
+            var sharp = false
+            if (Build.VERSION.SDK_INT >= 33) {
+                // Android 13+: old app GPU shader = sharpen + contrast + colour.
+                try {
+                    val vw = player?.videoSize?.width ?: 0
+                    val rad = if (vw > 0 && surface.width > 0)
+                        (surface.width.toFloat() / vw).coerceIn(1f, 4f) else 1.5f
+                    val sh = android.graphics.RuntimeShader(ENH_AGSL)
+                    sh.setFloatUniform("uCon", preset[0])
+                    sh.setFloatUniform("uSat", preset[1])
+                    sh.setFloatUniform("uSharp", preset[2])
+                    sh.setFloatUniform("uRad", rad)
+                    surface.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                    surface.setRenderEffect(
+                        android.graphics.RenderEffect.createRuntimeShaderEffect(sh, "img"))
+                    sharp = true
+                } catch (_: Throwable) { }
+            }
+            if (!sharp) {
+                // No shader: old slight contrast + colour only.
+                if (Build.VERSION.SDK_INT >= 31) surface.setRenderEffect(null)
+                val contrast = preset[0]
+                val shift = 128f * (1f - contrast)
+                val matrix = ColorMatrix().apply { setSaturation(preset[1]) }
+                matrix.postConcat(ColorMatrix(floatArrayOf(
+                    contrast, 0f, 0f, 0f, shift,
+                    0f, contrast, 0f, 0f, shift,
+                    0f, 0f, contrast, 0f, shift,
+                    0f, 0f, 0f, 1f, 0f)))
+                surface.setLayerPaint(Paint().apply { colorFilter = ColorMatrixColorFilter(matrix) })
+            }
         }
         surface.invalidate()
     }
@@ -2719,14 +2762,85 @@ class PlayerActivity : Activity() {
         }) { subs.load(it) }
     }
 
+    /** Any-language subtitle translation, free: the same Google
+     *  Translate engine subtitlestranslator.com runs in the page
+     *  (its upload page only echoes the .srt into a Google widget;
+     *  there is no server API), called directly per batch so the
+     *  player never leaves for a website. Popular first, then the
+     *  rest, searchable. */
+    private fun pickTranslateLanguage() {
+        val langs = listOf(
+            "Bangla" to "bn", "Japanese" to "ja", "English" to "en",
+            "Hindi" to "hi", "Urdu" to "ur", "Arabic" to "ar",
+            "Spanish" to "es", "Korean" to "ko", "Chinese (Simplified)" to "zh-CN",
+            "Chinese (Traditional)" to "zh-TW", "Portuguese" to "pt",
+            "French" to "fr", "German" to "de", "Italian" to "it",
+            "Russian" to "ru", "Turkish" to "tr", "Indonesian" to "id",
+            "Malay" to "ms", "Thai" to "th", "Vietnamese" to "vi",
+            "Tamil" to "ta", "Telugu" to "te", "Malayalam" to "ml",
+            "Kannada" to "kn", "Marathi" to "mr", "Gujarati" to "gu",
+            "Punjabi" to "pa", "Assamese" to "as", "Nepali" to "ne",
+            "Sinhala" to "si", "Burmese" to "my", "Khmer" to "km",
+            "Lao" to "lo", "Filipino" to "tl", "Persian" to "fa",
+            "Pashto" to "ps", "Kurdish" to "ku", "Hebrew" to "he",
+            "Greek" to "el", "Dutch" to "nl", "Polish" to "pl",
+            "Ukrainian" to "uk", "Czech" to "cs", "Romanian" to "ro",
+            "Hungarian" to "hu", "Swedish" to "sv", "Danish" to "da",
+            "Norwegian" to "no", "Finnish" to "fi", "Bulgarian" to "bg",
+            "Croatian" to "hr", "Serbian" to "sr", "Slovak" to "sk",
+            "Slovenian" to "sl", "Lithuanian" to "lt", "Latvian" to "lv",
+            "Estonian" to "et", "Albanian" to "sq", "Bosnian" to "bs",
+            "Macedonian" to "mk", "Georgian" to "ka", "Armenian" to "hy",
+            "Azerbaijani" to "az", "Kazakh" to "kk", "Uzbek" to "uz",
+            "Mongolian" to "mn", "Swahili" to "sw", "Amharic" to "am",
+            "Hausa" to "ha", "Yoruba" to "yo", "Igbo" to "ig",
+            "Somali" to "so", "Catalan" to "ca", "Basque" to "eu",
+            "Galician" to "gl", "Irish" to "ga", "Welsh" to "cy",
+            "Icelandic" to "is", "Maltese" to "mt", "Esperanto" to "eo",
+            "Latin" to "la", "Yiddish" to "yi", "Maori" to "mi",
+            "Hawaiian" to "haw", "Samoan" to "sm", "Hmong" to "hmn")
+        choose("Translate subtitle to", langs.map { it.first },
+            searchable = true, leftAlign = true,
+            note = "Free · current subtitle-ই translate হবে, video থামবে না") { n ->
+            subs.translate(langs[n].second, langs[n].first)
+        }
+    }
+
     private fun searchSubs() {
+        val title = (heading?.text ?: "").toString()
+        val jav = SubSearch.javCode(title)
         val input = android.widget.EditText(this).apply {
             setSingleLine()
             setTextColor(Color.WHITE)
-            setText((heading?.text ?: "").toString().replace(Regex("\\(.*?\\)|\\[.*?]"), "").trim())
+            setHintTextColor(Color.argb(150, 255, 255, 255))
+            hint = "JAV code / movie name"
+            textSize = 16f
+            setPadding(dp(16), dp(13), dp(16), dp(13))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.argb(46, 255, 255, 255))
+                setStroke(dp(1), Color.argb(70, 255, 255, 255))
+            }
+            // JAV: code only in the box, never the long title.
+            setText(jav ?: title.replace(Regex("\\(.*?\\)|\\[.*?]"), "").trim())
+            setSelection(text.length)
+        }
+        val box = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(dp(20), dp(6), dp(20), dp(2))
+            addView(input)
+            addView(android.widget.TextView(this@PlayerActivity).apply {
+                text = if (jav != null)
+                    "শুধু code দিয়েই খুঁজবে · SubtitleCat"
+                else "নাম দিয়ে খুঁজবে · SubtitleCat"
+                setTextColor(Color.argb(170, 255, 255, 255))
+                textSize = 12.5f
+                setPadding(dp(4), dp(8), dp(4), 0)
+            })
         }
         val dialog = android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Movie / series name").setView(input)
+            .setTitle(if (jav != null) "JAV subtitle · $jav" else "Search subtitles")
+            .setView(box)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Search") { _, _ -> pickLanguage(input.text.toString().trim()) }
         if (isFinishing || isDestroyed) return
@@ -2736,12 +2850,28 @@ class PlayerActivity : Activity() {
     private fun pickLanguage(rawQuery: String) {
         val query = rawQuery.take(200)
         if (query.isEmpty()) return
+        val jav = SubSearch.javCode(query)
         val codes = listOf("en", "bn", "ja", "hi", "ar")
-        choose("Language", listOf("English", "Bangla", "Japanese", "Hindi", "Arabic")) { n ->
+        choose(if (jav != null) "JAV subtitle · $jav" else "Language",
+            listOf("English", "Bangla", "Japanese", "Hindi", "Arabic"),
+            leftAlign = true,
+            note = if (jav != null)
+                "ওই language না থাকলে English আসবে · পরে Translate subtitle… দিয়ে বদলানো যাবে"
+            else null) { n ->
             toast("Searching…")
-            background({ SubSearch.find(query, codes[n]) }) { found ->
-                if (found.isEmpty()) toast("কোনো subtitle পাওয়া যায়নি")
-                else choose("${found.size} results", found.map { it.title }) { i ->
+            background({
+                if (jav != null) SubSearch.findJav(jav, codes[n])
+                else SubSearch.find(query, codes[n])
+            }) { found ->
+                if (found.isEmpty()) toast(
+                    if (jav != null) "$jav-এর subtitle পাওয়া যায়নি"
+                    else "কোনো subtitle পাওয়া যায়নি")
+                else choose(
+                    if (jav != null) "$jav · ${found.size} subtitle"
+                    else "${found.size} results · SubtitleCat",
+                    found.map { it.title }, searchable = true,
+                    leftAlign = true,
+                    note = "SubtitleCat · বাছলেই player-এ বসবে, video থামবে না") { i ->
                     toast("Downloading…")
                     background({ SubSearch.download(found[i]) }) { subs.load(it) }
                 }
@@ -3066,18 +3196,23 @@ class PlayerActivity : Activity() {
     override fun onStop() {
         saveRestoreState()
         super.onStop()
-        // Keep playing in PiP, or when background play is on (Home/screen off).
-        val keep = prefStr(getSharedPreferences("onair", Context.MODE_PRIVATE),
-            "background") == "1"
+        // Keep playing only in PiP. The old "Keep playing when
+        // the screen is off" toggle is removed (Ruposh
+        // 2026-12-25): the player page itself keeps the screen
+        // on, and a stale background=1 pref must not keep
+        // audio playing invisibly after Home/manual lock.
         val inPip = Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode
         // Finishing back to the mini page: the shared player
         // must keep its play state for the return.
-        if (!keep && !inPip && !(sharedIntent && isFinishing)) {
+        if (!inPip && !(sharedIntent && isFinishing)) {
             player?.pause()
         }
     }
 
     override fun onDestroy() {
+        try {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } catch (e: Exception) { }
         // ExternalSubs tick re-posts itself every 200 ms forever if
         // not cleared; the wrapped-stats and fallback runnables ride
         // the same handler. Panel dialog would leak its window.
@@ -3456,52 +3591,221 @@ private fun http(url: String, headers: Map<String, String> = emptyMap(), body: S
     }
 }
 
-/** Online subtitle search via the Worker only — no API keys in the app (97).
- *  Worker contract (keys stay in Worker secrets):
- *  GET  /subs?query=<name>&lang=<en|bn|ja|hi|ar>
- *       -> {"results":[{"title":"...","fileId":123,"zip":"https://..."}]}
- *  GET  /subs/download?fileId=<id> -> .srt/.vtt text, or {"link":"https://..."}
- */
+/** Online subtitle search via SubtitleCat, like the old app: no
+ *  API, so the app reads its web pages (search page, then the page
+ *  of one subtitle, then the .srt file). The Worker /subs route
+ *  this replaced never went live (it answers the health reply),
+ *  so every search came back empty. No API keys in the app. */
 internal object SubSearch {
-    class Result(val title: String, val fileId: Int = 0, val zip: String = "")
-    private const val WORKER = "https://onair-ai.tausif01729.workers.dev"
+    class Result(val title: String, val page: String, val lang: String)
+    private const val SITE = "https://www.subtitlecat.com"
+    private val HEADERS = mapOf(
+        "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) " +
+            "AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/124.0.0.0 Mobile Safari/537.36",
+        "Accept-Language" to "en-US,en;q=0.9")
+
+    private fun dec(t: String): String {
+        var out = t.replace("&#39;", "'").replace("&quot;", "\"")
+            .replace("&lt;", "<").replace("&gt;", ">")
+        out = Regex("&#(\\d+);").replace(out) {
+            it.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: it.value
+        }
+        return out.replace("&amp;", "&")
+    }
+
+    /** SubtitleCat hrefs carry raw spaces/brackets; encode only
+     *  what a URL cannot hold, never an existing %XX escape. */
+    private fun urlOf(href: String): String {
+        val abs = if (href.startsWith("http", true)) href
+            else SITE + if (href.startsWith("/")) href else "/$href"
+        val sb = StringBuilder()
+        for (b in abs.toByteArray(Charsets.UTF_8)) {
+            val c = b.toInt() and 0xFF
+            val ch = c.toChar()
+            if (c < 128 && ch !in " \"<>\\^`{|}[]#") sb.append(ch)
+            else sb.append('%').append("%02X".format(c))
+        }
+        return sb.toString()
+    }
+
+    private fun get(href: String): String {
+        val u = urlOf(href)
+        // Only SubtitleCat itself: a page link can never bounce
+        // the app to some other host.
+        require(u.startsWith("$SITE/", true)) { "Subtitle link is off-site" }
+        return try {
+            decodeSubs(http(u, HEADERS))
+        } catch (e: Exception) {
+            // Old app retry: some titles only answer with %20.
+            if (e.message?.contains("HTTP 404") == true ||
+                e.message?.contains("HTTP 400") == true)
+                decodeSubs(http(u.replace("+", "%20"), HEADERS))
+            else throw e
+        }
+    }
+
+    /** JAV code from a title/query, normalised CODE-NUMBER
+     *  (FC2PPV-1234567 for FC2). Null when there is no code, so
+     *  movie titles keep the normal name search. */
+    fun javCode(text: String): String? {
+        val t = text.uppercase().trim()
+            .trimStart('[', '(', '{', ' ')
+        // Anchored/bracketed only: "Fast 10" is not a JAV code.
+        Regex("FC2[-_ ]?PPV[-_ ]?(\\d{5,8})").find(t)?.let {
+            if (it.range.first <= 1) return "FC2PPV-" + it.groupValues[1]
+        }
+        // Dash/underscore form, bracketed form, or space form with
+        // exactly 3 digits: "Fast 10", "IT 2017", "Episode 12"
+        // are titles, not codes (deep recheck 2026-12-25).
+        val m = Regex("^([A-Z]{2,7})[-_](\\d{2,6})\\b").find(t)
+            ?: Regex("^([A-Z]{2,7}) (\\d{3})\\b").find(t)
+            ?: Regex("\\[([A-Z]{2,7})[-_ ](\\d{2,6})\\]").find(t)
+            ?: Regex("^([A-Z]{3,7})(\\d{3,6})\\b").find(t)
+            ?: return null
+        val letters = m.groupValues[1]
+        val digits = m.groupValues[2]
+        // Stream labels / title words that look like codes, and
+        // year-like numbers, are not JAV codes.
+        if (letters in setOf("HD", "SD", "FHD", "UHD", "HDR", "WEB",
+                "DL", "EP", "SRT", "MP4", "MKV", "AAC", "HEVC",
+                "FAST", "EPISODE", "SEASON", "PART", "CHAPTER",
+                "MOVIE", "IT", "THE", "AND", "VOL", "VOLUME",
+                "DISC", "DVD", "BLURAY", "TRAILER", "TEASER")) return null
+        if (digits.length == 4 && digits.toInt() in 1900..2099)
+            return null
+        return letters + "-" + m.groupValues[2].trimStart('0')
+            .ifEmpty { m.groupValues[2] }
+    }
+
+    /** JAV subtitle by code only (old app): SubtitleCat carries
+     *  code-named .srt files (live 2026-12-25: SSIS-816 10 rows,
+     *  SNIS-281, FC2PPV-4899219). Variants in order: CODE-NUM,
+     *  FANZA padded (ssis00816), no-dash. Exact-code rows only,
+     *  honest empty when the code has no subtitle. Other
+     *  subtitle sites answer 403/401 to the app, so they are
+     *  not seated as dead sources. */
+    fun findJav(code: String, language: String): List<Result> {
+        val letters = code.substringBefore('-')
+        val number = code.substringAfter('-')
+        val variants = listOf(code,
+            letters.lowercase() + number.padStart(5, '0'),
+            letters + number).distinct()
+        val flat = (letters + number).uppercase()
+        val padded = (letters + number.padStart(5, '0')).uppercase()
+        val seen = mutableSetOf<String>()
+        val out = mutableListOf<Result>()
+        for (v in variants) {
+            val rows = try { searchOnce(v, language, 0, 0) }
+                catch (_: Exception) { emptyList() }
+            for (r in rows) {
+                val t = r.title.uppercase().replace(Regex("[^A-Z0-9]"), "")
+                if (flat !in t && padded !in t) continue
+                if (seen.add(r.page)) out.add(r)
+            }
+            if (out.isNotEmpty()) break
+        }
+        // English/ENG and whisper rows first, site order inside.
+        return out.withIndex().sortedWith(
+            compareByDescending<IndexedValue<Result>> { iv ->
+                val t = iv.value.title.lowercase()
+                (if ("eng" in t) 2 else 0) +
+                    (if ("whisper" in t) 1 else 0) +
+                    (if (".ja" in t || " ja" in t) 1 else 0)
+            }.thenBy { it.index }).map { it.value }.take(50)
+    }
 
     fun find(query: String, language: String): List<Result> {
-        val q = java.net.URLEncoder.encode(query.lowercase(), "UTF-8")
-        val data = JSONObject(String(http("$WORKER/subs?query=$q&lang=$language")))
-            .optJSONArray("results") ?: JSONArray()
-        val found = mutableListOf<Result>()
-        for (i in 0 until minOf(data.length(), 25)) {
-            // One non-object row threw and killed the whole search.
-            val a = data.optJSONObject(i) ?: continue
-            found.add(Result(a.optString("title", "Subtitle ${i + 1}").take(160),
-                fileId = a.optInt("fileId", 0), zip = a.optString("zip", "")))
+        // Season/episode in the query ("Show S01 E02") narrows the
+        // results like the old app; the search itself uses the name.
+        val epRx = Regex(
+            "\\bS(?:eason)?\\s*(\\d{1,2})[\\s,._-]*(?:E|Ep|Episode)\\s*(\\d{1,3})\\b" +
+                "|\\b(\\d{1,2})x(\\d{1,3})\\b", RegexOption.IGNORE_CASE)
+        val m = epRx.find(query)
+        val season = m?.let {
+            (it.groupValues[1].ifEmpty { it.groupValues[3] }).toIntOrNull() ?: 0
+        } ?: 0
+        val episode = m?.let {
+            (it.groupValues[2].ifEmpty { it.groupValues[4] }).toIntOrNull() ?: 0
+        } ?: 0
+        var q = (if (m != null) query.replace(epRx, " ") else query)
+            .replace(Regex("\\s+"), " ").trim().ifEmpty { query.trim() }
+        var found = searchOnce(q, language, season, episode)
+        // Old app: a long name with no hit retries shorter.
+        var tries = 0
+        while (found.isEmpty() && tries < 2 && q.contains(' ')) {
+            q = q.substringBeforeLast(' ').trim()
+            if (q.isEmpty()) break
+            found = searchOnce(q, language, season, episode)
+            tries++
         }
         return found
     }
 
-    fun download(r: Result): String {
-        if (r.zip.isNotEmpty()) {
-            require(r.zip.startsWith("https://", true)) { "Subtitle link is not https" }
-            java.util.zip.ZipInputStream(http(r.zip).inputStream()).use { zip ->
-                var entries = 0
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    // Entry-count cap: a zip of 100k tiny entries
-                    // kept the search spinning decompressing skips.
-                    if (++entries > 50) break
-                    val name = entry.name.lowercase()
-                    if (!entry.isDirectory &&
-                        (name.endsWith(".srt") || name.endsWith(".vtt")))
-                        return decodeSubs(readLimited(zip))
-                }
-            }
-            error("No .srt file inside")
+    private fun searchOnce(q: String, language: String,
+                           season: Int, episode: Int): List<Result> {
+        val enc = java.net.URLEncoder.encode(q, "UTF-8").replace("+", "%20")
+        val html = get("$SITE/index.php?search=$enc")
+        val out = mutableListOf<Result>()
+        val seen = mutableSetOf<String>()
+        val re = Regex("<a href=\"(subs/[^\"]+\\.html)\">([^<]*)</a>")
+        for (hit in re.findAll(html)) {
+            if (out.size >= 150) break
+            val path = dec(hit.groupValues[1])
+            if (!seen.add(path)) continue
+            out.add(Result(dec(hit.groupValues[2]).trim().ifEmpty { "?" }
+                .take(160), "$SITE/$path", language))
         }
-        require(r.fileId > 0) { "No subtitle file id" }
-        val body = String(http("$WORKER/subs/download?fileId=${r.fileId}"))
-        val link = try { JSONObject(body).optString("link", "") } catch (e: Exception) { "" }
-        return if (link.startsWith("https://", true)) String(http(link)) else body
+        var rows = out
+        if (html.contains("Latest subtitles", true)) {
+            // No real hit: the site shows its latest list instead.
+            // Keep only rows sharing a word with the query (old app).
+            val words = q.lowercase().split(Regex("[^a-z0-9]+"))
+                .filter { it.length > 2 }
+            rows = rows.filter { r ->
+                val t = r.title.lowercase().replace(Regex("[._-]+"), " ")
+                words.any { it in t }
+            }.toMutableList()
+        }
+        if (season > 0 && episode > 0) {
+            val ep = Regex(
+                "(s0*$season[\\s._-]*e0*$episode" +
+                    "|season[\\s._-]*0*$season[\\s._-]*episode[\\s._-]*0*$episode)(?!\\d)",
+                RegexOption.IGNORE_CASE)
+            val only = rows.filter { ep.containsMatchIn(it.title) }
+            if (only.isNotEmpty()) rows = only.toMutableList()
+        }
+        // Rank like the old app: words shared with the query first,
+        // site order kept inside equal scores.
+        val words = q.lowercase().split(Regex("[^a-z0-9]+"))
+            .filter { it.length > 2 }
+        return rows.withIndex().sortedWith(
+            compareByDescending<IndexedValue<Result>> { iv ->
+                val t = iv.value.title.lowercase()
+                words.count { it in t } * 3
+            }.thenBy { it.index }).map { it.value }.take(50)
+    }
+
+    fun download(r: Result): String {
+        val html = get(r.page)
+        val all = mutableMapOf<String, String>()
+        val re = Regex("id=\"download_([^\"]+)\"[^>]*?href=\"([^\"]+)\"")
+        for (hit in re.findAll(html))
+            all[hit.groupValues[1].lowercase()] = dec(hit.groupValues[2])
+        // Chosen language first; English, then any file, like the
+        // old app, so a pick never dead-ends on a missing language.
+        var href = all[r.lang.lowercase()] ?: all["en"]
+            ?: all.values.firstOrNull() ?: ""
+        if (href.isEmpty()) {
+            val orig = Regex(
+                "translate_from_server_folder\\('[^']*',\\s*'([^']+-orig\\.srt)',\\s*'([^']+)'\\)")
+                .find(html)
+            if (orig != null) href = orig.groupValues[2] + orig.groupValues[1]
+        }
+        require(href.isNotEmpty()) { "SubtitleCat: no downloadable file" }
+        val text = get(href)
+        require("-->" in text) { "SubtitleCat: file is not a subtitle" }
+        return text
     }
 }
 
@@ -3596,21 +3900,21 @@ internal class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, 
     }
 
     /**
-     * AI subtitle translation (part 39): Bangla ("bn", spoken-common
-     * + glossary) and Japanese ("ja", natural) share this path.
-     * Worker-only, no key in app.
-     * Worker contract (full spec: reports/WORKER-SPECS-C.md):
-     *   POST /subtr {"lines":[<=40 strings],"target":"bn"|"ja",
-     *                "style":"spoken-common"|"natural","glossary":1|0}
-     *        -> 200 {"lines":[same count, same order, translated]}
-     *   Errors: 400 bad shape, 429 rate limited, 502 model failed.
-     * The Worker must preserve count/order and return "" for "" input;
-     * the client rejects a mismatched count instead of shifting lines.
-     * Sends 40 lines at a time, starting from what is playing now, then
-     * wraps to the beginning. Repeated lines come from an in-memory cache.
+     * Free any-language subtitle translation. subtitlestranslator.com
+     * has no server API: its upload page echoes the .srt into a
+     * Google Translate widget and the browser translates it. This
+     * calls that same Google engine directly, in batches, so the
+     * current subtitle translates in place and playback never
+     * stops. No API key in the app. Lines are joined with a marker
+     * the engine preserves; a batch whose marker count comes back
+     * wrong is retried line by line, never shifted onto wrong cues.
+     * Sends from what is playing now, then wraps to the beginning.
+     * Repeated lines come from an in-memory cache.
      */
-    fun translate(target: String = "bn") {
-        val name = if (target == "ja") "Japanese" else "Bangla"
+    fun translate(target: String = "bn", label: String = "") {
+        val name = label.ifEmpty {
+            if (target == "ja") "Japanese" else if (target == "bn") "Bangla" else target
+        }
         if (translating) {
             toast("Translation চলছে…")
             return
@@ -3635,33 +3939,24 @@ internal class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, 
         val run = ++generation
         val now = (player()?.currentPosition ?: 0) - offset
         val start = all.indexOfFirst { it.to >= now }.coerceAtLeast(0)
-        val source = all.map { it.text }
+        val source = all.map { it.text.replace("@@@", " ") }
         translatedTarget = target
         translating = true
-        toast("Translating…")
+        toast("Translating to $name…")
         kotlin.concurrent.thread {
             val cache = mutableMapOf<String, String>()
             var done = translatedIdx.size
             var quarterShown = 0
-            // Batches respect the Worker contract (<=40 lines AND
-            // ~8 KB): 40 long lines in one body got a 400 and the
-            // whole film stayed untranslated (39).
-            // Worker caps a line at 1000 chars: one merged/oversize
-            // cue 400'd every batch and the whole film stayed
-            // untranslated. Skip only those cues, translate the rest.
-            val skipped = all.indices.count {
-                it !in translatedIdx && source[it].length > 1000
-            }
+            // One request carries many cues: keep the joined text
+            // modest so the free endpoint answers fast and whole.
             val order = (all.indices.drop(start) + all.indices.take(start))
-                .filter { it !in translatedIdx && source[it].length <= 1000 }
+                .filter { it !in translatedIdx }
             val batches = mutableListOf<List<Int>>()
             var cur = mutableListOf<Int>()
             var curChars = 0
             for (i in order) {
-                // Worker cap is bytes: CJK/Bangla chars are 3 bytes
-                // each, char count under-measured the body.
-                val len = source[i].toByteArray(Charsets.UTF_8).size + 8
-                if (cur.isNotEmpty() && (cur.size >= 40 || curChars + len > 7000)) {
+                val len = source[i].length + 5
+                if (cur.isNotEmpty() && (cur.size >= 40 || curChars + len > 1800)) {
                     batches.add(cur); cur = mutableListOf(); curChars = 0
                 }
                 cur.add(i); curChars += len
@@ -3670,25 +3965,14 @@ internal class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, 
             for (batch in batches) {
                 if (run != generation) return@thread // a newer run owns `translating`
                 val todo = batch.filter { source[it] !in cache }
-                var answer: JSONArray? = null
                 var failure: Exception? = null
-                // One retry: a single model/rate-limit hiccup must not
-                // abandon the rest of the film untranslated.
+                // One retry: a single hiccup must not abandon the
+                // rest of the film untranslated.
                 for (attempt in 0..1) {
                     if (todo.isEmpty()) break
                     try {
-                        val body = JSONObject()
-                            .put("lines", JSONArray(todo.map { source[it] }))
-                            .put("target", target)
-                            .put("style", if (target == "bn") "spoken-common" else "natural")
-                            .put("glossary", if (target == "bn") 1 else 0)
-                        val got = JSONObject(String(http(
-                            "https://onair-ai.tausif01729.workers.dev/subtr",
-                            body = body.toString()))).getJSONArray("lines")
-                        require(got.length() == todo.size) {
-                            "Worker returned ${got.length()} lines for ${todo.size}"
-                        }
-                        answer = got
+                        val got = gtx(todo.map { source[it] }, target)
+                        todo.forEachIndexed { i, n -> cache[source[n]] = got[i] }
                         failure = null
                         break
                     } catch (e: Exception) {
@@ -3696,22 +3980,15 @@ internal class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, 
                         if (attempt == 0) Thread.sleep(1500)
                     }
                 }
-                if (todo.isNotEmpty() && answer == null) {
+                if (todo.isNotEmpty() && todo.any { cache[source[it]].isNullOrBlank() }) {
                     screen.runOnUiThread {
                         if (run == generation) toast(
-                            if (failure?.message?.contains("HTTP 404") == true)
-                                "$name subtitle Worker route এখনো live হয়নি — original subtitle-ই রইল"
-                            else
-                                "Translation থেমে গেল: ${failure?.message}",
+                            "Translation থেমে গেল: ${failure?.message ?: "answer আসেনি"} — " +
+                                "original subtitle-ই রইল, আবার চেষ্টা করুন",
                             long = true)
                     }
                     if (run == generation) translating = false
                     return@thread
-                }
-                answer?.let { got ->
-                    todo.forEachIndexed { i, n ->
-                        cache[source[n]] = got.optString(i, source[n])
-                    }
                 }
                 // Mark in this thread: the UI apply below is async, and
                 // the final translated check must see every batch.
@@ -3744,11 +4021,55 @@ internal class ExternalSubs(val screen: Activity, val player: () -> ExoPlayer?, 
             screen.runOnUiThread {
                 if (run == generation) toast(
                     if (done >= all.size) "$name subtitle তৈরি ($done lines)"
-                    else "$name subtitle $done/${all.size} lines" +
-                        if (skipped > 0) " ($skipped বড় line বাদ)" else "",
+                    else "$name subtitle $done/${all.size} lines",
                     long = true)
             }
         }
+    }
+
+    /** One free-engine request for a batch of cues. The marker
+     *  between cues survives translation; if its count ever comes
+     *  back wrong, fall back to one request per cue rather than
+     *  risk putting a translation on the wrong timestamp. */
+    private fun gtx(texts: List<String>, target: String): List<String> {
+        fun ask(text: String): String {
+            val q = java.net.URLEncoder.encode(text, "UTF-8")
+            val url = "https://translate.googleapis.com/translate_a/single" +
+                "?client=gtx&sl=auto&tl=$target&dt=t&q=$q"
+            val root = JSONArray(String(http(url, mapOf(
+                "User-Agent" to "Mozilla/5.0 (Linux; Android 13) " +
+                    "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                    "Chrome/120.0.0.0 Mobile Safari/537.36"))))
+            val segs = root.optJSONArray(0)
+                ?: throw java.io.IOException("empty answer")
+            val out = StringBuilder()
+            for (i in 0 until segs.length()) {
+                out.append(segs.optJSONArray(i)?.optString(0) ?: "")
+            }
+            return out.toString()
+        }
+        if (texts.size == 1) {
+            // One oversize cue: translate it in pieces at spaces,
+            // a single huge GET would be refused whole.
+            val text = texts[0]
+            if (text.length <= 1800) return listOf(ask(text).trim())
+            val out = StringBuilder()
+            var rest = text
+            while (rest.isNotEmpty()) {
+                var cut = minOf(1800, rest.length)
+                if (cut < rest.length) {
+                    val space = rest.lastIndexOf(' ', cut)
+                    if (space > 400) cut = space
+                }
+                if (out.isNotEmpty()) out.append(' ')
+                out.append(ask(rest.substring(0, cut)).trim())
+                rest = rest.substring(cut).trim()
+            }
+            return listOf(out.toString())
+        }
+        val parts = ask(texts.joinToString("\n@@@\n")).split("@@@")
+        if (parts.size == texts.size) return parts.map { it.trim() }
+        return texts.map { ask(it).trim() }
     }
 }
 
@@ -3823,3 +4144,27 @@ private val OLD_ICONS: Map<String, List<Pair<String, Int>>> = mapOf(
         "play" to listOf("M8 5v14l11-7z" to 1),
         "pause" to listOf("M7.2 5H8.8A1.2 1.2 0 0 1 10 6.2V17.8A1.2 1.2 0 0 1 8.8 19H7.2A1.2 1.2 0 0 1 6 17.8V6.2A1.2 1.2 0 0 1 7.2 5z" to 1, "M15.2 5H16.8A1.2 1.2 0 0 1 18 6.2V17.8A1.2 1.2 0 0 1 16.8 19H15.2A1.2 1.2 0 0 1 14 17.8V6.2A1.2 1.2 0 0 1 15.2 5z" to 1)
 )
+
+// Old app sharpen shader (Android 13+), run by the system on the finished picture.
+private const val ENH_AGSL = """
+uniform shader img;
+uniform float uCon;
+uniform float uSat;
+uniform float uSharp;
+uniform float uRad;
+half4 main(float2 p) {
+  float4 c = float4(img.eval(p));
+  float3 n = float3(img.eval(p + float2(0.0, uRad)).rgb);
+  float3 s = float3(img.eval(p - float2(0.0, uRad)).rgb);
+  float3 e = float3(img.eval(p + float2(uRad, 0.0)).rgb);
+  float3 w = float3(img.eval(p - float2(uRad, 0.0)).rgb);
+  float3 blur = (n + s + e + w) * 0.25;
+  float3 d = clamp(c.rgb - blur, float3(-0.15), float3(0.15));
+  float3 o = c.rgb + d * uSharp;
+  o = (o - float3(0.5)) * uCon + float3(0.5);
+  float l = dot(o, float3(0.2126, 0.7152, 0.0722));
+  o = float3(l) + (o - float3(l)) * uSat;
+  o = clamp(o, float3(0.0), float3(1.0));
+  return half4(half3(o), half(c.a));
+}
+"""

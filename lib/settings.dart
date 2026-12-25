@@ -2,7 +2,6 @@ import 'i18n.dart';
 import 'net_image.dart';
 import 'dart:convert';
 import 'adult.dart';
-import 'adult_fetch.dart' show collectExport;
 import 'epg.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -40,10 +39,11 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsState extends State<SettingsScreen> {
   bool fpsMeter = false;
   bool _checkingUpdate = false;
-  final ValueNotifier<bool> _collectOn = ValueNotifier<bool>(false);
   bool _dialogBusy = false; // update/clear double tap stacked dialogs
   bool _sheetBusy = false; // subtitle row double tap stacked sheets
+  bool _above18Busy = false; // 18+ restore/PIN double tap stacked dialogs
   bool _fpsTouched = false; // tap before load lands wins
+  String _photoFailedUrl = ''; // profile photo that failed to load
   // Cached: creating this future in build re-walked the whole app data
   // directory on every Settings rebuild (every toggle tap).
 
@@ -53,29 +53,11 @@ class _SettingsState extends State<SettingsScreen> {
     loadViewPrefs();
     _loadToggles();
     refreshAdminVerified();
-    getPref('adultCollectOn')
-        .then((v) => _collectOn.value = v == '1')
-        .catchError((_) => false);
+    // Same-email login after a data clear: pull the saved PIN
+    // hash back so 18+ ON asks the old PIN, no new set needed.
+    _restorePinFromServer();
   }
 
-
-  @override
-  void dispose() {
-    _collectOn.dispose();
-    super.dispose();
-  }
-
-  Future<int?> _readStorage() async {
-    try {
-      return await const MethodChannel('onair')
-          .invokeMethod<int>('storage');
-    } catch (_) {
-      // The Storage section sits below the fold: an erroring
-      // future nobody has built a FutureBuilder for yet surfaced
-      // as an unhandled async error. Remember and report inline.
-      return null;
-    }
-  }
 
   Future<void> _loadToggles() async {
     String? f;
@@ -181,7 +163,7 @@ class _SettingsState extends State<SettingsScreen> {
     // Every pref key the app writes (grep getPref/setPref), incl. adult
     // history/collect/JAVair queues and recent searches — clear-all
     // used to leave those behind.
-    const clearKeys = ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'adult18', 'adultPin', 'adultSitesOff', 'ytSubs', 'follows', 'catNames', 'recent', 'lang', 'style', 'theme', 'accent', 'fpsMeter', 'subAlpha', 'subWin', 'subWinA', 'recentSearches', 'epgLink', 'epgSources', 'playlistNames', 'removed', 'adultCollect', 'adultCollectOn', 'javAiHistory', 'sportSaved', 'pip', 'javQueue_jav-mism', 'javQueue_jav-mism-plus', 'javQueue_jav-gtj', 'javQueue_jav-neob', 'javAirResume_jav-mism', 'javAirResume_jav-mism-plus', 'javAirResume_jav-gtj', 'javAirResume_jav-neob', 'learnedDurations', 'exclusiveCreatorMeta', 'exclusiveLiked', 'exclusiveSaved', 'reelLiked', 'reelSaved', 'reelSavedMeta', 'shortLiked', 'shortSaved', 'shortMeta', 'shortFollowingMeta', 'javShortsAutoplay', 'wetreelAutoplay', 'actressSaved', 'continueWatching', 'downloads', 'links', 'communityDraft', 'showAiHistory', 'shellTab', 'authMode', 'profileName', 'profileEmail', 'profilePhoto', 'pinRecoveryQ', 'pinRecoveryA', 'playlistMeta', 'updateLink', 'problemReports', 'scannerOn', 'recheckHours', 'deadAction', 'subBgColor', 'gamingRecent', 'gamingSearches', 'ytHistory', 'ytLiked', 'communityCache', 'myShowsLocal', 'myShowsDeleted', 'myShowsOrder', 'wrappedSince', 'streamNames', 'browserAds', 'browserDark', 'browserDesktop', 'fav', 'tmdb'];
+    const clearKeys = ['aspect', 'quality', 'background', 'userAgent', 'referer', 'scan', 'hideDead', 'subSize', 'subColor', 'subBg', 'subEdge', 'wrapped', 'layout', 'dataSaver', 'boost', 'subFont', 'recheck', 'lastScan', 'scanCount', 'gfx', 'adult18', 'adultPin', 'adultPinOwner', 'adultPinDirty', 'adultSitesOff', 'ytSubs', 'follows', 'catNames', 'recent', 'lang', 'style', 'theme', 'accent', 'fpsMeter', 'subAlpha', 'subWin', 'subWinA', 'recentSearches', 'epgLink', 'epgSources', 'playlistNames', 'removed', 'adultCollect', 'adultCollectOn', 'javAiHistory', 'sportSaved', 'pip', 'javQueue_jav-mism', 'javQueue_jav-mism-plus', 'javQueue_jav-gtj', 'javQueue_jav-neob', 'javAirResume_jav-mism', 'javAirResume_jav-mism-plus', 'javAirResume_jav-gtj', 'javAirResume_jav-neob', 'learnedDurations', 'exclusiveCreatorMeta', 'exclusiveLiked', 'exclusiveSaved', 'reelLiked', 'reelSaved', 'reelSavedMeta', 'shortLiked', 'shortSaved', 'shortMeta', 'shortFollowingMeta', 'javShortsAutoplay', 'wetreelAutoplay', 'actressSaved', 'continueWatching', 'downloads', 'links', 'communityDraft', 'showAiHistory', 'shellTab', 'authMode', 'profileName', 'profileEmail', 'profilePhoto', 'pinRecoveryQ', 'pinRecoveryA', 'playlistMeta', 'updateLink', 'problemReports', 'scannerOn', 'recheckHours', 'deadAction', 'subBgColor', 'gamingRecent', 'gamingSearches', 'ytHistory', 'ytLiked', 'communityCache', 'myShowsLocal', 'myShowsDeleted', 'myShowsOrder', 'wrappedSince', 'streamNames', 'browserAds', 'browserDark', 'browserDesktop', 'fav', 'tmdb'];
     // One failed key must not abandon the rest of the wipe, and
     // ~70 sequential channel round-trips kept the clear spinner
     // (and the window to toggle things back on) open for seconds.
@@ -335,25 +317,140 @@ class _SettingsState extends State<SettingsScreen> {
     'What is your childhood nickname?',
   ];
 
-  /// Answer is never stored plain: FNV-1a hash of the normalised
-  /// (trim + lowercase) answer, so checking is case-insensitive.
-  static String _answerHash(String answer) {
-    var h = 0x811c9dc5;
-    for (final unit in answer.trim().toLowerCase().codeUnits) {
-      h = ((h ^ unit) * 0x01000193) & 0xffffffff;
+  /// Pull the Firestore PIN for the signed-in email into local
+  /// prefs. Server copy wins (another phone may have changed
+  /// it); offline/error keeps local untouched. TRI-STATE
+  /// (must-fix): 'found' | 'none' (server definitively has no
+  /// PIN -- only then may a local PIN upload / a new PIN set) |
+  /// 'error' (offline/rules/timeout: set-new and upload are
+  /// both forbidden, local PIN only) | 'guest'.
+  String get _pinOwnerNow => authMode.value == 'google'
+      ? profileEmail.value.trim().toLowerCase()
+      : 'guest';
+
+  Future<String> _restorePinFromServer() async {
+    final Map r = await adultPinLoad();
+    final String state = '${r['state'] ?? 'error'}';
+    if (state != 'found') return state;
+    final String hash = '${r['pinHash'] ?? ''}';
+    // Local PIN newer than the server copy (its save failed):
+    // upload it instead of letting server-wins silently revert
+    // the PIN the user just set (deep recheck bug 3). Only for
+    // the same account; another account's local PIN never wins.
+    final String owner = (await getPref('adultPinOwner')) ?? '';
+    final bool dirty = (await getPref('adultPinDirty')) == '1';
+    if (dirty && owner == _pinOwnerNow && AdultGate.hasPin &&
+        AdultGate.pinHash != hash) {
+      final String q = (await getPref('pinRecoveryQ')) ?? '';
+      final String a = (await getPref('pinRecoveryA')) ?? '';
+      if (q.isNotEmpty && a.startsWith('v1:') &&
+          await adultPinSave(AdultGate.pinHash, q, a)) {
+        await setPref('adultPinDirty', '');
+        return 'found';
+      }
+      return 'error'; // keep local, retry next time, no revert
     }
-    return h.toRadixString(16);
+    if (!await AdultGate.restorePinHash(hash)) return 'error';
+    final String q = '${r['recoveryQ'] ?? ''}';
+    final String a = '${r['recoveryAHash'] ?? ''}';
+    if (q.isNotEmpty) await setPref('pinRecoveryQ', q);
+    if (a.isNotEmpty) await setPref('pinRecoveryA', a);
+    await setPref('adultPinOwner', _pinOwnerNow);
+    await setPref('adultPinDirty', '');
+    return 'found';
   }
 
-  Future<void> _setPinWithRecovery() async {
-    if (AdultGate.hasPin && !AdultGate.unlocked) {
-      if (!await askAdultPin(context, tr('Enter current PIN'))) return;
+  /// 18+ ON (Ruposh 2026-12-25): restore the email's PIN first;
+  /// PIN set -> ask it (Forgot PIN? on the pad); no PIN anywhere
+  /// -> popup to set PIN + recovery question, then ON. Guest
+  /// PIN is local only (data clear loses it, popup says so).
+  Future<void> _toggleAbove18(bool v) async {
+    // Busy guard: restore can take up to 10 s; a double tap in
+    // that window stacked PIN/set dialogs.
+    if (_above18Busy) return;
+    _above18Busy = true;
+    try {
+      if (!v) {
+        await AdultGate.setEnabled(false);
+        return;
+      }
+      final String pinState = await _restorePinFromServer();
       if (!mounted) return;
+      if (pinState == 'error' && authMode.value == 'google') {
+        // Signed in but the saved PIN could not be checked
+        // (offline / rules / timeout): never set-new (bypass +
+        // overwrite) and never upload the local PIN (it may be
+        // another account's). Local PIN only, else retry.
+        _say(tr(
+            'Could not check your saved PIN. Check internet and try again.'));
+        if (!AdultGate.hasPin) return;
+        // A local PIN known to belong to another account must
+        // not unlock this one (deep recheck bug 3).
+        final String owner = (await getPref('adultPinOwner')) ?? '';
+        if (owner.isNotEmpty && owner != _pinOwnerNow) return;
+        if (!mounted) return;
+      }
+      if (pinState == 'none' &&
+          AdultGate.hasPin &&
+          authMode.value == 'google') {
+        final String owner = (await getPref('adultPinOwner')) ?? '';
+        if (owner.isNotEmpty && owner != _pinOwnerNow) {
+          // This account has no server PIN and the local PIN is
+          // another account's: never upload it here. Clear it
+          // and fall through to set-new for this account.
+          await AdultGate.setPin('');
+          await setPref('pinRecoveryQ', '');
+          await setPref('pinRecoveryA', '');
+          await setPref('adultPinOwner', '');
+          await setPref('adultPinDirty', '');
+          if (!mounted) return;
+        } else {
+        // Server definitively has no PIN: local PIN from before
+        // sync existed uploads so the next data clear +
+        // same-email login restores it. Upload on 'error' is
+        // forbidden (see above).
+        final String q = (await getPref('pinRecoveryQ')) ?? '';
+        final String a = (await getPref('pinRecoveryA')) ?? '';
+        if (q.isNotEmpty && a.startsWith('v1:')) {
+          if (await adultPinSave(AdultGate.pinHash, q, a)) {
+            await setPref('adultPinOwner', _pinOwnerNow);
+            await setPref('adultPinDirty', '');
+          } else {
+            await setPref('adultPinOwner', _pinOwnerNow);
+            await setPref('adultPinDirty', '1');
+          }
+        }
+        if (!mounted) return;
+        }
+      }
+      if (AdultGate.hasPin) {
+        if (!AdultGate.unlocked &&
+            !await askAdultPin(context, tr('Enter PIN to enable 18+'))) {
+          return;
+        }
+        if (!mounted) return;
+        await AdultGate.setEnabled(true);
+        return;
+      }
+      // No PIN anywhere reachable: set-new only for guest or a
+      // definitive server 'none' (error returned above).
+      if (await _setPinWithRecovery() && mounted) {
+        await AdultGate.setEnabled(true);
+      }
+    } finally {
+      _above18Busy = false;
     }
+  }
+
+  /// Set-PIN popup (old app): PIN + repeat + recovery question
+  /// + answer. Only hashes are stored, local and Firestore.
+  Future<bool> _setPinWithRecovery() async {
     var question = _recoveryQuestions.first;
+    String error = '';
     final pin = TextEditingController();
     final repeat = TextEditingController();
     final answer = TextEditingController();
+    final bool guest = authMode.value != 'google';
     final ok = await showDialog<bool>(
       context: context,
       builder: (d) => StatefulBuilder(
@@ -361,6 +458,12 @@ class _SettingsState extends State<SettingsScreen> {
           title: Text(tr('Set PIN with recovery question')),
           content: SingleChildScrollView(
             child: Column(mainAxisSize: MainAxisSize.min, children: [
+              if (guest)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(tr(
+                      'Guest mode: this PIN is saved on this phone only. Sign in with Google to keep it after clearing app data.')),
+                ),
               TextField(
                 controller: pin,
                 obscureText: true,
@@ -391,6 +494,13 @@ class _SettingsState extends State<SettingsScreen> {
                 decoration: InputDecoration(
                     labelText: tr('Answer (case-insensitive)')),
               ),
+              if (error.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(error,
+                      style:
+                          TextStyle(color: Theme.of(d).colorScheme.error)),
+                ),
             ]),
           ),
           actions: [
@@ -398,230 +508,55 @@ class _SettingsState extends State<SettingsScreen> {
                 onPressed: () => Navigator.pop(d, false),
                 child: Text(tr('Cancel'))),
             FilledButton(
-                onPressed: () => Navigator.pop(d, true),
+                onPressed: () {
+                  final String a = pin.text.trim();
+                  if (a.length < 4 || !RegExp(r'^\d+$').hasMatch(a)) {
+                    setD(() => error = tr('PIN must be at least 4 digits'));
+                  } else if (a != repeat.text.trim()) {
+                    setD(() => error = tr('Repeat PIN does not match'));
+                  } else if (answer.text.trim().isEmpty) {
+                    setD(() => error = tr('Enter a recovery answer'));
+                  } else {
+                    Navigator.pop(d, true);
+                  }
+                },
                 child: Text(tr('Save'))),
           ],
         ),
       ),
     );
     final pinText = pin.text.trim();
-    final repeatText = repeat.text.trim();
     final answerText = answer.text.trim();
     for (final ctl in [pin, repeat, answer]) {
       Future<void>.delayed(const Duration(milliseconds: 400), ctl.dispose);
     }
-    if (ok != true || !mounted) return;
-    if (pinText.length < 4) return _say(tr('PIN must be at least 4 digits'));
-    if (pinText != repeatText) return _say(tr('Repeat PIN does not match'));
-    if (answerText.isEmpty) return _say(tr('Enter a recovery answer'));
+    if (ok != true || !mounted) return false;
     await AdultGate.setPin(pinText);
+    final String aHash = AdultGate.hashSecret(answerText);
     await setPref('pinRecoveryQ', question);
-    await setPref('pinRecoveryA', _answerHash(answerText));
+    await setPref('pinRecoveryA', aHash);
+    await setPref('adultPinOwner', _pinOwnerNow);
+    if (!guest) {
+      final bool saved =
+          await adultPinSave(AdultGate.pinHash, question, aHash);
+      // Dirty = local newer than server; restore uploads it
+      // instead of reverting to the old server PIN (bug 3).
+      await setPref('adultPinDirty', saved ? '' : '1');
+      if (mounted && !saved) {
+        _say(tr(
+            'PIN saved on this phone, but server save failed — check internet and turn 18+ off and on again.'));
+      }
+    } else {
+      await setPref('adultPinDirty', '');
+    }
     if (mounted) {
       setState(() {});
       _say(tr('PIN and recovery question saved'));
     }
-  }
-
-  Future<void> _forgotPin() async {
-    if (!AdultGate.hasPin) return _say(tr('No PIN is set'));
-    final question = await getPref('pinRecoveryQ');
-    final want = await getPref('pinRecoveryA');
-    if (!mounted) return;
-    if (question == null || question.isEmpty || want == null || want.isEmpty) {
-      return showDialog<void>(
-        context: context,
-        builder: (d) => AlertDialog(
-          title: Text(tr('No recovery question is set')),
-          content: Text(tr('No recovery question was set for this PIN, so the PIN cannot be changed by answering. If you do not remember the PIN, the only way is Storage > Clear all local data (all local data will be deleted).')),
-          actions: [
-            FilledButton(
-                onPressed: () => Navigator.pop(d),
-                child: Text(tr('Got it'))),
-          ],
-        ),
-      );
-    }
-    final answer = TextEditingController();
-    final given = await showDialog<String>(
-      context: context,
-      builder: (d) => AlertDialog(
-        title: Text(tr('Forgot PIN?')),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          Text(tr(question)),
-          TextField(
-            controller: answer,
-            autofocus: true,
-            decoration: InputDecoration(
-                labelText: tr('Answer (case-insensitive)')),
-            onSubmitted: (v) => Navigator.pop(d, v),
-          ),
-        ]),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(d),
-              child: Text(tr('Cancel'))),
-          FilledButton(
-              onPressed: () => Navigator.pop(d, answer.text),
-              child: Text(tr('Check'))),
-        ],
-      ),
-    );
-    Future<void>.delayed(const Duration(milliseconds: 400), answer.dispose);
-    if (given == null || !mounted) return;
-    if (_answerHash(given) != want) return _say(tr('Answer does not match'));
-    // Correct answer: let them set a new PIN (with repeat).
-    final pin = TextEditingController();
-    final repeat = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (d) => AlertDialog(
-        title: Text(tr('Set a new PIN')),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          TextField(
-            controller: pin,
-            obscureText: true,
-            keyboardType: TextInputType.number,
-            maxLength: 8,
-            decoration: InputDecoration(labelText: tr('New PIN')),
-          ),
-          TextField(
-            controller: repeat,
-            obscureText: true,
-            keyboardType: TextInputType.number,
-            maxLength: 8,
-            decoration: InputDecoration(labelText: tr('Repeat PIN')),
-          ),
-        ]),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(d, false),
-              child: Text(tr('Cancel'))),
-          FilledButton(
-              onPressed: () => Navigator.pop(d, true),
-              child: Text(tr('Save'))),
-        ],
-      ),
-    );
-    final pinText = pin.text.trim();
-    final repeatText = repeat.text.trim();
-    for (final ctl in [pin, repeat]) {
-      Future<void>.delayed(const Duration(milliseconds: 400), ctl.dispose);
-    }
-    if (ok != true || !mounted) return;
-    if (pinText.length < 4) return _say(tr('PIN must be at least 4 digits'));
-    if (pinText != repeatText) return _say(tr('Repeat PIN does not match'));
-    await AdultGate.setPin(pinText);
-    if (mounted) {
-      setState(() {});
-      _say(tr('New PIN saved'));
-    }
+    return true;
   }
 
   // ------------------------------------------------------------ admin
-  String _fmtBytes(int bytes) => bytes >= 1 << 30
-      ? '${(bytes / (1 << 30)).toStringAsFixed(2)} GB'
-      : bytes >= 1 << 20
-          ? '${(bytes / (1 << 20)).toStringAsFixed(1)} MB'
-          : bytes >= 1024
-              ? '${(bytes / 1024).toStringAsFixed(1)} KB'
-              : '$bytes B';
-
-  Future<int> _countPrefList(String key) async {
-    try {
-      final raw = await getPref(key);
-      if (raw == null || raw.isEmpty) return 0;
-      final decoded = jsonDecode(raw);
-      return decoded is List ? decoded.length : 0;
-    } catch (_) {
-      return 0;
-    }
-  }
-
-  Future<void> _statistics() async {
-    if (!adminVerified.value) return;
-    final shows = await _countPrefList('myShowsLocal');
-    final collect = await _countPrefList('adultCollect');
-    final reports = await _countPrefList('problemReports');
-    final storage = await _readStorage();
-    final stats = await appStatsLoad();
-    if (!mounted) return;
-    final lines = [
-      '${tr('Channels (merged library)')}: ${library.value?.channels.length ?? tr('loading')}',
-      '${tr('Favorites')}: ${favorites.value.length}',
-      '${tr('Recently watched')}: ${recent.value.length}',
-      '${tr('My Shows (local)')}: $shows',
-      '${tr('Collect entries')}: $collect',
-      '${tr('Problem reports (local)')}: $reports',
-      '${tr('App data')}: ${storage == null ? tr('unknown') : _fmtBytes(storage)}',
-      'sharedSites: ${sharedSites.value.length}',
-      'hides: ${hides.value.length}',
-      'appStats installs: ${stats.length}'
-          '${stats.isEmpty ? ' (Firebase not configured or no records)' : ''}',
-      '${tr('Account')}: ${authMode.value == 'google' ? (profileEmail.value.isEmpty ? profileName.value : profileEmail.value) : authMode.value == 'guest' ? tr('Guest') : tr('Not signed in')}',
-    ];
-    await showDialog<void>(
-      context: context,
-      builder: (d) => AlertDialog(
-        title: Text(tr('App statistics (admins only)')),
-        content: Text(lines.join('\n')),
-        actions: [
-          TextButton(
-            onPressed: () async {
-              await Clipboard.setData(
-                  ClipboardData(text: lines.join('\n')));
-              if (d.mounted) Navigator.pop(d);
-            },
-            child: Text(tr('Copy')),
-          ),
-          FilledButton(
-              onPressed: () => Navigator.pop(d),
-              child: Text(tr('Close'))),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _setCollect(bool on) async {
-    if (!adminVerified.value) return;
-    _collectOn.value = on;
-    await setPref('adultCollectOn', on ? '1' : '0');
-    if (mounted) {
-      _say(on ? tr('Collect mode started') : tr('Collect mode paused'));
-    }
-  }
-
-  Future<void> _collectVerify() async {
-    if (!adminVerified.value) return;
-    if (!AdultGate.open) {
-      return _say(tr('Collect verify needs 18+ ON and PIN unlock (from the Adult section)'));
-    }
-    await pushOnce(context,
-        MaterialPageRoute<void>(
-            builder: (_) => const AdultCollectScreen()));
-    _collectOn.value = (await getPref('adultCollectOn')) == '1';
-  }
-
-  Future<void> _collectExport() async {
-    if (!adminVerified.value) return;
-    final entries = <Map<String, String>>[];
-    try {
-      final raw = await getPref('adultCollect');
-      if (raw != null && raw.isNotEmpty) {
-        for (final e in jsonDecode(raw) as List) {
-          if (e is Map) {
-            entries.add(
-                {for (final kv in e.entries) '${kv.key}': '${kv.value}'});
-          }
-        }
-      }
-    } catch (_) {}
-    if (!mounted) return;
-    if (entries.isEmpty) return _say(tr('No collect entries'));
-    await Clipboard.setData(ClipboardData(text: collectExport(entries)));
-    if (mounted) _say(tr('{n} collect entries copied').replaceAll('{n}', '${entries.length}'));
-  }
-
   Future<void> _publishUpdateLink() async {
     if (!adminVerified.value) return;
     final ctl = TextEditingController(
@@ -798,16 +733,7 @@ class _SettingsState extends State<SettingsScreen> {
         builder: (_, on, __) => Glass(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
           child: InkWell(
-            onTap: () async {
-              final v = !on;
-              if (v && AdultGate.hasPin && !AdultGate.unlocked) {
-                if (!await askAdultPin(
-                    context, tr('Enter PIN to enable 18+'))) {
-                  return;
-                }
-              }
-              await AdultGate.setEnabled(v);
-            },
+            onTap: () => _toggleAbove18(!on),
             child: ConstrainedBox(
               constraints: const BoxConstraints(minHeight: 48),
               child: Row(children: [
@@ -832,94 +758,11 @@ class _SettingsState extends State<SettingsScreen> {
                       ]),
                 ),
                 const SizedBox(width: 10),
-                _smallSwitch(on, (v) async {
-                  if (v && AdultGate.hasPin && !AdultGate.unlocked) {
-                    if (!await askAdultPin(
-                        context, tr('Enter PIN to enable 18+'))) {
-                      return;
-                    }
-                  }
-                  await AdultGate.setEnabled(v);
-                }),
+                _smallSwitch(on, _toggleAbove18),
               ]),
             ),
           ),
         ),
-      );
-
-  Future<void> _editAdultPin() async {
-    // Changing/removing the PIN while locked must ask for it first.
-    if (AdultGate.hasPin && !AdultGate.unlocked) {
-      if (!await askAdultPin(context, tr('Enter current PIN'))) return;
-      if (!mounted) return;
-    }
-    final ctl = TextEditingController();
-    final pin = await showDialog<String>(
-      context: context,
-      builder: (d) => AlertDialog(
-        title: Text(tr('Adult PIN')),
-        content: TextField(
-          controller: ctl,
-          obscureText: true,
-          keyboardType: TextInputType.number,
-          maxLength: 8,
-          decoration:
-              InputDecoration(labelText: tr('New PIN (empty = remove)')),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(d), child: Text(tr('Cancel'))),
-          FilledButton(
-              onPressed: () => Navigator.pop(d, ctl.text.trim()),
-              child: Text(tr('Save'))),
-        ],
-      ),
-    );
-    Future<void>.delayed(const Duration(milliseconds: 400), ctl.dispose);
-    if (pin == null) return;
-    await AdultGate.setPin(pin);
-    if (mounted) setState(() {});
-  }
-
-  /// Adult PIN row only. Ruposh 2026-12-23: the adult website
-  /// ON/OFF toggle list must not show in Settings; every site
-  /// stays ON internally (AdultGate.siteOn is always true).
-  Widget _adultPinSection() => Glass(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          InkWell(
-            onTap: _editAdultPin,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 50),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Row(children: [
-                  const Icon(Icons.pin, size: 22),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                              AdultGate.hasPin
-                                  ? tr('Change / remove Adult PIN')
-                                  : tr('Set Adult PIN'),
-                              style: const TextStyle(fontSize: 15.5)),
-                          Text(tr('Asked before Adult opens'),
-                              style: TextStyle(
-                                  fontSize: 12,
-                                  color: Theme.of(context)
-                                      .colorScheme
-                                      .onSurfaceVariant)),
-                        ]),
-                  ),
-                  const Icon(Icons.chevron_right, size: 20),
-                ]),
-              ),
-            ),
-          ),
-        ]),
       );
 
   Widget _row(String label, Widget control) => Row(children: [
@@ -960,15 +803,22 @@ class _SettingsState extends State<SettingsScreen> {
                       const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
                   child: Row(children: [
                     // Google avatar when signed in with one; plain
-                    // icon for guest / no photo / load failure.
+                    // icon for guest / no photo / load failure. No
+                    // child icon over the photo (it overlapped the
+                    // picture); a load error flips back to the icon.
                     if (google &&
-                        profilePhoto.value.startsWith('https://'))
+                        profilePhoto.value.startsWith('https://') &&
+                        profilePhoto.value != _photoFailedUrl)
                       CircleAvatar(
                         radius: 13,
                         backgroundImage: DiskImage(profilePhoto.value),
-                        onBackgroundImageError: (_, __) {},
-                        child: const Icon(
-                            Icons.account_circle_outlined, size: 26),
+                        onBackgroundImageError: (_, __) {
+                          if (mounted &&
+                              _photoFailedUrl != profilePhoto.value) {
+                            setState(() =>
+                                _photoFailedUrl = profilePhoto.value);
+                          }
+                        },
                       )
                     else
                       Icon(
@@ -1014,20 +864,31 @@ class _SettingsState extends State<SettingsScreen> {
             _head(tr('Recently added')),
             const PlaylistSettings(),
           ]),
-      () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _head(tr('My websites')),
-            Glass(
-              onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                      builder: (_) => const MyWebsitesScreen())),
-              child: Row(children: [
-                const Icon(Icons.language),
-                const SizedBox(width: 12),
-                Expanded(child: Text(tr('My websites'))),
-                const Icon(Icons.chevron_right),
-              ]),
-            ),
-          ]),
+      // My websites is admin-only (Ruposh 2026-12-25): normal
+      // users never see the section and cannot add websites;
+      // admin-added sites reach them through sharedSites/search.
+      () => ValueListenableBuilder<bool>(
+            valueListenable: adminVerified,
+            builder: (_, adm, __) => !adm
+                ? const SizedBox.shrink()
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                        _head(tr('My websites')),
+                        Glass(
+                          onTap: () => Navigator.of(context).push(
+                              MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      const MyWebsitesScreen())),
+                          child: Row(children: [
+                            const Icon(Icons.language),
+                            const SizedBox(width: 12),
+                            Expanded(child: Text(tr('My websites'))),
+                            const Icon(Icons.chevron_right),
+                          ]),
+                        ),
+                      ]),
+          ),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _head(tr('Player')),
             const PlayerSettings(),
@@ -1163,6 +1024,7 @@ class _SettingsState extends State<SettingsScreen> {
                 }),
               ]),
             ),
+            const SizedBox(height: 8),
             Glass(onTap: _clear, child: Text(tr('Clear all local data'))),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -1174,40 +1036,6 @@ class _SettingsState extends State<SettingsScreen> {
               child: Text(
                   tr('Ticking this adds the Adult category to Categories. A 4-digit PIN is needed.'),
                   style: const TextStyle(fontSize: 12)),
-            ),
-            // Only when the gate is truly open: with 18+ ON but PIN
-            // locked, this section let anyone change/remove the PIN
-            // (and flip adult sites) without entering it.
-            ListenableBuilder(
-              listenable:
-                  Listenable.merge([AdultGate.enabled, AdultGate.unlockTick]),
-              builder: (_, __) => AdultGate.open
-                  ? Column(children: [
-                      Glass(
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        child: Column(children: [
-                          ListTile(
-                            contentPadding:
-                                const EdgeInsets.symmetric(horizontal: 16),
-                            leading: const Icon(Icons.pin_outlined),
-                            title: Text(tr('Set PIN with recovery question')),
-                            trailing: const Icon(Icons.chevron_right),
-                            onTap: _setPinWithRecovery,
-                          ),
-                          ListTile(
-                            contentPadding:
-                                const EdgeInsets.symmetric(horizontal: 16),
-                            leading: const Icon(Icons.lock_reset),
-                            title: Text(tr('Forgot PIN?')),
-                            trailing: const Icon(Icons.chevron_right),
-                            onTap: _forgotPin,
-                          ),
-                        ]),
-                      ),
-                      const SizedBox(height: 10),
-                      _adultPinSection(),
-                    ])
-                  : const SizedBox(),
             ),
           ]),
       () => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -1247,33 +1075,6 @@ class _SettingsState extends State<SettingsScreen> {
                                 trailing: const Icon(Icons.chevron_right),
                                 onTap: _publishUpdateLink,
                               ),
-                              ListTile(
-                                contentPadding: EdgeInsets.zero,
-                                leading: const Icon(Icons.bar_chart),
-                                title: Text(tr('App statistics (admins only)')),
-                                trailing: const Icon(Icons.chevron_right),
-                                onTap: _statistics,
-                              ),
-                              ValueListenableBuilder<bool>(
-                                valueListenable: _collectOn,
-                                builder: (_, on, __) => _toggle(
-                                    tr('Collect mode (admins only)'), on,
-                                    _setCollect),
-                              ),
-                              ListTile(
-                                contentPadding: EdgeInsets.zero,
-                                leading: const Icon(Icons.verified_user),
-                                title: Text(tr('Collect verify (admins only)')),
-                                trailing: const Icon(Icons.chevron_right),
-                                onTap: _collectVerify,
-                              ),
-                              ListTile(
-                                contentPadding: EdgeInsets.zero,
-                                leading: const Icon(Icons.ios_share),
-                                title: Text(tr('Collect export (admins only)')),
-                                trailing: const Icon(Icons.chevron_right),
-                                onTap: _collectExport,
-                              ),
                             ]),
                       ),
                     ),
@@ -1300,16 +1101,16 @@ class _SettingsState extends State<SettingsScreen> {
 }
 
 // ------------------------------------------------------- My websites
-// Old app sites-dialog: the user's own websites (local list, type
-// tag + on/off, paste-many) plus the shared built-in list
-// (Firestore sharedSites, guest read; encoded starx.onair token
-// rows excluded and duplicates collapsed by builtInSharedSites —
-// the raw sharedSites list stays intact for search/fetch).
-// Admins only can add a site
-// for everyone / remove a built-in one (native re-checks the
-// verified admin; normal users never see those controls).
-// Adult-tagged sites (x/j/w) stay hidden unless the 18+ gate is
-// truly open, everywhere this screen shows them.
+// Admin-only (Ruposh 2026-12-25): only verified admins see this
+// screen/section or add websites; what admin adds goes to the
+// shared built-in list (Firestore sharedSites, guest read) so
+// normal users get admin-added sites in search/fetch without
+// any add UI. Encoded starx.onair token rows excluded and
+// duplicates collapsed by builtInSharedSites — the raw
+// sharedSites list stays intact for search/fetch. Native
+// re-checks the verified admin on every write.
+// Adult-tagged sites (x/j) stay hidden unless the 18+ gate is
+// truly open; 'w' is plain Web series, not adult (bug 4).
 class MyWebsitesScreen extends StatefulWidget {
   const MyWebsitesScreen({super.key});
   @override
@@ -1332,7 +1133,7 @@ class _MyWebsitesState extends State<MyWebsitesScreen> {
   };
 
   static bool _adultTag(String tag) =>
-      tag.contains('x') || tag.contains('j') || tag.contains('w');
+      tag.contains('x') || tag.contains('j');
 
   @override
   void initState() {
@@ -1372,19 +1173,19 @@ class _MyWebsitesState extends State<MyWebsitesScreen> {
   String _host(String url) => Uri.tryParse(url)?.host ?? url;
 
   Future<void> _add() async {
+    // Admin-only: normal users have no add path at all, and an
+    // admin add goes straight to the shared list for everyone
+    // (not a local-only list) — Ruposh 2026-12-25.
+    if (!adminVerified.value) return;
     final bool adultOk = AdultGate.open;
     final String tag = (_adultTag(_tag) && !adultOk) ? 'm' : _tag;
-    // Normalized keys: pasting the www./https/trailing-slash twin
-    // of a site already in Mine or Built-in must not add a second
-    // row for the same website.
     final Set<String> have = <String>{
       for (final Map e in _mine) normalizedSiteKey('${e['url']}'),
       for (final Map e in builtInSharedSites(sharedSites.value))
         normalizedSiteKey('${e['url']}'),
     };
-    int added = 0;
-    for (final String raw
-        in _paste.text.split(RegExp(r'[\s,;]+'))) {
+    final List<Map> entries = <Map>[];
+    for (final String raw in _paste.text.split(RegExp(r'[\s,;]+'))) {
       String url = raw.trim();
       if (url.isEmpty) continue;
       if (!url.startsWith('http://') && !url.startsWith('https://')) {
@@ -1392,24 +1193,25 @@ class _MyWebsitesState extends State<MyWebsitesScreen> {
       }
       final Uri? u = Uri.tryParse(url);
       if (u == null || !u.host.contains('.')) continue;
-      // Encoded token rows are not user websites.
       if (isEncodedSharedSiteUrl(url)) continue;
       if (!have.add(normalizedSiteKey(url))) continue;
-      _mine.add(<String, dynamic>{
+      entries.add(<String, dynamic>{
         'name': u.host,
         'url': url,
         'tag': tag,
-        'on': true,
+        'ad': _adultTag(tag),
       });
-      added++;
     }
-    if (added == 0) {
+    if (entries.isEmpty) {
       _say(tr('This website is already added'));
       return;
     }
-    _paste.clear();
-    setState(() {});
-    await _save();
+    final bool ok = await sharedSitesAdd(entries);
+    if (!mounted) return;
+    if (ok) _paste.clear();
+    _say(tr(ok
+        ? 'Website added for everyone'
+        : 'Could not save for everyone'));
   }
 
   Future<void> _addForEveryone(Map e) async {
@@ -1509,6 +1311,21 @@ class _MyWebsitesState extends State<MyWebsitesScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Defense in depth: even a stale navigation into this screen
+    // shows nothing to a non-admin (section entry is gated too).
+    return ValueListenableBuilder<bool>(
+      valueListenable: adminVerified,
+      builder: (BuildContext c, bool admin, Widget? _) => !admin
+          ? Scaffold(
+              appBar: AppBar(title: Text(tr('My websites'))),
+              body: Center(
+                  child: Text(tr('Admins only'))),
+            )
+          : _adminBuild(context),
+    );
+  }
+
+  Widget _adminBuild(BuildContext context) {
     final bool adultOk = AdultGate.open;
     final List<Map> mine = <Map>[
       for (final Map e in _mine)

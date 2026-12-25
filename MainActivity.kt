@@ -13,6 +13,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.view.TextureView
 import android.view.View
+import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -224,6 +225,9 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "appStatsLoad" -> c.appStatsLoad(result)
+                    "adultPinLoad" -> c.adultPinLoad(result)
+                    "adultPinSave" -> c.adultPinSave(
+                        call.argument<String>("value") ?: "{}", result)
                     "chatAdmin" -> result.success(c.adminVerified())
                     "update" -> c.latest(result)
                     "shows" -> c.shows(result)
@@ -324,6 +328,35 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                         result.success(opened)
+                    }
+                    // Mini player page open = screen stays on,
+                    // automatic, no toggle (Ruposh 2026-12-25).
+                    // Dart refcounts stacked mini pages and
+                    // sends on=false when the last one closes
+                    // or is covered, so other pages sleep
+                    // normally again.
+                    "keepScreenOn" -> {
+                        if (call.argument<Boolean>("on") == true)
+                            window.addFlags(
+                                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        else
+                            window.clearFlags(
+                                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        result.success(null)
+                    }
+                    // Photo viewer auto-rotate: FULL_SENSOR
+                    // turns with the phone even under the
+                    // system rotation lock; close restores
+                    // the app's portrait lock.
+                    "photoAutoRotate" -> {
+                        requestedOrientation =
+                            if (call.argument<Boolean>("on") == true)
+                                android.content.pm.ActivityInfo
+                                    .SCREEN_ORIENTATION_FULL_SENSOR
+                            else
+                                android.content.pm.ActivityInfo
+                                    .SCREEN_ORIENTATION_PORTRAIT
+                        result.success(null)
                     }
                     "filesDir" -> result.success(filesDir.absolutePath)
                     "netType" -> result.success(netType())
@@ -485,6 +518,8 @@ class MainActivity : FlutterActivity() {
                         result.success(launched)
                     }
                     "httpText" -> httpText(call, result)
+                    "httpBytes" -> httpBytes(call, result)
+                    "savePhotoBytes" -> savePhotoBytes(call, result)
                     "hiddenPage" -> hiddenPage(call, result)
                     else -> result.notImplemented()
                 }
@@ -733,6 +768,192 @@ class MainActivity : FlutterActivity() {
                         "body" to body,
                         "url" to current.toString(),
                         "contentType" to (conn.contentType ?: ""))
+                    conn.disconnect()
+                    break
+                }
+            } catch (e: Exception) {
+                out = null
+            }
+            runOnUiThread { reply(out) }
+        }.start()
+    }
+
+    /**
+     * Native image bytes, Mitaku only. mitaku.net 403s the Dart
+     * image client and the Worker /img proxy, so Jerk Frames
+     * Mitaku covers/photos sat on letter placeholders even though
+     * the kiutaku listing loaded. Same WebView UA + CookieManager
+     * jar as httpText (Verify clearance reaches it), binary-safe,
+     * host-allowlisted to mitaku.net, 8 MB cap. Reply: ByteArray
+     * or null on any failure (Dart falls back to the image chain).
+     */
+    /** Save photo bytes to Pictures/Onair (Mitaku download). */
+    private fun savePhotoBytes(call: io.flutter.plugin.common.MethodCall,
+                               result: MethodChannel.Result) {
+        val bytes = call.argument<ByteArray>("bytes")
+        val ext = (call.argument<String>("ext") ?: "jpg")
+            .lowercase().filter { it.isLetterOrDigit() }.take(5)
+            .ifBlank { "jpg" }
+        val name = (call.argument<String>("name") ?: "photo")
+            .replace(Regex("[^A-Za-z0-9 _-]"), "").trim().take(80)
+            .ifBlank { "photo" }
+        if (bytes == null || bytes.isEmpty() ||
+            bytes.size > 25 * 1024 * 1024) {
+            result.success(false); return
+        }
+        Thread {
+            var ok = false
+            try {
+                val mime = when (ext) {
+                    "png" -> "image/png"
+                    "webp" -> "image/webp"
+                    else -> "image/jpeg"
+                }
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,
+                        "$name.$ext")
+                    put(android.provider.MediaStore.Images.Media.MIME_TYPE, mime)
+                    if (android.os.Build.VERSION.SDK_INT >= 29) {
+                        put(android.provider.MediaStore.Images.Media
+                            .RELATIVE_PATH, "Pictures/Onair")
+                        put(android.provider.MediaStore.Images.Media
+                            .IS_PENDING, 1)
+                    }
+                }
+                val uri = contentResolver.insert(
+                    android.provider.MediaStore.Images.Media
+                        .EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    contentResolver.openOutputStream(uri)?.use {
+                        it.write(bytes)
+                    }
+                    if (android.os.Build.VERSION.SDK_INT >= 29) {
+                        values.clear()
+                        values.put(android.provider.MediaStore.Images
+                            .Media.IS_PENDING, 0)
+                        contentResolver.update(uri, values, null, null)
+                    }
+                    ok = true
+                }
+            } catch (e: Exception) { ok = false }
+            runOnUiThread {
+                try { result.success(ok) } catch (e: Exception) { }
+            }
+        }.start()
+    }
+
+    private fun httpBytes(call: io.flutter.plugin.common.MethodCall,
+                          result: MethodChannel.Result) {
+        val startUrl = (call.argument<String>("url") ?: "").trim().take(8192)
+        val referer0 = (call.argument<String>("referer") ?: "").take(4096)
+        val timeoutMs = ((call.argument<Number>("timeoutSec")?.toInt() ?: 15)
+            .coerceIn(3, 30)) * 1000
+        fun reply(value: Any?) {
+            try { result.success(value) } catch (e: Exception) { }
+        }
+        val startHost = try {
+            java.net.URL(startUrl).host.lowercase()
+        } catch (e: Exception) { "" }
+        if (!startUrl.startsWith("https://", true) ||
+            (startHost != "mitaku.net" &&
+                !startHost.endsWith(".mitaku.net"))) {
+            result.success(null); return
+        }
+        Thread {
+            var out: ByteArray? = null
+            try {
+                val ua = try {
+                    android.webkit.WebSettings.getDefaultUserAgent(this)
+                } catch (e: Exception) { "" }.ifBlank {
+                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+                }
+                val cm = try { android.webkit.CookieManager.getInstance() }
+                    catch (e: Exception) { null }
+                var current = java.net.URL(startUrl)
+                var referer = referer0
+                var hops = 0
+                val deadlineMs = System.currentTimeMillis() + timeoutMs + 5000L
+                while (true) {
+                    if (System.currentTimeMillis() > deadlineMs) break
+                    val host = current.host.lowercase()
+                    if (host != "mitaku.net" &&
+                        !host.endsWith(".mitaku.net")) break
+                    val conn = current.openConnection()
+                        as java.net.HttpURLConnection
+                    conn.connectTimeout = timeoutMs
+                    conn.readTimeout = timeoutMs
+                    conn.instanceFollowRedirects = false
+                    conn.requestMethod = "GET"
+                    conn.setRequestProperty("User-Agent", ua)
+                    conn.setRequestProperty("Accept",
+                        "image/webp,image/png,image/jpeg,image/*,*/*;q=0.8")
+                    conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                    if (referer.startsWith("https://", true)) {
+                        conn.setRequestProperty("Referer", referer)
+                    }
+                    try {
+                        // Cookies only over https (bug 7).
+                        if (current.protocol == "https")
+                            cm?.getCookie(current.toString())
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { conn.setRequestProperty("Cookie", it) }
+                    } catch (e: Exception) { }
+                    val status = conn.responseCode
+                    try {
+                        conn.headerFields.entries
+                            .filter { it.key?.equals("Set-Cookie", true) == true }
+                            .forEach { entry ->
+                                entry.value.forEach { sc ->
+                                    cm?.setCookie(current.toString(), sc)
+                                }
+                            }
+                        cm?.flush()
+                    } catch (e: Exception) { }
+                    val location = conn.getHeaderField("Location")
+                    if (status in 301..308 && status != 304 &&
+                        !location.isNullOrBlank() && hops < 4) {
+                        val next = java.net.URL(current, location)
+                        try { conn.inputStream?.close() } catch (e: Exception) { }
+                        conn.disconnect()
+                        if (next.protocol != "https") break
+                        referer = current.toString()
+                        current = next
+                        hops++
+                        continue
+                    }
+                    if (status in 200..299) {
+                        val raw = conn.inputStream
+                        if (raw != null) {
+                            val buf = java.io.ByteArrayOutputStream()
+                            val chunk = ByteArray(64 * 1024)
+                            raw.use { s ->
+                                while (buf.size() < 8 * 1024 * 1024) {
+                                    if (System.currentTimeMillis() >
+                                        deadlineMs) break
+                                    val n = s.read(chunk)
+                                    if (n < 0) break
+                                    buf.write(chunk, 0, minOf(n,
+                                        8 * 1024 * 1024 - buf.size()))
+                                }
+                            }
+                            val bytes = buf.toByteArray()
+                            // Real image magic only: a Cloudflare
+                            // HTML page must not seat as a photo.
+                            if (bytes.size > 100 &&
+                                ((bytes[0] == 0xFF.toByte() &&
+                                    bytes[1] == 0xD8.toByte()) ||
+                                 (bytes[0] == 0x89.toByte() &&
+                                    bytes[1] == 0x50.toByte()) ||
+                                 (bytes[0] == 0x47.toByte() &&
+                                    bytes[1] == 0x49.toByte()) ||
+                                 (bytes.size > 12 &&
+                                    bytes[0] == 0x52.toByte() &&
+                                    bytes[8] == 0x57.toByte()))) {
+                                out = bytes
+                            }
+                        }
+                    }
                     conn.disconnect()
                     break
                 }
@@ -1387,7 +1608,10 @@ class InlineVideoView(
                     val lang = call.argument<String>("lang") ?: "en"
                     kotlin.concurrent.thread {
                         val titles = try {
-                            val list = SubSearch.find(query, lang)
+                            val jav = SubSearch.javCode(query)
+                            val list = if (jav != null)
+                                SubSearch.findJav(jav, lang)
+                            else SubSearch.find(query, lang)
                             screen.runOnUiThread {
                                 subPicker = { i ->
                                     list.getOrNull(i)?.let { pick ->

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data' show Uint8List;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +9,52 @@ import 'net_image.dart';
 
 /// Dart side of the Kotlin bridge (MainActivity.kt).
 const _ch = MethodChannel('onair');
+
+/// Screen stays on while a player page (mini watch page) is
+/// open — automatic, no Settings toggle (Ruposh 2026-12-25).
+/// Refcounted: stacked mini pages must not clear the flag for
+/// the page underneath when the top one closes. The native
+/// fullscreen player sets the same flag on its own window.
+int _keepScreenOnCount = 0;
+Future<void> keepScreenOn(bool on) async {
+  if (on) {
+    _keepScreenOnCount++;
+    if (_keepScreenOnCount > 1) return;
+  } else {
+    if (_keepScreenOnCount == 0) return;
+    _keepScreenOnCount--;
+    if (_keepScreenOnCount > 0) return;
+  }
+  try {
+    await _ch.invokeMethod<void>('keepScreenOn', {'on': on});
+  } catch (_) {
+    // No native side (tests / old build): screen timeout is
+    // the phone's default, never a crash.
+  }
+}
+
+/// Photo viewer auto-rotate (Ruposh 2026-12-25): native
+/// FULL_SENSOR, so the photo turns with the phone even when
+/// the system rotation lock is on — SystemChrome alone maps
+/// to plain SENSOR and the lock kept the viewer portrait.
+/// Refcounted like keepScreenOn for stacked viewers; the
+/// last close restores the app's portrait lock.
+int _photoRotateCount = 0;
+Future<void> photoAutoRotate(bool on) async {
+  if (on) {
+    _photoRotateCount++;
+    if (_photoRotateCount > 1) return;
+  } else {
+    if (_photoRotateCount == 0) return;
+    _photoRotateCount--;
+    if (_photoRotateCount > 0) return;
+  }
+  try {
+    await _ch.invokeMethod<void>('photoAutoRotate', {'on': on});
+  } catch (_) {
+    // Old build: SystemChrome orientations still apply.
+  }
+}
 
 /// Opaque slide route (Part 16 problem 85, transition ghosting).
 /// The theme sets no pageTransitionsTheme, so every default
@@ -701,6 +748,29 @@ Future<Map<dynamic, dynamic>?> nativeHttpText(String url,
     }).timeout(Duration(seconds: timeoutSec + 3));
     if (r == null || r['status'] is! num) return null;
     return r;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Native image bytes (MainActivity httpBytes): WebView UA +
+/// CookieManager cookies, like nativeHttpText but binary-safe.
+/// Mitaku only: mitaku.net answers 403 to the Dart image client
+/// and to the Worker /img proxy (live 2026-12-25), so its covers
+/// sat on letter placeholders while the listing itself loaded
+/// fine from kiutaku.com. The native fetch is the same path the
+/// Verify browser's clearance reaches. Null on any failure —
+/// callers fall back to the normal image chain.
+Future<Uint8List?> nativeHttpBytes(String url,
+    {String referer = '', int timeoutSec = 15}) async {
+  if (url.length > 8192 || !_isWebUrl(url)) return null;
+  try {
+    final Uint8List? r = await _ch.invokeMethod<Uint8List>('httpBytes', {
+      'url': url,
+      'referer': _cleanReferer(referer),
+      'timeoutSec': timeoutSec,
+    }).timeout(Duration(seconds: timeoutSec + 3));
+    return (r == null || r.isEmpty) ? null : r;
   } catch (_) {
     return null;
   }
@@ -1948,6 +2018,59 @@ class _InlineReelVideoState extends State<InlineReelVideo>
   }
 }
 
+/// Adult PIN sync (Ruposh 2026-12-25): the PIN hash + recovery
+/// question/answer hash live in Firestore adultPins/{uid}, written
+/// and read only by the signed-in owner (native Chat.kt re-checks
+/// the live Firebase user; the plain PIN/answer never leave the
+/// phone). Guest / signed-out: null/false, local PIN only, so a
+/// data clear loses a guest PIN — Settings says so in the popup.
+/// Load is TRI-STATE (Ruposh 2026-12-25 must-fix): the map
+/// always carries 'state' = found|none|error|guest. Only a
+/// definitive server answer that no doc exists is 'none' -- the
+/// only state where a local PIN may be uploaded or a new PIN
+/// set. Offline / rules-not-pasted / timeout / native-not-ready
+/// are 'error', never 'none', so a load failure can neither
+/// bypass the saved PIN with a fresh set nor overwrite it (or
+/// another account's) with a local one.
+Future<Map> adultPinLoad() async {
+  if (authMode.value != 'google' || profileEmail.value.trim().isEmpty) {
+    return <String, Object?>{'state': 'guest'};
+  }
+  try {
+    final Map? r = await _ch
+        .invokeMethod<Map>('adultPinLoad')
+        .timeout(const Duration(seconds: 10));
+    if (r == null) return <String, Object?>{'state': 'error'};
+    final String state = '${r['state'] ?? ''}';
+    if (state == 'found' && r['found'] == true) return r;
+    if (state == 'none') return <String, Object?>{'state': 'none'};
+    // 'error', or an old native build answering found:false with
+    // no state: fail closed, never treat as definitively-none.
+    return <String, Object?>{'state': 'error'};
+  } catch (_) {
+    return <String, Object?>{'state': 'error'};
+  }
+}
+
+Future<bool> adultPinSave(
+    String pinHash, String recoveryQ, String recoveryAHash) async {
+  if (authMode.value != 'google' || profileEmail.value.trim().isEmpty) {
+    return false;
+  }
+  try {
+    return await _ch.invokeMethod<bool>('adultPinSave', {
+          'value': jsonEncode({
+            'pinHash': pinHash,
+            'recoveryQ': recoveryQ,
+            'recoveryAHash': recoveryAHash,
+          })
+        }).timeout(const Duration(seconds: 10)) ??
+        false;
+  } catch (_) {
+    return false;
+  }
+}
+
 /// Firebase ID token for community upload; null when signed out.
 Future<String?> chatToken() async {
   try {
@@ -1974,6 +2097,23 @@ Future<List<Map>> dlList() async {
 
 /// Probe + start a direct-file/HLS download. Returns {ok,error?,id?};
 /// landing pages (HTML) are refused — open those in the browser.
+/// Save photo bytes to Pictures/Onair (Mitaku download: the
+/// image only arrives via the native jar, no URL download).
+Future<bool> savePhotoBytes(
+    Uint8List bytes, String name, String ext) async {
+  if (bytes.isEmpty || bytes.length > 25 * 1024 * 1024) return false;
+  try {
+    return await _ch.invokeMethod<bool>('savePhotoBytes', {
+          'bytes': bytes,
+          'name': name.length > 120 ? name.substring(0, 120) : name,
+          'ext': ext.length > 10 ? ext.substring(0, 10) : ext,
+        }) ??
+        false;
+  } catch (_) {
+    return false;
+  }
+}
+
 Future<Map> dlAdd(String url, String name, String ext,
     {String referer = ''}) async {
   final String cleanUrl = url.trim();

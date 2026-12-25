@@ -1811,7 +1811,7 @@ class _ShowScreenState extends State<ShowScreen> {
   }
 
   Widget _posterCard(ShowItem item,
-      {double width = 120,
+      {double width = 128,
       VoidCallback? onTap,
       List<String> extraFallbacks = const []}) {
     final muted = Theme.of(context).colorScheme.onSurfaceVariant;
@@ -1909,7 +1909,7 @@ class _ShowScreenState extends State<ShowScreen> {
   /// 2-line title + 1-line meta, text part growing with font size.
   /// Fixed 232 clipped the meta at textScale 1.3 (needs ~243).
   double _rowHeight(BuildContext context) =>
-      186 + 64 * fontGrow(context);
+      198 + 64 * fontGrow(context);
 
   /// Grid aspect from the real cell width: poster is width*1.5
   /// tall, so a fixed 0.52 aspect overflowed whenever the cell was
@@ -1917,12 +1917,12 @@ class _ShowScreenState extends State<ShowScreen> {
   /// cell ~92-104dp, card needed ~215dp, cell gave ~177-200dp).
   double _posterAspect(BuildContext context, int cols, double pad) {
     final cell =
-        (MediaQuery.sizeOf(context).width - pad - (cols - 1) * 10) / cols;
+        (MediaQuery.sizeOf(context).width - pad - (cols - 1) * 6) / cols;
     return cell / (cell * 1.5 + 6 + 60 * fontGrow(context));
   }
 
   double _posterCellWidth(BuildContext context, int cols, double pad) =>
-      (MediaQuery.sizeOf(context).width - pad - (cols - 1) * 10) / cols;
+      (MediaQuery.sizeOf(context).width - pad - (cols - 1) * 6) / cols;
 
   /// Loading row at the exact poster-row height (old skeleton
   /// cards), so a landing row replaces it without page jump.
@@ -1938,14 +1938,14 @@ class _ShowScreenState extends State<ShowScreen> {
         scrollDirection: Axis.horizontal,
         physics: const NeverScrollableScrollPhysics(),
         itemCount: 6,
-        separatorBuilder: (_, __) => const SizedBox(width: 10),
+        separatorBuilder: (_, __) => const SizedBox(width: 6),
         itemBuilder: (_, __) => SizedBox(
-          width: 120,
+          width: 128,
           child:
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Container(
-              width: 120,
-              height: 180,
+              width: 128,
+              height: 192,
               alignment: Alignment.center,
               decoration: BoxDecoration(
                   color: fill, borderRadius: BorderRadius.circular(16)),
@@ -1984,7 +1984,7 @@ class _ShowScreenState extends State<ShowScreen> {
         scrollDirection: Axis.horizontal,
         cacheExtent: 200,
         itemCount: items.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 10),
+        separatorBuilder: (_, __) => const SizedBox(width: 6),
         itemBuilder: (_, i) {
           // Warm the next posters' disk cache while these show,
           // so a row swipe hits disk instead of the network.
@@ -3002,13 +3002,13 @@ class _ShowScreenState extends State<ShowScreen> {
               )
             else
               SliverPadding(
-                padding: EdgeInsets.fromLTRB(14, 0, 14, searchBottomPad),
+                padding: EdgeInsets.fromLTRB(8, 0, 8, searchBottomPad),
                 sliver: SliverGrid(
                   gridDelegate:
                       const SliverGridDelegateWithFixedCrossAxisCount(
                           crossAxisCount: 2,
-                          mainAxisSpacing: 12,
-                          crossAxisSpacing: 10,
+                          mainAxisSpacing: 8,
+                          crossAxisSpacing: 6,
                           childAspectRatio: 1.18),
                   delegate: SliverChildBuilderDelegate(
                     (_, i) {
@@ -3124,21 +3124,21 @@ class _ShowScreenState extends State<ShowScreen> {
             )
           else
             SliverPadding(
-              padding: EdgeInsets.fromLTRB(14, 0, 14, searchBottomPad),
+              padding: EdgeInsets.fromLTRB(8, 0, 8, searchBottomPad),
               sliver: SliverGrid(
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: gridCols(context, target: 115),
-                    mainAxisSpacing: 12,
-                    crossAxisSpacing: 10,
+                    mainAxisSpacing: 8,
+                    crossAxisSpacing: 6,
                     childAspectRatio: _posterAspect(
-                        context, gridCols(context, target: 115), 28)),
+                        context, gridCols(context, target: 115), 16)),
                 delegate: SliverChildBuilderDelegate(
                   (_, i) {
                     _prefetchPosters(results, i + 9);
                     return RepaintBoundary(
                         child: _posterCard(results[i],
                             width: _posterCellWidth(
-                                context, gridCols(context, target: 115), 28)));
+                                context, gridCols(context, target: 115), 16)));
                   },
                   childCount: results.length,
                   addAutomaticKeepAlives: false,
@@ -3419,7 +3419,7 @@ class _RowPageState extends State<_RowPage> {
           ];
     final cols = gridCols(context, target: 115);
     final cell =
-        (MediaQuery.sizeOf(context).width - 28 - (cols - 1) * 10) / cols;
+        (MediaQuery.sizeOf(context).width - 16 - (cols - 1) * 6) / cols;
     return Scaffold(
       appBar: AppBar(title: Text(widget.title)),
       body: Column(children: [
@@ -3440,11 +3440,11 @@ class _RowPageState extends State<_RowPage> {
               : GridView.builder(
                   addAutomaticKeepAlives: false,
                   cacheExtent: 600,
-                  padding: const EdgeInsets.all(14),
+                  padding: const EdgeInsets.all(8),
                   gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: cols,
-                    mainAxisSpacing: 12,
-                    crossAxisSpacing: 10,
+                    mainAxisSpacing: 8,
+                    crossAxisSpacing: 6,
                     childAspectRatio:
                         cell / (cell * 1.5 + 6 + 60 * fontGrow(context)),
                   ),
@@ -3822,18 +3822,18 @@ class _PlatformPageState extends State<_PlatformPage> {
                     controller: _scroll,
                     addAutomaticKeepAlives: false,
                     cacheExtent: 600,
-                    padding: const EdgeInsets.all(14),
+                    padding: const EdgeInsets.all(8),
                     // Aspect from real cell width (fixed 0.52 +
                     // 150dp poster overflowed 320dp cells).
                     gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                             crossAxisCount: gridCols(context, target: 115),
-                            mainAxisSpacing: 12,
-                            crossAxisSpacing: 10,
+                            mainAxisSpacing: 8,
+                            crossAxisSpacing: 6,
                             childAspectRatio: () {
                               final cols = gridCols(context, target: 115);
                               final cell = (MediaQuery.sizeOf(context).width -
-                                      28 -
-                                      (cols - 1) * 10) /
+                                      16 -
+                                      (cols - 1) * 6) /
                                   cols;
                               return cell /
                                   (cell * 1.5 + 6 + 60 * fontGrow(context));
@@ -3855,10 +3855,10 @@ class _PlatformPageState extends State<_PlatformPage> {
                                 borderRadius: BorderRadius.circular(14),
                                 child: _posterImage(context, item.poster,
                                     height: (MediaQuery.sizeOf(context).width -
-                                            28 -
+                                            16 -
                                             (gridCols(context, target: 115) -
                                                     1) *
-                                                10) /
+                                                6) /
                                         gridCols(context, target: 115) *
                                         1.5,
                                     width: double.infinity,

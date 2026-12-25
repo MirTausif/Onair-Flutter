@@ -7,7 +7,7 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'bridge.dart' show adminVerified, miniPlaybackActive, play;
+import 'bridge.dart' show adminVerified, keepScreenOn, miniPlaybackActive, play;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart' show DownloadEntry, addDownload;
 
@@ -254,6 +254,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   bool _buffering = true;
   bool _dragging = false;
   bool _covered = false; // fullscreen player / another route on top
+  bool _screenOnHeld = false; // FLAG_KEEP_SCREEN_ON held for this page
   bool _lifecyclePaused = false;
   int _posMs = 0;
   int _durMs = 0;
@@ -337,15 +338,29 @@ class _MiniWatchState extends State<MiniWatchScreen>
   MiniVariant? get _current =>
       _index >= 0 && _index < _variants.length ? _variants[_index] : null;
 
+  // Automatic screen-on while this page is the visible route
+  // (Ruposh 2026-12-25): held on entry, released when another
+  // route covers the page and on dispose, so no other page
+  // inherits a screen that never sleeps.
+  void _setScreenOn(bool on) {
+    if (_screenOnHeld == on) return;
+    _screenOnHeld = on;
+    keepScreenOn(on);
+  }
+
   @override
   void initState() {
     super.initState();
+    _setScreenOn(true);
     WidgetsBinding.instance.addObserver(this);
     _variants = _dedupe(widget.initialVariants);
     if (_variants.isNotEmpty) _index = 0;
     _season = widget.season;
     _episode = widget.episode < 1 ? 1 : widget.episode;
-    _epTotal = widget.episodeTotal;
+    // Crash guard: a junk catalogue/website episode total must
+    // never size the selector grid (every other episode path
+    // already caps at 2000).
+    _epTotal = widget.episodeTotal.clamp(0, 2000);
     _epRangeStart = ((_episode - 1) ~/ 100) * 100 + 1;
     _meta = widget.meta;
     _poll = Timer.periodic(const Duration(milliseconds: 400), (_) => _tick());
@@ -403,6 +418,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       s.verifyRev?.removeListener(_onVerifyRev);
     }
     _routeAnim?.removeListener(_onRouteAnim);
+    _setScreenOn(false);
     _reportOpen = false;
     miniPlaybackActive = false;
     WidgetsBinding.instance.removeObserver(this);
@@ -611,7 +627,13 @@ class _MiniWatchState extends State<MiniWatchScreen>
             });
           }
           _resumeMs = _posMs;
-          _nonce++;
+          // Crash guard: a re-emit of the SAME stream while an
+          // error is showing must not remount the platform view
+          // (new ExoPlayer) on every feed emit — anime resolve
+          // emits repeatedly while its sites fail, and the
+          // remount churn stacked native players until the app
+          // died. A genuinely different server still remounts.
+          if (merged[next].url != cur?.url) _nonce++;
           _buffering = true;
           _wantPlay = true;
           _error = '';
@@ -842,7 +864,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
       final list = _dedupe(data.variants);
       setState(() {
         _loading = false;
-        if (data.episodeTotal > 0) _epTotal = data.episodeTotal;
+        if (data.episodeTotal > 0) {
+          _epTotal = data.episodeTotal.clamp(0, 2000);
+        }
         if (data.meta.isNotEmpty) _meta = data.meta;
         if (list.isNotEmpty) {
           _variants = list;
@@ -1016,12 +1040,14 @@ class _MiniWatchState extends State<MiniWatchScreen>
     if (!current) {
       if (!_covered) {
         _covered = true;
+        _setScreenOn(false);
         await _send('pause');
       }
       return;
     }
     if (_covered) {
       _covered = false;
+      _setScreenOn(true);
       if (mounted) {
         setState(() {
           _playing = false;
@@ -1734,15 +1760,68 @@ class _MiniWatchState extends State<MiniWatchScreen>
   Future<void> _searchSubs() async {
     _closeMenu();
     final resume = _wantPlay;
-    final input = TextEditingController(text: _decodeHtml(widget.title));
+    // JAV: code only in the box, never the long title.
+    final String _javTitle = _decodeHtml(widget.title);
+    // Same detector as PlayerActivity: dash form, or space form
+    // with exactly 3 digits. "Fast 10" / "IT 2017" / "Episode 12"
+    // are titles, not JAV codes (deep recheck 2026-12-25).
+    final RegExpMatch? _javRaw =
+        RegExp(r'^\s*[\[(]?\s*FC2[-_ ]?PPV[-_ ]?(\d{5,8})',
+                    caseSensitive: false)
+                .firstMatch(_javTitle) ??
+            RegExp(r'^\s*[\[(]?\s*([A-Za-z]{2,7})[-_](\d{2,6})\b')
+                .firstMatch(_javTitle) ??
+            RegExp(r'^\s*[\[(]?\s*([A-Za-z]{2,7}) (\d{3})\b')
+                .firstMatch(_javTitle) ??
+            RegExp(r'\[([A-Za-z]{2,7})[-_ ](\d{2,6})\]')
+                .firstMatch(_javTitle);
+    const _javStop = {
+      'HD', 'SD', 'FHD', 'UHD', 'HDR', 'WEB', 'DL', 'EP', 'SRT',
+      'MP4', 'MKV', 'AAC', 'HEVC', 'FAST', 'EPISODE', 'SEASON',
+      'PART', 'CHAPTER', 'MOVIE', 'IT', 'THE', 'AND', 'VOL',
+      'VOLUME', 'DISC', 'DVD', 'BLURAY', 'TRAILER', 'TEASER',
+    };
+    final bool _javBad = _javRaw != null &&
+        _javRaw.groupCount > 1 &&
+        (_javStop.contains(_javRaw.group(1)!.toUpperCase()) ||
+            (_javRaw.group(2)!.length == 4 &&
+                int.parse(_javRaw.group(2)!) >= 1900 &&
+                int.parse(_javRaw.group(2)!) <= 2099));
+    final RegExpMatch? _javM = _javBad ? null : _javRaw;
+    final String? _javCode = _javM == null
+        ? null
+        : (_javM.groupCount == 1
+            ? 'FC2PPV-${_javM.group(1)}'
+            : '${_javM.group(1)!.toUpperCase()}-${_javM.group(2)}');
+    final input = TextEditingController(text: _javCode ?? _javTitle);
     var lang = 'en';
     final ok = await showDialog<bool>(
       context: context,
       builder: (d) => StatefulBuilder(
         builder: (d, set) => AlertDialog(
-          title: Text(tr('Search subtitles')),
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(22),
+              side: BorderSide(color: Colors.white.withValues(alpha: .14))),
+          title: Text(_javCode != null
+              ? 'JAV subtitle · $_javCode'
+              : tr('Search subtitles')),
           content: Column(mainAxisSize: MainAxisSize.min, children: [
-            TextField(controller: input),
+            TextField(
+              controller: input,
+              decoration: InputDecoration(
+                hintText: 'JAV code / movie name',
+                filled: true,
+                fillColor: Colors.white.withValues(alpha: .07),
+                border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide(
+                        color: Colors.white.withValues(alpha: .16))),
+                enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide(
+                        color: Colors.white.withValues(alpha: .16))),
+              ),
+            ),
             DropdownButton<String>(
               value: lang,
               isExpanded: true,
@@ -2089,7 +2168,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
               uBadge: v.uncensored,
               value: [
                 if (v.quality > 0 && v.quality <= 1080) '${v.quality}P',
-                if (i == visible.first) tr('Best match'),
+                // Best match = proven only; a yellow head row
+                // must not claim it (deep recheck bug 9).
+                if (i == visible.first && v.status == 2)
+                  tr('Best match'),
               ].join(' · '),
               selected: i == _index,
               mark: dot == null
