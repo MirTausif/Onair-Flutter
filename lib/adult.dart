@@ -7442,27 +7442,646 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     try {
       final AdultFetchResult r = await adultGet(card.url, timeoutSec: 18);
       if (r.ok) {
+        if (_oldGalleryPics(r.body, card.url) != null) {
+          photos = await _oldGalleryAll(r.body, card.url);
+        } else {
+        // Full-size hrefs first, then img srcs; dedupe by photo stem
+        // so a thumb and its full size do not both appear.
+        final Set<String> stems = <String>{};
+        final List<String> hrefs = <String>[];
+        final List<String> srcs = <String>[];
+        for (final RegExpMatch m in RegExp(
+                r'''(href|data-src|data-lazy-src|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
+                caseSensitive: false)
+            .allMatches(r.body)) {
+          String u = m.group(2) ?? '';
+          if (u.startsWith('//')) u = 'https:$u';
+          if (u.startsWith('/')) u = '${Uri.parse(card.url).origin}$u';
+          if (!u.startsWith('http')) continue;
+          (m.group(1) == 'href' ? hrefs : srcs).add(u);
+        }
+        for (final String u in <String>[...hrefs, ...srcs]) {
+          final String low = u.toLowerCase();
+          if (low.contains('1px') ||
+              low.contains('logo') ||
+              low.contains('avatar') ||
+              low.contains('icon') ||
+              low.contains('-800x445')) {
+            continue;
+          }
+          final String stem = low
+              .split('?')
+              .first
+              .replaceAll(
+                  RegExp(r'[-_](thumb|thumbnail|small|medium|large|\d+x\d+)(?=\.)'),
+                  '')
+              .replaceAll(RegExp(r'\.(jpg|jpeg|png|webp)$'), '');
+          if (stems.add(stem)) photos.add(u);
+          if (photos.length >= 300) break;
+        }
+        }
+      }
+    } catch (e) {
+      if (kDebugMode) debugPrint('jerk gallery failed: $e');
+    }
+    if (!mounted) return;
+    Navigator.of(context).pop();
+    if (photos.isEmpty) {
+      // Card tap stays in-app: website only if the user taps Verify.
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(tr('Gallery photos could not be loaded')),
+        action: SnackBarAction(
+            label: 'Verify',
+            onPressed: () {
+              if (AdultGate.open) browse(card.url, returnToCaller: true);
+            }),
+      ));
+      return;
+    }
+    pushOnce(
+        context,
+        opaqueRoute<void>((_) => _GalleryScreen(
+                title: card.title,
+                photos: photos,
+                url: card.url,
+                source: card.source)));
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _gateGuard(() => _buildOpen(context));
+
+  Widget _buildOpen(BuildContext context) {
+    final List<String> tabs = _tabs[_src] ?? const <String>['Latest'];
+    final List<String> failed = _srcState.entries
+        .where((MapEntry<String, String> e) => e.value == 'failed')
+        .map((MapEntry<String, String> e) => e.key)
+        .toList();
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Jerk Frames'),
+        actions: <Widget>[
+          IconButton(
+            tooltip: 'Filter list',
+            icon: const Icon(Icons.tune),
+            onPressed: () => showModalBottomSheet<void>(
+              context: context,
+              builder: (BuildContext c) => SafeArea(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    const ListTile(title: Text('Source')),
+                    Wrap(
+                      spacing: 8,
+                      children: <Widget>[
+                        for (final String s in _tabs.keys)
+                          ChoiceChip(
+                            label: Text(s),
+                            selected: _src == s,
+                            onSelected: (_) {
+                              Navigator.of(c).pop();
+                              setState(() {
+                                _src = s;
+                                _tab = _tabs[s]!.first;
+                              });
+                              _load();
+                            },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+      body: Column(
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: TextField(
+              decoration: InputDecoration(
+                hintText: 'Search photos',
+                suffixIcon: IconButton(
+                    icon: const Icon(Icons.search), onPressed: _load),
+                border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(24)),
+                isDense: true,
+              ),
+              onChanged: (String v) => _q = v,
+              onSubmitted: (_) => _load(),
+            ),
+          ),
+          SizedBox(
+            height: 42 * fontGrow(context),
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              children: <Widget>[
+                for (final String s in _tabs.keys)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(s),
+                      selected: _src == s,
+                      onSelected: (_) {
+                        setState(() {
+                          _src = s;
+                          _tab = _tabs[s]!.first;
+                        });
+                        _load();
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          SizedBox(
+            height: 40 * fontGrow(context),
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              children: <Widget>[
+                for (final String t in tabs)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(t),
+                      selected: _tab == t,
+                      onSelected: (_) {
+                        setState(() => _tab = t);
+                        _load();
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (_busy) const LinearProgressIndicator(),
+          if (failed.isNotEmpty && !_busy)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+              child: Wrap(
+                spacing: 8,
+                children: <Widget>[
+                  for (final String s in failed)
+                    ActionChip(
+                      avatar: const Icon(Icons.verified_user, size: 16),
+                      label: Text('$s ' + tr('could not be loaded') + ' — Verify'),
+                      onPressed: () {
+                        if (AdultGate.open) browse(_urlFor(s), returnToCaller: true);
+                      },
+                    ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: _cards.isEmpty && !_busy
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text(failed.isNotEmpty
+                            ? 'Could not load — tap Retry'
+                            : 'Nothing found.'),
+                        TextButton(
+                            onPressed: _load, child: const Text('Retry')),
+                        if (_bases[_src] != null)
+                          TextButton(
+                              onPressed: () {
+                                if (AdultGate.open) browse(_urlFor(_src), returnToCaller: true);
+                              },
+                              child: const Text('Open site (Verify)')),
+                      ],
+                    ),
+                  )
+                : GridView.builder(
+                    controller: _gridScroll,
+                    padding: const EdgeInsets.all(8),
+                    gridDelegate:
+                        SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: gridCols(context, target: 170),
+                      crossAxisSpacing: 8,
+                      mainAxisSpacing: 8,
+                      childAspectRatio: 0.78,
+                    ),
+                    // +1 footer while the next infinite page loads.
+                    itemCount: _cards.length + (_busy && _canMore ? 1 : 0),
+                    itemBuilder: (BuildContext c, int i) {
+                      if (i >= _cards.length) {
+                        return const Center(
+                            child: CircularProgressIndicator());
+                      }
+                      final _GalleryCard card = _cards[i];
+                      return InkWell(
+                        onTap: () => _openGallery(card),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(12),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: <Widget>[
+                              Container(
+                                  color: Theme.of(c)
+                                      .colorScheme
+                                      .surfaceContainerHighest),
+                              if (card.thumb.isEmpty)
+                                _letterPlaceholder(c, card.title)
+                              else
+                                _ChainImage(
+                                    candidates:
+                                        _photoCandidates(card.thumb),
+                                    cacheWidth: 320,
+                                    placeholder: (BuildContext cc,
+                                            bool loading) =>
+                                        _letterPlaceholder(cc, card.title)),
+                              // Source always visible (All mixes
+                              // western + JAV cards; the old
+                              // title\nsource text lost the
+                              // source line under long titles).
+                              Positioned(
+                                left: 8,
+                                top: 8,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(
+                                        alpha: 0.55),
+                                    borderRadius:
+                                        BorderRadius.circular(999),
+                                  ),
+                                  child: Text(card.source,
+                                      style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700)),
+                                ),
+                              ),
+                              Positioned(
+                                left: 8,
+                                right: 8,
+                                bottom: 8,
+                                child: Text(card.title,
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        shadows: <Shadow>[
+                                          Shadow(blurRadius: 6)
+                                        ])),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Gallery page (old ph-gal): title + count + heart (Cum Vault),
+/// 3-col square grid, tap = photo viewer.
+/// Gallery folder card for the Stars Photos tab: cover, title and
+/// source overlaid at the bottom (old gallery-folder look).
+class _StarGalleryCard extends StatelessWidget {
+  const _StarGalleryCard({required this.gallery, required this.onTap});
+  final StarGallery gallery;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final StarGallery g = gallery;
+    return Material(
+      color: cs.surfaceContainerHighest,
+      borderRadius: BorderRadius.circular(16),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            if (g.cover.isNotEmpty)
+              // Chain direct (site Referer+UA) -> Worker proxy,
+              // then the preloaded second photo + its proxy:
+              // single direct load blanked every cover on
+              // hotlink-gated photo hosts (26 galleries, all
+              // blank image-icon cards in the video).
+              _ChainImage(
+                  key: ValueKey<String>('gal:${g.url}'),
+                  candidates: <(String, Map<String, String>)>[
+                    ..._photoCandidates(g.cover,
+                        referer: g.base.isEmpty ? '' : '${g.base}/'),
+                    if (g.preloaded.length > 1) ...<
+                        (String, Map<String, String>)>[
+                      (
+                        g.preloaded[1],
+                        imageHeadersFor(g.preloaded[1])
+                      ),
+                      (workerImgProxy(g.preloaded[1]),
+                          const <String, String>{}),
+                    ],
+                  ],
+                  cacheWidth: 360,
+                  placeholder: (BuildContext c, bool loading) =>
+                      _posterPlaceholder(c, '', loading: loading))
+            else
+              const Center(child: Icon(Icons.photo_library_outlined, size: 36)),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: Container(
+                padding: const EdgeInsets.fromLTRB(10, 22, 10, 10),
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: <Color>[Colors.transparent, Color(0xCC000000)],
+                  ),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(g.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 2),
+                    Text(g.source,
+                        style: const TextStyle(
+                            color: Colors.white70, fontSize: 11)),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _GalleryScreen extends StatelessWidget {
+  const _GalleryScreen(
+      {required this.title,
+      required this.photos,
+      this.url = '',
+      this.source = ''});
+  final String title;
+  final List<String> photos;
+  final String url;
+  final String source;
+
+  @override
+  Widget build(BuildContext context) {
+    VaultMeta.load();
+    return _gateGuard(() => Scaffold(
+          appBar: AppBar(
+            title: Text(title,
+                maxLines: 1, overflow: TextOverflow.ellipsis),
+            actions: <Widget>[
+              Center(child: Text('${photos.length} photos')),
+              if (url.isNotEmpty)
+                ListenableBuilder(
+                  listenable: vaultGalleries.ids,
+                  builder: (BuildContext c, Widget? child) => IconButton(
+                    tooltip: 'Cum Vault',
+                    icon: Icon(vaultGalleries.has(url)
+                        ? Icons.favorite
+                        : Icons.favorite_border,
+                        color: vaultGalleries.has(url)
+                            ? Colors.redAccent
+                            : null),
+                    onPressed: () async {
+                      final bool saved = await VaultMeta.toggleGallery(url,
+                          title: title,
+                          source: source,
+                          thumb: photos.isEmpty ? '' : photos.first,
+                          count: photos.length);
+                      if (c.mounted) {
+                        ScaffoldMessenger.of(c).showSnackBar(SnackBar(
+                            content: Text(saved
+                                ? 'Saved to Cum Vault'
+                                : 'Removed from Cum Vault')));
+                      }
+                    },
+                  ),
+                ),
+            ],
+          ),
+          body: GridView.builder(
+            padding: const EdgeInsets.all(6),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: gridCols(context, target: 115),
+              crossAxisSpacing: 6,
+              mainAxisSpacing: 6,
+            ),
+            itemCount: photos.length,
+            itemBuilder: (BuildContext c, int i) => InkWell(
+              onTap: () => pushOnce(
+                  c,
+                  opaqueRoute<void>((_) => _PhotoViewer(
+                          photos: photos,
+                          start: i,
+                          title: title,
+                          galleryUrl: url,
+                          source: source))),
+              // Same chain as the cover: direct -> proxy, real
+              // placeholder while loading (78-photo grid was
+              // mostly blank icons trickling in the video).
+              child: _ChainImage(
+                  key: ValueKey<String>('gpic:${photos[i]}'),
+                  candidates: _photoCandidates(photos[i]),
+                  cacheWidth: 360,
+                  placeholder: (BuildContext cc, bool loading) =>
+                      _posterPlaceholder(cc, '', loading: loading)),
+            ),
+          ),
+        ));
+  }
+}
+
+// ------------------------------------------------------------ Cum Vault
+// Old VLT: Galleries / Reels / Pics saved by hearts, each with real
+// metadata (title, source, thumb, count, save time). Pics reopen in
+// the viewer with their gallery context; Galleries reopen the
+// gallery itself (photos re-fetched), never a raw URL in a browser.
+class CumVaultScreen extends StatefulWidget {
+  const CumVaultScreen({super.key});
+  @override
+  State<CumVaultScreen> createState() => _CumVaultState();
+}
+
+class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
+  String _tab = 'Photos';
+  List<Map<String, dynamic>> _reels = <Map<String, dynamic>>[];
+
+  @override
+  void initState() {
+    super.initState();
+    VaultMeta.load();
+    gateLoad(() {
+      getPref('reelSavedMeta').then((String? raw) {
+        if (!mounted || raw == null || raw.isEmpty) return;
+        try {
+          final dynamic j = jsonDecode(raw);
+          final List<dynamic> list =
+              j is List ? j : (j is Map ? j.values.toList() : <dynamic>[]);
+          setState(() {
+            _reels = list
+                .whereType<Map<dynamic, dynamic>>()
+                .map((Map<dynamic, dynamic> e) =>
+                    Map<String, dynamic>.from(e))
+                .toList();
+          });
+        } catch (e) {
+          if (kDebugMode) debugPrint('cum vault reels failed: $e');
+        }
+      });
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _gateGuard(() => _buildOpen(context));
+
+  Widget _buildOpen(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Cum Vault')),
+      body: Column(
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.all(10),
+            child: ListenableBuilder(
+              listenable: VaultMeta.tick,
+              builder: (BuildContext c, Widget? child) => Row(
+                children: <Widget>[
+                  for (final (String, int) t in <(String, int)>[
+                    ('Photos', VaultMeta.galleries.length),
+                    ('Pictures', VaultMeta.pics.length),
+                    ('Reels', _reels.length),
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        label: Text('${t.$1} (${t.$2})'),
+                        selected: _tab == t.$1,
+                        onSelected: (_) => setState(() => _tab = t.$1),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          Expanded(child: _body()),
+        ],
+      ),
+    );
+  }
+
+  Widget _empty(String msg) => Center(child: Text(msg));
+
+  Widget _card(BuildContext c,
+      {required String thumb,
+      required String title,
+      required String sub,
+      required VoidCallback onTap,
+      required VoidCallback onRemove}) {
+    return InkWell(
+      onTap: onTap,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            Container(
+                color: Theme.of(c).colorScheme.surfaceContainerHighest),
+            if (thumb.startsWith('http'))
+              _ChainImage(
+                  candidates: _photoCandidates(thumb),
+                  cacheWidth: 420,
+                  placeholder: (BuildContext cc, bool loading) =>
+                      _posterPlaceholder(cc, '', loading: loading))
+            else
+              const Center(child: Icon(Icons.photo_library, size: 40)),
+            Positioned(
+              right: 2,
+              top: 2,
+              child: IconButton(
+                tooltip: 'Remove',
+                icon: const Icon(Icons.close,
+                    color: Colors.white,
+                    shadows: <Shadow>[Shadow(blurRadius: 6)]),
+                onPressed: onRemove,
+              ),
+            ),
+            Positioned(
+              left: 8,
+              right: 8,
+              bottom: 8,
+              child: Text(sub.isEmpty ? title : '$title\n$sub',
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      shadows: <Shadow>[Shadow(blurRadius: 6)])),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openVaultGallery(Map<String, dynamic> g) async {
+    if (!AdultGate.open) return;
+    final String url = '${g['u'] ?? ''}';
+    final String title = '${g['t'] ?? ''}';
+    final String source = '${g['src'] ?? ''}';
+    if (!url.startsWith('http')) return;
+    showDialog<void>(
+      context: context,
+        builder: (_) => const Center(child: CircularProgressIndicator()),
+    );
+    List<String> photos = <String>[];
+    try {
+      final AdultFetchResult r = await adultGet(url, timeoutSec: 18);
+      if (r.ok) {
         if (_oldGalleryPics(r.body, url) != null) {
           photos = await _oldGalleryAll(r.body, url);
         } else {
-          final Set<String> seen = <String>{};
-          for (final RegExpMatch m in RegExp(
-                  r'''(?:href|data-src|data-lazy-src|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
-                  caseSensitive: false)
-              .allMatches(r.body)) {
-            String u = m.group(1) ?? '';
-            if (u.startsWith('//')) u = 'https:$u';
-            if (u.startsWith('/')) u = '${Uri.parse(url).origin}$u';
-            final String low = u.toLowerCase();
-            if (u.startsWith('http') &&
-                !low.contains('1px') &&
-                !low.contains('logo') &&
-                !low.contains('avatar') &&
-                seen.add(u)) {
-              photos.add(u);
-            }
-            if (photos.length >= 300) break;
+        final Set<String> seen = <String>{};
+        for (final RegExpMatch m in RegExp(
+                r'''(?:href|data-src|data-lazy-src|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
+                caseSensitive: false)
+            .allMatches(r.body)) {
+          String u = m.group(1) ?? '';
+          if (u.startsWith('//')) u = 'https:$u';
+          if (u.startsWith('/')) u = '${Uri.parse(url).origin}$u';
+          final String low = u.toLowerCase();
+          if (u.startsWith('http') &&
+              !low.contains('1px') &&
+              !low.contains('logo') &&
+              !low.contains('avatar') &&
+              seen.add(u)) {
+            photos.add(u);
           }
+          if (photos.length >= 300) break;
+        }
         }
       }
     } catch (e) {
