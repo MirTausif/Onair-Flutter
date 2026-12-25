@@ -406,7 +406,8 @@ class MainActivity : FlutterActivity() {
                         startActivity(Intent(this, BrowserActivity::class.java)
                             .putExtra("url", call.argument<String>("url"))
                             .putExtra("hideBar", call.argument<Boolean>("hideBar") ?: false)
-                            .putExtra("undercover", call.argument<Boolean>("undercover") ?: false))
+                            .putExtra("undercover", call.argument<Boolean>("undercover") ?: false)
+                            .putExtra("returnToCaller", call.argument<Boolean>("returnToCaller") ?: false))
                         } catch (e: Exception) {
                             android.widget.Toast.makeText(this,
                                 "Browser খোলা যায়নি",
@@ -519,6 +520,7 @@ class MainActivity : FlutterActivity() {
                     }
                     "httpText" -> httpText(call, result)
                     "httpBytes" -> httpBytes(call, result)
+                    "mitakuImage" -> mitakuImage(call, result)
                     "savePhotoBytes" -> savePhotoBytes(call, result)
                     "hiddenPage" -> hiddenPage(call, result)
                     else -> result.notImplemented()
@@ -632,7 +634,7 @@ class MainActivity : FlutterActivity() {
             var out: Map<String, Any?>? = null
             try {
                 val ua = try {
-                    android.webkit.WebSettings.getDefaultUserAgent(this)
+                    android.webkit.WebSettings.getDefaultUserAgent(this).replace("; wv", "")
                 } catch (e: Exception) { "" }.ifBlank {
                     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
                         "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
@@ -863,7 +865,7 @@ class MainActivity : FlutterActivity() {
             var out: ByteArray? = null
             try {
                 val ua = try {
-                    android.webkit.WebSettings.getDefaultUserAgent(this)
+                    android.webkit.WebSettings.getDefaultUserAgent(this).replace("; wv", "")
                 } catch (e: Exception) { "" }.ifBlank {
                     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
                         "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
@@ -889,6 +891,9 @@ class MainActivity : FlutterActivity() {
                     conn.setRequestProperty("Accept",
                         "image/webp,image/png,image/jpeg,image/*,*/*;q=0.8")
                     conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                    conn.setRequestProperty("Sec-Fetch-Dest", "image")
+                    conn.setRequestProperty("Sec-Fetch-Mode", "no-cors")
+                    conn.setRequestProperty("Sec-Fetch-Site", "same-site")
                     if (referer.startsWith("https://", true)) {
                         conn.setRequestProperty("Referer", referer)
                     }
@@ -962,6 +967,326 @@ class MainActivity : FlutterActivity() {
             }
             runOnUiThread { reply(out) }
         }.start()
+    }
+
+    // ---- Mitaku image via hidden WebView session ------------------
+    // mitaku.net Cloudflare walls plain HttpURLConnection even
+    // with the Verify jar + browser UA (phone FAIL 2026-12-26:
+    // cards stayed letter placeholders), and every proxy leg
+    // (Worker /img 502, weserv, wp.com photon) 403s live. The
+    // old HTML app loaded these <img>s inside a real WebView,
+    // so do the same: one offscreen mitaku.net session (real
+    // browser engine, clearance cookies shared with Verify),
+    // same-origin fetch per image, bytes back to Dart. Serial
+    // queue: a 20-card grid reuses the one warm session instead
+    // of spawning 20 WebViews. mitaku.net hosts only.
+    private class MkJob(val url: String, val limitMs: Long,
+                        val cb: (ByteArray?) -> Unit) {
+        // Clock starts when queued, same as the Dart-side timeout,
+        // so a job that waited too long is dropped, not run late.
+        val born: Long = System.currentTimeMillis()
+    }
+    private val mkQueue = java.util.ArrayDeque<MkJob>()
+    private var mkActive = false
+    private var mkView: android.webkit.WebView? = null
+    private var mkReady = false
+    private val mkUi = android.os.Handler(android.os.Looper.getMainLooper())
+    private var mkIdle: Runnable? = null
+
+    private fun mitakuImage(call: io.flutter.plugin.common.MethodCall,
+                            result: MethodChannel.Result) {
+        val url = (call.argument<String>("url") ?: "").trim().take(8192)
+        val host = try { java.net.URL(url).host.lowercase() }
+            catch (e: Exception) { "" }
+        if (!url.startsWith("https://", true) ||
+            (host != "mitaku.net" && !host.endsWith(".mitaku.net"))) {
+            result.success(null); return
+        }
+        val limitMs = ((call.argument<Number>("timeoutSec")?.toInt() ?: 25)
+            .coerceIn(10, 40)) * 1000L
+        var replied = false
+        val cb: (ByteArray?) -> Unit = { b ->
+            if (!replied) {
+                replied = true
+                try { result.success(b) } catch (e: Exception) { }
+            }
+        }
+        runOnUiThread {
+            if (mkQueue.size >= 60) cb(null) else {
+                mkQueue.add(MkJob(url, limitMs, cb))
+                mkPump()
+            }
+        }
+    }
+
+    private fun mkPump() {
+        if (mkActive) return
+        val job = mkQueue.poll() ?: return
+        if (System.currentTimeMillis() - job.born > job.limitMs) {
+            try { job.cb(null) } catch (e: Exception) { }
+            mkPump()
+            return
+        }
+        mkActive = true
+        mkIdle?.let { mkUi.removeCallbacks(it) }
+        val born = job.born
+        fun fin(b: ByteArray?) {
+            mkActive = false
+            try { job.cb(b) } catch (e: Exception) { }
+            // Keep the warm session briefly for the rest of the
+            // grid, then destroy it (no permanent WebView).
+            mkIdle = Runnable {
+                if (!mkActive && mkQueue.isEmpty()) {
+                    try { (mkView?.parent as? android.view.ViewGroup)
+                        ?.removeView(mkView) } catch (e: Exception) { }
+                    try { mkView?.stopLoading(); mkView?.destroy() }
+                    catch (e: Exception) { }
+                    mkView = null; mkReady = false
+                }
+            }
+            mkUi.postDelayed(mkIdle!!, 90000L)
+            mkPump()
+        }
+        mkEnsureSession(born, job.limitMs) { ok ->
+            if (!ok) { mkDirect(job, born) { fin(it) }; return@mkEnsureSession }
+            mkFetch(job, born) { b ->
+                if (b != null) fin(b)
+                else mkDirect(job, born) { fin(it) }
+            }
+        }
+    }
+
+    @android.annotation.SuppressLint("SetJavaScriptEnabled")
+    private fun mkEnsureSession(born: Long, limitMs: Long,
+                                done: (Boolean) -> Unit) {
+        if (mkReady && mkView != null) { done(true); return }
+        try {
+            var v = mkView
+            if (v == null) {
+                v = android.webkit.WebView(this)
+                mkView = v
+                try {
+                    v.translationX = -6000f
+                    v.isClickable = false
+                    v.isFocusable = false
+                    (window.decorView as android.view.ViewGroup)
+                        .addView(v, FrameLayout.LayoutParams(1080, 1920))
+                } catch (e: Exception) {
+                    try { v.layout(0, 0, 1080, 1920) }
+                    catch (e2: Exception) { }
+                }
+                val ua = try {
+                    android.webkit.WebSettings.getDefaultUserAgent(this)
+                        .replace("; wv", "")
+                } catch (e: Exception) { "" }.ifBlank {
+                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+                }
+                v.settings.javaScriptEnabled = true
+                v.settings.domStorageEnabled = true
+                v.settings.userAgentString = ua
+                v.settings.blockNetworkImage = false
+                v.settings.mediaPlaybackRequiresUserGesture = true
+                v.settings.javaScriptCanOpenWindowsAutomatically = false
+                v.settings.setSupportMultipleWindows(false)
+                v.settings.allowFileAccess = false
+                v.settings.allowContentAccess = false
+                try {
+                    android.webkit.CookieManager.getInstance()
+                        .setAcceptThirdPartyCookies(v, true)
+                } catch (e: Exception) { }
+                v.webViewClient = object : android.webkit.WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: android.webkit.WebView,
+                        request: android.webkit.WebResourceRequest
+                    ): Boolean {
+                        val sc = request.url.scheme ?: ""
+                        return !(sc == "http" || sc == "https")
+                    }
+                }
+            }
+            val probe = "(function(){try{return JSON.stringify({" +
+                "r:document.readyState,t:document.title||''," +
+                "h:location.hostname})}catch(e){return ''}})()"
+            fun poll() {
+                val view = mkView
+                if (view == null) { done(false); return }
+                if (System.currentTimeMillis() - born > limitMs) {
+                    done(false); return
+                }
+                try {
+                    view.evaluateJavascript(probe) { raw ->
+                        var ok = false
+                        try {
+                            val str = org.json.JSONTokener(raw ?: "null")
+                                .nextValue() as? String
+                            val o = if (str.isNullOrEmpty()) null
+                                else org.json.JSONObject(str)
+                            if (o != null) {
+                                val title = o.optString("t").trim()
+                                val h = o.optString("h").lowercase()
+                                ok = o.optString("r") == "complete" &&
+                                    (h == "mitaku.net" ||
+                                        h.endsWith(".mitaku.net")) &&
+                                    !Regex("(?i)^(just a moment|" +
+                                        "attention required|checking|" +
+                                        "verify you are human|" +
+                                        "security check|are you human)")
+                                        .containsMatchIn(title)
+                            }
+                        } catch (e: Exception) { }
+                        if (ok) {
+                            mkReady = true
+                            try { android.webkit.CookieManager
+                                .getInstance().flush() }
+                            catch (e: Exception) { }
+                            done(true)
+                        } else {
+                            mkUi.postDelayed({ poll() }, 700L)
+                        }
+                    }
+                } catch (e: Exception) { done(false) }
+            }
+            v.loadUrl("https://mitaku.net/")
+            mkUi.postDelayed({ poll() }, 1200L)
+        } catch (e: Exception) { done(false) }
+    }
+
+    private fun mkFetch(job: MkJob, born: Long,
+                        done: (ByteArray?) -> Unit) {
+        val v = mkView ?: run { done(null); return }
+        val quoted = org.json.JSONObject.quote(job.url)
+        val js = "(function(){window.__mk={s:'run'};" +
+            "fetch($quoted,{credentials:'include'})" +
+            ".then(function(r){if(!r.ok)throw r.status;return r.blob()})" +
+            ".then(function(b){var fr=new FileReader();" +
+            "fr.onload=function(){window.__mk={s:'ok',d:fr.result}};" +
+            "fr.onerror=function(){window.__mk={s:'err'}};" +
+            "fr.readAsDataURL(b)})" +
+            ".catch(function(e){window.__mk={s:'err',e:''+e}});" +
+            "return 'go'})()"
+        try { v.evaluateJavascript(js) { } }
+        catch (e: Exception) { done(null); return }
+        mkPollData(job, born, done)
+    }
+
+    // Direct-image leg: navigate the session WebView to the
+    // image itself (browser navigation, the old <img> path),
+    // then canvas-extract. Session is spent afterwards.
+    private fun mkDirect(job: MkJob, born: Long,
+                         done: (ByteArray?) -> Unit) {
+        val v = mkView ?: run { done(null); return }
+        mkReady = false
+        try { v.loadUrl(job.url) } catch (e: Exception) {
+            done(null); return
+        }
+        val js = "(function(){try{var im=document.images&&" +
+            "document.images[0];if(!im||!im.naturalWidth)return 'wait';" +
+            "var c=document.createElement('canvas');" +
+            "c.width=im.naturalWidth;c.height=im.naturalHeight;" +
+            "c.getContext('2d').drawImage(im,0,0);" +
+            "window.__mk={s:'ok',d:c.toDataURL('image/jpeg',0.92)};" +
+            "return 'ok'}catch(e){return 'err'}})()"
+        fun poll() {
+            if (System.currentTimeMillis() - born > job.limitMs) {
+                done(null); return
+            }
+            try {
+                v.evaluateJavascript(js) { raw ->
+                    val str = try {
+                        org.json.JSONTokener(raw ?: "null")
+                            .nextValue() as? String
+                    } catch (e: Exception) { null }
+                    when (str) {
+                        "ok" -> mkReadData(job, born, done)
+                        "err" -> done(null)
+                        else -> mkUi.postDelayed({ poll() }, 700L)
+                    }
+                }
+            } catch (e: Exception) { done(null) }
+        }
+        mkUi.postDelayed({ poll() }, 1200L)
+    }
+
+    private fun mkPollData(job: MkJob, born: Long,
+                           done: (ByteArray?) -> Unit) {
+        val v = mkView ?: run { done(null); return }
+        if (System.currentTimeMillis() - born > job.limitMs) {
+            done(null); return
+        }
+        val probe = "(function(){try{var m=window.__mk||{};" +
+            "return JSON.stringify({s:m.s||''," +
+            "n:m.d?m.d.length:0})}catch(e){return ''}})()"
+        try {
+            v.evaluateJavascript(probe) { raw ->
+                var state = ""
+                try {
+                    val str = org.json.JSONTokener(raw ?: "null")
+                        .nextValue() as? String
+                    val o = if (str.isNullOrEmpty()) null
+                        else org.json.JSONObject(str)
+                    state = o?.optString("s") ?: ""
+                } catch (e: Exception) { }
+                when (state) {
+                    "ok" -> mkReadData(job, born, done)
+                    "err" -> done(null)
+                    else -> mkUi.postDelayed(
+                        { mkPollData(job, born, done) }, 500L)
+                }
+            }
+        } catch (e: Exception) { done(null) }
+    }
+
+    // Read window.__mk.d (data URL) in chunks: a full photo
+    // data URL can be several MB through evaluateJavascript.
+    private fun mkReadData(job: MkJob, born: Long,
+                           done: (ByteArray?) -> Unit) {
+        val v = mkView ?: run { done(null); return }
+        val sb = StringBuilder()
+        fun chunk(from: Int) {
+            if (System.currentTimeMillis() - born > job.limitMs + 10000L) {
+                done(null); return
+            }
+            val js = "(function(){try{var d=(window.__mk||{}).d||'';" +
+                "return d.substring($from,${from + 400000})}" +
+                "catch(e){return ''}})()"
+            try {
+                v.evaluateJavascript(js) { raw ->
+                    val str = try {
+                        org.json.JSONTokener(raw ?: "null")
+                            .nextValue() as? String
+                    } catch (e: Exception) { null }
+                    if (str.isNullOrEmpty()) {
+                        done(mkDecode(sb.toString()))
+                    } else {
+                        sb.append(str)
+                        if (sb.length > 12 * 1024 * 1024) done(null)
+                        else chunk(from + str.length)
+                    }
+                }
+            } catch (e: Exception) { done(null) }
+        }
+        chunk(0)
+    }
+
+    private fun mkDecode(dataUrl: String): ByteArray? {
+        return try {
+            val comma = dataUrl.indexOf(',')
+            if (comma < 0) return null
+            val bytes = android.util.Base64.decode(
+                dataUrl.substring(comma + 1),
+                android.util.Base64.DEFAULT)
+            if (bytes.size > 100 && bytes.size <= 8 * 1024 * 1024 &&
+                ((bytes[0] == 0xFF.toByte() &&
+                    bytes[1] == 0xD8.toByte()) ||
+                 (bytes[0] == 0x89.toByte() &&
+                    bytes[1] == 0x50.toByte()) ||
+                 (bytes[0] == 0x47.toByte() &&
+                    bytes[1] == 0x49.toByte()) ||
+                 (bytes.size > 12 &&
+                    bytes[0] == 0x52.toByte() &&
+                    bytes[8] == 0x57.toByte()))) bytes else null
+        } catch (e: Exception) { null }
     }
 
     // ---- Hidden browser page (old build-91 hiddenPageText) ----------
@@ -1052,7 +1377,7 @@ class MainActivity : FlutterActivity() {
                 try { v.layout(0, 0, 1080, 1920) } catch (e2: Exception) { }
             }
             val ua = try {
-                android.webkit.WebSettings.getDefaultUserAgent(this)
+                android.webkit.WebSettings.getDefaultUserAgent(this).replace("; wv", "")
             } catch (e: Exception) { "" }.ifBlank {
                 "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
@@ -1608,10 +1933,8 @@ class InlineVideoView(
                     val lang = call.argument<String>("lang") ?: "en"
                     kotlin.concurrent.thread {
                         val titles = try {
-                            val jav = SubSearch.javCode(query)
-                            val list = if (jav != null)
-                                SubSearch.findJav(jav, lang)
-                            else SubSearch.find(query, lang)
+                            // Old app sources, all three.
+                            val list = SubSearch.findAll(query, lang).first
                             screen.runOnUiThread {
                                 subPicker = { i ->
                                     list.getOrNull(i)?.let { pick ->
@@ -1624,7 +1947,7 @@ class InlineVideoView(
                                     }
                                 }
                             }
-                            list.map { it.title }
+                            list.map { it.title + "\n" + it.sub }
                         } catch (_: Exception) { emptyList<String>() }
                         screen.runOnUiThread {
                             try { result.success(titles) } catch (_: Exception) { }
@@ -1633,6 +1956,15 @@ class InlineVideoView(
                 }
                 "subPick" -> {
                     subPicker?.invoke(call.argument<Int>("index") ?: -1)
+                    result.success(null)
+                }
+                "subPickList" -> {
+                    val idx = call.argument<List<Int>>("indices")
+                        ?: emptyList()
+                    // Old multi-select kept every download in a
+                    // library; mini player holds one track, so
+                    // the first selected is applied.
+                    idx.firstOrNull()?.let { subPicker?.invoke(it) }
                     result.success(null)
                 }
                 "setEnhance" -> {

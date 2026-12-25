@@ -748,16 +748,19 @@ class PlayerActivity : Activity() {
             // JAV code in the title gets its own first row: code
             // search only, like the old app (Ruposh 2026-12-25).
             val jav = SubSearch.javCode((heading?.text ?: "").toString())
+            // Old CC menu order (txm): Off, Translate to Bangla,
+            // Translate to Japanese, Search subtitles, Load from
+            // device. JAV code row + any-language translate are
+            // Ruposh's 2026-12-25 additions, kept in old places.
             val rows = mutableListOf("Off")
             if (jav != null) rows.add("JAV subtitle · $jav")
-            rows.addAll(listOf("Translate subtitle…",
-                "Search subtitles", "Load from device…", "Tracks in this stream",
+            rows.addAll(listOf("Translate to Bangla", "Translate to Japanese",
+                "Translate subtitle…", "Search subtitles",
+                "Load from device…", "Tracks in this stream",
                 "Shift 0.5s earlier", "Shift 0.5s later"))
             val off = if (jav != null) 1 else 0
             choose("Subtitles", rows, subSel, leftAlign = true,
-                note = if (jav != null)
-                    "Code দিয়ে subtitle খুঁজবে · তারপর যেকোনো language-এ translate"
-                else null) {
+                note = "Supports .srt and .vtt text subtitles.") {
                 when {
                     it == 0 -> {
                         subSel = 0
@@ -765,25 +768,23 @@ class PlayerActivity : Activity() {
                         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
                     }
-                    jav != null && it == 1 -> { subSel = 1; pickLanguage(jav) }
-                    it == 1 + off -> { subSel = 1 + off; pickTranslateLanguage() }
-                    it == 2 + off -> searchSubs()
-                    it == 3 + off -> {
+                    jav != null && it == 1 -> { subSel = 1; searchSubs(jav) }
+                    it == 1 + off -> { subSel = 1 + off; subs.translate("bn", "Bangla") }
+                    it == 2 + off -> { subSel = 2 + off; subs.translate("ja", "Japanese") }
+                    it == 3 + off -> { subSel = 3 + off; pickTranslateLanguage() }
+                    it == 4 + off -> searchSubs()
+                    it == 5 + off -> {
                         resumeAfterPick = p.isPlaying
                         try {
                             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
                                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 41)
                         } catch (e: Exception) {
-                            // No documents provider: toast, not crash;
-                            // playback was never paused for the picker.
                             resumeAfterPick = false
                             toast("File বাছার app পাওয়া যায়নি")
                         }
                     }
-                    // Clear external subs only when a track is really
-                    // picked: cancelling the sheet used to lose them.
-                    it == 4 + off -> pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") { subs.clear() }
-                    it == 5 + off -> { subs.shift(-500); toast("Subtitle 0.5s earlier") }
+                    it == 6 + off -> pick(C.TRACK_TYPE_TEXT, "Subtitle", "Off") { subs.clear() }
+                    it == 7 + off -> { subs.shift(-500); toast("Subtitle 0.5s earlier") }
                     else -> { subs.shift(500); toast("Subtitle 0.5s later") }
                 }
             }
@@ -2806,77 +2807,260 @@ class PlayerActivity : Activity() {
         }
     }
 
-    private fun searchSubs() {
+    /** Old app subtitle search (sbd dialog, exact copy): glass
+     *  sheet, back + search box + Search/Auto/Download, language
+     *  chips, checkbox results, multi-select then Download.
+     *  Sources: OpenSubtitles + Subdl (Worker, keys server-side)
+     *  + SubtitleCat, ranked like the old app. JAV title/query:
+     *  code only in the box. */
+    private fun searchSubs(initial: String? = null) {
+        if (isFinishing || isDestroyed) return
         val title = (heading?.text ?: "").toString()
-        val jav = SubSearch.javCode(title)
+        val jav0 = SubSearch.javCode(initial ?: title)
+        val langs = listOf(
+            "en" to "English", "bn" to "Bangla", "ja" to "Japanese",
+            "hi" to "Hindi", "ar" to "Arabic", "es" to "Spanish",
+            "fr" to "French", "de" to "German", "tr" to "Turkish",
+            "ru" to "Russian")
+        var lang = "en"
+        var busy = false
+        var results = listOf<SubSearch.Result>()
+        val sel = mutableSetOf<Int>()
+        val loaded = mutableSetOf<String>()
+
+        val dialog = android.app.Dialog(this)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        fun pill(text: String, primary: Boolean, action: () -> Unit) =
+            TextView(this).apply {
+                this.text = text
+                textSize = 15f
+                gravity = Gravity.CENTER
+                setPadding(dp(14), 0, dp(14), 0)
+                setTextColor(if (primary) Color.rgb(18, 18, 22) else Color.WHITE)
+                if (primary) setTypeface(typeface, android.graphics.Typeface.BOLD)
+                isClickable = true
+                background = glassBg(primary, false, 20)
+                setOnClickListener { action() }
+            }
         val input = android.widget.EditText(this).apply {
             setSingleLine()
             setTextColor(Color.WHITE)
             setHintTextColor(Color.argb(150, 255, 255, 255))
-            hint = "JAV code / movie name"
+            hint = if (jav0 != null) "JAV code" else "Movie or series name"
             textSize = 16f
-            setPadding(dp(16), dp(13), dp(16), dp(13))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
-                setColor(Color.argb(46, 255, 255, 255))
-                setStroke(dp(1), Color.argb(70, 255, 255, 255))
-            }
-            // JAV: code only in the box, never the long title.
-            setText(jav ?: title.replace(Regex("\\(.*?\\)|\\[.*?]"), "").trim())
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            background = glassBg(false, false, 20)
+            setText(initial ?: jav0 ?: title
+                .replace(Regex("\\(.*?\\)|\\[.*?]"), "").trim())
             setSelection(text.length)
         }
-        val box = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-            setPadding(dp(20), dp(6), dp(20), dp(2))
-            addView(input)
-            addView(android.widget.TextView(this@PlayerActivity).apply {
-                text = if (jav != null)
-                    "শুধু code দিয়েই খুঁজবে · SubtitleCat"
-                else "নাম দিয়ে খুঁজবে · SubtitleCat"
-                setTextColor(Color.argb(170, 255, 255, 255))
-                textSize = 12.5f
-                setPadding(dp(4), dp(8), dp(4), 0)
-            })
+        val msg = label("", 12.5f).apply { alpha = 0.75f }
+        val resultBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
-        val dialog = android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(if (jav != null) "JAV subtitle · $jav" else "Search subtitles")
-            .setView(box)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Search") { _, _ -> pickLanguage(input.text.toString().trim()) }
-        if (isFinishing || isDestroyed) return
-        try { dialog.show() } catch (e: Exception) { /* finishing race */ }
-    }
-
-    private fun pickLanguage(rawQuery: String) {
-        val query = rawQuery.take(200)
-        if (query.isEmpty()) return
-        val jav = SubSearch.javCode(query)
-        val codes = listOf("en", "bn", "ja", "hi", "ar")
-        choose(if (jav != null) "JAV subtitle · $jav" else "Language",
-            listOf("English", "Bangla", "Japanese", "Hindi", "Arabic"),
-            leftAlign = true,
-            note = if (jav != null)
-                "ওই language না থাকলে English আসবে · পরে Translate subtitle… দিয়ে বদলানো যাবে"
-            else null) { n ->
-            toast("Searching…")
+        lateinit var downloadBtn: TextView
+        lateinit var go: (Boolean) -> Unit
+        fun refreshDownload() {
+            downloadBtn.text =
+                if (sel.isEmpty()) "Download" else "Download (${sel.size})"
+            downloadBtn.alpha = if (sel.isEmpty() || busy) 0.4f else 1f
+        }
+        fun fill() {
+            resultBox.removeAllViews()
+            results.forEachIndexed { i, r ->
+                val on = i in sel
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    isClickable = true
+                    background = glassBg(on, false, 18)
+                    setOnClickListener {
+                        if (busy) return@setOnClickListener
+                        if (on) sel.remove(i) else sel.add(i)
+                        fill(); refreshDownload()
+                    }
+                }
+                row.addView(TextView(this).apply {
+                    text = when {
+                        on -> "☑"
+                        r.key in loaded -> "✔"
+                        else -> "☐"
+                    }
+                    textSize = 20f
+                    gravity = Gravity.CENTER
+                    setTextColor(if (on) Color.rgb(18, 18, 22) else Color.WHITE)
+                }, LinearLayout.LayoutParams(dp(34), -2))
+                val col = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                col.addView(TextView(this).apply {
+                    text = r.title
+                    textSize = 15f
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    setTextColor(if (on) Color.rgb(18, 18, 22) else Color.WHITE)
+                })
+                col.addView(TextView(this).apply {
+                    text = (if (i == 0 && results.size > 1) "★ " else "") + r.sub
+                    textSize = 11f
+                    alpha = 0.65f
+                    setTextColor(if (on) Color.rgb(18, 18, 22) else Color.WHITE)
+                })
+                row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+                resultBox.addView(row, LinearLayout.LayoutParams(-1, -2).apply {
+                    setMargins(0, dp(3), 0, dp(3))
+                })
+            }
+            refreshDownload()
+        }
+        fun download(auto: Boolean) {
+            if (busy || sel.isEmpty()) return
+            val idx = sel.sorted()
+            busy = true; refreshDownload()
             background({
-                if (jav != null) SubSearch.findJav(jav, codes[n])
-                else SubSearch.find(query, codes[n])
-            }) { found ->
-                if (found.isEmpty()) toast(
-                    if (jav != null) "$jav-এর subtitle পাওয়া যায়নি"
-                    else "কোনো subtitle পাওয়া যায়নি")
-                else choose(
-                    if (jav != null) "$jav · ${found.size} subtitle"
-                    else "${found.size} results · SubtitleCat",
-                    found.map { it.title }, searchable = true,
-                    leftAlign = true,
-                    note = "SubtitleCat · বাছলেই player-এ বসবে, video থামবে না") { i ->
-                    toast("Downloading…")
-                    background({ SubSearch.download(found[i]) }) { subs.load(it) }
+                var ok = 0
+                var first: String? = null
+                val errors = mutableListOf<String>()
+                for ((n, i) in idx.withIndex()) {
+                    runOnUiThread {
+                        msg.text = "Downloading ${n + 1} of ${idx.size}…"
+                    }
+                    try {
+                        val text = SubSearch.download(results[i])
+                        ok++
+                        if (first == null) first = text
+                        loaded.add(results[i].key)
+                    } catch (e: Exception) {
+                        errors.add(e.message ?: "failed")
+                    }
+                }
+                Triple(ok, first, errors)
+            }) { (ok, first, errors) ->
+                busy = false
+                sel.clear()
+                if (first != null) subs.load(first)
+                fill()
+                msg.text = listOfNotNull(
+                    if (ok > 1) "Downloaded $ok, first one loaded. Choose it in the CC menu."
+                    else if (ok > 0) "Loaded 1. Choose it in the CC menu." else null,
+                    errors.joinToString(" | ").ifEmpty { null }
+                ).joinToString(" ")
+                if (auto && ok > 0) dialog.dismiss()
+            }
+        }
+        go = go@{ auto ->
+            if (busy) return@go
+            val q = input.text.toString().trim().take(200)
+            if (q.isEmpty()) { toast("Type a movie or series name"); return@go }
+            busy = true
+            results = emptyList(); sel.clear(); fill()
+            msg.text = "Searching…"
+            background({
+                val jav = SubSearch.javCode(q)
+                var found = SubSearch.findAll(q, lang)
+                var note = ""
+                // Old app: nothing in the chosen language -> English.
+                if (found.first.isEmpty() && lang != "en") {
+                    val en = SubSearch.findAll(q, "en")
+                    if (en.first.isNotEmpty()) {
+                        found = en
+                        note = "English results (none found in the chosen language)"
+                    }
+                }
+                Triple(found.first, found.second, note)
+            }) { (found, errors, note) ->
+                busy = false
+                results = found
+                fill()
+                msg.text = when {
+                    found.isNotEmpty() -> note.ifEmpty {
+                        "Tap results to select them, then press Download."
+                    }
+                    else -> "Nothing found. Try a shorter name." +
+                        if (errors.isNotEmpty())
+                            " " + errors.joinToString(" | ") else ""
+                }
+                if (auto && found.isNotEmpty()) {
+                    sel.clear(); sel.add(0); fill()
+                    download(true)
                 }
             }
         }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(pill("‹", false) { dialog.dismiss() },
+                LinearLayout.LayoutParams(dp(44), dp(42)))
+            addView(input, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                setMargins(dp(8), 0, dp(8), 0)
+            })
+            addView(pill("Search", true) { go(false) },
+                LinearLayout.LayoutParams(-2, dp(42)))
+        }
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(pill("Auto", true) {
+                if (results.isEmpty()) go(true)
+                else { sel.clear(); sel.add(0); fill(); download(true) }
+            }, LinearLayout.LayoutParams(0, dp(42), 1f))
+            downloadBtn = pill("Download", true) { download(false) }
+            addView(downloadBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                setMargins(dp(8), 0, 0, 0)
+            })
+        }
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        fun fillChips() {
+            chipRow.removeAllViews()
+            for ((code, name) in langs) {
+                chipRow.addView(pill(name, code == lang) {
+                    lang = code; fillChips()
+                }, LinearLayout.LayoutParams(-2, dp(36)).apply {
+                    setMargins(0, 0, dp(6), 0)
+                })
+            }
+        }
+        fillChips()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = sheet()
+            addView(header)
+            addView(actions, LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, dp(8), 0, 0)
+            })
+            addView(android.widget.HorizontalScrollView(this@PlayerActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(chipRow)
+            }, LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, dp(8), 0, 0)
+            })
+            addView(msg)
+            addView(android.widget.ScrollView(this@PlayerActivity).apply {
+                addView(resultBox)
+            }, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+        input.setOnEditorActionListener { _, _, _ -> go(false); true }
+        dialog.setContentView(root)
+        dialog.setCanceledOnTouchOutside(true)
+        try { dialog.show() } catch (e: Exception) { return }
+        val dm = resources.displayMetrics
+        dialog.window?.apply {
+            setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setLayout(minOf(dp(680), (dm.widthPixels * 0.96f).toInt()),
+                (dm.heightPixels * 0.92f).toInt())
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                try { setBackgroundBlurRadius(50) } catch (e: Exception) { }
+            }
+        }
+        refreshDownload()
+        // Old app: opening with a name searches straight away.
+        if (input.text.toString().trim().isNotEmpty()) go(false)
     }
 
     private fun <T> background(work: () -> T, done: (T) -> Unit) {
@@ -3597,7 +3781,16 @@ private fun http(url: String, headers: Map<String, String> = emptyMap(), body: S
  *  this replaced never went live (it answers the health reply),
  *  so every search came back empty. No API keys in the app. */
 internal object SubSearch {
-    class Result(val title: String, val page: String, val lang: String)
+    class Result(val title: String, val page: String, val lang: String,
+                 val src: String = "sc", val sub: String = "SubtitleCat",
+                 val fileId: Long = 0L, val dlUrl: String = "",
+                 val downloads: Int = 0) {
+        val key: String get() = when (src) {
+            "os" -> "os:$fileId"
+            "sd" -> "sd:$dlUrl"
+            else -> "sc:$page#$lang"
+        }
+    }
     private const val SITE = "https://www.subtitlecat.com"
     private val HEADERS = mapOf(
         "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) " +
@@ -3786,7 +3979,169 @@ internal object SubSearch {
             }.thenBy { it.index }).map { it.value }.take(50)
     }
 
+    // Old app sources, all three: OpenSubtitles + Subdl +
+    // SubtitleCat. The first two need API keys: old app had
+    // them built in, new app must not (Ruposh 2026-12-23), so
+    // they go through the onair-ai Worker /subs2 route with
+    // keys in Worker secrets (worker snippet staged beside
+    // this file). SubtitleCat stays direct, no key.
+    private const val WORKER = "https://onair-ai.tausif01729.workers.dev"
+
+    private fun worker(body: JSONObject): JSONObject {
+        val text = decodeSubs(http("$WORKER/subs2",
+            mapOf("User-Agent" to "Onair v1.0"), body.toString()))
+        return JSONObject(text)
+    }
+
+    private fun findOs(q: String, lang: String,
+                       season: Int, episode: Int): List<Result> {
+        val j = worker(JSONObject().put("src", "os").put("q", q)
+            .put("lang", lang).put("season", season)
+            .put("episode", episode))
+        val data = j.optJSONArray("data") ?: return emptyList()
+        val out = mutableListOf<Result>()
+        for (i in 0 until data.length()) {
+            val d = data.optJSONObject(i) ?: continue
+            val a = d.optJSONObject("attributes") ?: continue
+            val f = a.optJSONArray("files")?.optJSONObject(0) ?: continue
+            val fid = f.optLong("file_id")
+            if (fid == 0L) continue
+            val fd = a.optJSONObject("feature_details")
+            val dl = a.optInt("download_count")
+            val sub = listOfNotNull("OpenSubtitles",
+                a.optString("language").ifEmpty { null },
+                fd?.optString("title")?.ifEmpty { null }?.let {
+                    it + (fd.optInt("year").takeIf { y -> y > 0 }
+                        ?.let { y -> " ($y)" } ?: "")
+                },
+                if (dl > 0) "$dl↓" else null).joinToString(" · ")
+            out.add(Result(
+                a.optString("release").ifEmpty {
+                    f.optString("file_name").ifEmpty {
+                        fd?.optString("title") ?: "?"
+                    }
+                }.take(160), "", lang, "os", sub, fid, "", dl))
+        }
+        return out
+    }
+
+    private fun findSd(q: String, lang: String,
+                       season: Int, episode: Int): List<Result> {
+        val j = worker(JSONObject().put("src", "sd").put("q", q)
+            .put("lang", lang).put("season", season)
+            .put("episode", episode))
+        if (j.optBoolean("status", true) == false) {
+            val err = j.optString("error").ifEmpty { j.optString("message") }
+            if (Regex("can't find|not found|no subtitle",
+                    RegexOption.IGNORE_CASE).containsMatchIn(err))
+                return emptyList()
+            throw java.io.IOException("Subdl: $err")
+        }
+        val subs = j.optJSONArray("subtitles") ?: return emptyList()
+        val out = mutableListOf<Result>()
+        for (i in 0 until subs.length()) {
+            val x = subs.optJSONObject(i) ?: continue
+            val url = x.optString("url")
+            if (url.isEmpty()) continue
+            val sub = listOfNotNull("Subdl",
+                x.optString("name").takeIf {
+                    it.isNotEmpty() && it != x.optString("release_name")
+                },
+                if (x.optInt("season") > 0 && x.optInt("episode") > 0)
+                    "S${x.optInt("season")}E${x.optInt("episode")}" else null,
+                if (x.optBoolean("hi")) "HI" else null)
+                .joinToString(" · ")
+            out.add(Result(
+                x.optString("release_name").ifEmpty {
+                    x.optString("name").ifEmpty { "?" }
+                }.take(160), "", lang, "sd", sub, 0L,
+                "https://dl.subdl.com$url"))
+        }
+        return out
+    }
+
+    /** Old sbTry + sbRank: all sources in parallel, one source
+     *  failing never hides the others, ranked by shared words,
+     *  season/episode, popularity. JAV code: SubtitleCat code
+     *  rows plus OpenSubtitles/Subdl code search. */
+    fun findAll(query: String, language: String):
+            Pair<List<Result>, List<String>> {
+        val jav = javCode(query)
+        val epRx = Regex(
+            "\\bS(?:eason)?\\s*(\\d{1,2})[\\s,._-]*(?:E|Ep|Episode)\\s*(\\d{1,3})\\b" +
+                "|\\b(\\d{1,2})x(\\d{1,3})\\b", RegexOption.IGNORE_CASE)
+        val m = if (jav == null) epRx.find(query) else null
+        val season = m?.let {
+            (it.groupValues[1].ifEmpty { it.groupValues[3] })
+                .toIntOrNull() ?: 0
+        } ?: 0
+        val episode = m?.let {
+            (it.groupValues[2].ifEmpty { it.groupValues[4] })
+                .toIntOrNull() ?: 0
+        } ?: 0
+        val q = jav ?: (if (m != null) query.replace(epRx, " ") else query)
+            .replace(Regex("\\s+"), " ").trim().ifEmpty { query.trim() }
+        val errors = java.util.Collections.synchronizedList(
+            mutableListOf<String>())
+        val found = java.util.Collections.synchronizedList(
+            mutableListOf<Result>())
+        fun leg(name: String, work: () -> List<Result>): Thread =
+            kotlin.concurrent.thread {
+                try { found.addAll(work()) }
+                catch (e: Exception) {
+                    errors.add("$name: ${e.message ?: "failed"}")
+                }
+            }
+        val threads = listOf(
+            leg("OpenSubtitles") { findOs(q, language, season, episode) },
+            leg("Subdl") { findSd(q, language, season, episode) },
+            leg("SubtitleCat") {
+                if (jav != null) findJav(jav, language)
+                else find(query, language).map {
+                    Result(it.title, it.page, it.lang, "sc",
+                        "SubtitleCat · Editor's Choice")
+                }
+            })
+        threads.forEach { it.join(45_000) }
+        val words = q.lowercase().split(Regex("[^a-z0-9]+"))
+            .filter { it.length > 2 }
+        val ep = if (season > 0 && episode > 0) Regex(
+            "(s0*$season[\\s._-]*e0*$episode" +
+                "|season[\\s._-]*0*$season[\\s._-]*episode[\\s._-]*0*$episode)(?!\\d)",
+            RegexOption.IGNORE_CASE) else null
+        val ranked = synchronized(found) { found.toList() }.withIndex().sortedWith(
+            compareByDescending<IndexedValue<Result>> { iv ->
+                val t = iv.value.title.lowercase()
+                words.count { it in t } * 3 +
+                    (if (ep?.containsMatchIn(iv.value.title) == true) 4 else 0) +
+                    kotlin.math.log10(iv.value.downloads + 1.0) +
+                    (if (iv.value.src == "os") 0.5 else 0.0)
+            }.thenBy { it.index }).map { it.value }.take(80)
+        return ranked to synchronized(errors) { errors.toList() }
+    }
+
     fun download(r: Result): String {
+        if (r.src == "os") {
+            val j = worker(JSONObject().put("src", "osdl")
+                .put("file_id", r.fileId))
+            val link = j.optString("link")
+            require(link.startsWith("https://")) {
+                "OpenSubtitles: " + j.optString("message")
+                    .ifEmpty { "no download link" }
+            }
+            val text = decodeSubs(http(link,
+                mapOf("User-Agent" to "Onair v1.0")))
+            require("-->" in text) { "OpenSubtitles: file is not a subtitle" }
+            return text
+        }
+        if (r.src == "sd") {
+            require(r.dlUrl.startsWith("https://dl.subdl.com/")) {
+                "Subdl: off-site link"
+            }
+            val text = decodeSubs(http(r.dlUrl))
+            require("-->" in text) { "Subdl: file is not a subtitle" }
+            return text
+        }
         val html = get(r.page)
         val all = mutableMapOf<String, String>()
         val re = Regex("id=\"download_([^\"]+)\"[^>]*?href=\"([^\"]+)\"")

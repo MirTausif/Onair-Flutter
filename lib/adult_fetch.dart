@@ -3969,9 +3969,11 @@ bool _pornhubApiAnswer(AdultFetchResult r) {
 
 Future<(List<JavItem>, bool, bool)> _pornhubApiSearch(
     String query, int page,
-    {String exactCode = '', int budgetSec = 10}) async {
+    {String exactCode = '',
+    int budgetSec = 10,
+    String host = 'www.pornhub.com'}) async {
   final bool browse = query.trim().isEmpty;
-  final String url = 'https://www.pornhub.com/webmasters/search'
+  final String url = 'https://$host/webmasters/search'
       '?search=${Uri.encodeQueryComponent(query.trim())}'
       '&thumbsize=large_hd&page=$page'
       '${browse ? '&ordering=newest' : ''}';
@@ -4058,6 +4060,131 @@ Future<(List<JavItem>, bool, bool)> _pornhubApiSearch(
   }
 }
 
+
+/// Pornhub only: listing legs in PARALLEL, first proven cards
+/// win. The serial API -> HTML -> render chain still seated
+/// nothing on the phone (e2441cb): a slow/walled API leg ate
+/// up to 15 s of the shared 23 s budget, leaving HTML a 2 s
+/// Dart leg and render ~4 s — every fallback starved behind
+/// the leg that was already failing. Now API (www, with a
+/// de.pornhub.com hedge at 5 s — live 2026-12-26 both answer
+/// the same webmasters JSON), the HTML listing and a delayed
+/// hidden render (Verify jar) race inside one 22 s deadline;
+/// no leg can starve another. Genuine API empty (no exact
+/// code) still returns reachable-empty, never Verify.
+Future<(List<JavItem>, bool, bool)> _pornhubListingRace(
+    AdultSite site, String query, int page,
+    {String exactCode = '', required String htmlUrl}) {
+  final Completer<(List<JavItem>, bool, bool)> done =
+      Completer<(List<JavItem>, bool, bool)>();
+  int pending = 0;
+  bool reachable = false;
+  bool blocked = false;
+  bool apiEmpty = false;
+  bool htmlEmpty = false;
+  final List<Timer> timers = <Timer>[];
+  void finish(List<JavItem> items) {
+    if (done.isCompleted) return;
+    for (final Timer t in timers) {
+      t.cancel();
+    }
+    done.complete((items, reachable || items.isNotEmpty, blocked));
+  }
+
+  void legDone() {
+    pending--;
+    if (pending <= 0) finish(<JavItem>[]);
+  }
+
+  void apiLeg(String host) {
+    pending++;
+    _pornhubApiSearch(query, page,
+            exactCode: exactCode, budgetSec: 18, host: host)
+        .then(((List<JavItem>, bool, bool) r) {
+      if (r.$1.isNotEmpty) {
+        reachable = true;
+        finish(r.$1);
+        return;
+      }
+      if (r.$2) reachable = true;
+      if (r.$3) blocked = true;
+      // Proven empty is authoritative only without an exact
+      // code (the code filter can empty a real answer).
+      if (r.$2 && exactCode.isEmpty) {
+        finish(<JavItem>[]);
+        return;
+      }
+      if (r.$2) {
+        apiEmpty = true;
+        if (htmlEmpty) { finish(<JavItem>[]); return; }
+      }
+      legDone();
+    }, onError: (Object _) => legDone());
+  }
+
+  apiLeg('www.pornhub.com');
+  // Hedge: www slow/walled on this VPN exit, de answers the
+  // same API (live-proven). Only if nothing seated by 5 s.
+  pending++;
+  timers.add(Timer(const Duration(seconds: 5), () {
+    if (done.isCompleted) {
+      legDone();
+      return;
+    }
+    pending--; // hedge slot becomes the de leg itself
+    apiLeg('de.pornhub.com');
+  }));
+  pending++;
+  _pornhubGet(htmlUrl, timeoutSec: 18, nativeReserveSec: 3)
+      .then((AdultFetchResult r) async {
+    if (r.ok && !done.isCompleted) {
+      final List<JavItem> items =
+          await parseListingBg(r.body, site, r.url, exactCode: exactCode);
+      if (items.isNotEmpty) {
+        reachable = true;
+        finish(items);
+        return;
+      }
+    }
+    if (r.blocked || _pornhubIsWall(r, page)) {
+      blocked = true;
+    } else if (r.ok) {
+      reachable = true;
+      htmlEmpty = true;
+      if (apiEmpty) { finish(<JavItem>[]); return; }
+    }
+    legDone();
+  }, onError: (Object _) => legDone());
+  // Hidden render (Verify clearance jar), delayed so a fast
+  // API/HTML answer never pays for a WebView; still a full
+  // 13 s of its own instead of the serial chain's leftovers.
+  pending++;
+  timers.add(Timer(const Duration(seconds: 7), () {
+    if (done.isCompleted) {
+      legDone();
+      return;
+    }
+    nativeHiddenPage(htmlUrl, waitFor: 'video', timeoutSec: 13)
+        .then((String? hp) async {
+      if (hp != null && hp.isNotEmpty && !done.isCompleted) {
+        final List<JavItem> items =
+            await parseListingBg(hp, site, htmlUrl, exactCode: exactCode);
+        if (items.isNotEmpty) {
+          reachable = true;
+          blocked = false;
+          finish(items);
+          return;
+        }
+      }
+      legDone();
+    }, onError: (Object _) => legDone());
+  }));
+  timers.add(Timer(const Duration(seconds: 22), () {
+    finish(<JavItem>[]);
+  }));
+  return done.future;
+}
+
 Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
     {int page = 1}) async {
   // MissAV only: whole-search budget clock. Plain main+mirrors
@@ -4083,15 +4210,12 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
     }
   }
   if (site.id == 'pornhub') {
-    final (List<JavItem> api, bool apiReachable, bool _) =
-        await _pornhubApiSearch(query, page,
+    final (List<JavItem> items, bool reach, bool block) =
+        await _pornhubListingRace(site, query, page,
             exactCode: code,
-            budgetSec: _pornhubLeftSec(pornhubClock, 23).clamp(6, 15));
-    if (api.isNotEmpty || apiReachable) {
-      return LiveSiteResult(site, api, false, false,
-          reachable: true);
-    }
-    // API walled/failed: HTML listing route below, unchanged.
+            htmlUrl: site.searchUrl(query, page: page));
+    return LiveSiteResult(site, items, block && !reach, false,
+        reachable: reach);
   }
   // 6 s per domain: main + two mirrors (MissAV ws/ai/live) must
   // fit inside liveSearchSite's 25 s cap — at 12 s each the cap
@@ -4336,21 +4460,3488 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
       reachable: reachable || items.isNotEmpty);
 }
 
-/// All enabled JAV sites in parallel. onSite fires as each site lands so
-/// Where/Source can grow progressively. Returns every site result.
+/// Enabled JAV sites in priority waves, never all 12 at once:
+/// SupJav, MissAV, JavHD and JavGuru start first (the necessary
+/// live sources Ruposh named), the rest follow in site order
+/// through the same 4 lanes browse/category already use. All 12
+/// parallel saturated the VPN pipe + hidden-render cap, most
+/// legs timed out with nothing, and Where showed catalogue
+/// links only (phone 2026-12-26). onSite fires as each site
+/// lands so Where/Source grows progressively; return order
+/// stays priority-then-site order. Scheduling only — every
+/// site's own search path (JavHD included) is untouched.
 Future<List<LiveSiteResult>> liveSearchJav(String query,
     {Set<String>? enabled,
+    int page = 1,
+    void Function(LiveSiteResult)? onSite}) async {
+  const List<String> priority = <String>[
+    'supjav',
+    'missav',
+    'javhd',
+    'javguru',
+  ];
+  final List<AdultSite> enabledSites = javSites
+      .where((AdultSite s) => enabled == null || enabled.contains(s.id))
+      .toList();
+  final List<AdultSite> sites = <AdultSite>[
+    for (final String id in priority)
+      ...enabledSites.where((AdultSite s) => s.id == id),
+    ...enabledSites.where((AdultSite s) => !priority.contains(s.id)),
+  ];
+  final List<LiveSiteResult?> out =
+      List<LiveSiteResult?>.filled(sites.length, null);
+  int next = 0;
+  Future<void> worker() async {
+    while (next < sites.length) {
+      final int k = next++;
+      final LiveSiteResult r =
+          await liveSearchSite(sites[k], query, page: page);
+      out[k] = r;
+      if (onSite != null) onSite(r);
+    }
+  }
+
+  await Future.wait(<Future<void>>[
+    for (int w = 0; w < 4 && w < sites.length; w++) worker()
+  ]);
+  return out.cast<LiveSiteResult>();
+}
+
+const Map<String, String> _jvtSupjav = <String, String>{
+  "30％off": "30%ef%bc%85off",
+  "3p&4p": "3p4p",
+  "4hr+": "4hr",
+  "4k": "4k",
+  "50％offキャンペーン第16弾": "50%ef%bc%85off%e3%82%ad%e3%83%a3%e3%83%b3%e3%83%9a%e3%83%bc%e3%83%b3%e7%ac%ac16%e5%bc%be",
+  "69": "69",
+  "acme&orgasm": "acmeorgasm",
+  "action": "action",
+  "adopted daughter": "adopted-daughter",
+  "affair": "affair",
+  "ai-generated works": "ai-generated-works",
+  "amateur": "amateur",
+  "anal": "anal",
+  "anal sex (ts)": "anal-sex-ts",
+  "anchorwoman": "anchorwoman",
+  "anime characters": "anime-characters",
+  "athlete": "athlete",
+  "aunt": "aunt",
+  "av actress": "av-actress",
+  "av open 2014 heavyweight": "av-open-2014-heavyweight",
+  "av open 2014 middleweight": "av-open-2014-middleweight",
+  "av open 2014 super heavyweight": "av-open-2014-super-heavyweight",
+  "av open 2015 actress dept.": "av-open-2015-actress-dept",
+  "av open 2015 amateur dept.": "av-open-2015-amateur-dept",
+  "av open 2015 maiden dept.": "av-open-2015-maiden-dept",
+  "av open 2015 mania / fetish dept.": "av-open-2015-mania-fetish-dept",
+  "av open 2015 milf dept.": "av-open-2015-milf-dept",
+  "av open 2015 planning dept.": "av-open-2015-planning-dept",
+  "av open 2015 sm / hard dept.": "av-open-2015-sm-hard-dept",
+  "av open 2016 amateur dept.": "av-open-2016-amateur-dept",
+  "av open 2016 drama/documentary dept.": "av-open-2016-drama-documentary-dept",
+  "av open 2016 hardcore dept.": "av-open-2016-hardcore-dept",
+  "av open 2016 maiden dept.": "av-open-2016-maiden-dept",
+  "av open 2016 mania/fetish dept.": "av-open-2016-mania-fetish-dept",
+  "av open 2016 milf/housewife dept.": "av-open-2016-milf-housewife-dept",
+  "av open 2016 planning dept.": "av-open-2016-planning-dept",
+  "av open 2016 variety dept.": "av-open-2016-variety-dept",
+  "av open 2018 actress dept": "av-open-2018-actress-dept",
+  "av open 2018 amateur dept": "av-open-2018-amateur-dept",
+  "av open 2018 hard dept": "av-open-2018-hard-dept",
+  "av open 2018 housewife/milf dept": "av-open-2018-housewife-milf-dept",
+  "av open 2018 maiden dept": "av-open-2018-maiden-dept",
+  "av open 2018 mania/fetish dept": "av-open-2018-mania-fetish-dept",
+  "av open 2018 planning dept": "av-open-2018-planning-dept",
+  "avopen 2017 actress dept": "avopen-2017-actress-dept",
+  "avopen 2017 amatuer dept": "avopen-2017-amatuer-dept",
+  "avopen 2017 documentary dept": "avopen-2017-documentary-dept",
+  "avopen 2017 drama dept": "avopen-2017-drama-dept",
+  "avopen 2017 fetish dept": "avopen-2017-fetish-dept",
+  "avopen 2017 girl dept": "avopen-2017-girl-dept",
+  "avopen 2017 hardcore dept": "avopen-2017-hardcore-dept",
+  "avopen 2017 maniac dept": "avopen-2017-maniac-dept",
+  "avopen 2017 mature dept": "avopen-2017-mature-dept",
+  "avopen 2017 planning dept": "avopen-2017-planning-dept",
+  "back": "back",
+  "bareback": "bareback",
+  "bath": "bath",
+  "bbw": "bbw",
+  "beautiful girl": "beautiful-girl",
+  "beauty shop": "beauty-shop",
+  "best&omnibus": "bestomnibus",
+  "big tits": "big-tits",
+  "bitch": "bitch",
+  "black actor": "black-actor",
+  "blazer": "blazer",
+  "bloomers": "bloomers",
+  "blowjob": "blowjob",
+  "body conscious": "body-conscious",
+  "bondage": "bondage",
+  "booth girl": "booth-girl",
+  "breast milk": "breast-milk",
+  "breast peeker": "breast-peeker",
+  "breasts": "breasts",
+  "bride": "bride",
+  "bride&young wife": "brideyoung-wife",
+  "bukkake": "bukkake",
+  "bunny girl": "bunny-girl",
+  "bus guide": "bus-guide",
+  "business attire": "business-attire",
+  "busty fetish": "busty-fetish",
+  "butt": "butt",
+  "candle": "candle",
+  "car sex": "car-sex",
+  "catgirl": "catgirl",
+  "cervix": "cervix",
+  "cheerleader": "cheerleader",
+  "cheongsam": "cheongsam",
+  "close up": "close-up",
+  "club activities&manager": "club-activities-manager",
+  "companion": "companion",
+  "conceived": "conceived",
+  "confinement": "confinement",
+  "cosplay": "cosplay",
+  "cosplay costumes": "cosplay-costumes",
+  "couple": "couple",
+  "cowgirl": "cowgirl",
+  "creampie": "creampie",
+  "cross dressing": "cross-dressing",
+  "cuckold": "cuckold",
+  "cumshot": "cumshot",
+  "cunnilingus": "cunnilingus",
+  "dance": "dance",
+  "date": "date",
+  "daughter": "daughter",
+  "debut": "debut",
+  "debut production": "debut-production",
+  "deep throating": "deep-throating",
+  "delusion": "delusion",
+  "digital mosaic": "digital-mosaic",
+  "dildo": "dildo",
+  "dirty words": "dirty-words",
+  "documentary": "documentary",
+  "doll": "doll",
+  "drama": "drama",
+  "egg vibrator": "egg-vibrator",
+  "elder male": "elder-male",
+  "electric massager": "electric-massager",
+  "entertainer": "entertainer",
+  "erotic wear": "erotic-wear",
+  "evil": "evil",
+  "experience confession": "experience-confession",
+  "exposure": "exposure",
+  "facesitting": "facesitting",
+  "facials": "facials",
+  "fan appreciation": "fan-appreciation",
+  "fantasy": "fantasy",
+  "fc2ppv": "fc2ppv",
+  "female boss": "female-boss",
+  "female college student": "female-college-student",
+  "female doctor": "female-doctor",
+  "female investigator": "female-investigator",
+  "female ninja": "female-ninja",
+  "female teacher": "female-teacher",
+  "female warrior": "female-warrior",
+  "fetish": "fetish",
+  "fighters": "fighters",
+  "fighting action": "fighting-action",
+  "finger fuck": "finger-fuck",
+  "fisting": "fisting",
+  "flexible": "flexible",
+  "footjob": "footjob",
+  "for women": "for-women",
+  "foreign objects": "foreign-objects",
+  "futanari": "futanari",
+  "g cup": "g-cup",
+  "gal": "gal",
+  "gangbang": "gangbang",
+  "girl": "girl",
+  "glasses": "glasses",
+  "granny": "granny",
+  "handjob": "handjob",
+  "historical play": "historical-play",
+  "horror": "horror",
+  "hospital&clinic": "hospital-clinic",
+  "hot spring": "hot-spring",
+  "hotel": "hotel",
+  "how to": "how-to",
+  "huge butt": "huge-butt",
+  "huge cock": "huge-cock",
+  "humiliation": "humiliation",
+  "idol": "idol",
+  "image video": "image-video",
+  "impromptu sex": "impromptu-sex",
+  "instructor": "instructor",
+  "insult": "insult",
+  "interview": "interview",
+  "javplayer decensored": "javplayer-decensored",
+  "jet映像他30％off": "jet%e6%98%a0%e5%83%8f%e4%bb%9630%ef%bc%85off",
+  "kimono&mourning": "kimonomourning",
+  "kiss": "kiss",
+  "knee socks": "knee-socks",
+  "landlady&hostess": "landladyhostess",
+  "leg fetish": "leg-fetish",
+  "leotard": "leotard",
+  "lesbian": "lesbian",
+  "lesbian kiss": "lesbian-kiss",
+  "lingerie": "lingerie",
+  "long boots": "long-boots",
+  "look-alike": "look-alike",
+  "loose socks": "loose-socks",
+  "lotion": "lotion",
+  "love": "love",
+  "maid": "maid",
+  "male squirting": "male-squirting",
+  "married woman": "married-woman",
+  "masked": "masked",
+  "massage": "massage",
+  "masturbation": "masturbation",
+  "masturbation support": "masturbation-support",
+  "mature woman": "mature-woman",
+  "mini": "mini",
+  "mini skirt": "mini-skirt",
+  "miss": "miss",
+  "mistress": "mistress",
+  "model": "model",
+  "molester": "molester",
+  "mother": "mother",
+  "multiple story": "multiple-story",
+  "muscle": "muscle",
+  "naked apron": "naked-apron",
+  "nampa": "nampa",
+  "nasty&hardcore": "nastyhardcore",
+  "nice ass": "nice-ass",
+  "no bra": "no-bra",
+  "no undies": "no-undies",
+  "nose hook": "nose-hook",
+  "nude": "nude",
+  "nurse": "nurse",
+  "ol": "ol",
+  "older sister": "older-sister",
+  "original collaboration": "original-collaboration",
+  "otaku": "otaku",
+  "other asian": "other-asian",
+  "other fetish": "other-fetish",
+  "outdoors": "outdoors",
+  "oversea import": "oversea-import",
+  "pantyhose": "pantyhose",
+  "planning": "planning",
+  "pov": "pov",
+  "prank": "prank",
+  "pregnant woman": "pregnant-woman",
+  "premature ejaculation": "premature-ejaculation",
+  "promiscuity": "promiscuity",
+  "prostitutes": "prostitutes",
+  "race queen": "race-queen",
+  "receptionist": "receptionist",
+  "reserved role": "reserved-role",
+  "restraint": "restraint",
+  "restraints": "restraints",
+  "reversed role": "reversed-role",
+  "riding facesitting": "riding-facesitting",
+  "risky mosaic": "risky-mosaic",
+  "rolling back eyes&fainting": "rolling-back-eyesfainting",
+  "sailor suit": "sailor-suit",
+  "school girls": "school-girls",
+  "school stuff": "school-stuff",
+  "school swimsuit": "school-swimsuit",
+  "school uniform": "school-uniform",
+  "secretary": "secretary",
+  "sex conversion&feminized": "sex-conversionfeminized",
+  "sexy": "sexy",
+  "sexy legs": "sexy-legs",
+  "sf": "sf",
+  "shaved": "shaved",
+  "sister": "sister",
+  "slave": "slave",
+  "slender": "slender",
+  "slut": "slut",
+  "sm": "sm",
+  "soapland": "soapland",
+  "solowork": "solowork",
+  "special effects": "special-effects",
+  "sport": "sport",
+  "squirting": "squirting",
+  "stepmother": "stepmother",
+  "stewardess": "stewardess",
+  "subjectivity": "subjectivity",
+  "submissive men": "submissive-men",
+  "submissive woman": "submissive-woman",
+  "subordinates&colleagues": "subordinatescolleagues",
+  "sun tan": "sun-tan",
+  "sweat": "sweat",
+  "swimsuit": "swimsuit",
+  "swingers": "swingers",
+  "taiwan model": "taiwan-model",
+  "tall": "tall",
+  "tentacle": "tentacle",
+  "tickling": "tickling",
+  "time stop": "time-stop",
+  "tits": "tits",
+  "titty fuck": "titty-fuck",
+  "toy": "toy",
+  "training": "training",
+  "transformed heroine": "transformed-heroine",
+  "transsexual": "transsexual",
+  "travel": "travel",
+  "tsundere": "tsundere",
+  "tutor": "tutor",
+  "ultra-huge tits": "ultra-huge-tits",
+  "underwear": "underwear",
+  "uniform": "uniform",
+  "user submission": "user-submission",
+  "various professions": "various-professions",
+  "vibe": "vibe",
+  "virgin": "virgin",
+  "virgin man": "virgin-man",
+  "voyeur": "voyeur",
+  "waitress": "waitress",
+  "white actress": "white-actress",
+  "widow": "widow",
+  "yoga": "yoga",
+  "yukata": "yukata",
+  "ハーレム": "%e3%83%8f%e3%83%bc%e3%83%ac%e3%83%a0",
+  "ミクロ": "%e3%83%9f%e3%82%af%e3%83%ad",
+};
+
+const Map<String, String> _jvtJavgg = <String, String>{
+  "*****-kei": "kei",
+  "クンニ": "%e3%82%af%e3%83%b3%e3%83%8b",
+  "スレンダー": "%e3%82%b9%e3%83%ac%e3%83%b3%e3%83%80%e3%83%bc",
+  "パイズリ": "%e3%83%91%e3%82%a4%e3%82%ba%e3%83%aa",
+  "パイパン": "%e3%83%91%e3%82%a4%e3%83%91%e3%83%b3",
+  "ハイビジョン": "%e3%83%8f%e3%82%a4%e3%83%93%e3%82%b8%e3%83%a7%e3%83%b3",
+  "フェラ": "%e3%83%95%e3%82%a7%e3%83%a9",
+  "中出し": "%e4%b8%ad%e5%87%ba%e3%81%97",
+  "偷窥": "%e5%81%b7%e7%aa%a5",
+  "口内発射": "%e5%8f%a3%e5%86%85%e7%99%ba%e5%b0%84",
+  "巨乳": "%e5%b7%a8%e4%b9%b3",
+  "手コキ": "%e6%89%8b%e3%82%b3%e3%82%ad",
+  "獵豔": "%e7%8d%b5%e8%b1%94",
+  "生ハメ・生姦": "%e7%94%9f%e3%83%8f%e3%83%a1%e3%83%bb%e7%94%9f%e5%a7%a6",
+  "痴女": "%e7%97%b4%e5%a5%b3",
+  "纺录片": "%e7%ba%ba%e5%bd%95%e7%89%87",
+  "美乳": "%e7%be%8e%e4%b9%b3",
+  "美尻": "%e7%be%8e%e5%b0%bb",
+  "美脚": "%e7%be%8e%e8%84%9a",
+  "야동": "%ec%95%bc%eb%8f%99",
+  "0930": "0930",
+  "10's": "10s",
+  "1080p": "1080p",
+  "10mu": "10mu",
+  "18 years old": "18-years-old",
+  "18-year-old": "18-year-old",
+  "19 years old": "19-years-old",
+  "1pon": "1pon",
+  "2 ejaculations": "2-ejaculations",
+  "20 years old": "20-years-old",
+  "20-year-old": "20-year-old",
+  "3p": "3p",
+  "3p / 4p": "3p-4p",
+  "3p・4p": "3p%e3%83%bb4p",
+  "4 hours or more": "4-hours-or-more",
+  "40% off sale for delusional people": "40-off-sale-for-delusional-people",
+  "4hr+": "4hr",
+  "4k": "4k",
+  "4p": "4p",
+  "5p": "5p",
+  "60fps": "60fps",
+  "69": "69",
+  "69 style": "69-style",
+  "8kvr": "8kvr",
+  "a companion": "a-companion",
+  "a drama": "a-drama",
+  "a great variety of occupations": "a-great-variety-of-occupations",
+  "a little charming": "a-little-charming",
+  "a pair of sashes": "a-pair-of-sashes",
+  "a photo": "a-photo",
+  "a rare mosquito": "a-rare-mosquito",
+  "a salmon": "a-salmon",
+  "a single work": "a-single-work",
+  "a***e": "ae",
+  "abroad": "abroad",
+  "absolute": "absolute",
+  "absolutely fantasia": "absolutely-fantasia",
+  "absolutely fantasy": "absolutely-fantasy",
+  "abundance": "abundance",
+  "abuse": "abuse",
+  "academy uniform": "academy-uniform",
+  "acme": "acme",
+  "acme · orgasm": "acme-%c2%b7-orgasm",
+  "acme orgasm": "acme-orgasm",
+  "action": "action",
+  "action & fighting": "action-fighting",
+  "actress": "actress",
+  "actress best": "actress-best",
+  "actress best / omnibus": "actress-best-omnibus",
+  "actress best compilation": "actress-best-compilation",
+  "actress massage bar": "actress-massage-bar",
+  "actress massage stick": "actress-massage-stick",
+  "actress masturbation stick": "actress-masturbation-stick",
+  "actress vibrator": "actress-vibrator",
+  "adopted daughter": "adopted-daughter",
+  "adult": "adult",
+  "adult summer campaign": "adult-summer-campaign",
+  "adultery": "adultery",
+  "aerial lady": "aerial-lady",
+  "aesthetic massage": "aesthetic-massage",
+  "affair": "affair",
+  "age fifty": "age-fifty",
+  "ahegao": "ahegao",
+  "ai-generated works": "ai-generated-works",
+  "akuma drama": "akuma-drama",
+  "ali pagoda": "ali-pagoda",
+  "alien": "alien",
+  "amateur": "amateur",
+  "amateur porn": "amateur-porn",
+  "amount of work": "amount-of-work",
+  "anal": "anal",
+  "anal creampie": "anal-creampie",
+  "anal cumshot": "anal-cumshot",
+  "anal fetish": "anal-fetish",
+  "anal intercourse": "anal-intercourse",
+  "anal licking": "anal-licking",
+  "anal penetration atm": "anal-penetration-atm",
+  "anal play": "anal-play",
+  "anal sex": "anal-sex",
+  "anal sex (cross-dressing man)": "anal-sex-cross-dressing-man",
+  "anchorwoman": "anchorwoman",
+  "anime character": "anime-character",
+  "anime characters": "anime-characters",
+  "anime cosplay": "anime-cosplay",
+  "appearance": "appearance",
+  "approaching a woman": "approaching-a-woman",
+  "approaching women": "approaching-women",
+  "ashley": "ashley",
+  "asian actress": "asian-actress",
+  "asmr": "asmr",
+  "ass": "ass",
+  "ass fetish": "ass-fetish",
+  "ass lover": "ass-lover",
+  "assembly": "assembly",
+  "athlete": "athlete",
+  "attractive mature lady": "attractive-mature-lady",
+  "aunt": "aunt",
+  "auntie": "auntie",
+  "av actress": "av-actress",
+  "av idol": "av-idol",
+  "av loves campaign": "av-loves-campaign",
+  "av open 2014 heavyweight": "av-open-2014-heavyweight",
+  "av open 2014 middleweight": "av-open-2014-middleweight",
+  "av女優": "av%e5%a5%b3%e5%84%aa",
+  "baby face": "baby-face",
+  "back": "back",
+  "back option": "back-option",
+  "bald": "bald",
+  "bareback": "bareback",
+  "bath": "bath",
+  "batter spear": "batter-spear",
+  "bbw": "bbw",
+  "bdsm": "bdsm",
+  "bearish trader": "bearish-trader",
+  "beautiful (well-shaped) breasts": "beautiful-well-shaped-breasts",
+  "beautiful big breasts": "beautiful-big-breasts",
+  "beautiful breasts": "beautiful-breasts",
+  "beautiful butt": "beautiful-butt",
+  "beautiful buttocks": "beautiful-buttocks",
+  "beautiful feet": "beautiful-feet",
+  "beautiful girl": "beautiful-girl",
+  "beautiful girl movie": "beautiful-girl-movie",
+  "beautiful legs": "beautiful-legs",
+  "beautiful mature woman": "beautiful-mature-woman",
+  "beautiful pussy": "beautiful-pussy",
+  "beautiful skin": "beautiful-skin",
+  "beautiful tits": "beautiful-tits",
+  "beautiful woman": "beautiful-woman",
+  "beauty": "beauty",
+  "beauty and massage": "beauty-and-massage",
+  "beauty big tits": "beauty-big-tits",
+  "beauty salon": "beauty-salon",
+  "beauty salons and massages": "beauty-salons-and-massages",
+  "beauty shop": "beauty-shop",
+  "beauty treatment": "beauty-treatment",
+  "beauty venus campaign": "beauty-venus-campaign",
+  "being cuckolded": "being-cuckolded",
+  "best": "best",
+  "best / omnibus": "best-omnibus",
+  "best of / compilation": "best-of-compilation",
+  "best of actresses - compilation": "best-of-actresses-compilation",
+  "best/compilation": "best-compilation",
+  "big ass": "big-ass",
+  "big asses": "big-asses",
+  "big breast fetish": "big-breast-fetish",
+  "big breasts": "big-breasts",
+  "big butt": "big-butt",
+  "big chestnut": "big-chestnut",
+  "big cock": "big-cock",
+  "big cock / big cock": "big-cock-big-cock",
+  "big dick": "big-dick",
+  "big dick / big dick": "big-dick-big-dick",
+  "big dick / cock": "big-dick-cock",
+  "big dick / huge penis": "big-dick-huge-penis",
+  "big dick and big cock": "big-dick-and-big-cock",
+  "big dick/huge cock": "big-dick-huge-cock",
+  "big dick/huge dick": "big-dick-huge-dick",
+  "big sale": "big-sale",
+  "big sale part 2": "big-sale-part-2",
+  "big sister": "big-sister",
+  "big tits": "big-tits",
+  "big tits lover": "big-tits-lover",
+  "big vibrator": "big-vibrator",
+  "bikini": "bikini",
+  "binaural": "binaural",
+  "binding and bondage": "binding-and-bondage",
+  "bitch": "bitch",
+  "bizarre": "bizarre",
+  "black actor": "black-actor",
+  "black hair": "black-hair",
+  "black man": "black-man",
+  "black people": "black-people",
+  "black performer": "black-performer",
+  "blindfold": "blindfold",
+  "blond hair": "blond-hair",
+  "blonde": "blonde",
+  "bloomers": "bloomers",
+  "blow": "blow",
+  "blow job": "blow-job",
+  "blowjob": "blowjob",
+  "blowjob without": "blowjob-without",
+  "blu-ray": "blu-ray",
+  "body conscious": "body-conscious",
+  "body education clothes": "body-education-clothes",
+  "bodycon": "bodycon",
+  "bondage": "bondage",
+  "bondage / bondage": "bondage-bondage",
+  "boob job": "boob-job",
+  "booth girl": "booth-girl",
+  "boyish": "boyish",
+  "breast": "breast",
+  "breast fetish": "breast-fetish",
+  "breast love habit": "breast-love-habit",
+  "breast milk": "breast-milk",
+  "breast peeker": "breast-peeker",
+  "breast sex": "breast-sex",
+  "breasts": "breasts",
+  "breeding": "breeding",
+  "bride": "bride",
+  "bride, young wife": "bride-young-wife",
+  "bristle": "bristle",
+  "bristles": "bristles",
+  "brush down": "brush-down",
+  "brutal": "brutal",
+  "brutality": "brutality",
+  "bukkake": "bukkake",
+  "bunny girl": "bunny-girl",
+  "bus guide": "bus-guide",
+  "bus tour guide": "bus-tour-guide",
+  "business": "business",
+  "business attire": "business-attire",
+  "business suit": "business-suit",
+  "busty fetish": "busty-fetish",
+  "butt": "butt",
+  "butt fetish": "butt-fetish",
+  "cabaret and sex industry workers": "cabaret-and-sex-industry-workers",
+  "cabaret girls and prostitutes": "cabaret-girls-and-prostitutes",
+  "campaign girl": "campaign-girl",
+  "candle": "candle",
+  "candle drippings": "candle-drippings",
+  "car sex": "car-sex",
+  "carib": "carib",
+  "casanova / glory quest / prestige sale": "casanova-glory-quest-prestige-sale",
+  "cat cosplay": "cat-cosplay",
+  "cat ears / animal type": "cat-ears-animal-type",
+  "catgirl": "catgirl",
+  "caucasian": "caucasian",
+  "caucasian actress": "caucasian-actress",
+  "celeb": "celeb",
+  "celebrity": "celebrity",
+  "cervix": "cervix",
+  "ch*ldhoodfriend": "chldhoodfriend",
+  "ch*ldminder": "chldminder",
+  "changer": "changer",
+  "character": "character",
+  "cheating": "cheating",
+  "cheating wife": "cheating-wife",
+  "cheating wife, cheating wife, ntr": "cheating-wife-cheating-wife-ntr",
+  "cheating/being cheated on/ntr": "cheating-being-cheated-on-ntr",
+  "cheerleader": "cheerleader",
+  "cheon man": "cheon-man",
+  "cheongsam": "cheongsam",
+  "cherry boy": "cherry-boy",
+  "china": "china",
+  "china av": "china-av",
+  "chinese av": "chinese-av",
+  "chinese dress": "chinese-dress",
+  "chinese porn": "chinese-porn",
+  "chinese uncensored": "chinese-uncensored",
+  "chubby": "chubby",
+  "cleaning blowjob": "cleaning-blowjob",
+  "cleaning fellatio": "cleaning-fellatio",
+  "cleavage": "cleavage",
+  "climax": "climax",
+  "close up": "close-up",
+  "close-up of a specific area": "close-up-of-a-specific-area",
+  "close-up photography": "close-up-photography",
+  "clothes": "clothes",
+  "clothing": "clothing",
+  "club activities / manager": "club-activities-manager",
+  "club activities/managers": "club-activities-managers",
+  "club hostess & sex worker": "club-hostess-sex-worker",
+  "club manager": "club-manager",
+  "coarse hair": "coarse-hair",
+  "collaboration with the original work": "collaboration-with-the-original-work",
+  "collaborative work": "collaborative-work",
+  "collection": "collection",
+  "collection of stories": "collection-of-stories",
+  "college girl": "college-girl",
+  "college student": "college-student",
+  "college students": "college-students",
+  "comedy": "comedy",
+  "commencement": "commencement",
+  "companion": "companion",
+  "competitive swimming/school swimsuit": "competitive-swimming-school-swimsuit",
+  "competitive swimming/school swimsuits": "competitive-swimming-school-swimsuits",
+  "competitive swimming/school swimwear": "competitive-swimming-school-swimwear",
+  "compilation": "compilation",
+  "complete appearance": "complete-appearance",
+  "completely original": "completely-original",
+  "conceived": "conceived",
+  "conception": "conception",
+  "confessional": "confessional",
+  "confinement": "confinement",
+  "confuse": "confuse",
+  "constraints": "constraints",
+  "constriction": "constriction",
+  "continuous lie": "continuous-lie",
+  "convulsions": "convulsions",
+  "coprophagy": "coprophagy",
+  "cosplay": "cosplay",
+  "cosplay (dressing in costume": "cosplay-dressing-in-costume",
+  "cosplay costumes": "cosplay-costumes",
+  "cosplayers": "cosplayers",
+  "couple": "couple",
+  "couple swapping": "couple-swapping",
+  "cowgirl": "cowgirl",
+  "cowgirl position": "cowgirl-position",
+  "creampie": "creampie",
+  "cross dresser": "cross-dresser",
+  "cross dressing": "cross-dressing",
+  "cross-dressing / male cross-dressers": "cross-dressing-male-cross-dressers",
+  "cross-dressing/male girl": "cross-dressing-male-girl",
+  "crossdresser": "crossdresser",
+  "crossdressing/male-to-female transvestite": "crossdressing-male-to-female-transvestite",
+  "cruel": "cruel",
+  "cruel expression": "cruel-expression",
+  "csk campaign": "csk-campaign",
+  "cuckold": "cuckold",
+  "cuckold / cuckold": "cuckold-cuckold",
+  "cuckold / cuckold / ntr": "cuckold-cuckold-ntr",
+  "cuckolding": "cuckolding",
+  "cuckolding/being cuckolded": "cuckolding-being-cuckolded",
+  "cuckolding/cuckolding": "cuckolding-cuckolding",
+  "cuckoldry": "cuckoldry",
+  "cum": "cum",
+  "cum swallowing": "cum-swallowing",
+  "cum-in-mouth": "cum-in-mouth",
+  "cumshot": "cumshot",
+  "cunnilingus": "cunnilingus",
+  "cusco": "cusco",
+  "customs": "customs",
+  "cute": "cute",
+  "hood friend": "childhood-friend",
+  "h cup": "h-cup",
+  "h*******m": "hm",
+  "hair salon": "hair-salon",
+  "hairless": "hairless",
+  "half": "half",
+  "hand job": "hand-job",
+  "hand man": "hand-man",
+  "hand massage": "hand-massage",
+  "hand-striped spear": "hand-striped-spear",
+  "handjob": "handjob",
+  "hands in": "hands-in",
+  "hard sex": "hard-sex",
+  "hardcore": "hardcore",
+  "harem": "harem",
+  "harlem": "harlem",
+  "hd uncensored": "hd-uncensored",
+  "hdtv": "hdtv",
+  "health soap": "health-soap",
+  "hermaphrodite": "hermaphrodite",
+  "heyzo": "heyzo",
+  "hi-def": "hi-def",
+  "hi-vision": "hi-vision",
+  "high": "high",
+  "high definition": "high-definition",
+  "high quality": "high-quality",
+  "high quality vr": "high-quality-vr",
+  "high resolution": "high-resolution",
+  "high school girl": "high-school-girl",
+  "high school girls": "high-school-girls",
+  "high vision": "high-vision",
+  "historical play": "historical-play",
+  "hitting spear": "hitting-spear",
+  "homemade": "homemade",
+  "horror": "horror",
+  "horse race": "horse-race",
+  "hospital / clinic": "hospital-clinic",
+  "hospitals and clinics": "hospitals-and-clinics",
+  "hostess": "hostess",
+  "hostess / sex worker": "hostess-sex-worker",
+  "hostess/prostitute": "hostess-prostitute",
+  "hostesses": "hostesses",
+  "hostesses and prostitutes": "hostesses-and-prostitutes",
+  "hot spring": "hot-spring",
+  "hot springs": "hot-springs",
+  "hotel": "hotel",
+  "housewife": "housewife",
+  "housewife / housewife": "housewife-housewife",
+  "how to": "how-to",
+  "huge breasts": "huge-breasts",
+  "huge butt": "huge-butt",
+  "huge cock": "huge-cock",
+  "huge dick - large dick": "huge-dick-large-dick",
+  "huge penis": "huge-penis",
+  "huge tits": "huge-tits",
+  "humiliation": "humiliation",
+  "hunting": "hunting",
+  "hypnosis": "hypnosis",
+  "ish face": "childish-face",
+  "i cup": "i-cup",
+  "idol": "idol",
+  "idol / celebrity": "idol-celebrity",
+  "idol / entertainer": "idol-entertainer",
+  "idol artist": "idol-artist",
+  "idol video": "idol-video",
+  "idols & entertainers": "idols-entertainers",
+  "idols and celebrities": "idols-and-celebrities",
+  "idols and entertainers": "idols-and-entertainers",
+  "illicit": "illicit",
+  "image video": "image-video",
+  "immediate oral": "immediate-oral",
+  "immediate oral intercourse": "immediate-oral-intercourse",
+  "immediate oral sex": "immediate-oral-sex",
+  "immediate saddle": "immediate-saddle",
+  "immediate sex": "immediate-sex",
+  "immediately fuck": "immediately-fuck",
+  "immediately saddle": "immediately-saddle",
+  "impregnate": "impregnate",
+  "impregnation": "impregnation",
+  "impromptu sex": "impromptu-sex",
+  "indecent language": "indecent-language",
+  "individual photography": "individual-photography",
+  "individual shooting": "individual-shooting",
+  "infidelity": "infidelity",
+  "inner clothing": "inner-clothing",
+  "innocent": "innocent",
+  "inserted foreign object": "inserted-foreign-object",
+  "inside the car": "inside-the-car",
+  "instant sex": "instant-sex",
+  "instructor": "instructor",
+  "insult": "insult",
+  "insults": "insults",
+  "intercourse": "intercourse",
+  "intermission during a performance (e.g. variety show": "intermission-during-a-performance-e-g-variety-show",
+  "internal ejaculation": "internal-ejaculation",
+  "interview": "interview",
+  "intestinal irrigation": "intestinal-irrigation",
+  "intravaginal (anal": "intravaginal-anal",
+  "intravaginal (anal, etc.) ejaculation": "intravaginal-anal-etc-ejaculation",
+  "introduction video": "introduction-video",
+  "introduction video piece": "introduction-video-piece",
+  "irama": "irama",
+  "irrumatio": "irrumatio",
+  "irrumatio (fellatio wherein the majority of movement is performed by the felatee)": "irrumatio-fellatio-wherein-the-majority-of-movement-is-performed-by-the-felatee",
+  "d cup": "d-cup",
+  "d***k girl": "dk-girl",
+  "dance": "dance",
+  "dark": "dark",
+  "dark system": "dark-system",
+  "date": "date",
+  "dating": "dating",
+  "daughter gacha": "daughter-gacha",
+  "daughter/adopted daughter": "daughter-adopted-daughter",
+  "daydream": "daydream",
+  "daydreamers": "daydreamers",
+  "de m": "de-m",
+  "dead drunk": "dead-drunk",
+  "debt": "debt",
+  "debut": "debut",
+  "debut production": "debut-production",
+  "debut work": "debut-work",
+  "decatin": "decatin",
+  "deep throat": "deep-throat",
+  "deep throating": "deep-throating",
+  "deepthroat": "deepthroat",
+  "defecation": "defecation",
+  "delicate": "delicate",
+  "delivery only": "delivery-only",
+  "delusion": "delusion",
+  "delusion group": "delusion-group",
+  "delusional": "delusional",
+  "delusional tribe": "delusional-tribe-emmanuelle-serre",
+  "delusional tribe, emmanuelle 40% off sale": "delusional-tribe-emmanuelle-40-off-sale",
+  "delusional tribe's top 100 hits of the second half of 2022": "delusional-tribes-top-100-hits-of-the-second-half-of-2022",
+  "demon": "demon",
+  "demon squid": "demon-squid",
+  "departure": "departure",
+  "deputy life": "deputy-life",
+  "deputy prime minister": "deputy-prime-minister",
+  "detention": "detention",
+  "devil": "devil",
+  "digimo": "digimo",
+  "digital modelling": "digital-modelling",
+  "digital mosaic": "digital-mosaic",
+  "dildo": "dildo",
+  "dirty": "dirty",
+  "dirty talk": "dirty-talk",
+  "dirty words": "dirty-words",
+  "distribution only": "distribution-only",
+  "dmm": "dmm",
+  "dmm division": "dmm-division",
+  "dmm exclusive": "dmm-exclusive",
+  "dmm independent": "dmm-independent",
+  "dmm single": "dmm-single",
+  "do m": "do-m",
+  "documentary": "documentary",
+  "documentary piece": "documentary-piece",
+  "dod genre sale (mature woman/married woman)": "dod-genre-sale-mature-woman-married-woman",
+  "doggystyle": "doggystyle",
+  "doll": "doll",
+  "domination": "domination",
+  "drag": "drag",
+  "drama": "drama",
+  "drinking parties / group dates": "drinking-parties-group-dates",
+  "drinking party": "drinking-party",
+  "drinking party/mixer": "drinking-party-mixer",
+  "drinking urine": "drinking-urine",
+  "drug": "drug",
+  "drugs": "drugs",
+  "drugs and aphrodisiacs": "drugs-and-aphrodisiacs",
+  "drunkenly": "drunkenly",
+  "during life": "during-life",
+  "dvd tashiki": "dvd-tashiki",
+  "dvd tashiro": "dvd-tashiro",
+  "dvd torrent": "dvd-torrent",
+  "e cup": "e-cup",
+  "egg vibrator": "egg-vibrator",
+  "eighteen years old": "eighteen-years-old",
+  "ejaculate twice": "ejaculate-twice",
+  "ejaculation": "ejaculation",
+  "ejaculation onto partner's face": "ejaculation-onto-partners-face",
+  "elder male": "elder-male",
+  "elder sister": "elder-sister",
+  "electric machine": "electric-machine",
+  "electric massager": "electric-massager",
+  "emanuel": "emanuel",
+  "embarrassment": "embarrassment",
+  "emmaniel": "emmaniel",
+  "emmanuel": "emmanuel",
+  "emmanuelle 40% off sale": "emmanuelle-40-off-sale",
+  "emmanuelle serre": "emmanuelle-serre",
+  "employee/coworker": "employee-coworker",
+  "emulsion": "emulsion",
+  "enema": "enema",
+  "entertainer": "entertainer",
+  "entertainment": "entertainment",
+  "erotic": "erotic",
+  "erotic clothing": "erotic-clothing",
+  "erotic massage": "erotic-massage",
+  "erotic videos": "erotic-videos",
+  "erotic wear": "erotic-wear",
+  "erotic/hardcore": "erotic-hardcore",
+  "esp. as a manga character": "esp-as-a-manga-character",
+  "esthetic": "esthetic",
+  "esthetic massage": "esthetic-massage",
+  "esthetician": "esthetician",
+  "esthetics": "esthetics",
+  "esthetics and massage": "esthetics-and-massage",
+  "esthetics/massage": "esthetics-massage",
+  "etc.)": "etc",
+  "etc.) ejaculation": "etc-ejaculation",
+  "evil": "evil",
+  "evil drama": "evil-drama",
+  "exclusive": "exclusive",
+  "exclusive distribution": "exclusive-distribution",
+  "exclusive release": "exclusive-release",
+  "exclusive streaming": "exclusive-streaming",
+  "experience confession": "experience-confession",
+  "exposed face": "exposed-face",
+  "exposure": "exposure",
+  "eyes-roll-back": "eyes-roll-back",
+  "eyes-roll-back, fainting": "eyes-roll-back-fainting",
+  "f cup": "f-cup",
+  "face riding": "face-riding",
+  "face shot": "face-shot",
+  "face sitting": "face-sitting",
+  "face-faced": "face-faced",
+  "facesitting": "facesitting",
+  "facial": "facial",
+  "facial cumshot": "facial-cumshot",
+  "facial ejaculation": "facial-ejaculation",
+  "facial expression": "facial-expression",
+  "facials": "facials",
+  "fainting": "fainting",
+  "fair skin": "fair-skin",
+  "fair-skinned": "fair-skinned",
+  "fall big sale": "fall-big-sale",
+  "fan appreciation": "fan-appreciation",
+  "fan appreciation and visit": "fan-appreciation-and-visit",
+  "fan appreciation/ home visit": "fan-appreciation-home-visit",
+  "fan appreciation/visit": "fan-appreciation-visit",
+  "fantasy": "fantasy",
+  "fanza exclusive": "fanza-exclusive",
+  "fanza exclusive distribution": "fanza-exclusive-distribution",
+  "fart": "fart",
+  "fat woman": "fat-woman",
+  "fc2 uncensored/censored": "fc2-uncensored-censored",
+  "fc2ppv": "fc2ppv",
+  "featured actress": "featured-actress",
+  "fellatio": "fellatio",
+  "female": "female",
+  "female anchor": "female-anchor",
+  "female announcer": "female-announcer",
+  "female boss": "female-boss",
+  "female college student": "female-college-student",
+  "female detective": "female-detective",
+  "female disguise": "female-disguise",
+  "female doctor": "female-doctor",
+  "female dominance": "female-dominance",
+  "female ejaculation": "female-ejaculation",
+  "female employee": "female-employee",
+  "female inspector": "female-inspector",
+  "female investigator": "female-investigator",
+  "female kiss": "female-kiss",
+  "female medical student": "female-medical-student",
+  "female mercenary": "female-mercenary",
+  "female ninja": "female-ninja",
+  "female pervert": "female-pervert",
+  "female porn star": "female-porn-star",
+  "female same-sex love": "female-same-sex-love",
+  "female same-sex relationship": "female-same-sex-relationship",
+  "female soldier": "female-soldier",
+  "female student": "female-student",
+  "female superior": "female-superior",
+  "female teacher": "female-teacher",
+  "female top": "female-top",
+  "female university student": "female-university-student",
+  "female warrior": "female-warrior",
+  "feramono": "feramono",
+  "ferramono": "ferramono",
+  "fetish": "fetish",
+  "fifty": "fifty",
+  "fighters": "fighters",
+  "fighting action": "fighting-action",
+  "fill your crotch 40% off sale": "fill-your-crotch-40-off-sale",
+  "finger fuck": "finger-fuck",
+  "finger insertion": "finger-insertion",
+  "finger man": "finger-man",
+  "fingering": "fingering",
+  "first creampie": "first-creampie",
+  "first experience": "first-experience",
+  "first name": "first-name",
+  "first name photo": "first-name-photo",
+  "first person name": "first-person-name",
+  "first person photography": "first-person-photography",
+  "first shoot": "first-shoot",
+  "first shot": "first-shot",
+  "first time filming": "first-time-filming",
+  "first-person perspective": "first-person-perspective",
+  "first-time photograph": "first-time-photograph",
+  "fist": "fist",
+  "fisting": "fisting",
+  "flexible": "flexible",
+  "flexible body": "flexible-body",
+  "flirting": "flirting",
+  "flower": "flower",
+  "flower blister": "flower-blister",
+  "flower nymphomaniac": "flower-nymphomaniac",
+  "flowers": "flowers",
+  "foot crossing": "foot-crossing",
+  "foot fetish": "foot-fetish",
+  "foot job": "foot-job",
+  "football": "football",
+  "footjob": "footjob",
+  "for distribution only": "for-distribution-only",
+  "for streaming only": "for-streaming-only",
+  "for vr only": "for-vr-only",
+  "for women": "for-women",
+  "foreign imports": "foreign-imports",
+  "foreign object insertion": "foreign-object-insertion",
+  "foreign objects": "foreign-objects",
+  "foreigner": "foreigner",
+  "forties": "forties",
+  "forty years old": "forty-years-old",
+  "friends with benefits": "friends-with-benefits",
+  "fucking": "fucking",
+  "full hd (fhd)": "full-hd-fhd",
+  "full high definition (fhd)": "full-high-definition-fhd",
+  "futanari": "futanari",
+  "g cup": "g-cup",
+  "g-spot": "g-spot",
+  "g*******g": "gg",
+  "gag comedy": "gag-comedy",
+  "gal": "gal",
+  "gangbang": "gangbang",
+  "gathering": "gathering",
+  "gender reassignment/female transformation": "gender-reassignment-female-transformation",
+  "genital close-up": "genital-close-up",
+  "get her pregnant": "get-her-pregnant",
+  "girimoza": "girimoza",
+  "girl": "girl",
+  "glasses": "glasses",
+  "glory quest 40% off sale": "glory-quest-40-off-sale",
+  "god milk": "god-milk",
+  "gokkun": "gokkun",
+  "golden shower": "golden-shower",
+  "gonzo": "gonzo",
+  "grandma": "grandma",
+  "grandmother": "grandmother",
+  "grandpa": "grandpa",
+  "granny": "granny",
+  "graphic violence": "graphic-violence",
+  "gravure": "gravure",
+  "gravure idol": "gravure-idol",
+  "great style": "great-style",
+  "grimosa": "grimosa",
+  "groping": "groping",
+  "group sex": "group-sex",
+  "gulp": "gulp",
+  "gw great thanksgiving festival": "gw-great-thanksgiving-festival",
+  "gym clothes": "gym-clothes",
+  "gym clothes / bloomers": "gym-clothes-bloomers",
+  "gym wear / bloomers": "gym-wear-bloomers",
+  "gymnastics uniform/bloomers": "gymnastics-uniform-bloomers",
+  "gyno exam": "gyno-exam",
+  "j": "j",
+  "j◯": "j%e2%97%af",
+  "japanese": "japanese",
+  "japanese clothes and mourning clothes": "japanese-clothes-and-mourning-clothes",
+  "japanese clothes/mourning clothes": "japanese-clothes-mourning-clothes",
+  "japanese clothes/yukata": "japanese-clothes-yukata",
+  "japanese clothing and yukata": "japanese-clothing-and-yukata",
+  "japanese clothing/yukata": "japanese-clothing-yukata",
+  "jd": "jd",
+  "jet video 40% off sale": "jet-video-40-off-sale",
+  "joint 40% off sale": "joint-40-off-sale",
+  "joint 40% off sale of 7 manufacturers": "joint-40-off-sale-of-7-manufacturers",
+  "joint party": "joint-party",
+  "jumping": "jumping",
+  "kakuiro role": "kakuiro-role",
+  "kakuro performance": "kakuro-performance",
+  "karen": "karen",
+  "kazuiro performance": "kazuiro-performance",
+  "kichiku": "kichiku",
+  "kimono": "kimono",
+  "kimono / yukata": "kimono-yukata",
+  "kimono and yukata": "kimono-and-yukata",
+  "kimono/mourning clothes": "kimono-mourning-clothes",
+  "kin8": "kin8",
+  "kiss": "kiss",
+  "kiss / kiss": "kiss-kiss",
+  "kissing": "kissing",
+  "kissing and kissing": "kissing-and-kissing",
+  "kmp group super deals 40% off sale": "kmp-group-super-deals-40-off-sale",
+  "knee socks": "knee-socks",
+  "knee-high socks": "knee-high-socks",
+  "kupaa": "kupaa",
+  "lady": "lady",
+  "lady / daughter": "lady-daughter",
+  "landlady": "landlady",
+  "landlady / hostess": "landlady-hostess",
+  "latex": "latex",
+  "launch": "launch",
+  "layer": "layer",
+  "lecturer": "lecturer",
+  "leeks": "leeks",
+  "leg fetish": "leg-fetish",
+  "leotard": "leotard",
+  "leotards": "leotards",
+  "lesbian": "lesbian",
+  "lesbian kiss": "lesbian-kiss",
+  "lesbian kissing": "lesbian-kissing",
+  "lesbians": "lesbians",
+  "lewd and hard-core": "lewd-and-hard-core",
+  "lewd habit": "lewd-habit",
+  "lewd/hard": "lewd-hard",
+  "lewd/hardcore": "lewd-hardcore",
+  "licking": "licking",
+  "light skin": "light-skin",
+  "limited time sale": "limited-time-sale",
+  "lingerie": "lingerie",
+  "lizard": "lizard",
+  "local close-up": "local-close-up",
+  "local special photo": "local-special-photo",
+  "local up": "local-up",
+  "long boots": "long-boots",
+  "long hair": "long-hair",
+  "look-alike": "look-alike",
+  "lookalike": "lookalike",
+  "loose socks": "loose-socks",
+  "lori": "lori",
+  "lost clothes": "lost-clothes",
+  "lost people in line": "lost-people-in-line",
+  "lotion": "lotion",
+  "lotion and oil": "lotion-and-oil",
+  "lotion oil": "lotion-oil",
+  "lotions and oils": "lotions-and-oils",
+  "love": "love",
+  "love affair": "love-affair",
+  "love for breasts": "love-for-breasts",
+  "love habit": "love-habit",
+  "lovely breast habit": "lovely-breast-habit",
+  "lover": "lover",
+  "m man": "m-man",
+  "m woman": "m-woman",
+  "m-jo": "m-jo",
+  "m-type guy": "m-type-guy",
+  "magic gal": "magic-gal",
+  "magical girl": "magical-girl",
+  "maid": "maid",
+  "main viewing angle": "main-viewing-angle",
+  "male ejaculation": "male-ejaculation",
+  "male squirting": "male-squirting",
+  "male virgin": "male-virgin",
+  "man squirting": "man-squirting",
+  "manners and customs": "manners-and-customs",
+  "many p": "many-p",
+  "married woman": "married-woman",
+  "married woman/housewife": "married-woman-housewife",
+  "married women/housewives": "married-women-housewives",
+  "martial arts": "martial-arts",
+  "masculine male (homosexual or transexual)": "masculine-male-homosexual-or-transexual",
+  "mask": "mask",
+  "masked": "masked",
+  "masks": "masks",
+  "masochist": "masochist",
+  "masochist man": "masochist-man",
+  "massage": "massage",
+  "massage & reflexology": "massage-reflexology",
+  "massage and reflexology": "massage-and-reflexology",
+  "massage girl": "massage-girl",
+  "massage parlor": "massage-parlor",
+  "massage reflex": "massage-reflex",
+  "massage refre": "massage-refre",
+  "massage stick": "massage-stick",
+  "massage/refreshment": "massage-refreshment",
+  "master": "master",
+  "master magnum": "master-magnum",
+  "masterbation": "masterbation",
+  "masturbation": "masturbation",
+  "masturbation stick": "masturbation-stick",
+  "masturbation support": "masturbation-support",
+  "mature and married woman campaign": "mature-and-married-woman-campaign",
+  "mature woman": "mature-woman",
+  "men's esthetic": "mens-esthetic",
+  "men's esthetics": "mens-esthetics",
+  "menes": "menes",
+  "mercenary": "mercenary",
+  "mercury & firststar 50% off sale": "mercury-firststar-50-off-sale",
+  "mercury firststar 40% off sale": "mercury-firststar-40-off-sale",
+  "milf": "milf",
+  "milk": "milk",
+  "milk habit": "milk-habit",
+  "milk intercourse": "milk-intercourse",
+  "milky lotion": "milky-lotion",
+  "mini": "mini",
+  "mini series": "mini-series",
+  "mini skirt": "mini-skirt",
+  "mini system": "mini-system",
+  "mini-style": "mini-style",
+  "mini-type": "mini-type",
+  "minimal mosaic": "minimal-mosaic",
+  "minimalist train": "minimalist-train",
+  "minimum": "minimum",
+  "miniskirt": "miniskirt",
+  "mischief": "mischief",
+  "miss": "miss",
+  "miss hippopotamus": "miss-hippopotamus",
+  "miss kyaba / miss customs": "miss-kyaba-miss-customs",
+  "missing": "missing",
+  "missionary position": "missionary-position",
+  "mistress": "mistress",
+  "model": "model",
+  "modest": "modest",
+  "molester": "molester",
+  "mom": "mom",
+  "mom friends": "mom-friends",
+  "monomer work": "monomer-work",
+  "moodyz campaign": "moodyz-campaign",
+  "more than 16 hours of footage": "more-than-16-hours-of-footage",
+  "mother": "mother",
+  "mother-in-law": "mother-in-law",
+  "motion": "motion",
+  "mourning": "mourning",
+  "mousozoku": "mousozoku",
+  "ms. m": "ms-m",
+  "muchimuchi": "muchimuchi",
+  "multi-p": "multi-p",
+  "multiple": "multiple",
+  "multiple episodes": "multiple-episodes",
+  "multiple story": "multiple-story",
+  "multiply": "multiply",
+  "muscle": "muscle",
+  "muscular": "muscular",
+  "my favorite amateur": "my-favorite-amateur",
+  "naejo": "naejo",
+  "naive": "naive",
+  "naked apron": "naked-apron",
+  "name": "name",
+  "nampa": "nampa",
+  "nasty": "nasty",
+  "nasty / hard": "nasty-hard",
+  "nasty / hard system": "nasty-hard-system",
+  "neat": "neat",
+  "neat and clean": "neat-and-clean",
+  "neat system": "neat-system",
+  "neglect": "neglect",
+  "new daughter": "new-daughter",
+  "new year's eve sale": "new-years-eve-sale",
+  "newcomer": "newcomer",
+  "newcomers debut one after another!": "newcomers-debut-one-after-another",
+  "newly shot photos": "newly-shot-photos",
+  "next group thanks festival": "next-group-thanks-festival",
+  "nice ass": "nice-ass",
+  "nice butt": "nice-butt",
+  "nipple": "nipple",
+  "nipple licking": "nipple-licking",
+  "no bra": "no-bra",
+  "no moza": "no-moza",
+  "no panties": "no-panties",
+  "no underwear": "no-underwear",
+  "no undies": "no-undies",
+  "non-nude erotica": "non-nude-erotica",
+  "nose fuck": "nose-fuck",
+  "nose hook": "nose-hook",
+  "nothing": "nothing",
+  "ntr": "ntr",
+  "nude": "nude",
+  "number of horse races": "number-of-horse-races",
+  "nurse": "nurse",
+  "nurse / nurse": "nurse-nurse",
+  "nymphomaniac": "nymphomaniac",
+  "object insertion": "object-insertion",
+  "obscene clothing": "obscene-clothing",
+  "obscene language": "obscene-language",
+  "obscenity writing": "obscenity-writing",
+  "off paco": "off-paco",
+  "office lady": "office-lady",
+  "officer": "officer",
+  "oil": "oil",
+  "ol": "ol",
+  "old lady": "old-lady",
+  "old latin": "old-latin",
+  "old man": "old-man",
+  "old playmates": "old-playmates",
+  "old wife": "old-wife",
+  "old wife and *****": "old-wife-and",
+  "old woman": "old-woman",
+  "older sister": "older-sister",
+  "older sister/younger sister": "older-sister-younger-sister",
+  "omnibus": "omnibus",
+  "onasapo": "onasapo",
+  "oral ejaculation": "oral-ejaculation",
+  "oral firing": "oral-firing",
+  "oral intercourse": "oral-intercourse",
+  "oral sex": "oral-sex",
+  "orgasm": "orgasm",
+  "orgy": "orgy",
+  "original": "original",
+  "original collaboration": "original-collaboration",
+  "original work collaboration": "original-work-collaboration",
+  "orima": "orima",
+  "otaku": "otaku",
+  "other asian": "other-asian",
+  "other fetish": "other-fetish",
+  "other fetishes": "other-fetishes",
+  "other love affairs": "other-love-affairs",
+  "other love interests": "other-love-interests",
+  "other traits": "other-traits",
+  "out of the": "out-of-the",
+  "outdoor": "outdoor",
+  "outdoor / exposure": "outdoor-exposure",
+  "outdoor and exposure": "outdoor-and-exposure",
+  "outdoor/exposed": "outdoor-exposed",
+  "outdoors": "outdoors",
+  "outdoors・exposure": "outdoors%e3%83%bbexposure",
+  "outdoors/exposed": "outdoors-exposed",
+  "outflow": "outflow",
+  "outstanding sensitivity": "outstanding-sensitivity",
+  "over 16 hours": "over-16-hours",
+  "over 4 hours": "over-4-hours",
+  "oversea import": "oversea-import",
+  "overthrow": "overthrow",
+  "p activity": "p-activity",
+  "paco": "paco",
+  "paipan": "paipan",
+  "paisley": "paisley",
+  "paizuri": "paizuri",
+  "pajamas": "pajamas",
+  "panties": "panties",
+  "panty hose and tights": "panty-hose-and-tights",
+  "panty shot": "panty-shot",
+  "panty shots": "panty-shots",
+  "pantyhose": "pantyhose",
+  "pantyhose and tights": "pantyhose-and-tights",
+  "pantyhose mono": "pantyhose-mono",
+  "pantyhose tights": "pantyhose-tights",
+  "paranoid (person)": "paranoid-person",
+  "peach butt": "peach-butt",
+  "pee": "pee",
+  "peeping": "peeping",
+  "peeping and peeping": "peeping-and-peeping",
+  "personal experience confession": "personal-experience-confession",
+  "personal photo shoot": "personal-photo-shoot",
+  "personal photoshoot": "personal-photoshoot",
+  "pervert": "pervert",
+  "petite": "petite",
+  "photographing or filming of sex": "photographing-or-filming-of-sex",
+  "physical education clothes": "physical-education-clothes",
+  "physical works": "physical-works",
+  "pick up": "pick-up",
+  "picking up girls": "picking-up-girls",
+  "pickup": "pickup",
+  "piece of music": "piece-of-music",
+  "piss drinking": "piss-drinking",
+  "pissing": "pissing",
+  "pissing / leakage": "pissing-leakage",
+  "plan": "plan",
+  "planning": "planning",
+  "play": "play",
+  "plump": "plump",
+  "pooping": "pooping",
+  "porchio": "porchio",
+  "porn video": "porn-video",
+  "portio": "portio",
+  "post": "post",
+  "posts": "posts",
+  "pov": "pov",
+  "prank": "prank",
+  "pranks": "pranks",
+  "pregnancy": "pregnancy",
+  "pregnant": "pregnant",
+  "pregnant woman": "pregnant-woman",
+  "premature ejaculation": "premature-ejaculation",
+  "premium spring campaign coupon eligibility": "premium-spring-campaign-coupon-eligibility",
+  "prestige group autumn planning festival": "prestige-group-autumn-planning-festival",
+  "prestige up to 40% off sale": "prestige-up-to-40-off-sale",
+  "prestige up to 50% off sale": "prestige-up-to-50-off-sale",
+  "pretty": "pretty",
+  "pretty clean": "pretty-clean",
+  "pretty girl": "pretty-girl",
+  "pretty tits": "pretty-tits",
+  "priestess": "priestess",
+  "princess": "princess",
+  "princess & mademoiselle": "princess-mademoiselle",
+  "private tutor": "private-tutor",
+  "private window": "private-window",
+  "prodigy": "prodigy",
+  "professional student": "professional-student",
+  "profit": "profit",
+  "promiscuity": "promiscuity",
+  "promiscuous": "promiscuous",
+  "prostitute": "prostitute",
+  "prostitutes": "prostitutes",
+  "pubic hair": "pubic-hair",
+  "pubic hairless": "pubic-hairless",
+  "pure": "pure",
+  "purity": "purity",
+  "queen": "queen",
+  "quickie": "quickie",
+  "rabbit girl": "rabbit-girl",
+  "race queen": "race-queen",
+  "raw": "raw",
+  "raw insertion": "raw-insertion",
+  "raw saddle": "raw-saddle",
+  "raw sex": "raw-sex",
+  "raw vaginal cum shot": "raw-vaginal-cum-shot",
+  "real": "real",
+  "rebecca and bagus 40% off sale": "rebecca-and-bagus-40-off-sale",
+  "receptionist": "receptionist",
+  "relationship sex": "relationship-sex",
+  "reluctant": "reluctant",
+  "reprint": "reprint",
+  "reserved": "reserved",
+  "reserved role": "reserved-role",
+  "restraint": "restraint",
+  "restraints": "restraints",
+  "reverse naan": "reverse-naan",
+  "reverse number": "reverse-number",
+  "reverse pick-up": "reverse-pick-up",
+  "reversed role": "reversed-role",
+  "review bonus": "review-bonus",
+  "ringtone": "ringtone",
+  "risky mosaic": "risky-mosaic",
+  "rolling back eyes / fainting": "rolling-back-eyes-fainting",
+  "ropes & ties": "ropes-ties",
+  "rotor": "rotor",
+  "rough": "rough",
+  "ruby 40% off sale": "ruby-40-off-sale",
+  "ryoso shuji": "ryoso-shuji",
+  "s********l": "sl",
+  "s******n": "sn",
+  "s1 campaign": "s1-campaign",
+  "sadism": "sadism",
+  "sailor suit": "sailor-suit",
+  "sailor uniform": "sailor-uniform",
+  "sailor's suit": "sailors-suit",
+  "sale (limited time)": "sale-limited-time",
+  "sale items": "sale-items",
+  "same-sex love": "same-sex-love",
+  "sample video": "sample-video",
+  "santa": "santa",
+  "school": "school",
+  "school girls": "school-girls",
+  "school story": "school-story",
+  "school stuff": "school-stuff",
+  "school swimming": "school-swimming",
+  "school swimsuit": "school-swimsuit",
+  "school swimsuits": "school-swimsuits",
+  "school uniform": "school-uniform",
+  "school uniforms": "school-uniforms",
+  "school work": "school-work",
+  "school works": "school-works",
+  "schoolgirl": "schoolgirl",
+  "sci-fi": "sci-fi",
+  "science fiction": "science-fiction",
+  "scum's wish": "scums-wish",
+  "secretary": "secretary",
+  "seeding": "seeding",
+  "selfie": "selfie",
+  "semen": "semen",
+  "sensitive": "sensitive",
+  "series": "series",
+  "serious": "serious",
+  "sex change/female transformation": "sex-change-female-transformation",
+  "sex conversion / feminized": "sex-conversion-feminized",
+  "sex education": "sex-education",
+  "sex slave": "sex-slave",
+  "sex toys": "sex-toys",
+  "sexual disturbance": "sexual-disturbance",
+  "sexual harassment": "sexual-harassment",
+  "sexual harassment training": "sexual-harassment-training",
+  "sexual intercourse": "sexual-intercourse",
+  "sexy": "sexy",
+  "sexy legs": "sexy-legs",
+  "sf": "sf",
+  "sh*ta": "shta",
+  "sh*tacon": "shtacon",
+  "shame": "shame",
+  "shame and humiliation": "shame-and-humiliation",
+  "shaved": "shaved",
+  "shaved bread": "shaved-bread",
+  "shaved panties": "shaved-panties",
+  "shaved pubic area": "shaved-pubic-area",
+  "shaved pussy": "shaved-pussy",
+  "shayin": "shayin",
+  "shemale": "shemale",
+  "shibari": "shibari",
+  "shokushu": "shokushu",
+  "short hair": "short-hair",
+  "short stature": "short-stature",
+  "shortcut": "shortcut",
+  "show your face": "show-your-face",
+  "shower": "shower",
+  "shrimp": "shrimp",
+  "shyness": "shyness",
+  "silk": "silk",
+  "single body work": "single-body-work",
+  "single piece": "single-piece",
+  "single work": "single-work",
+  "sister": "sister",
+  "sister / sister": "sister-sister",
+  "six nine": "six-nine",
+  "skirt mono": "skirt-mono",
+  "slave": "slave",
+  "slender": "slender",
+  "slender body": "slender-body",
+  "slut": "slut",
+  "slutty and hard": "slutty-and-hard",
+  "sm": "sm",
+  "small": "small",
+  "small and small breasts": "small-and-small-breasts",
+  "small boobs": "small-boobs",
+  "small breasts": "small-breasts",
+  "small breasts / small breasts": "small-breasts-small-breasts",
+  "small breasts and small breasts": "small-breasts-and-small-breasts",
+  "small breasts/tiny breasts": "small-breasts-tiny-breasts",
+  "small milk": "small-milk",
+  "small molecule": "small-molecule",
+  "small tits": "small-tits",
+  "soaked in sweat": "soaked-in-sweat",
+  "soapland": "soapland",
+  "soapland girl": "soapland-girl",
+  "sod / big tits / fetishes sale": "sod-big-tits-fetishes-sale",
+  "sod group 40% off sale": "sod-group-40-off-sale",
+  "soft body": "soft-body",
+  "soft on demand 40% off sale": "soft-on-demand-40-off-sale",
+  "solo work": "solo-work",
+  "solowork": "solowork",
+  "sound paco": "sound-paco",
+  "spanking": "spanking",
+  "special effects": "special-effects",
+  "special local": "special-local",
+  "special offer available": "special-offer-available",
+  "special offers and set products": "special-offers-and-set-products",
+  "speculum": "speculum",
+  "sport": "sport",
+  "sports": "sports",
+  "sportswear": "sportswear",
+  "spring big sale": "spring-big-sale",
+  "squid game": "squid-game",
+  "squirting": "squirting",
+  "squirting game": "squirting-game",
+  "staffpicks01": "staffpicks01",
+  "staffpicks03": "staffpicks03",
+  "stand-alone work": "stand-alone-work",
+  "standalone work": "standalone-work",
+  "standing back": "standing-back",
+  "stepfamily": "stepfamily",
+  "stepmom": "stepmom",
+  "stepmother": "stepmother",
+  "stewardess": "stewardess",
+  "stewardess ca": "stewardess-ca",
+  "streaming only": "streaming-only",
+  "student": "student",
+  "subject": "subject",
+  "subjective": "subjective",
+  "subjective viewing angle": "subjective-viewing-angle",
+  "subjectivity": "subjectivity",
+  "submissive men": "submissive-men",
+  "submissive woman": "submissive-woman",
+  "subordinates / colleagues": "subordinates-colleagues",
+  "subordinates and colleagues": "subordinates-and-colleagues",
+  "substance use": "substance-use",
+  "succubus woman": "succubus-woman",
+  "suit": "suit",
+  "sujiman": "sujiman",
+  "sumo": "sumo",
+  "sun tan": "sun-tan",
+  "sunburn": "sunburn",
+  "suntan": "suntan",
+  "super breasts": "super-breasts",
+  "super heroine": "super-heroine",
+  "super milk": "super-milk",
+  "swallow": "swallow",
+  "swallowing": "swallowing",
+  "swallowing semen": "swallowing-semen",
+  "swapping/wife swapping": "swapping-wife-swapping",
+  "sweat": "sweat",
+  "sweating": "sweating",
+  "sweaty": "sweaty",
+  "sweet": "sweet",
+  "sweet ass": "sweet-ass",
+  "swimming": "swimming",
+  "swimming / school swimwear": "swimming-school-swimwear",
+  "swimming costume": "swimming-costume",
+  "swimming race / school swimsuit": "swimming-race-school-swimsuit",
+  "swimsuit": "swimsuit",
+  "swimsuits": "swimsuits",
+  "swimwear": "swimwear",
+  "swingers": "swingers",
+  "syncope": "syncope",
+  "taiwanese model": "taiwanese-model",
+  "takara video 40% off sale": "takara-video-40-off-sale",
+  "taken down": "taken-down",
+  "taking pictures secretly": "taking-pictures-secretly",
+  "tall": "tall",
+  "tall girl": "tall-girl",
+  "teacher": "teacher",
+  "teen": "teen",
+  "tentacle": "tentacle",
+  "tentacles": "tentacles",
+  "the actual performance": "the-actual-performance",
+  "the delusional": "the-delusional",
+  "the delusionals": "the-delusionals",
+  "the man": "the-man",
+  "the sergeant": "the-sergeant",
+  "the sin": "the-sin",
+  "the white of the eye": "the-white-of-the-eye",
+  "thin horse race": "thin-horse-race",
+  "thin masik": "thin-masik",
+  "thin mosquito": "thin-mosquito",
+  "thirty": "thirty",
+  "thirty years": "thirty-years",
+  "thirty years old": "thirty-years-old",
+  "threesome": "threesome",
+  "threesome / foursome": "threesome-foursome",
+  "tickling": "tickling",
+  "tight dress": "tight-dress",
+  "time stop": "time-stop",
+  "time warp": "time-warp",
+  "tiny": "tiny",
+  "titjob": "titjob",
+  "tits": "tits",
+  "titty fuck": "titty-fuck",
+  "titty shots": "titty-shots",
+  "top 100 hits in the first half of 2021": "top-100-hits-in-the-first-half-of-2021",
+  "tort*re": "tortre",
+  "toy": "toy",
+  "toys": "toys",
+  "training": "training",
+  "transformation": "transformation",
+  "transformed heroine": "transformed-heroine",
+  "transgender": "transgender",
+  "transgender woman": "transgender-woman",
+  "transsexual": "transsexual",
+  "transvestite / men's daughter": "transvestite-mens-daughter",
+  "travel": "travel",
+  "trip": "trip",
+  "triple happy campaign": "triple-happy-campaign",
+  "tsundere": "tsundere",
+  "tutor": "tutor",
+  "twin tail": "twin-tail",
+  "ultra-huge tits": "ultra-huge-tits",
+  "unauthorized": "unauthorized",
+  "uncensored": "uncensored",
+  "uncensored jav": "uncensored-jav",
+  "underwear": "underwear",
+  "uniform": "uniform",
+  "university student": "university-student",
+  "up skirt": "up-skirt",
+  "upside down": "upside-down",
+  "upskirt": "upskirt",
+  "urinating": "urinating",
+  "urination": "urination",
+  "urination and peeing": "urination-and-peeing",
+  "urination/accidental urination": "urination-accidental-urination",
+  "urination/incontinence": "urination-incontinence",
+  "urination/wetting": "urination-wetting",
+  "user submission": "user-submission",
+  "vacuum blowjob": "vacuum-blowjob",
+  "variety": "variety",
+  "various occupations": "various-occupations",
+  "various professions": "various-professions",
+  "various worker": "various-worker",
+  "venus / prestige / dogma sale": "venus-prestige-dogma-sale",
+  "vibe": "vibe",
+  "vibrator": "vibrator",
+  "virgin": "virgin",
+  "virgin man": "virgin-man",
+  "virginity": "virginity",
+  "vomit": "vomit",
+  "vomiting": "vomiting",
+  "voyeur": "voyeur",
+  "voyeur/peeping": "voyeur-peeping",
+  "voyeurism": "voyeurism",
+  "voyeurism / peeping": "voyeurism-peeping",
+  "voyeurism and peep": "voyeurism-and-peep",
+  "voyeurism and peeping": "voyeurism-and-peeping",
+  "vr": "vr",
+  "vr exclusive": "vr-exclusive",
+  "vr only": "vr-only",
+  "waap group dod sale": "waap-group-dod-sale",
+  "waitress": "waitress",
+  "water hand clothes": "water-hand-clothes",
+  "wearing erotic": "wearing-erotic",
+  "western pins/overseas imports": "western-pins-overseas-imports",
+  "white actress": "white-actress",
+  "white eyes/fainting": "white-eyes-fainting",
+  "white people": "white-people",
+  "whitening": "whitening",
+  "widow": "widow",
+  "wife": "wife",
+  "with bonus video only for mgs": "with-bonus-video-only-for-mgs",
+  "without blow job": "without-blow-job",
+  "woman on top": "woman-on-top",
+  "women on top": "women-on-top",
+  "women's top": "womens-top",
+  "work": "work",
+  "works lasting 4 hours or more": "works-lasting-4-hours-or-more",
+  "works over 4 hours": "works-over-4-hours",
+  "works over 4 hours long": "works-over-4-hours-long",
+  "yoga": "yoga",
+  "young": "young",
+  "young lady": "young-lady",
+  "young wife": "young-wife",
+  "young wife / ***** wife": "young-wife-wife",
+  "young wife/young wife": "young-wife-young-wife",
+  "younger wife": "younger-wife",
+  "youthful": "youthful",
+  "yukata": "yukata",
+};
+
+const Map<String, String> _jvtNjav = <String, String>{
+  "fc2": "Fc2",
+  "prestige": "prestige",
+  "sod made": "Sod made",
+  "moody's": "Moody's",
+  "km produce": "Km produce",
+  "madonna": "Madonna",
+  "s1 number one style": "S1 number one style",
+  "caribbeancom": "caribbeancom",
+  "attacker": "attacker",
+  "idea pocket": "idea pocket",
+  "prestige premium": "prestige premium",
+  "heyzo": "Heyzo",
+  "one way": "One way",
+  "amateur tv": "amateur tv",
+  "s-cute": "S-Cute",
+  "10 daughters": "10 daughters",
+  "center village": "center village",
+  "glory quest": "glory quest",
+  "pacopacomama": "Pacopacomama",
+  "hunter": "hunter",
+  "nampa tv": "Nampa TV",
+  "vention": "vention",
+  "venus": "Venus",
+  "ones factory": "Ones Factory",
+  "natural high": "natural high",
+  "deeps": "deeps",
+  "oppai": "Oppai",
+  "e-body": "E-Body",
+  "luxury tv": "luxury tv",
+  "goro tameike": "Goro Tameike",
+  "takara video": "takara video",
+  "celebrity friends": "celebrity friends",
+  "max-a": "Max-A",
+  "planet plus": "planet plus",
+  "big mokal": "big mokal",
+  "fitch": "Fitch",
+  "ienergy": "Ienergy",
+  "premium": "premium",
+  "s class amateur": "S class amateur",
+  "das!": "Das!",
+  "tokyo hot": "Tokyo Hot",
+  "crystal images": "crystal images",
+  "cute": "cute",
+  "switch": "switch",
+  "star paradise": "star paradise",
+  "h.m.p": "H.m.p",
+  "alice japan": "Alice Japan",
+  "aurora project annex": "Aurora Project Annex",
+  "mercury": "Mercury",
+  "ruby": "Ruby",
+  "maxing": "Maxing",
+  "faleno": "Faleno",
+  "rocket": "rocket",
+  "avs collector": "Avs collector",
+  "pink": "pink",
+  "paradise tv": "paradise tv",
+  "long style": "long style",
+  "k family": "K family",
+  "sadistic village": "Sadistic Village",
+  "first star": "first star",
+  "warp entertainment": "Warp Entertainment",
+  "aroma planning": "aroma planning",
+  "dogma": "dogma",
+  "jet video": "Jet video",
+  "momotaro video publishing": "Momotaro Video Publishing",
+  "hot entertainment": "hot entertainment",
+  "akinori": "Akinori",
+  "father's personal shooting": "father's personal shooting",
+  "rebecca": "rebecca",
+  "office k’s": "Office K’s",
+  "slut heaven": "Slut Heaven",
+  "dream ticket": "Dream ticket",
+  "innocence": "Innocence",
+  "cracked": "Cracked",
+  "apache": "Apache",
+  "go go's": "go go's",
+  "fa pro": "Fa Pro",
+  "kitchix / mousouzoku": "Kitchix / Mousouzoku",
+  "mountains and sky/delusion group": "Mountains and Sky/Delusion Group",
+  "vivian": "vivian",
+  "kira☆kira": "Kira☆Kira",
+  "glaze": "glaze",
+  "pervert gentlemen's club": "Pervert gentlemen's club",
+  "we buy": "We buy",
+  "nampa japan": "Nampa Japan",
+  "v&r products": "V&R products",
+  "marion": "marion",
+  "h4610": "H4610",
+  "baby entertainment": "Baby entertainment",
+  "dandy": "dandy",
+  "c0930": "C0930",
+  "h0930": "H0930",
+  "no": "No",
+  "sosoru×garcon": "Sosoru×Garcon",
+  "be free": "be free",
+  "alien baltan": "Alien Baltan",
+  "abc/delusion": "Abc/delusion",
+  "kaguyahime pt/the tale of the bamboo cutter": "Kaguyahime Pt/The Tale of the Bamboo Cutter",
+  "erotic time": "erotic time",
+  "chichiki kamere/musozoku": "Chichiki Kamere/Musozoku",
+  "chobitch": "Chobitch",
+  "doc": "Doc",
+  "global media entertainment": "global media entertainment",
+  "m's video group": "M's video group",
+  "my amateur-z-": "my amateur-Z-",
+  "tma": "Tma",
+  "blush girl": "blush girl",
+  "red": "red",
+  "married flower garden theater": "married flower garden theater",
+  "first plan": "first plan",
+  "mature women japan": "Mature Women Japan",
+  "digital arc": "digital arc",
+  "michiru-san": "Michiru-san",
+  "u.k.": "U.K.",
+  "dinner company": "dinner company",
+  "leo": "leo",
+  "pakopakodan and happy friends/delusional group": "Pakopakodan and happy friends/delusional group",
+  "mother": "Mother",
+  "shark": "shark",
+  "mccolabo": "Mccolabo",
+  "prime time": "prime time",
+  "sex agent/delusional family": "Sex agent/delusional family",
+  "iron plate": "iron plate",
+  "ladyx": "Ladyx",
+  "i.b. works": "I.b. Works",
+  "peters": "peters",
+  "mature labo": "Mature Labo",
+  "cinemagic": "Cinemagic",
+  "lotus": "lotus",
+  "cosmos video": "cosmos video",
+  "light night butterfly": "light night butterfly",
+  "ksb planning/emanuel": "Ksb Planning/Emanuel",
+  "karma": "karma",
+  "plum": "plum",
+  "giga": "giga",
+  "toyohiko": "Toyohiko",
+  "lunatics": "Lunatics",
+  "chick": "Chick",
+  "gone crazy": "gone crazy",
+  "jackson": "jackson",
+  "lesbian!": "Lesbian!",
+  "undone": "undone",
+  "rookie": "rookie",
+  "zukkon/bakkon": "Zukkon/Bakkon",
+  "beautiful witch/emanuel": "Beautiful Witch/Emanuel",
+  "milk": "milk",
+  "brit": "brit",
+  "moon force": "moon force",
+  "amateur hoi hoi": "amateur hoi hoi",
+  "instagram": "Instagram",
+  "shirotomanman": "Shirotomanman",
+  "athena video": "athena video",
+  "smallest": "smallest",
+  "air control": "air control",
+  "kambi": "Kambi",
+  "married women support association/emanuel": "Married Women Support Association/Emanuel",
+  "mrs. real face/emmanuel": "Mrs. Real Face/Emmanuel",
+  "primo": "Primo",
+  "cherry's revo/musozo": "Cherry's Revo/Musozo",
+  "broccoli/musozo": "Broccoli/Musozo",
+  "graffiti japan": "graffiti japan",
+  "f＆a": "F＆A",
+  "mellow moon": "mellow moon",
+  "gigolo": "gigolo",
+  "atom": "atom",
+  "factory": "factory",
+  "yellow moon": "yellow moon",
+  "bermuda/budozo": "Bermuda/Budozo",
+  "geneki": "Geneki",
+  "hame-chan.": "Hame-chan.",
+  "megami": "Megami",
+  "amateur clover": "amateur clover",
+  "mature women are difficult/mature women's swastika": "Mature women are difficult/Mature women's swastika",
+  "spice visual": "spice visual",
+  "teacher/musozo": "Teacher/Musozo",
+  "hamedori network 2nd edition": "Hamedori Network 2nd edition",
+  "hamedori network 2nd place": "Hamedori Network 2nd place",
+  "girl’s ch": "Girl’s Ch",
+  "gain corporation": "gain corporation",
+  "royal": "royal",
+  "aqua mall/emanuel": "Aqua Mall/Emanuel",
+  "50": "50",
+  "lower body tigers/musozo": "Lower body Tigers/Musozo",
+  "hmmm": "Hmmm",
+  "silk lab": "silk lab",
+  "tits": "tits",
+  "z-men": "Z-Men",
+  "jump": "jump",
+  "collar/musouzo": "Collar/Musouzo",
+  "peters max": "Peters Max",
+  "thinking about spring.com": "Thinking about Spring.com",
+  "h.m.p dorama": "H.m.p Dorama",
+  "firststar": "Firststar",
+  "ebisu-san/musozo": "Ebisu-san/Musozo",
+  "sadie bill now!": "Sadie Bill Now!",
+  "m man paradise": "M Man Paradise",
+  "dahlia": "dahlia",
+  "d☆collection": "D☆Collection",
+  "penipeni world/musozo": "Penipeni World/Musozo",
+  "my amateur": "my amateur",
+  "mako bank": "Mako Bank",
+  "crane": "crane",
+  "i love you": "I love you",
+  "document de saddle": "Document De Saddle",
+  "apricot/musozo": "Apricot/Musozo",
+  "gets!!": "Gets!!",
+  "reiwashi": "Reiwashi",
+  "muteki": "Muteki",
+  "mugenentertainment": "MugenEntertainment",
+  "maizuma": "Maizuma",
+  "perongelion": "Perongelion",
+  "orstuck software sales": "Orstuck software sales",
+  "sojisha/musozo": "Sojisha/Musozo",
+  "triple h": "triple h",
+  "i would have": "I would have",
+  "tokyo special": "tokyo special",
+  "less than": "less than",
+  "takeaway/mature swastika": "Takeaway/Mature Swastika",
+  "dog/delusion": "dog/delusion",
+  "fine pictures": "fine pictures",
+  "media station": "media station",
+  "real works": "real works",
+  "black ship": "black ship",
+  "fetish eyes": "fetish eyes",
+  "lahaina tokai": "Lahaina Tokai",
+  "muchaburi tv": "Muchaburi TV",
+  "skip jack products/delusion group": "Skip Jack Products/Delusion Group",
+  "juku castle juku/emanuel": "Juku Castle Juku/Emanuel",
+  "llanes": "Llanes",
+  "gogo!off": "Gogo!Off",
+  "nakajima kogyo": "Nakajima Kogyo",
+  "document tv": "document tv",
+  "i love my girlfriend": "i love my girlfriend",
+  "ranmaru": "Ranmaru",
+  "media brand": "media brand",
+  "olstak photo": "olstak photo",
+  "vi": "Vi",
+  "babylon/musozo": "Babylon/Musozo",
+  "lycopene/musouzoku": "Lycopene/Musouzoku",
+  "studio teriyaki": "studio teriyaki",
+  "cinema unit gas": "cinema unit gas",
+  "another 1": "Another 1",
+  "trance club": "trance club",
+  "diy": "Diy",
+  "director": "director",
+  "mirage": "mirage",
+  "queen road": "queen road",
+  "sun": "sun",
+  "weekender": "weekender",
+  "spark vision": "spark vision",
+  "eiten": "Eiten",
+  "emperor musouzo": "Emperor Musouzo",
+  "art mode": "art mode",
+  "indy": "indy",
+  "mature banks/mature swastika": "Mature Banks/Mature Swastika",
+  "apollo/musouzo": "Apollo/Musouzo",
+  "around it": "around it",
+  "hipgnosis lab / mousouzoku": "Hipgnosis Lab / Mousouzoku",
+  "gallop": "gallop",
+  "erotica": "erotica",
+  "green apple": "green apple",
+  "cinema": "Cinema",
+  "rabbit/musou zoku": "Rabbit/Musou Zoku",
+  "dispatched labor.com": "Dispatched Labor.com",
+  "hardman/delusion group table": "Hardman/Delusion Group Table",
+  "mrs. leisure/emmanuel": "Mrs. Leisure/Emmanuel",
+  "man man land": "Man Man Land",
+  "sanwa publishing": "Sanwa Publishing",
+  "marx": "Marx",
+  "catwalk": "catwalk",
+  "post market amateur itte q": "Post Market Amateur Itte Q",
+  "village ch": "Village Ch",
+  "amateur hoihoi/musouzoku": "Amateur Hoihoi/Musouzoku",
+  "amateur hoi hoi z": "Amateur Hoi Hoi Z",
+  "soft blue sky": "soft blue sky",
+  "opera": "opera",
+  "traitor/delusion": "traitor/delusion",
+  "ntr.net": "Ntr.net",
+  "it's thursday! - -everyone gathered! - -!!": "It's Thursday! - -Everyone gathered! - -!!",
+  "mbm": "Mbm",
+  "bungee entertainment": "bungee entertainment",
+  "olga": "olga",
+  "go go's black/musozo": "Go Go's Black/Musozo",
+  "white perfect amateur": "white perfect amateur",
+  "tokiwa video": "tokiwa video",
+  "big the meat road/musouzo": "Big the Meat Road/Musouzo",
+  "cross": "cross",
+  "youth fiction": "youth fiction",
+  "one time": "one time",
+  "scotch": "scotch",
+  "sagawa express": "Sagawa Express",
+  "of": "of",
+  "mature private/mature swastika": "Mature Private/Mature Swastika",
+  "annex (speechless)/paranoia family": "Annex (Speechless)/Paranoia Family",
+  "this is it! - -amateur": "This is it! - -Amateur",
+  "red hot collection": "red hot collection",
+  "kalimantan": "kalimantan",
+  "diego": "Diego",
+  "ama tv": "Ama TV",
+  "ancestral spirit label": "ancestral spirit label",
+  "sky high entertainment": "sky high entertainment",
+  "boston club": "boston club",
+  "garden": "garden",
+  "onion/musouzoku": "Onion/Musouzoku",
+  "spartan/musozo": "Spartan/Musozo",
+  "infinite entertainment": "infinite entertainment",
+  "hhh": "Hhh",
+  "unusual company": "unusual company",
+  "innocent/musozo": "Innocent/Musozo",
+  "flowers and honey": "flowers and honey",
+  "shipping oysters": "Shipping oysters",
+  "olstuck software": "Olstuck software",
+  "gem": "gem",
+  "hime.style": "Hime.style",
+  "goonies": "goonies",
+  "one load": "one load",
+  "gentleman/musozo": "Gentleman/Musozo",
+  "micaela": "Micaela",
+  "nishi-shinjuku massage motoura": "Nishi-Shinjuku Massage Motoura",
+  "responsible for": "Responsible for",
+  "chilling girl/musouzoku": "Chilling girl/Musouzoku",
+  "hypnosis rash": "hypnosis rash",
+  "sexual circumstances of doki girls now": "Sexual circumstances of Doki Girls now",
+  "malay international": "malay international",
+  "global media annex": "Global Media Annex",
+  "luna shunkasha": "Luna Shunkasha",
+  "super rare amateur": "super rare amateur",
+  "1113 workshop/delusion family": "1113 Workshop/Delusion Family",
+  "mature college/mature women swastika": "mature college/mature women swastika",
+  "#only amateurs won": "#Only amateurs won",
+  "supermodel media": "supermodel media",
+  "1059.tokyo": "1059.Tokyo",
+  "amateur 39": "amateur 39",
+  "studioi's/delusional family": "Studioi's/delusional family",
+  "superlative": "superlative",
+  "yellow/musouzoku": "Yellow/Musouzoku",
+  "koala vr": "Koala Vr",
+  "natural girl": "natural girl",
+  "bermuda": "bermuda",
+  "nagoya or enko": "Nagoya or Enko",
+  "fareno tube": "Fareno tube",
+  "criminal": "criminal",
+  "new century literary arts association": "New Century Literary Arts Association",
+  "all japan kameko cooperative association/musozo": "All Japan Kameko Cooperative Association/Musozo",
+  "three top publishing": "three top publishing",
+  "tuna products": "tuna products",
+  "teamzero": "Teamzero",
+  "chunfengyuan": "Chunfengyuan",
+  "e★married woman dx": "E★Married woman Dx",
+  "shibuya promotion": "Shibuya promotion",
+  "forbidden fruit/delusion group": "Forbidden Fruit/Delusion Group",
+  "ion i want to sleep with a good woman": "Ion I want to sleep with a good woman",
+  "wet pot/delusional family": "Wet pot/delusional family",
+  "material": "material",
+  "kaguyahime": "Kaguyahime",
+  "dynamite enterprise": "dynamite enterprise",
+  "ed": "Ed",
+  "good": "good",
+  "space planning": "space planning",
+  "ministry activities": "Ministry activities",
+  "warm/musousezoku": "Warm/Musousezoku",
+  "e★nampa dx": "E★Nampa Dx",
+  "halentino/delusional family": "Halentino/delusional family",
+  "sparkling wife": "sparkling wife",
+  "oriental dream": "oriental dream",
+  "zetton": "Zetton",
+  "imagine": "imagine",
+  "premium milf/emanuel": "Premium MILF/Emanuel",
+  "fetish box/paranoia": "fetish box/paranoia",
+  "scoop": "scoop",
+  "ripe warehouse/emanuel": "Ripe Warehouse/Emanuel",
+  "future": "future",
+  "invisibility": "Invisibility",
+  "brill (jade)": "Brill (jade)",
+  "&ribbon": "&ribbon",
+  "kamata video": "Kamata Video",
+  "samurai porn": "samurai porn",
+  "beautiful young publisher": "beautiful young publisher",
+  "amateur participation variety": "Amateur participation variety",
+  "amateur box/delusion family": "Amateur Box/Delusion Family",
+  "kunka": "Kunka",
+  "play entertainment": "play entertainment",
+  "vuwan vr": "Vuwan Vr",
+  "ash spider": "ash spider",
+  "influence": "Influence",
+  "suddenly erotic": "Suddenly erotic",
+  "new sekai / mousouzoku": "New Sekai / Mousouzoku",
+  "dream room": "dream room",
+  "soooo": "Soooo",
+  "dolphin/emanuel": "Dolphin/Emanuel",
+  "amateur hoi hoi power": "amateur hoi hoi power",
+  "masterpiece porn": "masterpiece porn",
+  "with you who have big breasts.": "With you who have big breasts.",
+  "goodbye - cherry boy": "Goodbye - Cherry Boy",
+  "starparadise": "Starparadise",
+  "paco pacomama": "Paco Pacomama",
+  "candy": "candy",
+  "catcheye": "Catcheye",
+  "sasuke": "Sasuke",
+  "oguma/musozo": "Oguma/Musozo",
+  "colorful": "Colorful",
+  "milk and mother/emanuel": "Milk and Mother/Emanuel",
+  "bimbo legend": "bimbo legend",
+  "black＆black": "Black＆Black",
+  "gachinko": "Gachinko",
+  "laforet girl": "laforet girl",
+  "women's company/emanuel": "Women's Company/Emanuel",
+  "despair eros/musozo": "Despair Eros/Musozo",
+  "amateur shibata rokukan": "Amateur Shibata Rokukan",
+  "sex machine": "sex machine",
+  "sun and salt": "sun and salt",
+  "throbbing time": "throbbing time",
+  "pinkyrush": "Pinkyrush",
+  "cyber ​​rasputin": "Cyber ​​Rasputin",
+  "bazooka": "bazooka",
+  "koreko/musou zoku": "Koreko/Musou Zoku",
+  "precious beauty": "precious beauty",
+  "illegal/musozo": "Illegal/Musozo",
+  "nctr": "Nctr",
+  "hybrid image/delusional family": "Hybrid image/delusional family",
+  "homemade": "homemade",
+  "face": "face",
+  "cp idyllic/delusional family": "Cp idyllic/delusional family",
+  "shiroto yahoo!": "Shiroto Yahoo!",
+  "shiroto echichi.ch": "Shiroto Echichi.ch",
+  "operation doba doba/emanuel": "Operation Doba Doba/Emanuel",
+  "sky-high": "Sky-high",
+  "mature woman painting company": "mature woman painting company",
+  "iceman": "iceman",
+  "cube": "Cube",
+  "memoir publication": "memoir publication",
+  "sister channel": "sister channel",
+  "come come!": "Come come!",
+  "rapone/musozo": "Rapone/Musozo",
+  "rubbing paco saddle shooting uncle": "Rubbing paco saddle shooting uncle",
+  "moderate": "moderate",
+  "maiko pictures": "Maiko Pictures",
+  "kowloon": "Kowloon",
+  "asian eyes": "asian eyes",
+  "vlog diary": "Vlog diary",
+  "yuri ecchi/musozo": "Yuri Ecchi/Musozo",
+  "cosdeluxe": "Cosdeluxe",
+  "get up": "Get up",
+  "lady hunter": "lady hunter",
+  "izakaya monitoring": "Izakaya monitoring",
+  "sanji's side dish": "Sanji's side dish",
+  "new generation girls": "new generation girls",
+  "funny amateur": "funny amateur",
+  "sid": "Sid",
+  "rare/musouzo": "Rare/Musouzo",
+  "thick diner/delusion family": "Thick Diner/Delusion Family",
+  "dirty soil -edo-": "Dirty soil -Edo-",
+  "casanova": "Casanova",
+  "pubic hair/delusion group": "Pubic hair/delusion group",
+  "traitor": "traitor",
+  "kmpvr-color-": "Kmpvr-Color-",
+  "pistil": "pistil",
+  "shadowwood ch": "Shadowwood Ch",
+  "ulzzang amateur": "ulzzang amateur",
+  "ion date now！ - -!!": "Ion Date Now！  - -!!",
+  "arena entertainment": "arena entertainment",
+  "tight": "tight",
+  "amateur training": "Amateur training",
+  "married woman skybridge": "married woman skybridge",
+  "strongest attribute": "strongest attribute",
+  "thank you so much": "Thank you so much",
+  "upscale": "upscale",
+  "bonita/musozo": "Bonita/Musozo",
+  "amateur professional": "amateur professional",
+  "today with that girl in the spear room": "Today with that girl in the spear room",
+  "ups": "Ups",
+  "patsukin amateur": "Patsukin amateur",
+  "ziz": "Ziz",
+  "and": "and",
+  "boing": "Boing",
+  "nanase": "Nanase",
+  "s&m sniper": "S&M Sniper",
+  "friday": "Friday",
+  "oh, lewd/delusional group": "Oh, lewd/delusional group",
+  "crystal vr": "crystal vr",
+  "familiar/delusion": "familiar/delusion",
+  "officek’s": "Officek’s",
+  "otsuka floppy": "Otsuka Floppy",
+  "made by tm": "Made by Tm",
+  "kuroinu/delusion group": "Kuroinu/Delusion Group",
+  "kuniyoshi": "Kuniyoshi",
+  "crazy walker": "crazy walker",
+  "auders japan": "Auders Japan",
+  "g trip": "G trip",
+  "beautiful glasses": "beautiful glasses",
+  "amateur hoi hoi sweet!": "Amateur Hoi Hoi Sweet!",
+  "avvr": "Avvr",
+  "leverage amateur": "Leverage amateur",
+  "pet shop/delusional family": "Pet shop/delusional family",
+  "first appearance av": "First appearance Av",
+  "freedom": "freedom",
+  "gos": "Gos",
+  "love ma * ko / mousouzoku": "Love Ma * Ko / Mousouzoku",
+  "p-man": "P-Man",
+  "teen’s candy": "Teen’s Candy",
+  "breasts big beauty/musozo": "Breasts Big Beauty/Musozo",
+  "backdrop": "backdrop",
+  "shiroto channel": "Shiroto Channel",
+  "i love amateurs and specialize in gonzo": "I love amateurs and specialize in gonzo",
+  "ramakos/musozo": "Ramakos/Musozo",
+  "soft faction/delusional family": "Soft faction/delusional family",
+  "avscollector": "Avscollector",
+  "chest heat amateur": "chest heat amateur",
+  "rainy/delusional family": "Rainy/delusional family",
+  "mountains and sky": "mountains and sky",
+  "full sail": "full sail",
+  "darumax/delusional family": "Darumax/delusional family",
+  "kita ikebukuro boyer club": "Kita Ikebukuro Boyer Club",
+  "soggy flix": "soggy flix",
+  "j model": "J model",
+  "ochano hydrogen research institute": "Ochano Hydrogen Research Institute",
+  "gravity": "gravity",
+  "you are planning": "you are planning",
+  "sengo/emanuel": "Sengo/Emanuel",
+  "amateur diary": "amateur diary",
+  "barikawa": "Barikawa",
+  "vega factory": "vega factory",
+  "media art": "media art",
+  "happiness holic": "happiness holic",
+  "rainbow/musozo": "Rainbow/Musozo",
+  "art video sm/musozoku": "Art Video Sm/Musozoku",
+  "etiquette": "etiquette",
+  "ladyboy/paranoia": "ladyboy/paranoia",
+  "e○ko○1000 people": "E○ko○1000 people",
+  "lavenus": "Lavenus",
+  "kuki": "Kuki",
+  "pacifier food": "Pacifier food",
+  "intec co., ltd.": "INTEC Co., Ltd.",
+  "erotic time pop!": "Erotic Time Pop!",
+  "colored glasses/delusion group": "Colored Glasses/Delusion Group",
+  "girl’sch": "Girl’sch",
+  "goddess": "Goddess",
+  "laurie's style": "laurie's style",
+  "#amateur back account i like it a little intense": "#Amateur Back Account I like it a little intense",
+  "thank you very much": "thank you very much",
+  "tokanhamengers": "tokanhamengers",
+  "over there": "Over there",
+  "ticking livestock": "ticking livestock",
+  "cow cow paradise/musouzo": "Cow Cow Paradise/Musouzo",
+  "toramaru fetch": "Toramaru fetch",
+  "olga black": "olga black",
+  "amateur hoi hoi sh": "Amateur Hoi Hoi Sh",
+  "doujin akiba circle": "Doujin Akiba Circle",
+  "f-factory/delusional family": "F-Factory/delusional family",
+  "juicy honey": "juicy honey",
+  "llama": "llama",
+  "japanese content distribution": "Japanese content distribution",
+  "yokohama kamacho": "Yokohama Kamacho",
+  "nihonbashi video": "nihonbashi video",
+  "fresh gordon/musozo": "Fresh Gordon/Musozo",
+  "lana entertainment": "Lana Entertainment",
+  "enema": "enema",
+  "niihao saikou / mousouzoku": "Niihao Saikou / Mousouzoku",
+  "yellowmoon": "Yellowmoon",
+  "tokyo247": "Tokyo247",
+  "encourage research institute": "encourage research institute",
+  "seven eight": "seven eight",
+  "oh, lewd/hero": "Oh, lewd/hero",
+  "adam shobo": "Adam Shobo",
+  "task visual": "task visual",
+  "enthusiastic planning": "enthusiastic planning",
+  "kleshas / mousouzoku": "Kleshas / Mousouzoku",
+  "dying army": "dying army",
+  "moonshine/emanuel": "Moonshine/Emanuel",
+  "spicy vr": "Spicy Vr",
+  "amateur time/delusion group": "Amateur time/delusion group",
+  "spyeye": "Spyeye",
+  "shy plan": "shy plan",
+  "chipii pechako/musozo": "Chipii Pechako/Musozo",
+  "dandelion/musozo": "Dandelion/Musozo",
+  "amateur maching ex/musou zoku": "Amateur Maching Ex/Musou Zoku",
+  "salt and pepper": "salt and pepper",
+  "voyeur team": "voyeur team",
+  "the secret of ripe honey": "The secret of ripe honey",
+  "p-project/delusional family": "P-Project/Delusional Family",
+  "model diet": "model diet",
+  "lover in tokyo": "lover in tokyo",
+  "cream soda/delusional family": "Cream soda/delusional family",
+  "hallyuch": "HallyuCh",
+  "asia/delusion": "Asia/Delusion",
+  "naughty amateur": "naughty amateur",
+  "sideby": "sideby",
+  "chen feilong": "Chen Feilong",
+  "galdqn/paranoia": "Galdqn/Paranoia",
+  "10 days of feelings": "10 days of feelings",
+  "what": "what",
+  "pick up saddle": "pick up saddle",
+  "milky pudding♪": "Milky pudding♪",
+  "saddle land": "saddle land",
+  "somebody": "Somebody",
+  "chinkos": "Chinkos",
+  "raw shellfish": "raw shellfish",
+  "pita bread girl": "pita bread girl",
+  "s.p.c": "S.p.c",
+  "kecharapachara/musouzoku": "Kecharapachara/Musouzoku",
+  "silopaco": "Silopaco",
+  "bamboo research": "Bamboo research",
+  "aqua": "Aqua <Aqua>",
+  "e-net frontier": "e-net frontier",
+  "hideyoshi/emanuel": "Hideyoshi/Emanuel",
+  "ripe/emanuel": "Ripe/Emanuel",
+  "yariman★complaint": "Yariman★complaint",
+  "commute faster": "commute faster",
+  "men's lab": "men's lab",
+  "next group": "next group",
+  "ring tree": "ring tree",
+  "personality director": "personality director",
+  "uno": "Uno",
+  "street corner shiko interview": "Street Corner Shiko Interview",
+  "shark black": "shark black",
+  "v＆rproduce": "V＆Rproduce",
+  "mature women are difficult": "mature women are difficult",
+  "bibid": "Bibid",
+  "k * west": "K * West",
+  "takiyama polyester/musozo": "Takiyama Polyester/Musozo",
+  "buddha": "Buddha",
+  "pien-chan": "Pien-chan",
+  "catch": "catch",
+  "ichigo ichigai/musozoku": "Ichigo Ichigai/Musozoku",
+  "himegoto": "Himegoto",
+  "slut lomon/musozo": "Slut Lomon/Musozo",
+  "magic": "magic",
+  "jam": "jam",
+  "cream pie": "cream pie",
+  "lower body tigers/fe underground": "Lower body Tigers/Fe underground",
+  "nakamura family": "Nakamura family",
+  "go! - - go! - - allowance": "go! - - go! - - Allowance",
+  "brilliant jizz": "Brilliant Jizz",
+  "prestige, prestige": "prestige, prestige",
+  "mellowmoon": "Mellowmoon",
+  "boy": "boy",
+  "pacoed beautiful girl": "Pacoed beautiful girl",
+  "slut heaven (beauty)": "Slut Heaven (Beauty)",
+  "nile/musozo": "Nile/Musozo",
+  "nobunaga/emanuel": "Nobunaga/Emanuel",
+  "valkyria": "Valkyria",
+  "saddle soko/delusion group": "Saddle Soko/Delusion Group",
+  "gold bug/musozo": "Gold Bug/Musozo",
+  "saddle log": "saddle log",
+  "high scene": "high scene",
+  "nukisashi league": "Nukisashi League",
+  "exaltation": "Exaltation",
+  "suddenly shiroto": "Suddenly Shiroto",
+  "jukurić": "Jukurić",
+  "ion/paranoia": "Ion/Paranoia",
+  "sartre video publishing": "sartre video publishing",
+  "four heavenly kings of ringe": "Four Heavenly Kings of Ringe",
+  "diva/delusional family": "Diva/delusional family",
+  "onanism club": "onanism club",
+  "arousing": "Arousing",
+  "pasta fruit": "pasta fruit",
+  "s digital": "S digital",
+  "yellowtail products": "yellowtail products",
+  "new nakano theater": "New Nakano Theater",
+  "muzzle": "muzzle",
+  "perfect communication": "perfect communication",
+  "child": "child",
+  "private mask/delusional family": "Private mask/delusional family",
+  "b hall/emanuel": "B Hall/Emanuel",
+  "vr institute section 9": "Vr Institute Section 9",
+  "genesis": "Genesis",
+  "smart media production/paranoia": "Smart media production/paranoia",
+  "mysterious/musozo": "Mysterious/Musozo",
+  "p-box vr": "P-Box Vr",
+  "climaxzipang": "Climaxzipang",
+  "futube": "Futube",
+  "tuna motoura": "Tuna Motoura",
+  "amateur saddle jiro": "amateur saddle jiro",
+  "cupid/paranoia": "Cupid/Paranoia",
+  "highlight": "highlight",
+  "afro film": "afro film",
+  "cherries": "cherries",
+  "daily payment": "daily payment",
+  "what is an amateur?": "What is an amateur?",
+  "poison banquet": "Poison banquet",
+  "secret taxi driver": "secret taxi driver",
+  "meat": "meat",
+  "jumping emerald": "jumping emerald",
+  "chest kyun cafe": "Chest Kyun Cafe",
+  "emo girl.": "Emo girl.",
+  "sparky/paranoia": "Sparky/Paranoia",
+  "meatkyun paradise vr": "Meatkyun Paradise Vr",
+  "passion 4c": "Passion 4C",
+  "stage2media": "Stage2Media",
+  "v.o.c": "V.o.c",
+  "milky club": "milky club",
+  "amateur natural water": "amateur natural water",
+  "my feminine beauty": "my feminine beauty",
+  "studio mfk": "Studio Mfk",
+  "futabasha": "Futabasha",
+  "i'll show you how to etch that amateur girl.": "I'll show you how to etch that amateur girl.",
+  "maxing.vr": "Maxing.vr",
+  "mugen 30": "Mugen 30",
+  "ordinary woman": "ordinary woman",
+  "h.m.pdorama": "H.m.pdorama",
+  "ikeike sister": "Ikeike sister",
+  "nakameguro black wife men's beauty salon": "Nakameguro black wife men's beauty salon",
+  "wansko/musozoku": "Wansko/Musozoku",
+  "call, amateur": "call, amateur",
+  "fetishbox / paranoia": "Fetishbox / Paranoia",
+  "guild": "guild",
+  "underground fe": "Underground Fe",
+  "gotanda mongoose": "Gotanda mongoose",
+  "van associates": "van associates",
+  "amateur tokyo h.s./busozou": "Amateur Tokyo H.s./Busozou",
+  "s1no.1 style": "S1No.1 style",
+  "tokyo love affair": "Tokyo love affair",
+  "cupid": "cupid",
+  "button": "button",
+  "northkins/marygold": "Northkins/Marygold",
+  "gross/emanuel": "Gross/Emanuel",
+  "moodyz": "Moodyz",
+  "gem box/delusion family": "Gem Box/Delusion Family",
+  "amateur nandez!": "Amateur nandez!",
+  "i'm going to qingkyo": "I'm going to Qingkyo",
+  "wild one": "wild one",
+  "open": "open",
+  "amateur shy girl.": "Amateur shy girl.",
+  "media market": "media market",
+  "fs.knightsvisual": "Fs.knightsvisual",
+  "sexual emperor souther": "Sexual Emperor Souther",
+  "black sheep": "black sheep",
+  "hot cream": "hot cream",
+  "wife in heat at 14:00 on weekdays": "Wife in heat at 14:00 on weekdays",
+  "first love": "first love",
+  "mother's": "mother's",
+  "devil's": "Devil's",
+  "lucha libre": "lucha libre",
+  "ice cream": "ice cream",
+  "naked rhapsody": "naked rhapsody",
+  "yellow": "yellow",
+  "self-publishing/delusion group": "Self-publishing/delusion group",
+  "spot": "spot",
+  "highway star": "Highway Star",
+  "blow special": "blow special",
+  "shiroto pakkuncho!!": "Shiroto Pakkuncho!!",
+  "#professionalwomen": "#Professionalwomen",
+  "4d/emanuel": "4D/Emanuel",
+  "i worship": "I worship",
+  "wet tissue/delusion group": "Wet tissue/delusion group",
+  "chichiki julie/musozoku": "Chichiki Julie/Musozoku",
+  "kt factory": "Kt factory",
+  "fa pro platinum": "Fa Pro Platinum",
+  "amateur hoi hoi sweet": "Amateur Hoi Hoi Sweet",
+  "silk club": "Silk club",
+  "real vision/paranoia": "Real Vision/Paranoia",
+  "e-dora!": "E-dora!",
+  "black shadow": "Black Shadow",
+  "chin chin vr": "Chin Chin Vr",
+  "half-chan": "Half-chan",
+  "shiroto orgy circle blade": "Shiroto orgy circle blade",
+  "cardinality": "Cardinality",
+  "pink puncher": "pink puncher",
+  "mdma": "Mdma",
+  "macaroni": "macaroni",
+  "two bases": "two bases",
+  "cmp": "Cmp",
+  "kmpvr-aunt-": "Kmpvr-Aunt-",
+  "geneisha": "Geneisha",
+  "direct delivery from production area": "Direct delivery from production area",
+  "bitch girl": "bitch girl",
+  "strong stimulation": "strong stimulation",
+  "seishunsha": "Seishunsha",
+  "kobayashi industry": "kobayashi industry",
+  "g-area": "G-Area",
+  "school building": "school building",
+  "shirotoguru/musouzoku": "Shirotoguru/Musouzoku",
+  "tora tora tora": "Tora Tora Tora",
+  "glay’z impact": "Glay’z Impact",
+  "one generation": "one generation",
+  "wonderful (one da full)": "Wonderful (One Da Full)",
+  "shemale a la carte": "Shemale a la carte",
+  "21st century fax": "21st century fax",
+  "ambush hunter": "ambush hunter",
+  "style art/delusion group": "Style art/delusion group",
+  "magic mirror hard boiled": "magic mirror hard boiled",
+  "sanji's side dish!": "Sanji's side dish!",
+  "old man in meguro": "Old man in Meguro",
+  "bonbon cherry/musozo": "Bonbon Cherry/Musozo",
+  "crossing the married bridge. - -/emanuel": "Crossing the married bridge. - -/Emanuel",
+  "core": "core",
+  "pandeluxe": "pandeluxe",
+  "office k's": "Office K's",
+  "asmr japan": "Asmr Japan",
+  "anna and hanako": "Anna and Hanako",
+  "uganda": "uganda",
+  "annan": "Annan",
+  "minato women": "Minato women",
+  "pacotter": "Pacotter",
+  "our boy's daughter": "our boy's daughter",
+  "freya": "Freya",
+  "created by ixa": "Created by Ixa",
+  "sixty-nine": "Sixty-nine",
+  "spanky communication/delusion group": "Spanky Communication/Delusion Group",
+  "delusion photo lab": "Delusion photo lab",
+  "nampa heaven": "Nampa Heaven",
+  "sparkling glitter": "Sparkling glitter",
+  "bekkaku": "Bekkaku",
+  "avs": "Avs",
+  "mania zero": "Mania Zero",
+  "cool entertainment": "cool entertainment",
+  "jesus": "Jesus",
+  "dream room animation": "dream room animation",
+  "free": "free",
+  "kamikaze": "Kamikaze",
+  "okubo yankees": "Okubo Yankees",
+  "dirty uniform": "dirty uniform",
+  "tamaya (j)": "Tamaya (J)",
+  "green and water": "green and water",
+  "memoir publishingevolution": "Memoir Publishingevolution",
+  "massa go go! - -!! - -/musousozoku": "Massa go go! - -!! - -/Musousozoku",
+  "new gene": "new gene",
+  "unbranded": "unbranded",
+  "amateurs of the world": "amateurs of the world",
+  "h-one": "H-One",
+  "cameron g": "Cameron G",
+  "robbery group b/delusion family": "Robbery Group B/Delusion Family",
+  "#offpaco sns": "#Offpaco SNS",
+  "style art": "style art",
+  "vond/delusional family": "Vond/delusional family",
+  "something": "something",
+  "raki/delusional family": "Raki/delusional family",
+  "gang": "gang",
+  "brain trust company": "brain trust company",
+  "blood of fe": "Blood of Fe",
+  "drama porn": "drama porn",
+  "beauty of flowers": "beauty of flowers",
+  "dad activity pick up": "Dad activity pick up",
+  "gravision": "Gravision",
+  "j●research team teamk": "J●Research Team Teamk",
+  "high heels": "high heels",
+  "japanese art love library": "Japanese Art Love Library",
+  "meat girl is excited♪": "Meat girl is excited♪",
+  "hunts": "hunts",
+  "platinum": "platinum",
+  "hypnosis institute": "Hypnosis Institute",
+  "doraero": "Doraero",
+  "galdqn / hero": "Galdqn / Hero",
+  "techno break": "Techno break",
+  "aegean/musozo": "Aegean/Musozo",
+  "dirty factory": "dirty factory",
+  "niihao": "Niihao",
+  "amateur knowledge": "Amateur knowledge",
+  "piledriverz": "Piledriverz",
+  "marygold": "Marygold",
+  "turntable": "Turntable",
+  "brill": "Brill",
+  "spearaffi~♪": "Spearaffi~♪",
+  "tokyo ol": "Tokyo Ol",
+  "atlantis-h": "Atlantis-H",
+  "v&r planning (maniac)": "V&R Planning (Maniac)",
+  "infant lite/delusion family": "Infant Lite/Delusion Family",
+  "bad star/musozo": "Bad Star/Musozo",
+  "scream! vr": "Scream! Vr",
+  "ao oni": "Ao Oni",
+  "i got a star!": "I got a star!",
+  "tipsy angel": "tipsy angel",
+  "natalie bunko": "Natalie Bunko",
+  "fit channel": "fit channel",
+  "prompt red": "Prompt Red",
+  "zucchini/zucchini": "Zucchini/Zucchini",
+  "takeout/musozo": "Takeout/Musozo",
+  "maizuma/musozo": "Maizuma/Musozo",
+  "nitengo": "Nitengo",
+  "world pg": "World Pg",
+  "aqua wave": "aqua wave",
+  "become addicted to! - - lewd sex friend dx/musozo": "Become addicted to! - - Lewd sex friend Dx/Musozo",
+  "wap": "Wap",
+  "amateur club": "amateur club",
+  "vr fantasist": "VR Fantasist",
+  "hypnosis research institute annex": "Hypnosis Research Institute Annex",
+  "pandora/emanuel": "Pandora/Emanuel",
+  "beauty ing": "Beauty Ing",
+  "beauty of nature": "beauty of nature",
+  "paco-chan.": "Paco-chan.",
+  "molestic": "Molestic",
+  "shiratoya": "Shiratoya",
+  "set thinking": "set thinking",
+  "support": "support",
+  "sea ​​turtle": "sea ​​turtle",
+  "old lady": "old lady",
+  "michiru": "Michiru",
+  "tomato": "tomato",
+  "nangongfang": "Nangongfang",
+  "projectdiamond": "Projectdiamond",
+  "persuasion king": "persuasion king",
+  "immediately saddle-chan": "Immediately Saddle-chan",
+  "henry tsukamoto": "henry tsukamoto",
+  "amateur doggy": "amateur doggy",
+  "pakopakodan and happy friends": "Pakopakodan and happy friends",
+  "irodori/musozoku": "Irodori/Musozoku",
+  "ecstasy works": "ecstasy works",
+  "namanama.net": "Namanama.net",
+  "reiwa amateur legend": "Reiwa amateur legend",
+  "others": "others",
+  "peachy": "Peachy",
+  "s-cubic": "S-Cubic",
+  "redbabe": "Redbabe",
+  "ion yoasobi": "Ion Yoasobi",
+  "falcon": "falcon",
+  "max-legend": "Max-Legend",
+  "amedia/paranoia": "Amedia/Paranoia",
+  "cutie": "cutie",
+  "shikonuki x himrock": "Shikonuki x Himrock",
+  "amateur": "Amateur",
+  "tokio": "Tokio",
+  "mania 9": "mania 9",
+  "translation amateur": "Translation amateur",
+  "buzz amateur": "buzz amateur",
+  "whip": "whip",
+  "mysticangellabel": "Mysticangellabel",
+  "guerrilla": "guerrilla",
+  "operation doba doba/hero": "Operation Doba Doba/Hero",
+  "binihonpo": "Binihonpo",
+  "glovefetish": "Glovefetish",
+  "psychedelic puppet": "psychedelic puppet",
+  "gaijin": "Gaijin",
+  "# excavation survey ~ yarimoku-chan ssr on the way home": "# Excavation survey ~ Yarimoku-chan SSR on the way home",
+  "my amateur z-plus": "My amateur Z-Plus",
+  "bride in love": "bride in love",
+  "ahegao-chan": "Ahegao-chan",
+  "men’slab": "Men’slab",
+  "amateur girl sexy liberation institute/delusion family": "Amateur Girl Sexy Liberation Institute/Delusion Family",
+  "my girlfriend is a woman in heat anytime and anywhere": "My girlfriend is a woman in heat anytime and anywhere",
+  "japan and miyabi bondage hall": "Japan and Miyabi bondage hall",
+  "but": "but",
+  "rash": "rash",
+  "top secret files of private accommodation facility owners": "Top secret files of private accommodation facility owners",
+  "ichiman onegai/musousozoku": "Ichiman Onegai/Musousozoku",
+  "jps/paranoia": "Jps/paranoia",
+  "tiger hall": "tiger hall",
+  "more": "more",
+  "empire": "empire",
+  "rainbow/hero": "rainbow/hero",
+  "slut complains": "Slut complains",
+  "annex (speechless) / hero": "Annex (Speechless) / Hero",
+  "whip pro": "whip pro",
+  "jackpot system": "jackpot system",
+  "got used to seeing": "got used to seeing",
+  "vip": "Vip",
+  "this is a little.": "This is a little.",
+  "t-shirt": "T-shirt",
+  "seven": "Seven",
+  "down": "Down",
+  "u・me soft": "U・Me Soft",
+  "intecinc": "Intecinc",
+  "redcat": "Redcat",
+  "dream stage": "dream stage",
+  "northkins": "Northkins",
+  "gonzo net": "Gonzo Net",
+};
+
+const Map<String, String> _jvtNjavTags = <String, String>{
+  "siro": "SIRO",
+  "luxu": "LUXU",
+  "200gana": "200GANA",
+  "aczd": "ACZD",
+  "ara": "ARA",
+  "s-cute": "S-CUTE",
+  "prestige premium": "PRESTIGE PREMIUM",
+  "mrhp": "MRHP",
+  "docp": "DOCP",
+  "nnpj": "NNPJ",
+  "fc2": "FC2",
+  "heyzo": "HEYZO",
+  "caribbeancom": "CARIBBEANCOM",
+  "10musume": "10MUSUME",
+  "pacopacomama": "PACOPACOMAMA",
+  "c0930": "C0930",
+  "h0930": "H0930",
+  "h4610": "H4610",
+};
+
+const Map<String, String> _jvtBestJavPorn = <String, String>{
+  "censored": "censored",
+  "uncensored": "uncensored",
+  "amateur": "amateur",
+  "decensored": "decensored",
+  "english sub": "censored/english-subtitle",
+  "chinese sub": "chinese-subtitle",
+  "sub indo": "subtitle-indonesia",
+  "10musume": "uncensored/10musume",
+  "1pondo": "uncensored/1pondo",
+  "caribbeancom": "uncensored/caribbeancom",
+  "chinese subtitle": "chinese-subtitle",
+  "english subtitle": "censored/english-subtitle",
+  "fc2 ppv": "uncensored/fc2-ppv",
+  "heyzo": "uncensored/heyzo",
+  "hitozuma": "hitozuma",
+  "pacopacomama": "uncensored/pacopacomama",
+  "subthai": "subthai",
+  "subtitle indonesia": "subtitle-indonesia",
+  "tokyo hot": "uncensored/tokyo-hot",
+  "uncensored leaked": "decensored/uncensored-leaked",
+};
+
+const Map<String, String> _jvgCat = <String, String>{
+  "subs": "english-subbed",
+  "mr": "decensored",
+  "amateur": "amateur",
+  "iv": "idol",
+  "4k": "4k",
+  "fc2": "FC2",
+  "uncensored": "jav-uncensored",
+  "decensored": "decensored",
+};
+
+const Map<String, String> _jvgTag = <String, String>{
+  "solowork": "solowork",
+  "creampie": "creampie",
+  "big tits": "big-tits",
+  "amateur": "amateur",
+  "married": "married",
+  "beautiful girl": "beautiful-girl",
+  "blowjob": "blowjob",
+  "mature woman": "mature-woman",
+  "slender": "slender",
+  "slut": "slut",
+  "pov": "pov",
+  "3p": "3p",
+  "boobs fetish": "boobs",
+  "cuckold": "cuckold",
+  "squirting": "squirting",
+  "digital mosaic": "digital-mosaic",
+  "schoolgirls": "schoolgirls",
+  "cowgirl": "cowgirl",
+  "drama": "drama",
+  "titty fuck": "titty-fuck",
+  "4hr": "4hr",
+  "nasty": "nasty",
+  "uncensored": "uncensored",
+  "shaved": "shaved",
+  "facials": "facials",
+  "cosplay": "cosplay",
+  "affair": "affair",
+  "planning": "planning",
+  "incest": "incest",
+  "hardcore": "hardcore",
+  "handjob": "handjob",
+  "image video": "image-video",
+  "older sister": "older-sister",
+  "uniform": "uniform",
+  "documentary": "documentary",
+  "abuse": "abuse",
+  "ol": "ol",
+  "deep throat": "deep-throat",
+  "huge butt": "huge-butt",
+  "masturbation": "masturbation",
+  "debut production": "debut-production",
+  "humiliation": "humiliation",
+  "omnibus": "omnibus",
+  "kiss": "kiss",
+  "other fetish": "other-fetish",
+  "female college student": "female-college-student",
+  "anal": "anal",
+  "gal": "gal",
+  "nampa": "nampa",
+  "entertainer": "entertainer",
+  "orgasm": "orgasm",
+  "promiscuity": "promiscuity",
+  "idol": "idol",
+  "toy": "toy",
+  "butt": "butt",
+  "restraint": "restraint",
+  "voyeur": "voyeur",
+  "lesbian": "lesbian",
+  "dirty words": "dirty-words",
+  "massage": "massage",
+  "sexy": "sexy",
+  "original": "original",
+  "erotic wear": "erotic-wear",
+  "pantyhose": "pantyhose",
+  "sister": "sister",
+  "cum": "cum",
+  "prostitutes": "prostitutes",
+  "mature": "mature",
+  "bukkake": "bukkake",
+  "lotion": "lotion",
+  "school uniform": "school-uniform",
+  "cunnilingus": "cunnilingus",
+  "mini": "mini",
+  "rape": "rape",
+  "female teacher": "female-teacher",
+  "small tits": "tits",
+  "teen": "girl",
+  "risky mosaic": "risky-mosaic",
+  "various professions": "various-professions",
+  "outdoors": "outdoors",
+  "training": "training",
+  "beauty shop": "beauty-shop",
+  "huge cocks": "huge-cock",
+  "busty fetish": "busty-fetish",
+  "mother": "mother",
+  "urination": "urination",
+  "bbw": "bbw",
+  "nurse": "nurse",
+  "hot spring": "hot-spring",
+  "sweat": "sweat",
+  "tall": "tall",
+  "sm": "sm",
+  "swimsuit": "swimsuit",
+  "evil": "evil",
+  "big butt": "big-butt",
+  "submissive men": "submissive-men",
+  "virgin man": "virgin-man",
+  "electric massager": "electric-massager",
+  "lingerie": "lingerie",
+  "leg fetish": "leg-fetish",
+  "glasses": "glasses",
+  "cum in mouth": "cum-in-mouth",
+  "young wife": "young-wife",
+  "bride": "bride",
+  "beautiful legs": "beautiful-legs",
+  "lesbian kiss": "lesbian-kiss",
+  "stepmother": "stepmother",
+  "back": "back",
+  "maid": "maid",
+  "school swimsuit": "school-swimsuit",
+  "raw": "raw",
+  "drug": "drug",
+  "gonzo": "gonzo",
+  "finger fuck": "finger-fuck",
+  "kimono": "kimono",
+  "cute": "cute",
+  "gangbang": "gangbang",
+  "close up": "close-up",
+  "facial": "facial",
+  "transsexual": "transsexual",
+  "footjob": "footjob",
+  "underwear": "underwear",
+  "vibe": "vibe",
+  "facesitting": "facesitting",
+  "submissive woman": "submissive-woman",
+  "prank": "prank",
+  "original collaboration": "original-collaboration",
+  "cross dressing": "cross-dressing",
+  "restraints": "restraints",
+  "shibari": "shibari",
+  "69": "69",
+  "orgy": "orgy",
+  "sailor suit": "sailor-suit",
+  "confinement": "confinement",
+  "molester": "molester",
+  "big ass": "big-ass",
+  "cum eating": "cum-eating",
+  "bloomers": "bloomers",
+  "female boss": "female-boss",
+  "high definition": "high-definition",
+  "bitch": "bitch",
+  "av actress": "av-actress",
+  "couple": "couple",
+  "black actor": "black-actor",
+  "mourning": "mourning",
+  "impromptu sex": "impromptu-sex",
+  "fetish": "fetish",
+  "fair skin": "fair-skin",
+  "ntr": "ntr",
+  "beautiful butt": "beautiful-butt",
+  "nice tits": "nice-tits",
+  "white actress": "white-actress",
+  "shotacon": "shotacon",
+  "female investigator": "female-investigator",
+  "mini skirt": "mini-skirt",
+  "multiple story": "multiple-story",
+  "bath": "bath",
+  "soapland": "soapland",
+  "vibrator": "vibrator",
+  "enema": "enema",
+  "sun tan": "sun-tan",
+  "love": "love",
+  "personal shooting": "personal-shooting",
+  "tutor": "tutor",
+  "dirty talk": "dirty-talk",
+  "pornography": "pornography",
+  "date": "date",
+  "bondage": "bondage",
+  "stewardess": "stewardess",
+  "user submission": "user-submission",
+  "fan appreciation": "fan-appreciation",
+  "sport": "sport",
+  "piss drinking": "piss-drinking",
+  "delusion": "delusion",
+  "elder male": "elder-male",
+  "virgin": "virgin",
+  "male squirting": "male-squirting",
+  "bunny girl": "bunny-girl",
+  "old friend": "childhood-friend",
+  "special effects": "special-effects",
+  "secretary": "secretary",
+  "first person": "first-person",
+  "widow": "widow",
+  "hypnosis": "hypnosis",
+  "have boyfriend": "have-boyfriend",
+  "leotard": "leotard",
+  "anchorwoman": "anchorwoman",
+  "m-girl": "m-girl",
+  "conceived": "conceived",
+  "m-man": "m-man",
+  "adultery": "adultery",
+  "no": "no",
+  "shaved pussy": "shaved-pussy",
+  "cheating": "cheating",
+  "subordinates / colleagues": "subordinates-colleagues",
+  "exclusive distribution": "exclusive-distribution",
+  "female dominant": "female-dominant",
+  "female doctor": "female-doctor",
+  "dildo": "dildo",
+  "shame": "shame",
+  "exposure": "exposure",
+  "long boots": "long-boots",
+  "pickup": "pickup",
+  "ass": "ass",
+  "jd": "jd",
+  "miss": "miss",
+  "no bra": "no-bra",
+  "athlete": "athlete",
+  "breast milk": "breast-milk",
+  "for women": "for-women",
+  "cervix": "cervix",
+  "muscle": "muscle",
+  "bareback": "bareback",
+  "nipples": "nipples",
+  "instructor": "instructor",
+  "fingering": "fingering",
+  "masturbation support": "masturbation-support",
+  "dead drunk": "dead-drunk",
+  "travel": "travel",
+  "action": "action",
+  "model": "model",
+  "race queen": "race-queen",
+  "business attire": "business-attire",
+  "hotel": "hotel",
+  "tsundere": "tsundere",
+  "drinking party": "drinking-party",
+  "landlady": "landlady",
+  "car sex": "car-sex",
+  "foreign objects": "foreign-objects",
+  "rolling back eyes / fainting": "rolling-back-eyes-fainting",
+  "internal ejaculation": "internal-ejaculation",
+  "immediate oral": "immediate-oral",
+  "masturbator": "masturbator",
+  "edgeplay": "edgeplay",
+  "fellatio": "fellatio",
+  "adopted daughter": "adopted-daughter",
+  "kissing": "kissing",
+  "time stop": "time-stop",
+  "fantasy": "fantasy",
+  "innocent": "innocent",
+  "lotion oil": "lotion-oil",
+  "fighting action": "fighting-action",
+  "cumshots": "cumshots",
+  "aunt": "aunt",
+  "t*rture": "trture",
+  "dance": "dance",
+  "spanking": "spanking",
+  "egg vibrator": "egg-vibrator",
+  "lubricant": "lubricant",
+  "av open": "av-open",
+  "female warrior": "female-warrior",
+  "hospital / clinic": "hospital-clinic",
+  "petite": "petite",
+  "club activities / manager": "club-activities-manager",
+  "f cup": "f-cup",
+  "toys": "toys",
+  "hostess": "hostess",
+  "knee socks": "knee-socks",
+  "raw sex": "raw-sex",
+  "voyeurism": "voyeurism",
+  "chubby": "chubby",
+  "big cock": "big-cock",
+  "married woman": "married-woman",
+  "unshaved": "unshaved",
+  "fisting": "fisting",
+  "school-themed": "school-themed",
+  "doggy style": "doggy-style",
+  "reversed role": "reversed-role",
+  "premature ejaculation": "premature-ejaculation",
+  "paipan": "paipan",
+  "reserved role": "reserved-role",
+  "panty flash": "panty-flash",
+  "body conscious": "body-conscious",
+  "yukata": "yukata",
+  "doll": "doll",
+  "oversea import": "oversea-import",
+  "how to": "how-to",
+  "delusion tribe": "delusion-tribe",
+  "sailor uniform": "sailor-uniform",
+  "naked apron": "naked-apron",
+  "vomit": "vomit",
+  "sex toys": "sex-toys",
+  "pubic hair": "pubic-hair",
+  "shower": "shower",
+  "swingers": "swingers",
+  "tit fuck": "tit-fuck",
+  "insult": "insult",
+  "real": "real",
+  "catgirl": "catgirl",
+  "vr": "vr",
+  "other asian": "other-asian",
+  "flexible": "flexible",
+  "swallowing": "swallowing",
+  "delivery table": "delivery-table",
+  "no undies": "no-undies",
+  "breast peeker": "breast-peeker",
+  "transformed heroine": "transformed-heroine",
+  "hot girl": "hot-girl",
+  "eatpussy": "eatpussy",
+  "full service": "full-service",
+  "cruel expression": "cruel-expression",
+  "waitress": "waitress",
+  "tickling": "tickling",
+  "gym clothes": "gym-clothes",
+  "nose hook": "nose-hook",
+  "beautiful woman": "beautiful-woman",
+  "pure": "pure",
+  "deepthroat": "deepthroat",
+  "beautiful skin": "beautiful-skin",
+  "ai-generated works": "ai-generated-works",
+  "vacuum": "vacuum",
+  "booth girl": "booth-girl",
+  "mistress": "mistress",
+  "fellatio q": "fellatio-q",
+  "huge dick - large dick": "huge-dick-large-dick",
+  "other fetishes": "other-fetishes",
+  "futanari": "futanari",
+  "pregnant woman": "pregnant-woman",
+  "school stuff": "school-stuff",
+  "oil": "oil",
+  "plump": "plump",
+  "pervert": "pervert",
+  "sex conversion / feminized": "sex-conversion-feminized",
+  "idol & celebrity": "idol-celebrity",
+  "speculum": "speculum",
+  "mom friends": "mom-friends",
+  "celebrity": "celebrity",
+  "slave": "slave",
+  "cheongsam": "cheongsam",
+  "masochist": "masochist",
+  "masked": "masked",
+  "receptionist": "receptionist",
+  "foot fetish": "foot-fetish",
+  "gokkun": "gokkun",
+  "look-alike": "look-alike",
+  "otaku": "otaku",
+  "loose socks": "loose-socks",
+  "nude": "nude",
+  "anime characters": "anime-characters",
+  "pregnant": "pregnant",
+  "small boobs": "small-boobs",
+  "plural": "plural",
+  "pajama": "pajama",
+  "yoga": "yoga",
+  "blazer": "blazer",
+  "others": "others",
+  "erotic massage": "erotic-massage",
+  "cheerleader": "cheerleader",
+  "girl gacha": "girl-gacha",
+  "waist": "waist",
+  "japanese bondage": "japanese-bondage",
+  "aphrodisiac": "aphrodisiac",
+  "fighters": "fighters",
+  "d cup": "d-cup",
+  "no mosaic": "no-mosaic",
+  "cram school teacher": "cram-school-teacher",
+  "threesome / foursome": "threesome-foursome",
+  "candle": "candle",
+  "suit": "suit",
+  "missionary": "missionary",
+  "tentacle": "tentacle",
+  "delivery health": "delivery-health",
+  "panty voyeur": "panty-voyeur",
+  "other students": "other-students",
+  "rare": "rare",
+  "granny": "granny",
+  "onahole": "onahole",
+  "clothed sex": "clothed-sex",
+  "voluptuous": "voluptuous",
+  "works over four hours": "works-over-four-hours",
+  "harem": "harem",
+  "older woman": "older-woman",
+  "mom on top": "mom-on-top",
+  "flirting": "flirting",
+  "netori": "netori",
+  "best of 2025": "best-of-2025",
+  "college student": "college-student",
+  "toy t*rture": "toy-trture",
+  "bus guide": "bus-guide",
+  "interview": "interview",
+  "dark system": "dark-system",
+  "ponytail": "ponytail",
+  "same-sex kissing": "same-sex-kissing",
+  "ptm": "ptm",
+  "fake penis": "fake-penis",
+  "pregnancy": "pregnancy",
+  "picking up girls": "picking-up-girls",
+  "historical play": "historical-play",
+  "gymnastics uniform": "gymnastics-uniform",
+  "companion": "companion",
+  "best of 2024": "best-of-2024",
+  "female ninja": "female-ninja",
+  "fat": "fat",
+  "oil massage": "oil-massage",
+  "priestess": "priestess",
+  "impregnation": "impregnation",
+  "3d": "3d",
+  "breeding": "breeding",
+  "best of 2023": "best-of-2023",
+  "missionary position": "missionary-position",
+  "gay": "gay",
+  "sf": "sf",
+  "round girl": "round-girl",
+  "no moss": "no-moss",
+  "experience confession": "experience-confession",
+  "kiss kiss": "kiss-kiss",
+  "bikini": "bikini",
+  "outdoor": "outdoor",
+  "best of 2021": "best-of-2021",
+  "improve premature ejaculation": "improve-premature-ejaculation",
+  "sensitive": "sensitive",
+  "best of 2019": "best-of-2019",
+  "lady": "lady",
+  "horror": "horror",
+  "best of 2020": "best-of-2020",
+  "j": "j",
+  "vtuber": "vtuber",
+  "young lady": "young-lady",
+  "best of 2018": "best-of-2018",
+  "best of 2017": "best-of-2017",
+  "c student": "c-student",
+  "cfnm": "cfnm",
+  "neglect": "neglect",
+  "men's esthetic girl": "mens-esthetic-girl",
+  "best of 2022": "best-of-2022",
+  "men's esthetic": "mens-esthetic",
+  "2 ejaculations": "2-ejaculations",
+  "therapist": "therapist",
+  "av open 2014 middleweight": "av-open-2014-middleweight",
+  "asmr": "asmr",
+  "reprinted edition": "reprinted-edition",
+  "fetish clan": "fetish-clan",
+  "rayya": "rayya",
+  "sold out": "sold-out",
+  "bathroom": "bathroom",
+  "romance": "romance",
+  "best of 2016": "best-of-2016",
+  "beautiful pussy": "beautiful-pussy",
+  "hostesses": "hostesses",
+  "home": "home",
+  "physical education": "physical-education",
+  "female streamer": "female-streamer",
+  "office lady": "office-lady",
+  "teacher": "teacher",
+  "super short skirt": "super-short-skirt",
+  "wife": "wife",
+  "schoolgirl": "schoolgirl",
+  "housewife": "housewife",
+  "anal penetration": "anal-penetration",
+  "young": "young",
+  "taiwan": "taiwan",
+  "coarse hair": "coarse-hair",
+  "g-cup": "g-cup",
+  "boob job": "boob-job",
+  "only a few left": "only-a-few-left",
+  "around 40": "around-40",
+  "tanned beauty": "tanned-beauty",
+  "nun": "nun",
+  "faux-skinned": "faux-skinned",
+  "eyeness": "eyeness",
+  "clit t*rture": "clit-trture",
+  "daughter": "daughter",
+  "serious cosplay": "serious-cosplay",
+  "school": "school",
+  "photo taken with smartphone": "photo-taken-with-smartphone",
+  "other": "other",
+  "first time": "first-time",
+  "slutty": "slutty",
+  "milf": "milf",
+  "facial ejaculation": "facial-ejaculation",
+  "while stocks last": "while-stocks-last",
+  "nymphomaniac": "nymphomaniac",
+  "bodysuit": "bodysuit",
+  "penis caretaker": "penis-caretaker",
+  "huge tits": "huge-tits",
+  "private": "private",
+  "girl cosplay": "girl-cosplay",
+  "female university student": "female-university-student",
+  "princess": "princess",
+  "pussy": "pussy",
+  "cusco": "cusco",
+  "internet cafe": "internet-cafe",
+  "blonde": "blonde",
+  "realistic": "realistic",
+  "sexy lingerie": "sexy-lingerie",
+  "nude apron": "nude-apron",
+  "40 years old": "40-years-old",
+  "resale": "resale",
+  "magic gal": "magic-gal",
+  "pet walk": "pet-walk",
+  "taiwan model": "taiwan-model",
+  "us/eu porn": "us-eu-porn",
+  "gag · comedy": "gag-%c2%b7-comedy",
+  "anal fuck": "anal-fuck",
+  "30 years old": "30-years-old",
+  "blog": "blog",
+  "beauty salon": "beauty-salon",
+  "man squirting": "man-squirting",
+  "blow": "blow",
+  "pick up": "pick-up",
+  "age difference": "age-difference",
+  "falling for pleasure": "falling-for-pleasure",
+  "titfuck ejaculation": "titfuck-ejaculation",
+  "intimate": "intimate",
+  "misfire": "misfire",
+  "younger man": "younger-man",
+  "showgirl": "showgirl",
+  "double blowjob": "double-blowjob",
+  "charm": "charm",
+  "has boyfriend": "has-boyfriend",
+  "featured creampie": "featured-creampie",
+  "first shoot": "first-shoot",
+  "early ejaculation": "early-ejaculation",
+  "original one-shot uncut individual shooting": "original-one-shot-uncut-individual-shooting",
+  "raw change of clothes": "raw-change-of-clothes",
+  "semen": "semen",
+  "featured actress": "featured-actress",
+  "variety": "variety",
+  "av open 2018 maniac fetish category": "av-open-2018-maniac-fetish-category",
+  "hyper-girimoza": "hyper-girimoza",
+  "virginity": "virginity",
+  "bubble socks": "bubble-socks",
+  "over 16 hours": "over-16-hours",
+  "testicle licking": "testicle-licking",
+  "censored": "censored",
+  "double penetration": "double-penetration",
+  "face sitting": "face-sitting",
+  "av open 2016 milf/housewife dept.": "av-open-2016-milf-housewife-dept",
+  "vacuum blowjob": "vacuum-blowjob",
+  "serious": "serious",
+  "pantyhose/tights": "pantyhose-tights",
+  "panty shot": "panty-shot",
+  "cum between tits": "cum-between-tits",
+  "miniskirt": "miniskirt",
+  "shemale": "shemale",
+  "av open 2016 housewife & mature women category": "av-open-2016-housewife-mature-women-category",
+  "nursing": "nursing",
+  "heroine": "heroine",
+  "l**i": "li",
+  "drenched in sweat": "drenched-in-sweat",
+  "newhalf": "newhalf",
+  "french kiss": "french-kiss",
+  "indies": "indies",
+  "beautiful witch": "beautiful-witch",
+  "armpits": "armpits",
+  "ejaculation": "ejaculation",
+  "4p": "4p",
+  "bonus": "bonus",
+  "close contact": "close-contact",
+  "fc2 pay per view": "fc2-pay-per-view",
+  "cheating wife": "cheating-wife",
+  "loli": "girl",
+  "hentai collab": "original-collaboration",
+  "butt fetish": "butt",
+  "debuts": "debut-production",
+  "asia/delusion": "delusion",
+  "familiar/delusion": "delusion",
+  "r.a.p.e": "rape",
+};
+
+
+/// JAV category lane (old app jvhLoad/jvtPage/jvgFetch): a picked
+/// category/tag loads each website's OWN tag/category/genre page
+/// (SupJav /tag/, JavGG /genre/, nJAV /en/genre|tags/,
+/// BestJavPorn /category/, JavGuru /category|tag/), never a
+/// text search for the tag word — search returned title-substring
+/// junk (SUBS -> every title containing "Subs", phone
+/// 2026-12-26). Slug dictionaries are the old build-115 JVT_D /
+/// JVG_CAT / JVG_TG verbatim. Sites with no old tag route
+/// (MissAV/Javtiful/JavMost/KissJav/JavHD/JavSeen, and JAV GIGA
+/// whose /categories/<slug>/ now 404s on javgiga.icu) do not
+/// search in category mode; their videos still come from the
+/// catalogue alias list in the hub. Multi-pick = intersection
+/// (old jvtMulti/jvgFetchTags): only videos on every picked
+/// tag page of that site seat.
+String _jvtNk(String s) => s.trim().toLowerCase();
+
+String? _jvtFind(Map<String, String> dict, String name) {
+  final String a = _jvtNk(name);
+  if (a.isEmpty) return null;
+  for (final String k in <String>[
+    a,
+    a.replaceAll('-', ' '),
+    a.replaceAll(' ', '-'),
+    a.replaceAll('&', 'and'),
+    if (a.endsWith('s')) a.substring(0, a.length - 1),
+    '${a}s',
+  ]) {
+    final String? v = dict[k];
+    if (v != null) return v;
+  }
+  return null;
+}
+
+/// Old jvtUrl/jvgPath for one tag name; '' = this site has no
+/// tag page for it (never fall back to search in category mode).
+String _categoryUrl(AdultSite site, String name, int page) {
+  final String p = page > 1 ? 'page/$page/' : '';
+  switch (site.id) {
+    case 'supjav':
+      final String? s = _jvtFind(_jvtSupjav, name);
+      return s == null
+          ? ''
+          : '${site.base}/tag/$s${page > 1 ? '/page/$page' : ''}';
+    case 'javgg':
+      final String? s = _jvtFind(_jvtJavgg, name);
+      return s == null ? '' : '${site.base}/genre/$s/$p';
+    case 'njav':
+      final String? g = _jvtFind(_jvtNjav, name);
+      if (g != null) {
+        return '${site.base}/en/genre/${Uri.encodeComponent(g)}'
+            '${page > 1 ? '?page=$page' : ''}';
+      }
+      final String? t = _jvtFind(_jvtNjavTags, name);
+      return t == null
+          ? ''
+          : '${site.base}/en/tags/${Uri.encodeComponent(t)}'
+              '${page > 1 ? '?page=$page' : ''}';
+    case 'bestjavporn':
+      final String? s = _jvtFind(_jvtBestJavPorn, name);
+      return s == null ? '' : '${site.base}/category/$s/$p';
+    case 'javguru':
+      final String a = _jvtNk(name);
+      if (a == 'jav') return '${site.base}/category/jav/$p';
+      final String? c = _jvgCat[a];
+      if (c != null) return '${site.base}/category/$c/$p';
+      final String? t = _jvgTag[a] ??
+          (a.replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+              .replaceAll(RegExp(r'^-+|-+$'), ''));
+      return (t == null || t.isEmpty) ? '' : '${site.base}/tag/$t/$p';
+    default:
+      return '';
+  }
+}
+
+Future<(List<JavItem>, bool, bool)> _categoryPage(
+    AdultSite site, String url) async {
+  AdultFetchResult r = await adultGet(url, timeoutSec: 8);
+  List<JavItem> items = r.ok && !r.blocked
+      ? await parseListingBg(r.body, site, r.url, limit: 80)
+      : <JavItem>[];
+  bool reachable = r.ok && !r.blocked;
+  bool blocked = r.blocked;
+  // Proven wall only: hidden browser (Verify jar), same rescue
+  // as JAV browse/search. Cards prove reachability.
+  if (items.isEmpty && blocked && !reachable) {
+    final String? hp =
+        await nativeHiddenPage(url, waitFor: 'video', timeoutSec: 10);
+    if (hp != null && hp.isNotEmpty) {
+      items = await parseListingBg(hp, site, url, limit: 80);
+      if (items.isNotEmpty) {
+        reachable = true;
+        blocked = false;
+      }
+    }
+  }
+  return (items, reachable, blocked);
+}
+
+/// Category/tag pages from the JAV sites that have them, in
+/// parallel; onSite fires as each lands. [names] are the picked
+/// canonical tags, [aliases] their merged variants (single-pick
+/// slug lookup tries every variant, e.g. Uncensored -> MR).
+Future<List<LiveSiteResult>> liveCategoryJav(List<String> names,
+    {List<String> aliases = const <String>[],
+    Set<String>? enabled,
     int page = 1,
     void Function(LiveSiteResult)? onSite}) async {
   final List<AdultSite> sites = javSites
       .where((AdultSite s) => enabled == null || enabled.contains(s.id))
       .toList();
-  final List<Future<LiveSiteResult>> jobs = sites.map((AdultSite s) async {
-    final LiveSiteResult r = await liveSearchSite(s, query, page: page);
+  // SUBS is the hub chip name; the websites call it English
+  // sub/subtitle (old njav dict) / english-subbed (JavGuru).
+  final List<String> single = <String>[
+    ...names,
+    if (names.length == 1 && _jvtNk(names.first) == 'subs')
+      ...<String>['english sub', 'english subtitle'],
+    ...aliases,
+  ];
+  Future<LiveSiteResult> runSite(AdultSite site) async {
+    List<JavItem> items = <JavItem>[];
+    bool reachable = false;
+    bool blocked = false;
+    if (names.length <= 1) {
+      // First variant with a real tag page on this site wins.
+      String url = '';
+      for (final String n in single) {
+        url = _categoryUrl(site, n, page);
+        if (url.isNotEmpty) break;
+      }
+      if (url.isNotEmpty) {
+        final (List<JavItem> it, bool re, bool bl) =
+            await _categoryPage(site, url);
+        items = it;
+        reachable = re;
+        blocked = bl;
+      }
+    } else if (site.id == 'javguru') {
+      // Old jvgUrlsTags: /tag/a+b/ (+ category_name filter).
+      final List<String> tg = <String>[];
+      final List<String> cat = <String>[];
+      for (final String n in names) {
+        final String a = _jvtNk(n);
+        if (_jvgCat[a] != null) {
+          cat.add(_jvgCat[a]!);
+        } else {
+          tg.add(_jvgTag[a] ??
+              a.replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+                  .replaceAll(RegExp(r'^-+|-+$'), ''));
+        }
+      }
+      final String p = page > 1 ? 'page/$page/' : '';
+      final String url = tg.isNotEmpty
+          ? '${site.base}/tag/${tg.join('+')}/$p'
+              '${cat.isNotEmpty ? '?category_name=${cat.first}' : ''}'
+          : '${site.base}/category/${cat.first}/$p';
+      final (List<JavItem> it, bool re, bool bl) =
+          await _categoryPage(site, url);
+      items = it;
+      reachable = re;
+      blocked = bl;
+    } else {
+      // Old jvtMulti: fetch every picked tag page, keep only
+      // videos present on all of them.
+      final List<String> urls = <String>[
+        for (final String n in names) _categoryUrl(site, n, page)
+      ];
+      if (urls.every((String u) => u.isNotEmpty)) {
+        final List<(List<JavItem>, bool, bool)> pages =
+            await Future.wait(<Future<(List<JavItem>, bool, bool)>>[
+          for (final String u in urls) _categoryPage(site, u)
+        ]);
+        reachable = pages.any(((List<JavItem>, bool, bool) e) => e.$2);
+        blocked = pages.every(((List<JavItem>, bool, bool) e) => e.$3);
+        final List<Set<String>> urlSets = <Set<String>>[
+          for (final (List<JavItem>, bool, bool) e in pages)
+            e.$1.map((JavItem i) => i.url).toSet()
+        ];
+        items = pages.first.$1
+            .where((JavItem i) =>
+                urlSets.every((Set<String> s) => s.contains(i.url)))
+            .toList();
+      }
+    }
+    final LiveSiteResult r = LiveSiteResult(
+        site, items, items.isEmpty && blocked && !reachable, false,
+        reachable: reachable || items.isNotEmpty);
     if (onSite != null) onSite(r);
     return r;
-  }).toList();
-  return Future.wait(jobs);
+  }
+
+  // 4 lanes like live browse: category pages are heavy listings.
+  final List<LiveSiteResult?> out =
+      List<LiveSiteResult?>.filled(sites.length, null);
+  int next = 0;
+  Future<void> worker() async {
+    while (next < sites.length) {
+      final int k = next++;
+      out[k] = await runSite(sites[k])
+          .timeout(const Duration(seconds: 25),
+              onTimeout: () =>
+                  LiveSiteResult(sites[k], <JavItem>[], false, false));
+    }
+  }
+
+  await Future.wait(<Future<void>>[for (int w = 0; w < 4; w++) worker()]);
+  return out.cast<LiveSiteResult>();
 }
 
 /// Live browse (hub Latest, no query): every enabled JAV site's
@@ -5206,10 +8797,15 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
   // API + HTML + render share one 23 s budget (see search).
   final Stopwatch pornhubClock = Stopwatch()..start();
   if (site.id == 'pornhub') {
-    final (List<JavItem> api, bool apiReachable, bool _) =
-        await _pornhubApiSearch(query, page,
-            budgetSec: _pornhubLeftSec(pornhubClock, 23).clamp(6, 15));
-    if (api.isNotEmpty || apiReachable) return api;
+    final String phUrl = query.trim().isEmpty
+        ? site.browseUrl(page: page)
+        : site.searchUrl(query, page: page);
+    final (List<JavItem> items, bool reach, bool block) =
+        await _pornhubListingRace(site, query, page, htmlUrl: phUrl);
+    if (items.isEmpty && block && !reach && onVerify != null && page <= 1) {
+      onVerify(site);
+    }
+    return items;
   }
   // Page 2+ only with an old pg/jls pattern for that mode.
   if (page > 1 &&
@@ -5443,7 +9039,14 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
           // the ad, never a server.
           !(s.site == 'bestjavporn' &&
               (s.rank >= 60 ||
-                  (s.rank >= 6 && s.name == 'BestJavPorn'))))
+                  (s.rank >= 6 && s.name == 'BestJavPorn') ||
+                  // Poster-host image row ('Pic' yellow, phone
+                  // MISM-193): pic.bestjavporn.me/image/*.jpg
+                  // seated via a data-src button scrape is the
+                  // cover, never a server.
+                  RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
+                          caseSensitive: false)
+                      .hasMatch(s.playUrl))))
       .toList();
   final List<AdultServer> main =
       clean(await _resolveServersPage(source, source.url));
@@ -5600,12 +9203,52 @@ Future<List<AdultServer>> _kvsServers(
     kvsLabel[(m.group(2) ?? '').split('?').first] =
         int.tryParse(m.group(1) ?? '0') ?? 0;
   }
+  // JavGG (live 2026-12-26, PARATHD-4425): the page carries 17+
+  // get_file URLs — related-video *_preview.mp4 rows and the
+  // event_reporting2 beacon (<id>.mp4, answers a 37-byte GIF =
+  // player PARSING_CONTAINER_UNSUPPORTED on phone). Page-order
+  // cap + quality dedupe seated the beacon and dropped the real
+  // file. Only the flashvars video_url* fields are the video
+  // (7513_720p.mp4/?v-acctoken=... 302s to the CDN, cookie/
+  // referer-free). Other KVS sites keep the generic scan.
+  final bool javgg = source.site == 'javgg';
+  final Set<String> javggFiles = <String>{
+    if (javgg)
+      for (final RegExpMatch m in RegExp(
+              r'''video_url(?:_\w+)?:\s*["'](https?://[^"']+/get_file/[^"']+)["']''',
+              caseSensitive: false)
+          .allMatches(html))
+        (m.group(1) ?? '').split('?').first,
+  };
+  // JavGG splits one code into part pages (slug ...-amemiya,
+  // ...-amemiya-2 .. -7, each ~15 min): label the part and rank
+  // part 1 first instead of 7 identical 'JavGG 720p' rows with
+  // part 5 as best. No suffix = part 1 / single video.
+  final int javggPart = javgg
+      ? (int.tryParse(RegExp(r'-(\d{1,2})/?$')
+                  .firstMatch(Uri.tryParse(source.url)?.path ?? '')
+                  ?.group(1) ??
+              '') ??
+          1)
+      : 1;
   for (final RegExpMatch m in RegExp(
           r'''https?://[^\s"'<>\\]+?/get_file/[^\s"'<>\\]+?\.(?:mp4|m3u8)/?(?:\?[^\s"'<>\\]*)?''',
           caseSensitive: false)
       .allMatches(html)) {
     String u = m.group(0) ?? '';
     if (u.contains('download=true') || _isJunkStreamUrl(u)) continue;
+    if (javgg && javggFiles.isNotEmpty &&
+        !javggFiles.contains(u.split('?').first)) {
+      continue;
+    }
+    // Flashvars shape changed: still never seat a preview or the
+    // event beacon (bare <video-id>.mp4, no quality suffix).
+    if (javgg &&
+        javggFiles.isEmpty &&
+        (u.contains('_preview.') ||
+            RegExp(r'/(\d+)\.mp4(?:[/?]|$)').hasMatch(u))) {
+      continue;
+    }
     // KVS needs the trailing slash (slash-less = 404): restore it
     // before the query when the page omitted it.
     if (!u.contains('.mp4/') && !u.contains('.m3u8/')) {
@@ -5619,11 +9262,15 @@ Future<List<AdultServer>> _kvsServers(
         site: source.site,
         pageUrl: source.url,
         // Unknown quality is no label, never 'FullPorn 0p'.
-        name: _qualityLabel(source.name, q),
+        name: _qualityLabel(
+            javgg && javggPart > 1
+                ? '${source.name} Part $javggPart'
+                : source.name,
+            q),
         streamUrl: u,
         quality: q,
         uncensored: source.uncensored,
-        rank: q > 1080 ? 7 : 5));
+        rank: (q > 1080 ? 7 : 5) + (javgg ? javggPart : 0)));
     if (kvs.length >= 6) break;
   }
   if (kvs.isEmpty) return kvs;
@@ -5656,11 +9303,15 @@ Future<List<AdultServer>> _kvsServers(
     kvsRows.add(AdultServer(
         site: s.site,
         pageUrl: s.pageUrl,
-        name: _qualityLabel(source.name, q),
+        name: _qualityLabel(
+            javgg && javggPart > 1
+                ? '${source.name} Part $javggPart'
+                : source.name,
+            q),
         streamUrl: s.streamUrl,
         quality: q,
         uncensored: s.uncensored,
-        rank: q > 1080 ? 7 : 5));
+        rank: s.rank));
   }
   kvsRows.sort((AdultServer a, AdultServer b) {
     if (a.rank != b.rank) return a.rank.compareTo(b.rank);
@@ -5990,6 +9641,26 @@ Future<List<AdultServer>> _westernServers(
                     !r.blocked &&
                     r.body.contains('mediaDefinitions'));
             if (emb.ok) parseDefs(emb.body);
+            if (rows.isEmpty) {
+              // Alternate-host embed hedge: www walled/slow on
+              // this VPN exit, de serves the same embed page
+              // (live 2026-12-26). Only what the shared budget
+              // still holds, never past it.
+              final int altBudget = pornhubClock == null
+                  ? 8
+                  : _pornhubLeftSec(pornhubClock, 23).clamp(0, 8);
+              if (altBudget >= 3) {
+                final AdultFetchResult alt = await _pornhubGet(
+                    'https://de.pornhub.com/embed/$key',
+                    timeoutSec: altBudget,
+                    nativeReserveSec: 2,
+                    usableWhen: (AdultFetchResult r) =>
+                        r.ok &&
+                        !r.blocked &&
+                        r.body.contains('mediaDefinitions'));
+                if (alt.ok) parseDefs(alt.body);
+              }
+            }
           }
         }
       }
@@ -7054,7 +10725,7 @@ Future<List<AdultServer>> _resolveServersPage(
     // B1 'best', player PARSING_CONTAINER_UNSUPPORTED on a
     // JPG, real .vid never reached). An image is never a
     // server on Sxyprn; other sites' button shapes untouched.
-    if (source.site == 'sxyprn' &&
+    if ((source.site == 'sxyprn' || source.site == 'bestjavporn') &&
         RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
                 caseSensitive: false)
             .hasMatch(u)) {
@@ -7606,6 +11277,100 @@ void _siteServers(JavSource source, String html, Set<String> seen,
       // Empty/malformed list: no row, never a guessed server.
     }
   }
+  // BestJavPorn only (phone MISM-193, 'Pic' yellow, no play;
+  // live .me page 2026-12-26): the site's own server buttons
+  // are <a datalink="..."><input value="SERVER n"></a> and
+  // .box-server data-server-urls is a JSON list of the same
+  // values, but neither is a plain URL — each value is the
+  // embed URL XORed with a fixed key, base64url-encoded and
+  // reversed (the page's obfuscated click handler decodes
+  // exactly that, key read from the live script). The generic
+  // data-server-urls add() above fed the obfuscated string to
+  // the known-host check and dropped every real server; the
+  // only row left was the poster image ('Pic'). Decode here
+  // and seat each button as its own row with its website
+  // label. Empty list (live MISM-193 .me: data-server-urls=[]
+  // and no datalink buttons) seats nothing honestly.
+  if (source.site == 'bestjavporn' ||
+      _hostOf(source.url).contains('bestjavporn')) {
+    String bjpDecode(String raw) {
+      try {
+        String s = raw.trim().split('').reversed.join()
+            .replaceAll('-', '+').replaceAll('_', '/');
+        while (s.length % 4 != 0) {
+          s += '=';
+        }
+        final List<int> bytes = base64Decode(s);
+        const String key = 'KmzWa8awaallakclnu';
+        return String.fromCharCodes(<int>[
+          for (int i = 0; i < bytes.length; i++)
+            bytes[i] ^ key.codeUnitAt(i % key.length),
+        ]);
+      } catch (_) {
+        return '';
+      }
+    }
+
+    void addBjp(String raw, String text) {
+      String u = raw.trim();
+      if (!u.startsWith('http')) u = bjpDecode(u);
+      u = u.replaceAll('&amp;', '&').trim();
+      if (u.startsWith('//')) u = 'https:$u';
+      if (!u.startsWith('http://') && !u.startsWith('https://')) return;
+      if (isAdStreamUrl(u, label: text) || _isJunkStreamUrl(u)) return;
+      if (RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
+              caseSensitive: false)
+          .hasMatch(u)) {
+        return;
+      }
+      if (!seen.add(u)) return;
+      final String label = _jvmLabel(u, text);
+      final bool stream = u.contains('.m3u8') || u.contains('.mp4');
+      out.add(AdultServer(
+        site: source.site,
+        pageUrl: source.url,
+        name: label,
+        streamUrl: stream ? u : '',
+        embedUrl: stream ? '' : u,
+        quality: _qualityOf(u),
+        uncensored: source.uncensored,
+        rank: _jvmRank(label),
+        referer: source.url,
+      ));
+    }
+
+    for (final RegExpMatch m in RegExp(
+            r"""<a[^>]*datalink\s*=\s*["']([^"']+)["'][^>]*>([\s\S]{0,300}?)</a>""",
+            caseSensitive: false)
+        .allMatches(html)) {
+      final String inner = m.group(2) ?? '';
+      final String label =
+          RegExp(r"""value\s*=\s*["']([^"']+)["']""", caseSensitive: false)
+                  .firstMatch(inner)
+                  ?.group(1) ??
+              _stripTags(inner);
+      addBjp(m.group(1) ?? '', label);
+    }
+    for (final RegExpMatch m in RegExp(
+            r"""data-server-urls=["'](\[[^"']*\])["']""",
+            caseSensitive: false)
+        .allMatches(html)) {
+      try {
+        final dynamic arr = jsonDecode(m.group(1) ?? '[]');
+        if (arr is List) {
+          for (final dynamic e in arr) {
+            addBjp(
+                e is Map ? '${e['url'] ?? e['src'] ?? ''}' : '$e',
+                e is Map
+                    ? '${e['name'] ?? e['label'] ?? 'SERVER'}'
+                    : 'SERVER');
+          }
+        }
+      } catch (_) {
+        // Empty/malformed list: no row, never a guessed server.
+      }
+    }
+  }
   // JavGuru wp-btn-iframe: server buttons carry only a random
   // data-localize key; the real player URL is base64 in the
   // localized JSON ("iframe_url":"aHR0...") pointing at
@@ -7955,6 +11720,41 @@ Future<List<AdultServer>> _njavServers(
         )));
       }
     }
+    if (numbered.isEmpty) {
+      // Rendered DOM / reshaped blob (phone e2441cb,
+      // PPV-5028207: dedicated seat empty, only the generic
+      // SERVER row survived and its API leg failed): the
+      // sadie embed URL itself is the server identity, in
+      // document order. Scan the whole page for it; the
+      // clean /e/<id> form dedupes poster-query twins.
+      // Scan only the player region, never related titles
+      // below it (wrong-video seat); no marker = first only.
+      int pIdx = flat.indexOf('player(');
+      if (pIdx < 0) pIdx = flat.indexOf('<video');
+      final String region = pIdx >= 0
+          ? flat.substring(pIdx,
+              pIdx + 20000 > flat.length ? flat.length : pIdx + 20000)
+          : flat;
+      int scanned = 0;
+      for (final RegExpMatch m in RegExp(
+              r'https://sadie-shop\.site/e/([A-Za-z0-9_-]+)')
+          .allMatches(region)) {
+        if (pIdx < 0 && scanned >= 1) break;
+        scanned++;
+        final String u = 'https://sadie-shop.site/e/${m.group(1)}';
+        if (!seen.add(u)) continue;
+        final int number = numbered.length + 1;
+        numbered.add((number, AdultServer(
+          site: source.site,
+          pageUrl: finalUrl,
+          name: 'SERVER $number',
+          embedUrl: u,
+          uncensored: source.uncensored,
+          rank: 20 + number,
+          referer: finalUrl,
+        )));
+      }
+    }
     numbered.sort(((int, AdultServer) a, (int, AdultServer) b) =>
         a.$1.compareTo(b.$1));
     return <AdultServer>[for (final e in numbered) e.$2];
@@ -7980,14 +11780,30 @@ Future<List<AdultServer>> _njavServers(
     if (status == 200 && body.isNotEmpty) {
       rows = parseBlob(body, finalUrl);
     }
-    if (rows.isEmpty && clock.elapsed.inSeconds < 14) {
+    if (rows.isEmpty && clock.elapsed.inSeconds < 12) {
       // Plain leg walled/slow on the phone VPN line: the
       // native jar (Verify cookies, WebView UA) reads the
       // same page the website plays from.
       final AdultFetchResult r = await adultGet(url,
-          timeoutSec: leftSec(20), referer: url);
+          timeoutSec: leftSec(16), referer: url);
       if (r.ok && r.body.isNotEmpty) {
         rows = parseBlob(r.body, r.url.isNotEmpty ? r.url : url);
+      }
+    }
+    if (rows.isEmpty && clock.elapsed.inSeconds < 14) {
+      // Both HTTP legs walled on the phone line while the
+      // website itself plays (e2441cb PPV-5028207: dedicated
+      // seat empty, generic SERVER row 'not tried'): render
+      // the detail in the hidden browser (same jar/UA as
+      // Verify) and parse the DOM it actually built. Bounded
+      // so detail + render + API stays inside the 28 s clock.
+      final int renderSec = leftSec(20);
+      final String? rendered = await nativeHiddenPage(url,
+              waitFor: 'video', timeoutSec: renderSec)
+          .timeout(Duration(seconds: renderSec),
+              onTimeout: () => null);
+      if (rendered != null && rendered.isNotEmpty) {
+        rows = parseBlob(rendered, url);
       }
     }
     if (rows.isEmpty) continue;
@@ -8027,40 +11843,81 @@ Future<bool> _njavResolveEmbed(AdultServer server,
   if (m == null) return false;
   final String cleanEmbed = '${embedUri.origin}${embedUri.path}';
   final Stopwatch clock = Stopwatch()..start();
-  for (int attempt = 0; attempt < 2; attempt++) {
-    final int left = budgetSec - clock.elapsed.inSeconds;
-    if (left < 3) break;
-    final (int status, String apiUrl, String body) =
-        await _xmDartGet(
-            '${embedUri.origin}/stream?id=${m.group(1)}',
-            cleanEmbed,
-            deadlineSec: attempt == 0
-                ? (left > 12 ? 12 : left)
-                : left);
-    if (status != 200 || apiUrl.isEmpty || body.isEmpty) {
-      continue;
-    }
-    String stream = '';
+  final String api = '${embedUri.origin}/stream?id=${m.group(1)}';
+  int leftSec() => budgetSec - clock.elapsed.inSeconds;
+
+  String? streamOf(String body) {
     try {
       final dynamic decoded = jsonDecode(body);
       if (decoded is Map && decoded['media'] is Map) {
-        stream = '${(decoded['media'] as Map)['stream'] ?? ''}'
-            .trim();
+        final String stream =
+            '${(decoded['media'] as Map)['stream'] ?? ''}'.trim();
+        final Uri? u = Uri.tryParse(stream);
+        if (u != null &&
+            u.scheme == 'https' &&
+            u.host.isNotEmpty &&
+            !isLoopbackOrMetadataHost(u.host) &&
+            stream.toLowerCase().contains('.m3u8') &&
+            !_isJunkStreamUrl(stream) &&
+            !isAdStreamUrl(stream)) {
+          return stream;
+        }
       }
-    } catch (e) {
-      continue;
+    } catch (_) {}
+    return null;
+  }
+
+  // The API rotates CDN hosts and some answer the master 403
+  // even with the sadie Referer (live 2026-12-26 PPV-5028207:
+  // jzxz.strongtrueheart.site 403 x3 in a row, then
+  // jzxz.paisley-store.site 200, same token path) — seating
+  // that host is the phone Failed/'not tried', and serial
+  // re-calls (API ~3.5 s + master ~3.5 s each) blow the race
+  // cap. Race parallel API calls, master-check every stream
+  // in parallel, first proven 200 #EXTM3U wins. Round 2 rides
+  // the native jar (Verify cookies / WebView UA) for lines
+  // that wall the cookieless plain leg while the website
+  // plays (e2441cb). Last unproven stream still seats yellow
+  // (may answer on the phone line), never fake green.
+  String lastStream = '';
+  for (int round = 0; round < 2; round++) {
+    if (leftSec() < 4) break;
+    final bool native = round == 1;
+    final int legSec = leftSec() > 9 ? 9 : leftSec();
+    final List<String> streams = <String>[];
+    await Future.wait(List<Future<void>>.generate(native ? 2 : 4,
+        (int i) async {
+      final (int status, String _, String body) = native
+          ? await adultGet(api, timeoutSec: legSec, referer: cleanEmbed)
+              .then((AdultFetchResult r) => (r.status, r.url, r.body))
+          : await _xmDartGet(api, cleanEmbed, deadlineSec: legSec);
+      if (status != 200 || body.isEmpty) return;
+      final String? s = streamOf(body);
+      if (s != null && !streams.contains(s)) streams.add(s);
+    })).timeout(Duration(seconds: legSec), onTimeout: () => <void>[]);
+    if (streams.isEmpty) continue;
+    lastStream = streams.first;
+    if (leftSec() < 3) break;
+    final int mSec = leftSec() > 9 ? 9 : leftSec();
+    String proven = '';
+    await Future.wait(streams.map((String stream) async {
+      final (int status, String _, String body) = native
+          ? await adultGet(stream,
+                  timeoutSec: mSec, referer: cleanEmbed)
+              .then((AdultFetchResult r) => (r.status, r.url, r.body))
+          : await _xmDartGet(stream, cleanEmbed, deadlineSec: mSec);
+      if (status == 200 && body.contains('#EXTM3U') && proven.isEmpty) {
+        proven = stream;
+      }
+    })).timeout(Duration(seconds: mSec), onTimeout: () => <void>[]);
+    if (proven.isNotEmpty) {
+      server.streamUrl = proven;
+      server.referer = cleanEmbed;
+      return true;
     }
-    final Uri? streamUri = Uri.tryParse(stream);
-    if (streamUri == null ||
-        streamUri.scheme != 'https' ||
-        streamUri.host.isEmpty ||
-        isLoopbackOrMetadataHost(streamUri.host) ||
-        !stream.toLowerCase().contains('.m3u8') ||
-        _isJunkStreamUrl(stream) ||
-        isAdStreamUrl(stream)) {
-      continue;
-    }
-    server.streamUrl = stream;
+  }
+  if (lastStream.isNotEmpty) {
+    server.streamUrl = lastStream;
     server.referer = cleanEmbed;
     return true;
   }
@@ -8462,6 +12319,34 @@ Future<bool> _javmostResolveEmbed(AdultServer server) async {
       isAdStreamUrl(stream)) {
     return false;
   }
+  // Phone MISM-193 (2026-12-26) SERVER 1 yellow 0:00: the
+  // API answered ok:true but its CDN playlist answered 502
+  // 'Check upstream response' with the embed Referer (403
+  // without), live VM same day. Seating that stream painted
+  // yellow and Play Now sat on a dead file. Prove the
+  // playlist itself before seating: #EXTM3U seats, a
+  // definitive non-playlist answer marks the row red (no
+  // stream seated, generic render skipped by returning
+  // true) so auto-next reaches SERVER 2/4; a timeout stays
+  // honest yellow via the generic path.
+  if (lower.contains('.m3u8')) {
+    final (int plStatus, String pl) =
+        await _javmostGet(stream, referer: server.embedUrl);
+    if (plStatus == 200 && pl.contains('#EXTM3U')) {
+      server.streamUrl = stream;
+      server.referer = server.embedUrl;
+      return true;
+    }
+    if (plStatus == 403 ||
+        plStatus == 404 ||
+        plStatus == 410 ||
+        plStatus == 502 ||
+        plStatus == 503) {
+      server.status = 0;
+      return true;
+    }
+    return false;
+  }
   server.streamUrl = stream;
   server.referer = server.embedUrl;
   return true;
@@ -8557,8 +12442,19 @@ Future<bool> _javguruResolveEmbed(AdultServer server) async {
   final Stopwatch clock = Stopwatch()..start();
   final String ref =
       server.referer.isNotEmpty ? server.referer : server.pageUrl;
+  // Phone HRSM-173 (2026-12-26): only SB/LU seated of six.
+  // Shell ~2.5 s + real embed 5-8.7 s live on VM, slower on
+  // phone VPN: the old shell 8 s / embed 8 s deadlines killed
+  // VO (8.7 s) and JK (7.8 s) mid-fetch, VI (vidara) never
+  // extracts without its POST /api/stream, and DD (vide0)
+  // answers plain Dart 403 Cloudflare while the generic
+  // fallback rendered the searcho shell (no click) instead
+  // of the real embed. Wider deadlines inside the 25 s
+  // probe cap, vidara POST, and a hidden render of the REAL
+  // embed on wall/extract-fail seat all six; green stays
+  // probe-only.
   final (int shellStatus, String shellUrl, String shell) =
-      await _xmDartGet(server.embedUrl, ref, deadlineSec: 8);
+      await _xmDartGet(server.embedUrl, ref, deadlineSec: 10);
   if (shellStatus != 200 || shell.isEmpty) return false;
   String cfgVal(String key) =>
       RegExp("$key:\\s*'([^']+)'").firstMatch(shell)?.group(1) ?? '';
@@ -8595,14 +12491,74 @@ Future<bool> _javguruResolveEmbed(AdultServer server) async {
   if (!RegExp(r'^[A-Za-z0-9]+$').hasMatch(tok)) return false;
   final String real = '$base?${rtype}r=${tok.split('').reversed.join()}';
   int guruHops = 0;
+  // Hidden render of the REAL embed (Verify jar): DD vide0
+  // 403s plain Dart (Cloudflare) and a JS-shell embed yields
+  // no file in raw HTML. Never renders the searcho shell.
+  Future<String?> guruRender(String url) async {
+    final int leftR = 24 - clock.elapsed.inSeconds;
+    if (leftR < 4) return null;
+    final String? rendered = await nativeHiddenPage(url,
+        waitFor: 'video', timeoutSec: leftR > 10 ? 10 : leftR);
+    if (rendered == null || rendered.isEmpty) return null;
+    String? direct = extractDirectStream(rendered, url);
+    direct ??= await resolveDoodPassMd5(rendered, url);
+    if (direct == null ||
+        isLandingEmbedUrl(direct) ||
+        _isJunkStreamUrl(direct) ||
+        isAdStreamUrl(direct)) {
+      return null;
+    }
+    final String origin = Uri.tryParse(url)?.origin ?? '';
+    if (origin.isNotEmpty) server.referer = '$origin/';
+    return direct;
+  }
+
+  // Vidara (STREAM VI): file only from POST /api/stream
+  // {filecode} -> streaming_url (live HRSM-173); raw embed
+  // HTML carries no stream, so extraction always missed it.
+  Future<String?> guruVidara(String finalUrl) async {
+    final Uri? u = Uri.tryParse(finalUrl);
+    if (u == null || !u.host.contains('vidara')) return null;
+    final String code = RegExp(r'/e/([A-Za-z0-9]+)')
+            .firstMatch(u.path)
+            ?.group(1) ??
+        '';
+    if (code.isEmpty || 24 - clock.elapsed.inSeconds < 5) return null;
+    final (int status, String text) = await _javmostPost(
+        '${u.origin}/api/stream',
+        jsonEncode(<String, String>{'filecode': code}),
+        'application/json',
+        referer: finalUrl);
+    if (status != 200 || text.isEmpty) return null;
+    try {
+      final dynamic j = jsonDecode(text);
+      final String stream =
+          j is Map ? '${j['streaming_url'] ?? ''}'.trim() : '';
+      if (stream.startsWith('https://') &&
+          isDirectStreamUrl(stream) &&
+          !_isJunkStreamUrl(stream) &&
+          !isAdStreamUrl(stream)) {
+        server.referer = '${u.origin}/';
+        return stream;
+      }
+    } catch (_) {
+      // Malformed API answer: honest yellow, never guessed.
+    }
+    return null;
+  }
+
   Future<String?> fromEmbed(String url, String pageRef, int depth) async {
-    final int leftG = 23 - clock.elapsed.inSeconds;
+    final int leftG = 24 - clock.elapsed.inSeconds;
     if (leftG < 3) return null;
-    final int wantG = depth == 0 ? 8 : 6;
+    final int wantG = depth == 0 ? 13 : 7;
     final (int status, String finalUrl, String body) =
         await _xmDartGet(url, pageRef,
             deadlineSec: wantG > leftG ? leftG : wantG);
-    if (status != 200 || body.isEmpty) return null;
+    if (status != 200 || body.isEmpty) {
+      // Walled/slow real embed (DD vide0 403): render it in
+      // the hidden browser instead of dropping the server.
+      return depth == 0 ? guruRender(finalUrl) : null;
+    }
     if (isDirectStreamUrl(finalUrl) && !_isJunkStreamUrl(finalUrl)) {
       server.referer = pageRef;
       return finalUrl;
@@ -8617,6 +12573,10 @@ Future<bool> _javguruResolveEmbed(AdultServer server) async {
       final String origin = Uri.tryParse(finalUrl)?.origin ?? '';
       if (origin.isNotEmpty) server.referer = '$origin/';
       return direct;
+    }
+    if (depth == 0) {
+      final String? vidara = await guruVidara(finalUrl);
+      if (vidara != null) return vidara;
     }
     if (depth >= 1) return null;
     for (final RegExpMatch m in RegExp(
@@ -8644,7 +12604,9 @@ Future<bool> _javguruResolveEmbed(AdultServer server) async {
       final String? got = await fromEmbed(hop, finalUrl, depth + 1);
       if (got != null) return got;
     }
-    return null;
+    // Raw HTML + hops yielded no file (JS-shell embed):
+    // render the real embed, never drop the server silently.
+    return guruRender(finalUrl);
   }
 
   final String? direct = await fromEmbed(real, shellUrl, 0);
@@ -8763,6 +12725,16 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   }
   // JavMost mostplayer/dooplayer embed: x-embed API first;
   // every other site (JavHD included) skips this untouched.
+  // JavMost SERVER 3 (MISM-193 live 2026-12-26): playersb.com
+  // is parked/for-sale - the embed answers a lander script to
+  // a for-sale page, never a player. Mark red at once instead
+  // of burning the generic fetch/render budget on a yellow
+  // row that can never play; auto-next reaches live servers.
+  if (server.site == 'javmost' &&
+      _hostOf(server.embedUrl).contains('playersb')) {
+    server.status = 0;
+    return;
+  }
   if (server.site == 'javmost' && await _javmostResolveEmbed(server)) {
     return;
   }
@@ -9291,7 +13263,7 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
       // slot (and the whole race) hostage. Timeout = yellow,
       // never green, slot released for the next server.
       await _resolveEmbedServer(s)
-          .timeout(const Duration(seconds: 25), onTimeout: () {});
+          .timeout(const Duration(seconds: 25), onTimeout: () => <void>[]);
       // Extracted file queues NOW, probe paints the dot after:
       // mxcontent first byte took ~4 s live (2026-12-25) on top
       // of the 7 s embed fetch, and onServer only after probe
@@ -10478,7 +14450,7 @@ Future<Uint8List?> _fetchLogoOnce(String url, String referer) async {
       if (redirect && location != null && location.isNotEmpty) {
         final Uri next = current.resolve(location);
         await res.drain<void>().timeout(const Duration(seconds: 2),
-            onTimeout: () {});
+            onTimeout: () => <void>[]);
         if (next.host != current.host) ref = '';
         current = next;
         continue;
@@ -12461,22 +16433,95 @@ bool Function(String)? _sgKeep(String kind) {
   return null;
 }
 
-/// Photos inside one gallery page. Full-size hrefs win; img srcs
-/// are used only when the page has no full-size links (so a thumb
-/// and its full size never both show).
+/// Photos inside one gallery page: old build-115 exact per-source
+/// parse (phxPpPics/phxJpPics/phxBbPics/phxFoPics/phxMkPics/
+/// phxErPics) — only the album's own pictures. Generic scan only
+/// for an unknown kind.
 List<String> _sgPicsOf(String html, String base,
-    {bool Function(String)? keep, int max = 300}) {
+    {bool Function(String)? keep, int max = 300, String kind = ''}) {
+  final List<String> out = <String>[];
+  final Set<String> seen = <String>{};
+  void add(String u) {
+    final String f = _sgAbs(u.replaceAll('&amp;', '&'), base);
+    if (!_sgJunk(f) && seen.add(f)) out.add(f);
+  }
+
+  switch (kind) {
+    case 'jp':
+      for (final RegExpMatch m in RegExp(
+              r'''<a\b[^>]*href="(/images/[^"]+\.(?:jpe?g|png|webp))"''',
+              caseSensitive: false)
+          .allMatches(html)) {
+        add(m.group(1) ?? '');
+      }
+      return out.take(max).toList();
+    case 'bp':
+      for (final RegExpMatch m in RegExp(
+              r"""<a\b[^>]*href=['"](/galleries/[^'"]+\.(?:jpe?g|png|webp))['"]""",
+              caseSensitive: false)
+          .allMatches(html)) {
+        add(m.group(1) ?? '');
+      }
+      return out.take(max).toList();
+    case 'fo':
+      for (final RegExpMatch m in RegExp(
+              r'''<a\b([^>]*\blightgallery-item\b[^>]*)>\s*<img\b''',
+              caseSensitive: false)
+          .allMatches(html)) {
+        final String at = m.group(1) ?? '';
+        if (at.contains('data-gallery-sponsor')) continue;
+        final RegExpMatch? hr =
+            RegExp(r'''(?:^|\s)href=["']([^"']+)["']''').firstMatch(at);
+        if (hr != null) add(hr.group(1) ?? '');
+      }
+      return out.take(max).toList();
+    case 'mk':
+      final RegExpMatch? a = RegExp(
+              r'<div class="article-fulltext">([\s\S]*?)</div>\s*<hr>')
+          .firstMatch(html);
+      if (a == null) return out;
+      for (final RegExpMatch m in RegExp(
+              r"""https?://mitaku\.net/wp-content/uploads/[^"'\s<>]+\.(?:jpe?g|png|webp)""",
+              caseSensitive: false)
+          .allMatches(a.group(1) ?? '')) {
+        final String f = m.group(0) ?? '';
+        if (RegExp(r'-Cover(?:-\d+x\d+)?\.').hasMatch(f)) continue;
+        add(f);
+      }
+      return out.take(max).toList();
+    case 'ep':
+      for (final RegExpMatch m in RegExp(
+              r'''<li[^>]*class=["'][^"']*photo-grid__item[^"']*["'][^>]*>([\s\S]*?)</li>''')
+          .allMatches(html)) {
+        final RegExpMatch? im =
+            RegExp(r'''<img\b[^>]*\bsrc=["']([^"']+)["']''')
+                .firstMatch(m.group(1) ?? '');
+        if (im != null) add(im.group(1) ?? '');
+      }
+      return out.take(max).toList();
+    case 'pp':
+      for (final RegExpMatch m
+          in RegExp(r'<li[^>]*thumbwook[^>]*>([\s\S]*?)</li>')
+              .allMatches(html)) {
+        final RegExpMatch? a = RegExp(
+                r"""<a\b[^>]*href=['"]([^'"]+\.(?:jpe?g|png|webp)(?:\?[^'"]*)?)['"][^>]*>""",
+                caseSensitive: false)
+            .firstMatch(m.group(1) ?? '');
+        if (a != null) add(a.group(1) ?? '');
+      }
+      return out.take(max).toList();
+  }
   List<String> collect(RegExp re) {
-    final List<String> out = <String>[];
-    final Set<String> seen = <String>{};
+    final List<String> o = <String>[];
+    final Set<String> sn = <String>{};
     for (final RegExpMatch m in re.allMatches(html)) {
       final String u = _sgAbs(m.group(1) ?? '', base);
-      if (_sgJunk(u) || !seen.add(u)) continue;
+      if (_sgJunk(u) || !sn.add(u)) continue;
       if (keep != null && !keep(u)) continue;
-      out.add(u);
-      if (out.length >= max) break;
+      o.add(u);
+      if (o.length >= max) break;
     }
-    return out;
+    return o;
   }
 
   final List<String> full = collect(RegExp(
@@ -12617,7 +16662,7 @@ Future<List<StarGallery>> _fetchStarGalleries(
           if (!inlineOk) continue;
           // Listing page itself carries the photos (no folders).
           final List<String> inline =
-              _sgPicsOf(r.body, base, keep: _sgKeep(kind), max: 120);
+              _sgPicsOf(r.body, base, keep: _sgKeep(kind), max: 120, kind: kind);
           if (inline.length >= 4) {
             emit(<StarGallery>[
               StarGallery(
@@ -12759,7 +16804,7 @@ Future<List<String>> fetchGalleryPics(StarGallery g) async {
         .timeout(const Duration(seconds: 15),
             onTimeout: () => AdultFetchResult(0, '', g.url));
     final List<String> pics = r.ok
-        ? _sgPicsOf(r.body, g.base, keep: _sgKeep(g.kind))
+        ? _sgPicsOf(r.body, g.base, keep: _sgKeep(g.kind), kind: g.kind)
         : <String>[];
     if (pics.isNotEmpty) return pics;
   } catch (e) {

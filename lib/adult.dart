@@ -2157,8 +2157,15 @@ Future<Uint8List?> _mitakuLoad(String url) {
     }
     _mitakuActive++;
     try {
-      final Uint8List? bytes = await nativeHttpBytes(url,
-          referer: 'https://kiutaku.com/', timeoutSec: 15);
+      // Plain native fetch first (fast when clearance is
+      // warm); phone FAIL 2026-12-26 proved Cloudflare still
+      // walls it cold, so fall back to the hidden-WebView
+      // session fetch (real browser engine, same-origin).
+      // Referer is mitaku.net itself: the kiutaku Referer
+      // drew an origin hotlink 403 in live probes.
+      Uint8List? bytes = await nativeHttpBytes(url,
+          referer: 'https://mitaku.net/', timeoutSec: 10);
+      bytes ??= await nativeMitakuImage(url, timeoutSec: 25);
       if (bytes != null && bytes.isNotEmpty) {
         if (_mitakuBytes.length >= 80) _mitakuBytes.clear();
         _mitakuBytes[url] = bytes;
@@ -2238,7 +2245,19 @@ class _ChainImageState extends State<_ChainImage> {
       _retryTimer?.cancel();
       _retryTimer = Timer(delay, () {
         _retryArmed = false;
-        if (mounted && !_hasFrame) setState(() => _attempt++);
+        if (mounted && !_hasFrame) {
+          setState(() {
+            _attempt++;
+            // Mitaku: a failed native load must not stay
+            // placeholder for the card's whole life — the
+            // backoff retry re-tries the WebView session too
+            // (clearance may have warmed since).
+            if (_mkFailed) {
+              _mkFailed = false;
+              _mkUrl = '';
+            }
+          });
+        }
       });
     });
   }
@@ -3243,7 +3262,17 @@ class JavHubScreen extends StatefulWidget {
 
 class _JavHubState extends State<JavHubScreen> with _GateLoad {
   final TextEditingController _search = TextEditingController();
-  final ScrollController _hubScroll = ScrollController();
+  // Scroll restore (Ruposh 2026-12-26): entering a video and
+  // coming back landed at the hub top. The offset is saved
+  // while the hub is the current route, ignored while covered
+  // (a remount/reset under the detail route must not overwrite
+  // it with 0), and restored on return. Static so even a
+  // recreated hub state reopens where he left it; chip/query/
+  // category reset clears it on purpose (_resetHub).
+  static double _hubSavedOffset = 0;
+  bool _hubCovered = false;
+  final ScrollController _hubScroll =
+      ScrollController(initialScrollOffset: _hubSavedOffset);
   final GlobalKey _videosKey = GlobalKey();
   final GlobalKey _browseKey = GlobalKey();
   String _chip = 'Latest';
@@ -3312,6 +3341,14 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     _query = widget.initialQuery.trim();
     _search.text = _query;
     _liveBusy = _query.isNotEmpty;
+    if (_query.isNotEmpty || widget.initialSection.isNotEmpty) {
+      // Fresh hub opened for a search/section: top (or the
+      // section ensureVisible below), not the saved place.
+      _hubSavedOffset = 0;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _hubScroll.hasClients) _hubScroll.jumpTo(0);
+      });
+    }
     _hubScroll.addListener(_onHubScroll);
     _VerifyState.load();
     _VerifyState.rev.addListener(_onVerifyRev);
@@ -3477,7 +3514,9 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   }
 
   void _onHubScroll() {
-    if (!_hubScroll.hasClients || _loadMoreQueued) return;
+    if (!_hubScroll.hasClients) return;
+    if (!_hubCovered) _hubSavedOffset = _hubScroll.offset;
+    if (_loadMoreQueued) return;
     final ScrollPosition pos = _hubScroll.position;
     if (pos.pixels < pos.maxScrollExtent - 1600) return;
     // 101: never fill+setState synchronously inside the scroll
@@ -3662,6 +3701,12 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   /// cache re-appends for Latest so returning to it is instant and
   /// still live-merged; other chips are catalogue order only.
   void _resetHub() {
+    // New chip/query/category list starts at the top on
+    // purpose; only back-from-video restores the old place.
+    _hubSavedOffset = 0;
+    if (_hubScroll.hasClients && _hubScroll.offset != 0) {
+      _hubScroll.jumpTo(0);
+    }
     _resetForKey = '$_query|$_chip|$_uncOnly|${_catAliases.join(',')}';
     _hubItems = <JavItem>[];
     _hubSeen.clear();
@@ -3880,10 +3925,12 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // Submit before the debounce fires must search the typed text, not
     // the previous query still sitting in _query.
     final String q = _search.text.trim();
-    if (q.isEmpty || _liveRunning) return;
+    // Category mode has no search text (old hub): the picked
+    // tag(s) in _catNames drive the live lane below.
+    if ((q.isEmpty && _catNames.isEmpty) || _liveRunning) return;
     if (more && _liveMoreEnd) return;
     _liveRunning = true;
-    _query = q;
+    _query = _catNames.isNotEmpty ? _catNames.join(', ') : q;
     final int gen = more ? _liveGen : ++_liveGen;
     final int page = more ? _livePage + 1 : 1;
     int raw = 0;
@@ -3910,17 +3957,26 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
           _resetHub();
         });
       }
-      // Merged tag: search every variant alias on the websites
-      // (capped, 3 alias lanes at a time — each lane is already
-      // 12 sites, unbounded fan-out would lag the phone line).
-      final List<String> queries = _catAliases.isEmpty
-          ? <String>[q]
-          : _catAliases.take(8).toList();
-      for (int b = 0; b < queries.length; b += 3) {
-        if (!mounted || gen != _liveGen) break;
-        await Future.wait(<Future<void>>[
-          for (final String qq in queries.skip(b).take(3))
-            liveSearchJav(qq,
+      if (_catNames.isNotEmpty) {
+        // Category: website tag/category pages only (old
+        // jvtPage/jvgFetch), one lane — no alias search fan-out.
+        await liveCategoryJav(_catNames,
+            aliases: _catAliases,
+            enabled: AdultGate.enabledSiteIds,
+            page: page,
+            onSite: (LiveSiteResult r) {
+          if (!mounted || gen != _liveGen) return;
+          raw += r.items.length;
+          fresh += _mergeLiveItems(r.items, appendOnly: appendOnly).length;
+          if (!more &&
+              r.verify &&
+              !_verify.any((AdultSite s) => s.id == r.site.id)) {
+            _verify = <AdultSite>[..._verify, r.site];
+          }
+          _scheduleLiveRebuild();
+        });
+      } else {
+        await liveSearchJav(q,
                 enabled: AdultGate.enabledSiteIds,
                 page: page,
                 onSite: (LiveSiteResult r) {
@@ -3935,8 +3991,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                 _verify = <AdultSite>[..._verify, r.site];
               }
               _scheduleLiveRebuild();
-            }).then((_) {}),
-        ]);
+            });
       }
     } finally {
       if (gen == _liveGen) _liveRunning = false;
@@ -4002,6 +4057,21 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       _gateGuard(() => _buildOpen(context));
 
   Widget _buildOpen(BuildContext context) {
+    // ModalRoute dependency: isCurrent flipping on push/pop
+    // rebuilds the hub, which is the back-from-video moment.
+    final bool hubCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    _hubCovered = !hubCurrent;
+    if (hubCurrent && _hubSavedOffset > 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _hubCovered || !_hubScroll.hasClients) return;
+        final ScrollPosition pos = _hubScroll.position;
+        // Only correct a reset-to-top; a live position the
+        // user is actually scrolling is never yanked.
+        if (pos.pixels < 1 && _hubSavedOffset > 1) {
+          pos.jumpTo(_hubSavedOffset.clamp(0, pos.maxScrollExtent));
+        }
+      });
+    }
     final JavCatalogue cat = JavCatalogue.instance;
     final List<JavItem> items = _hubItems;
     // Actress / studio top hits, cached per query: the actress loop
@@ -4871,8 +4941,9 @@ SizedBox(
 
   String _catSel = 'All';
 
-  /// Select merged tag(s): search canonical + every variant alias
-  /// on catalogue + live JAV websites, deduped (hub merge).
+  /// Select merged tag(s): catalogue alias list + each website's
+  /// OWN tag/category page (old app), never a text search for
+  /// the tag word and never written into the search box.
   void _selectJavTags(List<String> names) {
     if (names.isEmpty) return;
     final Map<String, _JavTag> byName = <String, _JavTag>{
@@ -4886,7 +4957,8 @@ SizedBox(
       }
     }
     final String label = names.join(', ');
-    _search.text = label;
+    // Old hub: picking a category does not type it into search.
+    _search.clear();
     setState(() {
       _catNames = List<String>.of(names);
       // Fan-out cap: canonical names first, then shortest
@@ -5495,14 +5567,23 @@ class _VerifyChipsState extends State<_VerifyChips> {
                                 ? (_VerifyState.blockedQuery[s.id] ??
                                     '')
                                 : widget.query;
-                            if (wasOpened && !still) {
-                              // Manual recheck (auto-recheck on
-                              // return is the normal path).
+                            if (wasOpened) {
+                              // Manual recheck first (auto-recheck
+                              // on return is the normal path; a
+                              // missed lifecycle resume must not
+                              // force solving the check again).
+                              // Still walled -> reopen browser.
                               final bool ok =
                                   await _VerifyState.recheck(s, q);
                               if (ok) {
                                 widget.opened.remove(s.id);
                                 await widget.recheck();
+                              } else {
+                                // Recheck failed/inconclusive:
+                                // user tap = intent, always
+                                // reopen (dead-loop fix).
+                                widget.opened.add(s.id);
+                                await _VerifyState.openVerify(s, q);
                               }
                             } else {
                               // First tap, or still blocked after
@@ -6562,6 +6643,140 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
 // freeones/kiutaku/eropuru) via adultGet + generic anchor/img parse;
 // a source that returns nothing shows Retry + Open site, never fake
 // cards.
+/// Old build-115 gallery pics, exact per-source parse (phxPpPics /
+/// phxJpPics / phxBbPics / phxFoPics / phxMkPics / phxErPics in
+/// Onair2.0-build-115 index.html, identical in NoirGlassTV APK):
+/// ONLY the album's own pictures. The generic every-href/src scan
+/// pulled related-gallery thumbs and thumb+full doubles (16-pic
+/// album showed 51). Null = unknown host (generic fallback).
+List<String>? _oldGalleryPics(String html, String url) {
+  final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+  final String origin = Uri.tryParse(url)?.origin ?? '';
+  String abs(String u) {
+    u = u.replaceAll('&amp;', '&').trim();
+    if (u.startsWith('//')) return 'https:$u';
+    if (u.startsWith('/')) return '$origin$u';
+    return u;
+  }
+
+  final List<String> out = <String>[];
+  final Set<String> seen = <String>{};
+  void add(String u) {
+    final String f = abs(u);
+    if (f.startsWith('http') && seen.add(f)) out.add(f);
+  }
+
+  if (host.contains('javpics')) {
+    for (final RegExpMatch m in RegExp(
+            r'''<a\b[^>]*href="(/images/[^"]+\.(?:jpe?g|png|webp))"''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      add(m.group(1) ?? '');
+    }
+  } else if (host.contains('babepedia')) {
+    for (final RegExpMatch m in RegExp(
+            r"""<a\b[^>]*href=['"](/galleries/[^'"]+\.(?:jpe?g|png|webp))['"]""",
+            caseSensitive: false)
+        .allMatches(html)) {
+      add(m.group(1) ?? '');
+    }
+  } else if (host.contains('freeones')) {
+    for (final RegExpMatch m in RegExp(
+            r'''<a\b([^>]*\blightgallery-item\b[^>]*)>\s*<img\b''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      final String at = m.group(1) ?? '';
+      if (at.contains('data-gallery-sponsor')) continue;
+      final RegExpMatch? hr =
+          RegExp(r'''(?:^|\s)href=["']([^"']+)["']''').firstMatch(at);
+      if (hr != null) add(hr.group(1) ?? '');
+    }
+  } else if (host.contains('kiutaku') || host.contains('mitaku')) {
+    final RegExpMatch? a = RegExp(
+            r'<div class="article-fulltext">([\s\S]*?)</div>\s*<hr>')
+        .firstMatch(html);
+    if (a == null) return out;
+    for (final RegExpMatch m in RegExp(
+            r"""https?://mitaku\.net/wp-content/uploads/[^"'\s<>]+\.(?:jpe?g|png|webp)""",
+            caseSensitive: false)
+        .allMatches(a.group(1) ?? '')) {
+      final String f = m.group(0) ?? '';
+      if (RegExp(r'-Cover(?:-\d+x\d+)?\.').hasMatch(f)) continue;
+      add(f);
+    }
+  } else if (host.contains('eropuru')) {
+    for (final RegExpMatch m in RegExp(
+            r'''<li[^>]*class=["'][^"']*photo-grid__item[^"']*["'][^>]*>([\s\S]*?)</li>''')
+        .allMatches(html)) {
+      final RegExpMatch? im = RegExp(r'''<img\b[^>]*\bsrc=["']([^"']+)["']''')
+          .firstMatch(m.group(1) ?? '');
+      if (im != null) add(im.group(1) ?? '');
+    }
+  } else if (host.contains('pornpics')) {
+    for (final RegExpMatch m
+        in RegExp(r'<li[^>]*thumbwook[^>]*>([\s\S]*?)</li>')
+            .allMatches(html)) {
+      final RegExpMatch? a = RegExp(
+              r"""<a\b[^>]*href=['"]([^'"]+\.(?:jpe?g|png|webp)(?:\?[^'"]*)?)['"][^>]*>""",
+              caseSensitive: false)
+          .firstMatch(m.group(1) ?? '');
+      if (a != null) add(a.group(1) ?? '');
+    }
+  } else {
+    return null;
+  }
+  return out;
+}
+
+/// Old phxGalLoad pagination: Mitaku ?page=N, EroPuru ?p=N, at
+/// most 10 pages, deduped by full-size URL.
+Future<List<String>> _oldGalleryAll(String html, String url) async {
+  final List<String>? first = _oldGalleryPics(html, url);
+  if (first == null || first.isEmpty) return first ?? <String>[];
+  final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+  int total = 1;
+  String param = '';
+  if (host.contains('kiutaku') || host.contains('mitaku')) {
+    param = 'page';
+    for (final RegExpMatch m
+        in RegExp(r'''href=["']/\d+\?page=(\d+)["']''').allMatches(html)) {
+      final int n = int.tryParse(m.group(1) ?? '') ?? 1;
+      if (n > total) total = n;
+    }
+  } else if (host.contains('eropuru')) {
+    param = 'p';
+    final RegExpMatch? m =
+        RegExp(r'(\d[\d,]*)\s*[～~〜]\s*(\d[\d,]*)\s*件目\s*/\s*(\d[\d,]*)\s*件中')
+            .firstMatch(html);
+    if (m != null) {
+      int v(int i) => int.tryParse((m.group(i) ?? '').replaceAll(',', '')) ?? 0;
+      final int x = v(1), y = v(2), tot = v(3);
+      if (tot > 0 && !(x == 1 && y >= tot)) {
+        int per = y - x + 1;
+        if (y >= tot) per = url.contains('/okini/') ? 50 : 5;
+        if (per > 0) total = (tot / per).ceil();
+      }
+    }
+  }
+  if (total <= 1 || param.isEmpty) return first;
+  final String sep = url.contains('?') ? '&' : '?';
+  final int last = total > 10 ? 10 : total;
+  final List<AdultFetchResult> pages =
+      await Future.wait(<Future<AdultFetchResult>>[
+    for (int n = 2; n <= last; n++)
+      adultGet('$url$sep$param=$n', timeoutSec: 18)
+          .catchError((Object _) => AdultFetchResult(0, '', url)),
+  ]);
+  final Set<String> seen = first.toSet();
+  for (final AdultFetchResult r in pages) {
+    if (!r.ok) continue;
+    for (final String f in _oldGalleryPics(r.body, url) ?? <String>[]) {
+      if (seen.add(f)) first.add(f);
+    }
+  }
+  return first;
+}
+
 class _GalleryCard {
   const _GalleryCard(this.title, this.url, this.thumb, this.source,
       {this.directory = false});
@@ -7227,638 +7442,27 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     try {
       final AdultFetchResult r = await adultGet(card.url, timeoutSec: 18);
       if (r.ok) {
-        // Full-size hrefs first, then img srcs; dedupe by photo stem
-        // so a thumb and its full size do not both appear.
-        final Set<String> stems = <String>{};
-        final List<String> hrefs = <String>[];
-        final List<String> srcs = <String>[];
-        for (final RegExpMatch m in RegExp(
-                r'''(href|data-src|data-lazy-src|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
-                caseSensitive: false)
-            .allMatches(r.body)) {
-          String u = m.group(2) ?? '';
-          if (u.startsWith('//')) u = 'https:$u';
-          if (u.startsWith('/')) u = '${Uri.parse(card.url).origin}$u';
-          if (!u.startsWith('http')) continue;
-          (m.group(1) == 'href' ? hrefs : srcs).add(u);
-        }
-        for (final String u in <String>[...hrefs, ...srcs]) {
-          final String low = u.toLowerCase();
-          if (low.contains('1px') ||
-              low.contains('logo') ||
-              low.contains('avatar') ||
-              low.contains('icon') ||
-              low.contains('-800x445')) {
-            continue;
+        if (_oldGalleryPics(r.body, url) != null) {
+          photos = await _oldGalleryAll(r.body, url);
+        } else {
+          final Set<String> seen = <String>{};
+          for (final RegExpMatch m in RegExp(
+                  r'''(?:href|data-src|data-lazy-src|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
+                  caseSensitive: false)
+              .allMatches(r.body)) {
+            String u = m.group(1) ?? '';
+            if (u.startsWith('//')) u = 'https:$u';
+            if (u.startsWith('/')) u = '${Uri.parse(url).origin}$u';
+            final String low = u.toLowerCase();
+            if (u.startsWith('http') &&
+                !low.contains('1px') &&
+                !low.contains('logo') &&
+                !low.contains('avatar') &&
+                seen.add(u)) {
+              photos.add(u);
+            }
+            if (photos.length >= 300) break;
           }
-          final String stem = low
-              .split('?')
-              .first
-              .replaceAll(
-                  RegExp(r'[-_](thumb|thumbnail|small|medium|large|\d+x\d+)(?=\.)'),
-                  '')
-              .replaceAll(RegExp(r'\.(jpg|jpeg|png|webp)$'), '');
-          if (stems.add(stem)) photos.add(u);
-          if (photos.length >= 300) break;
-        }
-      }
-    } catch (e) {
-      if (kDebugMode) debugPrint('jerk gallery failed: $e');
-    }
-    if (!mounted) return;
-    Navigator.of(context).pop();
-    if (photos.isEmpty) {
-      // Card tap stays in-app: website only if the user taps Verify.
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(tr('Gallery photos could not be loaded')),
-        action: SnackBarAction(
-            label: 'Verify',
-            onPressed: () {
-              if (AdultGate.open) browse(card.url, returnToCaller: true);
-            }),
-      ));
-      return;
-    }
-    pushOnce(
-        context,
-        opaqueRoute<void>((_) => _GalleryScreen(
-                title: card.title,
-                photos: photos,
-                url: card.url,
-                source: card.source)));
-  }
-
-  @override
-  Widget build(BuildContext context) =>
-      _gateGuard(() => _buildOpen(context));
-
-  Widget _buildOpen(BuildContext context) {
-    final List<String> tabs = _tabs[_src] ?? const <String>['Latest'];
-    final List<String> failed = _srcState.entries
-        .where((MapEntry<String, String> e) => e.value == 'failed')
-        .map((MapEntry<String, String> e) => e.key)
-        .toList();
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Jerk Frames'),
-        actions: <Widget>[
-          IconButton(
-            tooltip: 'Filter list',
-            icon: const Icon(Icons.tune),
-            onPressed: () => showModalBottomSheet<void>(
-              context: context,
-              builder: (BuildContext c) => SafeArea(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    const ListTile(title: Text('Source')),
-                    Wrap(
-                      spacing: 8,
-                      children: <Widget>[
-                        for (final String s in _tabs.keys)
-                          ChoiceChip(
-                            label: Text(s),
-                            selected: _src == s,
-                            onSelected: (_) {
-                              Navigator.of(c).pop();
-                              setState(() {
-                                _src = s;
-                                _tab = _tabs[s]!.first;
-                              });
-                              _load();
-                            },
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 16),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-      body: Column(
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-            child: TextField(
-              decoration: InputDecoration(
-                hintText: 'Search photos',
-                suffixIcon: IconButton(
-                    icon: const Icon(Icons.search), onPressed: _load),
-                border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(24)),
-                isDense: true,
-              ),
-              onChanged: (String v) => _q = v,
-              onSubmitted: (_) => _load(),
-            ),
-          ),
-          SizedBox(
-            height: 42 * fontGrow(context),
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: <Widget>[
-                for (final String s in _tabs.keys)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: ChoiceChip(
-                      label: Text(s),
-                      selected: _src == s,
-                      onSelected: (_) {
-                        setState(() {
-                          _src = s;
-                          _tab = _tabs[s]!.first;
-                        });
-                        _load();
-                      },
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          SizedBox(
-            height: 40 * fontGrow(context),
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: <Widget>[
-                for (final String t in tabs)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: ChoiceChip(
-                      label: Text(t),
-                      selected: _tab == t,
-                      onSelected: (_) {
-                        setState(() => _tab = t);
-                        _load();
-                      },
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          if (_busy) const LinearProgressIndicator(),
-          if (failed.isNotEmpty && !_busy)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
-              child: Wrap(
-                spacing: 8,
-                children: <Widget>[
-                  for (final String s in failed)
-                    ActionChip(
-                      avatar: const Icon(Icons.verified_user, size: 16),
-                      label: Text('$s ' + tr('could not be loaded') + ' — Verify'),
-                      onPressed: () {
-                        if (AdultGate.open) browse(_urlFor(s), returnToCaller: true);
-                      },
-                    ),
-                ],
-              ),
-            ),
-          Expanded(
-            child: _cards.isEmpty && !_busy
-                ? Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Text(failed.isNotEmpty
-                            ? 'Could not load — tap Retry'
-                            : 'Nothing found.'),
-                        TextButton(
-                            onPressed: _load, child: const Text('Retry')),
-                        if (_bases[_src] != null)
-                          TextButton(
-                              onPressed: () {
-                                if (AdultGate.open) browse(_urlFor(_src), returnToCaller: true);
-                              },
-                              child: const Text('Open site (Verify)')),
-                      ],
-                    ),
-                  )
-                : GridView.builder(
-                    controller: _gridScroll,
-                    padding: const EdgeInsets.all(8),
-                    gridDelegate:
-                        SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: gridCols(context, target: 170),
-                      crossAxisSpacing: 8,
-                      mainAxisSpacing: 8,
-                      childAspectRatio: 0.78,
-                    ),
-                    // +1 footer while the next infinite page loads.
-                    itemCount: _cards.length + (_busy && _canMore ? 1 : 0),
-                    itemBuilder: (BuildContext c, int i) {
-                      if (i >= _cards.length) {
-                        return const Center(
-                            child: CircularProgressIndicator());
-                      }
-                      final _GalleryCard card = _cards[i];
-                      return InkWell(
-                        onTap: () => _openGallery(card),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(12),
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: <Widget>[
-                              Container(
-                                  color: Theme.of(c)
-                                      .colorScheme
-                                      .surfaceContainerHighest),
-                              if (card.thumb.isEmpty)
-                                _letterPlaceholder(c, card.title)
-                              else
-                                _ChainImage(
-                                    candidates:
-                                        _photoCandidates(card.thumb),
-                                    cacheWidth: 320,
-                                    placeholder: (BuildContext cc,
-                                            bool loading) =>
-                                        _letterPlaceholder(cc, card.title)),
-                              // Source always visible (All mixes
-                              // western + JAV cards; the old
-                              // title\nsource text lost the
-                              // source line under long titles).
-                              Positioned(
-                                left: 8,
-                                top: 8,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 8, vertical: 3),
-                                  decoration: BoxDecoration(
-                                    color: Colors.black.withValues(
-                                        alpha: 0.55),
-                                    borderRadius:
-                                        BorderRadius.circular(999),
-                                  ),
-                                  child: Text(card.source,
-                                      style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w700)),
-                                ),
-                              ),
-                              Positioned(
-                                left: 8,
-                                right: 8,
-                                bottom: 8,
-                                child: Text(card.title,
-                                    maxLines: 3,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w700,
-                                        shadows: <Shadow>[
-                                          Shadow(blurRadius: 6)
-                                        ])),
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Gallery page (old ph-gal): title + count + heart (Cum Vault),
-/// 3-col square grid, tap = photo viewer.
-/// Gallery folder card for the Stars Photos tab: cover, title and
-/// source overlaid at the bottom (old gallery-folder look).
-class _StarGalleryCard extends StatelessWidget {
-  const _StarGalleryCard({required this.gallery, required this.onTap});
-  final StarGallery gallery;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final ColorScheme cs = Theme.of(context).colorScheme;
-    final StarGallery g = gallery;
-    return Material(
-      color: cs.surfaceContainerHighest,
-      borderRadius: BorderRadius.circular(16),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Stack(
-          fit: StackFit.expand,
-          children: <Widget>[
-            if (g.cover.isNotEmpty)
-              // Chain direct (site Referer+UA) -> Worker proxy,
-              // then the preloaded second photo + its proxy:
-              // single direct load blanked every cover on
-              // hotlink-gated photo hosts (26 galleries, all
-              // blank image-icon cards in the video).
-              _ChainImage(
-                  key: ValueKey<String>('gal:${g.url}'),
-                  candidates: <(String, Map<String, String>)>[
-                    ..._photoCandidates(g.cover,
-                        referer: g.base.isEmpty ? '' : '${g.base}/'),
-                    if (g.preloaded.length > 1) ...<
-                        (String, Map<String, String>)>[
-                      (
-                        g.preloaded[1],
-                        imageHeadersFor(g.preloaded[1])
-                      ),
-                      (workerImgProxy(g.preloaded[1]),
-                          const <String, String>{}),
-                    ],
-                  ],
-                  cacheWidth: 360,
-                  placeholder: (BuildContext c, bool loading) =>
-                      _posterPlaceholder(c, '', loading: loading))
-            else
-              const Center(child: Icon(Icons.photo_library_outlined, size: 36)),
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              child: Container(
-                padding: const EdgeInsets.fromLTRB(10, 22, 10, 10),
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: <Color>[Colors.transparent, Color(0xCC000000)],
-                  ),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(g.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700)),
-                    const SizedBox(height: 2),
-                    Text(g.source,
-                        style: const TextStyle(
-                            color: Colors.white70, fontSize: 11)),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _GalleryScreen extends StatelessWidget {
-  const _GalleryScreen(
-      {required this.title,
-      required this.photos,
-      this.url = '',
-      this.source = ''});
-  final String title;
-  final List<String> photos;
-  final String url;
-  final String source;
-
-  @override
-  Widget build(BuildContext context) {
-    VaultMeta.load();
-    return _gateGuard(() => Scaffold(
-          appBar: AppBar(
-            title: Text(title,
-                maxLines: 1, overflow: TextOverflow.ellipsis),
-            actions: <Widget>[
-              Center(child: Text('${photos.length} photos')),
-              if (url.isNotEmpty)
-                ListenableBuilder(
-                  listenable: vaultGalleries.ids,
-                  builder: (BuildContext c, Widget? child) => IconButton(
-                    tooltip: 'Cum Vault',
-                    icon: Icon(vaultGalleries.has(url)
-                        ? Icons.favorite
-                        : Icons.favorite_border,
-                        color: vaultGalleries.has(url)
-                            ? Colors.redAccent
-                            : null),
-                    onPressed: () async {
-                      final bool saved = await VaultMeta.toggleGallery(url,
-                          title: title,
-                          source: source,
-                          thumb: photos.isEmpty ? '' : photos.first,
-                          count: photos.length);
-                      if (c.mounted) {
-                        ScaffoldMessenger.of(c).showSnackBar(SnackBar(
-                            content: Text(saved
-                                ? 'Saved to Cum Vault'
-                                : 'Removed from Cum Vault')));
-                      }
-                    },
-                  ),
-                ),
-            ],
-          ),
-          body: GridView.builder(
-            padding: const EdgeInsets.all(6),
-            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: gridCols(context, target: 115),
-              crossAxisSpacing: 6,
-              mainAxisSpacing: 6,
-            ),
-            itemCount: photos.length,
-            itemBuilder: (BuildContext c, int i) => InkWell(
-              onTap: () => pushOnce(
-                  c,
-                  opaqueRoute<void>((_) => _PhotoViewer(
-                          photos: photos,
-                          start: i,
-                          title: title,
-                          galleryUrl: url,
-                          source: source))),
-              // Same chain as the cover: direct -> proxy, real
-              // placeholder while loading (78-photo grid was
-              // mostly blank icons trickling in the video).
-              child: _ChainImage(
-                  key: ValueKey<String>('gpic:${photos[i]}'),
-                  candidates: _photoCandidates(photos[i]),
-                  cacheWidth: 360,
-                  placeholder: (BuildContext cc, bool loading) =>
-                      _posterPlaceholder(cc, '', loading: loading)),
-            ),
-          ),
-        ));
-  }
-}
-
-// ------------------------------------------------------------ Cum Vault
-// Old VLT: Galleries / Reels / Pics saved by hearts, each with real
-// metadata (title, source, thumb, count, save time). Pics reopen in
-// the viewer with their gallery context; Galleries reopen the
-// gallery itself (photos re-fetched), never a raw URL in a browser.
-class CumVaultScreen extends StatefulWidget {
-  const CumVaultScreen({super.key});
-  @override
-  State<CumVaultScreen> createState() => _CumVaultState();
-}
-
-class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
-  String _tab = 'Photos';
-  List<Map<String, dynamic>> _reels = <Map<String, dynamic>>[];
-
-  @override
-  void initState() {
-    super.initState();
-    VaultMeta.load();
-    gateLoad(() {
-      getPref('reelSavedMeta').then((String? raw) {
-        if (!mounted || raw == null || raw.isEmpty) return;
-        try {
-          final dynamic j = jsonDecode(raw);
-          final List<dynamic> list =
-              j is List ? j : (j is Map ? j.values.toList() : <dynamic>[]);
-          setState(() {
-            _reels = list
-                .whereType<Map<dynamic, dynamic>>()
-                .map((Map<dynamic, dynamic> e) =>
-                    Map<String, dynamic>.from(e))
-                .toList();
-          });
-        } catch (e) {
-          if (kDebugMode) debugPrint('cum vault reels failed: $e');
-        }
-      });
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) =>
-      _gateGuard(() => _buildOpen(context));
-
-  Widget _buildOpen(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Cum Vault')),
-      body: Column(
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.all(10),
-            child: ListenableBuilder(
-              listenable: VaultMeta.tick,
-              builder: (BuildContext c, Widget? child) => Row(
-                children: <Widget>[
-                  for (final (String, int) t in <(String, int)>[
-                    ('Photos', VaultMeta.galleries.length),
-                    ('Pictures', VaultMeta.pics.length),
-                    ('Reels', _reels.length),
-                  ])
-                    Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: Text('${t.$1} (${t.$2})'),
-                        selected: _tab == t.$1,
-                        onSelected: (_) => setState(() => _tab = t.$1),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
-          Expanded(child: _body()),
-        ],
-      ),
-    );
-  }
-
-  Widget _empty(String msg) => Center(child: Text(msg));
-
-  Widget _card(BuildContext c,
-      {required String thumb,
-      required String title,
-      required String sub,
-      required VoidCallback onTap,
-      required VoidCallback onRemove}) {
-    return InkWell(
-      onTap: onTap,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(12),
-        child: Stack(
-          fit: StackFit.expand,
-          children: <Widget>[
-            Container(
-                color: Theme.of(c).colorScheme.surfaceContainerHighest),
-            if (thumb.startsWith('http'))
-              _ChainImage(
-                  candidates: _photoCandidates(thumb),
-                  cacheWidth: 420,
-                  placeholder: (BuildContext cc, bool loading) =>
-                      _posterPlaceholder(cc, '', loading: loading))
-            else
-              const Center(child: Icon(Icons.photo_library, size: 40)),
-            Positioned(
-              right: 2,
-              top: 2,
-              child: IconButton(
-                tooltip: 'Remove',
-                icon: const Icon(Icons.close,
-                    color: Colors.white,
-                    shadows: <Shadow>[Shadow(blurRadius: 6)]),
-                onPressed: onRemove,
-              ),
-            ),
-            Positioned(
-              left: 8,
-              right: 8,
-              bottom: 8,
-              child: Text(sub.isEmpty ? title : '$title\n$sub',
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      shadows: <Shadow>[Shadow(blurRadius: 6)])),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _openVaultGallery(Map<String, dynamic> g) async {
-    if (!AdultGate.open) return;
-    final String url = '${g['u'] ?? ''}';
-    final String title = '${g['t'] ?? ''}';
-    final String source = '${g['src'] ?? ''}';
-    if (!url.startsWith('http')) return;
-    showDialog<void>(
-      context: context,
-        builder: (_) => const Center(child: CircularProgressIndicator()),
-    );
-    List<String> photos = <String>[];
-    try {
-      final AdultFetchResult r = await adultGet(url, timeoutSec: 18);
-      if (r.ok) {
-        final Set<String> seen = <String>{};
-        for (final RegExpMatch m in RegExp(
-                r'''(?:href|data-src|data-lazy-src|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']''',
-                caseSensitive: false)
-            .allMatches(r.body)) {
-          String u = m.group(1) ?? '';
-          if (u.startsWith('//')) u = 'https:$u';
-          if (u.startsWith('/')) u = '${Uri.parse(url).origin}$u';
-          final String low = u.toLowerCase();
-          if (u.startsWith('http') &&
-              !low.contains('1px') &&
-              !low.contains('logo') &&
-              !low.contains('avatar') &&
-              seen.add(u)) {
-            photos.add(u);
-          }
-          if (photos.length >= 300) break;
         }
       }
     } catch (e) {
@@ -8975,8 +8579,11 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 if (ok) {
                   _verifyOpened.remove(site.id);
                   if (mounted) await _liveMerge();
+                  return true;
                 }
-                return ok;
+                _verifyOpened.add(site.id);
+                await _VerifyState.openVerify(site, _detailQuery);
+                return _VerifyState.isOk(site.id);
               }
               _verifyOpened.add(site.id);
               await _VerifyState.openVerify(site, _detailQuery);
@@ -13306,13 +12913,14 @@ class _PhotoViewerState extends State<_PhotoViewer>
                   ],
                 ),
                 child: Row(
+                  mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
                     Text('${photos.isEmpty ? 0 : _page + 1} / ${photos.length}',
                         style: const TextStyle(
                             color: Colors.white,
                             fontSize: 13,
                             fontWeight: FontWeight.w600)),
-                    const Spacer(),
+                    const SizedBox(width: 10),
                     ListenableBuilder(
                       listenable: vaultPics.ids,
                       builder: (BuildContext c, Widget? child) =>

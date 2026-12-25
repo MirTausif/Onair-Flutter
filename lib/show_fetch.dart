@@ -336,7 +336,7 @@ final RegExp _embedHostRe = RegExp(
     r'streamlare\.com|upstream\.to|vidoza\.net|waaw\.to|'
     r'megaplay\.buzz|rabbitstream\.net|dokicloud\.one|'
     r'vidcloud\.[a-z]+|javclan\.com|javship\.tv|1anime\.site|'
-    r'vidup\.site|flixcloud\.[a-z]+|bysewihe\.com|framestream\.[a-z]+|'
+    r'vidup\.site|vidtube\.site|flixcloud\.[a-z]+|bysewihe\.com|framestream\.[a-z]+|'
     r'embedorigin\.[a-z]+|turbonewvid\.com|hglink\.to|seekstream\.[a-z]+|'
     r'drivecloud\.[a-z]+)$');
 
@@ -2905,6 +2905,81 @@ List<StreamOption> sortOptions(List<StreamOption> list) {
   return out;
 }
 
+/// Rtally only: highest PROVEN quality first (Ruposh phone FAIL
+/// 2026-12-26: Rtally played, but low quality). Embed rows carry
+/// quality 0, so sortOptions (1080-first, then label) seated an
+/// unknown/low-bitrate embed while the proven 1080p/HQ file sat
+/// behind it or never merged. Probe each Rtally HLS master for
+/// its real RESOLUTION (1920x920 crop = 1080 class), seat that
+/// quality on the row (the mini Quality menu switches on it),
+/// then order quality descending. Unknown stays unlabelled and
+/// ranks below proven 720p+, above proven 480p. Other sites
+/// never reach here.
+Future<List<StreamOption>> _rtallySeatHighest(
+    List<StreamOption> list) async {
+  final out = <StreamOption>[];
+  var probed = 0;
+  final jobs = <Future<StreamOption>>[
+    for (final o in list)
+      () async {
+        if (o.quality > 0 ||
+            !o.isReadyStream ||
+            probed >= 10 ||
+            !o.url.toLowerCase().contains('.m3u8')) {
+          return o;
+        }
+        probed++;
+        final head = await _probeHead(o.url, o.referer, 65536)
+            .timeout(const Duration(seconds: 4), onTimeout: () => null);
+        if (head == null || (head.$1 != 200 && head.$1 != 206)) return o;
+        final text = String.fromCharCodes(head.$3);
+        var q = 0;
+        for (final m
+            in RegExp(r'RESOLUTION=(\d+)x(\d+)').allMatches(text)) {
+          final w = int.tryParse(m.group(1)!) ?? 0;
+          final h = int.tryParse(m.group(2)!) ?? 0;
+          final cand = w >= 3840 || h >= 2000
+              ? 2160
+              : w >= 2560 || h >= 1400
+                  ? 1440
+                  : w >= 1920 || h >= 1000
+                      ? 1080
+                      : w >= 1280 || h >= 700
+                          ? 720
+                          : w >= 854 || h >= 460
+                              ? 480
+                              : w >= 640 || h >= 340
+                                  ? 360
+                                  : 0;
+          if (cand > q) q = cand;
+        }
+        if (q == 0) return o;
+        final seated = StreamOption(
+            label: o.label,
+            url: o.url,
+            quality: q,
+            server: o.server,
+            referer: o.referer,
+            isDownload: o.isDownload,
+            episode: o.episode,
+            season: o.season);
+        seated.status = o.status;
+        return seated;
+      }(),
+  ];
+  out.addAll(await Future.wait(jobs));
+  int eff(StreamOption o) => o.quality > 0 ? o.quality : 600;
+  out.sort((a, b) {
+    if (a.isPlayable != b.isPlayable) return a.isPlayable ? -1 : 1;
+    if (a.isDirect != b.isDirect) return a.isDirect ? -1 : 1;
+    final q = eff(b).compareTo(eff(a));
+    if (q != 0) return q;
+    if (a.status != b.status) return b.status.compareTo(a.status);
+    return a.label.compareTo(b.label);
+  });
+  return out;
+}
+
 /// Episode total for the selector (part 20). Site-aware: the old
 /// generic spec regex read quality numbers as episodes (rtally
 /// "dlq:1080:" -> 1080 episodes on 7,674 movie rows, and any series
@@ -3987,6 +4062,8 @@ bool _isAnimeLandingUrl(String url) {
       host == '1anime.site' ||
       host.endsWith('.1anime.site') ||
       host == 'vidup.site' ||
+      host == 'vidtube.site' ||
+      host.endsWith('.vidtube.site') ||
       host.startsWith('flixcloud.') ||
       uri.path.toLowerCase().endsWith('/gogo-player.php') ||
       uri.path.toLowerCase().endsWith('/play2.php');
@@ -5726,6 +5803,15 @@ Future<List<StreamOption>> resolveDownloadOptions(
 
   final candidates = sortOptions(options)
     ..sort((a, b) {
+      // Rtally: highest quality pack first (extraLarge/HQ before
+      // large before medium), host rank only inside one quality;
+      // packRank-first spent the batch slots on demoted hosts
+      // and the low file won (phone FAIL 2026-12-26).
+      if (s.site == 'rtally') {
+        final q = b.quality.compareTo(a.quality);
+        if (q != 0) return q;
+        return packRank(a).compareTo(packRank(b));
+      }
       final r = packRank(a).compareTo(packRank(b));
       if (r != 0) return r;
       return qualityRank(a.quality).compareTo(qualityRank(b.quality));
@@ -5746,8 +5832,15 @@ Future<List<StreamOption>> resolveDownloadOptions(
   // racing its own anchors) collapse slow egress and ALL time
   // out; the best two packs usually carry the file.
   final resolved = <_DlHit?>[];
-  for (var i = 0; i < packs.length; i += 2) {
-    final batch = packs.skip(i).take(2).toList();
+  // Rtally top qualities race in one parallel batch of 4: two
+  // sequential batches of 2 outran the caller's merge wait, so
+  // the proven file never seated and a low embed played.
+  // MoviBD cards (480/720/1080/1080) race in one batch of 4 too:
+  // batches of 2 sequential outran the UI's 16s source cap and
+  // the whole outcome was discarded (phone FAIL 2026-12-26).
+  final batchSize = (s.site == 'rtally' || s.site == 'movibd') ? 4 : 2;
+  for (var i = 0; i < packs.length; i += batchSize) {
+    final batch = packs.skip(i).take(batchSize).toList();
     resolved.addAll(await Future.wait([
       for (final o in batch)
         _resolveDownloadUrl(
@@ -6922,13 +7015,41 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
                       : 14),
               onTimeout: () => const <StreamOption>[]);
       if (anime.isNotEmpty) {
-        final resolvedAnime = await resolveLandingOptions(anime);
+        // Resolve embeds in waves of 2, stop at the first ready
+        // wave: AnimeSuge/AnimeLok seat 6 embeds and resolving
+        // all 6 at once spawned 6 hidden renders against the
+        // native cap of 3 — the queued renders timed out at
+        // 20 s and every server dropped (phone FAIL 2026-12-26,
+        // .hack//Legend Of The Twilight: Anix failed, AnimeSuge
+        // checking, AnimeLok failed, chain itself live-healthy
+        // ~13 s VM). Remaining embeds stay as landing rows
+        // behind the ready ones; Source/mini resolve them on
+        // demand instead of competing with the first frame.
+        final resolvedAnime = <StreamOption>[];
+        var waveAt = 0;
+        while (waveAt < anime.length) {
+          final wave = anime.skip(waveAt).take(2).toList();
+          waveAt += wave.length;
+          resolvedAnime.addAll(await resolveLandingOptions(wave));
+          if (resolvedAnime.any((o) => o.isReadyStream)) break;
+        }
         if (resolvedAnime.any((o) => o.isReadyStream)) {
           // Order is the resolver's (Hindi/sub preference first);
           // sortOptions would bury it under quality/label order.
-          return ResolveOutcome(resolvedAnime,
+          return ResolveOutcome(
+              [...resolvedAnime, ...anime.skip(waveAt)],
               episodeTotal: episodeCount(s, season: effSeason));
         }
+        // Embeds seated but none resolved to a file yet: return
+        // them as landing rows instead of falling through to
+        // the generic spec/title-page flow, which re-fetched
+        // the episode page and re-ran the same hidden renders
+        // a second time inside the same budget. hasStream stays
+        // false (landing is not ready), so auto-next still
+        // races the other websites and the mini landing race
+        // can still resolve these rows.
+        return ResolveOutcome(anime,
+            episodeTotal: episodeCount(s, season: effSeason));
       }
     }
   }
@@ -6977,25 +7098,41 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
       s.site != 'movibd' &&
       s.site != 'movielinkbd') {
     final before = spec.length;
-    spec = await resolveLandingOptions(spec);
-    droppedLanding = spec.length < before;
-    if (spec.any((o) => o.isReadyStream)) {
-      if (rtallyDlFuture != null) {
-        final dlStreams = await rtallyDlFuture.timeout(
-            const Duration(seconds: 14),
-            onTimeout: () => const <StreamOption>[]);
-        if (dlStreams.isNotEmpty) {
-          final byUrl = <String, StreamOption>{
-            for (final o in spec) o.url: o,
-          };
-          for (final o in dlStreams) {
-            byUrl[o.url] = o;
-          }
-          spec = sortOptions(byUrl.values.toList());
-        }
+    if (s.site == 'rtally' && rtallyDlFuture != null) {
+      // Embed resolve and download-file resolve in PARALLEL with
+      // one bounded wait: sequential embed (up to 16s) + file
+      // (14s) outran the UI's 16s source cap, the whole outcome
+      // was discarded, and only a low embed ever played.
+      final both = await Future.wait([
+        resolveLandingOptions(spec).timeout(
+            const Duration(seconds: 12),
+            onTimeout: () => spec
+                .where((o) => o.isDownload || o.isDirect)
+                .toList()),
+        rtallyDlFuture.timeout(const Duration(seconds: 14),
+            onTimeout: () => const <StreamOption>[]),
+      ]);
+      spec = both[0];
+      droppedLanding = spec.length < before;
+      final byUrl = <String, StreamOption>{
+        for (final o in spec) o.url: o,
+      };
+      for (final o in both[1]) {
+        byUrl[o.url] = o;
       }
-      return ResolveOutcome(spec,
-          episodeTotal: episodeCount(s, season: effSeason));
+      if (byUrl.values.any((o) => o.isReadyStream)) {
+        return ResolveOutcome(
+            await _rtallySeatHighest(byUrl.values.toList()),
+            episodeTotal: episodeCount(s, season: effSeason));
+      }
+    } else {
+      spec = await resolveLandingOptions(spec);
+      droppedLanding = spec.length < before;
+      if (spec.any((o) => o.isReadyStream)) {
+        return ResolveOutcome(
+            s.site == 'rtally' ? await _rtallySeatHighest(spec) : spec,
+            episodeTotal: episodeCount(s, season: effSeason));
+      }
     }
   }
   // Exact-spec gate: the catalogue proves which episodes this site
@@ -7183,9 +7320,32 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   // the actual file or drop, same as catalogue embeds above. Past
   // the budget, direct rows still show; landing rows drop rather
   // than holding the whole server list hostage.
-  final foundResolved = within(animeSites.contains(s.site) ? 40 : 20)
-      ? await resolveLandingOptions(found)
-      : found.where((o) => o.isDownload || o.isDirect).toList();
+  // MoviBD: Watch Online (Drivecloud landing) and the download
+  // cards resolve in PARALLEL with one bounded wait. Sequential
+  // landing (up to 16s) + download batches (28/30s budget) outran
+  // the UI's 16s source cap, the outcome was discarded, and only
+  // spec download packs remained — no play (phone FAIL
+  // 2026-12-26, live chain itself PASS). Whichever leg proves a
+  // file seats; a timed-out leg never discards the other.
+  List<StreamOption>? movibdDlStreams;
+  List<StreamOption> foundResolved;
+  if (s.site == 'movibd' && found.isNotEmpty) {
+    final both = await Future.wait([
+      resolveLandingOptions(found).timeout(const Duration(seconds: 11),
+          onTimeout: () =>
+              found.where((o) => o.isDownload || o.isDirect).toList()),
+      resolveDownloadOptions(found, s)
+          .timeout(const Duration(seconds: 13),
+              onTimeout: () => const <StreamOption>[])
+          .catchError((Object _) => const <StreamOption>[]),
+    ]);
+    foundResolved = both[0];
+    movibdDlStreams = both[1];
+  } else {
+    foundResolved = within(animeSites.contains(s.site) ? 40 : 20)
+        ? await resolveLandingOptions(found)
+        : found.where((o) => o.isDownload || o.isDirect).toList();
+  }
   if (foundResolved.length < found.length) droppedLanding = true;
   final seenUrls = <String>{};
   var merged = sortOptions([
@@ -7214,10 +7374,13 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
           s.site == 'movibd')) {
     final remaining =
         (s.site == 'movibd' ? 30 : 22) - watch.elapsed.inSeconds;
-    final dlStreams = await resolveDownloadOptions(merged, s)
-        .timeout(Duration(seconds: remaining < 4 ? 4 : remaining),
-            onTimeout: () => const <StreamOption>[])
-        .catchError((Object _) => const <StreamOption>[]);
+    // MoviBD download cards already resolved in parallel above;
+    // re-resolving merged would repeat the signed-URL chains.
+    final dlStreams = movibdDlStreams ??
+        await resolveDownloadOptions(merged, s)
+            .timeout(Duration(seconds: remaining < 4 ? 4 : remaining),
+                onTimeout: () => const <StreamOption>[])
+            .catchError((Object _) => const <StreamOption>[]);
     if (dlStreams.isNotEmpty) {
       usedDownloadHost = true;
       merged = sortOptions([
@@ -7268,6 +7431,9 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
         ],
         note: fetchErrorNote(outcome.error, s.siteName),
         episodeTotal: total);
+  }
+  if (s.site == 'rtally' && merged.any((o) => o.isReadyStream)) {
+    merged = await _rtallySeatHighest(merged);
   }
   var note = '';
   if (merged.isEmpty) {

@@ -4534,7 +4534,12 @@ class _ShowDetailState extends State<ShowDetail> {
               episode: ep,
               season: widget.item.season,
               allowSearchFallback: false)
-          .timeout(const Duration(seconds: 26),
+          // Anime chain alone is ~13 s VM (4 AJAX hops, live
+          // 2026-12-26 .hack/Bungaku/One Piece) + embed fetch +
+          // hidden render; 26 s discarded it on the phone VPN
+          // and the site read failed. Anime sites 48 s.
+          .timeout(
+              Duration(seconds: animeSites.contains(src.site) ? 48 : 26),
               onTimeout: () => const ResolveOutcome([]))
           .then((o) {
         if (o.options.isNotEmpty) {
@@ -4629,12 +4634,18 @@ class _ShowDetailState extends State<ShowDetail> {
       // below tries the other websites instead of spinning.
       outcome = await resolveSourceDetailed(s,
               episode: ep, season: widget.item.season)
-          // Anime chain is 4 sequential AJAX hops + embed hop
-          // (live Demon Slayer: ~3 s/hop); 16 s here + 12 s
-          // auto-next + mini waits stacked into the filmed
-          // ~21 s Finding. Anime primary cap 12 s, then the
-          // next website races instead of more waiting.
-          .timeout(Duration(seconds: _isAnimeTitle ? 12 : 16),
+          // Anime chain alone measured ~13 s VM (4 AJAX hops
+          // ~3 s floor each, live 2026-12-26) before embed
+          // fetch + hidden render, so the old 12 s anime cap
+          // expired mid-chain on the phone VPN every time and
+          // Anix/AnimeSuge/AnimeLok read failed/checking with
+          // no stream (phone FAIL .hack//Legend Of The
+          // Twilight). The other websites already race in
+          // parallel via pre-resolve/auto-next on the shared
+          // in-flight resolve, so a 40 s primary cap does not
+          // stack serially — it only stops discarding a
+          // stream about to seat.
+          .timeout(Duration(seconds: _isAnimeTitle ? 40 : 16),
               onTimeout: () => ResolveOutcome(
                   specOptions(s, episode: ep, season: widget.item.season),
                   note: tr('{name} is not responding (timeout).')
@@ -4748,7 +4759,7 @@ class _ShowDetailState extends State<ShowDetail> {
         // hostage; whoever finished with a stream by then wins,
         // the rest keep resolving into the pre-resolve cache.
         await raceDone.future.timeout(
-            Duration(seconds: _isAnimeTitle ? 9 : 12),
+            Duration(seconds: _isAnimeTitle ? 32 : 12),
             onTimeout: () {});
         if (!mounted || gen != _resolveGen || selected != s) return;
         for (var i = 0; i < next.length; i++) {
@@ -4986,7 +4997,8 @@ class _ShowDetailState extends State<ShowDetail> {
                     _optsCache.clear();
                     _sourceState.clear();
                     await _resolve()
-                        .timeout(const Duration(seconds: 18),
+                        .timeout(
+                            Duration(seconds: _isAnimeTitle ? 40 : 18),
                             onTimeout: () {});
                     return _miniVariants(firstSource: selected);
                   },
@@ -5040,7 +5052,8 @@ class _ShowDetailState extends State<ShowDetail> {
         episode = ep;
         options = const [];
         await _resolve()
-            .timeout(const Duration(seconds: 18), onTimeout: () {});
+            .timeout(Duration(seconds: _isAnimeTitle ? 40 : 18),
+                onTimeout: () {});
       }
       final variants = await _miniVariants();
       return MiniEpisodeData(
@@ -5084,7 +5097,8 @@ class _ShowDetailState extends State<ShowDetail> {
       jobs.add((
         s,
         resolveSourceDetailed(s, episode: ep, season: season)
-            .timeout(const Duration(seconds: 16),
+            .timeout(
+                Duration(seconds: s.isAnime ? 40 : 16),
                 onTimeout: () => ResolveOutcome(
                     specOptions(s, episode: ep, season: season)))
             .catchError((Object e) => const ResolveOutcome([])),
@@ -5109,7 +5123,8 @@ class _ShowDetailState extends State<ShowDetail> {
       for (final v in capped)
         if (v.$2.isLanding)
           resolveLandingOptions([v.$2])
-              .timeout(const Duration(seconds: 14),
+              .timeout(
+                  Duration(seconds: v.$1.isAnime ? 20 : 14),
                   onTimeout: () => const <StreamOption>[])
         else
           Future<List<StreamOption>>.value([v.$2]),
@@ -5299,10 +5314,10 @@ class _ShowDetailState extends State<ShowDetail> {
       // Await the same fetch (bounded); on timeout the parallel
       // race below takes over, visibly, per website.
       await _resolveFuture?.timeout(
-          Duration(seconds: anime ? 8 : 10),
+          Duration(seconds: anime ? 36 : 10),
           onTimeout: () {});
     } else if (!haveReady && options.isEmpty && selected != null) {
-      await _resolve().timeout(Duration(seconds: anime ? 8 : 10),
+      await _resolve().timeout(Duration(seconds: anime ? 36 : 10),
           onTimeout: () {});
     }
     if (!mounted) return const <MiniVariant>[];
@@ -5339,7 +5354,7 @@ class _ShowDetailState extends State<ShowDetail> {
       chosen ??= options.where((o) => o.isPlayable).firstOrNull;
     }
     final landingCap =
-        Duration(seconds: anime ? 10 : 14);
+        Duration(seconds: anime ? 20 : 14);
     List<(ShowSource, StreamOption)> ready;
     if (chosen != null && chosen.isReadyStream) {
       ready = await _readyVariants(chosen, chosenSource,
@@ -5366,7 +5381,7 @@ class _ShowDetailState extends State<ShowDetail> {
         // auto Play Now path races the other websites.
         if (first == null)
           _tryOtherSources(chosenSource,
-                budget: Duration(seconds: anime ? 10 : 14))
+                budget: Duration(seconds: anime ? 32 : 14))
             .then((other) async {
           if (other == null || !mounted) {
             return const <(ShowSource, StreamOption)>[];
@@ -5395,7 +5410,7 @@ class _ShowDetailState extends State<ShowDetail> {
         });
       }
       await raceDone.future.timeout(
-          Duration(seconds: anime ? 12 : 16),
+          Duration(seconds: anime ? 36 : 16),
           onTimeout: () {});
       // A job that landed in cache just past the race cap still
       // counts: never declare no-stream over a ready row.

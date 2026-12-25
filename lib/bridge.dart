@@ -776,6 +776,27 @@ Future<Uint8List?> nativeHttpBytes(String url,
   }
 }
 
+/// Mitaku image via hidden WebView (real browser engine):
+/// mitaku.net Cloudflare walls plain HttpURLConnection even
+/// with the Verify jar + browser UA (phone FAIL 2026-12-26),
+/// so the native side loads mitaku.net in an offscreen
+/// WebView session and fetches the image same-origin.
+/// mitaku.net hosts only (enforced native-side too).
+Future<Uint8List?> nativeMitakuImage(String url,
+    {int timeoutSec = 25}) async {
+  if (url.length > 8192 || !_isWebUrl(url)) return null;
+  try {
+    final Uint8List? r =
+        await _ch.invokeMethod<Uint8List>('mitakuImage', {
+      'url': url,
+      'timeoutSec': timeoutSec,
+    }).timeout(Duration(seconds: timeoutSec + 5));
+    return (r == null || r.isEmpty) ? null : r;
+  } catch (_) {
+    return null;
+  }
+}
+
 /// Hidden browser page (old hiddenPageText): the rendered HTML of a
 /// page that a plain HTTP request cannot read (Cloudflare check or a
 /// JS-built list). [waitFor] = text that must be in the HTML before it

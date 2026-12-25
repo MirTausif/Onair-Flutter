@@ -333,7 +333,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
   List<(int, int, String)> _cues = const <(int, int, String)>[];
   String _cueUrl = '';
   Map<dynamic, dynamic> _tracks = const {};
-  List<String> _found = const <String>[];
 
   MiniVariant? get _current =>
       _index >= 0 && _index < _variants.length ? _variants[_index] : null;
@@ -1757,14 +1756,13 @@ class _MiniWatchState extends State<MiniWatchScreen>
     return '';
   }
 
+  /// Old app subtitle search (sbd dialog, exact copy): glass
+  /// sheet, back + search box + Search/Auto/Download, language
+  /// chips, checkbox results, multi-select then Download.
+  /// Sources: OpenSubtitles + Subdl + SubtitleCat (native).
   Future<void> _searchSubs() async {
     _closeMenu();
-    final resume = _wantPlay;
-    // JAV: code only in the box, never the long title.
     final String _javTitle = _decodeHtml(widget.title);
-    // Same detector as PlayerActivity: dash form, or space form
-    // with exactly 3 digits. "Fast 10" / "IT 2017" / "Episode 12"
-    // are titles, not JAV codes (deep recheck 2026-12-25).
     final RegExpMatch? _javRaw =
         RegExp(r'^\s*[\[(]?\s*FC2[-_ ]?PPV[-_ ]?(\d{5,8})',
                     caseSensitive: false)
@@ -1794,73 +1792,310 @@ class _MiniWatchState extends State<MiniWatchScreen>
             ? 'FC2PPV-${_javM.group(1)}'
             : '${_javM.group(1)!.toUpperCase()}-${_javM.group(2)}');
     final input = TextEditingController(text: _javCode ?? _javTitle);
+    const langs = <(String, String)>[
+      ('en', 'English'), ('bn', 'Bangla'), ('ja', 'Japanese'),
+      ('hi', 'Hindi'), ('ar', 'Arabic'), ('es', 'Spanish'),
+      ('fr', 'French'), ('de', 'German'), ('tr', 'Turkish'),
+      ('ru', 'Russian'),
+    ];
     var lang = 'en';
-    final ok = await showDialog<bool>(
+    var busy = false;
+    var results = <String>[];
+    final sel = <int>{};
+    var msg = '';
+
+    Widget pill(String text, bool primary, VoidCallback? onTap) =>
+        Material(
+          color: primary
+              ? Colors.white
+              : Colors.white.withValues(alpha: .10),
+          borderRadius: BorderRadius.circular(20),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(20),
+            onTap: onTap,
+            child: Container(
+              height: 42,
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                    color: Colors.white.withValues(alpha: .35)),
+              ),
+              child: Text(text,
+                  style: TextStyle(
+                      color: primary ? const Color(0xFF121216) : Colors.white,
+                      fontWeight:
+                          primary ? FontWeight.w700 : FontWeight.w400)),
+            ),
+          ),
+        );
+
+    await showDialog<void>(
       context: context,
       builder: (d) => StatefulBuilder(
-        builder: (d, set) => AlertDialog(
-          shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(22),
-              side: BorderSide(color: Colors.white.withValues(alpha: .14))),
-          title: Text(_javCode != null
-              ? 'JAV subtitle · $_javCode'
-              : tr('Search subtitles')),
-          content: Column(mainAxisSize: MainAxisSize.min, children: [
-            TextField(
-              controller: input,
-              decoration: InputDecoration(
-                hintText: 'JAV code / movie name',
-                filled: true,
-                fillColor: Colors.white.withValues(alpha: .07),
-                border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(
-                        color: Colors.white.withValues(alpha: .16))),
-                enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide(
-                        color: Colors.white.withValues(alpha: .16))),
+        builder: (d, set) {
+          Future<void> download(bool auto) async {
+            if (busy || sel.isEmpty) return;
+            final idx = sel.toList()..sort();
+            set(() {
+              busy = true;
+              msg = 'Downloading 1 of ${idx.length}…';
+            });
+            await _send('subPickList', {'indices': idx});
+            if (!mounted) return;
+            setState(() => _sub = 'On');
+            set(() {
+              busy = false;
+              sel.clear();
+              msg = idx.length > 1
+                  ? 'Loaded the first of ${idx.length} selected. Choose it in the CC menu.'
+                  : 'Loaded 1. Choose it in the CC menu.';
+            });
+            if (auto && d.mounted) Navigator.pop(d);
+          }
+
+          Future<void> go(bool auto) async {
+            if (busy) return;
+            final q = input.text.trim();
+            if (q.isEmpty) {
+              set(() => msg = 'Type a movie or series name');
+              return;
+            }
+            set(() {
+              busy = true;
+              results = <String>[];
+              sel.clear();
+              msg = 'Searching…';
+            });
+            List<String>? list;
+            try {
+              list = await _viewCh?.invokeListMethod<String>(
+                  'subSearch', {'query': q, 'lang': lang});
+            } catch (_) {}
+            if ((list == null || list.isEmpty) && lang != 'en') {
+              try {
+                final en = await _viewCh?.invokeListMethod<String>(
+                    'subSearch', {'query': q, 'lang': 'en'});
+                if (en != null && en.isNotEmpty) {
+                  list = en;
+                  msg =
+                      'English results (none found in the chosen language)';
+                }
+              } catch (_) {}
+            }
+            if (!d.mounted) return;
+            set(() {
+              busy = false;
+              results = list ?? const <String>[];
+              if (results.isEmpty) {
+                msg = 'Nothing found. Try a shorter name.';
+              } else if (!msg.startsWith('English results')) {
+                msg = 'Tap results to select them, then press Download.';
+              }
+            });
+            if (auto && results.isNotEmpty) {
+              sel
+                ..clear()
+                ..add(0);
+              await download(true);
+            }
+          }
+
+          // Old app: opening with a name searches straight away.
+          if (results.isEmpty && !busy && msg.isEmpty &&
+              input.text.trim().isNotEmpty) {
+            WidgetsBinding.instance
+                .addPostFrameCallback((_) => go(false));
+          }
+          final size = MediaQuery.of(d).size;
+          return Dialog(
+            backgroundColor: Colors.transparent,
+            insetPadding: const EdgeInsets.all(8),
+            child: Container(
+              width: size.width * .96 > 680 ? 680 : size.width * .96,
+              height: size.height * .92,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Color(0xB3423A46), Color(0xB316121A)],
+                ),
+                borderRadius: BorderRadius.circular(26),
+                border: Border.all(
+                    color: Colors.white.withValues(alpha: .39)),
               ),
+              child: Column(children: [
+                Row(children: [
+                  SizedBox(
+                      width: 44,
+                      child: pill('‹', false, () => Navigator.pop(d))),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: input,
+                      style: const TextStyle(color: Colors.white),
+                      decoration: InputDecoration(
+                        hintText: _javCode != null
+                            ? 'JAV code'
+                            : 'Movie or series name',
+                        hintStyle: TextStyle(
+                            color: Colors.white.withValues(alpha: .59)),
+                        filled: true,
+                        fillColor: Colors.white.withValues(alpha: .10),
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 10),
+                        border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(20),
+                            borderSide: BorderSide(
+                                color:
+                                    Colors.white.withValues(alpha: .35))),
+                        enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(20),
+                            borderSide: BorderSide(
+                                color:
+                                    Colors.white.withValues(alpha: .35))),
+                      ),
+                      onSubmitted: (_) => go(false),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  pill('Search', true, () => go(false)),
+                ]),
+                const SizedBox(height: 8),
+                Row(children: [
+                  Expanded(
+                    child: pill('Auto', true, () {
+                      if (results.isEmpty) {
+                        go(true);
+                      } else {
+                        sel
+                          ..clear()
+                          ..add(0);
+                        download(true);
+                      }
+                    }),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Opacity(
+                      opacity: sel.isEmpty || busy ? .4 : 1,
+                      child: pill(
+                          sel.isEmpty
+                              ? 'Download'
+                              : 'Download (${sel.length})',
+                          true,
+                          sel.isEmpty || busy
+                              ? null
+                              : () => download(false)),
+                    ),
+                  ),
+                ]),
+                const SizedBox(height: 8),
+                SizedBox(
+                  height: 36,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    children: [
+                      for (final (code, name) in langs)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: pill(name, code == lang,
+                              () => set(() => lang = code)),
+                        ),
+                    ],
+                  ),
+                ),
+                if (msg.isNotEmpty)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(4, 6, 4, 2),
+                      child: Text(msg,
+                          style: TextStyle(
+                              fontSize: 12.5,
+                              color:
+                                  Colors.white.withValues(alpha: .75))),
+                    ),
+                  ),
+                Expanded(
+                  child: ListView.builder(
+                    itemCount: results.length,
+                    itemBuilder: (_, i) {
+                      final parts = results[i].split('\n');
+                      final on = sel.contains(i);
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 3),
+                        child: Material(
+                          color: on
+                              ? Colors.white
+                              : Colors.white.withValues(alpha: .10),
+                          borderRadius: BorderRadius.circular(18),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(18),
+                            onTap: busy
+                                ? null
+                                : () => set(() {
+                                      if (on) {
+                                        sel.remove(i);
+                                      } else {
+                                        sel.add(i);
+                                      }
+                                    }),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 8),
+                              child: Row(children: [
+                                SizedBox(
+                                  width: 34,
+                                  child: Text(on ? '☑' : '☐',
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                          fontSize: 20,
+                                          color: on
+                                              ? const Color(0xFF121216)
+                                              : Colors.white)),
+                                ),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(parts.first,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                              fontWeight: FontWeight.w700,
+                                              color: on
+                                                  ? const Color(0xFF121216)
+                                                  : Colors.white)),
+                                      Text(
+                                          '${i == 0 && results.length > 1 ? '★ ' : ''}${parts.length > 1 ? parts[1] : ''}',
+                                          style: TextStyle(
+                                              fontSize: 11,
+                                              color: (on
+                                                      ? const Color(
+                                                          0xFF121216)
+                                                      : Colors.white)
+                                                  .withValues(alpha: .65))),
+                                    ],
+                                  ),
+                                ),
+                              ]),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ]),
             ),
-            DropdownButton<String>(
-              value: lang,
-              isExpanded: true,
-              items: const [
-                DropdownMenuItem(value: 'en', child: Text('English')),
-                DropdownMenuItem(value: 'bn', child: Text('Bangla')),
-                DropdownMenuItem(value: 'ja', child: Text('Japanese')),
-                DropdownMenuItem(value: 'hi', child: Text('Hindi')),
-                DropdownMenuItem(value: 'ar', child: Text('Arabic')),
-              ],
-              onChanged: (v) => set(() => lang = v ?? 'en'),
-            ),
-          ]),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(d, false),
-                child: Text(tr('Cancel'))),
-            TextButton(
-                onPressed: () => Navigator.pop(d, true),
-                child: Text(tr('Search'))),
-          ],
-        ),
+          );
+        },
       ),
     );
-    if (!mounted) return;
-    if (resume) await _send('play');
-    final query = input.text.trim();
-    if (ok != true || query.isEmpty) return;
-    setState(() {
-      _menu = true;
-      _tab = 'found';
-      _found = <String>[tr('Searching…')];
-    });
-    List<String>? list;
-    try {
-      list = await _viewCh?.invokeListMethod<String>(
-          'subSearch', {'query': query, 'lang': lang});
-    } catch (_) {}
-    if (mounted) setState(() => _found = list ?? const <String>[]);
   }
 
   /// Lite-green U badge (same colour/size as adult.dart UBadge):
@@ -2066,15 +2301,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
             _selectTrack(3, t);
           }));
         }
-      case 'found':
-        for (var i = 0; i < _found.length; i++) {
-          rows.add(_mRow(_found[i], onTap: () {
-            setState(() => _sub = 'On');
-            _closeMenu();
-            _send('subPick', {'index': i});
-          }));
-        }
-        if (_found.isEmpty) rows.add(_mRow(tr('Nothing found.')));
       case 'Quality':
         // Tick = decoded quality when a frame proved it, never
         // the claimed label (problem 44: 1080P ticked, bar 720P).
@@ -2232,7 +2458,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                   height: 32,
                   child: Row(children: [
                     const Icon(Icons.chevron_left, size: 18, color: Colors.white),
-                    Text(tr(_tab == 'found' ? 'Subtitles' : _tab),
+                    Text(tr(_tab),
                         style: const TextStyle(
                             color: _green,
                             fontSize: 12.5,

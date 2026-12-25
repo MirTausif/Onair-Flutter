@@ -36,8 +36,18 @@ class BrowserActivity : ComponentActivity() {
         browser.configure(JSONObject().put("open", url).put("hideAddress", hideBar).toString())
         if (intent.getBooleanExtra("undercover", false)) browser.openUndercover()
         if (url.isNotEmpty() && !hideBar) browser.openUrl(url)
+        // Verify detour: back returns straight to the caller page
+        // (Adult/detail), never the browser start page — otherwise
+        // the Flutter lifecycle never resumes and the Verify chip
+        // is never rechecked/cleared. Flush clearance cookies first.
+        val returnToCaller = intent.getBooleanExtra("returnToCaller", false)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() = browser.handleBack()
+            override fun handleOnBackPressed() {
+                if (returnToCaller) {
+                    try { android.webkit.CookieManager.getInstance().flush() } catch (_: Throwable) {}
+                    finish()
+                } else browser.handleBack()
+            }
         })
     }
 
@@ -51,6 +61,7 @@ class BrowserActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        try { android.webkit.CookieManager.getInstance().flush() } catch (_: Throwable) {}
         browser.onHostPause()
         super.onPause()
     }
