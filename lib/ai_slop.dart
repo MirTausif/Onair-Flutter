@@ -519,7 +519,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   List<_SlopHistory> _history = const [];
   bool _savingAll = false;
   late final AnimationController _wave = AnimationController(
-      vsync: this, duration: const Duration(milliseconds: 1600))
+      vsync: this, duration: const Duration(milliseconds: 3600))
     ..repeat();
 
   @override
@@ -776,7 +776,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       final m = RegExp(r'DIAG\[(.*?)\]DIAG', dotAll: true).firstMatch(html);
       var t = m != null ? m.group(1)! : html;
       t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
-      if (t.length > 420) t = t.substring(0, 420);
+      if (t.length > 700) t = t.substring(0, 700);
       _diagAcc += 'A1(api): $t\n';
     }
     return img;
@@ -832,6 +832,31 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         'if(r.ok===false){setOut("slopError:api");return true;}'
         'if(r.ok===true){seatUrl(r.url||r.imageUrl||r.src||"");'
         'return true;}}catch(e){}return false;}'
+        'function seatAny(u){if(typeof u!=="string"||!u)return;'
+        'if(u.indexOf(EX)>=0)return;'
+        'if(u.indexOf("data:image/")===0||u.indexOf("https://")===0)'
+        'setOut(u);}'
+        'function pick(x,dp){var r={ok:undefined,id:"",url:""};try{'
+        'if(typeof x==="string"){var sx=x.trim();'
+        'if(sx.charAt(0)==="{"||sx.charAt(0)==="["){'
+        'try{return pick(JSON.parse(sx),dp+1);}catch(e){}}'
+        'if(sx.indexOf("data:image/")===0||sx.indexOf("https://")===0)'
+        'r.url=sx;return r;}'
+        'if(!x||typeof x!=="object"||dp>5)return r;'
+        'if(typeof x.ok==="boolean")r.ok=x.ok;'
+        'if(typeof x.id==="string")r.id=x.id;'
+        'var ks=["url","imageUrl","src","image","dataUrl",'
+        '"imageDataUrl","link","href"];'
+        'for(var i=0;i<ks.length;i++){var v=x[ks[i]];'
+        'if(typeof v==="string"&&(v.indexOf("https://")===0||'
+        'v.indexOf("data:image/")===0)){r.url=v;break;}}'
+        'var names=Object.keys(x);'
+        'for(var j=0;j<names.length;j++){var c=x[names[j]];'
+        'if(c&&(typeof c==="object"||(typeof c==="string"&&'
+        '(c.charAt(0)==="{"||c.charAt(0)==="[")))){var n=pick(c,dp+1);'
+        'if(r.ok===undefined&&n.ok!==undefined)r.ok=n.ok;'
+        'if(!r.id&&n.id)r.id=n.id;if(!r.url&&n.url)r.url=n.url;}}'
+        '}catch(e){}return r;}'
         'window.addEventListener("message",function(e){try{'
         'var d=e.data;var t=(d&&d.type)||(d&&d.api)||typeof d;'
         'seen[t]=(seen[t]||0)+1;'
@@ -839,7 +864,14 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         '.test(e.origin||""))return;'
         'var o=d;if(typeof d==="string"){try{o=JSON.parse(d);}'
         'catch(x){o=null;}}'
-        'tryResult(o);lastMsg=(JSON.stringify(d)||"").slice(0,160);'
+        'var hit=tryResult(o);'
+        'if(!hit&&o&&typeof o==="object"){var g=pick(o,0);'
+        'if((o.api==="perchance-image-api"||g.id===ID)&&'
+        '(!g.id||g.id===ID)){'
+        'if(g.ok===false)setOut("slopError:api");'
+        'else seatAny(g.url);}}'
+        'if(d&&d.api)lastMsg=(JSON.stringify(d)||"").slice(0,420);'
+        'else if(!lastMsg)lastMsg=(JSON.stringify(d)||"").slice(0,120);'
         '}catch(err){}});'
         'function scanText(text){try{'
         'if(text.indexOf("safety settings have blocked")>=0)'
@@ -955,7 +987,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       final m = RegExp(r'DIAG\[(.*?)\]DIAG', dotAll: true).firstMatch(html);
       var t = m != null ? m.group(1)! : html;
       t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
-      if (t.length > 420) t = t.substring(0, 420);
+      if (t.length > 700) t = t.substring(0, 700);
       _diagAcc += '$tag: $t\n';
     }
     return img;
@@ -1202,6 +1234,17 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       final bytes = await nativeHttpBytes(
           bare.group(0)!.replaceAll('&amp;', '&'),
           timeoutSec: 30);
+      if (bytes != null && _looksImage(bytes)) return bytes;
+    }
+    // Result URL of any shape (no known host / no extension),
+    // e.g. the API result message carries a plain https URL.
+    // Only a lone URL payload is fetched, magic-byte checked.
+    final lone = html.trim();
+    if (lone.startsWith('https://') &&
+        !RegExp(r'\s').hasMatch(lone) &&
+        !lone.contains(_exampleUploadHash)) {
+      final bytes =
+          await nativeHttpBytes(lone.replaceAll('&amp;', '&'), timeoutSec: 30);
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
     return null;
@@ -1920,8 +1963,8 @@ class _DotWavePainter extends CustomPainter {
     // randomly instead of one neat diagonal sweep. The
     // hash is fixed per dot, so dots shimmer in place
     // rather than flickering to new random values.
-    final cols = math.max(10, (size.width / 15).round());
-    final rows = math.max(10, (size.height / 15).round());
+    final cols = math.max(16, (size.width / 10).round());
+    final rows = math.max(16, (size.height / 10).round());
     final dx = size.width / cols, dy = size.height / rows;
     final dim = active ? 1.0 : .45;
     double hash(int x, int y, int k) {
@@ -1932,23 +1975,31 @@ class _DotWavePainter extends CustomPainter {
       return (h % 10000) / 10000.0;
     }
 
+    // Seamless loop: every wave uses a whole number of cycles
+    // per controller loop (1, 2, 1), so the end flows into the
+    // start with no jump. Dots are small and dense; radius and
+    // alpha follow a smoothstep of the wave for a soft pulse.
+    final paint = Paint();
+    const tau = math.pi * 2;
     for (var y = 0; y < rows; y++) {
       for (var x = 0; x < cols; x++) {
         final h1 = hash(x, y, 1), h2 = hash(x, y, 2), h3 = hash(x, y, 3);
-        final w1 = math.sin((t * 1.0 - (x * .055 + y * .021) - h1 * .35) *
-            math.pi * 2);
-        final w2 = math.sin((t * 1.7 + (x * .017 - y * .063) + h2 * .5) *
-            math.pi * 2);
-        final s = (.5 + .32 * w1 + .18 * w2).clamp(0.0, 1.0).toDouble();
-        final r = (0.7 + 1.9 * s) * (0.65 + 0.7 * h3) * (active ? 1 : .8);
+        final w1 = math.sin(t * tau - (x * .21 + y * .09) - h1 * 1.6);
+        final w2 = math.sin(t * 2 * tau + (x * .07 - y * .24) + h2 * 2.2);
+        final w3 = math.sin(t * tau + (x * .13 + y * .17) + h3 * 6.28);
+        final raw = (.5 + .30 * w1 + .13 * w2 + .12 * w3)
+            .clamp(0.0, 1.0)
+            .toDouble();
+        final s = raw * raw * (3 - 2 * raw);
+        final r = (0.35 + 1.15 * s) * (0.7 + 0.5 * h3) * (active ? 1 : .8);
+        paint.color = Color.lerp(
+                const Color(0xFF6D3DF5), const Color(0xFFF0E8FF), s)!
+            .withValues(alpha: (.25 + .75 * s) * dim);
         canvas.drawCircle(
-          Offset(dx * (x + .5 + (h2 - .5) * .35),
-              dy * (y + .5 + (h1 - .5) * .35)),
+          Offset(dx * (x + .5 + (h2 - .5) * .4),
+              dy * (y + .5 + (h1 - .5) * .4)),
           r,
-          Paint()
-            ..color = Color.lerp(const Color(0xFF6D3DF5),
-                    const Color(0xFFF0E8FF), s)!
-                .withValues(alpha: (.35 + .65 * s) * dim),
+          paint,
         );
       }
     }
