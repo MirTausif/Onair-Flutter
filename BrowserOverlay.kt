@@ -1680,6 +1680,106 @@ document.addEventListener('submit',function(e){
 })();
 """
 
+// "AdBlocker detected" popup killer (all websites, Ruposh 2026-12-27:
+// Mitaku CHP ADBLOCK modal blocked the page). Detector scripts are
+// stopped in shouldInterceptRequest; this is the second net for
+// inline/unknown detectors: any overlay/dialog whose own text says
+// adblock detected / disable your ad blocker / CHP Adblock is
+// removed as soon as it appears (MutationObserver, document-start),
+// its backdrop is cleared and page scroll/blur is restored. A normal
+// article mentioning adblockers is never touched: removal needs an
+// overlay/dialog shape (fixed/absolute/sticky, dialog role, or a
+// high-z cover) or a detector-named id/class, and short popup text.
+private val ADB_POPUP_JS = """
+(function(){
+if(window.__onairAdbPopup)return;window.__onairAdbPopup=1;
+var RE=/(ads?\s*-?\s*block(?:er)?\s+(?:detected|detector|is\s+(?:enabled|active|on))|disable\s+(?:your\s+)?(?:ad\s*-?\s*block|ads?\s+blocker)|turn\s+off\s+(?:your\s+)?(?:ad\s*-?\s*block|ads?\s+blocker)|we\s+(?:have\s+)?detected[^.]{0,60}ad\s*-?\s*block|detected\s+that\s+you\s+are\s+using[^.]{0,60}block|chp\s*adblock|powered\s+by[^.]{0,30}adblock|whitelist\s+(?:us|this\s+site|our\s+site)[^.]{0,80}ad|allow\s+ads\s+(?:on|for)\s+this\s+site|please\s+support\s+us\s+by\s+disabling)/i;
+function txt(el){return String(el.textContent||'').replace(/\s+/g,' ').trim()}
+function named(el){
+ var s=String((el.id||'')+' '+(typeof el.className=='string'?el.className:'')).toLowerCase();
+ return /chp[-_ ]?ad|adblock|ad-block|ads-block|anti-ad|adb[-_ ]?(detector|modal|popup|notice)/.test(s);
+}
+function overlayish(el){
+ try{
+  var cs=getComputedStyle(el),r=el.getBoundingClientRect();
+  var vw=window.innerWidth||0,vh=window.innerHeight||0;
+  if(cs.display=='none'||cs.visibility=='hidden')return false;
+  var role=(el.getAttribute&&el.getAttribute('role'))||'';
+  if(role=='dialog'||role=='alertdialog')return true;
+  var pos=cs.position;
+  if(pos=='fixed'||pos=='absolute'||pos=='sticky')return r.width>vw*0.25&&r.height>30;
+  var z=parseInt(cs.zIndex,10);
+  return !isNaN(z)&&z>=999&&r.width>vw*0.4&&r.height>vh*0.2;
+ }catch(e){return false}
+}
+function kill(el){
+ var cur=el,best=null;
+ for(var i=0;i<8&&cur&&cur!==document.body&&cur!==document.documentElement;i++){
+  var t=txt(cur);
+  if(t.length>3000)break;
+  if(RE.test(t)&&(overlayish(cur)||named(cur)))best=cur;
+  cur=cur.parentElement;
+ }
+ if(!best)return false;
+ try{best.remove()}catch(e){try{best.style.display='none'}catch(x){}}
+ return true;
+}
+function unlock(){
+ try{
+  [document.documentElement,document.body].forEach(function(el){
+   if(!el||!el.style)return;
+   if(el.style.overflow=='hidden')el.style.overflow='';
+   if(el.style.overflowY=='hidden')el.style.overflowY='';
+  });
+  var b=document.querySelectorAll('[style*="blur"]');
+  for(var i=0;i<b.length;i++){if(/blur/.test(b[i].style.filter||''))b[i].style.filter=''}
+ }catch(e){}
+}
+var lastScan=0;
+function scan(){
+ try{
+  if(!document.body)return;
+  lastScan=Date.now();
+  if(!RE.test(String(document.body.textContent||'')))return;
+  var els=document.querySelectorAll('div,section,aside,dialog,[role="dialog"],[role="alertdialog"]');
+  var cands=[];
+  for(var i=0;i<els.length;i++){
+   var t=txt(els[i]);
+   if(t.length>=8&&t.length<=3000&&RE.test(t))cands.push([t.length,els[i]]);
+  }
+  cands.sort(function(a,b){return a[0]-b[0]});
+  var removed=false;
+  for(var j=0;j<cands.length;j++){
+   var el=cands[j][1];
+   if(el.isConnected===false)continue;
+   if(kill(el))removed=true;
+  }
+  if(removed){
+   var all=document.querySelectorAll('div,section,aside');
+   for(var k=0;k<all.length;k++){
+    var e=all[k];
+    var s=String((e.id||'')+' '+(typeof e.className=='string'?e.className:'')).toLowerCase();
+    if(/backdrop|overlay|modal|popup|chp|adblock/.test(s)&&txt(e).length<8&&overlayish(e)&&!e.querySelector('video,img,iframe,a,button,input')){
+     try{e.remove()}catch(x){}
+    }
+   }
+   unlock();
+  }
+ }catch(e){}
+}
+var pending=false;
+function soon(){
+ if(pending)return;
+ var wait=Math.max(60,800-(Date.now()-lastScan));
+ pending=true;
+ setTimeout(function(){pending=false;scan()},wait);
+}
+try{new MutationObserver(soon).observe(document.documentElement,{childList:true,subtree:true})}catch(e){}
+document.addEventListener('DOMContentLoaded',scan);
+[0,400,1200,3000,6000].forEach(function(d){setTimeout(scan,d)});
+})();
+"""
+
 // Well-known ad and tracking servers. Only used when "Block ads" is on. It is a basic list, not every ad is caught.
 // Pages run under the floating glass bars. These empty spacers (not shown on the home page) let the page start below the top bar and end above the bottom bar.
 private val PAD_JS = """
@@ -4492,6 +4592,7 @@ class BrowserOverlay(
                 WebViewCompat.addDocumentStartJavaScript(web, BLOB_JS, setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(web, TAP_JS, setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(web, AD_GUARD_JS.replace("__ONAIR_INTENT_TOKEN__", intentToken), setOf("*"))
+                WebViewCompat.addDocumentStartJavaScript(web, ADB_POPUP_JS, setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(web, AUTO_JS, setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(web, HUMAN_JS, setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(web, YT_JS, setOf("https://www.youtube.com", "https://m.youtube.com", "https://music.youtube.com"))
@@ -4505,6 +4606,15 @@ class BrowserOverlay(
                     val uri = request.url
                     if (uri.host == SEARCH_HOST) return searchResponse(uri)
                     if (uri.host == START_HOST) return startResponse(uri.path ?: "")
+                    // "AdBlocker detected" detector scripts (CHP Adblock and
+                    // friends) never load, on any website: the popup they
+                    // would show is the thing Ruposh asked to never see.
+                    // Non-main-frame only, so an article about adblockers
+                    // still opens. ADB_POPUP_JS is the second net.
+                    if (!request.isForMainFrame &&
+                        Regex("(?i)(chp[-_]?ad|ads?[-_]?block[-_]?detector|adblock[-_]?detector|anti[-_]?adblock|adblock[-_]?detect)").containsMatchIn(uri.path ?: "")) {
+                        return WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
                     if ((adsOn || autoPlay) && !request.isForMainFrame && isAdHost(uri.host ?: "")) {
                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
@@ -4762,6 +4872,7 @@ class BrowserOverlay(
                 view.evaluateJavascript(PAD_JS, null)
                 view.evaluateJavascript(DESKTOP_JS, null)
                 view.evaluateJavascript(AD_GUARD_JS.replace("__ONAIR_INTENT_TOKEN__", intentToken), null)
+                view.evaluateJavascript(ADB_POPUP_JS, null)
                 if (autoPlay && expectCode.isNotEmpty()) {
                     val _ttl = (view.title ?: "") + " " + (url ?: "")
                     val _m = Regex("(?i)\\b(?:\\d{2,4})?([a-z]{2,8})[-_ ]0*(\\d{2,5})(?!\\d)").find(_ttl)

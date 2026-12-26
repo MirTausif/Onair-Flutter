@@ -441,11 +441,18 @@ class _ShellState extends State<Shell> {
       for (var i = 0; i < 5; i++) _fixedPages[i]!,
       _settings(),
       for (var i = 6; i <= 7; i++) _fixedPages[i]!,
-      // Gated pages are rebuilt with the active flag (state is kept):
-      // opening Adult/Manga while PIN-locked asks for the PIN at once
+      // Gated page is rebuilt with the active flag (state is kept):
+      // opening Adult while PIN-locked asks for the PIN at once
       // instead of costing an extra 'Enter PIN' tap (problem 50).
       _gated(8, 'Adult', widget.adultPage),
-      _gated(9, 'Manga', widget.mangaPage),
+      // Manga: no Adult PIN / 18+ gate to enter (Ruposh
+      // 2026-12-26: 'Manga te dhukte adult pin lagche eta
+      // remove korbe'). This tab is the normal MangaScreen
+      // (adult:false); hentai/adult manga stays behind
+      // mangaAdultAllowed() == AdultGate.open at the data
+      // layer in manga.dart, so removing the entry gate does
+      // not open adult manga.
+      widget.mangaPage?.call(context) ?? const SizedBox(),
       // Ai Slop: no 18+ gate, always unblocked (Ruposh 2026-12-26).
       _fixedPages[10]!,
     ];
@@ -539,7 +546,7 @@ final _paths = [
   aiSlopIcon(),
 ];
 
-/// 18+ gate for Adult/Manga. Listens to AdultGate.enabled live, so
+/// 18+ gate for Adult. Listens to AdultGate.enabled live, so
 /// toggling "I am above 18" in Settings re-gates (or unlocks) this
 /// already-visited tab immediately. The Adult page additionally needs
 /// the PIN when one is set: opening the tab directly used to bypass
@@ -584,9 +591,6 @@ class _GatedPageState extends State<_GatedPage> {
       _askPin();
     });
   }
-  // Manga is PIN-gated too (mangaAdultAllowed == AdultGate.open):
-  // without this the Manga tab showed a dead '18+ is OFF' page with
-  // no PIN entry anywhere on it.
   bool get _needsPin => AdultGate.hasPin && !AdultGate.unlocked;
 
   Future<void> _askPin() async {

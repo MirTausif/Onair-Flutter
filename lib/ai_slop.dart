@@ -1,14 +1,22 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HttpClient;
 import 'dart:math' as math;
 import 'dart:typed_data' show Uint8List;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, DeviceOrientation, SystemChrome;
 
 import 'bridge.dart'
-    show getPref, nativeHiddenPage, nativeHttpBytes, savePhotoBytes, setPref;
+    show
+        getPref,
+        nativeHiddenPage,
+        nativeHttpBytes,
+        photoAutoRotate,
+        savePhotoBytes,
+        setPref;
 import 'icons.dart';
 
 /// Ai Slop — Perchance photo generator in Onair's own interface
@@ -525,6 +533,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   int? _fixedSeed;
   double _lastGuidance = 7;
   String _diagAcc = '';
+  String _fetchDiag = '';
   bool _generating = false;
   List<_SlopTile> _tiles = const [];
   int _genSeq = 0;
@@ -750,6 +759,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     // as fallback (it is the lane with the 18+ safety setting
     // seated in the embed's own localStorage).
     _diagAcc = '';
+    _fetchDiag = '';
     for (var attempt = 0; attempt < 2; attempt++) {
       final seed = _fixedSeed != null
           ? (_fixedSeed! + index).abs() % 2000000000
@@ -827,6 +837,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
       if (t.length > 700) t = t.substring(0, 700);
       _diagAcc += 'A1(api): $t\n';
+      if (_fetchDiag.isNotEmpty) _diagAcc += '$_fetchDiag\n';
     }
     return img;
   }
@@ -911,6 +922,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
       if (t.length > 700) t = t.substring(0, 700);
       _diagAcc += '$tag: $t\n';
+      if (_fetchDiag.isNotEmpty) _diagAcc += '$_fetchDiag\n';
     }
     return img;
   }
@@ -1104,6 +1116,63 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     return null;
   }
 
+
+  /// Bytes for a captured result URL. This must NOT go through
+  /// nativeHttpBytes alone: the native httpBytes handler is
+  /// Mitaku-gated (host must be mitaku.net, everything else
+  /// returns null at once), so every uploads.dev result URL
+  /// Perchance handed back fetched as null and the tile showed
+  /// Retry even though generation had succeeded and the image
+  /// URL was sitting in the diag (Ruposh phone 2026-12-26:
+  /// result ok:true + user.uploads.dev URL, 0 of 1 ready).
+  /// Plain Dart HttpClient first (public CDN image, browser
+  /// UA + Perchance referer, redirects followed, 12 MB cap),
+  /// native as fallback. Magic bytes are checked by the
+  /// caller, so an HTML error page never seats as an image.
+  Future<Uint8List?> _fetchImageBytes(String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri != null && uri.scheme == 'https') {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 15);
+      try {
+        final req = await client
+            .getUrl(uri)
+            .timeout(const Duration(seconds: 20));
+        req.headers.set('User-Agent',
+            'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
+            '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36');
+        req.headers.set('Referer', 'https://perchance.org/');
+        req.headers.set('Accept',
+            'image/webp,image/png,image/jpeg,image/*,*/*;q=0.8');
+        final res = await req.close().timeout(
+            const Duration(seconds: 30));
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          final chunks = <int>[];
+          await for (final chunk
+              in res.timeout(const Duration(seconds: 30))) {
+            chunks.addAll(chunk);
+            if (chunks.length > 12 * 1024 * 1024) break;
+          }
+          final bytes = Uint8List.fromList(chunks);
+          if (_looksImage(bytes)) return bytes;
+          _fetchDiag =
+              'image URL captured but bytes not an image (${bytes.length}B)';
+        } else {
+          await res.drain<void>().catchError((Object _) {});
+          _fetchDiag =
+              'image URL captured but fetch HTTP ${res.statusCode}';
+        }
+      } catch (e) {
+        _fetchDiag = 'image URL captured but fetch failed: $e';
+      } finally {
+        client.close(force: true);
+      }
+    }
+    final native = await nativeHttpBytes(url, timeoutSec: 30);
+    if (native != null && _looksImage(native)) return native;
+    return null;
+  }
+
   Future<Uint8List?> _imageFromPayload(String html) async {
     String? best;
     for (final m in RegExp(
@@ -1128,9 +1197,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         .allMatches(html)) {
       if (dl.group(0)!.contains(_exampleUploadHash)) continue;
       if (++tries > 2) break;
-      final bytes = await nativeHttpBytes(
-          dl.group(0)!.replaceAll('&amp;', '&'),
-          timeoutSec: 30);
+      final bytes = await _fetchImageBytes(
+          dl.group(0)!.replaceAll('&amp;', '&'));
       // An expired temporary link answers an HTML error page;
       // seating that as the image would show a broken tile that
       // still counts as ready and saves as a fake .jpg.
@@ -1142,7 +1210,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         .allMatches(html)) {
       if (cdn.group(0)!.contains(_exampleUploadHash)) continue;
       if (++tries > 4) break;
-      final bytes = await nativeHttpBytes(cdn.group(0)!, timeoutSec: 30);
+      final bytes = await _fetchImageBytes(cdn.group(0)!);
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
     // Capture may seat a finished https image URL alone in
@@ -1153,9 +1221,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         .allMatches(html)) {
       if (bare.group(0)!.contains(_exampleUploadHash)) continue;
       if (++tries > 4) break;
-      final bytes = await nativeHttpBytes(
-          bare.group(0)!.replaceAll('&amp;', '&'),
-          timeoutSec: 30);
+      final bytes = await _fetchImageBytes(
+          bare.group(0)!.replaceAll('&amp;', '&'));
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
     // Result URL of any shape (no known host / no extension),
@@ -1166,7 +1233,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         !RegExp(r'\s').hasMatch(lone) &&
         !lone.contains(_exampleUploadHash)) {
       final bytes =
-          await nativeHttpBytes(lone.replaceAll('&amp;', '&'), timeoutSec: 30);
+          await _fetchImageBytes(lone.replaceAll('&amp;', '&'));
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
     return null;
@@ -1695,9 +1762,14 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       );
 }
 
-/// Full-screen viewer: swipe between ready images, pinch zoom,
-/// save this one, copy prompt / seed. No share plugin in the app,
-/// so no fake Share button (same rule as adult Shorts sheet).
+/// Full-screen viewer, same system as the app photo gallery
+/// (_PhotoViewer in adult.dart, Ruposh 2026-12-26): big image,
+/// slide/swipe to the next generated image, pinch zoom +
+/// double-tap zoom (swipe locks while zoomed), auto-rotate,
+/// bottom glass pill n/total + download + close. Just the
+/// Google Lens option is removed, as he asked; Save / Copy
+/// prompt / Copy seed stay in the pill instead. No fake Share
+/// button (no share plugin in the app).
 class _SlopViewer extends StatefulWidget {
   const _SlopViewer({
     required this.images,
@@ -1715,14 +1787,41 @@ class _SlopViewer extends StatefulWidget {
   State<_SlopViewer> createState() => _SlopViewerState();
 }
 
-class _SlopViewerState extends State<_SlopViewer> {
+class _SlopViewerState extends State<_SlopViewer>
+    with SingleTickerProviderStateMixin {
   late final PageController _pages =
       PageController(initialPage: widget.initial);
   late int _page = widget.initial;
   bool _saving = false;
+  // Gallery zoom: one transform for the settled page; PageView
+  // swipe locks while zoomed so pan does not fight page turns.
+  final TransformationController _zoom = TransformationController();
+  late final AnimationController _zoomAnim = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 220));
+  Animation<Matrix4>? _zoomTween;
+  bool _zoomed = false;
+  Offset _doubleTapAt = Offset.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    // Auto-rotate like the gallery: phone horizontal =
+    // landscape photo, vertical = portrait. Restored on close.
+    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    photoAutoRotate(true);
+    _zoomAnim.addListener(() {
+      final t = _zoomTween;
+      if (t != null) _zoom.value = t.value;
+    });
+  }
 
   @override
   void dispose() {
+    photoAutoRotate(false);
+    SystemChrome.setPreferredOrientations(
+        const <DeviceOrientation>[DeviceOrientation.portraitUp]);
+    _zoomAnim.dispose();
+    _zoom.dispose();
     _pages.dispose();
     super.dispose();
   }
@@ -1739,82 +1838,211 @@ class _SlopViewerState extends State<_SlopViewer> {
     _toast(ok ? 'Saved to Pictures/Onair' : 'Save হলো না');
   }
 
+  void _animateZoom(Matrix4 target) {
+    _zoomTween = Matrix4Tween(begin: _zoom.value, end: target)
+        .animate(CurvedAnimation(parent: _zoomAnim, curve: Curves.easeOut));
+    _zoomAnim.forward(from: 0);
+  }
+
+  void _doubleTapZoom() {
+    if (_zoom.value.getMaxScaleOnAxis() > 1.05) {
+      _animateZoom(Matrix4.identity());
+      setState(() => _zoomed = false);
+    } else {
+      final at = _doubleTapAt;
+      _animateZoom(Matrix4.identity()
+        ..translateByDouble(at.dx, at.dy, 0, 1)
+        ..scaleByDouble(2.5, 2.5, 1, 1)
+        ..translateByDouble(-at.dx, -at.dy, 0, 1));
+      setState(() => _zoomed = true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final seed = widget.seeds[_page];
     return Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
-        child: Column(children: [
-          Row(children: [
-            IconButton(
-              icon: const Icon(Icons.arrow_back, color: Colors.white),
-              onPressed: () => Navigator.pop(context),
-            ),
-            Text('${_page + 1} / ${widget.images.length}',
-                style: const TextStyle(color: Colors.white70)),
-            const Spacer(),
-            if (seed != null)
-              Text('Seed $seed',
-                  style: const TextStyle(
-                      color: Colors.white38, fontSize: 12)),
-            const SizedBox(width: 14),
-          ]),
-          Expanded(
-            child: PageView.builder(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            PageView.builder(
               controller: _pages,
+              physics: _zoomed
+                  ? const NeverScrollableScrollPhysics()
+                  : const PageScrollPhysics(),
               itemCount: widget.images.length,
-              onPageChanged: (i) => setState(() => _page = i),
-              itemBuilder: (_, i) => InteractiveViewer(
-                minScale: 1,
-                maxScale: 5,
-                child: Center(
-                    child: Image.memory(widget.images[i],
-                        fit: BoxFit.contain)),
+              onPageChanged: (i) {
+                _zoom.value = Matrix4.identity();
+                setState(() {
+                  _page = i;
+                  _zoomed = false;
+                });
+              },
+              itemBuilder: (_, i) => GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onDoubleTapDown: (d) => _doubleTapAt = d.localPosition,
+                onDoubleTap: _doubleTapZoom,
+                child: InteractiveViewer(
+                  transformationController: _zoom,
+                  minScale: 1,
+                  maxScale: 5,
+                  panEnabled: true,
+                  scaleEnabled: true,
+                  onInteractionUpdate: (_) {
+                    final z = _zoom.value.getMaxScaleOnAxis() > 1.05;
+                    if (z != _zoomed && mounted) {
+                      setState(() => _zoomed = z);
+                    }
+                  },
+                  onInteractionEnd: (_) {
+                    if (_zoom.value.getMaxScaleOnAxis() <= 1.05) {
+                      _animateZoom(Matrix4.identity());
+                      if (_zoomed && mounted) {
+                        setState(() => _zoomed = false);
+                      }
+                    }
+                  },
+                  child: Center(
+                      child: Image.memory(widget.images[i],
+                          fit: BoxFit.contain)),
+                ),
               ),
             ),
-          ),
-          if (widget.prompt.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(18, 10, 18, 0),
-              child: Text(widget.prompt,
-                  maxLines: 3,
+            if (widget.prompt.isNotEmpty || seed != null)
+              Positioned(
+                left: 18,
+                right: 18,
+                bottom: 86,
+                child: Text(
+                  [
+                    if (widget.prompt.isNotEmpty) widget.prompt,
+                    if (seed != null) 'Seed $seed',
+                  ].join('  ·  '),
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white60)),
+                  style: const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 12,
+                    shadows: [Shadow(color: Colors.black, blurRadius: 8)],
+                  ),
+                ),
+              ),
+            // Bottom pill like the photo gallery (no Lens):
+            // n/total, download/save, copy prompt, copy seed, X.
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 18,
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 430),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 26),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(24),
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 2),
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: [
+                                Colors.white.withValues(alpha: 0.10),
+                                const Color(0xFF9D6BFF)
+                                    .withValues(alpha: 0.14),
+                              ],
+                            ),
+                            borderRadius: BorderRadius.circular(24),
+                            border: Border.all(
+                                color:
+                                    Colors.white.withValues(alpha: 0.30)),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text('${_page + 1} / ${widget.images.length}',
+                                  style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600)),
+                              const SizedBox(width: 10),
+                              IconButton(
+                                tooltip: 'Save',
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.all(6),
+                                constraints: const BoxConstraints(
+                                    minWidth: 36, minHeight: 36),
+                                icon: _saving
+                                    ? const SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: Colors.white))
+                                    : const Icon(Icons.download_rounded,
+                                        color: Colors.white, size: 20),
+                                onPressed: _saving ? null : _save,
+                              ),
+                              if (widget.prompt.isNotEmpty)
+                                IconButton(
+                                  tooltip: 'Copy prompt',
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.all(6),
+                                  constraints: const BoxConstraints(
+                                      minWidth: 36, minHeight: 36),
+                                  icon: const Icon(Icons.content_copy,
+                                      color: Colors.white, size: 19),
+                                  onPressed: () async {
+                                    await Clipboard.setData(ClipboardData(
+                                        text: widget.prompt));
+                                    if (mounted) _toast('Prompt copied');
+                                  },
+                                ),
+                              if (seed != null)
+                                IconButton(
+                                  tooltip: 'Copy seed',
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.all(6),
+                                  constraints: const BoxConstraints(
+                                      minWidth: 36, minHeight: 36),
+                                  icon: const Icon(Icons.tag,
+                                      color: Colors.white, size: 19),
+                                  onPressed: () async {
+                                    await Clipboard.setData(
+                                        ClipboardData(text: '$seed'));
+                                    if (mounted) _toast('Seed copied');
+                                  },
+                                ),
+                              IconButton(
+                                tooltip: 'Close',
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.all(6),
+                                constraints: const BoxConstraints(
+                                    minWidth: 36, minHeight: 36),
+                                icon: const Icon(Icons.close_rounded,
+                                    color: Colors.white, size: 20),
+                                onPressed: () =>
+                                    Navigator.of(context).maybePop(),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
-            child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  _action(Icons.download,
-                      _saving ? 'Saving...' : 'Save',
-                      _saving ? null : _save),
-                  _action(Icons.content_copy, 'Copy prompt', () async {
-                    await Clipboard.setData(
-                        ClipboardData(text: widget.prompt));
-                    if (mounted) _toast('Prompt copied');
-                  }),
-                  if (seed != null)
-                    _action(Icons.tag, 'Copy seed', () async {
-                      await Clipboard.setData(
-                          ClipboardData(text: '$seed'));
-                      if (mounted) _toast('Seed copied');
-                    }),
-                ]),
-          ),
-        ]),
+          ],
+        ),
       ),
     );
   }
-
-  Widget _action(IconData icon, String label, VoidCallback? tap) =>
-      TextButton.icon(
-        onPressed: tap,
-        icon: Icon(icon, color: const Color(0xFFB79CFF), size: 19),
-        label: Text(label,
-            style: const TextStyle(color: Color(0xFFCDBBFF))),
-      );
 }
 
 /// Generating tile: a field of bright dots rippling in a wave

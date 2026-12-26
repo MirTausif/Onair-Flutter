@@ -6782,7 +6782,7 @@ List<String>? _oldGalleryPics(String html, String url) {
           RegExp(r'''(?:^|\s)href=["']([^"']+)["']''').firstMatch(at);
       if (hr != null) add(hr.group(1) ?? '');
     }
-  } else if (host.contains('kiutaku') || host.contains('mitaku')) {
+  } else if (host.contains('kiutaku')) {
     final RegExpMatch? a = RegExp(
             r'<div class="article-fulltext">([\s\S]*?)</div>\s*<hr>')
         .firstMatch(html);
@@ -6794,6 +6794,50 @@ List<String>? _oldGalleryPics(String html, String url) {
       final String f = m.group(0) ?? '';
       if (RegExp(r'-Cover(?:-\d+x\d+)?\.').hasMatch(f)) continue;
       add(f);
+    }
+  } else if (host.contains('mitaku')) {
+    // Real mitaku.net WordPress post (daily-new galleries live
+    // here first; the kiutaku mirror lags days behind). Scope to
+    // the post article so related-post covers never leak in, drop
+    // the cover, and keep one URL per photo stem (WP serves the
+    // same photo at several -<w>x<h> sizes plus the full size).
+    String scope = RegExp(r'<article\b[^>]*>([\s\S]*?)</article>',
+                caseSensitive: false)
+            .firstMatch(html)
+            ?.group(1) ??
+        html;
+    final Map<String, String> byStem = <String, String>{};
+    final List<String> order = <String>[];
+    for (final RegExpMatch m in RegExp(
+            r"""https?://mitaku\.net/wp-content/uploads/[^"'\s<>]+\.(?:jpe?g|png|webp)""",
+            caseSensitive: false)
+        .allMatches(scope)) {
+      final String f = m.group(0) ?? '';
+      if (RegExp(r'-Cover(?:-\d+x\d+)?\.', caseSensitive: false)
+          .hasMatch(f)) {
+        continue;
+      }
+      final String stem = f
+          .toLowerCase()
+          .replaceAll(RegExp(r'-\d+x\d+(?=\.(?:jpe?g|png|webp)$)'), '')
+          .replaceAll(RegExp(r'-scaled(?=\.(?:jpe?g|png|webp)$)'), '');
+      final String? prev = byStem[stem];
+      if (prev == null) {
+        byStem[stem] = f;
+        order.add(stem);
+      } else if (RegExp(r'-\d+x\d+\.(?:jpe?g|png|webp)$',
+                  caseSensitive: false)
+              .hasMatch(prev) &&
+          !RegExp(r'-\d+x\d+\.(?:jpe?g|png|webp)$',
+                  caseSensitive: false)
+              .hasMatch(f)) {
+        // Full size beats a resized variant of the same photo.
+        byStem[stem] = f;
+      }
+      if (order.length >= 300) break;
+    }
+    for (final String stem in order) {
+      add(byStem[stem] ?? '');
     }
   } else if (host.contains('eropuru')) {
     for (final RegExpMatch m in RegExp(
@@ -6827,7 +6871,7 @@ Future<List<String>> _oldGalleryAll(String html, String url) async {
   final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
   int total = 1;
   String param = '';
-  if (host.contains('kiutaku') || host.contains('mitaku')) {
+  if (host.contains('kiutaku')) {
     param = 'page';
     for (final RegExpMatch m
         in RegExp(r'''href=["']/\d+\?page=(\d+)["']''').allMatches(html)) {
@@ -6866,6 +6910,26 @@ Future<List<String>> _oldGalleryAll(String html, String url) async {
     }
   }
   return first;
+}
+
+/// Mitaku.net gallery retry through the hidden browser page:
+/// mitaku.net Cloudflare-walls plain fetches on some lines, the
+/// rendered page still carries the post's own uploads. Mitaku
+/// hosts only; [] on any failure (caller keeps its honest empty).
+Future<List<String>> _mitakuHiddenPics(String url) async {
+  final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+  if (host != 'mitaku.net' && !host.endsWith('.mitaku.net')) {
+    return <String>[];
+  }
+  try {
+    final String? html = await nativeHiddenPage(url,
+        waitFor: 'wp-content/uploads', timeoutSec: 16);
+    if (html == null) return <String>[];
+    return _oldGalleryPics(html, url) ?? <String>[];
+  } catch (e) {
+    if (kDebugMode) debugPrint('mitaku hidden pics failed: $e');
+    return <String>[];
+  }
 }
 
 class _GalleryCard {
@@ -7374,6 +7438,138 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     return <_GalleryCard>[];
   }
 
+  /// Real mitaku.net WordPress list (home / search / page N):
+  /// document order IS newest-first, so daily-new galleries sit
+  /// on top. The kiutaku mirror this tab used to read lags days
+  /// behind (live 2026-12-27: kiutaku top = 22 Dec post, the
+  /// same top the phone showed, while mitaku.net already had
+  /// 26 Dec posts) — that lag was the stale Latest. One card
+  /// per post anchor carrying an uploads cover; tag/category/
+  /// page/author anchors and video posts never seat.
+  List<_GalleryCard> _parseMitakuWp(String html) {
+    final Map<String, String> titles = <String, String>{};
+    for (final RegExpMatch m in RegExp(
+            r'''<h[123]\b[^>]*>\s*<a\b[^>]*href=["'](https?://(?:www\.)?mitaku\.net/[^"']+)["'][^>]*>([\s\S]*?)</a>''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      final String u = _mitakuPostUrl(m.group(1) ?? '');
+      final String t = _clean(m.group(2) ?? '');
+      if (u.isNotEmpty && t.isNotEmpty) titles[u] = t;
+    }
+    final List<_GalleryCard> out = <_GalleryCard>[];
+    final Set<String> seen = <String>{};
+    for (final RegExpMatch m in RegExp(
+            r'''<a\b([^>]*?)href=["'](https?://(?:www\.)?mitaku\.net/[^"']+)["']([^>]*)>([\s\S]{0,1400}?)</a>''',
+            caseSensitive: false)
+        .allMatches(html)) {
+      final String url = _mitakuPostUrl(m.group(2) ?? '');
+      // Not seen.add yet: a title-only anchor for the same post
+      // may come before its cover anchor.
+      if (url.isEmpty || seen.contains(url)) continue;
+      final String inner = m.group(4) ?? '';
+      final RegExpMatch? img =
+          RegExp(r'<img\b([^>]*)>', caseSensitive: false)
+              .firstMatch(inner);
+      if (img == null) continue;
+      final String imgTag = img.group(1) ?? '';
+      String thumb = _attrOf(imgTag, 'data-src');
+      if (thumb.isEmpty) thumb = _attrOf(imgTag, 'data-lazy-src');
+      if (thumb.isEmpty) thumb = _attrOf(imgTag, 'src');
+      if (thumb.isEmpty) {
+        final String srcset = _attrOf(imgTag, 'srcset');
+        if (srcset.isNotEmpty) {
+          thumb = srcset.split(',').first.trim().split(RegExp(r'\s+')).first;
+        }
+      }
+      thumb = _absUrl(thumb, 'https://mitaku.net');
+      final String low = thumb.toLowerCase();
+      if (!low.contains('mitaku.net/wp-content/uploads/') ||
+          low.contains('-800x445') ||
+          low.contains('1px') ||
+          low.contains('logo') ||
+          low.contains('avatar')) {
+        continue;
+      }
+      String title = titles[url] ?? '';
+      if (title.isEmpty) title = _clean(_attrOf(imgTag, 'alt'));
+      if (title.isEmpty) {
+        title = _clean(_attrOf('${m.group(1)} ${m.group(3)}', 'title'));
+      }
+      title = title.replaceAll(RegExp(r'\s*-\s*Mitaku\s*$'), '').trim();
+      if (RegExp(r'\(Video\)', caseSensitive: false).hasMatch(title)) {
+        continue;
+      }
+      if (title.isEmpty) {
+        title = Uri.parse(url)
+            .pathSegments
+            .where((String e) => e.isNotEmpty)
+            .last
+            .replaceAll(RegExp(r'[-_]+'), ' ')
+            .trim();
+      }
+      if (title.isEmpty) continue;
+      seen.add(url);
+      out.add(_GalleryCard(title, url, thumb, 'Mitaku'));
+      if (out.length >= 120) break;
+    }
+    return out;
+  }
+
+  /// A mitaku.net post URL or '' — single slug segment only, so
+  /// /tag/, /category/, /page/, /author/ and index pages (the
+  /// A-Z directory included) can never seat as a gallery card.
+  String _mitakuPostUrl(String raw) {
+    final Uri? uri = Uri.tryParse(_clean(raw));
+    if (uri == null) return '';
+    final String host = uri.host.toLowerCase();
+    if (host != 'mitaku.net' && host != 'www.mitaku.net') return '';
+    final List<String> seg =
+        uri.pathSegments.where((String e) => e.isNotEmpty).toList();
+    if (seg.length != 1) return '';
+    final String slug = seg.single.toLowerCase();
+    if (const <String>{
+      'a-z-cosplayers',
+      'feed',
+      'wp-admin',
+      'wp-login.php',
+      'hot',
+      'search',
+    }.contains(slug)) {
+      return '';
+    }
+    return 'https://mitaku.net/${seg.single}/';
+  }
+
+  /// Mitaku Latest/search straight from mitaku.net (newest
+  /// first, daily-new included): plain fetch first, hidden
+  /// browser page when Cloudflare walls it. [] = caller falls
+  /// back to the kiutaku/Worker path exactly as before.
+  Future<List<_GalleryCard>> _mitakuDirect(int page) async {
+    final String q = _q.trim();
+    final String url = q.isNotEmpty
+        ? (page == 0
+            ? 'https://mitaku.net/?s=${Uri.encodeQueryComponent(q)}'
+            : 'https://mitaku.net/page/${page + 1}/'
+                '?s=${Uri.encodeQueryComponent(q)}')
+        : (page == 0
+            ? 'https://mitaku.net/'
+            : 'https://mitaku.net/page/${page + 1}/');
+    try {
+      final AdultFetchResult r = await adultGet(url,
+          timeoutSec: 18, referer: 'https://mitaku.net/');
+      if (r.ok) {
+        final List<_GalleryCard> cards = _parseMitakuWp(r.body);
+        if (cards.isNotEmpty) return cards;
+      }
+      final String? html = await nativeHiddenPage(url,
+          waitFor: 'wp-content/uploads', timeoutSec: 16);
+      if (html != null) return _parseMitakuWp(html);
+    } catch (e) {
+      if (kDebugMode) debugPrint('mitaku direct failed: $e');
+    }
+    return <_GalleryCard>[];
+  }
+
   Future<List<_GalleryCard>> _loadSource(String src, int page) async {
     if (src == 'JAV' && _src == 'JAV' && _tab == 'Studios' &&
         _q.trim().isEmpty) {
@@ -7390,6 +7586,16 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       // no serial wait behind a hung kiutaku.
       final Future<List<_GalleryCard>>? mkWorker =
           src == 'Mitaku' ? _mitakuWorker(page) : null;
+      // Mitaku Latest/search: mitaku.net itself races the
+      // kiutaku mirror in parallel and wins whenever it answers
+      // — the mirror lags days behind, so its cards are only
+      // the fallback now. Hot/A-Z keep the old routes.
+      final Future<List<_GalleryCard>>? mkDirect = src == 'Mitaku' &&
+              (_q.trim().isNotEmpty ||
+                  (_src == 'Mitaku' && _tab == 'Latest') ||
+                  (_src == 'All' && _tab == 'New'))
+          ? _mitakuDirect(page)
+          : null;
       AdultFetchResult r =
           await adultGet(_urlFor(src, page: page), timeoutSec: 18);
       List<_GalleryCard> cards =
@@ -7404,6 +7610,10 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       }
       if (cards.isEmpty && mkWorker != null) {
         cards = await mkWorker;
+      }
+      if (mkDirect != null) {
+        final List<_GalleryCard> direct = await mkDirect;
+        if (direct.isNotEmpty) cards = direct;
       }
       // One retry on transient empty/failure: a single slow or
       // blocked answer must not become 'Nothing found'. A legit
@@ -7574,6 +7784,9 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       }
     } catch (e) {
       if (kDebugMode) debugPrint('jerk gallery failed: $e');
+    }
+    if (photos.isEmpty) {
+      photos = await _mitakuHiddenPics(card.url);
     }
     if (!mounted) return;
     Navigator.of(context).pop();
@@ -8180,6 +8393,9 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
       }
     } catch (e) {
       if (kDebugMode) debugPrint('vault gallery failed: $e');
+    }
+    if (photos.isEmpty) {
+      photos = await _mitakuHiddenPics(url);
     }
     if (!mounted) return;
     Navigator.of(context).pop();
