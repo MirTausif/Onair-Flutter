@@ -7,7 +7,13 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
-    show Clipboard, ClipboardData, DeviceOrientation, SystemChrome;
+    show
+        Clipboard,
+        ClipboardData,
+        DeviceOrientation,
+        SystemChrome,
+        SystemUiMode,
+        SystemUiOverlay;
 
 import 'bridge.dart'
     show
@@ -1801,6 +1807,297 @@ class _SlopViewerState extends State<_SlopViewer>
   Animation<Matrix4>? _zoomTween;
   bool _zoomed = false;
   Offset _doubleTapAt = Offset.zero;
+  // Immersive bars (Ruposh 2026-12-27): 0 = all bars shown,
+  // 1 = bottom bar slid out after 5s on one pic (top status
+  // stays), 2 = tap hid every bar (phone + app). Tap again
+  // brings all bars back; swiping pics never brings them back.
+  int _barState = 0;
+  Timer? _barTimer;
+  // Rolling mode, same as the photo gallery (shared
+  // galleryRolling pref): pics roll one below another,
+  // per-pic double-tap zoom locks the roll while zoomed.
+  bool _rolling = false;
+  bool _rollZoomed = false;
+  // Strip pinch, same as the photo gallery: two fingers
+  // zoom the whole strip in AND out (0.35x-2.5x) so zoomed
+  // out the previous/next 2-3 pics show together. Listener
+  // based, never steals one-finger roll/tap; while a pic
+  // itself is zoomed the pinch belongs to that pic.
+  double _rollScale = 1;
+  double _rollPanX = 0;
+  bool _rollPinching = false;
+  final Map<int, Offset> _rollPointers = <int, Offset>{};
+  double _pinchStartDist = 0;
+  double _pinchStartScale = 1;
+  double _pinchStartOffset = 0;
+  double _pinchStartPanX = 0;
+  Offset _pinchStartFocal = Offset.zero;
+  int _rollDownPointer = -1;
+  Offset _rollDownPos = Offset.zero;
+  int _rollDownMs = 0;
+  final ScrollController _rollScroll = ScrollController();
+  late final List<GlobalKey> _rollKeys = <GlobalKey>[
+    for (int i = 0; i < widget.images.length; i++) GlobalKey()
+  ];
+
+  void _applyBarState() {
+    switch (_barState) {
+      case 1:
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+            overlays: const <SystemUiOverlay>[SystemUiOverlay.top]);
+      case 2:
+        SystemChrome.setEnabledSystemUIMode(
+            SystemUiMode.immersiveSticky);
+      default:
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+            overlays: SystemUiOverlay.values);
+    }
+  }
+
+  void _armBarTimer() {
+    _barTimer?.cancel();
+    if (_barState != 0) return;
+    _barTimer = Timer(const Duration(seconds: 5), () {
+      if (!mounted || _barState != 0) return;
+      setState(() => _barState = 1);
+      _applyBarState();
+    });
+  }
+
+  void _tapBars() {
+    _barTimer?.cancel();
+    setState(() => _barState = _barState == 0 ? 2 : 0);
+    _applyBarState();
+    _armBarTimer();
+  }
+
+  // Edge tap, same as the photo gallery: left = previous,
+  // right = next, middle = bars. Zoomed tap is always bars.
+  void _tapAt(TapUpDetails d) {
+    if (_rolling) {
+      if (_rollZoomed) {
+        _tapBars();
+        return;
+      }
+      final w = MediaQuery.of(context).size.width;
+      // Screen edge, not item-local (strip may be scaled).
+      final x = d.globalPosition.dx;
+      final target =
+          x < w * 0.18 ? _page - 1 : x > w * 0.82 ? _page + 1 : _page;
+      if (target == _page) {
+        _tapBars();
+      } else if (target >= 0 && target < widget.images.length) {
+        _armBarTimer();
+        _scrollRollTo(target, animate: true);
+      }
+      return;
+    }
+    if (_zoomed || _zoom.value.getMaxScaleOnAxis() > 1.05) {
+      _tapBars();
+      return;
+    }
+    final w = MediaQuery.of(context).size.width;
+    final x = d.localPosition.dx;
+    final target =
+        x < w * 0.18 ? _page - 1 : x > w * 0.82 ? _page + 1 : _page;
+    if (target == _page) {
+      _tapBars();
+      return;
+    }
+    if (target < 0 || target >= widget.images.length) return;
+    _armBarTimer();
+    _pages.animateToPage(target,
+        duration: const Duration(milliseconds: 280),
+        curve: Curves.easeOut);
+  }
+
+  void _scrollRollTo(int i, {bool animate = false, int tries = 0}) {
+    if (i < 0 || i >= _rollKeys.length) return;
+    final c = _rollKeys[i].currentContext;
+    if (c == null) {
+      if (!_rollScroll.hasClients || tries >= 8) return;
+      final est = i *
+          (MediaQuery.of(context).size.width * 1.2 * _rollScale + 6);
+      _rollScroll.jumpTo(
+          est.clamp(0, _rollScroll.position.maxScrollExtent));
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _rolling) _scrollRollTo(i, tries: tries + 1);
+      });
+      return;
+    }
+    Scrollable.ensureVisible(c,
+        alignment: 0,
+        duration:
+            animate ? const Duration(milliseconds: 280) : Duration.zero,
+        curve: Curves.easeOut);
+  }
+
+  void _onRollScroll() {
+    if (!_rolling || _rollZoomed || _rollPinching || !mounted) return;
+    final centre = MediaQuery.of(context).size.height / 2;
+    var best = _page;
+    var bestDist = double.infinity;
+    for (int i = 0; i < _rollKeys.length; i++) {
+      final c = _rollKeys[i].currentContext;
+      if (c == null) continue;
+      final ro = c.findRenderObject();
+      if (ro is! RenderBox || !ro.hasSize) continue;
+      final mid = ro.localToGlobal(Offset.zero).dy + ro.size.height / 2;
+      final dist = (mid - centre).abs();
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
+    }
+    if (best != _page) {
+      setState(() => _page = best);
+      _armBarTimer();
+      _preloadNeighbours();
+    }
+  }
+
+
+  double _clampRollPan(double pan, double scale) {
+    if (scale <= 1) return 0;
+    final double maxPan =
+        (scale - 1) * MediaQuery.of(context).size.width / 2;
+    return pan.clamp(-maxPan, maxPan).toDouble();
+  }
+
+  void _applyRollScale(double scale, double panX) {
+    final double startScale = _pinchStartScale;
+    if (startScale <= 0) return;
+    setState(() {
+      _rollScale = scale;
+      _rollPanX = _clampRollPan(panX, scale);
+    });
+    // Keep the pic under the fingers anchored: item heights
+    // scale with the strip width, so rescale the offset.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_rolling || !_rollScroll.hasClients) return;
+      final double target = (_pinchStartOffset + _pinchStartFocal.dy) *
+              _rollScale /
+              startScale -
+          _pinchStartFocal.dy;
+      _rollScroll.jumpTo(
+          target.clamp(0, _rollScroll.position.maxScrollExtent));
+    });
+  }
+
+  void _rollPointerDown(PointerDownEvent e) {
+    if (!_rolling || _rollZoomed) return;
+    if (_rollPointers.isEmpty) {
+      _rollDownPointer = e.pointer;
+      _rollDownPos = e.position;
+      _rollDownMs = DateTime.now().millisecondsSinceEpoch;
+    }
+    _rollPointers[e.pointer] = e.position;
+    if (_rollPointers.length == 2) {
+      final List<Offset> pts = _rollPointers.values.toList();
+      _pinchStartDist = (pts[0] - pts[1]).distance;
+      _pinchStartScale = _rollScale;
+      _pinchStartPanX = _rollPanX;
+      _pinchStartFocal = (pts[0] + pts[1]) / 2;
+      _pinchStartOffset =
+          _rollScroll.hasClients ? _rollScroll.offset : 0;
+      _barTimer?.cancel();
+      setState(() => _rollPinching = true);
+    }
+  }
+
+  void _rollPointerMove(PointerMoveEvent e) {
+    if (!_rollPointers.containsKey(e.pointer)) return;
+    _rollPointers[e.pointer] = e.position;
+    if (!_rollPinching || _rollPointers.length != 2) return;
+    final List<Offset> pts = _rollPointers.values.toList();
+    final double dist = (pts[0] - pts[1]).distance;
+    if (dist <= 0 || _pinchStartDist <= 0) return;
+    final Offset focal = (pts[0] + pts[1]) / 2;
+    final double scale = (_pinchStartScale * dist / _pinchStartDist)
+        .clamp(0.35, 2.5)
+        .toDouble();
+    _applyRollScale(
+        scale, _pinchStartPanX + focal.dx - _pinchStartFocal.dx);
+  }
+
+  void _rollPointerUp(PointerEvent e) {
+    // Zoomed out, the screen edges are black beside the
+    // strip: a quick edge tap there still goes prev/next
+    // (inside the strip the item's own tap handles it).
+    if (!_rollPinching &&
+        e.pointer == _rollDownPointer &&
+        _rollPointers.length == 1 &&
+        DateTime.now().millisecondsSinceEpoch - _rollDownMs < 300 &&
+        (e.position - _rollDownPos).distance < 24) {
+      final double w = MediaQuery.of(context).size.width;
+      final double stripW = w * _rollScale;
+      final double left = (w - stripW) / 2 + _rollPanX;
+      final double x = e.position.dx;
+      if (x < left || x > left + stripW) {
+        final int target =
+            x < w * 0.18 ? _page - 1 : x > w * 0.82 ? _page + 1 : _page;
+        if (target != _page && target >= 0 && target < widget.images.length) {
+          _armBarTimer();
+          _scrollRollTo(target, animate: true);
+        } else if (target == _page) {
+          _tapBars();
+        }
+      }
+    }
+    _rollPointers.remove(e.pointer);
+    if (!_rollPinching || _rollPointers.length >= 2) return;
+    setState(() => _rollPinching = false);
+    // Near 1x snaps back to exact full width.
+    if (_rollScale > 0.92 && _rollScale < 1.08 && _rollScale != 1) {
+      _pinchStartScale = _rollScale;
+      _pinchStartOffset =
+          _rollScroll.hasClients ? _rollScroll.offset : 0;
+      _pinchStartFocal =
+          Offset(0, MediaQuery.of(context).size.height / 2);
+      _applyRollScale(1, 0);
+    } else if (_rollScale <= 1 && _rollPanX != 0) {
+      setState(() => _rollPanX = 0);
+    }
+    _armBarTimer();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _onRollScroll();
+    });
+  }
+
+  void _toggleRolling() {
+    _armBarTimer();
+    _zoom.value = Matrix4.identity();
+    setState(() {
+      _rolling = !_rolling;
+      _zoomed = false;
+      _rollZoomed = false;
+      _rollScale = 1;
+      _rollPanX = 0;
+      _rollPinching = false;
+      _rollPointers.clear();
+    });
+    setPref('galleryRolling', _rolling ? '1' : '0');
+    _toast(_rolling ? 'Rolling mode' : 'Page mode');
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_rolling) {
+        _scrollRollTo(_page);
+        _preloadNeighbours();
+      } else if (_pages.hasClients) {
+        _pages.jumpToPage(_page);
+      }
+    });
+  }
+
+  // Bytes are already in memory; decode neighbours ahead so
+  // the slide shows the full pic at once, no decode hitch.
+  void _preloadNeighbours() {
+    for (final j in [_page + 1, _page + 2, _page - 1]) {
+      if (j < 0 || j >= widget.images.length) continue;
+      precacheImage(MemoryImage(widget.images[j]), context)
+          .catchError((Object _) {});
+    }
+  }
 
   @override
   void initState() {
@@ -1813,16 +2110,32 @@ class _SlopViewerState extends State<_SlopViewer>
       final t = _zoomTween;
       if (t != null) _zoom.value = t.value;
     });
+    _armBarTimer();
+    _rollScroll.addListener(_onRollScroll);
+    getPref('galleryRolling').then((v) {
+      if (!mounted || v != '1' || _rolling) return;
+      setState(() => _rolling = true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _rolling) _scrollRollTo(_page);
+      });
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _preloadNeighbours();
+    });
   }
 
   @override
   void dispose() {
+    _barTimer?.cancel();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+        overlays: SystemUiOverlay.values);
     photoAutoRotate(false);
     SystemChrome.setPreferredOrientations(
         const <DeviceOrientation>[DeviceOrientation.portraitUp]);
     _zoomAnim.dispose();
     _zoom.dispose();
     _pages.dispose();
+    _rollScroll.dispose();
     super.dispose();
   }
 
@@ -1830,6 +2143,7 @@ class _SlopViewerState extends State<_SlopViewer>
       .showSnackBar(SnackBar(content: Text(msg)));
 
   Future<void> _save() async {
+    _armBarTimer();
     if (_saving) return;
     setState(() => _saving = true);
     final ok = await widget.onSave(widget.images[_page], _page);
@@ -1845,6 +2159,7 @@ class _SlopViewerState extends State<_SlopViewer>
   }
 
   void _doubleTapZoom() {
+    _armBarTimer();
     if (_zoom.value.getMaxScaleOnAxis() > 1.05) {
       _animateZoom(Matrix4.identity());
       setState(() => _zoomed = false);
@@ -1867,8 +2182,65 @@ class _SlopViewerState extends State<_SlopViewer>
         child: Stack(
           fit: StackFit.expand,
           children: [
+            if (_rolling)
+              Listener(
+                behavior: HitTestBehavior.translucent,
+                onPointerDown: _rollPointerDown,
+                onPointerMove: _rollPointerMove,
+                onPointerUp: _rollPointerUp,
+                onPointerCancel: _rollPointerUp,
+                child: ClipRect(
+                  child: Transform.translate(
+                    offset: Offset(_rollPanX, 0),
+                    child: OverflowBox(
+                      alignment: Alignment.topCenter,
+                      minWidth: 0,
+                      maxWidth: double.infinity,
+                      child: SizedBox(
+                        width: MediaQuery.of(context).size.width *
+                            _rollScale,
+                        height: MediaQuery.of(context).size.height,
+                        child: ListView.builder(
+                controller: _rollScroll,
+                cacheExtent: 2400,
+                physics: (_rollZoomed || _rollPinching)
+                    ? const NeverScrollableScrollPhysics()
+                    : const ClampingScrollPhysics(),
+                padding: const EdgeInsets.only(bottom: 90),
+                itemCount: widget.images.length,
+                itemBuilder: (_, i) => Padding(
+                  key: _rollKeys[i],
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onTapUp: _tapAt,
+                    child: _RollZoom(
+                      onZoomChanged: (z) {
+                        if (mounted && z != _rollZoomed) {
+                          setState(() => _rollZoomed = z);
+                        }
+                        if (z) {
+                          _barTimer?.cancel();
+                        } else {
+                          _armBarTimer();
+                        }
+                      },
+                      child: Image.memory(widget.images[i],
+                          width: double.infinity,
+                          fit: BoxFit.fitWidth),
+                    ),
+                  ),
+                ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else
             PageView.builder(
               controller: _pages,
+              allowImplicitScrolling: true,
               physics: _zoomed
                   ? const NeverScrollableScrollPhysics()
                   : const PageScrollPhysics(),
@@ -1879,9 +2251,12 @@ class _SlopViewerState extends State<_SlopViewer>
                   _page = i;
                   _zoomed = false;
                 });
+                _armBarTimer();
+                _preloadNeighbours();
               },
               itemBuilder: (_, i) => GestureDetector(
                 behavior: HitTestBehavior.translucent,
+                onTapUp: _tapAt,
                 onDoubleTapDown: (d) => _doubleTapAt = d.localPosition,
                 onDoubleTap: _doubleTapZoom,
                 child: InteractiveViewer(
@@ -1890,6 +2265,7 @@ class _SlopViewerState extends State<_SlopViewer>
                   maxScale: 5,
                   panEnabled: true,
                   scaleEnabled: true,
+                  onInteractionStart: (_) => _barTimer?.cancel(),
                   onInteractionUpdate: (_) {
                     final z = _zoom.value.getMaxScaleOnAxis() > 1.05;
                     if (z != _zoomed && mounted) {
@@ -1897,6 +2273,7 @@ class _SlopViewerState extends State<_SlopViewer>
                     }
                   },
                   onInteractionEnd: (_) {
+                    _armBarTimer();
                     if (_zoom.value.getMaxScaleOnAxis() <= 1.05) {
                       _animateZoom(Matrix4.identity());
                       if (_zoomed && mounted) {
@@ -1911,11 +2288,16 @@ class _SlopViewerState extends State<_SlopViewer>
               ),
             ),
             if (widget.prompt.isNotEmpty || seed != null)
-              Positioned(
+              AnimatedPositioned(
+                duration: const Duration(milliseconds: 350),
+                curve: Curves.easeInOut,
                 left: 18,
                 right: 18,
-                bottom: 86,
-                child: Text(
+                bottom: _barState == 0 ? 86 : -60,
+                child: AnimatedOpacity(
+                  opacity: _barState == 0 ? 1 : 0,
+                  duration: const Duration(milliseconds: 250),
+                  child: Text(
                   [
                     if (widget.prompt.isNotEmpty) widget.prompt,
                     if (seed != null) 'Seed $seed',
@@ -1927,15 +2309,20 @@ class _SlopViewerState extends State<_SlopViewer>
                     fontSize: 12,
                     shadows: [Shadow(color: Colors.black, blurRadius: 8)],
                   ),
+                  ),
                 ),
               ),
             // Bottom pill like the photo gallery (no Lens):
             // n/total, download/save, copy prompt, copy seed, X.
-            Positioned(
+            AnimatedPositioned(
+              duration: const Duration(milliseconds: 350),
+              curve: Curves.easeInOut,
               left: 0,
               right: 0,
-              bottom: 18,
-              child: Center(
+              bottom: _barState == 0 ? 18 : -110,
+              child: IgnorePointer(
+                ignoring: _barState != 0,
+                child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 430),
                   child: Padding(
@@ -1998,6 +2385,7 @@ class _SlopViewerState extends State<_SlopViewer>
                                   icon: const Icon(Icons.content_copy,
                                       color: Colors.white, size: 19),
                                   onPressed: () async {
+                                    _armBarTimer();
                                     await Clipboard.setData(ClipboardData(
                                         text: widget.prompt));
                                     if (mounted) _toast('Prompt copied');
@@ -2013,11 +2401,32 @@ class _SlopViewerState extends State<_SlopViewer>
                                   icon: const Icon(Icons.tag,
                                       color: Colors.white, size: 19),
                                   onPressed: () async {
+                                    _armBarTimer();
                                     await Clipboard.setData(
                                         ClipboardData(text: '$seed'));
                                     if (mounted) _toast('Seed copied');
                                   },
                                 ),
+                              IconButton(
+                                tooltip: _rolling
+                                    ? 'Page mode'
+                                    : 'Rolling mode',
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.all(6),
+                                constraints: const BoxConstraints(
+                                    minWidth: 36, minHeight: 36),
+                                icon: Icon(
+                                    _rolling
+                                        ? Icons.swap_horiz_rounded
+                                        : Icons.swap_vert_rounded,
+                                    color: _rolling
+                                        ? const Color(0xFFB79CFF)
+                                        : Colors.white,
+                                    size: 20),
+                                onPressed: widget.images.isEmpty
+                                    ? null
+                                    : _toggleRolling,
+                              ),
                               IconButton(
                                 tooltip: 'Close',
                                 visualDensity: VisualDensity.compact,
@@ -2035,6 +2444,7 @@ class _SlopViewerState extends State<_SlopViewer>
                       ),
                     ),
                   ),
+                ),
                 ),
               ),
             ),
@@ -2158,4 +2568,96 @@ class _DotWavePainter extends CustomPainter {
   @override
   bool shouldRepaint(_DotWavePainter old) =>
       old.t != t || old.index != index || old.active != active;
+}
+
+
+/// Per-pic zoom inside the rolling strip, same as the photo
+/// gallery: double-tap zooms 2.5x into the tapped point (then
+/// pinch/pan, roll locks), double-tap/pinch back to 1x
+/// unlocks. Scale OFF while unzoomed so the roll is never
+/// stolen by the zoom recogniser.
+class _RollZoom extends StatefulWidget {
+  const _RollZoom({required this.child, required this.onZoomChanged});
+  final Widget child;
+  final void Function(bool) onZoomChanged;
+  @override
+  State<_RollZoom> createState() => _RollZoomState();
+}
+
+class _RollZoomState extends State<_RollZoom>
+    with SingleTickerProviderStateMixin {
+  final TransformationController _zoom = TransformationController();
+  late final AnimationController _anim = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 220));
+  Animation<Matrix4>? _tween;
+  bool _zoomed = false;
+  Offset _doubleTapAt = Offset.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _anim.addListener(() {
+      final t = _tween;
+      if (t != null) _zoom.value = t.value;
+    });
+  }
+
+  @override
+  void dispose() {
+    _anim.dispose();
+    _zoom.dispose();
+    super.dispose();
+  }
+
+  void _setZoomed(bool z) {
+    if (z == _zoomed) return;
+    setState(() => _zoomed = z);
+    widget.onZoomChanged(z);
+  }
+
+  void _animateTo(Matrix4 target) {
+    _tween = Matrix4Tween(begin: _zoom.value, end: target)
+        .animate(CurvedAnimation(parent: _anim, curve: Curves.easeOut));
+    _anim.forward(from: 0);
+  }
+
+  void _doubleTap() {
+    if (_zoom.value.getMaxScaleOnAxis() > 1.05) {
+      _animateTo(Matrix4.identity());
+      _setZoomed(false);
+    } else {
+      final at = _doubleTapAt;
+      _animateTo(Matrix4.identity()
+        ..translateByDouble(at.dx, at.dy, 0, 1)
+        ..scaleByDouble(2.5, 2.5, 1, 1)
+        ..translateByDouble(-at.dx, -at.dy, 0, 1));
+      _setZoomed(true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onDoubleTapDown: (d) => _doubleTapAt = d.localPosition,
+        onDoubleTap: _doubleTap,
+        child: InteractiveViewer(
+          transformationController: _zoom,
+          minScale: 1,
+          maxScale: 5,
+          panEnabled: _zoomed,
+          scaleEnabled: _zoomed,
+          onInteractionUpdate: (_) {
+            if (_zoomed && _zoom.value.getMaxScaleOnAxis() <= 1.05) {
+              _setZoomed(false);
+            }
+          },
+          onInteractionEnd: (_) {
+            if (_zoom.value.getMaxScaleOnAxis() <= 1.05) {
+              _animateTo(Matrix4.identity());
+              _setZoomed(false);
+            }
+          },
+          child: widget.child,
+        ),
+      );
 }

@@ -2194,6 +2194,7 @@ class _ChainImage extends StatefulWidget {
       required this.placeholder,
       this.cacheWidth = 360,
       this.fit = BoxFit.cover,
+      this.naturalHeight = false,
       this.alignment = Alignment.center,
       this.hedge = const Duration(milliseconds: 3000)});
   // (url, headers) as (direct, proxy) pairs in try order;
@@ -2203,6 +2204,9 @@ class _ChainImage extends StatefulWidget {
   final Widget Function(BuildContext, bool loading) placeholder;
   final int cacheWidth;
   final BoxFit fit;
+  // Rolling strip: height follows the pic's own aspect
+  // (unbounded list height), not double.infinity.
+  final bool naturalHeight;
   final Alignment alignment;
   // Proxy hedge delay (Part1/94-98): at the provider default
   // 1.4s nearly every hub card launched its Worker-proxy copy
@@ -2350,7 +2354,7 @@ class _ChainImageState extends State<_ChainImage> {
             ? FilterQuality.high
             : FilterQuality.medium,
         width: double.infinity,
-        height: double.infinity,
+        height: widget.naturalHeight ? null : double.infinity,
         gaplessPlayback: true,
         cacheWidth: widget.cacheWidth,
         errorBuilder: (BuildContext c, Object e, StackTrace? st) {
@@ -2394,7 +2398,7 @@ class _ChainImageState extends State<_ChainImage> {
             ? FilterQuality.high
             : FilterQuality.medium,
       width: double.infinity,
-      height: double.infinity,
+      height: widget.naturalHeight ? null : double.infinity,
       // A provider swap keeps the previous frame instead of
       // flashing empty while the replacement decodes.
       gaplessPlayback: true,
@@ -2410,6 +2414,9 @@ class _ChainImageState extends State<_ChainImage> {
         if (frame == null) return widget.placeholder(c, true);
         _hasFrame = true;
         if (wasSynchronouslyLoaded) return child;
+        // Rolling: no placeholder behind the frame, its fixed
+        // height would stretch the strip item past the pic.
+        if (widget.naturalHeight) return child;
         // Short fade over the static placeholder: the card is
         // never black between placeholder and poster.
         return Stack(
@@ -6725,21 +6732,48 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
 }
 
 // ---------------------------------------------------------- Jerk Frames
-// Old PHX screen (v5 94-116s): search pill + filter icon, source
-// chips All / Western / JAV / Babepedia / Freeones / Mitaku /
-// EroPuru, tab chips per source (New/Popular, Latest/Models/Studios,
-// Latest/Hot/A-Z...), 2-col gallery cards (title overlaid bottom),
-// tap = gallery photos -> photo viewer. Data: the same public
-// gallery sites the old app parsed (pornpics/javpics/babepedia/
-// freeones/kiutaku/eropuru) via adultGet + generic anchor/img parse;
-// a source that returns nothing shows Retry + Open site, never fake
-// cards.
+// Old PHX screen, minimal top (Ruposh 2026-12-27): floating
+// search pill + only four group chips All / Global / JAV /
+// Cosplay, 2-col gallery cards (title overlaid bottom), tap =
+// gallery photos -> photo viewer. Global = pornpics/babepedia/
+// freeones, JAV = javpics/eropuru, Cosplay = mitaku +
+// cosplaytele/foamgirl/kireicosplay/cosblay/xxcosplay, All =
+// every source interleaved. A source that returns nothing
+// shows Verify, never fake cards.
 /// Old build-115 gallery pics, exact per-source parse (phxPpPics /
 /// phxJpPics / phxBbPics / phxFoPics / phxMkPics / phxErPics in
 /// Onair2.0-build-115 index.html, identical in NoirGlassTV APK):
 /// ONLY the album's own pictures. The generic every-href/src scan
 /// pulled related-gallery thumbs and thumb+full doubles (16-pic
 /// album showed 51). Null = unknown host (generic fallback).
+/// Inner HTML of the first <tag> (optionally whose opening tag
+/// carries [classNeedle]) with balanced nesting — a plain
+/// non-greedy regex stops at the first inner </article>/</div>,
+/// truncating the set or leaking a related article's covers.
+String? _balancedScope(String html, String tag, [String? classNeedle]) {
+  final RegExp openRe = RegExp('<$tag\\b[^>]*>', caseSensitive: false);
+  for (final RegExpMatch open in openRe.allMatches(html)) {
+    if (classNeedle != null &&
+        !(open.group(0) ?? '').toLowerCase().contains(classNeedle)) {
+      continue;
+    }
+    final RegExp scan =
+        RegExp('<$tag\\b|</$tag\\s*>', caseSensitive: false);
+    int depth = 1;
+    for (final RegExpMatch m in scan.allMatches(html, open.end)) {
+      final String t = m.group(0) ?? '';
+      if (t.startsWith('</')) {
+        depth--;
+        if (depth == 0) return html.substring(open.end, m.start);
+      } else {
+        depth++;
+      }
+    }
+    return html.substring(open.end);
+  }
+  return null;
+}
+
 List<String>? _oldGalleryPics(String html, String url) {
   final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
   final String origin = Uri.tryParse(url)?.origin ?? '';
@@ -6801,10 +6835,8 @@ List<String>? _oldGalleryPics(String html, String url) {
     // the post article so related-post covers never leak in, drop
     // the cover, and keep one URL per photo stem (WP serves the
     // same photo at several -<w>x<h> sizes plus the full size).
-    String scope = RegExp(r'<article\b[^>]*>([\s\S]*?)</article>',
-                caseSensitive: false)
-            .firstMatch(html)
-            ?.group(1) ??
+    String scope = _balancedScope(html, 'article') ??
+        _balancedScope(html, 'div', 'entry-content') ??
         html;
     final Map<String, String> byStem = <String, String>{};
     final List<String> order = <String>[];
@@ -6856,6 +6888,105 @@ List<String>? _oldGalleryPics(String html, String url) {
               caseSensitive: false)
           .firstMatch(m.group(1) ?? '');
       if (a != null) add(a.group(1) ?? '');
+    }
+  } else if (host.contains('cosplaytele') ||
+      host.contains('foamgirl') ||
+      host.contains('kireicosplay') ||
+      host.contains('cosblay') ||
+      host.contains('xxcosplay')) {
+    // WordPress cosplay post: ONLY the post's own pictures.
+    // Scope to the article/entry content so related-post
+    // covers never leak in; no scope = honest empty (the
+    // caller surfaces Verify), never the whole page.
+    // Kirei note: its set page shows only a cropped collage
+    // preview — the full set is a password-zip FREE DOWNLOAD
+    // (28-92 MB), so the gallery seats the collage exactly
+    // as the site shows it; Verify opens the site for the
+    // download. No fake individual photos.
+    String? scope = _balancedScope(html, 'article') ??
+        _balancedScope(html, 'div', 'entry-content') ??
+        _balancedScope(html, 'div', 'post-content') ??
+        _balancedScope(html, 'div', 'single-content') ??
+        _balancedScope(html, 'main');
+    if (host.contains('kireicosplay')) {
+      // Collage lives in the post body before SET INFORMATION;
+      // never scan <head>/header (favicon/banner seated as
+      // photos, and a meta mention cut the collage away).
+      final String body = _balancedScope(html, 'body') ?? html;
+      final int cut = body.toLowerCase().indexOf('set information');
+      String zone = cut > 0 ? body.substring(0, cut) : body;
+      zone = zone
+          .replaceAll(
+              RegExp(r'<header\b[\s\S]*?</header>',
+                  caseSensitive: false),
+              '')
+          .replaceAll(
+              RegExp(r'<footer\b[\s\S]*?</footer>',
+                  caseSensitive: false),
+              '')
+          .replaceAll(
+              RegExp(r'<nav\b[\s\S]*?</nav>', caseSensitive: false),
+              '');
+      scope = _balancedScope(zone, 'article') ??
+          _balancedScope(zone, 'div', 'entry-content') ??
+          zone;
+    }
+    if (scope == null) return out;
+    final Map<String, String> byStem = <String, String>{};
+    final List<String> order = <String>[];
+    for (final RegExpMatch m in RegExp(
+            r'''(?:^|\s)(?:href|data-src|data-lazy-src|data-original|src)=["']([^"']+\.(?:jpe?g|png|webp|avif|gif)(?:\?[^"']*)?)["']''',
+            caseSensitive: false)
+        .allMatches(scope)) {
+      final String f = abs(m.group(1) ?? '');
+      final String low = f.toLowerCase();
+      // Positive shape: the post's own uploads only (theme
+      // assets/banners live elsewhere); name filters match the
+      // file name, so an "Avatar cosplay" set survives.
+      if (!f.startsWith('http') ||
+          !low.contains('/wp-content/uploads/') ||
+          low.contains('1px') ||
+          RegExp(r'/(?:logo|favicon|avatar|icon|banner|header)[-_.]')
+              .hasMatch(low)) {
+        continue;
+      }
+      // One photo per stem across size AND format twins
+      // (jpg+webp of one shot seated twice before).
+      final String stem = low
+          .split('?')
+          .first
+          .replaceAll(
+              RegExp(r'-\d+x\d+(?=\.(?:jpe?g|png|webp|avif|gif)$)'), '')
+          .replaceAll(
+              RegExp(r'-scaled(?=\.(?:jpe?g|png|webp|avif|gif)$)'), '')
+          .replaceAll(RegExp(r'\.(?:jpe?g|png|webp|avif|gif)$'), '');
+      int score(String u) {
+        final RegExpMatch? d =
+            RegExp(r'-(\d+)x(\d+)\.').firstMatch(u.toLowerCase());
+        if (d != null) {
+          return (int.tryParse(d.group(1) ?? '') ?? 0) *
+              (int.tryParse(d.group(2) ?? '') ?? 0);
+        }
+        final RegExpMatch? w =
+            RegExp(r'[?&]w=(\d+)').firstMatch(u.toLowerCase());
+        if (w != null) {
+          final int v = int.tryParse(w.group(1) ?? '') ?? 0;
+          return v * v;
+        }
+        return 1 << 30; // no size marker = full size
+      }
+
+      final String? prev = byStem[stem];
+      if (prev == null) {
+        byStem[stem] = f;
+        order.add(stem);
+      } else if (score(f) > score(prev)) {
+        byStem[stem] = f;
+      }
+      if (order.length >= 300) break;
+    }
+    for (final String stem in order) {
+      add(byStem[stem] ?? '');
     }
   } else {
     return null;
@@ -6914,11 +7045,17 @@ Future<List<String>> _oldGalleryAll(String html, String url) async {
 
 /// Mitaku.net gallery retry through the hidden browser page:
 /// mitaku.net Cloudflare-walls plain fetches on some lines, the
-/// rendered page still carries the post's own uploads. Mitaku
-/// hosts only; [] on any failure (caller keeps its honest empty).
+/// rendered page still carries the post's own uploads. The
+/// WordPress cosplay hosts get the same retry (same wall,
+/// same rendered-page cure); [] on any failure (caller keeps
+/// its honest empty).
 Future<List<String>> _mitakuHiddenPics(String url) async {
   final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
-  if (host != 'mitaku.net' && !host.endsWith('.mitaku.net')) {
+  const List<String> hosts = <String>[
+    'mitaku.net', 'cosplaytele.com', 'foamgirl.net',
+    'kireicosplay.com', 'cosblay.com', 'xxcosplay.com',
+  ];
+  if (!hosts.any((String h) => host == h || host.endsWith('.$h'))) {
     return <String>[];
   }
   try {
@@ -6960,6 +7097,12 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
   int _page = 0;
   bool _canMore = false;
   final ScrollController _gridScroll = ScrollController();
+  // Floating search stays reachable while the title/chips header
+  // scrolls away under it (Ruposh 2026-12-27). The controller
+  // also keeps the field in sync when a directory card sets _q.
+  final TextEditingController _searchCtl = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
+  final GlobalKey _headerKey = GlobalKey();
   // Last good page-0 results per source|tab|query: a transient
   // failure shows these instantly instead of 'Nothing found'.
   static final Map<String, List<_GalleryCard>> _lastGood =
@@ -6967,19 +7110,93 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
   // Per-source verify state: ok | empty | failed. A failed/blocked
   // source surfaces Open site (Verify), never silently vanishes.
   final Map<String, String> _srcState = <String, String>{};
+  // Paging truth per source: a source that returns only
+  // duplicates/empty on a later page is exhausted (Babepedia/
+  // Freeones repeat page 0 forever), and a failed page is
+  // retried at the same number, never skipped.
+  final Set<String> _exhausted = <String>{};
+  final Map<String, int> _nextPage = <String, int>{};
+  // Hidden-page gate: native runs at most 3 hidden jobs and
+  // the Dart timeout starts at call time, so firing 6 at once
+  // (5 cosplay + Mitaku) made queued jobs time out in Dart
+  // and seat false Verify chips. Two at a time here.
+  static int _hiddenRunning = 0;
+  static final List<Completer<void>> _hiddenWaiters =
+      <Completer<void>>[];
 
-  // Old phxTabs, exact: Babepedia/Freeones have one tab only.
+  Future<String?> _hiddenQueued(String url, int gen) async {
+    while (_hiddenRunning >= 2) {
+      final Completer<void> c = Completer<void>();
+      _hiddenWaiters.add(c);
+      await c.future;
+    }
+    if (gen != _gen) return null;
+    _hiddenRunning++;
+    try {
+      return await nativeHiddenPage(url,
+          waitFor: 'wp-content/uploads', timeoutSec: 16);
+    } finally {
+      _hiddenRunning--;
+      if (_hiddenWaiters.isNotEmpty) {
+        _hiddenWaiters.removeAt(0).complete();
+      }
+    }
+  }
+
+  bool _isChallenge(String html) {
+    final String h = html.toLowerCase();
+    return h.contains('checking your browser') ||
+        h.contains('checking browser') ||
+        h.contains('just a moment') ||
+        h.contains('cf-challenge') ||
+        h.contains('challenge-platform') ||
+        h.contains('attention required') ||
+        h.contains('verify you are human');
+  }
+
+  bool _isNoResult(String html) {
+    final String h = html.toLowerCase();
+    return h.contains('nothing found') ||
+        h.contains('no results') ||
+        h.contains('no result found') ||
+        (h.contains('not found') && h.contains('search')) ||
+        h.contains('no posts found') ||
+        h.contains('0 results');
+  }
+
+  // Ruposh 2026-12-27: minimal top — only four groups.
+  // All = everything, Global = Western/Babepedia/Freeones,
+  // JAV = JavPics/EroPuru, Cosplay = Mitaku + the cosplay
+  // sites. No source chips, no Latest/Models/Studios row.
+  static const Map<String, List<String>> _groups =
+      <String, List<String>>{
+    'All': <String>[
+      'Western', 'JAV', 'Babepedia', 'Freeones', 'Mitaku',
+      'EroPuru', 'CosplayTele', 'FoamGirl', 'Kirei', 'CosBlay',
+      'XXCosplay',
+    ],
+    'Global': <String>['Western', 'Babepedia', 'Freeones'],
+    'JAV': <String>['JAV', 'EroPuru'],
+    'Cosplay': <String>[
+      'Mitaku', 'CosplayTele', 'FoamGirl', 'Kirei', 'CosBlay',
+      'XXCosplay',
+    ],
+  };
+
+  // First tab per internal source (the feed each group reads;
+  // directory tabs are gone with the minimal top).
   static const Map<String, List<String>> _tabs = <String, List<String>>{
-    'All': <String>['New', 'Popular'],
-    'Western': <String>['Popular', 'Stars', 'Tags', 'Channels', 'Creators'],
-    'JAV': <String>['Latest', 'Models', 'Studios'],
+    'Western': <String>['Popular'],
+    'JAV': <String>['Latest'],
     'Babepedia': <String>['New'],
     'Freeones': <String>['Latest'],
-    'Mitaku': <String>['Latest', 'Hot', 'A-Z'],
-    'EroPuru': <String>[
-      'Latest', 'Actresses', 'Series', 'Tags', 'Makers', 'Directors',
-      'Genres', 'Days'
-    ],
+    'Mitaku': <String>['Latest'],
+    'EroPuru': <String>['Latest'],
+    'CosplayTele': <String>['Latest'],
+    'FoamGirl': <String>['Latest'],
+    'Kirei': <String>['Latest'],
+    'CosBlay': <String>['Latest'],
+    'XXCosplay': <String>['Latest'],
   };
 
   static const Map<String, String> _bases = <String, String>{
@@ -6989,20 +7206,20 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     'Freeones': 'https://www.freeones.com',
     'Mitaku': 'https://kiutaku.com',
     'EroPuru': 'https://www.eropuru.com',
+    'CosplayTele': 'https://cosplaytele.com',
+    'FoamGirl': 'https://foamgirl.net',
+    'Kirei': 'https://kireicosplay.com',
+    'CosBlay': 'https://cosblay.com',
+    'XXCosplay': 'https://xxcosplay.com',
   };
 
-  static const List<String> _javStudios = <String>[
-    'Heyzo', '1Pondo', 'Caribbeancom', 'CosPuri', 'Amateur',
-    'GirlsDelta', 'SpermMania', 'FellatioJapan', 'UraLesbian',
-    'TokyoFaceFuck', 'HandjobJapan', 'LegsJapan', 'Afterschool',
-    'Lollipopgirls', 'Cumbuffet',
-  ];
+  static const Set<String> _cosplayWp = <String>{
+    'CosplayTele', 'FoamGirl', 'Kirei', 'CosBlay', 'XXCosplay',
+  };
 
-  bool get _directoryTab =>
-      (_src == 'Western' && _tab != 'Popular') ||
-      (_src == 'JAV' && _tab == 'Studios') ||
-      (_src == 'Mitaku' && _tab == 'A-Z') ||
-      (_src == 'EroPuru' && _tab != 'Latest' && _tab != 'Days');
+  // Directory tabs (Stars/Models/Studios/A-Z/...) left with
+  // the minimal four-group top; every feed is galleries.
+  bool get _directoryTab => false;
 
   @override
   void initState() {
@@ -7015,6 +7232,8 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
   void dispose() {
     _gridScroll.removeListener(_onGridScroll);
     _gridScroll.dispose();
+    _searchCtl.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
@@ -7057,46 +7276,63 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
         'Freeones' => '$base/?s=${Uri.encodeQueryComponent(q)}',
         'Mitaku' =>
           '$base/?search=${Uri.encodeQueryComponent(q)}${page > 0 ? '&start=${page * 20}' : ''}',
+        // WordPress cosplay sites: ?s= search, /page/N/ paging.
+        // FoamGirl search stays inside its /cosplay shelf (root
+        // ?s= searched the whole mixed site).
+        'FoamGirl' => page == 0
+            ? '$base/cosplay/?s=${Uri.encodeQueryComponent(q)}'
+            : '$base/cosplay/page/${page + 1}/'
+                '?s=${Uri.encodeQueryComponent(q)}',
+        'CosplayTele' || 'Kirei' || 'CosBlay' || 'XXCosplay' =>
+          page == 0
+              ? '$base/?s=${Uri.encodeQueryComponent(q)}'
+              : '$base/page/${page + 1}/'
+                  '?s=${Uri.encodeQueryComponent(q)}',
         _ =>
           '$base/search/?q=${Uri.encodeQueryComponent(q)}&p=${page + 1}',
       };
     }
-    // All + Popular must mean popular on every source that has
-    // one, not each source's first tab under a Popular label.
-    final String tab = src == _src
-        ? _tab
-        : (_src == 'All' && _tab == 'Popular' && src == 'Mitaku'
-            ? 'Hot'
-            : _tabs[src]!.first);
     return switch (src) {
-      'Western' => switch (tab) {
-          'Stars' => '$base/pornstars/list/',
-          'Tags' => '$base/tags/',
-          'Channels' => '$base/channels/${page > 0 ? '${page + 1}/' : ''}',
-          'Creators' => '$base/creators/${page > 0 ? '${page + 1}/' : ''}',
-          _ => '$base/popular/?limit=20&offset=${page * 20}',
-        },
-      'JAV' => _src == 'All' && _tab == 'Popular'
-          ? '$base/porn/${page + 2}'
-          : '$base/porn${page > 0 ? '/${page + 1}' : ''}',
+      'Western' => '$base/popular/?limit=20&offset=${page * 20}',
+      'JAV' => '$base/porn${page > 0 ? '/${page + 1}' : ''}',
       'Babepedia' => '$base/',
       'Freeones' => '$base/photos/',
-      'Mitaku' => switch (tab) {
-          'Hot' => '$base/hot${page > 0 ? '?start=${page * 20}' : ''}',
-          'A-Z' => 'https://mitaku.net/a-z-cosplayers/',
-          _ => '$base/${page > 0 ? '?start=${page * 20}' : ''}',
-        },
-      _ => switch (tab) {
-          'Actresses' =>
-            '$base/zyoyu/mst/${<String>['a', 'k', 's', 't', 'n', 'h', 'm', 'y', 'r', 'w'][page.clamp(0, 9)]}',
-          'Series' => '$base/sirizu/index.html',
-          'Tags' => '$base/tag/index.html',
-          'Makers' => '$base/maker/index.html',
-          'Directors' => '$base/kantoku/index.html',
-          'Genres' => '$base/janru/index.html',
-          'Days' => '$base/ymd/index.html',
-          _ => '$base/okini/index.html${page > 0 ? '?p=${page + 1}' : ''}',
-        },
+      'Mitaku' => '$base/${page > 0 ? '?start=${page * 20}' : ''}',
+      // FoamGirl's cosplay index is /cosplay (its home mixes
+      // other shelves); the rest are WP post grids at home.
+      'FoamGirl' => page == 0
+          ? '$base/cosplay/'
+          : '$base/cosplay/page/${page + 1}/',
+      'CosplayTele' || 'Kirei' || 'CosBlay' || 'XXCosplay' =>
+        page == 0 ? '$base/' : '$base/page/${page + 1}/',
+      _ => '$base/okini/index.html${page > 0 ? '?p=${page + 1}' : ''}',
+    };
+  }
+
+  /// Alternate shape tried once when the primary cosplay URL
+  /// answers empty/404 (permalinks differ per site and were
+  /// not live-verified): FoamGirl category paging, Kirei
+  /// photoset archive/search, WP ?paged= for the rest.
+  String? _altUrlFor(String src, int page) {
+    if (!_cosplayWp.contains(src)) return null;
+    final String base = _bases[src] ?? '';
+    final String q = _q.trim();
+    if (q.isNotEmpty) {
+      return switch (src) {
+        'FoamGirl' =>
+          '$base/?s=${Uri.encodeQueryComponent(q)}${page > 0 ? '&paged=${page + 1}' : ''}',
+        'Kirei' => page == 0
+            ? '$base/?s=${Uri.encodeQueryComponent(q)}&post_type=photoset'
+            : '$base/page/${page + 1}/?s=${Uri.encodeQueryComponent(q)}&post_type=photoset',
+        _ =>
+          '$base/?s=${Uri.encodeQueryComponent(q)}&paged=${page + 1}',
+      };
+    }
+    if (page == 0) return null;
+    return switch (src) {
+      'FoamGirl' => '$base/category/cosplay/page/${page + 1}/',
+      'Kirei' => '$base/photoset/page/${page + 1}/',
+      _ => '$base/?paged=${page + 1}',
     };
   }
 
@@ -7124,6 +7360,171 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
               ?.group(1) ??
           '';
 
+  /// WordPress cosplay grids (CosplayTele/FoamGirl/Kirei/
+  /// CosBlay/XXCosplay): one card per post anchor carrying a
+  /// cover image, document order = newest first. Category/
+  /// tag/page/author/index anchors never seat; Kirei seats
+  /// only its /photoset/<slug>/ sets. A title-only anchor may
+  /// precede the cover anchor, so seen is marked on seat only.
+  List<_GalleryCard> _parseWpCosplay(
+      String html, String src, String base) {
+    // A no-results search page still carries recent-posts
+    // widgets; those are not search results.
+    if (_q.trim().isNotEmpty && _isNoResult(html)) {
+      return <_GalleryCard>[];
+    }
+    // Positive region: the post grid lives in <main>/content;
+    // sidebar popular, footer recent and nav archives sit
+    // outside it and must never seat as cards.
+    String region = _balancedScope(html, 'main') ??
+        _balancedScope(html, 'div', 'site-main') ??
+        _balancedScope(html, 'div', 'content-area') ??
+        _balancedScope(html, 'div', 'primary') ??
+        html;
+    region = region
+        .replaceAll(
+            RegExp(r'<aside\b[\s\S]*?</aside>', caseSensitive: false),
+            '')
+        .replaceAll(
+            RegExp(r'<footer\b[\s\S]*?</footer>', caseSensitive: false),
+            '')
+        .replaceAll(
+            RegExp(r'<nav\b[\s\S]*?</nav>', caseSensitive: false), '')
+        .replaceAll(
+            RegExp(r'<header\b[\s\S]*?</header>', caseSensitive: false),
+            '');
+    final String baseHost =
+        Uri.parse(base).host.toLowerCase().replaceFirst('www.', '');
+    bool postUrl(String raw) {
+      final Uri? uri = Uri.tryParse(_clean(raw));
+      if (uri == null) return false;
+      if (uri.host.toLowerCase().replaceFirst('www.', '') != baseHost) {
+        return false;
+      }
+      final List<String> seg =
+          uri.pathSegments.where((String e) => e.isNotEmpty).toList();
+      if (seg.isEmpty) return false;
+      // Lightbox/full-image anchors are photos, not galleries.
+      if (RegExp(r'\.(?:jpe?g|png|webp|avif|gif)$',
+              caseSensitive: false)
+          .hasMatch(seg.last)) {
+        return false;
+      }
+      if (src == 'Kirei') {
+        return seg.length == 2 && seg.first == 'photoset';
+      }
+      final String first = seg.first.toLowerCase();
+      // FoamGirl permalinks are /cosplay/<slug>/ — the shelf
+      // segment alone is the index, slug after it is a post.
+      if (first == 'cosplay') {
+        return seg.length == 2 &&
+            seg[1].toLowerCase() != 'page';
+      }
+      const Set<String> index = <String>{
+        'category', 'tag', 'page', 'author', 'feed',
+        'wp-admin', 'wp-login.php', 'search', 'about', 'contact',
+        'privacy', 'terms', 'dmca', 'login', 'register',
+        // Archive shelves: /model/<name>/ etc list posts, they
+        // are not a gallery themselves.
+        'model', 'models', 'character', 'characters', 'cosplayer',
+        'cosplayers', 'fandom', 'series', 'franchise', 'studio',
+        'photoset',
+      };
+      if (index.contains(first)) return false;
+      return true;
+    }
+
+    final Map<String, String> titles = <String, String>{};
+    for (final RegExpMatch m in RegExp(
+            r'''<h[123]\b[^>]*>\s*<a\b[^>]*?(?:^|\s)href=["']([^"']+)["'][^>]*>([\s\S]*?)</a>''',
+            caseSensitive: false)
+        .allMatches(region)) {
+      final String u = _absUrl(m.group(1) ?? '', base);
+      final String t = _clean(m.group(2) ?? '');
+      if (postUrl(u) && t.isNotEmpty) titles[u] = t;
+    }
+    final List<_GalleryCard> out = <_GalleryCard>[];
+    final Set<String> seen = <String>{};
+    for (final RegExpMatch m in RegExp(
+            r'''<a\b([^>]*?)(?:^|\s)href=["']([^"']+)["']([^>]*)>([\s\S]{0,3000}?)</a>''',
+            caseSensitive: false)
+        .allMatches(region)) {
+      final String url = _absUrl(m.group(2) ?? '', base);
+      if (!postUrl(url) || seen.contains(url)) continue;
+      final String inner = m.group(4) ?? '';
+      // First VALID cover img (a placeholder/avatar first img
+      // used to drop the whole post); srcset picks its largest
+      // entry, not the smallest/blurriest.
+      String thumb = '';
+      String imgAlt = '';
+      for (final RegExpMatch img
+          in RegExp(r'<img\b([^>]*)>', caseSensitive: false)
+              .allMatches(inner)) {
+        final String imgTag = img.group(1) ?? '';
+        String t = _attrOf(imgTag, 'data-src');
+        if (t.isEmpty) t = _attrOf(imgTag, 'data-lazy-src');
+        if (t.isEmpty) t = _attrOf(imgTag, 'data-original');
+        if (t.isEmpty) t = _attrOf(imgTag, 'src');
+        final String srcset = _attrOf(imgTag, 'srcset');
+        if (srcset.isNotEmpty) {
+          String best = '';
+          int bestW = -1;
+          for (final String part in srcset.split(',')) {
+            final List<String> bits =
+                part.trim().split(RegExp(r'\s+'));
+            if (bits.isEmpty || bits.first.isEmpty) continue;
+            int w = 0;
+            if (bits.length > 1) {
+              w = int.tryParse(
+                      bits[1].replaceAll(RegExp(r'[^0-9]'), '')) ??
+                  0;
+            }
+            if (w >= bestW) {
+              bestW = w;
+              best = bits.first;
+            }
+          }
+          if (best.isNotEmpty) t = best;
+        }
+        t = _absUrl(t, base);
+        final String low = t.toLowerCase();
+        if (!t.startsWith('http') ||
+            t.startsWith('data:') ||
+            !low.contains('/wp-content/uploads/') ||
+            low.contains('1px') ||
+            RegExp(r'/(?:logo|favicon|avatar|icon|banner|header)[-_.]')
+                .hasMatch(low)) {
+          continue;
+        }
+        thumb = t;
+        imgAlt = _attrOf(imgTag, 'alt');
+        break;
+      }
+      if (thumb.isEmpty) continue;
+      String title = titles[url] ?? '';
+      if (title.isEmpty) title = _clean(imgAlt);
+      if (title.isEmpty) {
+        title = _clean(_attrOf('${m.group(1)} ${m.group(3)}', 'title'));
+      }
+      if (RegExp(r'\(Video\)', caseSensitive: false).hasMatch(title)) {
+        continue;
+      }
+      if (title.isEmpty) {
+        title = Uri.parse(url)
+            .pathSegments
+            .where((String e) => e.isNotEmpty)
+            .last
+            .replaceAll(RegExp(r'[-_]+'), ' ')
+            .trim();
+      }
+      if (title.isEmpty) continue;
+      seen.add(url);
+      out.add(_GalleryCard(title, url, thumb, src));
+      if (out.length >= 120) break;
+    }
+    return out;
+  }
+
   /// Old per-site parsers (phxErList/phxJpList/phxFoList/
   /// phxMkList/phxBbList/phxPpList), restored: the generic
   /// anchor+img-extension parse missed these sites' real markup
@@ -7131,6 +7532,9 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
   /// not inside the title anchor, EroPuru names sit outside the
   /// anchor) — that was the intermittent 'Nothing found'.
   List<_GalleryCard> _parseSpecific(String html, String src, String base) {
+    if (_cosplayWp.contains(src)) {
+      return _parseWpCosplay(html, src, base);
+    }
     final List<_GalleryCard> out = <_GalleryCard>[];
     final Set<String> seen = <String>{};
     void add(String title, String url, String thumb) {
@@ -7292,6 +7696,10 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     if (!(src == _src && _directoryTab && _q.trim().isEmpty)) {
       final List<_GalleryCard> specific = _parseSpecific(html, src, base);
       if (specific.isNotEmpty) return specific;
+      // Cosplay WP: generic anchor parse would seat category/
+      // index anchors as galleries — honest empty instead
+      // (retry, then Verify chip; never a wrong card).
+      if (_cosplayWp.contains(src)) return specific;
     }
     // PornPics search paging answers JSON (old phxJson), not HTML.
     final String trimmed = html.trim();
@@ -7544,7 +7952,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
   /// first, daily-new included): plain fetch first, hidden
   /// browser page when Cloudflare walls it. [] = caller falls
   /// back to the kiutaku/Worker path exactly as before.
-  Future<List<_GalleryCard>> _mitakuDirect(int page) async {
+  Future<List<_GalleryCard>> _mitakuDirect(int page, int gen) async {
     final String q = _q.trim();
     final String url = q.isNotEmpty
         ? (page == 0
@@ -7560,9 +7968,13 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       if (r.ok) {
         final List<_GalleryCard> cards = _parseMitakuWp(r.body);
         if (cards.isNotEmpty) return cards;
+        // Legit empty (real page, no challenge): no hidden
+        // page burn; caller falls back to kiutaku/Worker.
+        if (!r.blocked && !_isChallenge(r.body)) {
+          return <_GalleryCard>[];
+        }
       }
-      final String? html = await nativeHiddenPage(url,
-          waitFor: 'wp-content/uploads', timeoutSec: 16);
+      final String? html = await _hiddenQueued(url, gen);
       if (html != null) return _parseMitakuWp(html);
     } catch (e) {
       if (kDebugMode) debugPrint('mitaku direct failed: $e');
@@ -7570,37 +7982,23 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     return <_GalleryCard>[];
   }
 
-  Future<List<_GalleryCard>> _loadSource(String src, int page) async {
-    if (src == 'JAV' && _src == 'JAV' && _tab == 'Studios' &&
-        _q.trim().isEmpty) {
-      _srcState[src] = 'ok';
-      return <_GalleryCard>[
-        for (final String name in _javStudios)
-          _GalleryCard(name, '${_bases[src]}/porn/$name', '', src,
-              directory: true),
-      ];
+  Future<List<_GalleryCard>> _loadSource(
+      String src, int page, int gen) async {
+    void setState2(String v) {
+      // Stale generation must not overwrite current state
+      // (failed chip leaking across groups/searches).
+      if (gen == _gen) _srcState[src] = v;
     }
+
     try {
-      // Mitaku: Worker + direct in parallel (old phxMkFeed raced
-      // the Worker route) — whichever answers with cards wins,
-      // no serial wait behind a hung kiutaku.
       final Future<List<_GalleryCard>>? mkWorker =
           src == 'Mitaku' ? _mitakuWorker(page) : null;
-      // Mitaku Latest/search: mitaku.net itself races the
-      // kiutaku mirror in parallel and wins whenever it answers
-      // — the mirror lags days behind, so its cards are only
-      // the fallback now. Hot/A-Z keep the old routes.
-      final Future<List<_GalleryCard>>? mkDirect = src == 'Mitaku' &&
-              (_q.trim().isNotEmpty ||
-                  (_src == 'Mitaku' && _tab == 'Latest') ||
-                  (_src == 'All' && _tab == 'New'))
-          ? _mitakuDirect(page)
-          : null;
+      final Future<List<_GalleryCard>>? mkDirect =
+          src == 'Mitaku' ? _mitakuDirect(page, gen) : null;
       AdultFetchResult r =
           await adultGet(_urlFor(src, page: page), timeoutSec: 18);
       List<_GalleryCard> cards =
           r.ok ? _parse(r.body, src, _bases[src]!) : <_GalleryCard>[];
-      // Name-order fallback (old Babepedia/JAV reversed-name retry).
       if (cards.isEmpty &&
           _q.trim().split(RegExp(r'\s+')).length > 1 &&
           (src == 'Babepedia' || src == 'JAV')) {
@@ -7615,104 +8013,242 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
         final List<_GalleryCard> direct = await mkDirect;
         if (direct.isNotEmpty) cards = direct;
       }
-      // One retry on transient empty/failure: a single slow or
-      // blocked answer must not become 'Nothing found'. A legit
-      // empty search answer is not retried (no extra wait).
+      final bool cosplay = _cosplayWp.contains(src);
+      bool challenge = r.blocked || _isChallenge(r.body);
+      // Legit empty: a real answered page (no-result text, or
+      // a full WP page) with zero cards. It must finish fast
+      // and honest — no retry+hidden ~53s blank, no fake
+      // failed chip. Broken/blocked answers are the opposite.
+      bool legitEmpty = cosplay &&
+          r.ok &&
+          !challenge &&
+          (_isNoResult(r.body) ||
+              r.body.toLowerCase().contains('wp-content') ||
+              r.body.toLowerCase().contains('</html>'));
+      // Alternate URL shape once (unverified permalinks): a
+      // 404 or empty primary may just be the wrong shape.
+      if (cards.isEmpty && cosplay && !challenge) {
+        final String? alt = _altUrlFor(src, page);
+        if (alt != null) {
+          final AdultFetchResult rAlt =
+              await adultGet(alt, timeoutSec: 18);
+          if (rAlt.ok) {
+            final List<_GalleryCard> altCards =
+                _parse(rAlt.body, src, _bases[src]!);
+            if (altCards.isNotEmpty) {
+              cards = altCards;
+              r = rAlt;
+              legitEmpty = false;
+            } else if (!rAlt.blocked &&
+                !_isChallenge(rAlt.body) &&
+                (rAlt.status != 404)) {
+              legitEmpty = true;
+            }
+          }
+        }
+      }
+      // One retry on transient failure only. Cosplay legit
+      // empty is never retried; other sources keep their old
+      // empty-retry (transient blank answers there).
       if (cards.isEmpty &&
+          !legitEmpty &&
           (!r.ok ||
-              r.blocked ||
-              const <String>['EroPuru', 'JAV', 'Freeones', 'Mitaku']
-                  .contains(src))) {
+              challenge ||
+              const <String>[
+                'EroPuru', 'JAV', 'Freeones', 'Mitaku',
+              ].contains(src))) {
         await Future<void>.delayed(const Duration(milliseconds: 700));
         final AdultFetchResult r2 =
             await adultGet(_urlFor(src, page: page), timeoutSec: 18);
         if (r2.ok) {
           cards = _parse(r2.body, src, _bases[src]!);
           if (cards.isNotEmpty) r = r2;
+          challenge = r2.blocked || _isChallenge(r2.body);
+          if (cosplay && !challenge && cards.isEmpty) {
+            legitEmpty = _isNoResult(r2.body) ||
+                r2.body.toLowerCase().contains('wp-content');
+          }
         }
         if (cards.isEmpty && src == 'Mitaku') {
           cards = await _mitakuWorker(page);
         }
       }
-      _srcState[src] =
-          cards.isNotEmpty ? 'ok' : (r.blocked || !r.ok ? 'failed' : 'empty');
+      // Hidden rendered page ONLY for a wall/failure, queued
+      // two-at-a-time so it cannot sabotage itself or Mitaku.
+      bool hiddenFailed = false;
+      if (cards.isEmpty && cosplay && !legitEmpty) {
+        final String? html =
+            await _hiddenQueued(_urlFor(src, page: page), gen);
+        if (html != null && !_isChallenge(html)) {
+          cards = _parse(html, src, _bases[src]!);
+          if (cards.isEmpty) legitEmpty = _isNoResult(html);
+        } else {
+          hiddenFailed = true;
+        }
+      }
+      // Cosplay home (page 0, no query) answering a real page
+      // with zero parseable posts is a broken source/parser,
+      // not a legit empty — surface Verify, don't hide it.
+      final bool brokenHome = cosplay &&
+          cards.isEmpty &&
+          page == 0 &&
+          _q.trim().isEmpty &&
+          r.ok &&
+          !challenge;
+      setState2(cards.isNotEmpty
+          ? 'ok'
+          : (legitEmpty && !brokenHome
+              ? 'empty'
+              : (challenge || !r.ok || hiddenFailed || brokenHome
+                  ? 'failed'
+                  : 'empty')));
       return cards;
     } catch (e) {
       if (kDebugMode) debugPrint('jerk frames $src failed: $e');
-      _srcState[src] = 'failed';
+      setState2('failed');
       return <_GalleryCard>[];
     }
+  }
+
+  /// New list starts at the grid top. If the user searched from
+  /// the floating bar while scrolled down, land just past the
+  /// title/chips header so it does not drop back over the
+  /// results; a load started at the very top (chip tap) stays
+  /// at the top with the header visible.
+  void _scrollToGridTop() {
+    if (!_gridScroll.hasClients) return;
+    final double cur = _gridScroll.offset;
+    if (cur <= 0) return;
+    final RenderObject? ro = _headerKey.currentContext?.findRenderObject();
+    // One chip row now: title (~36) + chips (42) at fontGrow.
+    // The old 124 fallback was the two-row header and jumped
+    // ~46px too far, hiding the first row under the pill.
+    final double headerH = ro is RenderBox && ro.hasSize
+        ? ro.size.height
+        : 78.0 * fontGrow(context);
+    final double target = cur < headerH ? 0 : headerH;
+    if ((cur - target).abs() > 0.5) _gridScroll.jumpTo(target);
+  }
+
+  String _urlKey(String u) {
+    Uri? uri = Uri.tryParse(u.trim());
+    if (uri == null) return u.trim().toLowerCase();
+    String path = uri.path.toLowerCase();
+    if (path.length > 1 && path.endsWith('/')) {
+      path = path.substring(0, path.length - 1);
+    }
+    return '${uri.host.toLowerCase().replaceFirst('www.', '')}$path';
   }
 
   Future<void> _load({bool more = false}) async {
     if (!AdultGate.open) return;
     final int gen = ++_gen;
-    final int page = more ? _page + 1 : 0;
     final String key = _cacheKey;
     if (!more) {
-      // Instant: last good results for this exact source/tab/query
-      // render now; the fresh fetch replaces them when it lands.
       final List<_GalleryCard>? cached = _lastGood[key];
+      // Fresh list: no failed chip / exhaustion from the
+      // previous group or search may leak into this one.
+      _srcState.clear();
+      _exhausted.clear();
+      _nextPage.clear();
       setState(() {
         _busy = true;
         _cards = cached ?? <_GalleryCard>[];
         _canMore = false;
       });
-      if (_gridScroll.hasClients) _gridScroll.jumpTo(0);
+      _scrollToGridTop();
     } else {
       setState(() => _busy = true);
     }
-    final List<String> srcs = _src == 'All'
-        ? <String>['Western', 'JAV', 'Babepedia', 'Freeones', 'Mitaku', 'EroPuru']
-        : <String>[_src];
-    // Parallel sources, progressive paint: All waited for the
-    // slowest of 6 sites before showing anything.
+    final List<String> group = _groups[_src] ?? <String>[_src];
+    // Babepedia/Freeones repeat page 0 on every page: paging
+    // them again only refetches duplicates.
+    if (more) {
+      _exhausted.addAll(
+          group.where((String s) => s == 'Babepedia' || s == 'Freeones'));
+    }
+    final List<String> srcs = more
+        ? group.where((String s) => !_exhausted.contains(s)).toList()
+        : group;
+    if (srcs.isEmpty) {
+      setState(() {
+        _busy = false;
+        _canMore = false;
+      });
+      return;
+    }
+    final Map<String, int> pageFor = <String, int>{
+      for (final String s in srcs) s: more ? (_nextPage[s] ?? 1) : 0,
+    };
+    final Set<String> preKeys = <String>{
+      if (more) ..._cards.map((_GalleryCard c) => _urlKey(c.url)),
+    };
     final List<List<_GalleryCard>> all =
         List<List<_GalleryCard>>.filled(srcs.length, <_GalleryCard>[]);
     int landed = 0;
-    bool anyMerged = false;
     void paint() {
       if (!mounted || gen != _gen) return;
       final List<_GalleryCard> merged = <_GalleryCard>[];
-      final Set<String> seen = <String>{
-        if (more) ..._cards.map((_GalleryCard c) => c.url),
-      };
-      // Interleave sources like the old multi-feed.
-      for (int i = 0; merged.length < 240; i++) {
+      final Set<String> seen = <String>{...preKeys};
+      // Interleave ALL sources, no 240 cap (the cap dropped
+      // page-0 cards of the last sources forever).
+      for (int i = 0;; i++) {
         bool any = false;
         for (final List<_GalleryCard> list in all) {
-          if (i < list.length && seen.add(list[i].url)) {
-            merged.add(list[i]);
+          if (i < list.length) {
             any = true;
+            if (seen.add(_urlKey(list[i].url))) merged.add(list[i]);
           }
         }
         if (!any) break;
       }
-      if (merged.isNotEmpty) anyMerged = true;
       final bool done = landed >= srcs.length;
       setState(() {
         if (merged.isNotEmpty || done) {
-          // Transient failure keeps the cached cards on screen.
           if (merged.isNotEmpty || _cards.isEmpty) {
             _cards = more ? <_GalleryCard>[..._cards, ...merged] : merged;
           }
         }
         if (done) {
-          _page = page;
-          _canMore = anyMerged &&
-              (!_directoryTab ||
-                  (_src == 'EroPuru' && _tab == 'Actresses' && page < 9)) &&
-              !(_src == 'Babepedia' || _src == 'Freeones');
+          _page = pageFor.values.fold(0, (int a, int b) => a > b ? a : b);
+          _canMore = _cards.isNotEmpty &&
+              group.any((String s) => !_exhausted.contains(s));
           _busy = false;
           if (!more && _cards.isNotEmpty) _lastGood[key] = _cards;
         }
       });
+      // Short grid (no scroll possible) still pages itself.
+      if (done && _canMore && gen == _gen) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || gen != _gen || _busy || !_canMore) return;
+          if (_gridScroll.hasClients &&
+              _gridScroll.position.maxScrollExtent < 100) {
+            _load(more: true);
+          }
+        });
+      }
     }
 
     await Future.wait(<Future<void>>[
       for (int i = 0; i < srcs.length; i++)
-        _loadSource(srcs[i], page).then((List<_GalleryCard> cards) {
+        _loadSource(srcs[i], pageFor[srcs[i]] ?? 0, gen)
+            .then((List<_GalleryCard> cards) {
           all[i] = cards;
+          if (gen == _gen) {
+            final String st = _srcState[srcs[i]] ?? '';
+            if (st != 'failed') {
+              _nextPage[srcs[i]] = (pageFor[srcs[i]] ?? 0) + 1;
+              final int fresh = cards
+                  .where((_GalleryCard c) =>
+                      !preKeys.contains(_urlKey(c.url)))
+                  .length;
+              if (cards.isEmpty || (more && fresh == 0)) {
+                _exhausted.add(srcs[i]);
+              }
+            }
+            // Failed: _nextPage untouched, same page retried
+            // on the next scroll — never skipped.
+          }
           landed++;
           paint();
         }).catchError((Object e) {
@@ -7725,19 +8261,28 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
 
   Future<void> _openGallery(_GalleryCard card) async {
     if (!AdultGate.open) return;
+    _searchFocus.unfocus();
     if (card.directory) {
       // Directory row: search the name inside its own source.
       setState(() {
         _src = card.source;
         _tab = _tabs[card.source]!.first;
         _q = card.title;
+        _searchCtl.value = TextEditingValue(
+            text: card.title,
+            selection:
+                TextSelection.collapsed(offset: card.title.length));
       });
       _load();
       return;
     }
+    BuildContext? dialogCtx;
     showDialog<void>(
       context: context,
-        builder: (_) => const Center(child: CircularProgressIndicator()),
+      builder: (BuildContext c) {
+        dialogCtx = c;
+        return const Center(child: CircularProgressIndicator());
+      },
     );
     List<String> photos = <String>[];
     try {
@@ -7789,7 +8334,10 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       photos = await _mitakuHiddenPics(card.url);
     }
     if (!mounted) return;
-    Navigator.of(context).pop();
+    // Pop only this dialog (a back/double-tap meanwhile must
+    // not let this pop a different route).
+    final BuildContext? dc = dialogCtx;
+    if (dc != null && dc.mounted) Navigator.of(dc).pop();
     if (photos.isEmpty) {
       // Card tap stays in-app: website only if the user taps Verify.
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -7801,6 +8349,22 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
             }),
       ));
       return;
+    }
+    if (card.url.contains('kireicosplay')) {
+      // The set page shows only a cropped collage; the full
+      // set is a password-zip FREE DOWNLOAD on the site.
+      // Say so and give the path instead of a silent 1-photo
+      // set with no way to the download.
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(tr(
+            'Preview collage only — full set is a zip download on the site')),
+        duration: const Duration(seconds: 8),
+        action: SnackBarAction(
+            label: 'Verify',
+            onPressed: () {
+              if (AdultGate.open) browse(card.url, returnToCaller: true);
+            }),
+      ));
     }
     pushOnce(
         context,
@@ -7815,135 +8379,244 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
   Widget build(BuildContext context) =>
       _gateGuard(() => _buildOpen(context));
 
-  Widget _buildOpen(BuildContext context) {
-    final List<String> tabs = _tabs[_src] ?? const <String>['Latest'];
-    final List<String> failed = _srcState.entries
-        .where((MapEntry<String, String> e) => e.value == 'failed')
-        .map((MapEntry<String, String> e) => e.key)
-        .toList();
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Jerk Frames'),
-        actions: <Widget>[
-          IconButton(
-            tooltip: 'Filter list',
-            icon: const Icon(Icons.tune),
-            onPressed: () => showModalBottomSheet<void>(
-              context: context,
-              builder: (BuildContext c) => SafeArea(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    const ListTile(title: Text('Source')),
-                    Wrap(
-                      spacing: 8,
-                      children: <Widget>[
-                        for (final String s in _tabs.keys)
-                          ChoiceChip(
-                            label: Text(s),
-                            selected: _src == s,
-                            onSelected: (_) {
-                              Navigator.of(c).pop();
-                              setState(() {
-                                _src = s;
-                                _tab = _tabs[s]!.first;
-                              });
-                              _load();
-                            },
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 16),
-                  ],
-                ),
-              ),
+  /// Source picker sheet (the old AppBar tune button; it now
+  /// lives in the floating search pill so it stays reachable
+  /// after the header scrolls away).
+  void _showFilterSheet() {
+    _searchFocus.unfocus();
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (BuildContext c) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            const ListTile(title: Text('Group')),
+            Wrap(
+              spacing: 8,
+              children: <Widget>[
+                for (final String s in _groups.keys)
+                  ChoiceChip(
+                    label: Text(s),
+                    selected: _src == s,
+                    onSelected: (_) {
+                      Navigator.of(c).pop();
+                      if (_src == s) return;
+                      _searchFocus.unfocus();
+                      setState(() => _src = s);
+                      _load();
+                    },
+                  ),
+              ],
             ),
-          ),
-        ],
+            const SizedBox(height: 16),
+          ],
+        ),
       ),
-      body: Column(
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-            child: TextField(
-              decoration: InputDecoration(
-                hintText: 'Search photos',
-                suffixIcon: IconButton(
-                    icon: const Icon(Icons.search), onPressed: _load),
-                border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(24)),
-                isDense: true,
-              ),
-              onChanged: (String v) => _q = v,
-              onSubmitted: (_) => _load(),
-            ),
-          ),
-          SizedBox(
-            height: 42 * fontGrow(context),
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: <Widget>[
-                for (final String s in _tabs.keys)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: ChoiceChip(
-                      label: Text(s),
-                      selected: _src == s,
-                      onSelected: (_) {
-                        setState(() {
-                          _src = s;
-                          _tab = _tabs[s]!.first;
-                        });
-                        _load();
-                      },
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          SizedBox(
-            height: 40 * fontGrow(context),
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: <Widget>[
-                for (final String t in tabs)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: ChoiceChip(
-                      label: Text(t),
-                      selected: _tab == t,
-                      onSelected: (_) {
-                        setState(() => _tab = t);
-                        _load();
-                      },
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          if (_busy) const LinearProgressIndicator(),
-          if (failed.isNotEmpty && !_busy)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
-              child: Wrap(
-                spacing: 8,
-                children: <Widget>[
-                  for (final String s in failed)
-                    ActionChip(
-                      avatar: const Icon(Icons.verified_user, size: 16),
-                      label: Text('$s ' + tr('could not be loaded') + ' — Verify'),
-                      onPressed: () {
-                        if (AdultGate.open) browse(_urlFor(s), returnToCaller: true);
-                      },
-                    ),
+    );
+  }
+
+  /// Thin minimal liquid-glass search pill, floating over the
+  /// grid (Ruposh 2026-12-27): the title/chips header scrolls
+  /// away under it, search/back/filter stay reachable at any
+  /// scroll position. Same glass recipe as the shell nav bar
+  /// (blur sigma 12, surface tint does the readability work
+  /// over bright photos).
+  Widget _floatingSearch(BuildContext context) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final BorderRadius r = BorderRadius.circular(999);
+    final Color base = cs.surface.withValues(alpha: dark ? 0.74 : 0.80);
+    Widget pillButton(String tooltip, IconData icon, VoidCallback onPressed,
+            {double width = 38}) =>
+        IconButton(
+          tooltip: tooltip,
+          icon: Icon(icon, size: 20),
+          visualDensity: VisualDensity.compact,
+          padding: EdgeInsets.zero,
+          constraints: BoxConstraints.tightFor(width: width, height: 42),
+          onPressed: onPressed,
+        );
+    return DecoratedBox(
+      decoration: BoxDecoration(borderRadius: r, boxShadow: <BoxShadow>[
+        BoxShadow(
+            color: Colors.black.withValues(alpha: dark ? 0.5 : 0.14),
+            blurRadius: 18,
+            blurStyle: BlurStyle.outer),
+        BoxShadow(
+            color: Colors.white.withValues(alpha: dark ? 0.14 : 0.10),
+            blurRadius: 26,
+            offset: const Offset(0, 6),
+            blurStyle: BlurStyle.outer),
+      ]),
+      child: ClipRRect(
+        borderRadius: r,
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+          child: Container(
+            height: 42,
+            decoration: BoxDecoration(
+              borderRadius: r,
+              border: Border.all(
+                  color: Colors.white.withValues(alpha: dark ? 0.18 : 0.55)),
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: <Color>[
+                  Color.alphaBlend(
+                      Colors.white.withValues(alpha: dark ? 0.11 : 0.35),
+                      base),
+                  base,
+                  Color.alphaBlend(
+                      Colors.white.withValues(alpha: dark ? 0.05 : 0.16),
+                      base),
                 ],
               ),
             ),
-          Expanded(
-            child: _cards.isEmpty && !_busy
-                ? Center(
+            child: Row(
+              children: <Widget>[
+                pillButton('Back', Icons.arrow_back,
+                    () => Navigator.of(context).maybePop()),
+                Expanded(
+                  child: TextField(
+                    controller: _searchCtl,
+                    focusNode: _searchFocus,
+                    textInputAction: TextInputAction.search,
+                    style: const TextStyle(fontSize: 14),
+                    decoration: const InputDecoration(
+                      hintText: 'Search photos',
+                      border: InputBorder.none,
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(vertical: 11),
+                    ),
+                    onChanged: (String v) {
+                      final bool wasEmpty = _q.isEmpty;
+                      _q = v;
+                      // Only the clear button depends on this;
+                      // typing must not rebuild the grid.
+                      if (wasEmpty != v.isEmpty) setState(() {});
+                    },
+                    onSubmitted: (_) {
+                      _searchFocus.unfocus();
+                      _load();
+                    },
+                    onTapOutside: (_) => _searchFocus.unfocus(),
+                  ),
+                ),
+                if (_q.isNotEmpty)
+                  pillButton('Clear search', Icons.close, () {
+                    _searchCtl.clear();
+                    setState(() => _q = '');
+                    _load();
+                  }, width: 34),
+                pillButton('Search', Icons.search, () {
+                  _searchFocus.unfocus();
+                  _load();
+                }),
+                pillButton('Filter list', Icons.tune, _showFilterSheet),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOpen(BuildContext context) {
+    final List<String> groupSrcs = _groups[_src] ?? <String>[_src];
+    final List<String> failed = _srcState.entries
+        .where((MapEntry<String, String> e) =>
+            e.value == 'failed' && groupSrcs.contains(e.key))
+        .map((MapEntry<String, String> e) => e.key)
+        .toList();
+    final double topPad = MediaQuery.paddingOf(context).top;
+    return Scaffold(
+      body: Stack(
+        children: <Widget>[
+          // One scroll for everything: title + source/tab chips
+          // scroll up and away, only the floating search pill
+          // stays (it used to be a fixed AppBar + big search +
+          // two chip rows blocking the top of the grid).
+          CustomScrollView(
+            controller: _gridScroll,
+            keyboardDismissBehavior:
+                ScrollViewKeyboardDismissBehavior.onDrag,
+            slivers: <Widget>[
+              SliverPadding(
+                // Reserved space so the header starts below the
+                // floating pill instead of under it.
+                padding: EdgeInsets.only(top: topPad + 58),
+                sliver: SliverToBoxAdapter(
+                  child: Column(
+                    key: _headerKey,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+                        child: Text('Jerk Frames',
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleLarge
+                                ?.copyWith(fontWeight: FontWeight.w700)),
+                      ),
+                      SizedBox(
+                        height: 42 * fontGrow(context),
+                        child: ListView(
+                          scrollDirection: Axis.horizontal,
+                          padding:
+                              const EdgeInsets.symmetric(horizontal: 10),
+                          children: <Widget>[
+                            // Only four groups up top (Ruposh
+                            // 2026-12-27): All / Global / JAV /
+                            // Cosplay. No second chip row.
+                            for (final String s in _groups.keys)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: ChoiceChip(
+                                  label: Text(s),
+                                  selected: _src == s,
+                                  onSelected: (_) {
+                                    if (_src == s) return;
+                                    _searchFocus.unfocus();
+                                    setState(() => _src = s);
+                                    _load();
+                                  },
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (failed.isNotEmpty && !_busy)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+                          child: Wrap(
+                            spacing: 8,
+                            children: <Widget>[
+                              for (final String s in failed)
+                                ActionChip(
+                                  avatar: const Icon(
+                                      Icons.verified_user,
+                                      size: 16),
+                                  label: Text('$s ' +
+                                      tr('could not be loaded') +
+                                      ' — Verify'),
+                                  onPressed: () {
+                                    if (AdultGate.open) {
+                                      browse(_urlFor(s),
+                                          returnToCaller: true);
+                                    }
+                                  },
+                                ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              if (_cards.isEmpty && !_busy)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
@@ -7952,18 +8625,28 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                             : 'Nothing found.'),
                         TextButton(
                             onPressed: _load, child: const Text('Retry')),
-                        if (_bases[_src] != null)
-                          TextButton(
-                              onPressed: () {
-                                if (AdultGate.open) browse(_urlFor(_src), returnToCaller: true);
-                              },
-                              child: const Text('Open site (Verify)')),
+                        // Group empty: Verify opens the group's
+                        // first site (failed chips above open
+                        // each failed source itself).
+                        TextButton(
+                            onPressed: () {
+                              if (AdultGate.open) {
+                                browse(
+                                    _urlFor(
+                                        (_groups[_src] ?? <String>[_src])
+                                            .first),
+                                    returnToCaller: true);
+                              }
+                            },
+                            child: const Text('Open site (Verify)')),
                       ],
                     ),
-                  )
-                : GridView.builder(
-                    controller: _gridScroll,
-                    padding: const EdgeInsets.all(8),
+                  ),
+                )
+              else
+                SliverPadding(
+                  padding: const EdgeInsets.all(8),
+                  sliver: SliverGrid(
                     gridDelegate:
                         SliverGridDelegateWithFixedCrossAxisCount(
                       crossAxisCount: gridCols(context, target: 170),
@@ -7971,83 +8654,113 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                       mainAxisSpacing: 8,
                       childAspectRatio: 0.78,
                     ),
-                    // +1 footer while the next infinite page loads.
-                    itemCount: _cards.length + (_busy && _canMore ? 1 : 0),
-                    itemBuilder: (BuildContext c, int i) {
-                      if (i >= _cards.length) {
-                        return const Center(
-                            child: CircularProgressIndicator());
-                      }
-                      final _GalleryCard card = _cards[i];
-                      return InkWell(
-                        onTap: () => _openGallery(card),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(12),
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: <Widget>[
-                              Container(
-                                  color: Theme.of(c)
-                                      .colorScheme
-                                      .surfaceContainerHighest),
-                              if (card.thumb.isEmpty)
-                                _letterPlaceholder(c, card.title)
-                              else
-                                _ChainImage(
-                                    candidates:
-                                        _photoCandidates(card.thumb),
-                                    // 320 decoded blurry on a
-                                    // ~170dp card at phone DPR;
-                                    // preview must stay clear.
-                                    cacheWidth: 720,
-                                    placeholder: (BuildContext cc,
-                                            bool loading) =>
-                                        _letterPlaceholder(cc, card.title)),
-                              // Source always visible (All mixes
-                              // western + JAV cards; the old
-                              // title\nsource text lost the
-                              // source line under long titles).
-                              Positioned(
-                                left: 8,
-                                top: 8,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 8, vertical: 3),
-                                  decoration: BoxDecoration(
-                                    color: Colors.black.withValues(
-                                        alpha: 0.55),
-                                    borderRadius:
-                                        BorderRadius.circular(999),
+                    delegate: SliverChildBuilderDelegate(
+                      (BuildContext c, int i) {
+                        if (i >= _cards.length) {
+                          return const Center(
+                              child: CircularProgressIndicator());
+                        }
+                        final _GalleryCard card = _cards[i];
+                        return InkWell(
+                          onTap: () => _openGallery(card),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: <Widget>[
+                                Container(
+                                    color: Theme.of(c)
+                                        .colorScheme
+                                        .surfaceContainerHighest),
+                                if (card.thumb.isEmpty)
+                                  _letterPlaceholder(c, card.title)
+                                else
+                                  _ChainImage(
+                                      candidates:
+                                          _photoCandidates(card.thumb),
+                                      // 320 decoded blurry on a
+                                      // ~170dp card at phone DPR;
+                                      // preview must stay clear.
+                                      cacheWidth: 720,
+                                      placeholder: (BuildContext cc,
+                                              bool loading) =>
+                                          _letterPlaceholder(
+                                              cc, card.title)),
+                                // Source always visible (All mixes
+                                // western + JAV cards; the old
+                                // title\nsource text lost the
+                                // source line under long titles).
+                                Positioned(
+                                  left: 8,
+                                  top: 8,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 8, vertical: 3),
+                                    decoration: BoxDecoration(
+                                      color: Colors.black
+                                          .withValues(alpha: 0.55),
+                                      borderRadius:
+                                          BorderRadius.circular(999),
+                                    ),
+                                    child: Text(card.source,
+                                        style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700)),
                                   ),
-                                  child: Text(card.source,
+                                ),
+                                Positioned(
+                                  left: 8,
+                                  right: 8,
+                                  bottom: 8,
+                                  child: Text(card.title,
+                                      maxLines: 3,
+                                      overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
                                           color: Colors.white,
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w700)),
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          shadows: <Shadow>[
+                                            Shadow(blurRadius: 6)
+                                          ])),
                                 ),
-                              ),
-                              Positioned(
-                                left: 8,
-                                right: 8,
-                                bottom: 8,
-                                child: Text(card.title,
-                                    maxLines: 3,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w700,
-                                        shadows: <Shadow>[
-                                          Shadow(blurRadius: 6)
-                                        ])),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
-                      );
-                    },
+                        );
+                      },
+                      // +1 footer while the next infinite page loads.
+                      childCount:
+                          _cards.length + (_busy && _canMore ? 1 : 0),
+                    ),
                   ),
+                ),
+              if (!(_cards.isEmpty && !_busy))
+                SliverToBoxAdapter(
+                  child: SizedBox(
+                      height: MediaQuery.paddingOf(context).bottom + 12),
+                ),
+            ],
           ),
+          Positioned(
+            top: topPad + 8,
+            left: 12,
+            right: 12,
+            child: _floatingSearch(context),
+          ),
+          // Thin busy line under the pill at any scroll
+          // position; failed-source Verify chips live in the
+          // scroll-away header so they never block the grid.
+          if (_busy)
+            Positioned(
+              top: topPad + 54,
+              left: 24,
+              right: 24,
+              child: const ClipRRect(
+                borderRadius: BorderRadius.all(Radius.circular(999)),
+                child: LinearProgressIndicator(minHeight: 2),
+              ),
+            )
         ],
       ),
     );
@@ -13473,6 +14186,388 @@ class _PhotoViewerState extends State<_PhotoViewer>
   Animation<Matrix4>? _zoomTween;
   bool _zoomed = false;
   Offset _doubleTapAt = Offset.zero;
+  // Immersive bars (Ruposh 2026-12-27): 0 = all bars shown,
+  // 1 = bottom bar slid out after 5s on one pic (top status
+  // stays), 2 = tap hid every bar (phone + app). Tap again
+  // brings all bars back; swiping pics never brings them back.
+  int _barState = 0;
+  Timer? _barTimer;
+  // Preload (Ruposh 2026-12-27): sliding used to START the next
+  // pic's download, so it sat on a spinner. Neighbours now load
+  // ahead, highest quality first-ready: decode cap raised
+  // 1600 -> 2560 (originals below that decode untouched, zoom
+  // stays sharp), sequential queue current -> +1 -> +2 -> +3
+  // -> -1 so the next pic gets the line first, not split 4 ways.
+  static const int _viewerCacheWidth = 2560;
+  // Rolling mode (Ruposh 2026-12-27): manga/webtoon strip,
+  // pics roll one below another; button in the bottom pill,
+  // choice remembered (galleryRolling). Zoom + enhancer work
+  // in rolling too (per-pic _RollZoom, enhanced frame swaps in
+  // place, current pic enhances as the strip rolls).
+  bool _rolling = false;
+  bool _rollZoomed = false;
+  // Strip pinch (Ruposh 2026-12-27): two fingers zoom the
+  // whole rolling strip in AND out (0.35x-2.5x), so zoomed
+  // out the previous/next 2-3 pics show on screen together.
+  // Listener-based: it never enters the gesture arena, so a
+  // one-finger roll / edge tap / double-tap is never stolen.
+  // While a pic itself is zoomed (_rollZoomed) the pinch is
+  // that pic's (InteractiveViewer), not the strip's.
+  double _rollScale = 1;
+  double _rollPanX = 0;
+  bool _rollPinching = false;
+  final Map<int, Offset> _rollPointers = <int, Offset>{};
+  double _pinchStartDist = 0;
+  double _pinchStartScale = 1;
+  double _pinchStartOffset = 0;
+  double _pinchStartPanX = 0;
+  Offset _pinchStartFocal = Offset.zero;
+  int _rollDownPointer = -1;
+  Offset _rollDownPos = Offset.zero;
+  int _rollDownMs = 0;
+  Timer? _rollEnhTimer;
+  final ScrollController _rollScroll = ScrollController();
+  late final List<GlobalKey> _rollKeys = <GlobalKey>[
+    for (int i = 0; i < widget.photos.length; i++) GlobalKey()
+  ];
+  int _preloadGen = 0;
+  bool _preloading = false;
+  final Set<String> _preloaded = <String>{};
+  int _prevCacheBytes = 0;
+
+  void _applyBarState() {
+    switch (_barState) {
+      case 1:
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+            overlays: const <SystemUiOverlay>[SystemUiOverlay.top]);
+      case 2:
+        SystemChrome.setEnabledSystemUIMode(
+            SystemUiMode.immersiveSticky);
+      default:
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+            overlays: SystemUiOverlay.values);
+    }
+  }
+
+  void _armBarTimer() {
+    _barTimer?.cancel();
+    if (_barState != 0) return;
+    _barTimer = Timer(const Duration(seconds: 5), () {
+      if (!mounted || _barState != 0) return;
+      setState(() => _barState = 1);
+      _applyBarState();
+    });
+  }
+
+  void _tapBars() {
+    _barTimer?.cancel();
+    setState(() => _barState = _barState == 0 ? 2 : 0);
+    _applyBarState();
+    _armBarTimer();
+  }
+
+  // Edge tap (Ruposh 2026-12-27): left edge = previous pic,
+  // right edge = next pic, middle = bars toggle as before.
+  // Zoomed: every tap is bars (edge is pan area then). At the
+  // first/last pic the dead edge does nothing, bars untouched.
+  void _tapAt(TapUpDetails d) {
+    if (_rolling) {
+      if (_rollZoomed) {
+        _tapBars();
+        return;
+      }
+      final double w = MediaQuery.of(context).size.width;
+      // Strip may be pinch-scaled/panned: edge means screen
+      // edge, so global x, not the item-local x.
+      final double x = d.globalPosition.dx;
+      final int target =
+          x < w * 0.18 ? _page - 1 : x > w * 0.82 ? _page + 1 : _page;
+      if (target == _page) {
+        _tapBars();
+      } else if (target >= 0 && target < widget.photos.length) {
+        _armBarTimer();
+        _scrollRollTo(target, animate: true);
+      }
+      return;
+    }
+    if (_zoomed || _zoom.value.getMaxScaleOnAxis() > 1.05) {
+      _tapBars();
+      return;
+    }
+    final double w = MediaQuery.of(context).size.width;
+    final double x = d.localPosition.dx;
+    final int target =
+        x < w * 0.18 ? _page - 1 : x > w * 0.82 ? _page + 1 : _page;
+    if (target == _page) {
+      _tapBars();
+      return;
+    }
+    if (target < 0 || target >= widget.photos.length) return;
+    _armBarTimer();
+    _pages.animateToPage(target,
+        duration: const Duration(milliseconds: 280),
+        curve: Curves.easeOut);
+  }
+
+  void _scrollRollTo(int i, {bool animate = false, int tries = 0}) {
+    if (i < 0 || i >= _rollKeys.length) return;
+    final BuildContext? c = _rollKeys[i].currentContext;
+    if (c == null) {
+      // Deep pic not built yet (strip starts at the top):
+      // jump by the placeholder-height estimate, then retry
+      // exact once the item exists.
+      if (!_rollScroll.hasClients || tries >= 8) return;
+      final double est =
+          i * (MediaQuery.of(context).size.width * 1.2 * _rollScale + 6);
+      _rollScroll.jumpTo(
+          est.clamp(0, _rollScroll.position.maxScrollExtent));
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _rolling) _scrollRollTo(i, tries: tries + 1);
+      });
+      return;
+    }
+    Scrollable.ensureVisible(c,
+        alignment: 0,
+        duration:
+            animate ? const Duration(milliseconds: 280) : Duration.zero,
+        curve: Curves.easeOut);
+  }
+
+  // Current pic in the strip = the one crossing screen centre;
+  // pill counter, heart/download/enhancer all act on it.
+  void _onRollScroll() {
+    if (!_rolling || _rollZoomed || _rollPinching || !mounted) return;
+    final double centre = MediaQuery.of(context).size.height / 2;
+    int best = _page;
+    double bestDist = double.infinity;
+    for (int i = 0; i < _rollKeys.length; i++) {
+      final BuildContext? c = _rollKeys[i].currentContext;
+      if (c == null) continue;
+      final RenderObject? ro = c.findRenderObject();
+      if (ro is! RenderBox || !ro.hasSize) continue;
+      final double top = ro.localToGlobal(Offset.zero).dy;
+      final double mid = top + ro.size.height / 2;
+      final double dist = (mid - centre).abs();
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
+    }
+    if (best != _page) {
+      setState(() => _page = best);
+      _armBarTimer();
+      _schedulePreload();
+      // Enhancer waits for the roll to settle on a pic, so
+      // rolling past ten pics does not burn ten AI enhances.
+      _rollEnhTimer?.cancel();
+      _rollEnhTimer = Timer(const Duration(milliseconds: 600), () {
+        if (mounted && _rolling) _enhanceCurrent();
+      });
+    }
+  }
+
+
+  double _clampRollPan(double pan, double scale) {
+    if (scale <= 1) return 0;
+    final double maxPan =
+        (scale - 1) * MediaQuery.of(context).size.width / 2;
+    return pan.clamp(-maxPan, maxPan).toDouble();
+  }
+
+  void _applyRollScale(double scale, double panX) {
+    final double startScale = _pinchStartScale;
+    if (startScale <= 0) return;
+    setState(() {
+      _rollScale = scale;
+      _rollPanX = _clampRollPan(panX, scale);
+    });
+    // Keep the pic under the fingers anchored: item heights
+    // scale with the strip width, so rescale the offset.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_rolling || !_rollScroll.hasClients) return;
+      final double target = (_pinchStartOffset + _pinchStartFocal.dy) *
+              _rollScale /
+              startScale -
+          _pinchStartFocal.dy;
+      _rollScroll.jumpTo(
+          target.clamp(0, _rollScroll.position.maxScrollExtent));
+    });
+  }
+
+  void _rollPointerDown(PointerDownEvent e) {
+    if (!_rolling || _rollZoomed) return;
+    if (_rollPointers.isEmpty) {
+      _rollDownPointer = e.pointer;
+      _rollDownPos = e.position;
+      _rollDownMs = DateTime.now().millisecondsSinceEpoch;
+    }
+    _rollPointers[e.pointer] = e.position;
+    if (_rollPointers.length == 2) {
+      final List<Offset> pts = _rollPointers.values.toList();
+      _pinchStartDist = (pts[0] - pts[1]).distance;
+      _pinchStartScale = _rollScale;
+      _pinchStartPanX = _rollPanX;
+      _pinchStartFocal = (pts[0] + pts[1]) / 2;
+      _pinchStartOffset =
+          _rollScroll.hasClients ? _rollScroll.offset : 0;
+      _barTimer?.cancel();
+      setState(() => _rollPinching = true);
+    }
+  }
+
+  void _rollPointerMove(PointerMoveEvent e) {
+    if (!_rollPointers.containsKey(e.pointer)) return;
+    _rollPointers[e.pointer] = e.position;
+    if (!_rollPinching || _rollPointers.length != 2) return;
+    final List<Offset> pts = _rollPointers.values.toList();
+    final double dist = (pts[0] - pts[1]).distance;
+    if (dist <= 0 || _pinchStartDist <= 0) return;
+    final Offset focal = (pts[0] + pts[1]) / 2;
+    final double scale = (_pinchStartScale * dist / _pinchStartDist)
+        .clamp(0.35, 2.5)
+        .toDouble();
+    _applyRollScale(
+        scale, _pinchStartPanX + focal.dx - _pinchStartFocal.dx);
+  }
+
+  void _rollPointerUp(PointerEvent e) {
+    // Zoomed out, the screen edges are black beside the
+    // strip: a quick edge tap there still goes prev/next
+    // (inside the strip the item's own tap handles it).
+    if (!_rollPinching &&
+        e.pointer == _rollDownPointer &&
+        _rollPointers.length == 1 &&
+        DateTime.now().millisecondsSinceEpoch - _rollDownMs < 300 &&
+        (e.position - _rollDownPos).distance < 24) {
+      final double w = MediaQuery.of(context).size.width;
+      final double stripW = w * _rollScale;
+      final double left = (w - stripW) / 2 + _rollPanX;
+      final double x = e.position.dx;
+      if (x < left || x > left + stripW) {
+        final int target =
+            x < w * 0.18 ? _page - 1 : x > w * 0.82 ? _page + 1 : _page;
+        if (target != _page && target >= 0 && target < widget.photos.length) {
+          _armBarTimer();
+          _scrollRollTo(target, animate: true);
+        } else if (target == _page) {
+          _tapBars();
+        }
+      }
+    }
+    _rollPointers.remove(e.pointer);
+    if (!_rollPinching || _rollPointers.length >= 2) return;
+    setState(() => _rollPinching = false);
+    // Near 1x snaps back to exact full width.
+    if (_rollScale > 0.92 && _rollScale < 1.08 && _rollScale != 1) {
+      _pinchStartScale = _rollScale;
+      _pinchStartOffset =
+          _rollScroll.hasClients ? _rollScroll.offset : 0;
+      _pinchStartFocal =
+          Offset(0, MediaQuery.of(context).size.height / 2);
+      _applyRollScale(1, 0);
+    } else if (_rollScale <= 1 && _rollPanX != 0) {
+      setState(() => _rollPanX = 0);
+    }
+    _armBarTimer();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _onRollScroll();
+    });
+  }
+
+  void _toggleRolling() {
+    _armBarTimer();
+    _zoom.value = Matrix4.identity();
+    setState(() {
+      _rolling = !_rolling;
+      _zoomed = false;
+      _rollZoomed = false;
+      _rollScale = 1;
+      _rollPanX = 0;
+      _rollPinching = false;
+      _rollPointers.clear();
+    });
+    setPref('galleryRolling', _rolling ? '1' : '0');
+    _toast(_rolling ? 'Rolling mode' : 'Page mode');
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_rolling) {
+        _scrollRollTo(_page);
+        _schedulePreload();
+        _enhanceCurrent();
+      } else if (_pages.hasClients) {
+        _pages.jumpToPage(_page);
+      }
+    });
+  }
+
+  Future<bool> _preloadOne(String url) async {
+    try {
+      if (_isMitakuImg(url)) {
+        final Uint8List? bytes = await _mitakuLoad(url);
+        if (bytes == null || bytes.isEmpty) return false;
+        if (!mounted) return true;
+        await precacheImage(
+            ResizeImage(MemoryImage(bytes), width: _viewerCacheWidth),
+            context);
+        return true;
+      }
+      // Same candidates + hedge + decode width the page itself
+      // loads with, so preload warms the exact disk file/frame
+      // the slide lands on, not a second copy.
+      await precacheImage(
+          ResizeImage(
+              RacingDiskImage(
+                  <DiskImage>[
+                    for (final (String u, Map<String, String> headers)
+                        in _photoCandidates(url))
+                      DiskImage(u,
+                          headers: headers.isEmpty ? null : headers),
+                  ],
+                  hedge: const Duration(milliseconds: 3000)),
+              width: _viewerCacheWidth),
+          context);
+      return true;
+    } catch (e) {
+      if (kDebugMode) debugPrint('photo preload failed: $e');
+      return false;
+    }
+  }
+
+  void _schedulePreload() {
+    _preloadGen++;
+    if (_preloading || widget.photos.isEmpty) return;
+    _preloading = true;
+    () async {
+      int gen = _preloadGen;
+      final Set<String> attempted = <String>{};
+      while (mounted) {
+        if (gen != _preloadGen) {
+          gen = _preloadGen;
+          attempted.clear();
+        }
+        String? next;
+        for (final int j in <int>[
+          _page,
+          _page + 1,
+          _page + 2,
+          _page + 3,
+          _page - 1
+        ]) {
+          if (j < 0 || j >= widget.photos.length) continue;
+          final String url = widget.photos[j];
+          if (_preloaded.contains(url) || attempted.contains(url)) {
+            continue;
+          }
+          next = url;
+          break;
+        }
+        if (next == null) break;
+        attempted.add(next);
+        if (await _preloadOne(next)) _preloaded.add(next);
+      }
+      _preloading = false;
+    }();
+  }
 
   String get _referer {
     if (widget.galleryUrl.startsWith('http')) return widget.galleryUrl;
@@ -13502,6 +14597,27 @@ class _PhotoViewerState extends State<_PhotoViewer>
       final Animation<Matrix4>? t = _zoomTween;
       if (t != null) _zoom.value = t.value;
     });
+    _armBarTimer();
+    _rollScroll.addListener(_onRollScroll);
+    getPref('galleryRolling').then((String? v) {
+      if (!mounted || v != '1' || _rolling) return;
+      setState(() => _rolling = true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _rolling) _scrollRollTo(_page);
+      });
+    });
+    // Full-quality neighbours are big bitmaps: the default
+    // 100 MB image cache evicted the preloaded next pic before
+    // the slide. Raise while the viewer is open, restore on
+    // close (dispose) so the rest of the app is untouched.
+    final ImageCache cache = PaintingBinding.instance.imageCache;
+    _prevCacheBytes = cache.maximumSizeBytes;
+    if (cache.maximumSizeBytes < 256 * 1024 * 1024) {
+      cache.maximumSizeBytes = 256 * 1024 * 1024;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _schedulePreload();
+    });
     VaultMeta.load();
     getPref('phxEnh2').then((String? v) {
       if (!mounted || v == null) return;
@@ -13515,13 +14631,23 @@ class _PhotoViewerState extends State<_PhotoViewer>
 
   @override
   void dispose() {
+    _barTimer?.cancel();
+    _rollEnhTimer?.cancel();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+        overlays: SystemUiOverlay.values);
     // Back to the app's portrait lock.
     photoAutoRotate(false);
     SystemChrome.setPreferredOrientations(
         const <DeviceOrientation>[DeviceOrientation.portraitUp]);
+    _preloadGen++;
+    if (_prevCacheBytes > 0) {
+      PaintingBinding.instance.imageCache.maximumSizeBytes =
+          _prevCacheBytes;
+    }
     _zoomAnim.dispose();
     _zoom.dispose();
     _pages.dispose();
+    _rollScroll.dispose();
     for (final ui.Image img in _enhCache.values) {
       img.dispose();
     }
@@ -13730,6 +14856,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
   }
 
   Future<void> _openLens() async {
+    _armBarTimer();
     String url = _current;
     if (url.isEmpty || !AdultGate.open) return;
     // Unwrap an already-proxied photo: proxying the proxy made
@@ -13757,6 +14884,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
   }
 
   Future<void> _download() async {
+    _armBarTimer();
     final String url = _current;
     if (url.isEmpty || _dlBusy || !AdultGate.open) return;
     setState(() => _dlBusy = true);
@@ -13803,6 +14931,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
   }
 
   void _doubleTapZoom() {
+    _armBarTimer();
     if (_zoom.value.getMaxScaleOnAxis() > 1.05) {
       _animateZoom(Matrix4.identity());
       setState(() => _zoomed = false);
@@ -13830,8 +14959,96 @@ class _PhotoViewerState extends State<_PhotoViewer>
         child: Stack(
           fit: StackFit.expand,
           children: <Widget>[
+            if (_rolling)
+              Listener(
+                behavior: HitTestBehavior.translucent,
+                onPointerDown: _rollPointerDown,
+                onPointerMove: _rollPointerMove,
+                onPointerUp: _rollPointerUp,
+                onPointerCancel: _rollPointerUp,
+                child: ClipRect(
+                  child: Transform.translate(
+                    offset: Offset(_rollPanX, 0),
+                    child: OverflowBox(
+                      alignment: Alignment.topCenter,
+                      minWidth: 0,
+                      maxWidth: double.infinity,
+                      child: SizedBox(
+                        width: MediaQuery.of(context).size.width *
+                            _rollScale,
+                        height: MediaQuery.of(context).size.height,
+                        child: ListView.builder(
+                controller: _rollScroll,
+                // Build/load pics ahead of the roll, same
+                // highest-quality preload queue as paged.
+                cacheExtent: 2400,
+                physics: (_rollZoomed || _rollPinching)
+                    ? const NeverScrollableScrollPhysics()
+                    : const ClampingScrollPhysics(),
+                padding: const EdgeInsets.only(bottom: 90),
+                itemCount: photos.length,
+                itemBuilder: (BuildContext context, int i) {
+                  final ui.Image? enhanced = _enhancer == 'Off'
+                      ? null
+                      : _enhCache['${photos[i]}|$_enhancer'];
+                  return Padding(
+                    key: _rollKeys[i],
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTapUp: _tapAt,
+                      child: _RollZoom(
+                        onZoomChanged: (bool z) {
+                          if (mounted && z != _rollZoomed) {
+                            setState(() => _rollZoomed = z);
+                          }
+                          if (z) {
+                            _barTimer?.cancel();
+                          } else {
+                            _armBarTimer();
+                          }
+                        },
+                        child: enhanced != null
+                            ? RawImage(
+                                image: enhanced,
+                                width: double.infinity,
+                                fit: BoxFit.fitWidth,
+                              )
+                            : _ChainImage(
+                                candidates: _photoCandidates(photos[i]),
+                                cacheWidth: _viewerCacheWidth,
+                                fit: BoxFit.fitWidth,
+                                naturalHeight: true,
+                                placeholder:
+                                    (BuildContext c, bool loading) =>
+                                        SizedBox(
+                                  height:
+                                      MediaQuery.of(c).size.width * 1.2 * _rollScale,
+                                  child: Center(
+                                      child: loading
+                                          ? const CircularProgressIndicator(
+                                              color: Colors.white)
+                                          : const Icon(Icons.broken_image,
+                                              color: Colors.white)),
+                                ),
+                              ),
+                      ),
+                    ),
+                  );
+                },
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else
             PageView.builder(
               controller: _pages,
+              // Pre-build neighbour pages so the slide lands on
+              // a decoded pic, not a spinner (preload queue
+              // below warms +2/+3 and the previous pic too).
+              allowImplicitScrolling: true,
               physics: _zoomed
                   ? const NeverScrollableScrollPhysics()
                   : const PageScrollPhysics(),
@@ -13842,6 +15059,8 @@ class _PhotoViewerState extends State<_PhotoViewer>
                   _page = i;
                   _zoomed = false;
                 });
+                _armBarTimer();
+                _schedulePreload();
                 _enhanceCurrent();
               },
               itemBuilder: (BuildContext context, int i) {
@@ -13849,6 +15068,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                     _enhancer == 'Off' ? null : _enhCache['${photos[i]}|$_enhancer'];
                 return GestureDetector(
                   behavior: HitTestBehavior.translucent,
+                  onTapUp: _tapAt,
                   onDoubleTapDown: (TapDownDetails d) =>
                       _doubleTapAt = d.localPosition,
                   onDoubleTap: _doubleTapZoom,
@@ -13858,6 +15078,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                   maxScale: 5,
                   panEnabled: true,
                   scaleEnabled: true,
+                  onInteractionStart: (_) => _barTimer?.cancel(),
                   onInteractionUpdate: (_) {
                     final bool z =
                         _zoom.value.getMaxScaleOnAxis() > 1.05;
@@ -13866,6 +15087,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                     }
                   },
                   onInteractionEnd: (_) {
+                    _armBarTimer();
                     // Pinched back to ~1x: snap clean, swipe again.
                     if (_zoom.value.getMaxScaleOnAxis() <= 1.05) {
                       _animateZoom(Matrix4.identity());
@@ -13882,7 +15104,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                           )
                         : _ChainImage(
                             candidates: _photoCandidates(photos[i]),
-                            cacheWidth: 1600,
+                            cacheWidth: _viewerCacheWidth,
                             fit: BoxFit.contain,
                             placeholder: (BuildContext c, bool loading) =>
                                 loading
@@ -13897,23 +15119,31 @@ class _PhotoViewerState extends State<_PhotoViewer>
               },
             ),
             if (_enhBusy)
-              const Positioned(
+              Positioned(
                 top: 16,
                 right: 16,
-                child: SizedBox(
+                child: AnimatedOpacity(
+                  opacity: _barState == 2 ? 0 : 1,
+                  duration: const Duration(milliseconds: 250),
+                  child: const SizedBox(
                   width: 22,
                   height: 22,
                   child: CircularProgressIndicator(
                       strokeWidth: 2.5, color: Colors.white),
+                  ),
                 ),
               ),
             // Old bottom pill bar: n / total, heart (Cum Vault),
             // Lens, download, quality enhancer, X (no expand button).
-            Positioned(
+            AnimatedPositioned(
+              duration: const Duration(milliseconds: 350),
+              curve: Curves.easeInOut,
               left: 0,
               right: 0,
-              bottom: 18,
-              child: Center(
+              bottom: _barState == 0 ? 18 : -110,
+              child: IgnorePointer(
+                ignoring: _barState != 0,
+                child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 430),
                   child: Padding(
@@ -13975,6 +15205,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                         onPressed: current.isEmpty
                             ? null
                             : () async {
+                                _armBarTimer();
                                 final bool saved =
                                     await VaultMeta.togglePic(current,
                                         title: widget.title,
@@ -14028,7 +15259,10 @@ class _PhotoViewerState extends State<_PhotoViewer>
                         ],
                       ),
                       initialValue: _enhancer,
+                      onOpened: () => _barTimer?.cancel(),
+                      onCanceled: _armBarTimer,
                       onSelected: (String v) {
+                        _armBarTimer();
                         setState(() => _enhancer = v);
                         setPref('phxEnh2', v);
                         _toast(v == 'Off'
@@ -14057,6 +15291,22 @@ class _PhotoViewerState extends State<_PhotoViewer>
                       ],
                     ),
                     IconButton(
+                      tooltip: _rolling ? 'Page mode' : 'Rolling mode',
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.all(6),
+                      constraints:
+                          const BoxConstraints(minWidth: 36, minHeight: 36),
+                      icon: Icon(
+                          _rolling
+                              ? Icons.swap_horiz_rounded
+                              : Icons.swap_vert_rounded,
+                          color: _rolling
+                              ? const Color(0xFFFF8FAB)
+                              : Colors.white,
+                          size: 20),
+                      onPressed: photos.isEmpty ? null : _toggleRolling,
+                    ),
+                    IconButton(
                       tooltip: 'Close',
                       icon: const Icon(Icons.close_rounded,
                           color: Colors.white, size: 20),
@@ -14073,6 +15323,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                     ),
                   ),
                 ),
+                ),
               ),
             ),
           ],
@@ -14080,6 +15331,100 @@ class _PhotoViewerState extends State<_PhotoViewer>
       ),
     );
   }
+}
+
+
+/// Per-pic zoom inside the rolling strip: double-tap zooms
+/// 2.5x into the tapped point (then pinch/pan work, strip
+/// scroll locks via onZoomChanged), double-tap or pinch back
+/// to 1x unlocks the roll. Scale stays OFF while unzoomed so
+/// a one-finger roll is never stolen by the zoom recogniser.
+class _RollZoom extends StatefulWidget {
+  const _RollZoom({required this.child, required this.onZoomChanged});
+  final Widget child;
+  final void Function(bool) onZoomChanged;
+  @override
+  State<_RollZoom> createState() => _RollZoomState();
+}
+
+class _RollZoomState extends State<_RollZoom>
+    with SingleTickerProviderStateMixin {
+  final TransformationController _zoom = TransformationController();
+  late final AnimationController _anim = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 220));
+  Animation<Matrix4>? _tween;
+  bool _zoomed = false;
+  Offset _doubleTapAt = Offset.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _anim.addListener(() {
+      final Animation<Matrix4>? t = _tween;
+      if (t != null) _zoom.value = t.value;
+    });
+  }
+
+  @override
+  void dispose() {
+    _anim.dispose();
+    _zoom.dispose();
+    super.dispose();
+  }
+
+  void _setZoomed(bool z) {
+    if (z == _zoomed) return;
+    setState(() => _zoomed = z);
+    widget.onZoomChanged(z);
+  }
+
+  void _animateTo(Matrix4 target) {
+    _tween = Matrix4Tween(begin: _zoom.value, end: target)
+        .animate(CurvedAnimation(parent: _anim, curve: Curves.easeOut));
+    _anim.forward(from: 0);
+  }
+
+  void _doubleTap() {
+    if (_zoom.value.getMaxScaleOnAxis() > 1.05) {
+      _animateTo(Matrix4.identity());
+      _setZoomed(false);
+    } else {
+      final Offset at = _doubleTapAt;
+      _animateTo(Matrix4.identity()
+        ..translateByDouble(at.dx, at.dy, 0, 1)
+        ..scaleByDouble(2.5, 2.5, 1, 1)
+        ..translateByDouble(-at.dx, -at.dy, 0, 1));
+      _setZoomed(true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onDoubleTapDown: (TapDownDetails d) =>
+            _doubleTapAt = d.localPosition,
+        onDoubleTap: _doubleTap,
+        child: InteractiveViewer(
+          transformationController: _zoom,
+          minScale: 1,
+          maxScale: 5,
+          panEnabled: _zoomed,
+          scaleEnabled: _zoomed,
+          onInteractionUpdate: (_) {
+            if (_zoomed &&
+                _zoom.value.getMaxScaleOnAxis() <= 1.05) {
+              _setZoomed(false);
+            }
+          },
+          onInteractionEnd: (_) {
+            if (_zoom.value.getMaxScaleOnAxis() <= 1.05) {
+              _animateTo(Matrix4.identity());
+              _setZoomed(false);
+            }
+          },
+          child: widget.child,
+        ),
+      );
 }
 
 // ---------------------------------------------------------------- shorts
