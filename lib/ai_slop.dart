@@ -369,7 +369,7 @@ const _embedInitJs = r'''
 try{if(document.body&&!document.getElementById('slopReady')){var m=document.createElement('div');m.id='slopReady';m.textContent='slopReady';m.style.display='none';document.body.appendChild(m);}}catch(e){}
 try{if(window.__slopCap)return;window.__slopCap=1;
 function setOut(v){try{var d=document.getElementById('slopOut');if(!d){d=document.createElement('div');d.id='slopOut';d.style.display='none';document.body.appendChild(d);}if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}
-function adCode(cb){try{fetch('https://perchance.org/api/getAccessCodeForAdPoweredStuff?__cacheBust='+Math.random(),{credentials:'include'}).then(function(r){return r.text();}).then(function(t){t=(t||'').trim();cb(/^[0-9a-f]{64}$/i.test(t)?t:'');}).catch(function(){cb('');});}catch(e){cb('');}}
+function adCode(cb){if(window.__adCode){cb(window.__adCode);return;}try{fetch('https://perchance.org/api/getAccessCodeForAdPoweredStuff?__cacheBust='+Math.random(),{credentials:'include'}).then(function(r){return r.text();}).then(function(t){t=(t||'').trim();cb(/^[0-9a-f]{64}$/i.test(t)?t:'');}).catch(function(){cb('');});}catch(e){cb('');}}
 var fid='';try{fid=JSON.parse(decodeURIComponent(location.hash.slice(1))).iframeId||'';}catch(e){}
 window.addEventListener('message',function(e){try{var d=e.data||{};
 if(d.type==='readyForData'&&fid)window.postMessage({type:'originNotify',frameId:fid},location.origin);
@@ -392,10 +392,21 @@ for(var j=0;j<links.length;j++){if((links[j].href||'').indexOf('downloadTemporar
 }catch(e){}},700);}catch(e){}})()
 ''';
 
+/// Debug probe inside the parent page: what the embed iframe shows
+/// and which messages it sent. Written into the page body as
+/// DIAG[...]DIAG so a failed tile can show why (Ruposh 2026-12-26).
+const _parentDiagJs = r'''
+var seen={};window.addEventListener('message',function(e){try{var t=(e.data&&e.data.type)||typeof e.data;seen[t]=(seen[t]||0)+1;}catch(x){}});
+setInterval(function(){try{var s='';try{var w=iframe.contentWindow;var dc=w.document;s='href='+String(w.location.href).slice(0,50)+' title='+(dc.title||'')+' text='+((dc.body&&dc.body.innerText)||'').split('\n').join(' ').slice(0,240);}catch(e){s='iframe unreadable: '+e;}
+var d=document.getElementById('diag');if(!d){d=document.createElement('div');d.id='diag';d.style.cssText='color:#fff;font:10px monospace';document.body.appendChild(d);}
+d.textContent='DIAG[msgs='+JSON.stringify(seen)+' | '+s+']DIAG';}catch(e){}},1500);
+''';
+
 class _SlopTile {
   Uint8List? bytes;
   bool failed = false;
   int? seed;
+  String diag = '';
 }
 
 class _SlopHistory {
@@ -438,6 +449,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   final _seedCtl = TextEditingController();
   int? _fixedSeed;
   double _lastGuidance = 7;
+  String _diagAcc = '';
   bool _generating = false;
   List<_SlopTile> _tiles = const [];
   int _genSeq = 0;
@@ -448,6 +460,36 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   String _lastRawPrompt = '';
   int _current = 0;
   static bool _embedWarmed = false;
+  static String _adCode = '';
+  static int _adCodeAt = 0;
+
+  /// Perchance's own page only hands the embed its access code
+  /// (getAccessCodeForAdPoweredStuff) when an ad is showing, so a
+  /// bare parent never gets one and the embed waits forever. The
+  /// code is fetched here the way a browser does (WebView, same
+  /// origin, no CORS) and handed to the embed, cached ~8 min
+  /// (valid ~10).
+  Future<String> _getAdCode() async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (_adCode.isNotEmpty && now - _adCodeAt < 8 * 60 * 1000) {
+      return _adCode;
+    }
+    final html = await nativeHiddenPage(
+        'https://perchance.org/api/getAccessCodeForAdPoweredStuff'
+        '?__cacheBust=${(now / 600000).round()}',
+        waitFor: 'slopReady',
+        timeoutSec: 20,
+        initJs: _embedInitJs);
+    final m = html == null
+        ? null
+        : RegExp(r'(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])')
+            .firstMatch(html);
+    if (m != null) {
+      _adCode = m.group(0)!;
+      _adCodeAt = now;
+    }
+    return _adCode;
+  }
   List<_SlopHistory> _history = const [];
   bool _savingAll = false;
   late final AnimationController _wave = AnimationController(
@@ -602,6 +644,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     // dataUrl). Top-level embed loads failed on his phone
     // (Retry, 0 ready) — no parent ever answered the handshake.
     // Attempt 2 is the old top-level load as a fallback lane.
+    _diagAcc = '';
     for (var attempt = 0; attempt < 2; attempt++) {
       final seed = _fixedSeed != null
           ? (_fixedSeed! + index).abs() % 2000000000
@@ -619,7 +662,10 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       }
     }
     if (!mounted || seq != _genSeq) return;
-    setState(() => _tiles[index].failed = true);
+    setState(() {
+      _tiles[index].failed = true;
+      _tiles[index].diag = _diagAcc;
+    });
   }
 
   Future<Uint8List?> _perchanceImage(String prompt, String negative,
@@ -651,15 +697,31 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     // last HTML the native side returns.
     // 70s: verify + embed queue + generation on a slow line can
     // pass the old 40s cap even when everything is working.
+    final ad = await _getAdCode();
+    final initJs = ad.isEmpty
+        ? _embedInitJs
+        : 'window.__adCode=${jsonEncode(ad)};$_embedInitJs';
     final html = await nativeHiddenPage(url,
         waitFor: 'data:image/jpeg;base64,/9j/',
         timeoutSec: parentMode ? 70 : 60,
-        initJs: _embedInitJs,
-        html: parentMode ? _parentHtml(payload) : '',
+        initJs: initJs,
+        html: parentMode ? _parentHtml(payload, ad) : '',
         baseUrl:
             parentMode ? 'https://image-generation.perchance.org/' : '');
-    if (html == null) return null;
-    return _imageFromEmbedHtml(html);
+    final tag = '${parentMode ? 'A1' : 'A2'}(ad:${ad.isEmpty ? 'none' : 'ok'})';
+    if (html == null) {
+      _diagAcc += '$tag: no page returned\n';
+      return null;
+    }
+    final img = await _imageFromEmbedHtml(html);
+    if (img == null) {
+      final m = RegExp(r'DIAG\[(.*?)\]DIAG', dotAll: true).firstMatch(html);
+      var t = m != null ? m.group(1)! : html;
+      t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (t.length > 420) t = t.substring(0, 420);
+      _diagAcc += '$tag: $t\n';
+    }
+    return img;
   }
 
   /// Parent page for the embed iframe, served (native
@@ -670,7 +732,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   /// receive the finished {dataUrl} message. Same-origin also
   /// lets it read the iframe DOM as a fallback (finished img /
   /// download link / blocked text) if the message never comes.
-  String _parentHtml(Map<String, Object?> payload) {
+  String _parentHtml(Map<String, Object?> payload, String adCode) {
+    final adJson = jsonEncode(adCode).replaceAll('<', r'\u003c');
     final json = jsonEncode(payload)
         .replaceAll('<', r'\u003c')
         .replaceAll('\u2028', r'\u2028')
@@ -684,7 +747,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         'if(!d){d=document.createElement("div");d.id="slopOut";'
         'd.style.display="none";document.body.appendChild(d);}'
         'if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}'
-        'function adCode(cb){try{fetch("https://perchance.org/api/getAccessCodeForAdPoweredStuff?__cacheBust="+Math.random(),'
+        'var AD=$adJson;'
+        'function adCode(cb){if(AD){cb(AD);return;}try{fetch("https://perchance.org/api/getAccessCodeForAdPoweredStuff?__cacheBust="+Math.random(),'
         '{credentials:"include"}).then(function(r){return r.text();}).then(function(t){t=(t||"").trim();'
         'cb(/^[0-9a-f]{64}\$/i.test(t)?t:"");}).catch(function(){cb("");});}catch(e){cb("");}}'
         'var iframe=document.createElement("iframe");'
@@ -729,6 +793,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         'if((links[j].href||"").indexOf("downloadTemporaryImage")>=0)'
         '{setOut(links[j].href);return;}'
         '}catch(e){}},700);'
+        '$_parentDiagJs'
         '</script></body></html>';
   }
 
@@ -1243,13 +1308,23 @@ class _AiSlopScreenState extends State<AiSlopScreen>
             _genOne(_genSeq, i, _lastPrompt, _lastNegative,
                 _lastResolution);
           },
-          child: const Column(
+          child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.refresh, color: Color(0xFFB79CFF), size: 34),
-                SizedBox(height: 6),
-                Text('Retry',
+                const Icon(Icons.refresh,
+                    color: Color(0xFFB79CFF), size: 34),
+                const SizedBox(height: 6),
+                const Text('Retry',
                     style: TextStyle(color: Colors.white54, fontSize: 14)),
+                if (t.diag.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+                    child: Text(t.diag,
+                        maxLines: 12,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white38, fontSize: 10)),
+                  ),
               ]),
         ),
       );
