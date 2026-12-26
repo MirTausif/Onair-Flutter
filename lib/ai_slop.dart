@@ -415,8 +415,6 @@ var t=(document.body?document.body.innerText:'')||'';
 if(t.indexOf('safety settings have blocked')>=0){setOut('slopError:blocked');return;}
 var links=document.links||[];
 for(var j=0;j<links.length;j++){if((links[j].href||'').indexOf('downloadTemporaryImage')>=0){setOut(links[j].href);return;}}
-var dg=document.getElementById('diag');if(!dg){dg=document.createElement('div');dg.id='diag';dg.style.display='none';document.body.appendChild(dg);}
-dg.textContent='DIAG[msgs='+JSON.stringify(seen)+' req='+lastReq+']DIAG';
 }catch(e){}},700);}catch(e){}})()
 ''';
 
@@ -426,7 +424,7 @@ dg.textContent='DIAG[msgs='+JSON.stringify(seen)+' req='+lastReq+']DIAG';
 const _parentDiagJs = r'''
 var seen={},lastReq='';window.addEventListener('message',function(e){try{var t=(e.data&&e.data.type)||typeof e.data;seen[t]=(seen[t]||0)+1;if(t==='textEncoderRequest')lastReq=JSON.stringify(e.data).slice(0,300);}catch(x){}});
 setInterval(function(){try{var s='';try{var w=iframe.contentWindow;var dc=w.document;s='href='+String(w.location.href).slice(0,50)+' title='+(dc.title||'')+' text='+((dc.body&&dc.body.innerText)||'').split('\n').join(' ').slice(0,240);}catch(e){s='iframe unreadable: '+e;}
-var d=document.getElementById('diag');if(!d){d=document.createElement('div');d.id='diag';d.style.cssText='color:#fff;font:10px monospace';document.body.appendChild(d);}
+var d=document.getElementById('slopDiag');if(!d){d=document.createElement('div');d.id='slopDiag';document.body.appendChild(d);}d.style.cssText='display:block;color:#fff;font:10px monospace';
 d.textContent='DIAG[msgs='+JSON.stringify(seen)+' req='+lastReq+' | '+s+']DIAG';}catch(e){}},1500);
 ''';
 
@@ -673,14 +671,23 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         waitFor: 'slopReady',
         timeoutSec: 15,
         initJs: _embedInitJs);
+    // Warm perchance.org itself top-level too: the API lane
+    // loads perchance.org/perchance-ai-api top-level (fix4),
+    // and a first-ever perchance.org load inside that job can
+    // spend it on a Cloudflare check instead of generating.
+    // A plain top-level visit first seats the clearance
+    // cookie in the WebView profile (the official-API usage
+    // examples warm up the same way).
+    await nativeHiddenPage('https://perchance.org/',
+        waitFor: 'slopReady', timeoutSec: 15, initJs: _embedInitJs);
     if (html != null) _embedWarmed = true;
   }
 
   Future<void> _genOne(int seq, int index, String prompt,
       String negative, String resolution) async {
     // Attempt 1 is Perchance's official Image API page
-    // (perchance.org/perchance-ai-api) in an iframe inside a
-    // parent page we control. Phone diag 2026-12-26 proved the
+    // (perchance.org/perchance-ai-api) loaded top-level.
+    // Phone diag 2026-12-26 proved the
     // bare embed now posts a textEncoderRequest to its parent
     // and dies ("this page didn't answer in time") when nobody
     // answers — that answer comes from Perchance's own page
@@ -720,12 +727,11 @@ class _AiSlopScreenState extends State<AiSlopScreen>
 
   /// Official Image API lane: perchance.org/perchance-ai-api
   /// with prompt/negativePrompt/resolution/guidanceScale/seed/
-  /// format=json/id, iframed inside our parent page (served
-  /// from perchance.org origin, which native already allows).
+  /// format=json/id, loaded top-level like a browser visit.
   /// The API page's own runtime answers the embed's
   /// textEncoderRequest / ad-code / Turnstile steps that our
-  /// fake parent cannot, and posts the result back / shows it
-  /// as JSON with a permanent uploads.dev URL.
+  /// fake parent cannot, and shows the result as JSON with a
+  /// permanent uploads.dev URL.
   Future<Uint8List?> _perchanceApiImage(String prompt, String negative,
       String resolution, int seed) async {
     final id = 'slop${math.Random().nextInt(1 << 30)}';
@@ -745,12 +751,22 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       _diagAcc += 'A1(api): prompt too long for API lane\n';
       return null;
     }
+    // Top-level, NOT iframed in a fake parent (fix4, phone
+    // diag 2026-12-26: A1 msgs={} — the API iframe inside
+    // our loadDataWithBaseURL parent sent the parent no
+    // message at all and never generated; A2's bare embed
+    // dies on textEncoderRequest, which only Perchance's
+    // own page runtime answers). Visiting the API URL
+    // top-level is the plain browser visit the docs show:
+    // the page's own runtime -> sandbox -> embed hierarchy
+    // runs for real, answers textEncoder/ad-code/Turnstile
+    // itself, and shows the result JSON (ok/id/url) in the
+    // page, where _apiInitJs seats it. No framing, no
+    // spoofed origin, no parent handshake to fake.
     final html = await nativeHiddenPage(url,
         waitFor: 'slopDone:',
         timeoutSec: 80,
-        initJs: _embedInitJs,
-        html: _apiParentHtml(url, id),
-        baseUrl: 'https://perchance.org/');
+        initJs: _apiInitJs(id));
     if (html == null) {
       _diagAcc += 'A1(api): no page returned\n';
       return null;
@@ -766,115 +782,130 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     return img;
   }
 
-  String _apiParentHtml(String url, String id) {
-    final srcJson = jsonEncode(url).replaceAll('<', r'\u003c');
+  /// Injected into the top-level API page. Three result
+  /// channels, because the top document's innerText alone is
+  /// unproven: the generator output lives in a cross-origin
+  /// sandbox iframe, so its JSON may never reach the top
+  /// page text (verify 2026-12-26, must-fix 3).
+  ///  1. postMessage: the official API channel. A result
+  ///     message ({result:{id,ok,url}} or flat {id,ok,url},
+  ///     object or JSON string) seats only from a
+  ///     perchance.org origin AND with this tile's exact
+  ///     random id — another frame/tile can never seat here.
+  ///  2. Page/iframe text: this tile's own id + "ok":true +
+  ///     uploads.dev URL in one bounded window (top innerText
+  ///     and textContent, plus any same-origin readable
+  ///     iframe; cross-origin sandbox throws and is skipped).
+  ///     Docs/example content carries a null id and the
+  ///     example hash, so it can never seat.
+  ///  3. Image capture: a finished <img> (data:/blob:, or
+  ///     https with the seed= alt marker, or a NEW
+  ///     uploads.dev image that was not in the first-ticks
+  ///     docs snapshot) or a downloadTemporaryImage link, in
+  ///     the top document or a readable iframe.
+  /// Seats slopDone:<url>, slopError: on ok:false / blocked,
+  /// and keeps a visible #slopDiag (href/title/text + message
+  /// types seen) so a failed tile shows why, not silence.
+  /// The diag text is stripped before scanning, so a rejected
+  /// message copied into the diag can never seat via channel 2.
+  String _apiInitJs(String id) {
     final idJson = jsonEncode(id).replaceAll('<', r'\u003c');
-    return '<!doctype html><html><head><meta name="viewport" '
-        'content="width=device-width,initial-scale=1"></head>'
-        '<body style="margin:0;background:#111"><script>'
-        "try{localStorage.okayToShowNsfwUntil='9999999999999';}catch(e){}"
-        'var SRC=$srcJson;var ID=$idJson;'
+    return "try{localStorage.okayToShowNsfwUntil='9999999999999';}catch(e){}"
+        'try{if(!document.getElementById("slopReady"))document.body'
+        '.insertAdjacentHTML("beforeend",'
+        '"<div id=slopReady style=display:none>slopReady</div>");}'
+        'catch(e){}'
+        '(function(){try{if(window.__slopApi)return;window.__slopApi=1;'
+        'var ID=$idJson;var seen={},lastMsg="",initImgs={},ticks=0;'
+        'var EX="c31bbf6118cf25d3577330b0b363b889";'
         'function setOut(v){try{if(v&&v.indexOf("slopError:")!==0)'
         'v="slopDone:"+v;var d=document.getElementById("slopOut");'
         'if(!d){d=document.createElement("div");d.id="slopOut";'
         'd.style.display="none";document.body.appendChild(d);}'
         'if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}'
-        'var seen={},lastReq="";'
-        'function adCode(cb){try{fetch("https://perchance.org/api/getAccessCodeForAdPoweredStuff?__cacheBust="+Math.random(),'
-        '{credentials:"include"}).then(function(r){return r.text();})'
-        '.then(function(t){t=(t||"").trim();'
-        'cb(/^[0-9a-f]{64}\$/i.test(t)?t:"");})'
-        '.catch(function(){cb("");});}catch(e){cb("");}}'
-        'var iframe=document.createElement("iframe");'
-        'iframe.style.cssText="width:100vw;height:100vh;border:0;display:block";'
-        'iframe.setAttribute("allow","cross-origin-isolated; autoplay; encrypted-media");'
+        'function seatUrl(u){if(typeof u==="string"&&'
+        'u.indexOf(EX)<0&&u.indexOf("https://")===0&&'
+        'u.indexOf("uploads.dev/")>=0)setOut(u);}'
+        'function tryResult(o){try{if(!o||typeof o!=="object")return false;'
+        'var r=(o.result&&typeof o.result==="object")?o.result:o;'
+        'var rid=r.id||o.id;if(rid!==ID)return false;'
+        'if(r.ok===false){setOut("slopError:api");return true;}'
+        'if(r.ok===true){seatUrl(r.url||r.imageUrl||r.src||"");'
+        'return true;}}catch(e){}return false;}'
         'window.addEventListener("message",function(e){try{'
-        'var d=e.data||{};var t=d.type||typeof d;'
+        'var d=e.data;var t=(d&&d.type)||(d&&d.api)||typeof d;'
         'seen[t]=(seen[t]||0)+1;'
-        'if(t==="textEncoderRequest")lastReq=JSON.stringify(d).slice(0,300);'
-        // Only a perchance.org origin may talk to this tile;
-        // the ad code is never handed to any other frame.
-        'if(!/^https:\\/\\/([a-z0-9-]+\\.)*perchance\\.org\$/.test(e.origin||""))return;'
-        'if(t==="plsGibAccessCodeForAdPoweredStuff"&&e.source)'
-        'adCode(function(c){if(c)try{e.source.postMessage('
-        '{type:"okayYouMayHaveCodeForAdPoweredStuff\\u2661",code:c},e.origin);}catch(x){}});'
-        // Seating needs all three: the API iframe itself as
-        // source, a perchance.org origin (above), and this
-        // tile's exact id. A message with no id, another
-        // frame's image, or the docs example never seats; the
-        // DOM poll below is the fallback if the real result
-        // message arrives from a nested frame instead.
-        'if(e.source!==iframe.contentWindow)return;'
-        'var mid=d.id||(d.result&&d.result.id)||(d.data&&d.data.id);'
-        'if(mid!==ID)return;'
-        'var cands=[d,d.result,d.data];'
-        'for(var i=0;i<cands.length;i++){var c=cands[i];'
-        'if(!c||typeof c!=="object")continue;'
-        'if(typeof c.dataUrl==="string"&&c.dataUrl.indexOf("data:image/")===0)'
-        '{setOut(c.dataUrl);return;}'
-        'if(typeof c.url==="string"&&/uploads\\.dev\\//.test(c.url)'
-        '&&c.url.indexOf("c31bbf6118cf25d3577330b0b363b889")<0)'
-        '{setOut(c.url);return;}}'
+        'if(!/^https:\\/\\/([a-z0-9-]+\\.)*perchance\\.org\$/'
+        '.test(e.origin||""))return;'
+        'var o=d;if(typeof d==="string"){try{o=JSON.parse(d);}'
+        'catch(x){o=null;}}'
+        'tryResult(o);lastMsg=(JSON.stringify(d)||"").slice(0,160);'
         '}catch(err){}});'
-        'iframe.src=SRC;document.body.appendChild(iframe);'
-        'var chalTicks=0,initial=null,initialImg=null,initialBad=false,snapAt=0;'
-        'setInterval(function(){try{'
-        'var doc=iframe.contentDocument;'
-        'var dg=document.getElementById("diag");'
-        'if(!dg){dg=document.createElement("div");dg.id="diag";'
-        'dg.style.cssText="color:#fff;font:10px monospace";'
-        'document.body.appendChild(dg);}'
-        'if(!doc||!doc.body)return;'
-        'var href="";try{href=String(iframe.contentWindow.location.href);}catch(e){}'
-        'var text=doc.body.innerText||"";'
-        'dg.textContent="DIAG[api msgs="+JSON.stringify(seen)'
-        '+" req="+lastReq+" | href="+href.slice(0,50)'
-        '+" title="+(doc.title||"")+" text="'
-        '+text.split("\\n").join(" ").slice(0,240)+"]DIAG";'
-        'if(/just a moment|checking (your )?browser/i.test(doc.title||""))'
-        '{if(++chalTicks>40)setOut("slopError:challenge");return;}'
-        'chalTicks=0;'
+        'function scanText(text){try{'
         'if(text.indexOf("safety settings have blocked")>=0)'
-        '{setOut("slopError:blocked");return;}'
-        'if(href.indexOf("perchance-ai-api")<0)return;'
-        'var urls=text.match(/https:\\/\\/(?:user\\.)?uploads\\.dev\\/file\\/[A-Za-z0-9._-]+/g)||[];'
-        'var bad=/"ok"\\s*:\\s*false/.test(text);'
-        // A result/error JSON carrying this tile\'s own id is
-        // never docs content, so it seats at once — even if
-        // the iframe only became readable after generation
-        // finished, or inside the docs-settle window below.
-        'if(text.indexOf("\\""+ID+"\\"")>=0){'
-        'if(bad){setOut("slopError:api");return;}'
-        'if(/"ok"\\s*:\\s*true/.test(text))'
-        'for(var i=0;i<urls.length;i++){var u=urls[i];'
-        'if(u.indexOf("c31bbf6118cf25d3577330b0b363b889")<0)'
-        '{setOut(u);return;}}}'
-        // Snapshot the docs content whenever the iframe first
-        // becomes readable — no 10s deadline after which the
-        // first uploads.dev URL seated unguarded — then keep
-        // absorbing for 6s while the docs finish rendering,
-        // so late docs URLs/images/ok:false are initial
-        // content, not this tile\'s result or failure. Only a
-        // URL/image appearing after that settle seats here;
-        // the id-matched message above covers a faster result.
-        'if(initial===null){initial={};initialImg={};snapAt=Date.now();}'
-        'if(Date.now()-snapAt<6000){initialBad=initialBad||bad;'
-        'for(var i=0;i<urls.length;i++)initial[urls[i]]=1;'
-        'for(var j=0;j<doc.images.length;j++)initialImg[doc.images[j].src]=1;'
-        'return;}'
-        'if(bad&&!initialBad){setOut("slopError:api");return;}'
-        'for(var i=0;i<urls.length;i++){var u=urls[i];'
-        'if(u.indexOf("c31bbf6118cf25d3577330b0b363b889")>=0)continue;'
-        'if(initial[u])continue;setOut(u);return;}'
-        'for(var j=0;j<doc.images.length;j++){var im=doc.images[j];'
-        'var src=im.src||"";'
-        'if(initialImg[src])continue;'
-        'if(src.indexOf("c31bbf6118cf25d3577330b0b363b889")>=0)continue;'
-        'if(im.complete&&im.naturalWidth>=200&&'
-        '(src.indexOf("data:image/")===0||/uploads\\.dev\\//.test(src)))'
-        '{setOut(src);return;}}'
-        '}catch(e){}},700);'
-        '</script></body></html>';
+        '{setOut("slopError:blocked");return true;}'
+        'var at=text.indexOf(ID);if(at<0)return false;'
+        'var win=text.slice(Math.max(0,at-800),at+1200);'
+        'if(/"ok"\\s*:\\s*false/.test(win))'
+        '{setOut("slopError:api");return true;}'
+        'if(!/"ok"\\s*:\\s*true/.test(win))return false;'
+        'var urls=win.match(/https:\\/\\/(?:(?:aigc|user)\\.uploads'
+        '\\.dev\\/image|(?:user\\.)?uploads\\.dev\\/file)'
+        '\\/[A-Za-z0-9._-]+/g)||[];'
+        'for(var i=0;i<urls.length;i++){'
+        'if(urls[i].indexOf(EX)<0){setOut(urls[i]);return true;}}'
+        '}catch(e){}return false;}'
+        'function scanDoc(doc){try{'
+        'var imgs=doc.images||[];'
+        'for(var i=0;i<imgs.length;i++){var im=imgs[i],src=im.src||"";'
+        'if(!src||src.indexOf(EX)>=0)continue;'
+        'if(ticks<=3){initImgs[src]=1;continue;}'
+        'if(!im.complete||im.naturalWidth<400)continue;'
+        'var marker=src.indexOf("data:image/")===0||'
+        'src.indexOf("blob:")===0||'
+        '((im.alt||"").indexOf("seed=")>=0&&'
+        'src.indexOf("https://")===0);'
+        'if(marker){if(src.indexOf("blob:")===0){'
+        'fetch(src).then(function(r){return r.blob();})'
+        '.then(function(b){var fr=new FileReader();'
+        'fr.onload=function(){setOut(fr.result);};'
+        'fr.readAsDataURL(b);}).catch(function(){});}'
+        'else setOut(src);return true;}'
+        'if(src.indexOf("uploads.dev/")>=0&&!initImgs[src])'
+        '{setOut(src);return true;}}'
+        'var links=doc.links||[];'
+        'for(var j=0;j<links.length;j++){var href=links[j].href||"";'
+        'if(href.indexOf("downloadTemporaryImage")<0||'
+        'href.indexOf(EX)>=0)continue;'
+        'if(ticks<=3){initImgs[href]=1;continue;}'
+        'if(!initImgs[href]){setOut(href);return true;}}'
+        '}catch(e){}return false;}'
+        'setInterval(function(){try{ticks++;'
+        'var text=(document.body?document.body.innerText:"")||"";'
+        'text=text.replace(/DIAG\\[[\\s\\S]*?\\]DIAG/g," ");'
+        'var all=text;try{all=(text+" "+'
+        '(document.body.textContent||""))'
+        '.replace(/DIAG\\[[\\s\\S]*?\\]DIAG/g," ");}catch(e){}'
+        'if(!document.getElementById("slopDiag"))document.body'
+        '.insertAdjacentHTML("beforeend","<div id=slopDiag></div>");'
+        'var dg=document.getElementById("slopDiag");'
+        'dg.style.cssText="display:block;font:10px monospace";'
+        'dg.textContent="DIAG[api href="+location.href.slice(0,50)'
+        '+" t="+(document.title||"")'
+        '+" msgs="+JSON.stringify(seen)+" last="+lastMsg'
+        '+" text="+text.split("\\n").join(" ").slice(0,200)+"]DIAG";'
+        'if(scanText(all))return;'
+        'if(scanDoc(document))return;'
+        'var fr=document.getElementsByTagName("iframe");'
+        'for(var i=0;i<fr.length;i++){try{'
+        'var doc=fr[i].contentWindow.document;'
+        'if(!doc||!doc.body)continue;'
+        'var ft=(doc.body.innerText||"")'
+        '.replace(/DIAG\\[[\\s\\S]*?\\]DIAG/g," ");'
+        'if(scanText(ft))return;'
+        'if(scanDoc(doc))return;'
+        '}catch(e){}}'
+        '}catch(e){}},700);}catch(e){}})()';
   }
 
   Future<Uint8List?> _perchanceImage(String prompt, String negative,
@@ -969,6 +1000,20 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         'if(d.type==="finished"&&e.source===iframe.contentWindow'
         '&&typeof d.dataUrl==="string"'
         '&&d.dataUrl.indexOf("data:image/")===0)setOut(d.dataUrl);'
+        // Best-effort textEncoder answer: if the request
+        // carries plain text, return its UTF-8 bytes under
+        // every plausible field name. If it wants a CLIP
+        // embedding instead, only Perchance's runtime can
+        // compute it — that is why A1 (real runtime) is the
+        // main lane and this stays a fallback; the diag
+        // req= payload shows the exact shape on failure.
+        'if(d.type==="textEncoderRequest"&&iframe.contentWindow){'
+        'var tx=d.text||d.prompt||d.input||d.value||"";'
+        'if(typeof tx==="string"&&tx){try{'
+        'var by=Array.from(new TextEncoder().encode(tx));'
+        'iframe.contentWindow.postMessage({type:"textEncoderResponse",'
+        'id:d.id,frameId:fid,bytes:by,encoded:by,result:by,text:tx},e.origin);'
+        '}catch(x){}}}'
         'if(d.type==="plsGibAccessCodeForAdPoweredStuff")adCode(function(c){'
         'if(c&&iframe.contentWindow)iframe.contentWindow.postMessage('
         '{type:"okayYouMayHaveCodeForAdPoweredStuff\\u2661",code:c},e.origin);});'
@@ -1809,9 +1854,9 @@ class _SlopViewerState extends State<_SlopViewer> {
 
 /// Generating tile: a field of bright dots rippling in a wave
 /// under a light blur, like a video forming out of static.
-/// Clearer on Ruposh's phone verdict: bigger, brighter dots at
-/// a fixed spacing (not a fixed 9x9 stretched over a big tile),
-/// less blur, and a label on the image being made now. Waiting
+/// Small balls in an irregular random wave (Ruposh phone
+/// verdict 2026-12-26), light blur, and a label on the image
+/// being made now. Waiting
 /// images run the same wave dimmer.
 class _DotWaveTile extends StatelessWidget {
   const _DotWaveTile(
@@ -1866,24 +1911,44 @@ class _DotWavePainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     canvas.drawRect(
         Offset.zero & size, Paint()..color = const Color(0xFF120B24));
-    // Fixed ~26px spacing at any tile size, so dots stay round
-    // and readable on the big one-by-one tiles.
-    final cols = math.max(6, (size.width / 26).round());
-    final rows = math.max(6, (size.height / 26).round());
+    // Small balls, irregular elomelo wave (Ruposh phone
+    // verdict 2026-12-26: balls were too big, wave too
+    // regular). Fixed ~15px spacing; each dot gets a
+    // deterministic pseudo-random phase/size/jitter from
+    // its grid position, and two travelling waves cross at
+    // different angles/speeds, so the field ripples
+    // randomly instead of one neat diagonal sweep. The
+    // hash is fixed per dot, so dots shimmer in place
+    // rather than flickering to new random values.
+    final cols = math.max(10, (size.width / 15).round());
+    final rows = math.max(10, (size.height / 15).round());
     final dx = size.width / cols, dy = size.height / rows;
     final dim = active ? 1.0 : .45;
+    double hash(int x, int y, int k) {
+      var h = (x * 374761393 + y * 668265263 + index * 974634211 +
+              k * 2246822519) &
+          0x7fffffff;
+      h = (h ^ (h >> 13)) * 1274126177 & 0x7fffffff;
+      return (h % 10000) / 10000.0;
+    }
+
     for (var y = 0; y < rows; y++) {
       for (var x = 0; x < cols; x++) {
-        final phase = (x + y) / (cols + rows) + index * .13;
-        final s = .5 + .5 * math.sin((t - phase) * math.pi * 2);
-        final r = (1.8 + 4.2 * s) * (active ? 1 : .8);
+        final h1 = hash(x, y, 1), h2 = hash(x, y, 2), h3 = hash(x, y, 3);
+        final w1 = math.sin((t * 1.0 - (x * .055 + y * .021) - h1 * .35) *
+            math.pi * 2);
+        final w2 = math.sin((t * 1.7 + (x * .017 - y * .063) + h2 * .5) *
+            math.pi * 2);
+        final s = (.5 + .32 * w1 + .18 * w2).clamp(0.0, 1.0).toDouble();
+        final r = (0.7 + 1.9 * s) * (0.65 + 0.7 * h3) * (active ? 1 : .8);
         canvas.drawCircle(
-          Offset(dx * (x + .5), dy * (y + .5)),
+          Offset(dx * (x + .5 + (h2 - .5) * .35),
+              dy * (y + .5 + (h1 - .5) * .35)),
           r,
           Paint()
             ..color = Color.lerp(const Color(0xFF6D3DF5),
                     const Color(0xFFF0E8FF), s)!
-                .withValues(alpha: (.5 + .5 * s) * dim),
+                .withValues(alpha: (.35 + .65 * s) * dim),
         );
       }
     }

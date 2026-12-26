@@ -1535,6 +1535,13 @@ class MainActivity : FlutterActivity() {
                 "var out=document.getElementById('slopOut');" +
                 "var h=out?out.textContent:'';" +
                 "if(document.getElementById('slopReady'))h+=' slopReady';" +
+                // Diag explicitly: it sits at the end of body,
+                // past the 1200-char snippet on a big page, and
+                // a display:none diag never shows in innerText
+                // at all (phone diag 2026-12-26: A2 showed only
+                // 'slopReady', hiding why it failed).
+                "var dg=document.getElementById('slopDiag');" +
+                "if(dg)h+=' '+dg.textContent;" +
                 "h+=' '+((document.body?document.body.innerText:'')||'').slice(0,1200);" +
                 "return JSON.stringify({r:r,t:t,n:h.length,h:h})}" +
                 "catch(e){return ''}})()"
