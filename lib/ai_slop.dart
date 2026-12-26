@@ -686,7 +686,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         'if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}'
         'function adCode(cb){try{fetch("https://perchance.org/api/getAccessCodeForAdPoweredStuff?__cacheBust="+Math.random(),'
         '{credentials:"include"}).then(function(r){return r.text();}).then(function(t){t=(t||"").trim();'
-        'cb(/^[0-9a-f]{64}$/i.test(t)?t:"");}).catch(function(){cb("");});}catch(e){cb("");}}'
+        'cb(/^[0-9a-f]{64}\$/i.test(t)?t:"");}).catch(function(){cb("");});}catch(e){cb("");}}'
         'var iframe=document.createElement("iframe");'
         'iframe.style.cssText="width:100vw;height:100vh;border:0;display:block";'
         'iframe.setAttribute("allow","cross-origin-isolated; autoplay; encrypted-media");'
