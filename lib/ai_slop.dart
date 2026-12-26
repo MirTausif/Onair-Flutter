@@ -429,7 +429,7 @@ var t=(document.body?document.body.innerText:'')||'';
 if(t.indexOf('safety settings have blocked')>=0){setOut('slopError:blocked');return;}
 var links=document.links||[];
 for(var j=0;j<links.length;j++){if((links[j].href||'').indexOf('downloadTemporaryImage')>=0){setOut(links[j].href);return;}}
-}catch(e){}},700);}catch(e){}})()
+}catch(e){}},350);}catch(e){}})()
 ''';
 
 /// API page injection. MUST stay under 4000 characters: the
@@ -478,7 +478,7 @@ var dg=document.getElementById('slopDiag');if(!dg){document.body.insertAdjacentH
 dg.style.cssText='display:block;font:10px monospace';
 dg.textContent='DIAG[api href='+location.href.slice(0,50)+' t='+(document.title||'')+' msgs='+JSON.stringify(seen)+' last='+last+' text='+tx.split('\n').join(' ').slice(0,120)+']DIAG';
 if(scanText(al))return;scanDoc(document);
-}catch(e){}},700);}catch(e){}})()
+}catch(e){}},350);}catch(e){}})()
 ''';
 
 /// Debug probe inside the parent page: what the embed iframe shows
@@ -491,9 +491,19 @@ var d=document.getElementById('slopDiag');if(!d){d=document.createElement('div')
 d.textContent='DIAG[msgs='+JSON.stringify(seen)+' req='+lastReq+' | '+s+']DIAG';}catch(e){}},1500);
 ''';
 
+/// Per-tile diagnostic bucket. All tiles generate in
+/// parallel now, so diag text must never be shared state:
+/// one tile's failure text in another tile's Retry box
+/// would send Ruposh chasing the wrong lane.
+class _SlopDiag {
+  String acc = '';
+  String fetch = '';
+}
+
 class _SlopTile {
   Uint8List? bytes;
   bool failed = false;
+  bool active = false;
   int? seed;
   String diag = '';
 }
@@ -538,8 +548,6 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   final _seedCtl = TextEditingController();
   int? _fixedSeed;
   double _lastGuidance = 7;
-  String _diagAcc = '';
-  String _fetchDiag = '';
   bool _generating = false;
   List<_SlopTile> _tiles = const [];
   int _genSeq = 0;
@@ -550,6 +558,10 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   String _lastRawPrompt = '';
   int _current = 0;
   static bool _embedWarmed = false;
+  static Future<void>? _warmFuture;
+  static Future<String>? _adFuture;
+  static final HttpClient _imgClient = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 15);
   static String _adCode = '';
   static int _adCodeAt = 0;
 
@@ -559,11 +571,19 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   /// code is fetched here the way a browser does (WebView, same
   /// origin, no CORS) and handed to the embed, cached ~8 min
   /// (valid ~10).
-  Future<String> _getAdCode() async {
+  Future<String> _getAdCode() {
     final now = DateTime.now().millisecondsSinceEpoch;
     if (_adCode.isNotEmpty && now - _adCodeAt < 8 * 60 * 1000) {
-      return _adCode;
+      return Future.value(_adCode);
     }
+    // Parallel tiles reaching the fallback lane together
+    // share one access-code fetch instead of stampeding it.
+    return _adFuture ??= _fetchAdCode(now).whenComplete(() {
+      _adFuture = null;
+    });
+  }
+
+  Future<String> _fetchAdCode(int now) async {
     final html = await nativeHiddenPage(
         'https://perchance.org/api/getAccessCodeForAdPoweredStuff'
         '?__cacheBust=${(now / 600000).round()}',
@@ -691,19 +711,25 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     _runGenerate(seq, styled, negative, resolution);
   }
 
-  /// One image at a time, top to bottom (Ruposh 2026-12-26).
-  /// Parallel embeds queue inside Perchance itself ("waiting for
-  /// another embed... 30s" on the website) and every tile then
-  /// died on the old 40s cap — 0 of 6 on his phone. Sequential
-  /// also gives each embed the full verify/generate lane.
+  /// ALL tiles in parallel (Ruposh 2026-12-27: ~1min+ for
+  /// one image sequential). The old sequential rule came
+  /// from parallel embeds dying on a 40s cap; the lane cap
+  /// is 80s now and the native hidden-page queue runs 3
+  /// pages at once, queueing the rest — page load, verify
+  /// and Perchance's own queue overlap instead of stacking
+  /// tile after tile. queueSec tells the Dart bridge how
+  /// long this tile may legitimately wait for a native
+  /// slot (waves of 3) so a queued tile is not timed out
+  /// by Dart while native is still going to run it.
   Future<void> _runGenerate(int seq, String prompt, String negative,
       String resolution) async {
     await _warmEmbed();
-    for (var i = 0; i < _tiles.length; i++) {
-      if (!mounted || seq != _genSeq) return;
-      setState(() => _current = i);
-      await _genOne(seq, i, prompt, negative, resolution);
-    }
+    if (!mounted || seq != _genSeq) return;
+    await Future.wait([
+      for (var i = 0; i < _tiles.length; i++)
+        _genOne(seq, i, prompt, negative, resolution,
+            queueSec: (i ~/ 3) * 90 + 30),
+    ]);
     if (!mounted || seq != _genSeq) return;
     setState(() => _generating = false);
     final ok = _tiles.where((t) => t.bytes != null).length;
@@ -721,34 +747,35 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   /// inject it, so a failed warm-up is not fatal.
   Future<void> _warmEmbed() async {
     if (_embedWarmed) return;
-    // This top-level embed load is what seats the safety
-    // setting on the embed's OWN origin
-    // (image-generation.perchance.org) in the WebView profile;
-    // the API lane's parent page is perchance.org, a different
-    // origin, so its localStorage write alone cannot unblock
-    // the embed inside it. Only mark warmed when the load
-    // actually returned, so a failed warm-up retries on the
-    // next generate instead of leaving 18+ filtered all
-    // session (must-fix 2026-12-26).
-    final html = await nativeHiddenPage(
-        'https://image-generation.perchance.org/embed',
-        waitFor: 'slopReady',
-        timeoutSec: 15,
-        initJs: _embedInitJs);
-    // Warm perchance.org itself top-level too: the API lane
-    // loads perchance.org/perchance-ai-api top-level (fix4),
-    // and a first-ever perchance.org load inside that job can
-    // spend it on a Cloudflare check instead of generating.
-    // A plain top-level visit first seats the clearance
-    // cookie in the WebView profile (the official-API usage
-    // examples warm up the same way).
-    await nativeHiddenPage('https://perchance.org/',
-        waitFor: 'slopReady', timeoutSec: 15, initJs: _embedInitJs);
-    if (html != null) _embedWarmed = true;
+    // Shared in-flight warm-up: prompt-focus warm and a fast
+    // Generate tap join the same loads, never double them.
+    await (_warmFuture ??= _doWarm());
+    // A failed warm-up retries on the next generate instead
+    // of leaving 18+ filtered all session (must-fix
+    // 2026-12-26); only success is remembered.
+    if (!_embedWarmed) _warmFuture = null;
+  }
+
+  Future<void> _doWarm() async {
+    // Both loads in parallel (native queue runs 3 pages):
+    // sequential warm-up put two page loads in front of
+    // tile 1. The embed load seats the safety setting on
+    // the embed's OWN origin (image-generation.perchance.org);
+    // the perchance.org load seats the Cloudflare clearance
+    // cookie so the API lane's first job generates instead
+    // of spending itself on a check.
+    final results = await Future.wait([
+      nativeHiddenPage('https://image-generation.perchance.org/embed',
+          waitFor: 'slopReady', timeoutSec: 15, initJs: _embedInitJs),
+      nativeHiddenPage('https://perchance.org/',
+          waitFor: 'slopReady', timeoutSec: 15, initJs: _embedInitJs),
+    ]);
+    if (results[0] != null) _embedWarmed = true;
   }
 
   Future<void> _genOne(int seq, int index, String prompt,
-      String negative, String resolution) async {
+      String negative, String resolution,
+      {int queueSec = 0}) async {
     // Attempt 1 is Perchance's official Image API page
     // (perchance.org/perchance-ai-api) loaded top-level.
     // Phone diag 2026-12-26 proved the
@@ -764,21 +791,37 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     // Attempt 2 is the previous embed-in-our-parent lane, kept
     // as fallback (it is the lane with the 18+ safety setting
     // seated in the embed's own localStorage).
-    _diagAcc = '';
-    _fetchDiag = '';
+    final diag = _SlopDiag();
+    if (mounted && seq == _genSeq) {
+      setState(() => _tiles[index].active = true);
+    }
     for (var attempt = 0; attempt < 2; attempt++) {
       final seed = _fixedSeed != null
           ? (_fixedSeed! + index).abs() % 2000000000
           : math.Random().nextInt(1000000000);
-      final bytes = attempt == 0
-          ? await _perchanceApiImage(prompt, negative, resolution, seed)
-          : await _perchanceImage(prompt, negative, resolution, seed);
+      Uint8List? bytes;
+      try {
+        bytes = attempt == 0
+            ? await _perchanceApiImage(
+                prompt, negative, resolution, seed, diag, queueSec)
+            : await _perchanceImage(
+                prompt, negative, resolution, seed, diag, queueSec);
+      } catch (e) {
+        // One tile throwing must not wedge the parallel
+        // batch or leave _generating stuck on.
+        diag.acc += 'lane error: $e\n';
+      }
       if (!mounted || seq != _genSeq) return;
       if (bytes != null) {
         setState(() {
           _tiles[index].bytes = bytes;
           _tiles[index].failed = false;
+          _tiles[index].active = false;
           _tiles[index].seed = seed;
+          _current = _tiles
+              .where((t) => t.bytes != null || t.failed)
+              .length
+              .clamp(0, _tiles.length - 1);
         });
         return;
       }
@@ -786,7 +829,12 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     if (!mounted || seq != _genSeq) return;
     setState(() {
       _tiles[index].failed = true;
-      _tiles[index].diag = _diagAcc;
+      _tiles[index].active = false;
+      _tiles[index].diag = diag.acc;
+      _current = _tiles
+          .where((t) => t.bytes != null || t.failed)
+          .length
+          .clamp(0, _tiles.length - 1);
     });
   }
 
@@ -798,7 +846,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   /// fake parent cannot, and shows the result as JSON with a
   /// permanent uploads.dev URL.
   Future<Uint8List?> _perchanceApiImage(String prompt, String negative,
-      String resolution, int seed) async {
+      String resolution, int seed, _SlopDiag diag, int queueSec) async {
     final id = 'slop${math.Random().nextInt(1 << 30)}';
     final guidance = _lastGuidance == _lastGuidance.roundToDouble()
         ? '${_lastGuidance.toInt()}'
@@ -813,7 +861,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       'id': id,
     }).toString();
     if (url.length > 7500) {
-      _diagAcc += 'A1(api): prompt too long for API lane\n';
+      diag.acc += 'A1(api): prompt too long for API lane\n';
       return null;
     }
     // Top-level, NOT iframed in a fake parent (fix4, phone
@@ -831,19 +879,20 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     final html = await nativeHiddenPage(url,
         waitFor: 'slopDone:',
         timeoutSec: 80,
+        queueSec: queueSec,
         initJs: _apiInitJs(id));
     if (html == null) {
-      _diagAcc += 'A1(api): no page returned\n';
+      diag.acc += 'A1(api): no page returned\n';
       return null;
     }
-    final img = await _imageFromEmbedHtml(html, tileId: id);
+    final img = await _imageFromEmbedHtml(html, tileId: id, diag: diag);
     if (img == null) {
       final m = RegExp(r'DIAG\[(.*?)\]DIAG', dotAll: true).firstMatch(html);
       var t = m != null ? m.group(1)! : html;
       t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
       if (t.length > 700) t = t.substring(0, 700);
-      _diagAcc += 'A1(api): $t\n';
-      if (_fetchDiag.isNotEmpty) _diagAcc += '$_fetchDiag\n';
+      diag.acc += 'A1(api): $t\n';
+      if (diag.fetch.isNotEmpty) diag.acc += '$diag.fetch\n';
     }
     return img;
   }
@@ -880,7 +929,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   }
 
   Future<Uint8List?> _perchanceImage(String prompt, String negative,
-      String resolution, int seed) async {
+      String resolution, int seed, _SlopDiag diag, int queueSec) async {
     final rnd = math.Random();
     final iframeId = 'slop${rnd.nextInt(1 << 30)}';
     final payload = <String, Object?>{
@@ -913,22 +962,23 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     final html = await nativeHiddenPage(url,
         waitFor: 'slopDone:',
         timeoutSec: 70,
+        queueSec: queueSec,
         initJs: initJs,
         html: _parentHtml(payload, ad),
         baseUrl: 'https://image-generation.perchance.org/');
     final tag = 'A2(embed,ad:${ad.isEmpty ? 'none' : 'ok'})';
     if (html == null) {
-      _diagAcc += '$tag: no page returned\n';
+      diag.acc += '$tag: no page returned\n';
       return null;
     }
-    final img = await _imageFromEmbedHtml(html, tileId: iframeId);
+    final img = await _imageFromEmbedHtml(html, tileId: iframeId, diag: diag);
     if (img == null) {
       final m = RegExp(r'DIAG\[(.*?)\]DIAG', dotAll: true).firstMatch(html);
       var t = m != null ? m.group(1)! : html;
       t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
       if (t.length > 700) t = t.substring(0, 700);
-      _diagAcc += '$tag: $t\n';
-      if (_fetchDiag.isNotEmpty) _diagAcc += '$_fetchDiag\n';
+      diag.acc += '$tag: $t\n';
+      if (diag.fetch.isNotEmpty) diag.acc += '$diag.fetch\n';
     }
     return img;
   }
@@ -1047,7 +1097,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   /// failure. The docs example hash is excluded on every
   /// path. A seated slopError: returns null at once.
   Future<Uint8List?> _imageFromEmbedHtml(String html,
-      {String tileId = ''}) async {
+      {String tileId = '', required _SlopDiag diag}) async {
     // 1. Markup shape: seated #slopOut payload alone.
     final seated =
         RegExp(r'id="slopOut"[^>]*>([^<]*)<').firstMatch(html)?.group(1)?.trim();
@@ -1056,7 +1106,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       if (seated.startsWith('slopDone:')) {
         final payload = seated.substring('slopDone:'.length).trim();
         if (payload.contains(_exampleUploadHash)) return null;
-        return _imageFromPayload(payload);
+        return _imageFromPayload(payload, diag);
       }
       // Seated div with anything else is not a result.
       return null;
@@ -1074,7 +1124,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
           ?.group(1);
       if (token == null || token.isEmpty) continue;
       if (token.contains(_exampleUploadHash)) return null;
-      return _imageFromPayload(token);
+      return _imageFromPayload(token, diag);
     }
     // Seated failure in text shape: fail honest, next lane.
     if (RegExp(r'(?<![\w\x22\x27])slopError:').hasMatch(html)) {
@@ -1114,7 +1164,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
               bestUrl = url;
             }
           }
-          if (bestUrl != null) return _imageFromPayload(bestUrl);
+          if (bestUrl != null) return _imageFromPayload(bestUrl, diag);
         }
       }
     }
@@ -1135,11 +1185,13 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   /// UA + Perchance referer, redirects followed, 12 MB cap),
   /// native as fallback. Magic bytes are checked by the
   /// caller, so an HTML error page never seats as an image.
-  Future<Uint8List?> _fetchImageBytes(String url) async {
+  Future<Uint8List?> _fetchImageBytes(String url, _SlopDiag diag) async {
     final uri = Uri.tryParse(url);
     if (uri != null && uri.scheme == 'https') {
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 15);
+      // Shared client: parallel tiles reuse warm connections
+      // to the image CDN instead of a fresh TLS handshake
+      // per tile. Never force-closed per fetch.
+      final client = _imgClient;
       try {
         final req = await client
             .getUrl(uri)
@@ -1161,17 +1213,15 @@ class _AiSlopScreenState extends State<AiSlopScreen>
           }
           final bytes = Uint8List.fromList(chunks);
           if (_looksImage(bytes)) return bytes;
-          _fetchDiag =
+          diag.fetch =
               'image URL captured but bytes not an image (${bytes.length}B)';
         } else {
           await res.drain<void>().catchError((Object _) {});
-          _fetchDiag =
+          diag.fetch =
               'image URL captured but fetch HTTP ${res.statusCode}';
         }
       } catch (e) {
-        _fetchDiag = 'image URL captured but fetch failed: $e';
-      } finally {
-        client.close(force: true);
+        diag.fetch = 'image URL captured but fetch failed: $e';
       }
     }
     final native = await nativeHttpBytes(url, timeoutSec: 30);
@@ -1179,7 +1229,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     return null;
   }
 
-  Future<Uint8List?> _imageFromPayload(String html) async {
+  Future<Uint8List?> _imageFromPayload(String html, _SlopDiag diag) async {
     String? best;
     for (final m in RegExp(
             r'data:image/(?:jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)')
@@ -1204,7 +1254,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       if (dl.group(0)!.contains(_exampleUploadHash)) continue;
       if (++tries > 2) break;
       final bytes = await _fetchImageBytes(
-          dl.group(0)!.replaceAll('&amp;', '&'));
+          dl.group(0)!.replaceAll('&amp;', '&'), diag);
       // An expired temporary link answers an HTML error page;
       // seating that as the image would show a broken tile that
       // still counts as ready and saves as a fake .jpg.
@@ -1216,7 +1266,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         .allMatches(html)) {
       if (cdn.group(0)!.contains(_exampleUploadHash)) continue;
       if (++tries > 4) break;
-      final bytes = await _fetchImageBytes(cdn.group(0)!);
+      final bytes = await _fetchImageBytes(cdn.group(0)!, diag);
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
     // Capture may seat a finished https image URL alone in
@@ -1228,7 +1278,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       if (bare.group(0)!.contains(_exampleUploadHash)) continue;
       if (++tries > 4) break;
       final bytes = await _fetchImageBytes(
-          bare.group(0)!.replaceAll('&amp;', '&'));
+          bare.group(0)!.replaceAll('&amp;', '&'), diag);
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
     // Result URL of any shape (no known host / no extension),
@@ -1239,7 +1289,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         !RegExp(r'\s').hasMatch(lone) &&
         !lone.contains(_exampleUploadHash)) {
       final bytes =
-          await _fetchImageBytes(lone.replaceAll('&amp;', '&'));
+          await _fetchImageBytes(lone.replaceAll('&amp;', '&'), diag);
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
     return null;
@@ -1384,6 +1434,14 @@ class _AiSlopScreenState extends State<AiSlopScreen>
               Expanded(
                 child: TextField(
                   controller: _prompt,
+                  // Warm Perchance while the prompt is being
+                  // typed, not after Generate is tapped: the
+                  // two warm-up loads used to sit in front of
+                  // tile 1 every session. Focus (not initState)
+                  // because the shell IndexedStack builds this
+                  // tab at app start — no warm-up cost for
+                  // sessions that never open Ai Slop.
+                  onTap: _warmEmbed,
                   minLines: 1,
                   maxLines: 3,
                   style: const TextStyle(color: Colors.white),
@@ -1729,7 +1787,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       );
     }
     return _DotWaveTile(
-        wave: _wave, index: i, active: _generating && i == _current);
+        wave: _wave, index: i, active: t.active);
   }
 
   Widget _glass({required Widget child}) => Container(
@@ -1794,7 +1852,7 @@ class _SlopViewer extends StatefulWidget {
 }
 
 class _SlopViewerState extends State<_SlopViewer>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late final PageController _pages =
       PageController(initialPage: widget.initial);
   late int _page = widget.initial;
@@ -1815,7 +1873,7 @@ class _SlopViewerState extends State<_SlopViewer>
   Timer? _barTimer;
   // Rolling mode, same as the photo gallery (shared
   // galleryRolling pref): pics roll one below another,
-  // per-pic double-tap zoom locks the roll while zoomed.
+  // double-tap zooms the whole roll, never one pic.
   bool _rolling = false;
   bool _rollZoomed = false;
   // Strip pinch, same as the photo gallery: two fingers
@@ -1835,6 +1893,27 @@ class _SlopViewerState extends State<_SlopViewer>
   int _rollDownPointer = -1;
   Offset _rollDownPos = Offset.zero;
   int _rollDownMs = 0;
+  // Fast tap (Ruposh 2026-12-27): edge tap used to wait out
+  // the double-tap recogniser (~300ms) before moving. Taps
+  // are now timed by hand on pointer-up: edge = prev/next
+  // immediately, middle double-tap = zoom, middle single =
+  // bars after the double-tap window.
+  Timer? _tapTimer;
+  int _lastTapMs = 0;
+  Offset _lastTapPos = Offset.zero;
+  int _pageDownPointer = -1;
+  Offset _pageDownPos = Offset.zero;
+  int _pageDownMs = 0;
+  bool _pageDownValid = false;
+  // Whole-roll double-tap zoom animation (not per-pic).
+  late final AnimationController _rollAnim = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 220));
+  Animation<double>? _rollScaleTween;
+  double _rollAnimStartScale = 1;
+  double _rollAnimStartOffset = 0;
+  double _rollAnimStartPan = 0;
+  double _rollAnimTargetPan = 0;
+  Offset _rollAnimFocal = Offset.zero;
   final ScrollController _rollScroll = ScrollController();
   late final List<GlobalKey> _rollKeys = <GlobalKey>[
     for (int i = 0; i < widget.images.length; i++) GlobalKey()
@@ -1856,6 +1935,8 @@ class _SlopViewerState extends State<_SlopViewer>
 
   void _armBarTimer() {
     _barTimer?.cancel();
+    _tapTimer?.cancel();
+    _rollAnim.dispose();
     if (_barState != 0) return;
     _barTimer = Timer(const Duration(seconds: 5), () {
       if (!mounted || _barState != 0) return;
@@ -1871,44 +1952,107 @@ class _SlopViewerState extends State<_SlopViewer>
     _armBarTimer();
   }
 
-  // Edge tap, same as the photo gallery: left = previous,
-  // right = next, middle = bars. Zoomed tap is always bars.
-  void _tapAt(TapUpDetails d) {
-    if (_rolling) {
-      if (_rollZoomed) {
-        _tapBars();
-        return;
-      }
-      final w = MediaQuery.of(context).size.width;
-      // Screen edge, not item-local (strip may be scaled).
-      final x = d.globalPosition.dx;
-      final target =
-          x < w * 0.18 ? _page - 1 : x > w * 0.82 ? _page + 1 : _page;
-      if (target == _page) {
-        _tapBars();
-      } else if (target >= 0 && target < widget.images.length) {
-        _armBarTimer();
-        _scrollRollTo(target, animate: true);
-      }
-      return;
+  // Whole-roll double-tap (Ruposh 2026-12-27): zoom the
+  // ENTIRE strip, never one pic. Zoomed out/in -> back to
+  // exact screen fit (1x full width); at fit -> zoom the
+  // whole roll in to 2x around the tapped point.
+  void _animateRollScale(double target, Offset focal) {
+    _rollAnimStartScale = _rollScale;
+    _rollAnimStartOffset =
+        _rollScroll.hasClients ? _rollScroll.offset : 0;
+    _rollAnimStartPan = _rollPanX;
+    _rollAnimFocal = focal;
+    final double w = MediaQuery.of(context).size.width;
+    _rollAnimTargetPan = target <= 1
+        ? 0
+        : _clampRollPan(
+            _rollPanX + (w / 2 - focal.dx) * (target / _rollScale - 1),
+            target);
+    _rollScaleTween = Tween<double>(begin: _rollScale, end: target)
+        .animate(
+            CurvedAnimation(parent: _rollAnim, curve: Curves.easeOut));
+    _rollAnim.forward(from: 0);
+  }
+
+  void _rollDoubleTap(Offset at) {
+    _armBarTimer();
+    if (_rollScale < 0.98 || _rollScale > 1.02) {
+      _animateRollScale(1, at);
+    } else {
+      _animateRollScale(2, at);
     }
-    if (_zoomed || _zoom.value.getMaxScaleOnAxis() > 1.05) {
-      _tapBars();
-      return;
-    }
-    final w = MediaQuery.of(context).size.width;
-    final x = d.localPosition.dx;
-    final target =
-        x < w * 0.18 ? _page - 1 : x > w * 0.82 ? _page + 1 : _page;
-    if (target == _page) {
-      _tapBars();
-      return;
-    }
+  }
+
+  void _goEdge(int target) {
+    _rollAnim.stop();
+    _tapTimer?.cancel();
+    _lastTapMs = 0;
     if (target < 0 || target >= widget.images.length) return;
     _armBarTimer();
-    _pages.animateToPage(target,
-        duration: const Duration(milliseconds: 280),
-        curve: Curves.easeOut);
+    if (_rolling) {
+      _scrollRollTo(target, animate: true);
+    } else {
+      _pages.animateToPage(target,
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOut);
+    }
+  }
+
+  // Hand-timed tap: edge acts on pointer-up with NO
+  // double-tap wait; middle waits one window so a second
+  // tap can become the zoom double-tap instead of bars.
+  void _handleTap(Offset pos) {
+    final double w = MediaQuery.of(context).size.width;
+    final bool zoomedPage =
+        !_rolling && _zoom.value.getMaxScaleOnAxis() > 1.05;
+    if (!zoomedPage && pos.dx < w * 0.18) {
+      _goEdge(_page - 1);
+      return;
+    }
+    if (!zoomedPage && pos.dx > w * 0.82) {
+      _goEdge(_page + 1);
+      return;
+    }
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastTapMs < 320 &&
+        (pos - _lastTapPos).distance < 64) {
+      _tapTimer?.cancel();
+      _lastTapMs = 0;
+      if (_rolling) {
+        _rollDoubleTap(pos);
+      } else {
+        _doubleTapAt = pos;
+        _doubleTapZoom();
+      }
+      return;
+    }
+    _lastTapMs = now;
+    _lastTapPos = pos;
+    _tapTimer?.cancel();
+    _tapTimer = Timer(const Duration(milliseconds: 320), () {
+      _lastTapMs = 0;
+      if (mounted) _tapBars();
+    });
+  }
+
+  void _pagePointerDown(PointerDownEvent e) {
+    if (_pageDownValid) {
+      _pageDownValid = false; // second finger: pinch, not tap
+      return;
+    }
+    _pageDownValid = true;
+    _pageDownPointer = e.pointer;
+    _pageDownPos = e.position;
+    _pageDownMs = DateTime.now().millisecondsSinceEpoch;
+  }
+
+  void _pagePointerUp(PointerEvent e) {
+    if (!_pageDownValid || e.pointer != _pageDownPointer) return;
+    _pageDownValid = false;
+    if (DateTime.now().millisecondsSinceEpoch - _pageDownMs < 350 &&
+        (e.position - _pageDownPos).distance < 24) {
+      _handleTap(e.position);
+    }
   }
 
   void _scrollRollTo(int i, {bool animate = false, int tries = 0}) {
@@ -1917,7 +2061,7 @@ class _SlopViewerState extends State<_SlopViewer>
     if (c == null) {
       if (!_rollScroll.hasClients || tries >= 8) return;
       final est = i *
-          (MediaQuery.of(context).size.width * 1.2 * _rollScale + 6);
+          (MediaQuery.of(context).size.width * 1.2 * _rollScale);
       _rollScroll.jumpTo(
           est.clamp(0, _rollScroll.position.maxScrollExtent));
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1928,7 +2072,7 @@ class _SlopViewerState extends State<_SlopViewer>
     Scrollable.ensureVisible(c,
         alignment: 0,
         duration:
-            animate ? const Duration(milliseconds: 280) : Duration.zero,
+            animate ? const Duration(milliseconds: 180) : Duration.zero,
         curve: Curves.easeOut);
   }
 
@@ -2021,28 +2165,15 @@ class _SlopViewerState extends State<_SlopViewer>
   }
 
   void _rollPointerUp(PointerEvent e) {
-    // Zoomed out, the screen edges are black beside the
-    // strip: a quick edge tap there still goes prev/next
-    // (inside the strip the item's own tap handles it).
+    // Any quick single-pointer tap (inside the strip or on
+    // the black beside a zoomed-out strip) goes through the
+    // hand-timed tap: edge immediate, middle double = zoom.
     if (!_rollPinching &&
         e.pointer == _rollDownPointer &&
         _rollPointers.length == 1 &&
-        DateTime.now().millisecondsSinceEpoch - _rollDownMs < 300 &&
+        DateTime.now().millisecondsSinceEpoch - _rollDownMs < 350 &&
         (e.position - _rollDownPos).distance < 24) {
-      final double w = MediaQuery.of(context).size.width;
-      final double stripW = w * _rollScale;
-      final double left = (w - stripW) / 2 + _rollPanX;
-      final double x = e.position.dx;
-      if (x < left || x > left + stripW) {
-        final int target =
-            x < w * 0.18 ? _page - 1 : x > w * 0.82 ? _page + 1 : _page;
-        if (target != _page && target >= 0 && target < widget.images.length) {
-          _armBarTimer();
-          _scrollRollTo(target, animate: true);
-        } else if (target == _page) {
-          _tapBars();
-        }
-      }
+      _handleTap(e.position);
     }
     _rollPointers.remove(e.pointer);
     if (!_rollPinching || _rollPointers.length >= 2) return;
@@ -2065,6 +2196,9 @@ class _SlopViewerState extends State<_SlopViewer>
   }
 
   void _toggleRolling() {
+    _tapTimer?.cancel();
+    _lastTapMs = 0;
+    _rollAnim.stop();
     _armBarTimer();
     _zoom.value = Matrix4.identity();
     setState(() {
@@ -2106,6 +2240,27 @@ class _SlopViewerState extends State<_SlopViewer>
     // landscape photo, vertical = portrait. Restored on close.
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     photoAutoRotate(true);
+    _rollAnim.addListener(() {
+      final Animation<double>? t = _rollScaleTween;
+      if (t == null || !_rolling) return;
+      final double scale = t.value;
+      setState(() {
+        _rollScale = scale;
+        _rollPanX = _clampRollPan(
+            _rollAnimStartPan +
+                (_rollAnimTargetPan - _rollAnimStartPan) *
+                    _rollAnim.value,
+            scale);
+      });
+      if (_rollScroll.hasClients && _rollAnimStartScale > 0) {
+        final double target =
+            (_rollAnimStartOffset + _rollAnimFocal.dy) * scale /
+                    _rollAnimStartScale -
+                _rollAnimFocal.dy;
+        _rollScroll.jumpTo(
+            target.clamp(0, _rollScroll.position.maxScrollExtent));
+      }
+    });
     _zoomAnim.addListener(() {
       final t = _zoomTween;
       if (t != null) _zoom.value = t.value;
@@ -2208,28 +2363,13 @@ class _SlopViewerState extends State<_SlopViewer>
                     : const ClampingScrollPhysics(),
                 padding: const EdgeInsets.only(bottom: 90),
                 itemCount: widget.images.length,
+                // No gap between roll pics, no per-pic zoom:
+                // double-tap zooms the whole roll.
                 itemBuilder: (_, i) => Padding(
                   key: _rollKeys[i],
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.translucent,
-                    onTapUp: _tapAt,
-                    child: _RollZoom(
-                      onZoomChanged: (z) {
-                        if (mounted && z != _rollZoomed) {
-                          setState(() => _rollZoomed = z);
-                        }
-                        if (z) {
-                          _barTimer?.cancel();
-                        } else {
-                          _armBarTimer();
-                        }
-                      },
-                      child: Image.memory(widget.images[i],
-                          width: double.infinity,
-                          fit: BoxFit.fitWidth),
-                    ),
-                  ),
+                  padding: EdgeInsets.zero,
+                  child: Image.memory(widget.images[i],
+                      width: double.infinity, fit: BoxFit.fitWidth),
                 ),
                         ),
                       ),
@@ -2238,7 +2378,12 @@ class _SlopViewerState extends State<_SlopViewer>
                 ),
               )
             else
-            PageView.builder(
+            Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerDown: _pagePointerDown,
+              onPointerUp: _pagePointerUp,
+              onPointerCancel: _pagePointerUp,
+              child: PageView.builder(
               controller: _pages,
               allowImplicitScrolling: true,
               physics: _zoomed
@@ -2254,12 +2399,7 @@ class _SlopViewerState extends State<_SlopViewer>
                 _armBarTimer();
                 _preloadNeighbours();
               },
-              itemBuilder: (_, i) => GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onTapUp: _tapAt,
-                onDoubleTapDown: (d) => _doubleTapAt = d.localPosition,
-                onDoubleTap: _doubleTapZoom,
-                child: InteractiveViewer(
+              itemBuilder: (_, i) => InteractiveViewer(
                   transformationController: _zoom,
                   minScale: 1,
                   maxScale: 5,
@@ -2417,8 +2557,8 @@ class _SlopViewerState extends State<_SlopViewer>
                                     minWidth: 36, minHeight: 36),
                                 icon: Icon(
                                     _rolling
-                                        ? Icons.swap_horiz_rounded
-                                        : Icons.swap_vert_rounded,
+                                        ? Icons.view_carousel_rounded
+                                        : Icons.view_day_rounded,
                                     color: _rolling
                                         ? const Color(0xFFB79CFF)
                                         : Colors.white,
@@ -2571,93 +2711,3 @@ class _DotWavePainter extends CustomPainter {
 }
 
 
-/// Per-pic zoom inside the rolling strip, same as the photo
-/// gallery: double-tap zooms 2.5x into the tapped point (then
-/// pinch/pan, roll locks), double-tap/pinch back to 1x
-/// unlocks. Scale OFF while unzoomed so the roll is never
-/// stolen by the zoom recogniser.
-class _RollZoom extends StatefulWidget {
-  const _RollZoom({required this.child, required this.onZoomChanged});
-  final Widget child;
-  final void Function(bool) onZoomChanged;
-  @override
-  State<_RollZoom> createState() => _RollZoomState();
-}
-
-class _RollZoomState extends State<_RollZoom>
-    with SingleTickerProviderStateMixin {
-  final TransformationController _zoom = TransformationController();
-  late final AnimationController _anim = AnimationController(
-      vsync: this, duration: const Duration(milliseconds: 220));
-  Animation<Matrix4>? _tween;
-  bool _zoomed = false;
-  Offset _doubleTapAt = Offset.zero;
-
-  @override
-  void initState() {
-    super.initState();
-    _anim.addListener(() {
-      final t = _tween;
-      if (t != null) _zoom.value = t.value;
-    });
-  }
-
-  @override
-  void dispose() {
-    _anim.dispose();
-    _zoom.dispose();
-    super.dispose();
-  }
-
-  void _setZoomed(bool z) {
-    if (z == _zoomed) return;
-    setState(() => _zoomed = z);
-    widget.onZoomChanged(z);
-  }
-
-  void _animateTo(Matrix4 target) {
-    _tween = Matrix4Tween(begin: _zoom.value, end: target)
-        .animate(CurvedAnimation(parent: _anim, curve: Curves.easeOut));
-    _anim.forward(from: 0);
-  }
-
-  void _doubleTap() {
-    if (_zoom.value.getMaxScaleOnAxis() > 1.05) {
-      _animateTo(Matrix4.identity());
-      _setZoomed(false);
-    } else {
-      final at = _doubleTapAt;
-      _animateTo(Matrix4.identity()
-        ..translateByDouble(at.dx, at.dy, 0, 1)
-        ..scaleByDouble(2.5, 2.5, 1, 1)
-        ..translateByDouble(-at.dx, -at.dy, 0, 1));
-      _setZoomed(true);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onDoubleTapDown: (d) => _doubleTapAt = d.localPosition,
-        onDoubleTap: _doubleTap,
-        child: InteractiveViewer(
-          transformationController: _zoom,
-          minScale: 1,
-          maxScale: 5,
-          panEnabled: _zoomed,
-          scaleEnabled: _zoomed,
-          onInteractionUpdate: (_) {
-            if (_zoomed && _zoom.value.getMaxScaleOnAxis() <= 1.05) {
-              _setZoomed(false);
-            }
-          },
-          onInteractionEnd: (_) {
-            if (_zoom.value.getMaxScaleOnAxis() <= 1.05) {
-              _animateTo(Matrix4.identity());
-              _setZoomed(false);
-            }
-          },
-          child: widget.child,
-        ),
-      );
-}

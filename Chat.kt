@@ -636,6 +636,69 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
         } catch (_: Exception) { reply(result, false) }
     }
 
+    // ---- exclusiveMarks/{uid}: follow/like/save by email ----
+    // Ruposh 2026-12-27 part 3: followed/liked/saved handle lists
+    // live in Firestore under the live Firebase uid (email stored
+    // for identification), so app-data clear + same-email login
+    // restores them. Guest has no native user: load=guest,
+    // save=false -- guests cannot follow. Rules must allow
+    // exclusiveMarks/{uid} read/write only when
+    // request.auth.uid==uid (same shape as adultPins).
+    fun exclusiveMarksLoad(result: MethodChannel.Result) {
+        if (!readyQuiet())
+            return reply(result, mapOf("state" to "error"))
+        val u = auth.currentUser
+            ?: return reply(result, mapOf("state" to "guest"))
+        try {
+            db.collection("exclusiveMarks").document(u.uid).get()
+                .addOnSuccessListener { d ->
+                    if (!d.exists()) {
+                        reply(result, mapOf("state" to "none"))
+                    } else {
+                        reply(result, mapOf(
+                            "state" to "found",
+                            "followed" to ((d.get("followed") as? String)
+                                ?.take(400000) ?: "[]"),
+                            "liked" to ((d.get("liked") as? String)
+                                ?.take(400000) ?: "[]"),
+                            "saved" to ((d.get("saved") as? String)
+                                ?.take(400000) ?: "[]")))
+                    }
+                }
+                .addOnFailureListener {
+                    reply(result, mapOf("state" to "error"))
+                }
+        } catch (_: Exception) {
+            reply(result, mapOf("state" to "error"))
+        }
+    }
+
+    fun exclusiveMarksSave(json: String, result: MethodChannel.Result) {
+        if (!readyQuiet()) return reply(result, false)
+        val u = auth.currentUser ?: return reply(result, false)
+        try {
+            val o = org.json.JSONObject(json)
+            fun arr(k: String): String {
+                val a = o.optJSONArray(k) ?: return "[]"
+                val out = org.json.JSONArray()
+                for (i in 0 until minOf(a.length(), 20000)) {
+                    val v = a.optString(i).trim().take(80)
+                    if (v.isNotEmpty()) out.put(v)
+                }
+                return out.toString()
+            }
+            db.collection("exclusiveMarks").document(u.uid).set(
+                hashMapOf<String, Any>(
+                    "email" to (u.email ?: ""),
+                    "followed" to arr("followed"),
+                    "liked" to arr("liked"),
+                    "saved" to arr("saved"),
+                    "updatedAt" to FieldValue.serverTimestamp()))
+                .addOnSuccessListener { reply(result, true) }
+                .addOnFailureListener { reply(result, false) }
+        } catch (_: Exception) { reply(result, false) }
+    }
+
     // The Dart sign-in call that is waiting for the picker/Firebase
     // result. Replied exactly once with {ok, code, ...userState};
     // code is ok|cancelled|not_configured|failed|busy so Dart can

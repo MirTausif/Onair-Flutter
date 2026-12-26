@@ -1344,6 +1344,11 @@ class LocalMarks {
 
   bool has(String id) => ids.value.contains(id);
 
+  Future<void> set(String id, bool on) async {
+    if (id.isEmpty || has(id) == on) return;
+    await toggle(id);
+  }
+
   Future<void> toggle(String id) async {
     if (id.isEmpty) return;
     await load();
@@ -6737,7 +6742,7 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
 // Cosplay, 2-col gallery cards (title overlaid bottom), tap =
 // gallery photos -> photo viewer. Global = pornpics/babepedia/
 // freeones, JAV = javpics/eropuru, Cosplay = mitaku +
-// cosplaytele/foamgirl/kireicosplay/cosblay/xxcosplay, All =
+// cosplaytele/foamgirl/cosblay/xxcosplay, All =
 // every source interleaved. A source that returns nothing
 // shows Verify, never fake cards.
 /// Old build-115 gallery pics, exact per-source parse (phxPpPics /
@@ -6891,46 +6896,17 @@ List<String>? _oldGalleryPics(String html, String url) {
     }
   } else if (host.contains('cosplaytele') ||
       host.contains('foamgirl') ||
-      host.contains('kireicosplay') ||
       host.contains('cosblay') ||
       host.contains('xxcosplay')) {
     // WordPress cosplay post: ONLY the post's own pictures.
     // Scope to the article/entry content so related-post
     // covers never leak in; no scope = honest empty (the
     // caller surfaces Verify), never the whole page.
-    // Kirei note: its set page shows only a cropped collage
-    // preview — the full set is a password-zip FREE DOWNLOAD
-    // (28-92 MB), so the gallery seats the collage exactly
-    // as the site shows it; Verify opens the site for the
-    // download. No fake individual photos.
-    String? scope = _balancedScope(html, 'article') ??
+    final String? scope = _balancedScope(html, 'article') ??
         _balancedScope(html, 'div', 'entry-content') ??
         _balancedScope(html, 'div', 'post-content') ??
         _balancedScope(html, 'div', 'single-content') ??
         _balancedScope(html, 'main');
-    if (host.contains('kireicosplay')) {
-      // Collage lives in the post body before SET INFORMATION;
-      // never scan <head>/header (favicon/banner seated as
-      // photos, and a meta mention cut the collage away).
-      final String body = _balancedScope(html, 'body') ?? html;
-      final int cut = body.toLowerCase().indexOf('set information');
-      String zone = cut > 0 ? body.substring(0, cut) : body;
-      zone = zone
-          .replaceAll(
-              RegExp(r'<header\b[\s\S]*?</header>',
-                  caseSensitive: false),
-              '')
-          .replaceAll(
-              RegExp(r'<footer\b[\s\S]*?</footer>',
-                  caseSensitive: false),
-              '')
-          .replaceAll(
-              RegExp(r'<nav\b[\s\S]*?</nav>', caseSensitive: false),
-              '');
-      scope = _balancedScope(zone, 'article') ??
-          _balancedScope(zone, 'div', 'entry-content') ??
-          zone;
-    }
     if (scope == null) return out;
     final Map<String, String> byStem = <String, String>{};
     final List<String> order = <String>[];
@@ -7053,7 +7029,7 @@ Future<List<String>> _mitakuHiddenPics(String url) async {
   final String host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
   const List<String> hosts = <String>[
     'mitaku.net', 'cosplaytele.com', 'foamgirl.net',
-    'kireicosplay.com', 'cosblay.com', 'xxcosplay.com',
+    'cosblay.com', 'xxcosplay.com',
   ];
   if (!hosts.any((String h) => host == h || host.endsWith('.$h'))) {
     return <String>[];
@@ -7103,6 +7079,11 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
   final TextEditingController _searchCtl = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
   final GlobalKey _headerKey = GlobalKey();
+  // Scrolled-down pill state (Ruposh 2026-12-27): past the
+  // header the floating bar goes compact/minimal — back icon
+  // collapses away, only search + filter stay. A notifier so
+  // scrolling rebuilds the pill only, never the grid.
+  final ValueNotifier<bool> _pillCompact = ValueNotifier<bool>(false);
   // Last good page-0 results per source|tab|query: a transient
   // failure shows these instantly instead of 'Nothing found'.
   static final Map<String, List<_GalleryCard>> _lastGood =
@@ -7164,6 +7145,14 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
         h.contains('0 results');
   }
 
+  // Kirei removed 2026-12-27 (Ruposh: full gallery or drop
+  // the source): its set page carries only a cropped
+  // collage; the full set is a password archive behind a
+  // URL shortener (free tier), with no individual photo
+  // URLs to seat. A blind shortener+archive extractor
+  // (unknown host/format/encryption, 28-92 MB per set)
+  // could not be verified, so the source is out rather
+  // than seating 2-photo collage sets.
   // Ruposh 2026-12-27: minimal top — only four groups.
   // All = everything, Global = Western/Babepedia/Freeones,
   // JAV = JavPics/EroPuru, Cosplay = Mitaku + the cosplay
@@ -7172,13 +7161,13 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       <String, List<String>>{
     'All': <String>[
       'Western', 'JAV', 'Babepedia', 'Freeones', 'Mitaku',
-      'EroPuru', 'CosplayTele', 'FoamGirl', 'Kirei', 'CosBlay',
+      'EroPuru', 'CosplayTele', 'FoamGirl', 'CosBlay',
       'XXCosplay',
     ],
     'Global': <String>['Western', 'Babepedia', 'Freeones'],
     'JAV': <String>['JAV', 'EroPuru'],
     'Cosplay': <String>[
-      'Mitaku', 'CosplayTele', 'FoamGirl', 'Kirei', 'CosBlay',
+      'Mitaku', 'CosplayTele', 'FoamGirl', 'CosBlay',
       'XXCosplay',
     ],
   };
@@ -7194,7 +7183,6 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     'EroPuru': <String>['Latest'],
     'CosplayTele': <String>['Latest'],
     'FoamGirl': <String>['Latest'],
-    'Kirei': <String>['Latest'],
     'CosBlay': <String>['Latest'],
     'XXCosplay': <String>['Latest'],
   };
@@ -7208,13 +7196,12 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     'EroPuru': 'https://www.eropuru.com',
     'CosplayTele': 'https://cosplaytele.com',
     'FoamGirl': 'https://foamgirl.net',
-    'Kirei': 'https://kireicosplay.com',
     'CosBlay': 'https://cosblay.com',
     'XXCosplay': 'https://xxcosplay.com',
   };
 
   static const Set<String> _cosplayWp = <String>{
-    'CosplayTele', 'FoamGirl', 'Kirei', 'CosBlay', 'XXCosplay',
+    'CosplayTele', 'FoamGirl', 'CosBlay', 'XXCosplay',
   };
 
   // Directory tabs (Stars/Models/Studios/A-Z/...) left with
@@ -7234,13 +7221,24 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     _gridScroll.dispose();
     _searchCtl.dispose();
     _searchFocus.dispose();
+    _pillCompact.dispose();
     super.dispose();
   }
 
   /// Infinite scroll (no Load more button): near the bottom the
   /// next page loads by itself.
   void _onGridScroll() {
-    if (!_gridScroll.hasClients || _busy || !_canMore) return;
+    if (!_gridScroll.hasClients) return;
+    // Compact pill once scrolled down, full pill back at the
+    // top; hysteresis so it never flickers at the boundary.
+    // Runs even while busy (the old early return froze it).
+    final double off = _gridScroll.offset;
+    if (!_pillCompact.value && off > 48) {
+      _pillCompact.value = true;
+    } else if (_pillCompact.value && off < 16) {
+      _pillCompact.value = false;
+    }
+    if (_busy || !_canMore) return;
     final ScrollPosition pos = _gridScroll.position;
     if (pos.pixels >= pos.maxScrollExtent - 900) _load(more: true);
   }
@@ -7283,7 +7281,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
             ? '$base/cosplay/?s=${Uri.encodeQueryComponent(q)}'
             : '$base/cosplay/page/${page + 1}/'
                 '?s=${Uri.encodeQueryComponent(q)}',
-        'CosplayTele' || 'Kirei' || 'CosBlay' || 'XXCosplay' =>
+        'CosplayTele' || 'CosBlay' || 'XXCosplay' =>
           page == 0
               ? '$base/?s=${Uri.encodeQueryComponent(q)}'
               : '$base/page/${page + 1}/'
@@ -7303,7 +7301,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       'FoamGirl' => page == 0
           ? '$base/cosplay/'
           : '$base/cosplay/page/${page + 1}/',
-      'CosplayTele' || 'Kirei' || 'CosBlay' || 'XXCosplay' =>
+      'CosplayTele' || 'CosBlay' || 'XXCosplay' =>
         page == 0 ? '$base/' : '$base/page/${page + 1}/',
       _ => '$base/okini/index.html${page > 0 ? '?p=${page + 1}' : ''}',
     };
@@ -7311,8 +7309,8 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
 
   /// Alternate shape tried once when the primary cosplay URL
   /// answers empty/404 (permalinks differ per site and were
-  /// not live-verified): FoamGirl category paging, Kirei
-  /// photoset archive/search, WP ?paged= for the rest.
+  /// not live-verified): FoamGirl category paging, WP ?paged=
+  /// for the rest.
   String? _altUrlFor(String src, int page) {
     if (!_cosplayWp.contains(src)) return null;
     final String base = _bases[src] ?? '';
@@ -7321,9 +7319,6 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       return switch (src) {
         'FoamGirl' =>
           '$base/?s=${Uri.encodeQueryComponent(q)}${page > 0 ? '&paged=${page + 1}' : ''}',
-        'Kirei' => page == 0
-            ? '$base/?s=${Uri.encodeQueryComponent(q)}&post_type=photoset'
-            : '$base/page/${page + 1}/?s=${Uri.encodeQueryComponent(q)}&post_type=photoset',
         _ =>
           '$base/?s=${Uri.encodeQueryComponent(q)}&paged=${page + 1}',
       };
@@ -7331,7 +7326,6 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     if (page == 0) return null;
     return switch (src) {
       'FoamGirl' => '$base/category/cosplay/page/${page + 1}/',
-      'Kirei' => '$base/photoset/page/${page + 1}/',
       _ => '$base/?paged=${page + 1}',
     };
   }
@@ -7360,11 +7354,10 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
               ?.group(1) ??
           '';
 
-  /// WordPress cosplay grids (CosplayTele/FoamGirl/Kirei/
-  /// CosBlay/XXCosplay): one card per post anchor carrying a
-  /// cover image, document order = newest first. Category/
-  /// tag/page/author/index anchors never seat; Kirei seats
-  /// only its /photoset/<slug>/ sets. A title-only anchor may
+  /// WordPress cosplay grids (CosplayTele/FoamGirl/CosBlay/
+  /// XXCosplay): one card per post anchor carrying a cover
+  /// image, document order = newest first. Category/tag/
+  /// page/author/index anchors never seat. A title-only anchor may
   /// precede the cover anchor, so seen is marked on seat only.
   List<_GalleryCard> _parseWpCosplay(
       String html, String src, String base) {
@@ -7409,9 +7402,6 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
               caseSensitive: false)
           .hasMatch(seg.last)) {
         return false;
-      }
-      if (src == 'Kirei') {
-        return seg.length == 2 && seg.first == 'photoset';
       }
       final String first = seg.first.toLowerCase();
       // FoamGirl permalinks are /cosplay/<slug>/ — the shelf
@@ -8186,6 +8176,14 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     final List<List<_GalleryCard>> all =
         List<List<_GalleryCard>>.filled(srcs.length, <_GalleryCard>[]);
     int landed = 0;
+    // Stable paint (Ruposh: grid felt shakey while scrolling):
+    // the first fresh paint seats the interleaved list once,
+    // later source landings only APPEND their new cards.
+    // Re-interleaving the whole list on every landing moved
+    // cards the user was already looking at (and on paging
+    // re-appended the same merged cards again).
+    final Set<String> shownKeys = <String>{...preKeys};
+    bool seatedFresh = false;
     void paint() {
       if (!mounted || gen != _gen) return;
       final List<_GalleryCard> merged = <_GalleryCard>[];
@@ -8203,11 +8201,18 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
         if (!any) break;
       }
       final bool done = landed >= srcs.length;
+      final List<_GalleryCard> fresh = <_GalleryCard>[
+        for (final _GalleryCard c in merged)
+          if (!shownKeys.contains(_urlKey(c.url))) c,
+      ];
       setState(() {
-        if (merged.isNotEmpty || done) {
-          if (merged.isNotEmpty || _cards.isEmpty) {
-            _cards = more ? <_GalleryCard>[..._cards, ...merged] : merged;
-          }
+        if (merged.isNotEmpty && !seatedFresh) {
+          seatedFresh = true;
+          shownKeys.addAll(merged.map((_GalleryCard c) => _urlKey(c.url)));
+          _cards = more ? <_GalleryCard>[..._cards, ...merged] : merged;
+        } else if (fresh.isNotEmpty) {
+          shownKeys.addAll(fresh.map((_GalleryCard c) => _urlKey(c.url)));
+          _cards = <_GalleryCard>[..._cards, ...fresh];
         }
         if (done) {
           _page = pageFor.values.fold(0, (int a, int b) => a > b ? a : b);
@@ -8350,22 +8355,6 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       ));
       return;
     }
-    if (card.url.contains('kireicosplay')) {
-      // The set page shows only a cropped collage; the full
-      // set is a password-zip FREE DOWNLOAD on the site.
-      // Say so and give the path instead of a silent 1-photo
-      // set with no way to the download.
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(tr(
-            'Preview collage only — full set is a zip download on the site')),
-        duration: const Duration(seconds: 8),
-        action: SnackBarAction(
-            label: 'Verify',
-            onPressed: () {
-              if (AdultGate.open) browse(card.url, returnToCaller: true);
-            }),
-      ));
-    }
     pushOnce(
         context,
         opaqueRoute<void>((_) => _GalleryScreen(
@@ -8415,109 +8404,277 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
     );
   }
 
-  /// Thin minimal liquid-glass search pill, floating over the
-  /// grid (Ruposh 2026-12-27): the title/chips header scrolls
-  /// away under it, search/back/filter stay reachable at any
-  /// scroll position. Same glass recipe as the shell nav bar
-  /// (blur sigma 12, surface tint does the readability work
-  /// over bright photos).
+  /// Liquid-glass search pill, floating over the grid
+  /// (Ruposh 2026-12-27): title/chips header scrolls away
+  /// under it. At the top it is the full bar (back + search +
+  /// filter); scrolled down it compacts to a thinner, narrower
+  /// minimal bar with the back icon collapsed away — only
+  /// search + filter stay. Watercolor glass, not black: a
+  /// light translucent wash over a strong saturating blur, so
+  /// the photos glow through it like wet paint under glass.
   Widget _floatingSearch(BuildContext context) {
-    final bool dark = Theme.of(context).brightness == Brightness.dark;
-    final ColorScheme cs = Theme.of(context).colorScheme;
-    final BorderRadius r = BorderRadius.circular(999);
-    final Color base = cs.surface.withValues(alpha: dark ? 0.74 : 0.80);
-    Widget pillButton(String tooltip, IconData icon, VoidCallback onPressed,
-            {double width = 38}) =>
-        IconButton(
-          tooltip: tooltip,
-          icon: Icon(icon, size: 20),
-          visualDensity: VisualDensity.compact,
-          padding: EdgeInsets.zero,
-          constraints: BoxConstraints.tightFor(width: width, height: 42),
-          onPressed: onPressed,
-        );
-    return DecoratedBox(
-      decoration: BoxDecoration(borderRadius: r, boxShadow: <BoxShadow>[
-        BoxShadow(
-            color: Colors.black.withValues(alpha: dark ? 0.5 : 0.14),
-            blurRadius: 18,
-            blurStyle: BlurStyle.outer),
-        BoxShadow(
-            color: Colors.white.withValues(alpha: dark ? 0.14 : 0.10),
-            blurRadius: 26,
-            offset: const Offset(0, 6),
-            blurStyle: BlurStyle.outer),
-      ]),
-      child: ClipRRect(
-        borderRadius: r,
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-          child: Container(
-            height: 42,
-            decoration: BoxDecoration(
+    return ValueListenableBuilder<bool>(
+      valueListenable: _pillCompact,
+      builder: (BuildContext context, bool compact, Widget? _) {
+        final bool dark =
+            Theme.of(context).brightness == Brightness.dark;
+        final ColorScheme cs = Theme.of(context).colorScheme;
+        final BorderRadius r = BorderRadius.circular(999);
+        final double grow = fontGrow(context);
+        final double h = (compact ? 34.0 : 42.0) * grow;
+        final double btnW = compact ? 32.0 : 38.0;
+        // Light watercolor wash: barely-there surface tint, the
+        // blur + saturation below do the glass work. The old
+        // 0.74-alpha surface read as a black bar over photos.
+        final Color base =
+            cs.surface.withValues(alpha: dark ? 0.34 : 0.40);
+        final Color ink = cs.onSurface;
+        Widget pillButton(
+                String tooltip, IconData icon, VoidCallback onPressed,
+                {double? width}) =>
+            IconButton(
+              tooltip: tooltip,
+              icon: Icon(icon,
+                  size: compact ? 18 : 20,
+                  color: ink,
+                  shadows: <Shadow>[
+                    Shadow(
+                        color: Colors.black
+                            .withValues(alpha: dark ? 0.35 : 0.18),
+                        blurRadius: 6),
+                  ]),
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: BoxConstraints.tightFor(
+                  width: width ?? btnW, height: h),
+              onPressed: onPressed,
+            );
+        return AnimatedPadding(
+          duration: const Duration(milliseconds: 260),
+          curve: Curves.easeOutCubic,
+          // Compact bar also pulls in from the edges.
+          padding: EdgeInsets.symmetric(horizontal: compact ? 18 : 0),
+          child: DecoratedBox(
+            decoration: BoxDecoration(borderRadius: r, boxShadow: <BoxShadow>[
+              BoxShadow(
+                  color: Colors.black
+                      .withValues(alpha: dark ? 0.28 : 0.12),
+                  blurRadius: 22,
+                  offset: const Offset(0, 8),
+                  blurStyle: BlurStyle.outer),
+              BoxShadow(
+                  color: Colors.white
+                      .withValues(alpha: dark ? 0.10 : 0.16),
+                  blurRadius: 26,
+                  offset: const Offset(0, 4),
+                  blurStyle: BlurStyle.outer),
+            ]),
+            child: ClipRRect(
               borderRadius: r,
-              border: Border.all(
-                  color: Colors.white.withValues(alpha: dark ? 0.18 : 0.55)),
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: <Color>[
-                  Color.alphaBlend(
-                      Colors.white.withValues(alpha: dark ? 0.11 : 0.35),
-                      base),
-                  base,
-                  Color.alphaBlend(
-                      Colors.white.withValues(alpha: dark ? 0.05 : 0.16),
-                      base),
-                ],
-              ),
-            ),
-            child: Row(
-              children: <Widget>[
-                pillButton('Back', Icons.arrow_back,
-                    () => Navigator.of(context).maybePop()),
-                Expanded(
-                  child: TextField(
-                    controller: _searchCtl,
-                    focusNode: _searchFocus,
-                    textInputAction: TextInputAction.search,
-                    style: const TextStyle(fontSize: 14),
-                    decoration: const InputDecoration(
-                      hintText: 'Search photos',
-                      border: InputBorder.none,
-                      isDense: true,
-                      contentPadding: EdgeInsets.symmetric(vertical: 11),
+              child: BackdropFilter(
+                // Pure liquid glass: saturate what is behind,
+                // then frost it — colours stay alive through
+                // the bar instead of going grey/black.
+                filter: ui.ImageFilter.compose(
+                  outer: const ui.ColorFilter.matrix(<double>[
+                    1.4722, -0.429, -0.0432, 0, 0, //
+                    -0.1278, 1.171, -0.0432, 0, 0, //
+                    -0.1278, -0.429, 1.5568, 0, 0, //
+                    0, 0, 0, 1, 0,
+                  ]),
+                  inner: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                ),
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 260),
+                  curve: Curves.easeOutCubic,
+                  height: h,
+                  decoration: BoxDecoration(
+                    borderRadius: r,
+                    border: Border.all(
+                        color: Colors.white
+                            .withValues(alpha: dark ? 0.28 : 0.65)),
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: <Color>[
+                        Color.alphaBlend(
+                            Colors.white
+                                .withValues(alpha: dark ? 0.20 : 0.42),
+                            base),
+                        base,
+                        Color.alphaBlend(
+                            const Color(0xFF9FD8E8)
+                                .withValues(alpha: dark ? 0.10 : 0.16),
+                            base),
+                        Color.alphaBlend(
+                            const Color(0xFFF2B8D0)
+                                .withValues(alpha: dark ? 0.08 : 0.14),
+                            base),
+                      ],
+                      stops: const <double>[0, 0.45, 0.78, 1],
                     ),
-                    onChanged: (String v) {
-                      final bool wasEmpty = _q.isEmpty;
-                      _q = v;
-                      // Only the clear button depends on this;
-                      // typing must not rebuild the grid.
-                      if (wasEmpty != v.isEmpty) setState(() {});
-                    },
-                    onSubmitted: (_) {
-                      _searchFocus.unfocus();
-                      _load();
-                    },
-                    onTapOutside: (_) => _searchFocus.unfocus(),
+                  ),
+                  child: Stack(
+                    children: <Widget>[
+                      // Gloss: bright top sheen fading down, the
+                      // liquid-glass specular layer.
+                      Positioned.fill(
+                        child: IgnorePointer(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              borderRadius: r,
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: <Color>[
+                                  Colors.white.withValues(
+                                      alpha: dark ? 0.16 : 0.30),
+                                  Colors.white.withValues(alpha: 0),
+                                  Colors.white.withValues(alpha: 0),
+                                ],
+                                stops: const <double>[0, 0.55, 1],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      // Specular hairline along the top edge.
+                      Positioned(
+                        left: 20,
+                        right: 20,
+                        top: 1,
+                        child: IgnorePointer(
+                          child: Container(
+                            height: 1,
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                colors: <Color>[
+                                  Colors.white.withValues(alpha: 0),
+                                  Colors.white.withValues(
+                                      alpha: dark ? 0.55 : 0.85),
+                                  Colors.white.withValues(alpha: 0),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      Row(
+                        children: <Widget>[
+                          // Back collapses away when scrolled
+                          // down (system back still works); the
+                          // 14px left is the text inset.
+                          AnimatedContainer(
+                            duration:
+                                const Duration(milliseconds: 260),
+                            curve: Curves.easeOutCubic,
+                            width: compact ? 14 : btnW,
+                            child: ClipRect(
+                              child: AnimatedOpacity(
+                                duration:
+                                    const Duration(milliseconds: 180),
+                                opacity: compact ? 0 : 1,
+                                child: IgnorePointer(
+                                  ignoring: compact,
+                                  child: pillButton(
+                                      'Back',
+                                      Icons.arrow_back,
+                                      () => Navigator.of(context)
+                                          .maybePop()),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Expanded(
+                            child: TextField(
+                              controller: _searchCtl,
+                              focusNode: _searchFocus,
+                              textInputAction: TextInputAction.search,
+                              textAlignVertical: TextAlignVertical.center,
+                              style: TextStyle(
+                                  fontSize: compact ? 13 : 14,
+                                  color: ink,
+                                  shadows: <Shadow>[
+                                    Shadow(
+                                        color: Colors.black.withValues(
+                                            alpha: dark ? 0.35 : 0.18),
+                                        blurRadius: 6),
+                                  ]),
+                              decoration: InputDecoration(
+                                hintText: 'Search photos',
+                                hintStyle: TextStyle(
+                                    fontSize: compact ? 13 : 14,
+                                    color: ink.withValues(alpha: 0.72)),
+                                // No inner filled oval: one glass
+                                // pill only (the theme fill drew
+                                // a second black pill inside).
+                                filled: false,
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                isDense: true,
+                                contentPadding: EdgeInsets.zero,
+                              ),
+                              onChanged: (String v) {
+                                final bool wasEmpty = _q.isEmpty;
+                                _q = v;
+                                // Only the clear button depends
+                                // on this; typing must not
+                                // rebuild the grid.
+                                if (wasEmpty != v.isEmpty) {
+                                  setState(() {});
+                                }
+                              },
+                              onSubmitted: (_) {
+                                _searchFocus.unfocus();
+                                _load();
+                              },
+                              onTapOutside: (_) =>
+                                  _searchFocus.unfocus(),
+                            ),
+                          ),
+                          if (_q.isNotEmpty)
+                            pillButton('Clear search', Icons.close, () {
+                              _searchCtl.clear();
+                              setState(() => _q = '');
+                              _load();
+                            }, width: compact ? 28 : 34),
+                          // Busy lives inside the pill now: the
+                          // white line under the bar is gone.
+                          AnimatedContainer(
+                            duration:
+                                const Duration(milliseconds: 200),
+                            curve: Curves.easeOutCubic,
+                            width: _busy ? 22 : 0,
+                            child: ClipRect(
+                              child: Center(
+                                child: SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: ink.withValues(alpha: 0.75),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          pillButton('Search', Icons.search, () {
+                            _searchFocus.unfocus();
+                            _load();
+                          }),
+                          pillButton(
+                              'Filter list', Icons.tune, _showFilterSheet),
+                        ],
+                      ),
+                    ],
                   ),
                 ),
-                if (_q.isNotEmpty)
-                  pillButton('Clear search', Icons.close, () {
-                    _searchCtl.clear();
-                    setState(() => _q = '');
-                    _load();
-                  }, width: 34),
-                pillButton('Search', Icons.search, () {
-                  _searchFocus.unfocus();
-                  _load();
-                }),
-                pillButton('Filter list', Icons.tune, _showFilterSheet),
-              ],
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -8538,13 +8695,18 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
           // two chip rows blocking the top of the grid).
           CustomScrollView(
             controller: _gridScroll,
+            // Clamping, not bouncing: the overscroll bounce +
+            // progressive paints read as a shakey page.
+            physics: const ClampingScrollPhysics(),
+            cacheExtent: 1200,
             keyboardDismissBehavior:
                 ScrollViewKeyboardDismissBehavior.onDrag,
             slivers: <Widget>[
               SliverPadding(
                 // Reserved space so the header starts below the
                 // floating pill instead of under it.
-                padding: EdgeInsets.only(top: topPad + 58),
+                padding: EdgeInsets.only(
+                    top: topPad + 16 + 42 * fontGrow(context)),
                 sliver: SliverToBoxAdapter(
                   child: Column(
                     key: _headerKey,
@@ -8662,6 +8824,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                         }
                         final _GalleryCard card = _cards[i];
                         return InkWell(
+                          key: ValueKey<String>('jerk:${card.url}'),
                           onTap: () => _openGallery(card),
                           child: ClipRRect(
                             borderRadius: BorderRadius.circular(12),
@@ -8676,12 +8839,14 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                                   _letterPlaceholder(c, card.title)
                                 else
                                   _ChainImage(
+                                      key: ValueKey<String>(
+                                          'jerkimg:${card.thumb}'),
                                       candidates:
                                           _photoCandidates(card.thumb),
-                                      // 320 decoded blurry on a
-                                      // ~170dp card at phone DPR;
-                                      // preview must stay clear.
-                                      cacheWidth: 720,
+                                      // ~170dp card at phone DPR
+                                      // needs ~540; 720 decode +
+                                      // high filter janked scroll.
+                                      cacheWidth: 540,
                                       placeholder: (BuildContext cc,
                                               bool loading) =>
                                           _letterPlaceholder(
@@ -8748,19 +8913,8 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
             right: 12,
             child: _floatingSearch(context),
           ),
-          // Thin busy line under the pill at any scroll
-          // position; failed-source Verify chips live in the
-          // scroll-away header so they never block the grid.
-          if (_busy)
-            Positioned(
-              top: topPad + 54,
-              left: 24,
-              right: 24,
-              child: const ClipRRect(
-                borderRadius: BorderRadius.all(Radius.circular(999)),
-                child: LinearProgressIndicator(minHeight: 2),
-              ),
-            )
+          // No busy line under the pill (Ruposh: white bar
+          // gone) — busy spinner lives inside the pill.
         ],
       ),
     );
@@ -14163,7 +14317,7 @@ class _PhotoViewer extends StatefulWidget {
 }
 
 class _PhotoViewerState extends State<_PhotoViewer>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late final PageController _pages = PageController(
       initialPage: widget.photos.isEmpty
           ? 0
@@ -14202,7 +14356,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
   // Rolling mode (Ruposh 2026-12-27): manga/webtoon strip,
   // pics roll one below another; button in the bottom pill,
   // choice remembered (galleryRolling). Zoom + enhancer work
-  // in rolling too (per-pic _RollZoom, enhanced frame swaps in
+  // in rolling too (whole-roll zoom, enhanced frame swaps in
   // place, current pic enhances as the strip rolls).
   bool _rolling = false;
   bool _rollZoomed = false;
@@ -14225,6 +14379,27 @@ class _PhotoViewerState extends State<_PhotoViewer>
   int _rollDownPointer = -1;
   Offset _rollDownPos = Offset.zero;
   int _rollDownMs = 0;
+  // Fast tap (Ruposh 2026-12-27): edge tap used to wait out
+  // the double-tap recogniser (~300ms) before moving. Taps
+  // are now timed by hand on pointer-up: edge = prev/next
+  // immediately, middle double-tap = zoom, middle single =
+  // bars after the double-tap window.
+  Timer? _tapTimer;
+  int _lastTapMs = 0;
+  Offset _lastTapPos = Offset.zero;
+  int _pageDownPointer = -1;
+  Offset _pageDownPos = Offset.zero;
+  int _pageDownMs = 0;
+  bool _pageDownValid = false;
+  // Whole-roll double-tap zoom animation (not per-pic).
+  late final AnimationController _rollAnim = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 220));
+  Animation<double>? _rollScaleTween;
+  double _rollAnimStartScale = 1;
+  double _rollAnimStartOffset = 0;
+  double _rollAnimStartPan = 0;
+  double _rollAnimTargetPan = 0;
+  Offset _rollAnimFocal = Offset.zero;
   Timer? _rollEnhTimer;
   final ScrollController _rollScroll = ScrollController();
   late final List<GlobalKey> _rollKeys = <GlobalKey>[
@@ -14251,6 +14426,8 @@ class _PhotoViewerState extends State<_PhotoViewer>
 
   void _armBarTimer() {
     _barTimer?.cancel();
+    _tapTimer?.cancel();
+    _rollAnim.dispose();
     if (_barState != 0) return;
     _barTimer = Timer(const Duration(seconds: 5), () {
       if (!mounted || _barState != 0) return;
@@ -14266,47 +14443,107 @@ class _PhotoViewerState extends State<_PhotoViewer>
     _armBarTimer();
   }
 
-  // Edge tap (Ruposh 2026-12-27): left edge = previous pic,
-  // right edge = next pic, middle = bars toggle as before.
-  // Zoomed: every tap is bars (edge is pan area then). At the
-  // first/last pic the dead edge does nothing, bars untouched.
-  void _tapAt(TapUpDetails d) {
-    if (_rolling) {
-      if (_rollZoomed) {
-        _tapBars();
-        return;
-      }
-      final double w = MediaQuery.of(context).size.width;
-      // Strip may be pinch-scaled/panned: edge means screen
-      // edge, so global x, not the item-local x.
-      final double x = d.globalPosition.dx;
-      final int target =
-          x < w * 0.18 ? _page - 1 : x > w * 0.82 ? _page + 1 : _page;
-      if (target == _page) {
-        _tapBars();
-      } else if (target >= 0 && target < widget.photos.length) {
-        _armBarTimer();
-        _scrollRollTo(target, animate: true);
-      }
-      return;
-    }
-    if (_zoomed || _zoom.value.getMaxScaleOnAxis() > 1.05) {
-      _tapBars();
-      return;
-    }
+  // Whole-roll double-tap (Ruposh 2026-12-27): zoom the
+  // ENTIRE strip, never one pic. Zoomed out/in -> back to
+  // exact screen fit (1x full width); at fit -> zoom the
+  // whole roll in to 2x around the tapped point.
+  void _animateRollScale(double target, Offset focal) {
+    _rollAnimStartScale = _rollScale;
+    _rollAnimStartOffset =
+        _rollScroll.hasClients ? _rollScroll.offset : 0;
+    _rollAnimStartPan = _rollPanX;
+    _rollAnimFocal = focal;
     final double w = MediaQuery.of(context).size.width;
-    final double x = d.localPosition.dx;
-    final int target =
-        x < w * 0.18 ? _page - 1 : x > w * 0.82 ? _page + 1 : _page;
-    if (target == _page) {
-      _tapBars();
-      return;
+    _rollAnimTargetPan = target <= 1
+        ? 0
+        : _clampRollPan(
+            _rollPanX + (w / 2 - focal.dx) * (target / _rollScale - 1),
+            target);
+    _rollScaleTween = Tween<double>(begin: _rollScale, end: target)
+        .animate(
+            CurvedAnimation(parent: _rollAnim, curve: Curves.easeOut));
+    _rollAnim.forward(from: 0);
+  }
+
+  void _rollDoubleTap(Offset at) {
+    _armBarTimer();
+    if (_rollScale < 0.98 || _rollScale > 1.02) {
+      _animateRollScale(1, at);
+    } else {
+      _animateRollScale(2, at);
     }
+  }
+
+  void _goEdge(int target) {
+    _rollAnim.stop();
+    _tapTimer?.cancel();
+    _lastTapMs = 0;
     if (target < 0 || target >= widget.photos.length) return;
     _armBarTimer();
-    _pages.animateToPage(target,
-        duration: const Duration(milliseconds: 280),
-        curve: Curves.easeOut);
+    if (_rolling) {
+      _scrollRollTo(target, animate: true);
+    } else {
+      _pages.animateToPage(target,
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOut);
+    }
+  }
+
+  // Hand-timed tap: edge acts on pointer-up with NO
+  // double-tap wait; middle waits one window so a second
+  // tap can become the zoom double-tap instead of bars.
+  void _handleTap(Offset pos) {
+    final double w = MediaQuery.of(context).size.width;
+    final bool zoomedPage =
+        !_rolling && _zoom.value.getMaxScaleOnAxis() > 1.05;
+    if (!zoomedPage && pos.dx < w * 0.18) {
+      _goEdge(_page - 1);
+      return;
+    }
+    if (!zoomedPage && pos.dx > w * 0.82) {
+      _goEdge(_page + 1);
+      return;
+    }
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastTapMs < 320 &&
+        (pos - _lastTapPos).distance < 64) {
+      _tapTimer?.cancel();
+      _lastTapMs = 0;
+      if (_rolling) {
+        _rollDoubleTap(pos);
+      } else {
+        _doubleTapAt = pos;
+        _doubleTapZoom();
+      }
+      return;
+    }
+    _lastTapMs = now;
+    _lastTapPos = pos;
+    _tapTimer?.cancel();
+    _tapTimer = Timer(const Duration(milliseconds: 320), () {
+      _lastTapMs = 0;
+      if (mounted) _tapBars();
+    });
+  }
+
+  void _pagePointerDown(PointerDownEvent e) {
+    if (_pageDownValid) {
+      _pageDownValid = false; // second finger: pinch, not tap
+      return;
+    }
+    _pageDownValid = true;
+    _pageDownPointer = e.pointer;
+    _pageDownPos = e.position;
+    _pageDownMs = DateTime.now().millisecondsSinceEpoch;
+  }
+
+  void _pagePointerUp(PointerEvent e) {
+    if (!_pageDownValid || e.pointer != _pageDownPointer) return;
+    _pageDownValid = false;
+    if (DateTime.now().millisecondsSinceEpoch - _pageDownMs < 350 &&
+        (e.position - _pageDownPos).distance < 24) {
+      _handleTap(e.position);
+    }
   }
 
   void _scrollRollTo(int i, {bool animate = false, int tries = 0}) {
@@ -14318,7 +14555,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
       // exact once the item exists.
       if (!_rollScroll.hasClients || tries >= 8) return;
       final double est =
-          i * (MediaQuery.of(context).size.width * 1.2 * _rollScale + 6);
+          i * (MediaQuery.of(context).size.width * 1.2 * _rollScale);
       _rollScroll.jumpTo(
           est.clamp(0, _rollScroll.position.maxScrollExtent));
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -14329,7 +14566,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
     Scrollable.ensureVisible(c,
         alignment: 0,
         duration:
-            animate ? const Duration(milliseconds: 280) : Duration.zero,
+            animate ? const Duration(milliseconds: 180) : Duration.zero,
         curve: Curves.easeOut);
   }
 
@@ -14431,28 +14668,15 @@ class _PhotoViewerState extends State<_PhotoViewer>
   }
 
   void _rollPointerUp(PointerEvent e) {
-    // Zoomed out, the screen edges are black beside the
-    // strip: a quick edge tap there still goes prev/next
-    // (inside the strip the item's own tap handles it).
+    // Any quick single-pointer tap (inside the strip or on
+    // the black beside a zoomed-out strip) goes through the
+    // hand-timed tap: edge immediate, middle double = zoom.
     if (!_rollPinching &&
         e.pointer == _rollDownPointer &&
         _rollPointers.length == 1 &&
-        DateTime.now().millisecondsSinceEpoch - _rollDownMs < 300 &&
+        DateTime.now().millisecondsSinceEpoch - _rollDownMs < 350 &&
         (e.position - _rollDownPos).distance < 24) {
-      final double w = MediaQuery.of(context).size.width;
-      final double stripW = w * _rollScale;
-      final double left = (w - stripW) / 2 + _rollPanX;
-      final double x = e.position.dx;
-      if (x < left || x > left + stripW) {
-        final int target =
-            x < w * 0.18 ? _page - 1 : x > w * 0.82 ? _page + 1 : _page;
-        if (target != _page && target >= 0 && target < widget.photos.length) {
-          _armBarTimer();
-          _scrollRollTo(target, animate: true);
-        } else if (target == _page) {
-          _tapBars();
-        }
-      }
+      _handleTap(e.position);
     }
     _rollPointers.remove(e.pointer);
     if (!_rollPinching || _rollPointers.length >= 2) return;
@@ -14475,6 +14699,9 @@ class _PhotoViewerState extends State<_PhotoViewer>
   }
 
   void _toggleRolling() {
+    _tapTimer?.cancel();
+    _lastTapMs = 0;
+    _rollAnim.stop();
     _armBarTimer();
     _zoom.value = Matrix4.identity();
     setState(() {
@@ -14593,6 +14820,27 @@ class _PhotoViewerState extends State<_PhotoViewer>
     // photo, vertical = portrait. Restored on close (dispose).
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     photoAutoRotate(true);
+    _rollAnim.addListener(() {
+      final Animation<double>? t = _rollScaleTween;
+      if (t == null || !_rolling) return;
+      final double scale = t.value;
+      setState(() {
+        _rollScale = scale;
+        _rollPanX = _clampRollPan(
+            _rollAnimStartPan +
+                (_rollAnimTargetPan - _rollAnimStartPan) *
+                    _rollAnim.value,
+            scale);
+      });
+      if (_rollScroll.hasClients && _rollAnimStartScale > 0) {
+        final double target =
+            (_rollAnimStartOffset + _rollAnimFocal.dy) * scale /
+                    _rollAnimStartScale -
+                _rollAnimFocal.dy;
+        _rollScroll.jumpTo(
+            target.clamp(0, _rollScroll.position.maxScrollExtent));
+      }
+    });
     _zoomAnim.addListener(() {
       final Animation<Matrix4>? t = _zoomTween;
       if (t != null) _zoom.value = t.value;
@@ -14991,24 +15239,13 @@ class _PhotoViewerState extends State<_PhotoViewer>
                   final ui.Image? enhanced = _enhancer == 'Off'
                       ? null
                       : _enhCache['${photos[i]}|$_enhancer'];
+                  // No gap between roll pics (Ruposh), and no
+                  // per-pic zoom wrapper: double-tap zooms the
+                  // whole roll (hand-timed tap on the Listener).
                   return Padding(
                     key: _rollKeys[i],
-                    padding: const EdgeInsets.only(bottom: 6),
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.translucent,
-                      onTapUp: _tapAt,
-                      child: _RollZoom(
-                        onZoomChanged: (bool z) {
-                          if (mounted && z != _rollZoomed) {
-                            setState(() => _rollZoomed = z);
-                          }
-                          if (z) {
-                            _barTimer?.cancel();
-                          } else {
-                            _armBarTimer();
-                          }
-                        },
-                        child: enhanced != null
+                    padding: EdgeInsets.zero,
+                    child: enhanced != null
                             ? RawImage(
                                 image: enhanced,
                                 width: double.infinity,
@@ -15031,9 +15268,6 @@ class _PhotoViewerState extends State<_PhotoViewer>
                                           : const Icon(Icons.broken_image,
                                               color: Colors.white)),
                                 ),
-                              ),
-                      ),
-                    ),
                   );
                 },
                         ),
@@ -15043,7 +15277,12 @@ class _PhotoViewerState extends State<_PhotoViewer>
                 ),
               )
             else
-            PageView.builder(
+            Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerDown: _pagePointerDown,
+              onPointerUp: _pagePointerUp,
+              onPointerCancel: _pagePointerUp,
+              child: PageView.builder(
               controller: _pages,
               // Pre-build neighbour pages so the slide lands on
               // a decoded pic, not a spinner (preload queue
@@ -15066,13 +15305,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
               itemBuilder: (BuildContext context, int i) {
                 final ui.Image? enhanced =
                     _enhancer == 'Off' ? null : _enhCache['${photos[i]}|$_enhancer'];
-                return GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onTapUp: _tapAt,
-                  onDoubleTapDown: (TapDownDetails d) =>
-                      _doubleTapAt = d.localPosition,
-                  onDoubleTap: _doubleTapZoom,
-                  child: InteractiveViewer(
+                return InteractiveViewer(
                   transformationController: _zoom,
                   minScale: 1,
                   maxScale: 5,
@@ -15117,6 +15350,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                   ),
                 );
               },
+              ),
             ),
             if (_enhBusy)
               Positioned(
@@ -15298,8 +15532,8 @@ class _PhotoViewerState extends State<_PhotoViewer>
                           const BoxConstraints(minWidth: 36, minHeight: 36),
                       icon: Icon(
                           _rolling
-                              ? Icons.swap_horiz_rounded
-                              : Icons.swap_vert_rounded,
+                              ? Icons.view_carousel_rounded
+                              : Icons.view_day_rounded,
                           color: _rolling
                               ? const Color(0xFFFF8FAB)
                               : Colors.white,
@@ -15334,98 +15568,6 @@ class _PhotoViewerState extends State<_PhotoViewer>
 }
 
 
-/// Per-pic zoom inside the rolling strip: double-tap zooms
-/// 2.5x into the tapped point (then pinch/pan work, strip
-/// scroll locks via onZoomChanged), double-tap or pinch back
-/// to 1x unlocks the roll. Scale stays OFF while unzoomed so
-/// a one-finger roll is never stolen by the zoom recogniser.
-class _RollZoom extends StatefulWidget {
-  const _RollZoom({required this.child, required this.onZoomChanged});
-  final Widget child;
-  final void Function(bool) onZoomChanged;
-  @override
-  State<_RollZoom> createState() => _RollZoomState();
-}
-
-class _RollZoomState extends State<_RollZoom>
-    with SingleTickerProviderStateMixin {
-  final TransformationController _zoom = TransformationController();
-  late final AnimationController _anim = AnimationController(
-      vsync: this, duration: const Duration(milliseconds: 220));
-  Animation<Matrix4>? _tween;
-  bool _zoomed = false;
-  Offset _doubleTapAt = Offset.zero;
-
-  @override
-  void initState() {
-    super.initState();
-    _anim.addListener(() {
-      final Animation<Matrix4>? t = _tween;
-      if (t != null) _zoom.value = t.value;
-    });
-  }
-
-  @override
-  void dispose() {
-    _anim.dispose();
-    _zoom.dispose();
-    super.dispose();
-  }
-
-  void _setZoomed(bool z) {
-    if (z == _zoomed) return;
-    setState(() => _zoomed = z);
-    widget.onZoomChanged(z);
-  }
-
-  void _animateTo(Matrix4 target) {
-    _tween = Matrix4Tween(begin: _zoom.value, end: target)
-        .animate(CurvedAnimation(parent: _anim, curve: Curves.easeOut));
-    _anim.forward(from: 0);
-  }
-
-  void _doubleTap() {
-    if (_zoom.value.getMaxScaleOnAxis() > 1.05) {
-      _animateTo(Matrix4.identity());
-      _setZoomed(false);
-    } else {
-      final Offset at = _doubleTapAt;
-      _animateTo(Matrix4.identity()
-        ..translateByDouble(at.dx, at.dy, 0, 1)
-        ..scaleByDouble(2.5, 2.5, 1, 1)
-        ..translateByDouble(-at.dx, -at.dy, 0, 1));
-      _setZoomed(true);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onDoubleTapDown: (TapDownDetails d) =>
-            _doubleTapAt = d.localPosition,
-        onDoubleTap: _doubleTap,
-        child: InteractiveViewer(
-          transformationController: _zoom,
-          minScale: 1,
-          maxScale: 5,
-          panEnabled: _zoomed,
-          scaleEnabled: _zoomed,
-          onInteractionUpdate: (_) {
-            if (_zoomed &&
-                _zoom.value.getMaxScaleOnAxis() <= 1.05) {
-              _setZoomed(false);
-            }
-          },
-          onInteractionEnd: (_) {
-            if (_zoom.value.getMaxScaleOnAxis() <= 1.05) {
-              _animateTo(Matrix4.identity());
-              _setZoomed(false);
-            }
-          },
-          child: widget.child,
-        ),
-      );
-}
 
 // ---------------------------------------------------------------- shorts
 
@@ -16252,14 +16394,20 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                                 url: srv.streamUrl,
                                 referer: srv.pageUrl,
                                 cacheMedia: true,
+                                compactProgress: true,
                                 posterUrl: item.poster,
                                 onDoubleTapLike: () => _likeOn(item)),
+                          // IgnorePointer: this gradient sits OVER
+                          // the reel and its painted area swallowed
+                          // touches — the progress bar under it
+                          // could not be seeked (Ruposh 2026-12-27).
                           const Positioned(
                             left: 0,
                             right: 0,
                             bottom: 0,
                             height: 230,
-                            child: DecoratedBox(
+                            child: IgnorePointer(
+                                child: DecoratedBox(
                               decoration: BoxDecoration(
                                 gradient: LinearGradient(
                                   begin: Alignment.topCenter,
@@ -16270,7 +16418,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                                   ],
                                 ),
                               ),
-                            ),
+                            )),
                           ),
                           // No inline video (autoplay off / still
                           // resolving): tap the poster = play.
@@ -21896,15 +22044,239 @@ class _JavAirState extends State<JavAirScreen> with _GateLoad {
   }
 }
 
-// --------------------------------------------------------- exclusive 91
-// Top-4 creators (LeakGallery/PimpBunny/EroThots/Fapello Worker
-// routes), deduped by handle. Creator page: Photos + Videos tabs.
-// Like/save are phone-local (exclusiveLiked/exclusiveSaved prefs,
-// key = handle-or-name; media key = media url) with Saved/Liked
-// filters — no account, nothing leaves the phone. Creator metadata
-// for liked/saved creators persists in exclusiveCreatorMeta (91),
-// so Saved/Liked still show avatar/photos/videos after restart or
-// when the Worker feed no longer returns that creator.
+// ------------------------------------------------- exclusive IG part 1
+// Instagram-type Exclusive Sluts, rebuilt from scratch (Ruposh
+// 2026-12-27, part 1 of 3). Data: excat.js catalogue asset built
+// from the 8-site collection (48,354 deduped profiles: Redgifs,
+// PimpBunny, LeakGallery, EroThots, ThotHD, Porn4Fans, XXBrits,
+// Fapello; real summed followers, avatar, bio, sample media).
+// Part 1 = shell + Home feed/stories + Search/Explore + Reels
+// grid + profile page. Only necessary buttons: no message tab,
+// no own-profile tab. Like/comment/share counts are fake
+// (deterministic per post, Ruposh's instruction); like/save/
+// follow are real phone-local marks in part 1 — email-based
+// follow persistence + guest gate + auto-update are part 3,
+// vertical reels player + story viewer are part 2.
+
+final LocalMarks exclusiveFollowed = LocalMarks('exclusiveFollowed');
+final LocalMarks exclusiveSeenStories = LocalMarks('exclusiveSeenStories');
+
+// ---- part 3: follow/like/save by email + guest gate ----
+// Signed-in (google) marks sync to Firestore exclusiveMarks/{uid}
+// (bridge exclusiveMarksLoad/Save); app-data clear + same-email
+// login restores them. Guests cannot follow (Ruposh): the follow
+// button asks for Google sign-in instead of toggling. Like/save
+// stay usable as guest (phone-local) and merge up on sign-in.
+bool get _exSignedIn =>
+    authMode.value == 'google' && profileEmail.value.trim().isNotEmpty;
+
+bool _exSyncWired = false;
+bool _exSyncBusy = false;
+Timer? _exSyncTimer;
+
+Set<String> _exParseMarks(Object? raw) {
+  try {
+    final Object? v = raw is String ? jsonDecode(raw) : raw;
+    if (v is List) return v.map((dynamic e) => '$e').toSet();
+  } catch (_) {}
+  return <String>{};
+}
+
+Future<void> _exApplyMarks(LocalMarks marks, Set<String> next) async {
+  await marks.load();
+  marks.ids.value = next;
+  await setPref(marks.prefKey, jsonEncode(next.toList()));
+}
+
+void _exQueueSync() {
+  if (!_exSignedIn || _exSyncBusy) return;
+  _exSyncTimer?.cancel();
+  _exSyncTimer = Timer(const Duration(seconds: 2), () async {
+    if (!_exSignedIn) return;
+    await exclusiveMarksSave(
+      exclusiveFollowed.ids.value.toList(),
+      exclusiveLiked.ids.value.toList(),
+      exclusiveSaved.ids.value.toList(),
+    );
+  });
+}
+
+/// Load server marks once per Exclusive open / sign-in. First
+/// sync for this email on this phone merges local+server (guest
+/// likes survive sign-in); after that the server copy is
+/// authoritative, so an unfollow is never resurrected by a stale
+/// local list. Error/guest: local marks untouched, no upload.
+Future<void> _exSyncMarks() async {
+  if (!_exSyncWired) {
+    _exSyncWired = true;
+    exclusiveFollowed.ids.addListener(_exQueueSync);
+    exclusiveLiked.ids.addListener(_exQueueSync);
+    exclusiveSaved.ids.addListener(_exQueueSync);
+  }
+  if (!_exSignedIn || _exSyncBusy) return;
+  _exSyncBusy = true;
+  try {
+    await Future.wait(<Future<void>>[
+      exclusiveFollowed.load(),
+      exclusiveLiked.load(),
+      exclusiveSaved.load(),
+    ]);
+    final Map r = await exclusiveMarksLoad();
+    final String state = '${r['state'] ?? 'error'}';
+    if (state != 'found' && state != 'none') return;
+    final String flagKey =
+        'exclusiveSynced:${profileEmail.value.trim().toLowerCase()}';
+    final bool firstSync = (await getPref(flagKey)) != '1';
+    Set<String> pick(String key, LocalMarks marks) {
+      final Set<String> remote = _exParseMarks(r[key]);
+      return firstSync ? <String>{...marks.ids.value, ...remote} : remote;
+    }
+
+    await _exApplyMarks(exclusiveFollowed, pick('followed', exclusiveFollowed));
+    await _exApplyMarks(exclusiveLiked, pick('liked', exclusiveLiked));
+    await _exApplyMarks(exclusiveSaved, pick('saved', exclusiveSaved));
+    await setPref(flagKey, '1');
+    _exSyncBusy = false;
+    _exQueueSync();
+  } catch (e) {
+    if (kDebugMode) debugPrint('exclusive marks sync failed: $e');
+  } finally {
+    _exSyncBusy = false;
+  }
+}
+
+/// Follow tap: guest -> sign-in prompt (guests cannot follow);
+/// signed-in -> toggle (listener syncs to the email account).
+Future<void> _exFollowTap(BuildContext context, String handle) async {
+  if (_exSignedIn) {
+    await exclusiveFollowed.toggle(handle);
+    return;
+  }
+  if (!context.mounted) return;
+  ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+    content: Text(tr('Sign in with Google to follow')),
+    action: SnackBarAction(
+      label: tr('Sign in'),
+      onPressed: () async {
+        final String code = await signInWithGoogle();
+        if (code == 'ok') {
+          await _exSyncMarks();
+          await exclusiveFollowed.toggle(handle);
+        }
+      },
+    ),
+  ));
+}
+
+/// Handles with a post newer than the seated catalogue (part 3
+/// auto-update head-check); story ring + feed show them first.
+final Set<String> _exNewHandles = <String>{};
+bool _exAutoChecked = false;
+
+/// Auto-update (part 3): on Exclusive open, head-check followed
+/// profiles (max 10, sequential so source sites are not hammered)
+/// through the part-2 live enrichment; posts not in the seated
+/// catalogue are prepended and the profile is marked new. New
+/// profiles themselves arrive with the next excat.js catalogue
+/// build (lane collectors are resumable; see REPORT).
+Future<void> _exAutoUpdate(List<_ExProfile> all) async {
+  if (_exAutoChecked) return;
+  _exAutoChecked = true;
+  await exclusiveFollowed.load();
+  final List<_ExProfile> followed = all
+      .where((_ExProfile p) => exclusiveFollowed.has(p.handle))
+      .take(10)
+      .toList();
+  for (final _ExProfile p in followed) {
+    try {
+      final List<_ExMedia> got = await _exEnrich(p);
+      final Set<String> known =
+          p.media.map((_ExMedia m) => m.post).toSet();
+      final List<_ExMedia> fresh = got
+          .where((_ExMedia m) =>
+              m.post.isNotEmpty && !known.contains(m.post))
+          .take(12)
+          .toList();
+      if (fresh.isNotEmpty) {
+        p.media.insertAll(0, fresh);
+        _exNewHandles.add(p.handle);
+      }
+    } catch (_) {}
+  }
+}
+
+class _ExMedia {
+  const _ExMedia(this.type, this.thumb, this.url, this.post);
+  final String type; // p photo | v video | g gif(video)
+  final String thumb;
+  final String url;
+  final String post;
+  bool get isVideo => type != 'p';
+}
+
+class _ExProfile {
+  const _ExProfile(this.handle, this.name, this.avatar, this.followers,
+      this.posts, this.sources, this.bio, this.media);
+  final String handle;
+  final String name;
+  final String avatar;
+  final int followers;
+  final int posts;
+  final String sources;
+  final String bio;
+  final List<_ExMedia> media;
+}
+
+/// excat.js rows: [handle,name,avatar,followers,posts,sources,bio,
+/// [[type,thumb,url,post],...]] — parsed off the UI thread.
+List<_ExProfile> _parseExcat(String js) {
+  final List<dynamic> rows = jsonDecode(js) as List<dynamic>;
+  return <_ExProfile>[
+    for (final dynamic r in rows)
+      if (r is List && r.length >= 8)
+        _ExProfile(
+          '${r[0]}',
+          '${r[1]}',
+          '${r[2]}',
+          (r[3] as num?)?.toInt() ?? 0,
+          (r[4] as num?)?.toInt() ?? 0,
+          '${r[5]}',
+          '${r[6]}',
+          <_ExMedia>[
+            for (final dynamic m in (r[7] as List<dynamic>? ?? <dynamic>[]))
+              if (m is List && m.length >= 4)
+                _ExMedia('${m[0]}', '${m[1]}', '${m[2]}', '${m[3]}'),
+          ],
+        ),
+  ];
+}
+
+Future<List<_ExProfile>>? _excatFuture;
+Future<List<_ExProfile>> _loadExcat() => _excatFuture ??= () async {
+      // excat.js seated in 5 byte parts (push size limit, same as
+      // stars-seed.js.part1-3); rejoined bytes are identical.
+      final BytesBuilder bb = BytesBuilder(copy: false);
+      for (int i = 1; i <= 5; i++) {
+        final ByteData part = await rootBundle.load('excat.js.part$i');
+        bb.add(part.buffer
+            .asUint8List(part.offsetInBytes, part.lengthInBytes));
+      }
+      return compute(_parseExcat, utf8.decode(bb.takeBytes()));
+    }();
+
+int _exHash(String s) {
+  int h = 2166136261;
+  for (final int c in s.codeUnits) {
+    h = ((h ^ c) * 16777619) & 0x7fffffff;
+  }
+  return h;
+}
+
+String _exCount(int n) {
+  if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1)}M';
+  if (n >= 1000) return '${(n / 1000).toStringAsFixed(1)}K';
+  return '$n';
+}
 
 class ExclusiveScreen extends StatefulWidget {
   const ExclusiveScreen({super.key});
@@ -21913,121 +22285,54 @@ class ExclusiveScreen extends StatefulWidget {
 }
 
 class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
-  List<CreatorItem> _creators = <CreatorItem>[];
-  List<CreatorItem> _meta = <CreatorItem>[]; // persisted liked/saved
+  List<_ExProfile> _all = <_ExProfile>[];
   bool _busy = true;
-  String _source = 'All';
+  int _tab = 0; // 0 Home | 1 Search | 2 Reels
   String _q = '';
-  List<CreatorItem>? _shownCache;
-  String _shownKey = '';
-
-  static String keyOf(CreatorItem c) =>
-      (c.handle.isEmpty ? c.name : c.handle).toLowerCase();
 
   @override
   void initState() {
     super.initState();
     exclusiveLiked.load();
     exclusiveSaved.load();
-    exclusiveLiked.ids.addListener(_marksChanged);
-    exclusiveSaved.ids.addListener(_marksChanged);
+    exclusiveFollowed.load();
+    exclusiveSeenStories.load();
+    _exSyncMarks();
     gateLoad(() {
-    getPref('exclusiveCreatorMeta').then((String? raw) {
-      if (!mounted || raw == null || raw.isEmpty) return;
-      try {
-        final List<dynamic> list = jsonDecode(raw) as List<dynamic>;
-        setState(() {
-          _meta = list
-              .whereType<Map<dynamic, dynamic>>()
-              .map((Map<dynamic, dynamic> m) => CreatorItem(
-                  Map<String, dynamic>.from(
-                      (m['raw'] as Map<dynamic, dynamic>?) ??
-                          <dynamic, dynamic>{}),
-                  '${m['source'] ?? ''}'))
-              .where((CreatorItem c) => c.name.isNotEmpty)
-              .toList();
-        });
-      } catch (e) {
-        if (kDebugMode) debugPrint('exclusiveCreatorMeta load failed: $e');
-      }
-    });
-    _loadCreators('');
-    });
-  }
-
-  void _marksChanged() {
-    if (mounted) setState(() {});
-  }
-
-  int _loadGen = 0;
-
-  /// Daily feed (query '') or live website search: each source
-  /// paints as it lands, a dead source never holds the others.
-  void _loadCreators(String query) {
-    if (!AdultGate.open) return;
-    final int gen = ++_loadGen;
-    setState(() {
-      _busy = true;
-      if (query.isNotEmpty) _creators = <CreatorItem>[];
-    });
-    final Map<String, CreatorItem> acc = <String, CreatorItem>{};
-    fetchExclusiveCreators(query: query, onSource: (List<CreatorItem> r) {
-      if (!mounted || gen != _loadGen) return;
-      for (final CreatorItem c in r) {
-        acc[_ExclusiveState.keyOf(c)] = c;
-      }
-      setState(() => _creators = acc.values.toList());
-    }).then((List<CreatorItem> r) {
-      if (!mounted || gen != _loadGen) return;
-      setState(() {
-        _creators = r;
-        _busy = false;
+      _loadExcat().then((List<_ExProfile> r) {
+        if (mounted) {
+          setState(() {
+            _all = r;
+            _busy = false;
+          });
+          _exAutoUpdate(r).then((_) {
+            if (mounted && _exNewHandles.isNotEmpty) setState(() {});
+          });
+        }
+      }).catchError((Object e) {
+        if (kDebugMode) debugPrint('excat load failed: $e');
+        if (mounted) setState(() => _busy = false);
       });
-    }).catchError((Object e) {
-      if (kDebugMode) debugPrint('exclusive load failed: $e');
-      if (mounted && gen == _loadGen) setState(() => _busy = false);
     });
   }
 
-  /// Persist (or drop) one creator's metadata when liked/saved
-  /// toggles. Photos/videos capped so the pref stays small.
-  Future<void> _metaChain = Future<void>.value();
-
-  Future<void> _persistCreatorMeta(CreatorItem c) {
-    // Serialize read-modify-write: two quick toggles raced on _meta
-    // and the slower pref write overwrote the newer one.
-    _metaChain = _metaChain.then((_) => _persistCreatorMetaInner(c));
-    return _metaChain;
-  }
-
-  Future<void> _persistCreatorMetaInner(CreatorItem c) async {
-    final String key = _ExclusiveState.keyOf(c);
-    final Map<String, CreatorItem> byKey = <String, CreatorItem>{
-      for (final CreatorItem e in _meta) _ExclusiveState.keyOf(e): e,
-    };
-    if (exclusiveLiked.has(key) || exclusiveSaved.has(key)) {
-      final Map<String, dynamic> raw = Map<String, dynamic>.from(c.raw);
-      raw['photos'] = c.photos.take(60).toList();
-      raw['videos'] = c.videos.take(60).toList();
-      byKey[key] = CreatorItem(raw, c.source);
-    } else {
-      byKey.remove(key);
-    }
-    _meta = byKey.values.toList();
-    await setPref(
-        'exclusiveCreatorMeta',
-        jsonEncode(<Map<String, dynamic>>[
-          for (final CreatorItem e in _meta)
-            <String, dynamic>{'raw': e.raw, 'source': e.source},
-        ]));
-    if (mounted) setState(() {});
-  }
-
-  @override
-  void dispose() {
-    exclusiveLiked.ids.removeListener(_marksChanged);
-    exclusiveSaved.ids.removeListener(_marksChanged);
-    super.dispose();
+  /// Daily-seeded shuffle: feed order changes per day, stable
+  /// within the day (no reshuffle jump while scrolling).
+  List<_ExProfile> get _feedProfiles {
+    final List<_ExProfile> withMedia =
+        _all.where((_ExProfile p) => p.media.isNotEmpty).toList();
+    final DateTime now = DateTime.now();
+    withMedia.shuffle(Random(now.year * 372 + now.month * 31 + now.day));
+    // Followed profiles first (Instagram-like), then random rest.
+    withMedia.sort((_ExProfile a, _ExProfile b) {
+      final int na = _exNewHandles.contains(a.handle) ? 0 : 1;
+      final int nb = _exNewHandles.contains(b.handle) ? 0 : 1;
+      if (na != nb) return na.compareTo(nb);
+      final int fa = exclusiveFollowed.has(a.handle) ? 0 : 1;
+      final int fb = exclusiveFollowed.has(b.handle) ? 0 : 1;
+      return fa.compareTo(fb);
+    });
+    return withMedia;
   }
 
   @override
@@ -22035,434 +22340,1280 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
       _gateGuard(() => _buildOpen(context));
 
   Widget _buildOpen(BuildContext context) {
-    // Saved/Liked merge persisted metadata under the live feed, so a
-    // creator missing from today's feed still opens with media.
-    // Cached merge+filter: it rebuilt the creator map and lowercased
-    // every name/handle per build (each like/save toggle rebuilt all).
-    final String shownKey =
-        '${identityHashCode(_creators)}|${identityHashCode(_meta)}|'
-        '$_source|$_q|${identityHashCode(exclusiveLiked.ids.value)}|'
-        '${identityHashCode(exclusiveSaved.ids.value)}';
-    if (_shownKey != shownKey || _shownCache == null) {
-      _shownKey = shownKey;
-      final Map<String, CreatorItem> merged = <String, CreatorItem>{
-        if (_source == 'Saved' || _source == 'Liked')
-          for (final CreatorItem c in _meta) _ExclusiveState.keyOf(c): c,
-        for (final CreatorItem c in _creators) _ExclusiveState.keyOf(c): c,
-      };
-      _shownCache = merged.values
-          .where((CreatorItem c) =>
-              (_source == 'All' ||
-                  c.sources.contains(_source) ||
-                  (_source == 'Saved' &&
-                      exclusiveSaved.has(_ExclusiveState.keyOf(c))) ||
-                  (_source == 'Liked' &&
-                      exclusiveLiked.has(_ExclusiveState.keyOf(c)))) &&
-              (_q.isEmpty ||
-                  c.name.toLowerCase().contains(_q) ||
-                  c.handle.toLowerCase().contains(_q)))
-          .toList();
-    }
-    final List<CreatorItem> shown = _shownCache!;
     return Scaffold(
-      appBar: AppBar(title: const Text('Exclusive')),
-      body: Column(
-        children: <Widget>[
-          SizedBox(
-            height: 52 * fontGrow(context),
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: <String>[
-                'All',
-                for (final AdultSite s in exclusiveSites) s.name,
-                'Saved',
-                'Liked',
-              ].map((String n) {
-                return Padding(
-                  padding:
-                      const EdgeInsets.only(right: 8, top: 8, bottom: 8),
-                  child: ChoiceChip(
-                    label: Text(n),
-                    selected: _source == n,
-                    onSelected: (_) => setState(() => _source = n),
-                  ),
-                );
-              }).toList(),
-            ),
+      appBar: AppBar(
+        title: const Text('Exclusive',
+            style: TextStyle(fontWeight: FontWeight.w800)),
+        actions: <Widget>[
+          IconButton(
+            icon: const Icon(Icons.favorite_border),
+            tooltip: 'Liked',
+            onPressed: () => _openMarks(context, liked: true),
           ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: TextField(
-              decoration: InputDecoration(
-                hintText: 'Search creators…',
-                prefixIcon: const Icon(Icons.search),
-                suffixIcon: _q.isEmpty
-                    ? null
-                    : IconButton(
-                        icon: const Icon(Icons.close),
-                        onPressed: () {
-                          setState(() => _q = '');
-                          _loadCreators('');
-                        }),
-                border: const OutlineInputBorder(),
-              ),
-              onChanged: (String v) =>
-                  setState(() => _q = v.trim().toLowerCase()),
-              // Submit searches the 4 websites live; typing only
-              // filters the loaded feed instantly.
-              onSubmitted: (String v) => _loadCreators(v.trim()),
-            ),
+          IconButton(
+            icon: const Icon(Icons.bookmark_border),
+            tooltip: 'Saved',
+            onPressed: () => _openMarks(context, liked: false),
           ),
-          if (_busy) const LinearProgressIndicator(),
-          Expanded(
-            child: shown.isEmpty && !_busy
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Text(
-                              _source == 'Saved' || _source == 'Liked'
-                                  ? tr('Nothing saved from this source yet')
-                                  : tr('Creators could not be loaded — open the site, Verify, then come back'),
-                              textAlign: TextAlign.center),
-                          if (_source != 'Saved' && _source != 'Liked') ...<Widget>[
-                            for (final AdultSite site in exclusiveSites)
-                              if ((_source == 'All' ||
-                                      _source == site.name) &&
-                                  (exclusiveSourceError[site.name] ?? '')
-                                      .isNotEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.only(top: 6),
-                                  child: Text(
-                                      exclusiveSourceError[site.name]!,
-                                      style: const TextStyle(fontSize: 12)),
-                                ),
-                            Wrap(
-                              alignment: WrapAlignment.center,
-                              children: <Widget>[
-                                TextButton.icon(
-                                  onPressed: () => _loadCreators(_q),
-                                  icon: const Icon(Icons.refresh, size: 16),
-                                  label: Text(tr('Retry')),
-                                ),
-                                for (final AdultSite site in exclusiveSites)
-                                  if (_source == 'All' ||
-                                      _source == site.name)
-                                    TextButton(
-                                      onPressed: () {
-                                        if (!AdultGate.open) return;
-                                        _VerifyState.openVerify(
-                                            site, '');
-                                      },
-                                      child: Text('Verify ${site.name}'),
-                                    ),
-                              ],
-                            ),
-                          ],
-                        ],
-                      ),
-                    ))
-                : GridView.builder(
-                    padding: const EdgeInsets.all(10),
-                    gridDelegate:
-                        SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: gridCols(context, target: 115),
-                      crossAxisSpacing: 10,
-                      mainAxisSpacing: 10,
-                      childAspectRatio: 0.82,
-                    ),
-                    itemCount: shown.length,
-                    itemBuilder: (BuildContext context, int i) {
-                      final CreatorItem c = shown[i];
-                      final String img =
-                          c.avatar.isNotEmpty ? c.avatar : c.cover;
-                      return InkWell(
-                        onTap: () => pushOnce(
-                            context,
-                            opaqueRoute<void>((_) => _CreatorScreen(
-                                    creator: c,
-                                    onMetaChanged: () =>
-                                        _persistCreatorMeta(c)))),
-                        child: Column(
-                          children: <Widget>[
-                            Expanded(
-                              child: Stack(
-                                fit: StackFit.expand,
-                                children: <Widget>[
-                                  ClipRRect(
-                                    borderRadius: BorderRadius.circular(12),
-                                    child: img.isEmpty
-                                        ? const Center(
-                                            child:
-                                                Icon(Icons.person, size: 44))
-                                        : _ChainImage(
-                                            candidates:
-                                                _photoCandidates(img),
-                                            cacheWidth: 300,
-                                            placeholder: (BuildContext ctx,
-                                                    bool loading) =>
-                                                const Center(
-                                                    child: Icon(
-                                                        Icons.person))),
-                                  ),
-                                  Positioned(
-                                    right: 0,
-                                    top: 0,
-                                    child: MarkButtons(
-                                        id: _ExclusiveState.keyOf(c),
-                                        liked: exclusiveLiked,
-                                        saved: exclusiveSaved,
-                                        color: Colors.white,
-                                        onSaved: () =>
-                                            _persistCreatorMeta(c),
-                                        onLiked: () =>
-                                            _persistCreatorMeta(c)),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(c.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.w700)),
-                            Text(
-                                '${c.sources.join(' · ')} · ${c.photos.length} photos · ${c.videos.length} videos',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 10)),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-          ),
+        ],
+      ),
+      body: _busy
+          ? const Center(child: CircularProgressIndicator())
+          : _all.isEmpty
+              ? Center(child: Text(tr('Catalogue could not be loaded')))
+              : IndexedStack(
+                  index: _tab,
+                  children: <Widget>[
+                    _homeTab(context),
+                    _searchTab(context),
+                    _reelsTab(context),
+                  ],
+                ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tab,
+        onDestinationSelected: (int i) => setState(() => _tab = i),
+        destinations: const <NavigationDestination>[
+          NavigationDestination(icon: Icon(Icons.home), label: 'Home'),
+          NavigationDestination(icon: Icon(Icons.search), label: 'Search'),
+          NavigationDestination(
+              icon: Icon(Icons.smart_display), label: 'Reels'),
         ],
       ),
     );
   }
-}
 
-class _CreatorScreen extends StatelessWidget {
-  const _CreatorScreen({required this.creator, this.onMetaChanged});
-  final CreatorItem creator;
-  final VoidCallback? onMetaChanged; // persist liked/saved metadata
-
-  String _first(Map<String, dynamic> m, List<String> keys) {
-    for (final String k in keys) {
-      final String v = '${m[k] ?? ''}';
-      if (v.isNotEmpty) return v;
-    }
-    return '';
+  void _openMarks(BuildContext context, {required bool liked}) {
+    final LocalMarks marks = liked ? exclusiveLiked : exclusiveSaved;
+    final List<_ExProfile> rows = _all
+        .where((_ExProfile p) => marks.has(p.handle))
+        .toList();
+    pushOnce(
+        context,
+        opaqueRoute<void>((_) => _ExProfileListScreen(
+            title: liked ? 'Liked' : 'Saved', profiles: rows)));
   }
 
-  // '' values used to block the fallback keys (?? only skips null).
-  String _img(Map<String, dynamic> m) =>
-      _first(m, const <String>['th', 'thumb', 'u', 'url']);
-  String _url(Map<String, dynamic> m) =>
-      _first(m, const <String>['u', 'url', 'th']);
+  Widget _homeTab(BuildContext context) {
+    final List<_ExProfile> feed = _feedProfiles;
+    if (feed.isEmpty) {
+      return Center(child: Text(tr('No posts yet')));
+    }
+    return ListView.builder(
+      itemCount: feed.length + 1,
+      itemBuilder: (BuildContext context, int i) {
+        if (i == 0) return _storiesRow(context, feed);
+        final _ExProfile p = feed[i - 1];
+        return _ExPostCard(profile: p, media: p.media.first);
+      },
+    );
+  }
 
-  @override
-  Widget build(BuildContext context) =>
-      _gateGuard(() => _buildOpen(context));
-
-  Widget _buildOpen(BuildContext context) {
-    final List<Map<String, dynamic>> photos = creator.photos;
-    final List<Map<String, dynamic>> videos = creator.videos;
-    return DefaultTabController(
-      length: 2,
-      child: Scaffold(
-        appBar: AppBar(
-          title: Text(creator.name,
-              maxLines: 1, overflow: TextOverflow.ellipsis),
-          actions: <Widget>[
-            MarkButtons(
-                id: _ExclusiveState.keyOf(creator),
-                liked: exclusiveLiked,
-                saved: exclusiveSaved,
-                onSaved: onMetaChanged,
-                onLiked: onMetaChanged),
-          ],
-          bottom: const TabBar(tabs: <Tab>[
-            Tab(text: 'Photos'),
-            Tab(text: 'Videos'),
-          ]),
-        ),
-        body: Column(
-          children: <Widget>[
-            if (creator.bio.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.all(12),
-                child: Text(creator.bio,
-                    maxLines: 3, overflow: TextOverflow.ellipsis),
-              ),
-            Expanded(
-              child: TabBarView(
+  Widget _storiesRow(BuildContext context, List<_ExProfile> feed) {
+    final List<_ExProfile> stories = feed
+        .where((_ExProfile p) => p.avatar.isNotEmpty)
+        .take(30)
+        .toList();
+    return SizedBox(
+      height: 96,
+      child: ListView.builder(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        itemCount: stories.length,
+        itemBuilder: (BuildContext context, int i) {
+          final _ExProfile p = stories[i];
+          return Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: InkWell(
+              onTap: () => _openStory(context, stories, i),
+              child: Column(
                 children: <Widget>[
-                  photos.isEmpty
-                      ? const Center(child: Text('No photos'))
-                      : GridView.builder(
-                          padding: const EdgeInsets.all(8),
-                          gridDelegate:
-                              SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: gridCols(context, target: 115),
-                            crossAxisSpacing: 6,
-                            mainAxisSpacing: 6,
-                          ),
-                          itemCount: photos.length,
-                          itemBuilder: (BuildContext context, int i) {
-                            final String img = _img(photos[i]);
-                            return Stack(
-                              fit: StackFit.expand,
-                              children: <Widget>[
-                                InkWell(
-                                  onTap: () {
-                                    if (!AdultGate.open) return;
-                                    final List<String> urls = <String>[
-                                      for (final Map<String, dynamic> e
-                                          in photos)
-                                        if (_url(e).startsWith('http'))
-                                          _url(e),
-                                    ];
-                                    final int at =
-                                        urls.indexOf(_url(photos[i]));
-                                    if (at < 0) return;
-                                    pushOnce(
-                                        context,
-                                        opaqueRoute<void>((_) => _PhotoViewer(
-                                                photos: urls,
-                                                start: at,
-                                                title: creator.name,
-                                                source: creator.source)));
-                                  },
-                                  child: img.isEmpty
-                                      ? const Icon(Icons.photo)
-                                      : _ChainImage(
-                                          candidates: _photoCandidates(img),
-                                          cacheWidth: 360,
-                                          placeholder: (BuildContext c,
-                                                  bool loading) =>
-                                              _posterPlaceholder(c, '',
-                                                  loading: loading)),
-                                ),
-                                Positioned(
-                                  right: 0,
-                                  top: 0,
-                                  child: MarkButtons(
-                                      id: _url(photos[i]),
-                                      liked: exclusiveLiked,
-                                      saved: exclusiveSaved,
-                                      color: Colors.white),
-                                ),
-                              ],
-                            );
-                          },
-                        ),
-                  videos.isEmpty
-                      ? const Center(child: Text('No videos'))
-                      : ListView.builder(
-                    itemCount: videos.length,
-                    itemBuilder: (BuildContext context, int i) {
-                      final Map<String, dynamic> v = videos[i];
-                      final String img = _img(v);
-                      return ListTile(
-                        leading: img.isEmpty
-                            ? const Icon(Icons.movie)
-                            : SizedBox(
-                                width: 72,
-                                height: 48,
-                                child: _ChainImage(
-                                    candidates: _photoCandidates(img),
-                                    cacheWidth: 240,
-                                    placeholder: (BuildContext c,
-                                            bool loading) =>
-                                        const Icon(Icons.movie))),
-                        title: Text('${v['t'] ?? v['title'] ?? creator.name}',
-                            maxLines: 2, overflow: TextOverflow.ellipsis),
-                        subtitle: Text(
-                            creator.source +
-                                (v['dur'] == null || '${v['dur']}'.isEmpty
-                                    ? ''
-                                    : ' · ${v['dur']}')),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            MarkButtons(
-                                id: _url(v),
-                                liked: exclusiveLiked,
-                                saved: exclusiveSaved),
-                            const Icon(Icons.play_circle_outline),
-                          ],
-                        ),
-                        onTap: () async {
-                          if (!AdultGate.open) return;
-                          final String u = _url(v);
-                          final String path =
-                              (Uri.tryParse(u)?.path ?? '').toLowerCase();
-                          if ((path.endsWith('.mp4') ||
-                                  path.endsWith('.m3u8')) &&
-                              !isAdStreamUrl(u)) {
-                            await play(<String>[u],
-                                <String>['${v['t'] ?? creator.name}'], 0);
-                          } else if (u.startsWith('http')) {
-                            // Video card resolves in-app and plays
-                            // natively; never the website.
-                            final List<AdultServer> servers =
-                                await raceResolve(<JavSource>[
-                              JavSource(creator.source, u, 0)
-                            ]);
-                            if (!context.mounted || !AdultGate.open) {
-                              return;
-                            }
-                            final List<AdultServer> usable = servers
-                                .where((AdultServer srv) =>
-                                    srv.status != 0 &&
-                                    srv.playUrl.isNotEmpty &&
-                                    !isAdStreamUrl(srv.playUrl))
-                                .toList()
-                              ..sort((AdultServer a, AdultServer b) {
-                                if (a.status != b.status) {
-                                  return b.status.compareTo(a.status);
-                                }
-                                return b.quality.compareTo(a.quality);
-                              });
-                            if (usable.isEmpty) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                      content: Text(
-                                          tr('Video stream not found — try again'))));
-                              return;
-                            }
-                            await play(
-                              usable
-                                  .map((AdultServer srv) => srv.playUrl)
-                                  .toList(),
-                              usable
-                                  .map((AdultServer srv) =>
-                                      '${v['t'] ?? creator.name}')
-                                  .toList(),
-                              0,
-                              referers: usable
-                                  .map((AdultServer srv) => srv.pageUrl)
-                                  .toList(),
-                            );
-                          }
-                        },
-                      );
-                    },
+                  Container(
+                    padding: const EdgeInsets.all(2.5),
+                    decoration: const BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: LinearGradient(colors: exclusiveSeenStories.has(p.handle)
+                          ? const <Color>[Color(0xFF555555), Color(0xFF888888)]
+                          : const <Color>[
+                              Color(0xFFFEDA75),
+                              Color(0xFFFA7E1E),
+                              Color(0xFFD62976),
+                              Color(0xFF962FBF),
+                            ]),
+                    ),
+                    child: CircleAvatar(
+                      radius: 30,
+                      backgroundImage: NetworkImage(p.avatar),
+                      onBackgroundImageError: (_, __) {},
+                      child: const Icon(Icons.person),
+                    ),
+                  ),
+                  if (_exNewHandles.contains(p.handle))
+                    const Text('● new',
+                        style: TextStyle(
+                            fontSize: 9,
+                            color: Color(0xFFD62976),
+                            fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 4),
+                  SizedBox(
+                    width: 68,
+                    child: Text(p.handle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 11)),
                   ),
                 ],
               ),
             ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
+
+  Widget _searchTab(BuildContext context) {
+    final String q = _q.trim().toLowerCase();
+    final List<_ExProfile> rows = q.isEmpty
+        ? _all.where((_ExProfile p) => p.avatar.isNotEmpty).take(300).toList()
+        : _all
+            .where((_ExProfile p) =>
+                p.handle.toLowerCase().contains(q) ||
+                p.name.toLowerCase().contains(q))
+            .take(300)
+            .toList();
+    return Column(
+      children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.all(12),
+          child: TextField(
+            decoration: InputDecoration(
+              hintText: 'Search ${_all.length} profiles…',
+              prefixIcon: const Icon(Icons.search),
+              border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(24)),
+              isDense: true,
+            ),
+            onChanged: (String v) => setState(() => _q = v),
+          ),
+        ),
+        Expanded(
+          child: rows.isEmpty
+              ? Center(child: Text(tr('No profile found')))
+              : GridView.builder(
+                  padding: const EdgeInsets.all(2),
+                  gridDelegate:
+                      const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 3,
+                    crossAxisSpacing: 2,
+                    mainAxisSpacing: 2,
+                  ),
+                  itemCount: rows.length,
+                  itemBuilder: (BuildContext context, int i) {
+                    final _ExProfile p = rows[i];
+                    final String img = p.media.isNotEmpty
+                        ? p.media.first.thumb
+                        : p.avatar;
+                    return InkWell(
+                      onTap: () => _openProfile(context, p),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: <Widget>[
+                          img.isEmpty
+                              ? const Center(child: Icon(Icons.person))
+                              : _ChainImage(
+                                  candidates: _photoCandidates(img),
+                                  cacheWidth: 300,
+                                  placeholder:
+                                      (BuildContext c, bool loading) =>
+                                          const Center(
+                                              child: Icon(Icons.person))),
+                          Positioned(
+                            left: 4,
+                            right: 4,
+                            bottom: 4,
+                            child: Text('@${p.handle}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    shadows: <Shadow>[
+                                      Shadow(blurRadius: 4)
+                                    ])),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _reelsTab(BuildContext context) {
+    // Part 1: reels grid (model videos only); vertical swipe
+    // player is part 2. Tap plays in-app.
+    final List<(_ExProfile, _ExMedia)> reels = <(_ExProfile, _ExMedia)>[
+      for (final _ExProfile p in _feedProfiles)
+        for (final _ExMedia m in p.media)
+          if (m.isVideo) (p, m),
+    ].take(240).toList();
+    if (reels.isEmpty) return Center(child: Text(tr('No reels yet')));
+    return GridView.builder(
+      padding: const EdgeInsets.all(2),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 3,
+        crossAxisSpacing: 2,
+        mainAxisSpacing: 2,
+        childAspectRatio: 9 / 16,
+      ),
+      itemCount: reels.length,
+      itemBuilder: (BuildContext context, int i) {
+        final (_ExProfile p, _ExMedia m) = reels[i];
+        return InkWell(
+          onTap: () => _openReels(context, reels, i),
+          child: Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              _ChainImage(
+                  candidates: _photoCandidates(m.thumb),
+                  cacheWidth: 300,
+                  placeholder: (BuildContext c, bool loading) =>
+                      const Center(child: Icon(Icons.play_circle_outline))),
+              const Positioned(
+                  right: 4,
+                  top: 4,
+                  child: Icon(Icons.play_arrow,
+                      color: Colors.white, size: 18)),
+              Positioned(
+                left: 4,
+                right: 4,
+                bottom: 4,
+                child: Text('@${p.handle}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        shadows: <Shadow>[Shadow(blurRadius: 4)])),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+void _openProfile(BuildContext context, _ExProfile p) {
+  if (!AdultGate.open) return;
+  pushOnce(context,
+      opaqueRoute<void>((_) => _ExProfileScreen(profile: p)));
+}
+
+Future<void> _exPlayMedia(
+    BuildContext context, _ExProfile p, _ExMedia m) async {
+  if (!AdultGate.open) return;
+  if (!m.isVideo) {
+    final List<String> urls = <String>[
+      for (final _ExMedia e in p.media)
+        if (!e.isVideo && e.thumb.startsWith('http')) e.thumb,
+    ];
+    final int at = urls.indexOf(m.thumb);
+    if (at < 0) return;
+    pushOnce(
+        context,
+        opaqueRoute<void>((_) => _PhotoViewer(
+            photos: urls, start: at, title: p.name, source: p.sources)));
+    return;
+  }
+  if (m.url.startsWith('http') &&
+      (m.url.contains('.mp4') || m.url.contains('.m3u8'))) {
+    await play(<String>[m.url], <String>[p.name], 0);
+    return;
+  }
+  if (m.post.startsWith('http')) {
+    final List<AdultServer> servers =
+        await raceResolve(<JavSource>[JavSource(p.sources, m.post, 0)]);
+    if (!context.mounted || !AdultGate.open) return;
+    final List<AdultServer> usable = servers
+        .where((AdultServer s) =>
+            s.status != 0 && s.playUrl.isNotEmpty && !isAdStreamUrl(s.playUrl))
+        .toList()
+      ..sort((AdultServer a, AdultServer b) => b.quality.compareTo(a.quality));
+    if (usable.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(tr('Video stream not found — try again'))));
+      return;
+    }
+    await play(usable.map((AdultServer s) => s.playUrl).toList(),
+        usable.map((AdultServer s) => p.name).toList(), 0,
+        referers: usable.map((AdultServer s) => s.pageUrl).toList());
+  }
+}
+
+class _ExFollowButton extends StatelessWidget {
+  const _ExFollowButton({required this.handle});
+  final String handle;
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<Set<String>>(
+      valueListenable: exclusiveFollowed.ids,
+      builder: (BuildContext context, Set<String> ids, Widget? _) {
+        final bool following = ids.contains(handle);
+        return following
+            ? OutlinedButton(
+                onPressed: () => _exFollowTap(context, handle),
+                child: const Text('Following'))
+            : FilledButton(
+                onPressed: () => _exFollowTap(context, handle),
+                child: const Text('Follow'));
+      },
+    );
+  }
+}
+
+class _ExPostCard extends StatelessWidget {
+  const _ExPostCard({required this.profile, required this.media});
+  final _ExProfile profile;
+  final _ExMedia media;
+
+  @override
+  Widget build(BuildContext context) {
+    final int seed = _exHash('${profile.handle}|${media.post}');
+    final int fakeLikes = 120 + seed % 48000;
+    final int fakeComments = 3 + seed % 900;
+    final int fakeShares = 1 + seed % 400;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        ListTile(
+          leading: InkWell(
+            onTap: () => _openProfile(context, profile),
+            child: CircleAvatar(
+              backgroundImage: profile.avatar.isEmpty
+                  ? null
+                  : NetworkImage(profile.avatar),
+              onBackgroundImageError: (_, __) {},
+              child: const Icon(Icons.person),
+            ),
+          ),
+          title: InkWell(
+            onTap: () => _openProfile(context, profile),
+            child: Text(profile.handle,
+                style: const TextStyle(fontWeight: FontWeight.w700)),
+          ),
+          subtitle: profile.followers > 0
+              ? Text('${_exCount(profile.followers)} followers')
+              : null,
+          trailing: _ExFollowButton(handle: profile.handle),
+        ),
+        InkWell(
+          onTap: () => _exPlayMedia(context, profile, media),
+          child: AspectRatio(
+            aspectRatio: 4 / 5,
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                _ChainImage(
+                    candidates: _photoCandidates(media.thumb),
+                    cacheWidth: 900,
+                    placeholder: (BuildContext c, bool loading) =>
+                        const Center(child: Icon(Icons.photo))),
+                if (media.isVideo)
+                  const Center(
+                      child: Icon(Icons.play_circle_fill,
+                          color: Colors.white70, size: 64)),
+              ],
+            ),
+          ),
+        ),
+        Row(
+          children: <Widget>[
+            ValueListenableBuilder<Set<String>>(
+              valueListenable: exclusiveLiked.ids,
+              builder: (BuildContext context, Set<String> ids, Widget? _) {
+                final bool liked = ids.contains(profile.handle);
+                return IconButton(
+                  icon: Icon(
+                      liked ? Icons.favorite : Icons.favorite_border,
+                      color: liked ? Colors.red : null),
+                  onPressed: () => exclusiveLiked.toggle(profile.handle),
+                );
+              },
+            ),
+            IconButton(
+              icon: const Icon(Icons.chat_bubble_outline),
+              onPressed: () => _exComments(context, seed),
+            ),
+            IconButton(
+              icon: const Icon(Icons.send_outlined),
+              onPressed: () async {
+                await Clipboard.setData(
+                    ClipboardData(text: media.post));
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Link copied')));
+                }
+              },
+            ),
+            const Spacer(),
+            ValueListenableBuilder<Set<String>>(
+              valueListenable: exclusiveSaved.ids,
+              builder: (BuildContext context, Set<String> ids, Widget? _) {
+                final bool saved = ids.contains(profile.handle);
+                return IconButton(
+                  icon: Icon(
+                      saved ? Icons.bookmark : Icons.bookmark_border),
+                  onPressed: () => exclusiveSaved.toggle(profile.handle),
+                );
+              },
+            ),
+          ],
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+          child: Text(
+              '${_exCount(fakeLikes)} likes · ${_exCount(fakeComments)} comments · ${_exCount(fakeShares)} shares',
+              style: const TextStyle(fontWeight: FontWeight.w600)),
+        ),
+      ],
+    );
+  }
+}
+
+void _exComments(BuildContext context, int seed) {
+  const List<String> lines = <String>[
+    '🔥🔥🔥', 'So beautiful 😍', 'Queen 👑', 'Amazing post!',
+    'Love this ❤️', 'Perfect!', 'Wow 😮', 'Gorgeous!',
+    'This is insane 🔥', 'My favourite ❤️', 'Stunning!',
+    'Need more of this 😍',
+  ];
+  final String key = '$seed';
+  final TextEditingController ctl = TextEditingController();
+  showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    builder: (BuildContext context) => StatefulBuilder(
+      builder: (BuildContext context, StateSetter setSheet) {
+        final List<String> mine =
+            _exLocalComments[key] ?? <String>[];
+        return Padding(
+          padding: EdgeInsets.only(
+              bottom: MediaQuery.of(context).viewInsets.bottom),
+          child: SizedBox(
+            height: MediaQuery.of(context).size.height * 0.62,
+            child: Column(
+              children: <Widget>[
+                const Padding(
+                  padding: EdgeInsets.all(12),
+                  child: Text('Comments',
+                      style: TextStyle(fontWeight: FontWeight.w800)),
+                ),
+                Expanded(
+                  child: ListView.builder(
+                    itemCount: mine.length + 24,
+                    itemBuilder: (BuildContext context, int i) {
+                      if (i < mine.length) {
+                        return ListTile(
+                          leading: const CircleAvatar(
+                              child: Icon(Icons.person)),
+                          title: const Text('you',
+                              style:
+                                  TextStyle(fontWeight: FontWeight.w700)),
+                          subtitle: Text(mine[i]),
+                        );
+                      }
+                      final int h = _exHash('$seed-${i - mine.length}');
+                      return ListTile(
+                        leading: const CircleAvatar(
+                            child: Icon(Icons.person)),
+                        title: Text('user${h % 90000 + 10000}',
+                            style: const TextStyle(
+                                fontWeight: FontWeight.w700)),
+                        subtitle: Text(lines[h % lines.length]),
+                        trailing: Text('${_exCount(h % 5000)} ♥'),
+                      );
+                    },
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: TextField(
+                          controller: ctl,
+                          decoration: const InputDecoration(
+                            hintText: 'Add a comment…',
+                            isDense: true,
+                            border: OutlineInputBorder(
+                                borderRadius:
+                                    BorderRadius.all(Radius.circular(24))),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.send),
+                        onPressed: () {
+                          final String t = ctl.text.trim();
+                          if (t.isEmpty) return;
+                          setSheet(() {
+                            (_exLocalComments[key] ??= <String>[])
+                                .insert(0, t);
+                            ctl.clear();
+                          });
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    ),
+  );
+}
+
+class _ExProfileListScreen extends StatelessWidget {
+  const _ExProfileListScreen({required this.title, required this.profiles});
+  final String title;
+  final List<_ExProfile> profiles;
+  @override
+  Widget build(BuildContext context) => _gateGuard(() => Scaffold(
+        appBar: AppBar(title: Text(title)),
+        body: profiles.isEmpty
+            ? Center(child: Text(tr('Nothing here yet')))
+            : ListView.builder(
+                itemCount: profiles.length,
+                itemBuilder: (BuildContext context, int i) {
+                  final _ExProfile p = profiles[i];
+                  return ListTile(
+                    leading: CircleAvatar(
+                      backgroundImage: p.avatar.isEmpty
+                          ? null
+                          : NetworkImage(p.avatar),
+                      onBackgroundImageError: (_, __) {},
+                      child: const Icon(Icons.person),
+                    ),
+                    title: Text(p.handle),
+                    subtitle: Text(
+                        '${_exCount(p.followers)} followers · ${p.sources}'),
+                    trailing: _ExFollowButton(handle: p.handle),
+                    onTap: () => _openProfile(context, p),
+                  );
+                },
+              ),
+      ));
+}
+
+class _ExProfileScreen extends StatefulWidget {
+  const _ExProfileScreen({required this.profile});
+  final _ExProfile profile;
+  @override
+  State<_ExProfileScreen> createState() => _ExProfileState();
+}
+
+class _ExProfileState extends State<_ExProfileScreen> {
+  List<_ExMedia> _live = <_ExMedia>[];
+  bool _loading = false;
+  bool _tried = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Part 2 enrichment: profiles without seated sample media
+    // load posts live from their own source sites on open.
+    if (widget.profile.media.isEmpty) {
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => _enrich());
+    }
+  }
+
+  Future<void> _enrich() async {
+    if (_loading || !AdultGate.open) return;
+    setState(() {
+      _loading = true;
+      _tried = true;
+    });
+    final List<_ExMedia> got = await _exEnrich(widget.profile);
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      final Set<String> seen = <String>{
+        for (final _ExMedia m in widget.profile.media) m.url + m.thumb,
+        for (final _ExMedia m in _live) m.url + m.thumb,
+      };
+      _live = <_ExMedia>[
+        ..._live,
+        for (final _ExMedia m in got)
+          if (seen.add(m.url + m.thumb)) m,
+      ];
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => _gateGuard(() => _buildOpen(context));
+
+  Widget _buildOpen(BuildContext context) {
+    final _ExProfile p = widget.profile;
+    final List<_ExMedia> allMedia = <_ExMedia>[...p.media, ..._live];
+    final int fakeFollowing = 40 + _exHash(p.handle) % 900;
+    final int postCount = p.posts > 0 ? p.posts : allMedia.length;
+    return Scaffold(
+      appBar: AppBar(title: Text(p.handle)),
+      body: ListView(
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: <Widget>[
+                CircleAvatar(
+                  radius: 42,
+                  backgroundImage:
+                      p.avatar.isEmpty ? null : NetworkImage(p.avatar),
+                  onBackgroundImageError: (_, __) {},
+                  child: const Icon(Icons.person, size: 42),
+                ),
+                Expanded(
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: <Widget>[
+                      _stat('$postCount', 'posts'),
+                      _stat(_exCount(p.followers), 'followers'),
+                      _stat('$fakeFollowing', 'following'),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(p.name,
+                    style: const TextStyle(fontWeight: FontWeight.w800)),
+                if (p.bio.isNotEmpty) Text(p.bio),
+                if (p.sources.isNotEmpty)
+                  Text(p.sources,
+                      style: const TextStyle(
+                          fontSize: 12, color: Colors.grey)),
+                const SizedBox(height: 10),
+                SizedBox(
+                    width: double.infinity,
+                    child: _ExFollowButton(handle: p.handle)),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: _loading ? null : _enrich,
+                    icon: _loading
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.refresh),
+                    label: Text(tr('Load posts from source sites')),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          if (allMedia.isEmpty)
+            Padding(
+              padding: const EdgeInsets.all(24),
+              child: Center(
+                  child: _loading
+                      ? const CircularProgressIndicator()
+                      : Text(tr(_tried
+                          ? 'No posts could be loaded from the source sites'
+                          : 'Loading posts…'))),
+            )
+          else
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              padding: const EdgeInsets.all(2),
+              gridDelegate:
+                  const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                crossAxisSpacing: 2,
+                mainAxisSpacing: 2,
+              ),
+              itemCount: allMedia.length,
+              itemBuilder: (BuildContext context, int i) {
+                final _ExMedia m = allMedia[i];
+                return InkWell(
+                  onTap: () => _exPlayMedia(context, p, m),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: <Widget>[
+                      _ChainImage(
+                          candidates: _photoCandidates(m.thumb),
+                          cacheWidth: 360,
+                          placeholder: (BuildContext c, bool loading) =>
+                              const Center(child: Icon(Icons.photo))),
+                      if (m.isVideo)
+                        const Positioned(
+                            right: 4,
+                            top: 4,
+                            child: Icon(Icons.play_arrow,
+                                color: Colors.white, size: 18)),
+                    ],
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _stat(String value, String label) => Column(
+        children: <Widget>[
+          Text(value,
+              style: const TextStyle(
+                  fontWeight: FontWeight.w800, fontSize: 17)),
+          Text(label, style: const TextStyle(fontSize: 12)),
+        ],
+      );
+}
+
+
+// ---- Exclusive part 2: story viewer, vertical reels player,
+// live per-profile enrichment, richer comments ----
+
+final Map<String, List<String>> _exLocalComments =
+    <String, List<String>>{};
+
+void _openStory(
+    BuildContext context, List<_ExProfile> stories, int start) {
+  if (!AdultGate.open) return;
+  pushOnce(
+      context,
+      opaqueRoute<void>((_) =>
+          _ExStoryViewer(stories: stories, start: start)));
+}
+
+class _ExStoryViewer extends StatefulWidget {
+  const _ExStoryViewer({required this.stories, required this.start});
+  final List<_ExProfile> stories;
+  final int start;
+  @override
+  State<_ExStoryViewer> createState() => _ExStoryState();
+}
+
+class _ExStoryState extends State<_ExStoryViewer> {
+  late final PageController _pc =
+      PageController(initialPage: widget.start);
+  late int _page = widget.start;
+  int _idx = 0;
+  Timer? _timer;
+  bool _paused = false;
+
+  List<_ExMedia> _items(_ExProfile p) => p.media.isEmpty
+      ? <_ExMedia>[_ExMedia('p', p.avatar, '', '')]
+      : p.media.take(12).toList();
+
+  @override
+  void initState() {
+    super.initState();
+    _arm();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _pc.dispose();
+    super.dispose();
+  }
+
+  void _arm() {
+    _timer?.cancel();
+    exclusiveSeenStories.set(widget.stories[_page].handle, true);
+    if (_paused) return;
+    _timer = Timer(const Duration(seconds: 5), _next);
+  }
+
+  void _next() {
+    if (!mounted) return;
+    final int n = _items(widget.stories[_page]).length;
+    if (_idx + 1 < n) {
+      setState(() => _idx++);
+      _arm();
+    } else if (_page + 1 < widget.stories.length) {
+      _pc.nextPage(
+          duration: const Duration(milliseconds: 280),
+          curve: Curves.easeOut);
+    } else {
+      Navigator.of(context).maybePop();
+    }
+  }
+
+  void _prev() {
+    if (_idx > 0) {
+      setState(() => _idx--);
+      _arm();
+    } else if (_page > 0) {
+      _pc.previousPage(
+          duration: const Duration(milliseconds: 280),
+          curve: Curves.easeOut);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => _gateGuard(() {
+        return Scaffold(
+          backgroundColor: Colors.black,
+          body: PageView.builder(
+            controller: _pc,
+            itemCount: widget.stories.length,
+            onPageChanged: (int i) {
+              setState(() {
+                _page = i;
+                _idx = 0;
+              });
+              _arm();
+            },
+            itemBuilder: (BuildContext context, int pi) {
+              final _ExProfile p = widget.stories[pi];
+              final List<_ExMedia> items = _items(p);
+              final int at = pi == _page
+                  ? _idx.clamp(0, items.length - 1)
+                  : 0;
+              final _ExMedia m = items[at];
+              final bool direct = m.isVideo &&
+                  m.url.startsWith('http') &&
+                  (m.url.contains('.mp4') || m.url.contains('.m3u8'));
+              return Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  if (direct && pi == _page)
+                    InlineReelVideo(
+                        key: ValueKey<String>(m.url),
+                        url: m.url,
+                        posterUrl: m.thumb,
+                        compactProgress: true)
+                  else
+                    _ChainImage(
+                        candidates: _photoCandidates(
+                            m.thumb.isEmpty ? p.avatar : m.thumb),
+                        cacheWidth: 900,
+                        placeholder: (BuildContext c, bool l) =>
+                            const Center(
+                                child: Icon(Icons.photo,
+                                    color: Colors.white54))),
+                  // Tap zones: left prev, right next, hold pause.
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                          child: GestureDetector(
+                              behavior: HitTestBehavior.translucent,
+                              onTap: _prev,
+                              onLongPressStart: (_) {
+                                _paused = true;
+                                _timer?.cancel();
+                              },
+                              onLongPressEnd: (_) {
+                                _paused = false;
+                                _arm();
+                              })),
+                      Expanded(
+                          child: GestureDetector(
+                              behavior: HitTestBehavior.translucent,
+                              onTap: _next,
+                              onLongPressStart: (_) {
+                                _paused = true;
+                                _timer?.cancel();
+                              },
+                              onLongPressEnd: (_) {
+                                _paused = false;
+                                _arm();
+                              })),
+                    ],
+                  ),
+                  Positioned(
+                    left: 8,
+                    right: 8,
+                    top: MediaQuery.of(context).padding.top + 8,
+                    child: Column(
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            for (int i = 0; i < items.length; i++)
+                              Expanded(
+                                child: Container(
+                                  height: 3,
+                                  margin: const EdgeInsets.symmetric(
+                                      horizontal: 2),
+                                  decoration: BoxDecoration(
+                                    color: i <= at
+                                        ? Colors.white
+                                        : Colors.white38,
+                                    borderRadius:
+                                        BorderRadius.circular(2),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: <Widget>[
+                            CircleAvatar(
+                              radius: 16,
+                              backgroundImage: p.avatar.isEmpty
+                                  ? null
+                                  : NetworkImage(p.avatar),
+                              onBackgroundImageError: (_, __) {},
+                              child: const Icon(Icons.person, size: 16),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: InkWell(
+                                onTap: () => _openProfile(context, p),
+                                child: Text(p.handle,
+                                    style: const TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.w700)),
+                              ),
+                            ),
+                            _ExFollowButton(handle: p.handle),
+                            IconButton(
+                              icon: const Icon(Icons.close,
+                                  color: Colors.white),
+                              onPressed: () =>
+                                  Navigator.of(context).maybePop(),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        );
+      });
+}
+
+void _openReels(BuildContext context,
+    List<(_ExProfile, _ExMedia)> reels, int start) {
+  if (!AdultGate.open) return;
+  pushOnce(
+      context,
+      opaqueRoute<void>(
+          (_) => _ExReelsPlayer(reels: reels, start: start)));
+}
+
+class _ExReelsPlayer extends StatefulWidget {
+  const _ExReelsPlayer({required this.reels, required this.start});
+  final List<(_ExProfile, _ExMedia)> reels;
+  final int start;
+  @override
+  State<_ExReelsPlayer> createState() => _ExReelsState();
+}
+
+class _ExReelsState extends State<_ExReelsPlayer> {
+  late final PageController _pc =
+      PageController(initialPage: widget.start);
+  late int _page = widget.start;
+  final Map<int, String> _resolved = <int, String>{};
+  final Set<int> _resolving = <int>{};
+
+  @override
+  void initState() {
+    super.initState();
+    _resolve(widget.start);
+    _resolve(widget.start + 1);
+  }
+
+  @override
+  void dispose() {
+    _pc.dispose();
+    super.dispose();
+  }
+
+  Future<void> _resolve(int i) async {
+    if (i < 0 || i >= widget.reels.length) return;
+    if (_resolved.containsKey(i) || _resolving.contains(i)) return;
+    final (_ExProfile p, _ExMedia m) = widget.reels[i];
+    if (m.url.startsWith('http') &&
+        (m.url.contains('.mp4') || m.url.contains('.m3u8'))) {
+      _resolved[i] = m.url;
+      return;
+    }
+    if (!m.post.startsWith('http')) return;
+    _resolving.add(i);
+    try {
+      final List<AdultServer> servers = await raceResolve(
+          <JavSource>[JavSource(p.sources, m.post, 0)]);
+      final List<AdultServer> usable = servers
+          .where((AdultServer s) =>
+              s.status != 0 &&
+              s.playUrl.isNotEmpty &&
+              !isAdStreamUrl(s.playUrl))
+          .toList()
+        ..sort((AdultServer a, AdultServer b) =>
+            b.quality.compareTo(a.quality));
+      if (usable.isNotEmpty) _resolved[i] = usable.first.playUrl;
+    } catch (_) {}
+    _resolving.remove(i);
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) => _gateGuard(() {
+        return Scaffold(
+          backgroundColor: Colors.black,
+          body: PageView.builder(
+            controller: _pc,
+            scrollDirection: Axis.vertical,
+            itemCount: widget.reels.length,
+            onPageChanged: (int i) {
+              setState(() => _page = i);
+              _resolve(i);
+              _resolve(i + 1);
+            },
+            itemBuilder: (BuildContext context, int i) {
+              final (_ExProfile p, _ExMedia m) = widget.reels[i];
+              final String? url = _resolved[i];
+              final int seed = _exHash('${p.handle}|${m.post}');
+              return Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  _ChainImage(
+                      candidates: _photoCandidates(m.thumb),
+                      cacheWidth: 720,
+                      placeholder: (BuildContext c, bool l) =>
+                          const Center(
+                              child: Icon(Icons.play_circle_outline,
+                                  color: Colors.white54))),
+                  if (i == _page && url != null)
+                    InlineReelVideo(
+                        key: ValueKey<String>(url),
+                        url: url,
+                        referer: m.post,
+                        posterUrl: m.thumb,
+                        compactProgress: true,
+                        onDoubleTapLike: () =>
+                            exclusiveLiked.set(p.handle, true)),
+                  if (i == _page && url == null)
+                    Center(
+                        child: _resolving.contains(i)
+                            ? const CircularProgressIndicator(
+                                color: Colors.white)
+                            : IconButton(
+                                iconSize: 64,
+                                icon: const Icon(
+                                    Icons.play_circle_fill,
+                                    color: Colors.white70),
+                                onPressed: () =>
+                                    _exPlayMedia(context, p, m))),
+                  Positioned(
+                    left: 12,
+                    right: 84,
+                    bottom:
+                        MediaQuery.of(context).padding.bottom + 44,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            CircleAvatar(
+                              radius: 16,
+                              backgroundImage: p.avatar.isEmpty
+                                  ? null
+                                  : NetworkImage(p.avatar),
+                              onBackgroundImageError: (_, __) {},
+                              child: const Icon(Icons.person, size: 16),
+                            ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: InkWell(
+                                onTap: () => _openProfile(context, p),
+                                child: Text('@${p.handle}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.w800)),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            _ExFollowButton(handle: p.handle),
+                          ],
+                        ),
+                        if (p.bio.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: Text(p.bio,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 12)),
+                          ),
+                      ],
+                    ),
+                  ),
+                  Positioned(
+                    right: 8,
+                    bottom:
+                        MediaQuery.of(context).padding.bottom + 64,
+                    child: Column(
+                      children: <Widget>[
+                        ValueListenableBuilder<Set<String>>(
+                          valueListenable: exclusiveLiked.ids,
+                          builder: (BuildContext c, Set<String> ids,
+                              Widget? _) {
+                            final bool liked = ids.contains(p.handle);
+                            return _exRail(
+                                liked
+                                    ? Icons.favorite
+                                    : Icons.favorite_border,
+                                _exCount(120 + seed % 48000),
+                                liked ? Colors.red : Colors.white,
+                                () => exclusiveLiked.toggle(p.handle));
+                          },
+                        ),
+                        _exRail(Icons.chat_bubble_outline,
+                            _exCount(3 + seed % 900), Colors.white,
+                            () => _exComments(context, seed)),
+                        ValueListenableBuilder<Set<String>>(
+                          valueListenable: exclusiveSaved.ids,
+                          builder: (BuildContext c, Set<String> ids,
+                              Widget? _) {
+                            final bool saved = ids.contains(p.handle);
+                            return _exRail(
+                                saved
+                                    ? Icons.bookmark
+                                    : Icons.bookmark_border,
+                                'Save',
+                                Colors.white,
+                                () => exclusiveSaved.toggle(p.handle));
+                          },
+                        ),
+                        _exRail(Icons.send_outlined,
+                            _exCount(1 + seed % 400), Colors.white,
+                            () async {
+                          await Clipboard.setData(
+                              ClipboardData(text: m.post));
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context)
+                                .showSnackBar(const SnackBar(
+                                    content: Text('Link copied')));
+                          }
+                        }),
+                      ],
+                    ),
+                  ),
+                  Positioned(
+                    left: 4,
+                    top: MediaQuery.of(context).padding.top + 4,
+                    child: IconButton(
+                      icon: const Icon(Icons.arrow_back,
+                          color: Colors.white),
+                      onPressed: () =>
+                          Navigator.of(context).maybePop(),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        );
+      });
+
+  Widget _exRail(
+          IconData icon, String label, Color color, VoidCallback onTap) =>
+      Padding(
+        padding: const EdgeInsets.only(bottom: 16),
+        child: Column(
+          children: <Widget>[
+            IconButton(
+                icon: Icon(icon, color: color, size: 30),
+                onPressed: onTap),
+            Text(label,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700)),
+          ],
+        ),
+      );
+}
+
+/// Live enrichment: fetch the profile's own source-site pages
+/// and parse real media URLs out of them. Nothing invented —
+/// only URLs present in the fetched page, deduped, capped.
+Future<List<_ExMedia>> _exEnrich(_ExProfile p) async {
+  if (!AdultGate.open) return <_ExMedia>[];
+  final String h = Uri.encodeComponent(p.handle);
+  final Map<String, String> shapes = <String, String>{
+    'redgifs': 'https://www.redgifs.com/users/$h',
+    'leakgallery': 'https://leakgallery.com/$h/',
+    'pimpbunny': 'https://pimpbunny.com/onlyfans-creators/$h/',
+    'erothots': 'https://erothots.is/$h-onlyfans-leaks',
+    'thothd': 'https://thothd.com/models/$h/',
+    'porn4fans': 'https://www.porn4fans.com/models/$h/',
+    'xxbrits': 'https://www.xxbrits.com/pornsstar/$h/',
+    'fapello': 'https://fapello.com/$h/',
+  };
+  final List<String> urls = <String>[
+    for (final String src in p.sources.split(','))
+      if (shapes.containsKey(src.trim())) shapes[src.trim()]!,
+  ].take(3).toList();
+  final List<_ExMedia> out = <_ExMedia>[];
+  final Set<String> seen = <String>{};
+  for (final String page in urls) {
+    if (out.length >= 60) break;
+    try {
+      final Map<dynamic, dynamic>? r =
+          await nativeHttpText(page, timeoutSec: 15);
+      final String body = '${r?['body'] ?? ''}';
+      if (body.length < 200) continue;
+      final String og = RegExp(
+                  r'''property="og:image"[^>]*content="([^"]+)"''')
+              .firstMatch(body)
+              ?.group(1) ??
+          '';
+      for (final RegExpMatch mm in RegExp(
+              r'''https?://[^\s"'<>]+\.(?:mp4|m3u8)(?:\?[^\s"'<>]*)?''')
+          .allMatches(body)) {
+        final String u = mm.group(0)!;
+        if (seen.add(u)) out.add(_ExMedia('v', og, u, page));
+        if (out.length >= 60) break;
+      }
+      for (final RegExpMatch mm in RegExp(
+              r'''(?:src|data-src|data-original)="([^"]+\.(?:jpg|jpeg|png|webp)(?:\?[^"]*)?)"''')
+          .allMatches(body)) {
+        String u = mm.group(1)!;
+        if (u.startsWith('//')) u = 'https:$u';
+        if (!u.startsWith('http')) continue;
+        final String low = u.toLowerCase();
+        if (low.contains('avatar') ||
+            low.contains('icon') ||
+            low.contains('logo') ||
+            low.contains('sprite') ||
+            low.contains('placeholder')) {
+          continue;
+        }
+        if (seen.add(u)) out.add(_ExMedia('p', u, '', page));
+        if (out.length >= 60) break;
+      }
+    } catch (_) {}
+  }
+  return out;
 }
 
 // ---------------------------------------------------- wetreel/reddit 92

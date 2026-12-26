@@ -1686,13 +1686,23 @@ document.addEventListener('submit',function(e){
 // inline/unknown detectors: any overlay/dialog whose own text says
 // adblock detected / disable your ad blocker / CHP Adblock is
 // removed as soon as it appears (MutationObserver, document-start),
-// its backdrop is cleared and page scroll/blur is restored. A normal
+// its backdrop is cleared and page scroll/blur is restored. Removal
+// is synchronous inside the MutationObserver callback (a microtask,
+// so it lands before the next paint) plus a document-start CSS
+// pre-hide for detector-named containers: Ruposh 2026-12-27 saw the
+// popup blink on every page-to-page navigation because the old scan
+// was throttled 60-800ms behind the insertion. A normal
 // article mentioning adblockers is never touched: removal needs an
 // overlay/dialog shape (fixed/absolute/sticky, dialog role, or a
 // high-z cover) or a detector-named id/class, and short popup text.
 private val ADB_POPUP_JS = """
 (function(){
 if(window.__onairAdbPopup)return;window.__onairAdbPopup=1;
+try{
+ var st=document.createElement('style');st.id='onair-adb-hide';
+ st.textContent='.chp_branding,[class^="chp_ads_block"],[id^="chp_ads_block"],body>[class*="adblock-detector" i],body>[id*="adblock-detector" i],body>[class*="adblock-modal" i],body>[id*="adblock-modal" i],body>[class*="adblock-popup" i],body>[id*="adblock-popup" i],body>[class*="anti-adblock" i],body>[id*="anti-adblock" i]{display:none!important;visibility:hidden!important}';
+ (document.head||document.documentElement).appendChild(st);
+}catch(e){}
 var RE=/(ads?\s*-?\s*block(?:er)?\s+(?:detected|detector|is\s+(?:enabled|active|on))|disable\s+(?:your\s+)?(?:ad\s*-?\s*block|ads?\s+blocker)|turn\s+off\s+(?:your\s+)?(?:ad\s*-?\s*block|ads?\s+blocker)|we\s+(?:have\s+)?detected[^.]{0,60}ad\s*-?\s*block|detected\s+that\s+you\s+are\s+using[^.]{0,60}block|chp\s*adblock|powered\s+by[^.]{0,30}adblock|whitelist\s+(?:us|this\s+site|our\s+site)[^.]{0,80}ad|allow\s+ads\s+(?:on|for)\s+this\s+site|please\s+support\s+us\s+by\s+disabling)/i;
 function txt(el){return String(el.textContent||'').replace(/\s+/g,' ').trim()}
 function named(el){
@@ -1735,12 +1745,14 @@ function unlock(){
   for(var i=0;i<b.length;i++){if(/blur/.test(b[i].style.filter||''))b[i].style.filter=''}
  }catch(e){}
 }
-var lastScan=0;
+var lastScan=0,scanning=false,lastRemoved=0;
 function scan(){
+ if(scanning)return;
+ scanning=true;
  try{
-  if(!document.body)return;
+  if(!document.body){scanning=false;return}
   lastScan=Date.now();
-  if(!RE.test(String(document.body.textContent||'')))return;
+  if(!RE.test(String(document.body.textContent||''))){scanning=false;return}
   var els=document.querySelectorAll('div,section,aside,dialog,[role="dialog"],[role="alertdialog"]');
   var cands=[];
   for(var i=0;i<els.length;i++){
@@ -1764,17 +1776,40 @@ function scan(){
     }
    }
    unlock();
+   lastRemoved=Date.now();
+   setTimeout(scan,60);
+   setTimeout(scan,400);
   }
  }catch(e){}
+ scanning=false;
 }
-var pending=false;
-function soon(){
- if(pending)return;
- var wait=Math.max(60,800-(Date.now()-lastScan));
- pending=true;
- setTimeout(function(){pending=false;scan()},wait);
+function hot(el,isAttr){
+ try{
+  if(!el||el.nodeType!==1)return false;
+  if(named(el))return true;
+  if(isAttr){
+   if(el===document.body||el===document.documentElement)return false;
+   if(!overlayish(el))return false;
+  }
+  var raw=String(el.textContent||'');
+  if(raw.length>=8&&raw.length<=6000&&RE.test(raw))return true;
+  if(el.querySelector&&el.querySelector('[class*="adblock" i],[id*="adblock" i],[class*="chp_ads_block"],[id*="chp_ads_block"]'))return true;
+  if(Date.now()-lastRemoved<2500&&raw.length<8&&overlayish(el))return true;
+ }catch(e){}
+ return false;
 }
-try{new MutationObserver(soon).observe(document.documentElement,{childList:true,subtree:true})}catch(e){}
+try{new MutationObserver(function(muts){
+ for(var i=0;i<muts.length;i++){
+  var mu=muts[i];
+  if(mu.type=='attributes'){if(hot(mu.target,true)){scan();return}continue}
+  var added=mu.addedNodes||[];
+  for(var j=0;j<added.length;j++){
+   var n=added[j];
+   if(n&&n.nodeType==3)n=n.parentElement;
+   if(hot(n,false)){scan();return}
+  }
+ }
+}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style','hidden']})}catch(e){}
 document.addEventListener('DOMContentLoaded',scan);
 [0,400,1200,3000,6000].forEach(function(d){setTimeout(scan,d)});
 })();

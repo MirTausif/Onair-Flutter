@@ -804,7 +804,11 @@ Future<Uint8List?> nativeMitakuImage(String url,
 /// in the page from load start and on every poll, e.g. to set the
 /// Perchance embed's own safety setting in its localStorage before
 /// generation finishes. [html]/[baseUrl] (Ai Slop only) load a
-/// parent page we control from [baseUrl]'s origin instead of [url],
+/// parent page we control from [baseUrl]'s origin instead of [url].
+/// [queueSec] is extra Dart-side patience for jobs that may wait
+/// in the native hidden-page queue (Ai Slop parallel tiles): the
+/// native limit only starts when the job runs, so without it Dart
+/// would give up on a generation still legitimately queued,
 /// so the Perchance embed runs in an iframe with a real parent
 /// answering its handshake, like on the website. null = no page.
 Future<String?> nativeHiddenPage(String url,
@@ -812,7 +816,8 @@ Future<String?> nativeHiddenPage(String url,
     int timeoutSec = 18,
     String initJs = '',
     String html = '',
-    String baseUrl = ''}) async {
+    String baseUrl = '',
+    int queueSec = 0}) async {
   if (url.length > 8192 || !_isWebUrl(url)) return null;
   if (html.length > 30000) return null;
   try {
@@ -823,11 +828,8 @@ Future<String?> nativeHiddenPage(String url,
       'initJs': initJs,
       'html': html,
       'baseUrl': baseUrl,
-      // Ai Slop jobs may wait in the native queue behind other
-      // hidden pages; the native limit only starts when the job
-      // runs, so the Dart side needs queue margin or it gives up
-      // on a generation that is still legitimately running.
-    }).timeout(Duration(seconds: timeoutSec + (initJs.isEmpty ? 5 : 40)));
+    }).timeout(Duration(
+        seconds: timeoutSec + (initJs.isEmpty ? 5 : 40) + queueSec));
     return (r == null || r.isEmpty) ? null : r;
   } catch (_) {
     return null;
@@ -1634,6 +1636,7 @@ class InlineReelVideo extends StatefulWidget {
       this.cacheMedia = false,
       this.onDoubleTapLike,
       this.tapToMute = false,
+      this.compactProgress = false,
       this.posterUrl = ''});
   final String url;
   final String referer;
@@ -1649,6 +1652,12 @@ class InlineReelVideo extends StatefulWidget {
   // Wetreel neighbour keeps its old tap = mute (it has no rail
   // mute button); Shorts tap = play/pause like the old reel.
   final bool tapToMute;
+  // JAV Shorts (Ruposh 2026-12-27): progress bar sat up against
+  // the title row and could not be seeked. Compact = bar pinned
+  // to the very bottom of the frame in a short row, clear of the
+  // title/profile overlay, with a bigger thumb to grab. Default
+  // false keeps the Wetreel neighbour exactly as before.
+  final bool compactProgress;
   // JAV Shorts: play through the native reel disk cache that
   // preloadReels() warms for the next reels (no swipe buffering).
   final bool cacheMedia;
@@ -2030,10 +2039,17 @@ class _InlineReelVideoState extends State<InlineReelVideo>
           ),
         if (_durMs > 0)
           Positioned(
-            left: 10,
-            right: 10,
-            bottom: MediaQuery.of(context).padding.bottom,
-            child: Row(
+            left: widget.compactProgress ? 6 : 10,
+            right: widget.compactProgress ? 6 : 10,
+            // Compact: flush with the frame bottom (the shell nav
+            // black bar is below this), not lifted by the system
+            // inset into the title row.
+            bottom: widget.compactProgress
+                ? 0
+                : MediaQuery.of(context).padding.bottom,
+            child: SizedBox(
+              height: widget.compactProgress ? 30 : null,
+              child: Row(
               children: <Widget>[
                 Text(_fmt(_posMs),
                     style:
@@ -2041,14 +2057,15 @@ class _InlineReelVideoState extends State<InlineReelVideo>
                 Expanded(
                   child: SliderTheme(
                     data: SliderTheme.of(context).copyWith(
-                      trackHeight: 3,
+                      trackHeight: widget.compactProgress ? 4 : 3,
                       activeTrackColor: const Color(0xFFE50914),
                       inactiveTrackColor: Colors.white30,
                       thumbColor: const Color(0xFFE50914),
-                      thumbShape:
-                          const RoundSliderThumbShape(enabledThumbRadius: 6),
-                      overlayShape:
-                          const RoundSliderOverlayShape(overlayRadius: 12),
+                      thumbShape: RoundSliderThumbShape(
+                          enabledThumbRadius:
+                              widget.compactProgress ? 7 : 6),
+                      overlayShape: RoundSliderOverlayShape(
+                          overlayRadius: widget.compactProgress ? 14 : 12),
                     ),
                     child: Slider(
                       value: _posMs.clamp(0, _durMs).toDouble(),
@@ -2067,6 +2084,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
                     style:
                         const TextStyle(color: Colors.white70, fontSize: 11)),
               ],
+              ),
             ),
           ),
       ],
@@ -2119,6 +2137,50 @@ Future<bool> adultPinSave(
             'pinHash': pinHash,
             'recoveryQ': recoveryQ,
             'recoveryAHash': recoveryAHash,
+          })
+        }).timeout(const Duration(seconds: 10)) ??
+        false;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// Exclusive follow/like/save by email (Ruposh 2026-12-27
+/// part 3): Firestore exclusiveMarks/{uid} via native Chat.kt.
+/// Load is tri-state like adultPinLoad: found|none|error|guest.
+/// Guest (not google-signed-in) never loads or saves -- guests
+/// cannot follow. Same-email login after an app-data clear
+/// restores the lists from the server copy.
+Future<Map> exclusiveMarksLoad() async {
+  if (authMode.value != 'google' || profileEmail.value.trim().isEmpty) {
+    return <String, Object?>{'state': 'guest'};
+  }
+  try {
+    final Map? r = await _ch
+        .invokeMethod<Map>('exclusiveMarksLoad')
+        .timeout(const Duration(seconds: 10));
+    if (r == null) return <String, Object?>{'state': 'error'};
+    final String state = '${r['state'] ?? ''}';
+    if (state == 'found' || state == 'none' || state == 'guest') {
+      return r;
+    }
+    return <String, Object?>{'state': 'error'};
+  } catch (_) {
+    return <String, Object?>{'state': 'error'};
+  }
+}
+
+Future<bool> exclusiveMarksSave(
+    List<String> followed, List<String> liked, List<String> saved) async {
+  if (authMode.value != 'google' || profileEmail.value.trim().isEmpty) {
+    return false;
+  }
+  try {
+    return await _ch.invokeMethod<bool>('exclusiveMarksSave', {
+          'value': jsonEncode({
+            'followed': followed,
+            'liked': liked,
+            'saved': saved,
           })
         }).timeout(const Duration(seconds: 10)) ??
         false;

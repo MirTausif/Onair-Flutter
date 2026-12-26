@@ -55,6 +55,7 @@ const Map<String, ShowSite> showSites = {
   'animesuge': ShowSite('animesuge', 'AnimeSuge', 'https://animesuge.cz'),
   'animedekho': ShowSite('animedekho', 'AnimeDekho', 'https://animedekho.tv'),
   'animelok': ShowSite('animelok', 'AnimeLok', 'https://animelok.cc'),
+  'hdplay4u': ShowSite('hdplay4u', 'HDPlay4u', 'https://hdplay4u.net'),
 };
 
 const Set<String> animeSites = {
@@ -329,6 +330,14 @@ bool isDirectStreamUrl(String url) {
   if (RegExp(r'(^|\.)drivecloud\.[a-z]+$').hasMatch(host) &&
       !path.startsWith('/embed/') &&
       path.length > 1) {
+    return true;
+  }
+  // HDPlay4u proven stream: extensionless HLS master playlist at
+  // /range/<long token> on rotating .vip/.top hosts (862/862
+  // catalogue titles playlist-verified 2026-12-26). The token is
+  // the file; without this the seated row read as landing HTML
+  // and dropped. Scoped to the long-token shape only.
+  if (RegExp(r'^/range/[A-Za-z0-9_-]{40,}$').hasMatch(path)) {
     return true;
   }
   if ((host == 'cdn.fnckcdn.com' && path.startsWith('/d/')) ||
@@ -1784,7 +1793,8 @@ int sourceRank(ShowSource s,
     return i >= 0 ? i : 20;
   }
   const order = [
-    'katdrama', 'movielinkbd', 'mlsbd', 'rtally', 'cinedoze', 'kaidrama',
+    'katdrama', 'movielinkbd', 'hdplay4u', 'mlsbd', 'rtally', 'cinedoze',
+    'kaidrama',
     'kissasian', 'dramacool', 'koddo', 'movibd', 'moviekhhd',
     'anix', 'aniwatch', 'animesuge', 'animedekho', 'animelok', 'toonworld',
   ];
@@ -1839,6 +1849,16 @@ List<ShowSource> dedupeSources(List<ShowSource> list) {
 /// langs codes, meta, title, page slug or the server label itself.
 /// Unknown stays empty — a language is never invented for the menu.
 String showAudioLabel(ShowSource s, StreamOption o) {
+  // HDPlay4u: each stream carries its OWN audio set (one title can
+  // seat an English-only stream beside a Hindi+English one); the
+  // resolver writes that stream's languages into its label after
+  // the quality, so the label wins over the title-wide catalogue
+  // langs (which would mislabel the English-only row as dual).
+  if (s.site == 'hdplay4u') {
+    final m = RegExp(r'·\s*([A-Za-z]+(?: \+ [A-Za-z]+)*)\s*·')
+        .firstMatch(o.label);
+    if (m != null) return m.group(1)!;
+  }
   // Anime: one stream carries ONE audio. Catalogue langs
   // "ja,en" means sub AND dub servers exist on the site, not
   // a dual-audio file; joining them showed "Japanese +
@@ -2162,8 +2182,10 @@ class ShowCatalogue {
           .then((js) => compute(parseSiteCat, [js, 'NEWCAT_B85'])),
       asset('newcat2.js')
           .then((js) => compute(parseSiteCat, [js, 'NEWCAT2_B85'])),
+      asset('hdcat.js')
+          .then((js) => compute(parseSiteCat, [js, 'HDCAT_B85'])),
     ]);
-    const names = ['mlcat', 'sitecat', 'newcat', 'newcat2'];
+    const names = ['mlcat', 'sitecat', 'newcat', 'newcat2', 'hdcat'];
     final counts = <String, int>{};
     final sources = <ShowSource>[];
     for (var i = 0; i < jobs.length; i++) {
@@ -3030,6 +3052,9 @@ Future<List<StreamOption>> _rtallySeatHighest(List<StreamOption> list,
         if (!o.isReadyStream) return o;
         final lower = o.url.toLowerCase();
         final isHls = lower.contains('.m3u8') ||
+            // HDPlay4u extensionless /range/<token> master playlist.
+            RegExp(r'/range/[a-z0-9_-]{40,}$')
+                .hasMatch(Uri.tryParse(lower)?.path ?? '') ||
             (lower.contains('.txt') &&
                 RegExp(r'hls|playlist|index|stream').hasMatch(lower));
         if (!isHls) {
@@ -3185,6 +3210,22 @@ Set<int>? specEpisodeSet(ShowSource s, {int season = 0}) {
         }
       }
     }
+  } else if (s.site == 'hdplay4u') {
+    // Spec = exact per-season episode proof from the collected
+    // episode links: "1:1-24;2:1-13", gaps exact ("1:1,3-6" —
+    // Below has no Ep 2 on the site, never invent it).
+    final sn = effSeason > 0 ? effSeason : 1;
+    for (final part in s.spec.split(';')) {
+      final c = part.indexOf(':');
+      if (c < 0) continue;
+      if ((int.tryParse(part.substring(0, c)) ?? 0) != sn) continue;
+      for (final seg in part.substring(c + 1).split(',')) {
+        final m = RegExp(r'^(\d+)(?:-(\d+))?$').firstMatch(seg.trim());
+        if (m == null) continue;
+        range((int.tryParse(m.group(1)!) ?? 0),
+            (int.tryParse(m.group(2) ?? m.group(1)!) ?? 0));
+      }
+    }
   } else if (s.site == 'animedekho') {
     final sn = effSeason > 0 ? effSeason : 1;
     for (final part in s.spec.split(';')) {
@@ -3267,7 +3308,7 @@ int episodeCount(ShowSource s, {int season = 0}) {
   // Exact proof wins for these sites; AnimeLok P1 proof (Ep 1
   // only) and ToonWorld keep the declared total below.
   if (exact != null &&
-      const {'anix', 'aniwatch', 'animesuge', 'animedekho'}
+      const {'anix', 'aniwatch', 'animesuge', 'animedekho', 'hdplay4u'}
           .contains(s.site)) {
     var top = 0;
     for (final e in exact) {
@@ -3278,7 +3319,7 @@ int episodeCount(ShowSource s, {int season = 0}) {
   // AnimeDekho season-ranged spec with no range for the asked
   // season proves that season is absent there; the all-season
   // declared total must not invent it.
-  if (s.site == 'animedekho' &&
+  if ((s.site == 'animedekho' || s.site == 'hdplay4u') &&
       exact == null &&
       RegExp(r'^\d+:\d+').hasMatch(s.spec)) {
     return 0;
@@ -8188,6 +8229,163 @@ Future<ResolveOutcome?> _resolveDramaEpisode(
       episodeTotal: episodeCount(s, season: effSeason));
 }
 
+/// HDPlay4u route (new site, catalogue hdcat.js, 862 titles
+/// playlist-verified 2026-12-26): the title/episode page carries
+/// window.__PA_PLAY__ with streams[] whose m3u8_url is sealed
+/// (empty in static HTML); the site's own player script unseals
+/// it in-page to an extensionless /range/<token> HLS master on a
+/// rotating host, plus reserve hosts rv[] (same /range/ path on a
+/// reserve host plays when the primary 403s — the player swaps
+/// itself, so the resolver seats the swaps as backup rows).
+/// A plain fetch can never read the sealed URL, so the page runs
+/// in the hidden browser and initJs copies the unsealed streams
+/// into a marker div the rendered HTML carries back. Exact
+/// episode proof is the catalogue spec (collected episode
+/// links): an episode/season the site does not have is an honest
+/// empty, never a neighbouring episode.
+Future<ResolveOutcome?> _resolveHdplay(
+    ShowSource s, int episode, int effSeason) async {
+  final tt =
+      RegExp(r'/(?:watch|series)/(tt\d+)').firstMatch(s.pageUrl)?.group(1);
+  if (tt == null) return null;
+  final sn = effSeason > 0 ? effSeason : 1;
+  if (s.type != 'movie') {
+    final exact = specEpisodeSet(s, season: sn);
+    if (exact == null) {
+      // Spec carries season ranges but none for this season:
+      // proven absent on HDPlay4u, do not invent it.
+      if (RegExp(r'^\d+:\d+').hasMatch(s.spec)) {
+        return ResolveOutcome(const [],
+            note: tr('Season {sn} is not on {name} per the catalogue.')
+                .replaceAll('{sn}', '$sn')
+                .replaceAll('{name}', s.siteName),
+            episodeTotal: episodeCount(s, season: sn));
+      }
+    } else if (!exact.contains(episode)) {
+      return ResolveOutcome(const [],
+          note: tr('Ep {ep} is not on {name} per the catalogue.')
+              .replaceAll('{ep}', '$episode')
+              .replaceAll('{name}', s.siteName),
+          episodeTotal: episodeCount(s, season: sn));
+    }
+  }
+  String two(int n) => n.toString().padLeft(2, '0');
+  final epUrl = s.type == 'movie'
+      ? '${s.origin}/watch/$tt'
+      : '${s.origin}/series/$tt/s-${two(sn)}/ep-${two(episode)}';
+  const initJs = r'''(function(){try{var p=window.__PA_PLAY__;if(!p||!p.streams)return;var out=[];for(var i=0;i<p.streams.length;i++){var x=p.streams[i];if(x&&x.m3u8_url)out.push({id:x.id,url:x.m3u8_url,langs:(x.languages||[]).map(function(l){return l.name||l.code||''}),quals:(x.qualities||[]).map(function(q){return q.slug||q.label||''})});}if(!out.length)return;var d=document.getElementById('hdplayOut');if(!d){d=document.createElement('div');d.id='hdplayOut';(document.body||document.documentElement).appendChild(d);}d.textContent='hdplayReady:'+JSON.stringify({rv:p.rv||[],streams:out});}catch(e){}})()''';
+  final html = await nativeHiddenPage(epUrl,
+          waitFor: 'hdplayReady:', timeoutSec: 16, initJs: initJs)
+      .timeout(const Duration(seconds: 24), onTimeout: () => null)
+      .catchError((Object _) => null);
+  if (html == null || html.isEmpty) return null;
+  // Primary hosts that 403'd every VM probe in collection; the
+  // reserve swap of the same /range/ path played. Demote, never
+  // drop: the phone line may differ and auto-next still has it.
+  const blockedHosts = {'gothamnet.vip', 'furiosamedia.vip', 'neopulse.vip'};
+  final options = <StreamOption>[];
+  void seat(String url, String label, int quality, bool reserve) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.host.isEmpty || !isDirectStreamUrl(url)) return;
+    if (options.any((o) => o.url == url)) return;
+    options.add(StreamOption(
+        label: reserve ? '$label · Reserve' : label,
+        url: url,
+        quality: quality,
+        server: 'HDPlay4u',
+        referer: epUrl,
+        episode: s.type == 'movie' ? 0 : episode,
+        season: s.type == 'movie' ? 0 : sn));
+  }
+
+  var parsed = false;
+  final marker = html.indexOf('hdplayReady:');
+  if (marker >= 0) {
+    final from = html.indexOf('{', marker);
+    final to = from < 0 ? -1 : html.indexOf('</div>', from);
+    if (from >= 0 && to > from) {
+      try {
+        final data = jsonDecode(
+            html.substring(from, to).replaceAll('&amp;', '&'));
+        if (data is Map) {
+          final rvHosts = <String>[
+            for (final r in (data['rv'] is List ? data['rv'] as List : const []))
+              if (Uri.tryParse('$r')?.host.isNotEmpty ?? false)
+                Uri.parse('$r').host,
+          ];
+          for (final raw in (data['streams'] is List
+              ? data['streams'] as List
+              : const [])) {
+            if (raw is! Map) continue;
+            final url = '${raw['url'] ?? ''}';
+            final uri = Uri.tryParse(url);
+            if (uri == null || uri.host.isEmpty) continue;
+            final langs = <String>[
+              for (final l in (raw['langs'] is List ? raw['langs'] as List : const []))
+                if ('$l'.trim().isNotEmpty) '$l'.trim(),
+            ];
+            final quals = <int>[
+              for (final q
+                  in (raw['quals'] is List ? raw['quals'] as List : const []))
+                int.tryParse('${q}'.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0,
+            ]..removeWhere((q) => q <= 0);
+            // 1080p primary, then 720p, then the highest offered:
+            // the label must name what will actually play after
+            // _rtallySeatHighest rewrites the master to that rung.
+            final quality = quals.contains(1080)
+                ? 1080
+                : quals.contains(720)
+                    ? 720
+                    : (quals.isEmpty
+                        ? 0
+                        : (quals..sort()).last);
+            final label = [
+              if (quality > 0) '${quality}p',
+              if (langs.isNotEmpty) langs.join(' + '),
+              'HDPlay4u',
+            ].join(' · ');
+            final candidates = <String>[
+              url,
+              for (final h in rvHosts)
+                if (h != uri.host) 'https://$h${uri.path}',
+            ];
+            // Non-blocked hosts first (primary order kept), the
+            // known-403 primaries last as honest backups.
+            candidates.sort((a, b) {
+              final ba = blockedHosts.contains(Uri.parse(a).host) ? 1 : 0;
+              final bb = blockedHosts.contains(Uri.parse(b).host) ? 1 : 0;
+              return ba.compareTo(bb);
+            });
+            for (var i = 0; i < candidates.length; i++) {
+              seat(candidates[i], label, quality, i > 0);
+            }
+            parsed = options.isNotEmpty;
+          }
+        }
+      } catch (_) {
+        // Marker JSON unreadable: range-token fallback below.
+      }
+    }
+  }
+  if (!parsed) {
+    // Player DOM may carry the unsealed /range/ URL directly even
+    // when the marker div did not survive serialization.
+    for (final m in RegExp(r'https://[A-Za-z0-9.-]+/range/[A-Za-z0-9_-]{40,}')
+        .allMatches(html)) {
+      seat(m.group(0)!, 'HDPlay4u', 0, options.isNotEmpty);
+      if (options.length >= 4) break;
+    }
+  }
+  if (options.isEmpty) return null;
+  // Seat the proven 1080/720 variant playlist, not the adaptive
+  // master that starts/stays low on the phone line (same seating
+  // as Rtally/MoviBD/MovieLinkBD; /range/ masters included).
+  final seated = await _rtallySeatHighest(options,
+      probeSec: 2, variantSec: 2, maxProbe: 4);
+  return ResolveOutcome(seated,
+      episodeTotal: episodeCount(s, season: sn));
+}
+
 Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
     {int episode = 1, int season = 0, bool allowSearchFallback = true}) async {
   final watch = Stopwatch()..start();
@@ -8269,6 +8467,15 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
         .timeout(const Duration(seconds: 26), onTimeout: () => null)
         .catchError((Object _) => null);
     if (drama != null) return drama;
+  }
+  // HDPlay4u sealed-stream route: hidden-page unseal of the
+  // exact movie/episode page. A null outcome (page unreachable /
+  // marker absent) falls through to the generic flow below.
+  if (s.site == 'hdplay4u') {
+    final hd = await _resolveHdplay(s, episode, effSeason)
+        .timeout(const Duration(seconds: 28), onTimeout: () => null)
+        .catchError((Object _) => null);
+    if (hd != null) return hd;
   }
   // Catalogue spec servers are often embed pages, not files (Rtally
   // Vidara/LuluVid/FileMoon…): resolve each to its actual stream

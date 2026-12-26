@@ -3126,7 +3126,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
                   Positioned(
                     left: 16,
                     right: 16,
-                    bottom: 54,
+                    // Above control row + lowest progress bar.
+                    bottom: 68,
                     child: Center(
                       child: Container(
                         padding: const EdgeInsets.symmetric(
@@ -3176,50 +3177,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
         : (claimedQ > 0 && claimedQ <= 1080 ? '${claimedQ}P' : '');
     return Positioned.fill(
       child: Column(children: [
-        Align(
-          alignment: Alignment.topLeft,
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Material(
-              color: Colors.black45,
-              shape: const CircleBorder(
-                  side: BorderSide(color: Colors.white24)),
-              child: btn(Icons.chevron_left, 'Close',
-                  () => Navigator.of(context).maybePop()),
-            ),
-          ),
-        ),
+        // No top-left back icon over the video (Ruposh
+        // 2026-12-27): system back / swipe-back still pops
+        // this route exactly as before.
         const Spacer(),
         if (cur != null || _variants.isNotEmpty) ...[
-          SizedBox(
-            height: 24,
-            child: SliderTheme(
-              data: SliderTheme.of(context).copyWith(
-                trackHeight: 2.5,
-                activeTrackColor: white,
-                thumbColor: white,
-                inactiveTrackColor: Colors.white24,
-                thumbShape:
-                    const RoundSliderThumbShape(enabledThumbRadius: 6),
-                overlayShape:
-                    const RoundSliderOverlayShape(overlayRadius: 12),
-              ),
-              child: Slider(
-                value: _durMs > 0 ? _posMs.clamp(0, _durMs).toDouble() : 0,
-                max: _durMs > 0 ? _durMs.toDouble() : 1,
-                onChangeStart: (_) {
-                  _dragging = true;
-                  _hideTimer?.cancel();
-                },
-                onChanged: (v) => setState(() => _posMs = v.toInt()),
-                onChangeEnd: (v) {
-                  _dragging = false;
-                  _send('seekTo', {'positionMs': v.toInt()});
-                  _armHide();
-                },
-              ),
-            ),
-          ),
           Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -3245,6 +3207,38 @@ class _MiniWatchState extends State<MiniWatchScreen>
                 btn(Icons.fullscreen, 'Fullscreen',
                     cur == null ? null : _fullscreen),
               ]),
+          // Progress lowest + thin (Ruposh 2026-12-27, same as
+          // Shorts): flush under the control row at the frame
+          // bottom, 2dp track; seek drag/tap unchanged.
+          SizedBox(
+            height: 20,
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 2,
+                activeTrackColor: white,
+                thumbColor: white,
+                inactiveTrackColor: Colors.white24,
+                thumbShape:
+                    const RoundSliderThumbShape(enabledThumbRadius: 5),
+                overlayShape:
+                    const RoundSliderOverlayShape(overlayRadius: 10),
+              ),
+              child: Slider(
+                value: _durMs > 0 ? _posMs.clamp(0, _durMs).toDouble() : 0,
+                max: _durMs > 0 ? _durMs.toDouble() : 1,
+                onChangeStart: (_) {
+                  _dragging = true;
+                  _hideTimer?.cancel();
+                },
+                onChanged: (v) => setState(() => _posMs = v.toInt()),
+                onChangeEnd: (v) {
+                  _dragging = false;
+                  _send('seekTo', {'positionMs': v.toInt()});
+                  _armHide();
+                },
+              ),
+            ),
+          ),
         ],
       ]),
     );

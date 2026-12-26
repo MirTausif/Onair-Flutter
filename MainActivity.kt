@@ -228,6 +228,9 @@ class MainActivity : FlutterActivity() {
                     "adultPinLoad" -> c.adultPinLoad(result)
                     "adultPinSave" -> c.adultPinSave(
                         call.argument<String>("value") ?: "{}", result)
+                    "exclusiveMarksLoad" -> c.exclusiveMarksLoad(result)
+                    "exclusiveMarksSave" -> c.exclusiveMarksSave(
+                        call.argument<String>("value") ?: "{}", result)
                     "chatAdmin" -> result.success(c.adminVerified())
                     "update" -> c.latest(result)
                     "shows" -> c.shows(result)
@@ -1616,7 +1619,12 @@ class MainActivity : FlutterActivity() {
                                 }
                             }
                         } catch (e: Exception) { }
-                        hpUi.postDelayed({ poll() }, 700L)
+                        // Ai Slop capture poll is tighter: the
+                        // result seats in #slopOut the moment it
+                        // arrives, a 700ms poll adds dead time to
+                        // every image. Other jobs unchanged.
+                        hpUi.postDelayed({ poll() },
+                            if (job.initJs.contains("slopOut")) 350L else 700L)
                     }
                 } catch (e: Exception) { end(null) }
             }
@@ -1631,7 +1639,8 @@ class MainActivity : FlutterActivity() {
             } else {
                 v.loadUrl(job.url)
             }
-            hpUi.postDelayed({ poll() }, 1200L)
+            hpUi.postDelayed({ poll() },
+                if (job.initJs.contains("slopOut")) 400L else 1200L)
         } catch (e: Exception) { end(null) }
     }
 
