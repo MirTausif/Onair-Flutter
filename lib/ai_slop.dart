@@ -794,7 +794,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         'if(t==="textEncoderRequest")lastReq=JSON.stringify(d).slice(0,300);'
         // Only a perchance.org origin may talk to this tile;
         // the ad code is never handed to any other frame.
-        'if(!/^https:\\/\\/([a-z0-9-]+\\.)*perchance\\.org$/.test(e.origin||""))return;'
+        'if(!/^https:\\/\\/([a-z0-9-]+\\.)*perchance\\.org\$/.test(e.origin||""))return;'
         'if(t==="plsGibAccessCodeForAdPoweredStuff"&&e.source)'
         'adCode(function(c){if(c)try{e.source.postMessage('
         '{type:"okayYouMayHaveCodeForAdPoweredStuff\\u2661",code:c},e.origin);}catch(x){}});'
