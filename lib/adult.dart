@@ -28464,7 +28464,7 @@ class _ExReelsState extends State<_ExReelsPlayer> {
                         onDoubleTapLike: () => _exLikePostOn(p, m)),
                   if (i == _page && url == null)
                     Center(
-                        child: _resolving.contains(i)
+                        child: _pending.contains(identity)
                             ? const CircularProgressIndicator(
                                 color: Colors.white)
                             : IconButton(
