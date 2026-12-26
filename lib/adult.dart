@@ -16311,9 +16311,9 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                             fontSize: 16,
                             fontWeight: FontWeight.w800)),
                     const SizedBox(height: 4),
-                    const Text(
+                    Text(
                         'Local comments — saved on this phone only, not posted to ${item.siteName}.',
-                        style: TextStyle(
+                        style: const TextStyle(
                             color: Color(0xFF9A9A9A), fontSize: 12.5)),
                     const SizedBox(height: 10),
                     ConstrainedBox(
