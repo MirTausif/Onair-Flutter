@@ -146,11 +146,25 @@ class MainActivity : FlutterActivity() {
                     "freezeStop" -> { FreezeWatch.stop(); result.success(null) }
                     "reelPreload" -> {
                         val urls = (call.argument<List<*>>("urls") ?: emptyList<Any>())
-                            .mapNotNull { it as? String }
-                            .filter { it.startsWith("http") }
-                            .take(4)
-                        ReelCache.preload(this, urls,
-                            call.argument<String>("referer") ?: "")
+                            .map { it as? String ?: "" }
+                        if (call.argument<Boolean>("window") == true) {
+                            // Exclusive reels window: next 5 in
+                            // order, each with its own referer;
+                            // supersedes the previous window
+                            // (empty list = cancel all).
+                            val refs = (call.argument<List<*>>("referers")
+                                ?: emptyList<Any>())
+                                .map { it as? String ?: "" }
+                            ReelCache.preloadWindow(this,
+                                urls.zip(refs).filter {
+                                    it.first.startsWith("http")
+                                }.take(5))
+                        } else {
+                            ReelCache.preload(this,
+                                urls.filter { it.startsWith("http") }
+                                    .take(4),
+                                call.argument<String>("referer") ?: "")
+                        }
                         result.success(null)
                     }
                     // getString throws ClassCastException on a key the
@@ -1305,6 +1319,12 @@ class MainActivity : FlutterActivity() {
         val initJs: String,
         val html: String,
         val baseUrl: String,
+        // Enqueue stamp + queue allowance: a job Dart has
+        // already given up on (its deadline is roughly
+        // limit + queueSec) must never start and burn a
+        // hidden slot for its full limit (recheck M5).
+        val enqueuedAt: Long,
+        val queueMs: Long,
         val cb: (String?) -> Unit
     )
 
@@ -1326,6 +1346,8 @@ class MainActivity : FlutterActivity() {
         val limitMs = ((call.argument<Number>("timeoutSec")?.toInt() ?: 18)
             .coerceIn(5, 90)) * 1000L
         val initJs = (call.argument<String>("initJs") ?: "").take(4000)
+        val queueSec = (call.argument<Number>("queueSec")?.toInt() ?: 0)
+            .coerceIn(0, 600)
         // Ai Slop parent page: loaded from the embed's own origin
         // so the embed iframe has a real parent (handshake) and
         // shared localStorage. Only Perchance origins may be
@@ -1353,15 +1375,40 @@ class MainActivity : FlutterActivity() {
             if (hpQueue.size >= 20) {
                 cb(null)
             } else {
-                hpQueue.add(HpJob(url, waitFor, limitMs, initJs, html, baseUrl, cb))
+                hpQueue.add(HpJob(url, waitFor, limitMs, initJs, html,
+                    baseUrl, System.currentTimeMillis(),
+                    limitMs + queueSec * 1000L + 5000L, cb))
                 hpPump()
             }
         }
     }
 
     private fun hpPump() {
-        while (hpActive < 3) {
-            val job = hpQueue.poll() ?: return
+        // Max 3 hidden pages as before, except Ai Slop
+        // generation (slopOut jobs) may take a 4th slot:
+        // 6 tiles then run 4+2 instead of 3+3 waves
+        // (Ruposh 2026-12-27: Ai Slop still slow). Other
+        // callers (Verify/JavGG/HDPlay4u...) never exceed
+        // the old 3, and a queued non-slop job is not
+        // blocked behind a slop job that cannot start.
+        // Drop expired queued jobs first: Dart already timed
+        // out on them (superseded Ai Slop tiles, trailer /
+        // shorts jobs past their cap), so running them only
+        // blocks Verify/JavGG/the next batch.
+        val nowMs = System.currentTimeMillis()
+        val expired = hpQueue.filter {
+            nowMs - it.enqueuedAt > it.queueMs
+        }
+        for (job in expired) {
+            hpQueue.remove(job)
+            try { job.cb(null) } catch (e: Exception) { }
+        }
+        while (true) {
+            val job = hpQueue.firstOrNull {
+                hpActive < 3 ||
+                    (hpActive < 4 && it.initJs.contains("slopOut"))
+            } ?: return
+            hpQueue.remove(job)
             hpActive++
             hpRun(job) { t ->
                 hpActive--
@@ -1378,6 +1425,7 @@ class MainActivity : FlutterActivity() {
         val born = System.currentTimeMillis()
         var lastLen = -1
         var stable = 0
+        var pollCount = 0
         var lastHtml: String? = null
         val childWindows = mutableListOf<android.webkit.WebView>()
         fun end(t: String?) {
@@ -1550,7 +1598,17 @@ class MainActivity : FlutterActivity() {
                 "catch(e){return ''}})()"
             else "(function(){try{var t=document.title||'';" +
                 "var r=document.readyState;" +
-                "if(r!=='complete'||/(^(just a moment|attention required)|" +
+                // waitFor jobs (trailer/shorts stamps): the
+                // stamp is the real gate, so return the DOM
+                // even while readyState sits at 'interactive'
+                // (long-polling feed pages never reach
+                // 'complete' and the stamped videos were
+                // thrown away). Challenge titles still gate.
+                // waitFor-empty callers keep the complete gate.
+                (if (job.waitFor.isEmpty())
+                    "if(r!=='complete'||/(^(just a moment|attention required)|"
+                else
+                    "if(/(^(just a moment|attention required)|") +
                 "checking (your )?browser|verify you are human|security check|" +
                 "are you human)/i.test(t.trim())){" +
                 "return JSON.stringify({r:r,t:t,n:0,h:''})}" +
@@ -1563,10 +1621,22 @@ class MainActivity : FlutterActivity() {
                 if (System.currentTimeMillis() - born > job.limitMs) {
                     end(lastHtml); return
                 }
-                // Re-inject every poll: onPageStarted can land before
-                // the origin document exists, and Ai Slop's capture
-                // hook must be installed whenever the image arrives.
-                injectInitJs()
+                // Re-inject: onPageStarted can land before the
+                // origin document exists, and the hook must be
+                // installed whenever the image arrives. Ai Slop
+                // hooks guard themselves (window.__sa/__slopCap),
+                // so re-parsing ~3.7KB of JS every 350ms in 4
+                // WebViews only starved the embed/Turnstile JS
+                // on the UI thread: slop jobs inject on the
+                // first polls, then sparsely (navigation wipe
+                // is covered by onPageStarted + the sparse
+                // pass). Other initJs jobs keep every-poll
+                // injection exactly as before.
+                pollCount++
+                if (!job.initJs.contains("slopOut") ||
+                    pollCount <= 6 || pollCount % 10 == 0) {
+                    injectInitJs()
+                }
                 try {
                     v.evaluateJavascript(probe) { raw ->
                         try {
@@ -1594,9 +1664,15 @@ class MainActivity : FlutterActivity() {
                                 if (job.initJs.isNotEmpty() && !chal &&
                                     ((job.waitFor.isNotEmpty() &&
                                         html.contains(job.waitFor)) ||
-                                        html.contains("slopError:") ||
-                                        html.contains("data:image/png;base64,iVBOR") ||
-                                        html.contains("data:image/webp;base64,UklGR"))) {
+                                        // Ai Slop verdicts only:
+                                        // a trailer/shorts page
+                                        // with one inline data-png
+                                        // icon must not end the
+                                        // job before its stamp.
+                                        (job.initJs.contains("slopOut") &&
+                                            (html.contains("slopError:") ||
+                                                html.contains("data:image/png;base64,iVBOR") ||
+                                                html.contains("data:image/webp;base64,UklGR"))))) {
                                     // Finished image (or a definite
                                     // blocked verdict) is seated;
                                     // waiting for HTML length to
@@ -1604,7 +1680,9 @@ class MainActivity : FlutterActivity() {
                                     end(html)
                                     return@evaluateJavascript
                                 }
-                                if (!chal && o.optString("r") == "complete" &&
+                                if (!chal &&
+                                    (o.optString("r") == "complete" ||
+                                        job.waitFor.isNotEmpty()) &&
                                     (n > 3000 ||
                                         (job.initJs.isNotEmpty() && n > 0))) {
                                     lastHtml = html
@@ -1744,6 +1822,35 @@ object ReelCache {
     // segments in parallel saturated the 50 Mbps line and starved
     // the reel actually playing (frame freeze while swiping).
     private val exec = java.util.concurrent.Executors.newSingleThreadExecutor()
+    // Exclusive window preload state: the wanted set of the
+    // latest window call. Queued window warms check it before
+    // starting (stale ones skip instantly, so the new next-1
+    // is never stuck behind them), and the in-flight window
+    // writer is cancelled when its url leaves the window.
+    // Legacy JAV Shorts preloads are never superseded.
+    @Volatile private var windowWanted: Set<String> = emptySet()
+    @Volatile private var activeWriter: CacheWriter? = null
+    @Volatile private var activeUrl: String = ""
+    @Volatile private var activeWindow: Boolean = false
+    // The inline reel on screen right now is buffering: its
+    // stream gets the whole line, window warms wait (bounded)
+    // instead of competing. Owner-tokened so a disposing old
+    // page cannot clear the new page's buffering flag.
+    @Volatile private var bufferingOwner: Any? = null
+    @Volatile var inlineBuffering: Boolean = false
+        private set
+
+    fun setInlineBuffering(owner: Any, buffering: Boolean) {
+        synchronized(this) {
+            if (buffering) {
+                bufferingOwner = owner
+                inlineBuffering = true
+            } else if (bufferingOwner === owner) {
+                bufferingOwner = null
+                inlineBuffering = false
+            }
+        }
+    }
 
     fun get(context: Context): SimpleCache =
         cache ?: synchronized(this) {
@@ -1769,12 +1876,52 @@ object ReelCache {
         val main = SharedMiniPlayer.player
         if (main != null && main.playWhenReady &&
             main.playbackState == Player.STATE_BUFFERING) return
+        if (inlineBuffering) return
         val app = context.applicationContext
         for (url in urls.take(2)) {
             if (!inFlight.add(url)) continue
             exec.execute {
                 try { warm(app, url, referer) }
                 catch (_: Exception) { }
+                finally { inFlight.remove(url) }
+            }
+        }
+    }
+
+    /**
+     * Exclusive reels (Ruposh 2026-12-27): warm the next 5
+     * reels in queue order, first ~5 seconds each (HLS: whole
+     * segments until 5s is covered; mp4: first 4MB), one
+     * worker so the playing reel keeps the line. A new call
+     * supersedes the old window; an empty list cancels all
+     * window warming (leaving reels). The inline player reads
+     * the same cache (reelCache creation param), so warmed
+     * bytes are the bytes it plays first — no fake preload.
+     */
+    fun preloadWindow(context: Context,
+                      items: List<Pair<String, String>>) {
+        windowWanted = items.map { it.first }.toSet()
+        if (activeWindow && activeUrl !in windowWanted) {
+            try { activeWriter?.cancel() } catch (_: Exception) { }
+        }
+        val app = context.applicationContext
+        for ((url, referer) in items) {
+            if (!inFlight.add(url)) continue
+            exec.execute {
+                try {
+                    // Current reel buffering gets the line
+                    // first: wait bounded, then warm only if
+                    // it recovered and this is still wanted.
+                    var waited = 0
+                    while (inlineBuffering && url in windowWanted &&
+                        waited < 15000) {
+                        Thread.sleep(250)
+                        waited += 250
+                    }
+                    if (url in windowWanted && !inlineBuffering) {
+                        warm(app, url, referer, window = true)
+                    }
+                } catch (_: Exception) { }
                 finally { inFlight.remove(url) }
             }
         }
@@ -1791,10 +1938,31 @@ object ReelCache {
                 ScopedHttpDataSourceFactory.hostOf(clean)))
     }
 
-    private fun cacheOne(context: Context, url: String, referer: String) {
+    private fun cacheOne(context: Context, url: String, referer: String,
+                         byteCap: Long = Long.MAX_VALUE,
+                         window: Boolean = false) {
         val ds = factory(context, httpFactory(referer, url)).createDataSource()
-        CacheWriter(ds, DataSpec(android.net.Uri.parse(url)), ByteArray(128 * 1024), null)
-            .cache()
+        // Window warms are byte-capped: an mp4 reel must never
+        // download whole just to preload its first seconds.
+        // The player serves the cached prefix through
+        // CacheDataSource and fetches the rest upstream.
+        val spec = if (byteCap == Long.MAX_VALUE) {
+            DataSpec(android.net.Uri.parse(url))
+        } else {
+            DataSpec.Builder().setUri(android.net.Uri.parse(url))
+                .setPosition(0).setLength(byteCap).build()
+        }
+        val writer = CacheWriter(ds, spec, ByteArray(128 * 1024), null)
+        activeWriter = writer
+        activeUrl = url
+        activeWindow = window
+        try { writer.cache() } finally {
+            if (activeWriter === writer) {
+                activeWriter = null
+                activeUrl = ""
+                activeWindow = false
+            }
+        }
     }
 
     private fun fetchText(url: String, referer: String): String {
@@ -1808,11 +1976,17 @@ object ReelCache {
         return conn.inputStream.bufferedReader().use { it.readText() }
     }
 
-    private fun warm(context: Context, url: String, referer: String) {
-        if (!url.contains(".m3u8")) { cacheOne(context, url, referer); return }
+    private fun warm(context: Context, url: String, referer: String,
+                     window: Boolean = false) {
+        // ~5s of a high-bitrate reel; also the per-segment cap
+        // so one long HLS segment cannot blow the window up.
+        val cap = if (window) 4L * 1024 * 1024 else Long.MAX_VALUE
+        if (!url.contains(".m3u8")) {
+            cacheOne(context, url, referer, cap, window); return
+        }
         // Cache the manifest itself, then the first segments of
         // the highest-bandwidth variant (first ~30s of the reel).
-        cacheOne(context, url, referer)
+        cacheOne(context, url, referer, Long.MAX_VALUE, window)
         var playlistUrl = url
         var body = fetchText(url, referer)
         if (body.contains("#EXT-X-STREAM-INF")) {
@@ -1831,20 +2005,41 @@ object ReelCache {
             }
             if (best != null) {
                 playlistUrl = java.net.URL(java.net.URL(url), best).toString()
-                cacheOne(context, playlistUrl, referer)
+                cacheOne(context, playlistUrl, referer,
+                    Long.MAX_VALUE, window)
                 body = fetchText(playlistUrl, referer)
             }
         }
         var n = 0
+        var coveredSec = 0.0
+        var pendingSec = 0.0
         for (line in body.lines()) {
             val t = line.trim()
+            if (t.startsWith("#EXTINF:")) {
+                pendingSec = t.removePrefix("#EXTINF:")
+                    .substringBefore(",").toDoubleOrNull() ?: 0.0
+                continue
+            }
             if (t.isEmpty() || t.startsWith("#")) continue
-            if (n >= 6) break // ~first 24-60 s; was 12 segments
+            // Legacy JAV Shorts: first 6 segments (~24-60s).
+            // Window: whole segments until ~5s is covered
+            // (usually 1-2), never an unbounded run; a
+            // playlist without EXTINF stops after 2.
+            if (window) {
+                if (coveredSec >= 5.0) break
+                if (coveredSec <= 0.0 && n >= 2) break
+            } else if (n >= 6) break
             n++
+            coveredSec += pendingSec
+            pendingSec = 0.0
             try {
                 cacheOne(context,
-                    java.net.URL(java.net.URL(playlistUrl), t).toString(), referer)
+                    java.net.URL(java.net.URL(playlistUrl), t).toString(),
+                    referer, cap, window)
             } catch (_: Exception) { }
+            // Scrolled past mid-warm: stop fetching segments
+            // for a reel nobody is heading to any more.
+            if (window && url !in windowWanted) break
         }
     }
 }
@@ -1882,8 +2077,12 @@ class InlineVideoView(
     private val subView = androidx.media3.ui.SubtitleView(context)
     private val subs = ExternalSubs(screen, { player }, { subView })
     private var subPicker: ((Int) -> Unit)? = null
-    // Drama Rush portrait player modes; default "fill" keeps the
-    // existing reel crop for every current inline caller.
+    // Aspect modes: "fit" = actual ratio letterboxed on black
+    // (reels per Ruposh 2026-12-27, mini player), "fill" =
+    // centre-crop (Exclusive feed 4:5 card), "stretch" = Drama
+    // Rush. Creation param "aspect" sets it before first frame;
+    // setAspect can still change it later. Default "fill" keeps
+    // any caller that sends neither exactly as before.
     private var aspectMode = "fill"
     private var disposed = false
     // Mini watch page only: this view's player is the shared
@@ -1910,6 +2109,10 @@ class InlineVideoView(
             }?.toMap() ?: emptyMap()
         val muted = params["muted"] as? Boolean ?: true
         val loop = params["loop"] as? Boolean ?: true
+        aspectMode = when (params["aspect"] as? String) {
+            "fit", "stretch" -> params["aspect"] as String
+            else -> "fill"
+        }
         sharedMini = params["shared"] as? Boolean ?: false
         sharedUrl = url
         // Returning from the main player on a different server:
@@ -2258,8 +2461,15 @@ class InlineVideoView(
         // stretched a portrait reel the wrong way.
         val rotated = size.unappliedRotationDegrees == 90 ||
             size.unappliedRotationDegrees == 270
-        val sw = if (rotated) size.height else size.width
-        val sh = if (rotated) size.width else size.height
+        // Pixel aspect ratio: anamorphic video displays wider
+        // than its coded pixels; ignoring PAR squeezed it, so
+        // "actual ratio" was not actual. Guard junk PAR values.
+        val par = size.pixelWidthHeightRatio
+            .takeIf { it.isFinite() && it in 0.25f..4f } ?: 1f
+        val dispW = size.width * par
+        val dispH = size.height.toFloat()
+        val sw = if (rotated) dispH else dispW
+        val sh = if (rotated) dispW else dispH
         if (aspectMode == "stretch") {
             try { texture.setTransform(Matrix()) } catch (_: Exception) { }
             return
@@ -2306,6 +2516,11 @@ class InlineVideoView(
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (!disposed && state == Player.STATE_READY) error = ""
+                if (!sharedMini) {
+                    ReelCache.setInlineBuffering(this@InlineVideoView,
+                        state == Player.STATE_BUFFERING &&
+                            p.playWhenReady)
+                }
             }
         }
 
@@ -2356,6 +2571,7 @@ class InlineVideoView(
     override fun dispose() {
         if (disposed) return
         disposed = true
+        ReelCache.setInlineBuffering(this, false)
         // Shared player outlives this view; drop only our ears.
         try {
             listener?.let { player?.removeListener(it) }

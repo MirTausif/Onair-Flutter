@@ -828,6 +828,9 @@ Future<String?> nativeHiddenPage(String url,
       'initJs': initJs,
       'html': html,
       'baseUrl': baseUrl,
+      // Native queue allowance (recheck M5): expired queued
+      // jobs are dropped instead of running after Dart gave up.
+      'queueSec': queueSec,
     }).timeout(Duration(
         seconds: timeoutSec + (initJs.isEmpty ? 5 : 40) + queueSec));
     return (r == null || r.isEmpty) ? null : r;
@@ -1621,6 +1624,27 @@ void preloadReels(List<String> urls, {String referer = ''}) {
   }).catchError((Object _) {});
 }
 
+/// Exclusive reels preload window (Ruposh 2026-12-27): while
+/// one reel plays, the NEXT 5 in queue order warm the same
+/// native reel disk cache the inline player reads through
+/// (cacheMedia: true), first ~5 seconds each, next reel
+/// first, one native worker. Each call supersedes the last:
+/// pending/in-flight warms outside the new window are
+/// dropped/cancelled, so fast scrolling or leaving reels
+/// (empty window) never keeps downloading stale reels.
+/// Per-url referers: every Exclusive post has its own post
+/// page, one shared referer would 403 the warm. No session
+/// dedupe here (unlike preloadReels): a cancelled warm must
+/// be re-warmable when the user scrolls back; native
+/// in-flight + already-cached spans dedupe the rest.
+void preloadReelWindow(List<String> urls, List<String> referers) {
+  _ch.invokeMethod<void>('reelPreload', <String, dynamic>{
+    'window': true,
+    'urls': urls.take(5).toList(),
+    'referers': referers.take(5).toList(),
+  }).catchError((Object _) {});
+}
+
 /// Inline reel video (86 Shorts / 92 Wetreel-Reddit): native ExoPlayer
 /// platform view ('onair/inline', MainActivity.kt) inside the PageView.
 /// Autoplays muted + loops; tap toggles sound; thin seek slider +
@@ -1638,6 +1662,8 @@ class InlineReelVideo extends StatefulWidget {
       this.onDoubleTapLike,
       this.tapToMute = false,
       this.compactProgress = false,
+      this.feedMode = false,
+      this.actualRatio = true,
       this.posterUrl = ''});
   final String url;
   final String referer;
@@ -1659,9 +1685,31 @@ class InlineReelVideo extends StatefulWidget {
   // title/profile overlay, with a bigger thumb to grab. Default
   // false keeps the Wetreel neighbour exactly as before.
   final bool compactProgress;
+  // Exclusive feed (Ruposh 2026-12-27): inline autoplay in the
+  // scrolling feed must ALWAYS start muted + loop, whatever the
+  // Shorts rail mute pref says, and its mute state is local to
+  // the card (tap = mute/unmute, double-tap = pause/play) so it
+  // never rewrites the persisted Shorts mute choice. Default
+  // false keeps Shorts/Wetreel/Exclusive-reels exactly as before.
+  final bool feedMode;
+  // Actual ratio (Ruposh 2026-12-27): reels play at the video's
+  // own aspect ratio, black bars top/bottom (or sides) are fine —
+  // never centre-cropped to fill the screen. Native "fit" mode
+  // letterboxes; the poster overlay matches (contain on black)
+  // so buffering -> playing does not jump crop. Only the
+  // Exclusive feed card opts out: its fixed 4:5 media box keeps
+  // the Instagram feed fill, poster and video alike.
+  final bool actualRatio;
   // JAV Shorts: play through the native reel disk cache that
   // preloadReels() warms for the next reels (no swipe buffering).
   final bool cacheMedia;
+  // Reel viewing keeps the display on (Ruposh 2026-12-27):
+  // FLAG_KEEP_SCREEN_ON via the refcounted keepScreenOn()
+  // above, held only while this player is mounted, its route
+  // is current and the app is resumed; released on dispose,
+  // cover, background, pause and playback failure. Feed-mode
+  // cards acquire only once actually playing, so a mounted
+  // but paused feed card never pins the screen awake.
   @override
   State<InlineReelVideo> createState() => _InlineReelVideoState();
 }
@@ -1673,10 +1721,26 @@ class _InlineReelVideoState extends State<InlineReelVideo>
   bool _playing = false;
   bool _failed = false;
   bool _dragging = false;
-  bool _pausedAway = false; // route covered / app backgrounded
+  bool _pausedAway = false; // route covered by another page
+  // App backgrounded (Ruposh 2026-12-27 audio leak): kept
+  // SEPARATE from _pausedAway. They used to share one flag,
+  // so the 500ms tick saw the route still current (it never
+  // stopped being current in background) and auto-resumed
+  // the lifecycle pause — reel audio kept playing after
+  // leaving the app. Tick must never resume a background
+  // pause; only the resumed lifecycle event may.
+  bool _backgrounded = false;
   bool _leaving = false; // own route popping: poster, no platform-view ghost
   Animation<double>? _routeAnim;
   bool _userPaused = false; // single-tap pause (old reel gesture)
+  bool _screenHeld = false; // keep-screen-on ref held here
+
+  void _setScreen(bool on) {
+    if (_screenHeld == on) return;
+    _screenHeld = on;
+    keepScreenOn(on);
+  }
+  bool _feedMuted = true; // feedMode local mute (starts muted)
   IconData? _flashIcon; // centre play/pause flash, 450ms (old reel)
   Timer? _flashTimer;
   bool _burst = false; // double-tap heart burst, 650ms (old reel)
@@ -1690,12 +1754,24 @@ class _InlineReelVideoState extends State<InlineReelVideo>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _poll = Timer.periodic(const Duration(milliseconds: 500), (_) => _tick());
+    if (!widget.feedMode) _setScreen(true);
     reelMuted.addListener(_onMuteChanged);
     loadReelMuted();
   }
 
+  bool get _muted => widget.feedMode ? _feedMuted : reelMuted.value;
+
   void _onMuteChanged() {
+    if (widget.feedMode) return; // local mute only, see feedMode
     _send('setMuted', {'muted': reelMuted.value});
+  }
+
+  // Feed tap = mute/unmute (Instagram feed gesture); the flash
+  // icon + corner badge show the new state.
+  void _toggleFeedMute() {
+    setState(() => _feedMuted = !_feedMuted);
+    _send('setMuted', {'muted': _feedMuted});
+    _flash(_feedMuted ? Icons.volume_off : Icons.volume_up);
   }
 
   Future<void> _send(String method, [Map<String, dynamic>? args]) async {
@@ -1741,8 +1817,11 @@ class _InlineReelVideoState extends State<InlineReelVideo>
       _playing = false;
       _posMs = 0;
       _durMs = 0;
-      _pausedAway = false;
+      // _pausedAway/_backgrounded survive a url change: the
+      // new native player autoplays, and onPlatformViewCreated
+      // pauses it at once if we are covered/backgrounded.
       _userPaused = false;
+      _feedMuted = true; // new feed card starts muted again
       _flashIcon = null;
       _burst = false;
       _fast = false; // new native player starts at 1x
@@ -1752,16 +1831,22 @@ class _InlineReelVideoState extends State<InlineReelVideo>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      // Resume only if this route is actually on top: a covered reel
-      // (profile pushed over it) must stay paused until _tick sees it
-      // current again, or its audio plays under the covering page.
+      _backgrounded = false;
+      // Resume only if this route is actually on top and the
+      // user had not paused: a covered reel (profile pushed
+      // over it) must stay paused until _tick sees it current
+      // again, or its audio plays under the covering page.
       final bool current = ModalRoute.of(context)?.isCurrent ?? true;
-      if (_pausedAway && current) {
-        _pausedAway = false;
-        if (!_userPaused) _send('play');
+      if (current && !_pausedAway && !_userPaused && !_failed) {
+        if (!widget.feedMode) _setScreen(true);
+        _send('play');
       }
-    } else if (!_pausedAway) {
-      _pausedAway = true;
+    } else {
+      // inactive/hidden/paused/detached: audio stops NOW,
+      // every time (not only the first transition), and the
+      // screen pin drops with it.
+      _backgrounded = true;
+      _setScreen(false); // background: normal timeout returns
       _send('pause');
     }
   }
@@ -1789,12 +1874,20 @@ class _InlineReelVideoState extends State<InlineReelVideo>
     final bool current = ModalRoute.of(context)?.isCurrent ?? true;
     if (!current && !_pausedAway) {
       _pausedAway = true;
+      _setScreen(false); // covered route: screen may sleep
       await _send('pause');
       return;
     }
-    if (current && _pausedAway) {
+    if (current && _pausedAway && !_backgrounded) {
       _pausedAway = false;
-      if (!_userPaused) await _send('play');
+      if (!widget.feedMode) _setScreen(true);
+      if (!_userPaused && !_failed) await _send('play');
+    }
+    if (_backgrounded) {
+      // Belt: if a tick still runs while backgrounded and
+      // anything restarted playback, pause it again.
+      await _send('pause');
+      return;
     }
     if (!mounted) return;
     try {
@@ -1813,7 +1906,15 @@ class _InlineReelVideoState extends State<InlineReelVideo>
         _durMs = dur is num ? dur.toInt().clamp(0, 86400000) : 0;
         if (_posMs > _durMs && _durMs > 0) _posMs = _durMs;
         _playing = st['playing'] == true;
-        if (err.isNotEmpty) _failed = true;
+        if (_playing && !_userPaused && !_backgrounded) {
+          _setScreen(true);
+        } else if (_userPaused) {
+          _setScreen(false); // paused: screen may sleep
+        }
+        if (err.isNotEmpty) {
+          _failed = true;
+          _setScreen(false); // not playing: no screen pin
+        }
       });
     } catch (_) {
       // View disposed mid-poll (swipe): next tick has no channel use.
@@ -1832,10 +1933,12 @@ class _InlineReelVideoState extends State<InlineReelVideo>
   void _togglePlay() {
     if (_userPaused) {
       _userPaused = false;
+      _setScreen(true);
       _send('play');
       _flash(Icons.play_arrow);
     } else {
       _userPaused = true;
+      _setScreen(false);
       _send('pause');
       _flash(Icons.pause);
     }
@@ -1862,13 +1965,17 @@ class _InlineReelVideoState extends State<InlineReelVideo>
   @override
   void dispose() {
     _routeAnim?.removeListener(_onRouteAnim);
+    _setScreen(false); // leaving reels: normal timeout returns
     reelMuted.removeListener(_onMuteChanged);
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
     _flashTimer?.cancel();
     _burstTimer?.cancel();
     if (_fast) _send('setSpeed', {'speed': 1.0});
-    _viewCh = null; // native side releases in PlatformView.dispose()
+    // Leaving the page/tab: pause explicitly, then native
+    // PlatformView.dispose() stops + releases the player.
+    _send('pause');
+    _viewCh = null;
     super.dispose();
   }
 
@@ -1917,12 +2024,14 @@ class _InlineReelVideoState extends State<InlineReelVideo>
                 image: ResizeImage(
                     RacingDiskImage(<DiskImage>[
                       DiskImage(widget.posterUrl,
-                          headers: const <String, String>{
-                            'Referer': 'https://javtiful.com/shorts'
+                          headers: <String, String>{
+                            'Referer': widget.referer.startsWith('http')
+                                ? widget.referer
+                                : 'https://javtiful.com/shorts'
                           }),
                     ]),
                     width: 720),
-                fit: BoxFit.cover,
+                fit: widget.actualRatio ? BoxFit.contain : BoxFit.cover,
                 errorBuilder: (_, __, ___) => const SizedBox.expand()),
       );
     }
@@ -1935,17 +2044,25 @@ class _InlineReelVideoState extends State<InlineReelVideo>
           creationParams: <String, dynamic>{
             'url': widget.url,
             'referer': _cleanReferer(widget.referer),
-            'muted': reelMuted.value,
+            'muted': _muted,
             'loop': true,
+            // Creation-time aspect: native applies it before the
+            // first frame, so no centre-crop flash then jump.
+            'aspect': widget.actualRatio ? 'fit' : 'fill',
             'reelCache': widget.cacheMedia,
           },
           creationParamsCodec: const StandardMessageCodec(),
           onPlatformViewCreated: (int id) {
             _viewCh = MethodChannel('onair/inline_$id');
-            _send('setMuted', {'muted': reelMuted.value});
-            // Tap-pause before the platform view existed must not
-            // desync: native autoplay would play under a pause flash.
-            if (_userPaused) _send('pause');
+            _send('setMuted', {'muted': _muted});
+            // Pause-before-view-existed must not desync: native
+            // autoplay would otherwise start audio while the
+            // user paused, another page covers us, or the app
+            // is backgrounded (pause sent to a null channel
+            // was lost).
+            if (_userPaused || _pausedAway || _backgrounded) {
+              _send('pause');
+            }
             _tick();
           },
         ),
@@ -1962,12 +2079,14 @@ class _InlineReelVideoState extends State<InlineReelVideo>
                   image: ResizeImage(
                       RacingDiskImage(<DiskImage>[
                         DiskImage(widget.posterUrl,
-                            headers: const <String, String>{
-                              'Referer': 'https://javtiful.com/shorts'
+                            headers: <String, String>{
+                              'Referer': widget.referer.startsWith('http')
+                                  ? widget.referer
+                                  : 'https://javtiful.com/shorts'
                             }),
                       ]),
                       width: 720),
-                  fit: BoxFit.cover,
+                  fit: widget.actualRatio ? BoxFit.contain : BoxFit.cover,
                   errorBuilder: (_, __, ___) =>
                       const SizedBox.shrink()),
             ),
@@ -1980,10 +2099,14 @@ class _InlineReelVideoState extends State<InlineReelVideo>
         Positioned.fill(
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: widget.tapToMute
-                ? () => reelMuted.value = !reelMuted.value
-                : _togglePlay,
-            onDoubleTap: _doubleTapLike,
+            onTap: widget.feedMode
+                ? _toggleFeedMute
+                : widget.tapToMute
+                    ? () => reelMuted.value = !reelMuted.value
+                    : _togglePlay,
+            // Feed double-tap = pause/play (like stays on the
+            // card heart); reels keep double-tap like + burst.
+            onDoubleTap: widget.feedMode ? _togglePlay : _doubleTapLike,
             onLongPressStart: (_) => _setFast(true),
             onLongPressEnd: (_) => _setFast(false),
             onLongPressCancel: () => _setFast(false),
@@ -2038,18 +2161,37 @@ class _InlineReelVideoState extends State<InlineReelVideo>
                   strokeWidth: 3, color: Colors.white),
             ),
           ),
+        if (widget.feedMode)
+          Positioned(
+            right: 10,
+            bottom: MediaQuery.of(context).padding.bottom + 46,
+            child: IgnorePointer(
+              child: Container(
+                width: 30,
+                height: 30,
+                decoration: const BoxDecoration(
+                    color: Colors.black54, shape: BoxShape.circle),
+                child: Icon(
+                    _feedMuted ? Icons.volume_off : Icons.volume_up,
+                    color: Colors.white,
+                    size: 17),
+              ),
+            ),
+          ),
         if (_durMs > 0)
           Positioned(
             left: widget.compactProgress ? 6 : 10,
             right: widget.compactProgress ? 6 : 10,
-            // Compact: flush with the frame bottom (the shell nav
-            // black bar is below this), not lifted by the system
-            // inset into the title row.
+            // Compact (JAV Shorts, Ruposh 2026-12-27): BELOW
+            // the title/profile overlay, clear of the system
+            // gesture inset so the thumb can actually be
+            // grabbed — flush-at-0 sat in the gesture/nav zone
+            // and could not be seeked. 36dp tall seek row.
             bottom: widget.compactProgress
-                ? 0
+                ? MediaQuery.of(context).padding.bottom + 4
                 : MediaQuery.of(context).padding.bottom,
             child: SizedBox(
-              height: widget.compactProgress ? 30 : null,
+              height: widget.compactProgress ? 36 : null,
               child: Row(
               children: <Widget>[
                 Text(_fmt(_posMs),
@@ -2064,9 +2206,9 @@ class _InlineReelVideoState extends State<InlineReelVideo>
                       thumbColor: const Color(0xFFE50914),
                       thumbShape: RoundSliderThumbShape(
                           enabledThumbRadius:
-                              widget.compactProgress ? 7 : 6),
+                              widget.compactProgress ? 8 : 6),
                       overlayShape: RoundSliderOverlayShape(
-                          overlayRadius: widget.compactProgress ? 14 : 12),
+                          overlayRadius: widget.compactProgress ? 18 : 12),
                     ),
                     child: Slider(
                       value: _posMs.clamp(0, _durMs).toDouble(),
@@ -2171,8 +2313,9 @@ Future<Map> exclusiveMarksLoad() async {
   }
 }
 
-Future<bool> exclusiveMarksSave(
-    List<String> followed, List<String> liked, List<String> saved) async {
+Future<bool> exclusiveMarksSave(List<String> followed,
+    List<String> liked, List<String> saved,
+    [List<String> reposted = const <String>[]]) async {
   if (authMode.value != 'google' || profileEmail.value.trim().isEmpty) {
     return false;
   }
@@ -2182,6 +2325,7 @@ Future<bool> exclusiveMarksSave(
             'followed': followed,
             'liked': liked,
             'saved': saved,
+            'reposted': reposted,
           })
         }).timeout(const Duration(seconds: 10)) ??
         false;

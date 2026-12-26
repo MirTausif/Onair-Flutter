@@ -1361,6 +1361,12 @@ class LocalMarks {
 
 final LocalMarks exclusiveLiked = LocalMarks('exclusiveLiked');
 final LocalMarks exclusiveSaved = LocalMarks('exclusiveSaved');
+/// Reposts (Ruposh 2026-12-27): per-POST identity hash ids, not
+/// handles — reposting one post never marks the model's others.
+/// Meta (thumb/url/handle) persists beside the ids so the own
+/// profile Reposts grid renders after restart; ids sync by
+/// email with the other marks.
+final LocalMarks exclusiveReposted = LocalMarks('exclusiveReposted');
 final LocalMarks reelLiked = LocalMarks('reelLiked');
 final LocalMarks reelSaved = LocalMarks('reelSaved');
 final LocalMarks actressSaved = LocalMarks('actressSaved');
@@ -2530,7 +2536,9 @@ List<(String, Map<String, String>)> _posterCandidates(JavItem item) {
   return <(String, Map<String, String>)>[...directs, ...proxies];
 }
 
-Widget _itemPoster(JavItem item, {int cacheWidth = 360}) => _ChainImage(
+Widget _itemPoster(JavItem item,
+        {int cacheWidth = 360, BoxFit fit = BoxFit.cover}) =>
+    _ChainImage(
       // Stable key: posterAlt used to be part of it, so the live
       // merge filling posterAlt remounted the image mid-scroll
       // (frame dropped, chain restarted, black flash). The alt
@@ -2543,7 +2551,7 @@ Widget _itemPoster(JavItem item, {int cacheWidth = 360}) => _ChainImage(
       // landscape tile crops top-weighted so the subject/title
       // band survives instead of the empty middle; landscape
       // thumbs in a 16:9 tile crop ~nothing either way.
-      fit: BoxFit.cover,
+      fit: fit,
       alignment: const Alignment(0, -0.35),
       // Poster source name admin-only: placeholder label is the
       // code for normal users, site name only for verified admin.
@@ -3229,21 +3237,54 @@ List<JavItem> _shortsOnly(List<JavItem> items) => items
 /// Mix the three shorts sources 2:1:1 (Javtiful leads, then
 /// a JavTrailers upload, then a RedGIFs JAV-niche upload);
 /// any source alone still fills the reel when others fail.
-List<JavItem> _mixShorts(List<JavItem> javtiful, List<JavItem> trailer,
-    [List<JavItem> redgifs = const <JavItem>[]]) {
+/// [phase] is the next slot in the J,J,T,R cycle, so a tail
+/// spliced in per-source (each source repainting as it lands,
+/// never a Future.wait hostage) continues the rhythm exactly
+/// where the already-shown prefix left it.
+List<JavItem> _mixShortsPhase(List<JavItem> javtiful, List<JavItem> trailer,
+    List<JavItem> redgifs, int phase) {
   final List<JavItem> out = <JavItem>[];
   int a = 0;
   int b = 0;
   int c = 0;
+  int slot = phase % 4;
   while (a < javtiful.length || b < trailer.length || c < redgifs.length) {
-    for (int k = 0; k < 2 && a < javtiful.length; k++) {
-      out.add(javtiful[a++]);
+    if (slot < 2) {
+      if (a < javtiful.length) out.add(javtiful[a++]);
+    } else if (slot == 2) {
+      if (b < trailer.length) out.add(trailer[b++]);
+    } else {
+      if (c < redgifs.length) out.add(redgifs[c++]);
     }
-    if (b < trailer.length) out.add(trailer[b++]);
-    if (c < redgifs.length) out.add(redgifs[c++]);
+    slot = (slot + 1) % 4;
   }
   return out;
 }
+
+List<JavItem> _mixShorts(List<JavItem> javtiful, List<JavItem> trailer,
+        [List<JavItem> redgifs = const <JavItem>[]]) =>
+    _mixShortsPhase(javtiful, trailer, redgifs, 0);
+
+/// Next J,J,T,R slot after [items] (the shown prefix), so a
+/// per-source splice lands uploads in true 2:1:1 rhythm
+/// instead of the old J,J,T,J,J,R spacing.
+int _shortsPhaseAfter(List<JavItem> items) {
+  int phase = 0;
+  for (final JavItem it in items) {
+    if (it.isTrailerShort) {
+      phase = 3;
+    } else if (it.isRedgifsShort) {
+      phase = 0;
+    } else if (phase < 2) {
+      phase++;
+    }
+  }
+  return phase;
+}
+
+/// Items whose url is not in [seen] yet (marks them seen).
+List<JavItem> _freshShorts(List<JavItem> items, Set<String> seen) =>
+    <JavItem>[for (final JavItem e in items) if (seen.add(e.url)) e];
 
 /// Banner/wordmark decoded once (base64Decode ran on every hub
 /// build before, and the short header cropped the art away).
@@ -3367,6 +3408,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   // cards (SONE-620...) here were wrong; failure shows Retry.
   List<JavItem> _hubShorts = <JavItem>[];
   bool _hubShortsBusy = true;
+  int _hubShortsGen = 0;
   bool _uncOnly = false;
   // Merged-category selection: canonical names + every variant
   // alias to search (Deepthroat = Deep Throat/Deepthroat/...).
@@ -3520,58 +3562,92 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     if (mounted && !_hubShortsBusy) {
       setState(() => _hubShortsBusy = true);
     }
+    final int gen = ++_hubShortsGen;
+    // Per-source repaint, no hostage: JavTrailers (hidden JS
+    // feed, capped inside fetchTrailerShorts), RedGIFs and
+    // each Javtiful page repaint the mixed 2:1:1 row the
+    // moment THAT source lands. The old Future.wait held
+    // RedGIFs ~36s behind JavTrailers, and the Javtiful
+    // page loop overwrote an already-mixed row back to
+    // Javtiful-only. Every repaint is gen-checked, the mix
+    // always uses whatever pools have landed so far, and a
+    // total failure keeps the previous row instead of
+    // blanking it.
+    final List<JavItem> jav = <JavItem>[];
+    List<JavItem> trailer = <JavItem>[];
+    List<JavItem> redgifs = <JavItem>[];
+    int pending = 3; // Javtiful loop + two upload sources
+    void repaint() {
+      if (!mounted || gen != _hubShortsGen) return;
+      final List<JavItem> mixed =
+          _mixShorts(jav, trailer, redgifs).take(16).toList();
+      if (mixed.isEmpty) {
+        if (pending == 0) setState(() => _hubShortsBusy = false);
+        return;
+      }
+      setState(() {
+        _hubShorts = mixed;
+        _hubShortsBusy = false;
+      });
+      _prefetchRowImages(<(String, Map<String, String>)>[
+        for (final JavItem it in mixed.skip(4).take(8))
+          if (isRealPosterUrl(it.poster))
+            (
+              it.poster,
+              <String, String>{
+                ...imageHeadersFor(it.poster, siteId: it.site),
+                'Referer': it.shortReferer,
+              }
+            ),
+      ]);
+    }
+
+    final Future<void> trailerDone = () async {
+      try {
+        trailer = await fetchTrailerShorts(timeoutSec: 14);
+      } catch (_) {
+        trailer = <JavItem>[];
+      } finally {
+        pending--;
+        repaint();
+      }
+    }();
+    final Future<void> redgifsDone = () async {
+      try {
+        redgifs = await fetchRedgifsJavShorts(timeoutSec: 8);
+      } catch (_) {
+        redgifs = <JavItem>[];
+      } finally {
+        pending--;
+        repaint();
+      }
+    }();
     try {
-      // JavTrailers uploads join the row (mixed 2:1 at the end);
-      // bounded + no hidden page here so a blocked trailer site
-      // never delays the Javtiful row.
-      final Future<List<JavItem>> trailerF =
-          fetchTrailerShorts(timeoutSec: 8, hidden: false)
-              .catchError((Object _) => <JavItem>[]);
-      final Future<List<JavItem>> redgifsF =
-          fetchRedgifsJavShorts(timeoutSec: 8)
-              .catchError((Object _) => <JavItem>[]);
-      final List<JavItem> acc = <JavItem>[];
       final Set<String> seen = <String>{};
-      for (int page = 1; page <= 3 && acc.length < 16; page++) {
+      for (int page = 1; page <= 3 && jav.length < 16; page++) {
         final List<JavItem> r =
             _javtifulOnly(await fetchJavShorts(page: page));
+        if (gen != _hubShortsGen) return;
         int added = 0;
         for (final JavItem it in r) {
           if (seen.add(it.url)) {
-            acc.add(it);
+            jav.add(it);
             added++;
           }
         }
         if (added == 0) break;
-        // Show page 1 at once (Part1/96): waiting for all 16
-        // kept the whole row on the loading placeholder while
-        // later feed pages were still fetching.
-        if (mounted && acc.isNotEmpty) {
-          setState(() => _hubShorts = acc.take(16).toList());
-          _prefetchRowImages(<(String, Map<String, String>)>[
-            for (final JavItem it in acc.skip(4).take(8))
-              if (isRealPosterUrl(it.poster))
-                (
-                  it.poster,
-                  <String, String>{
-                    ...imageHeadersFor(it.poster, siteId: it.site),
-                    'Referer': it.shortReferer,
-                  }
-                ),
-          ]);
-        }
+        // Show page 1 at once (Part1/96), mixed with any
+        // upload pool that already landed.
+        repaint();
       }
-      final List<JavItem> trailer = await trailerF;
-      final List<JavItem> redgifs = await redgifsF;
-      if (!mounted) return;
-      setState(() {
-        _hubShorts = _mixShorts(acc, trailer, redgifs).take(16).toList();
-        _hubShortsBusy = false;
-      });
     } catch (e) {
       if (kDebugMode) debugPrint('hub shorts failed: $e');
-      if (mounted) setState(() => _hubShortsBusy = false);
     }
+    pending--;
+    repaint();
+    // Completion join only (VIEW ALL awaits this): painting
+    // above never waits for it.
+    await Future.wait(<Future<void>>[trailerDone, redgifsDone]);
   }
 
   /// Old VIEW ALL: reel at index 0 of the hub items themselves
@@ -9914,6 +9990,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   }
   final Set<String> _selTags = <String>{};
   bool _titleExpanded = false;
+  bool _descExpanded = false;
 
   /// '1 source', never '1 sources' (Part6/54).
   String get _sourceCountLabel {
@@ -10097,7 +10174,12 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
       // Trailer check runs beside the resolve (JAV hub only):
       // Play Now / Where never wait on the two trailer sites.
       if (_provenJav && !_western) {
-        fetchJavTrailer(_detailQuery).then((JavTrailer? t) {
+        fetchJavTrailer(_detailQuery)
+            // Checking pill must resolve even if the fetch
+            // hangs past its own 40s deadline (medium).
+            .timeout(const Duration(seconds: 45),
+                onTimeout: () => null)
+            .then((JavTrailer? t) {
           if (!mounted) return;
           setState(() {
             _trailer = t;
@@ -11034,7 +11116,13 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                           colors: <Color>[
                             Colors.black.withValues(alpha: .25),
                             Colors.transparent,
-                            Theme.of(context).scaffoldBackgroundColor,
+                            // Proven JAV hero fades into the
+                            // pink card colour, western keeps
+                            // the scaffold fade (recheck C1).
+                            _provenJav
+                                ? const Color(0xFF1D0A16)
+                                : Theme.of(context)
+                                    .scaffoldBackgroundColor,
                           ],
                           stops: const <double>[0, .55, 1],
                         ),
@@ -11053,29 +11141,99 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                       color: Colors.black.withValues(alpha: .38),
                       child: IconButton(
                         tooltip: tr('Close'),
-                        icon: const Icon(Icons.close, color: Colors.white),
+                        icon: Icon(
+                            _provenJav ? Icons.arrow_back : Icons.close,
+                            color: Colors.white),
                         onPressed: () => Navigator.of(context).maybePop(),
                       ),
                     ),
                   ),
                 ),
               ),
+              if (_provenJav)
+                Positioned(
+                  right: 14,
+                  top: MediaQuery.paddingOf(context).top + 10,
+                  child: ClipOval(
+                    child: BackdropFilter(
+                      filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                      child: Material(
+                        color: Colors.black.withValues(alpha: .38),
+                        child: PopupMenuButton<String>(
+                          tooltip: tr('More'),
+                          icon: const Icon(Icons.more_vert,
+                              color: Colors.white),
+                          onSelected: (String v) async {
+                            if (v == 'copy') {
+                              await Clipboard.setData(
+                                  ClipboardData(text: item.code));
+                            } else if (v == 'refresh' && !_busy) {
+                              _resolveAll();
+                            }
+                          },
+                          itemBuilder: (BuildContext context) =>
+                              <PopupMenuEntry<String>>[
+                            PopupMenuItem<String>(
+                                value: 'copy',
+                                child: Text(tr('Copy code'))),
+                            PopupMenuItem<String>(
+                                value: 'refresh',
+                                child: Text(tr('Refresh'))),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               if (showPortrait)
                 Positioned(
                 left: 16,
                 bottom: -44,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
-                  child: Stack(
-                    children: <Widget>[
-                      SizedBox(
-                          width: 104,
-                          height: 156,
-                          child: _itemPoster(item, cacheWidth: 342)),
-                      if (unc)
-                        const Positioned(
-                            left: 6, top: 6, child: UBadge()),
-                    ],
+                child: GestureDetector(
+                  onTap: _provenJav
+                      ? (_trailer != null ? _openTrailer : _playNow)
+                      : null,
+                  child: Container(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(16),
+                      border: _provenJav
+                          ? Border.all(
+                              color: const Color(0xFFFF2E9A), width: 1.6)
+                          : null,
+                      boxShadow: _provenJav
+                          ? const <BoxShadow>[
+                              BoxShadow(
+                                  color: Color(0x66FF2E9A),
+                                  blurRadius: 18,
+                                  spreadRadius: 1)
+                            ]
+                          : null,
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(14),
+                      child: Stack(
+                        children: <Widget>[
+                          SizedBox(
+                              width: 104,
+                              height: 156,
+                              child: _itemPoster(item, cacheWidth: 342)),
+                          if (unc)
+                            const Positioned(
+                                left: 6, top: 6, child: UBadge()),
+                          if (_provenJav)
+                            const Positioned.fill(
+                              child: Center(
+                                child: CircleAvatar(
+                                  radius: 20,
+                                  backgroundColor: Color(0x66000000),
+                                  child: Icon(Icons.play_arrow,
+                                      color: Colors.white, size: 26),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -11110,9 +11268,12 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                               overflow: _titleExpanded && !_provenJav
                                   ? TextOverflow.visible
                                   : TextOverflow.ellipsis,
-                              style: const TextStyle(
+                              style: TextStyle(
                                   fontSize: 20,
-                                  fontWeight: FontWeight.w800)),
+                                  fontWeight: FontWeight.w800,
+                                  color: _provenJav
+                                      ? const Color(0xFFFF2E9A)
+                                      : null)),
                         ),
                       ),
                       if (!_provenJav && _headline.length > 80)
@@ -11158,10 +11319,261 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 // Western headline already is that title, so it is
                 // not repeated below as a fake description.
                 // Cleaned (Part6): raw title junk never renders.
-                if (_description.isNotEmpty)
+                if (_description.isNotEmpty) ...<Widget>[
                   Text(_description,
-                      maxLines: 4, overflow: TextOverflow.ellipsis),
-                if (actress.isNotEmpty || studio.isNotEmpty) ...<Widget>[
+                      maxLines: _descExpanded ? null : 3,
+                      overflow: _descExpanded
+                          ? TextOverflow.visible
+                          : TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 15, height: 1.35)),
+                  if (_provenJav && _description.length > 90)
+                    GestureDetector(
+                      onTap: () =>
+                          setState(() => _descExpanded = !_descExpanded),
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Row(children: <Widget>[
+                          Icon(
+                              _descExpanded
+                                  ? Icons.expand_less
+                                  : Icons.expand_more,
+                              color: const Color(0xFFFF2E9A),
+                              size: 20),
+                          const SizedBox(width: 4),
+                          Text(
+                              tr(_descExpanded ? 'Read Less' : 'Read More'),
+                              style: const TextStyle(
+                                  color: Color(0xFFFF2E9A),
+                                  fontWeight: FontWeight.w700)),
+                        ]),
+                      ),
+                    ),
+                ],
+                if (_provenJav &&
+                    (actress.isNotEmpty || studio.isNotEmpty)) ...<Widget>[
+                  const SizedBox(height: 16),
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1D0A16),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                          color: const Color(0xFFFF2E9A)
+                              .withValues(alpha: .45)),
+                    ),
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Row(children: <Widget>[
+                            const Icon(Icons.people,
+                                color: Colors.white, size: 20),
+                            const SizedBox(width: 8),
+                            Expanded(
+                                child: Text(tr('Cast & Studio'),
+                                    style: const TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w800))),
+                            if (actress.isNotEmpty)
+                              GestureDetector(
+                                onTap: () => push(ActressProfileScreen(
+                                    name: actress, javTheme: true)),
+                                child: Text('${tr('View All')} >',
+                                    style: const TextStyle(
+                                        color: Color(0xFFFF2E9A),
+                                        fontWeight: FontWeight.w700)),
+                              ),
+                          ]),
+                          const SizedBox(height: 12),
+                          Row(children: <Widget>[
+                            if (actress.isNotEmpty)
+                              Expanded(
+                                child: GestureDetector(
+                                  onTap: () => push(ActressProfileScreen(
+                                      name: actress, javTheme: true)),
+                                  child: Row(children: <Widget>[
+                                    CircleAvatar(
+                                      radius: 26,
+                                      backgroundColor:
+                                          const Color(0xFF3A0E28),
+                                      child: Text(
+                                          actress.isEmpty
+                                              ? '?'
+                                              : actress[0].toUpperCase(),
+                                          style: const TextStyle(
+                                              color: Color(0xFFFF2E9A),
+                                              fontWeight: FontWeight.w800)),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: <Widget>[
+                                            Text(actress,
+                                                maxLines: 1,
+                                                overflow:
+                                                    TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                    fontWeight:
+                                                        FontWeight.w700)),
+                                            Text(tr('Actress'),
+                                                style: TextStyle(
+                                                    fontSize: 12,
+                                                    color:
+                                                        c.onSurfaceVariant)),
+                                          ]),
+                                    ),
+                                  ]),
+                                ),
+                              ),
+                            if (actress.isNotEmpty && studio.isNotEmpty)
+                              Container(
+                                  width: 1,
+                                  height: 44,
+                                  color: Colors.white24),
+                            if (studio.isNotEmpty)
+                              Expanded(
+                                child: GestureDetector(
+                                  onTap: () => push(
+                                      StudioVideosScreen(prefix: studio)),
+                                  child: Row(children: <Widget>[
+                                    const SizedBox(width: 10),
+                                    Container(
+                                      width: 52,
+                                      height: 40,
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        gradient:
+                                            const LinearGradient(
+                                                colors: <Color>[
+                                              Color(0xFF3A0E28),
+                                              Color(0xFFD6007F),
+                                            ]),
+                                        borderRadius:
+                                            BorderRadius.circular(10),
+                                      ),
+                                      child: Text(studio,
+                                          maxLines: 1,
+                                          style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w800)),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: <Widget>[
+                                            Text(studio,
+                                                maxLines: 1,
+                                                overflow:
+                                                    TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                    fontWeight:
+                                                        FontWeight.w700)),
+                                            Text(tr('Studio'),
+                                                style: TextStyle(
+                                                    fontSize: 12,
+                                                    color:
+                                                        c.onSurfaceVariant)),
+                                          ]),
+                                    ),
+                                  ]),
+                                ),
+                              ),
+                          ]),
+                        ]),
+                  ),
+                ],
+                if (_provenJav && tags.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 14),
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1D0A16),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                          color: const Color(0xFFFF2E9A)
+                              .withValues(alpha: .45)),
+                    ),
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Row(children: <Widget>[
+                            const Icon(Icons.sell,
+                                color: Colors.white, size: 19),
+                            const SizedBox(width: 8),
+                            Expanded(
+                                child: Text(tr('Tags'),
+                                    style: const TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w800))),
+                            GestureDetector(
+                              onTap: () => push(JavHubScreen(
+                                  initialQuery: (_selTags.isEmpty
+                                          ? tags
+                                          : _selTags.toList())
+                                      .join(' '))),
+                              child: Text('${tr('View All')} >',
+                                  style: const TextStyle(
+                                      color: Color(0xFFFF2E9A),
+                                      fontWeight: FontWeight.w700)),
+                            ),
+                          ]),
+                          const SizedBox(height: 10),
+                          Wrap(spacing: 8, runSpacing: 8, children: <Widget>[
+                            for (final String t in tags)
+                              GestureDetector(
+                                onTap: () => setState(() {
+                                  if (_selTags.contains(t)) {
+                                    _selTags.remove(t);
+                                  } else {
+                                    _selTags.add(t);
+                                  }
+                                }),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 16, vertical: 8),
+                                  decoration: BoxDecoration(
+                                    color: _selTags.contains(t)
+                                        ? const Color(0xFFFF2E9A)
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(999),
+                                    border: Border.all(
+                                        color: const Color(0xFFFF2E9A)),
+                                  ),
+                                  child: Text(t,
+                                      style: TextStyle(
+                                          color: _selTags.contains(t)
+                                              ? Colors.white
+                                              : const Color(0xFFFF7AC0),
+                                          fontWeight: FontWeight.w600)),
+                                ),
+                              ),
+                            if (_selTags.isNotEmpty)
+                              GestureDetector(
+                                onTap: () => push(JavHubScreen(
+                                    initialQuery: _selTags.join(' '))),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 16, vertical: 8),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFFF2E9A),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(tr('Search'),
+                                      style: const TextStyle(
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.w700)),
+                                ),
+                              ),
+                          ]),
+                        ]),
+                  ),
+                ],
+                if (!_provenJav &&
+                    (actress.isNotEmpty || studio.isNotEmpty)) ...<Widget>[
                   const SizedBox(height: 12),
                   Wrap(spacing: 8, runSpacing: 8, children: <Widget>[
                     if (actress.isNotEmpty)
@@ -11181,7 +11593,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                       ),
                   ]),
                 ],
-                if (tags.isNotEmpty) ...<Widget>[
+                if (!_provenJav && tags.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 16),
                   Text(tr('Tags'),
                       style: const TextStyle(
@@ -11218,9 +11630,16 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 const SizedBox(height: 20),
                 Row(
                   children: <Widget>[
+                    if (_provenJav) ...<Widget>[
+                      const Icon(Icons.play_arrow,
+                          color: Color(0xFFFF2E9A), size: 26),
+                      const SizedBox(width: 6),
+                    ],
                     Expanded(
                       child: Text(
-                          '${tr('Where to watch')} · ${_whereSources.length}',
+                          _provenJav
+                              ? tr('Where to watch')
+                              : '${tr('Where to watch')} · ${_whereSources.length}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -11228,7 +11647,10 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                     ),
                     IconButton(
                       tooltip: tr('Refresh'),
-                      icon: const Icon(Icons.refresh),
+                      icon: Icon(Icons.refresh,
+                          color: _provenJav
+                              ? const Color(0xFFFF2E9A)
+                              : null),
                       onPressed: _busy ? null : _resolveAll,
                     ),
                     // JAV hub: Play Now lives in the Trailer row
@@ -11295,16 +11717,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                         _fmtDuration(_durationFor(item)),
                       if (host.isNotEmpty) host,
                     ].join(' · ');
-                    return Glass(
-                    radius: 18,
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 12, vertical: 10),
-                    onTap: () {
-                      if (AdultGate.open && s.url.startsWith('http')) {
-                        browse(s.url, returnToCaller: true);
-                      }
-                    },
-                    child: Row(
+                    final Widget rowChild = Row(
                       children: <Widget>[
                         _siteIcon(s.url, s.name),
                         const SizedBox(width: 12),
@@ -11318,11 +11731,19 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                                     const UBadge(),
                                     const SizedBox(width: 6),
                                   ],
-                                  Expanded(
+                                  Flexible(
                                     child: Text(s.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(
                                             fontWeight: FontWeight.w700)),
                                   ),
+                                  if (_provenJav && status == 2) ...<Widget>[
+                                    const SizedBox(width: 5),
+                                    const Icon(Icons.verified,
+                                        color: Color(0xFF2ECC71), size: 17),
+                                  ],
+                                  const Spacer(),
                                 ],
                               ),
                               if (sub.isNotEmpty)
@@ -11353,10 +11774,45 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                                     ? const Color(0xFFE5484D)
                                     : null)),
                         const SizedBox(width: 4),
-                        const Icon(Icons.open_in_browser, size: 18),
+                        if (_provenJav)
+                          const CircleAvatar(
+                            radius: 22,
+                            backgroundColor: Color(0xFFFF2E9A),
+                            child: Icon(Icons.open_in_browser,
+                                color: Colors.white, size: 20),
+                          )
+                        else
+                          const Icon(Icons.open_in_browser, size: 18),
                       ],
-                    ),
                     );
+                    void openSite() {
+                      if (AdultGate.open && s.url.startsWith('http')) {
+                        browse(s.url, returnToCaller: true);
+                      }
+                    }
+                    if (_provenJav) {
+                      return GestureDetector(
+                        onTap: openSite,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1D0A16),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                                color: const Color(0xFFFF2E9A)
+                                    .withValues(alpha: .45)),
+                          ),
+                          child: rowChild,
+                        ),
+                      );
+                    }
+                    return Glass(
+                        radius: 18,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 10),
+                        onTap: openSite,
+                        child: rowChild);
                   }),
                   const SizedBox(height: 8),
                 ],
@@ -11374,76 +11830,163 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                 // checked-none = not-available pill above a
                 // full-width Play Now (screenshot layout).
                 if (_provenJav && !_western) ...<Widget>[
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 8),
                   if (_trailer != null || !_trailerChecked)
                     Row(children: <Widget>[
                       Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: _trailer == null ? null : _openTrailer,
-                          icon: _trailer == null
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                      strokeWidth: 2))
-                              : const Icon(Icons.play_arrow),
-                          label: Text(tr(_trailer == null
-                              ? 'Checking trailer'
-                              : 'Trailer')),
+                        child: GestureDetector(
+                          onTap: _trailer == null ? null : _openTrailer,
+                          child: Container(
+                            height: 56,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF2A0A1E),
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                  color: const Color(0xFFFF2E9A),
+                                  width: 1.4),
+                            ),
+                            child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: <Widget>[
+                                  if (_trailer == null)
+                                    const SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: Color(0xFFFF2E9A)))
+                                  else
+                                    const Icon(Icons.play_arrow,
+                                        color: Colors.white),
+                                  const SizedBox(width: 8),
+                                  Flexible(
+                                    child: Text(
+                                        tr(_trailer == null
+                                            ? 'Checking trailer'
+                                            : 'Trailer'),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w700)),
+                                  ),
+                                ]),
+                          ),
                         ),
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 12),
                       Expanded(
-                        child: FilledButton.icon(
-                          onPressed: _detailFailed
+                        child: GestureDetector(
+                          onTap: _detailFailed
                               ? () {
                                   _resolveAll();
                                   _playNow();
                                 }
                               : _playNow,
-                          icon: Icon(_detailFailed
-                              ? Icons.refresh
-                              : Icons.play_arrow),
-                          label: Text(
-                              tr(_detailFailed ? 'Retry' : 'Play Now')),
+                          child: Container(
+                            height: 56,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              gradient: const LinearGradient(colors: <Color>[
+                                Color(0xFFFF5FB8),
+                                Color(0xFFFF2E9A),
+                                Color(0xFFD6007F),
+                              ]),
+                              borderRadius: BorderRadius.circular(999),
+                              boxShadow: const <BoxShadow>[
+                                BoxShadow(
+                                    color: Color(0x88FF2E9A),
+                                    blurRadius: 20,
+                                    spreadRadius: 1)
+                              ],
+                            ),
+                            child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: <Widget>[
+                                  Icon(
+                                      _detailFailed
+                                          ? Icons.refresh
+                                          : Icons.play_arrow,
+                                      color: Colors.white),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                      tr(_detailFailed
+                                          ? 'Retry'
+                                          : 'Play Now'),
+                                      style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w800)),
+                                ]),
+                          ),
                         ),
                       ),
                     ])
                   else ...<Widget>[
                     Container(
                       width: double.infinity,
-                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      height: 44,
+                      alignment: Alignment.center,
                       decoration: BoxDecoration(
-                        color: c.surfaceContainerHighest
-                            .withValues(alpha: .55),
+                        color: const Color(0xFF241019),
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: <Widget>[
-                          const Icon(Icons.info_outline, size: 16),
+                          const Icon(Icons.info_outline,
+                              size: 17, color: Colors.white70),
                           const SizedBox(width: 6),
                           Text(tr('Trailer not available'),
                               style: const TextStyle(
+                                  color: Colors.white70,
                                   fontWeight: FontWeight.w600)),
                         ],
                       ),
                     ),
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      width: double.infinity,
-                      child: FilledButton.icon(
-                        onPressed: _detailFailed
-                            ? () {
-                                _resolveAll();
-                                _playNow();
-                              }
-                            : _playNow,
-                        icon: Icon(_detailFailed
-                            ? Icons.refresh
-                            : Icons.play_arrow),
-                        label:
-                            Text(tr(_detailFailed ? 'Retry' : 'Play Now')),
+                    const SizedBox(height: 12),
+                    GestureDetector(
+                      onTap: _detailFailed
+                          ? () {
+                              _resolveAll();
+                              _playNow();
+                            }
+                          : _playNow,
+                      child: Container(
+                        width: double.infinity,
+                        height: 58,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          gradient: const LinearGradient(colors: <Color>[
+                            Color(0xFFFF5FB8),
+                            Color(0xFFFF2E9A),
+                            Color(0xFFD6007F),
+                          ]),
+                          borderRadius: BorderRadius.circular(999),
+                          boxShadow: const <BoxShadow>[
+                            BoxShadow(
+                                color: Color(0x88FF2E9A),
+                                blurRadius: 20,
+                                spreadRadius: 1)
+                          ],
+                        ),
+                        child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: <Widget>[
+                              Icon(
+                                  _detailFailed
+                                      ? Icons.refresh
+                                      : Icons.play_arrow,
+                                  color: Colors.white),
+                              const SizedBox(width: 8),
+                              Text(tr(_detailFailed ? 'Retry' : 'Play Now'),
+                                  style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 17,
+                                      fontWeight: FontWeight.w800)),
+                            ]),
                       ),
                     ),
                   ],
@@ -14579,6 +15122,22 @@ class _PhotoViewerState extends State<_PhotoViewer>
   // bars after the double-tap window.
   Timer? _tapTimer;
   int _lastTapMs = 0;
+  // Optimistic edge target (recheck C6): _page only moves
+  // on page-settle / roll-centre crossing, so a second fast
+  // edge tap inside the 180ms animation repeated the same
+  // target and stalled. Edge taps step from the last
+  // target while it is fresh; settle/manual scroll after
+  // the window falls back to the real _page.
+  int? _edgeTarget;
+  int _edgeAtMs = 0;
+  int get _edgeBase {
+    final int? t = _edgeTarget;
+    if (t != null &&
+        DateTime.now().millisecondsSinceEpoch - _edgeAtMs < 700) {
+      return t;
+    }
+    return _page;
+  }
   Offset _lastTapPos = Offset.zero;
   int _pageDownPointer = -1;
   Offset _pageDownPos = Offset.zero;
@@ -14620,7 +15179,10 @@ class _PhotoViewerState extends State<_PhotoViewer>
   void _armBarTimer() {
     _barTimer?.cancel();
     _tapTimer?.cancel();
-    _rollAnim.dispose();
+    // NEVER dispose _rollAnim here: arming runs on open and on
+    // every tap/scroll, and a disposed controller made roll
+    // toggle, double-tap zoom and edge tap all throw/no-op.
+    // It is disposed once, in dispose() below.
     if (_barState != 0) return;
     _barTimer = Timer(const Duration(seconds: 5), () {
       if (!mounted || _barState != 0) return;
@@ -14671,6 +15233,10 @@ class _PhotoViewerState extends State<_PhotoViewer>
     _rollAnim.stop();
     _tapTimer?.cancel();
     _lastTapMs = 0;
+    if (widget.photos.isEmpty) return;
+    // Clamp the optimistic target at the ends, so next-at-
+    // last then prev still steps back one real pic.
+    _edgeTarget = target.clamp(0, widget.photos.length - 1);
     if (target < 0 || target >= widget.photos.length) return;
     _armBarTimer();
     if (_rolling) {
@@ -14690,11 +15256,15 @@ class _PhotoViewerState extends State<_PhotoViewer>
     final bool zoomedPage =
         !_rolling && _zoom.value.getMaxScaleOnAxis() > 1.05;
     if (!zoomedPage && pos.dx < w * 0.18) {
-      _goEdge(_page - 1);
+      _edgeTarget = _edgeBase - 1;
+      _edgeAtMs = DateTime.now().millisecondsSinceEpoch;
+      _goEdge(_edgeTarget!);
       return;
     }
     if (!zoomedPage && pos.dx > w * 0.82) {
-      _goEdge(_page + 1);
+      _edgeTarget = _edgeBase + 1;
+      _edgeAtMs = DateTime.now().millisecondsSinceEpoch;
+      _goEdge(_edgeTarget!);
       return;
     }
     final int now = DateTime.now().millisecondsSinceEpoch;
@@ -14892,8 +15462,10 @@ class _PhotoViewerState extends State<_PhotoViewer>
   }
 
   void _toggleRolling() {
+    _zoomAnim.stop();
     _tapTimer?.cancel();
     _lastTapMs = 0;
+    _edgeTarget = null;
     _rollAnim.stop();
     _armBarTimer();
     _zoom.value = Matrix4.identity();
@@ -15085,6 +15657,8 @@ class _PhotoViewerState extends State<_PhotoViewer>
       PaintingBinding.instance.imageCache.maximumSizeBytes =
           _prevCacheBytes;
     }
+    _tapTimer?.cancel();
+    _rollAnim.dispose();
     _zoomAnim.dispose();
     _zoom.dispose();
     _pages.dispose();
@@ -15488,6 +16062,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
               itemCount: photos.length,
               onPageChanged: (int i) {
                 _zoom.value = Matrix4.identity();
+                if (i == _edgeTarget) _edgeTarget = null;
                 setState(() {
                   _page = i;
                   _zoomed = false;
@@ -15686,7 +16261,10 @@ class _PhotoViewerState extends State<_PhotoViewer>
                         ],
                       ),
                       initialValue: _enhancer,
-                      onOpened: () => _barTimer?.cancel(),
+                      onOpened: () {
+                        _barTimer?.cancel();
+                        _tapTimer?.cancel();
+                      },
                       onCanceled: _armBarTimer,
                       onSelected: (String v) {
                         _armBarTimer();
@@ -15845,10 +16423,25 @@ class JavShortsScreen extends StatefulWidget {
 
 class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
   List<JavItem> _items = <JavItem>[];
-  final Map<int, AdultServer?> _streams = <int, AdultServer?>{};
-  final Set<int> _resolving = <int>{};
+  // Keyed by item url, NEVER by index: a per-source splice
+  // inserts uploads and shifts every later index, so an
+  // index-keyed cache played the previous short's stream on
+  // the spliced card (and an in-flight resolve cached its
+  // stream under the old index). Url keys make splices,
+  // tail re-mixes and reloads incapable of cross-wiring.
+  final Map<String, AdultServer?> _streams = <String, AdultServer?>{};
+  final Set<String> _resolving = <String>{};
+
+  String _streamKey(JavItem item) => item.url.isNotEmpty
+      ? item.url
+      : '${item.site}:${item.shortMedia}:${item.title}';
   late final PageController _pages =
-      PageController(initialPage: widget.startIndex);
+      PageController(initialPage: _initialShortsPage());
+
+  int _initialShortsPage() {
+    final int n = _shortsOnly(widget.initialItems).length;
+    return n == 0 ? 0 : widget.startIndex.clamp(0, n - 1);
+  }
   bool _busy = true;
   int _page = 0;
   bool _autoplay = true; // default ON from frame 1; pref read below only turns it OFF (was false until pref: play-icon flash, video 22:36)
@@ -15904,71 +16497,200 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     gateLoad(_loadShorts);
   }
 
+  /// Splice per-source pools into the reel tail as each
+  /// source lands: the shown prefix (up to and including the
+  /// current short) never moves, the tail re-mixes 2:1:1 in
+  /// phase after that prefix, and grown items that belong to
+  /// no pool are preserved after the tail. Streams are
+  /// url-keyed, so the index shifts cannot cross-wire video.
+  void _spliceShortPools(
+      List<JavItem> jav, List<JavItem> trailer, List<JavItem> red) {
+    if (_items.isEmpty) return;
+    final int keep = (_page + 1).clamp(0, _items.length);
+    final List<JavItem> prefix = _items.sublist(0, keep);
+    final Set<String> seen = prefix.map((JavItem e) => e.url).toSet();
+    final List<JavItem> tail = _mixShortsPhase(_freshShorts(jav, seen),
+        _freshShorts(trailer, seen), _freshShorts(red, seen),
+        _shortsPhaseAfter(prefix));
+    final Set<String> placed = <String>{
+      for (final JavItem e in prefix) e.url,
+      for (final JavItem e in tail) e.url,
+    };
+    final List<JavItem> extra = <JavItem>[
+      for (final JavItem e in _items.sublist(keep))
+        if (placed.add(e.url)) e,
+    ];
+    setState(() => _items = <JavItem>[...prefix, ...tail, ...extra]);
+    _prefetch(_page);
+  }
+
   void _loadShorts() {
-      if (widget.initialItems.isNotEmpty) {
-        // Profile-grid entry: reel on the tapped short instantly;
-        // grow continues from her last loaded page (growStartPage),
-        // or never for a finite Saved/Liked/search list.
-        _loadGen++;
-        setState(() {
-          _items = _shortsOnly(widget.initialItems);
-          _busy = false;
-          _page = widget.startIndex.clamp(0, _items.length - 1);
-          _growPage = widget.growStartPage;
-          _growEnd = widget.finite;
-          _streams.clear();
-          _resolving.clear();
-        });
-        _prefetch(_page);
-        _armAutoplay(_page);
-        return;
-      }
-      // Generation guard: a slow first load overwrote a Retry's
-      // result, and stale index-keyed streams pointed at the old
-      // list's shorts after a reload.
-      final int gen = ++_loadGen;
-      JavCatalogue.instance.load();
-      // General reel mixes JavTrailers uploads in; an actress
-      // reel stays her Javtiful shorts only.
-      Future<List<JavItem>> loadMixed() async {
-        if (widget.actress.isNotEmpty) {
-          return _javtifulOnly(
-              await fetchJavShorts(actress: widget.actress));
+    if (widget.initialItems.isNotEmpty) {
+      // Profile-grid entry: reel on the tapped short instantly;
+      // grow continues from her last loaded page (growStartPage),
+      // or never for a finite Saved/Liked/search list.
+      _loadGen++;
+      setState(() {
+        _items = _shortsOnly(widget.initialItems);
+        _busy = false;
+        // All-filtered initialItems: clamp(0,-1) threw; the
+        // honest empty state below handles length 0 (C5).
+        _page = _items.isEmpty
+            ? 0
+            : widget.startIndex.clamp(0, _items.length - 1);
+        _growPage = widget.growStartPage;
+        _growEnd = widget.finite;
+        _growingShorts = false;
+        _streams.clear();
+        _resolving.clear();
+      });
+      _prefetch(_page);
+      _armAutoplay(_page);
+      // Pre-mix entry (hub row tapped before JavTrailers /
+      // RedGIFs landed, phone 2026-12-27): fetch the two
+      // upload sources and splice EACH in as it lands (the
+      // old Future.wait held RedGIFs behind JavTrailers),
+      // never moving the short on screen. Actress/finite
+      // reels untouched.
+      if (widget.actress.isEmpty &&
+          !widget.finite &&
+          !_items.any((JavItem i) => i.isUploadShort)) {
+        final int gen = _loadGen;
+        final List<JavItem> javPool = List<JavItem>.of(_items);
+        List<JavItem> trailerPool = <JavItem>[];
+        List<JavItem> redPool = <JavItem>[];
+        void splice() {
+          if (!mounted || gen != _loadGen) return;
+          if (trailerPool.isEmpty && redPool.isEmpty) return;
+          _spliceShortPools(javPool, trailerPool, redPool);
         }
-        final List<List<JavItem>> both =
-            await Future.wait(<Future<List<JavItem>>>[
-          fetchJavShorts(),
-          fetchTrailerShorts()
-              .catchError((Object _) => <JavItem>[]),
-          fetchRedgifsJavShorts()
-              .catchError((Object _) => <JavItem>[]),
-        ]);
-        return _mixShorts(_javtifulOnly(both[0]), both[1], both[2]);
+
+        () async {
+          try {
+            trailerPool = await fetchTrailerShorts(timeoutSec: 14);
+          } catch (_) {
+            trailerPool = <JavItem>[];
+          }
+          splice();
+        }();
+        () async {
+          try {
+            redPool = await fetchRedgifsJavShorts(timeoutSec: 8);
+          } catch (_) {
+            redPool = <JavItem>[];
+          }
+          splice();
+        }();
+      }
+      return;
+    }
+    // Generation guard: a slow first load must not overwrite
+    // a Retry's result.
+    final int gen = ++_loadGen;
+    JavCatalogue.instance.load();
+    void paint(List<JavItem> items) {
+      setState(() {
+        _items = items;
+        _busy = false;
+        _page = 0;
+        _growPage = 1;
+        _growEnd = false;
+        _growingShorts = false;
+        _streams.clear();
+        _resolving.clear();
+      });
+      if (_pages.hasClients) _pages.jumpToPage(0);
+      _prefetch(0);
+      _armAutoplay(0);
+    }
+
+    if (widget.actress.isNotEmpty) {
+      // Actress reel stays her Javtiful shorts only. One
+      // retry, then the honest Retry screen — never
+      // catalogue cards in the reel.
+      () async {
+        for (int attempt = 0; attempt < 2; attempt++) {
+          List<JavItem> items = <JavItem>[];
+          try {
+            items = _javtifulOnly(
+                await fetchJavShorts(actress: widget.actress));
+          } catch (e) {
+            if (kDebugMode) debugPrint('shorts load failed: $e');
+          }
+          if (!mounted || gen != _loadGen) return;
+          if (items.isNotEmpty || attempt == 1) {
+            paint(items);
+            return;
+          }
+        }
+      }();
+      return;
+    }
+    // General reel: first source to land paints at once,
+    // later sources splice into the tail as they land. No
+    // Future.wait hostage (worst first paint was ~48s).
+    int attempt = 0;
+    void startAttempt() {
+      attempt++;
+      List<JavItem> jav = <JavItem>[];
+      List<JavItem> trailer = <JavItem>[];
+      List<JavItem> red = <JavItem>[];
+      int pending = 3;
+      bool painted = false;
+      void land() {
+        if (!mounted || gen != _loadGen) return;
+        if (!painted) {
+          final List<JavItem> mixed = _mixShorts(jav, trailer, red);
+          if (mixed.isEmpty) {
+            if (pending == 0) {
+              if (attempt < 2) {
+                startAttempt();
+              } else {
+                setState(() => _busy = false);
+              }
+            }
+            return;
+          }
+          painted = true;
+          paint(mixed);
+          return;
+        }
+        _spliceShortPools(jav, trailer, red);
       }
 
-      loadMixed().then((List<JavItem> r) async {
-        // Shorts only: the catalogue-poster fallback inside
-        // fetchJavShorts is not shorts. One retry, then the
-        // honest Retry screen — never catalogue cards in the reel.
-        List<JavItem> items = r;
-        if (items.isEmpty) items = await loadMixed();
-        if (!mounted || gen != _loadGen) return;
-        setState(() {
-          _items = items;
-          _busy = false;
-          _page = 0;
-          _growPage = 1;
-          _growEnd = false;
-          _streams.clear();
-          _resolving.clear();
-        });
-        if (_pages.hasClients) _pages.jumpToPage(0);
-        _prefetch(0);
-        _armAutoplay(0);
-      }).catchError((Object e) {
-        if (kDebugMode) debugPrint('shorts load failed: $e');
-        if (mounted && gen == _loadGen) setState(() => _busy = false);
-      });
+      () async {
+        try {
+          jav = _javtifulOnly(await fetchJavShorts());
+        } catch (e) {
+          if (kDebugMode) debugPrint('shorts load failed: $e');
+        } finally {
+          pending--;
+          land();
+        }
+      }();
+      () async {
+        try {
+          trailer = await fetchTrailerShorts(timeoutSec: 14);
+        } catch (_) {
+          trailer = <JavItem>[];
+        } finally {
+          pending--;
+          land();
+        }
+      }();
+      () async {
+        try {
+          red = await fetchRedgifsJavShorts(timeoutSec: 8);
+        } catch (_) {
+          red = <JavItem>[];
+        } finally {
+          pending--;
+          land();
+        }
+      }();
+    }
+
+    startAttempt();
   }
 
   @override
@@ -16004,75 +16726,75 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     preload.forEach((String referer, List<String> urls) {
       preloadReels(urls, referer: referer);
     });
-    // Infinite reel: resolved-stream cache must not grow forever.
-    _streams.removeWhere((int k, AdultServer? v) => k < i - 2 || k > i + 8);
+    // Infinite reel: resolved-stream cache must not grow
+    // forever. Url-keyed: keep only the window around i.
+    final Set<String> keepKeys = <String>{
+      for (int j = i - 2; j <= i + 8; j++)
+        if (j >= 0 && j < _items.length) _streamKey(_items[j]),
+    };
+    _streams.removeWhere(
+        (String k, AdultServer? v) => !keepKeys.contains(k));
     for (final int j in <int>[i - 1, i, i + 1, i + 2, i + 3]) {
       if (j < 0 || j >= _items.length) continue;
+      final JavItem item = _items[j];
+      final String key = _streamKey(item);
       // A failed resolve was cached null forever: swiping back to
       // that short never retried. Retry the settled page only, so
       // neighbours do not hammer a dead source on every swipe.
-      if (_resolving.contains(j)) continue;
-      if (_streams.containsKey(j) && (_streams[j] != null || j != i)) {
+      if (_resolving.contains(key)) continue;
+      if (_streams.containsKey(key) &&
+          (_streams[key] != null || j != i)) {
         continue;
       }
-      _resolving.add(j);
-      resolveShortStream(_items[j]).then((AdultServer? srv) {
-        // Reload replaced _items: this index now points at a
-        // different short, so the stale stream must not be cached.
-        // Removing j first also unmarked the NEW list's resolve of
-        // the same index, allowing a duplicate resolve race.
+      _resolving.add(key);
+      resolveShortStream(item).then((AdultServer? srv) {
+        // Url-keyed: even if a splice shifted this short to a
+        // new index while resolving, the stream caches under
+        // its own item and can never play on another card.
+        // Stale gen still must not unmark the new list's
+        // resolve of the same url.
         if (!mounted || gen != _loadGen) return;
-        _resolving.remove(j);
-        setState(() => _streams[j] = srv);
-        if (j == _page) _armAutoplay(j);
+        _resolving.remove(key);
+        setState(() => _streams[key] = srv);
+        if (_page < _items.length &&
+            key == _streamKey(_items[_page])) {
+          _armAutoplay(_page);
+        }
       }).catchError((Object e) {
         if (kDebugMode) debugPrint('short stream failed: $e');
-        // A throw left the index in _resolving forever: spinner
-        // stuck, that short never retried. Stale gen must not
-        // unmark the new list's resolve (see above).
+        // A throw left the url in _resolving forever: spinner
+        // stuck, that short never retried.
         if (mounted && gen == _loadGen) {
-          _resolving.remove(j);
-          setState(() => _streams[j] = null);
+          _resolving.remove(key);
+          setState(() => _streams[key] = null);
         }
       });
     }
-    // Grow the reel near the end with the next Javtiful page
-    // (infinite swipe, actress reels included) — catalogue
-    // posters never enter the reel. A page that adds zero new
-    // shorts is retried once with the following page; only then
-    // is the reel truly exhausted and growing stops.
-    if (!widget.finite &&
-        i > _items.length - 6 &&
-        !_growingShorts &&
-        !_growEnd) {
-      _growingShorts = true;
-      final int gen = _loadGen;
+    // Grow the reel near the end (infinite swipe, actress
+    // reels included) — catalogue posters never enter. A
+    // page that adds zero new shorts is retried once with
+    // the following page; only then is the reel exhausted.
+    if (widget.finite ||
+        i <= _items.length - 6 ||
+        _growingShorts ||
+        _growEnd) {
+      return;
+    }
+    _growingShorts = true;
+    if (widget.actress.isNotEmpty) {
+      // Actress grow stays her Javtiful pages only.
       () async {
         try {
           for (int attempt = 0; attempt < 2; attempt++) {
-            final List<JavItem> r;
-            if (widget.actress.isNotEmpty) {
-              r = _javtifulOnly(await fetchJavShorts(
-                  actress: widget.actress,
-                  page: _growPage + 1,
-                  sort: widget.growSort));
-            } else {
-              final List<List<JavItem>> both =
-                  await Future.wait(<Future<List<JavItem>>>[
-                fetchJavShorts(page: _growPage + 1),
-                fetchTrailerShorts(page: _growPage + 1)
-                    .catchError((Object _) => <JavItem>[]),
-                fetchRedgifsJavShorts(page: _growPage + 1)
-                    .catchError((Object _) => <JavItem>[]),
-              ]);
-              r = _mixShorts(_javtifulOnly(both[0]), both[1], both[2]);
-            }
+            final List<JavItem> r = _javtifulOnly(await fetchJavShorts(
+                actress: widget.actress,
+                page: _growPage + 1,
+                sort: widget.growSort));
             if (!mounted || gen != _loadGen) return;
             _growPage++;
             final Set<String> seen =
                 _items.map((JavItem e) => e.url).toSet();
-            final List<JavItem> more =
-                r.where((JavItem e) => seen.add(e.url)).toList();
+            final List<JavItem> more = _freshShorts(r, seen);
             if (more.isNotEmpty) {
               setState(() => _items = <JavItem>[..._items, ...more]);
               return;
@@ -16082,10 +16804,91 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
         } catch (e) {
           if (kDebugMode) debugPrint('shorts grow failed: $e');
         } finally {
-          _growingShorts = false;
+          if (gen == _loadGen) _growingShorts = false;
+        }
+      }();
+      return;
+    }
+    // General grow: each source appends/re-mixes the grown
+    // segment as it lands (no Future.wait hostage). The
+    // segment is tracked by url, so a splice landing during
+    // the grow is preserved in the base, never cut or duped.
+    int attempt = 0;
+    void startGrow() {
+      attempt++;
+      final int page = _growPage + 1;
+      List<JavItem> jav = <JavItem>[];
+      List<JavItem> trailer = <JavItem>[];
+      List<JavItem> red = <JavItem>[];
+      int pending = 3;
+      Set<String> segmentUrls = <String>{};
+      void land() {
+        if (!mounted || gen != _loadGen) return;
+        // Protect everything up to the current page: a slow
+        // source landing while the user swiped into the
+        // first-landed segment must not remove/reorder the
+        // short under _page (recheck C4). Only the tail
+        // after _page re-mixes.
+        final int keep = (_page + 1).clamp(0, _items.length);
+        final List<JavItem> base = <JavItem>[
+          ..._items.sublist(0, keep),
+          for (final JavItem e in _items.sublist(keep))
+            if (!segmentUrls.contains(e.url)) e,
+        ];
+        final Set<String> seen = base.map((JavItem e) => e.url).toSet();
+        final List<JavItem> segment = _mixShortsPhase(
+            _freshShorts(jav, seen),
+            _freshShorts(trailer, seen),
+            _freshShorts(red, seen),
+            _shortsPhaseAfter(base));
+        segmentUrls = segment.map((JavItem e) => e.url).toSet();
+        if (segment.isNotEmpty || base.length != _items.length) {
+          setState(() => _items = <JavItem>[...base, ...segment]);
+        }
+        if (pending > 0) return;
+        _growPage = page;
+        if (segment.isEmpty && attempt < 2) {
+          startGrow();
+          return;
+        }
+        if (segment.isEmpty) _growEnd = true;
+        _growingShorts = false;
+      }
+
+      () async {
+        try {
+          jav = _javtifulOnly(await fetchJavShorts(page: page));
+        } catch (e) {
+          if (kDebugMode) debugPrint('shorts grow failed: $e');
+        } finally {
+          pending--;
+          land();
+        }
+      }();
+      () async {
+        try {
+          trailer =
+              await fetchTrailerShorts(page: page, timeoutSec: 12);
+        } catch (_) {
+          trailer = <JavItem>[];
+        } finally {
+          pending--;
+          land();
+        }
+      }();
+      () async {
+        try {
+          red = await fetchRedgifsJavShorts(page: page, timeoutSec: 8);
+        } catch (_) {
+          red = <JavItem>[];
+        } finally {
+          pending--;
+          land();
         }
       }();
     }
+
+    startGrow();
   }
 
   // ---------------- old-app reel UI helpers (red Javtiful look) ----------------
@@ -16441,7 +17244,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     // range) while srv belonged to the tapped one.
     final JavItem tapped = _items[i];
     final int gen = _loadGen;
-    AdultServer? srv = _streams[i];
+    AdultServer? srv = _streams[_streamKey(tapped)];
     // Proven-dead (status 0) cached stream was played as-is forever.
     if (srv != null && srv.status == 0) srv = null;
     if (srv != null && isHardAdStreamUrl(srv.playUrl)) srv = null;
@@ -16469,7 +17272,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     ];
     final List<String> referers = <String>[srv.pageUrl];
     for (int j = i + 1; j < _items.length && urls.length < 20; j++) {
-      final AdultServer? n = _streams[j];
+      final AdultServer? n = _streams[_streamKey(_items[j])];
       if (n != null &&
           n.status != 0 &&
           n.playUrl.isNotEmpty &&
@@ -16572,8 +17375,8 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
           final bool trailer = item.isUploadShort;
           final String caption = item.shortCaption;
           final List<String> tags = item.shortTags.take(6).toList();
-          final AdultServer? srv = _streams[i];
-          final bool resolving = _resolving.contains(i);
+          final AdultServer? srv = _streams[_streamKey(item)];
+          final bool resolving = _resolving.contains(_streamKey(item));
           final String photo =
               _starPhotos[name.trim().toLowerCase()] ?? '';
           final bool expanded = _expandedTitles.contains(item.url);
@@ -16584,17 +17387,15 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
               srv != null &&
               srv.status != 0 &&
               srv.streamUrl.isNotEmpty;
-          // Instagram-reel frame: 9:16 video centred, small black
-          // bars top/bottom (or sides) only when the phone's
-          // aspect differs — never a stretched/cropped poster.
+          // Full-screen frame, video letterboxed at actual
+          // ratio inside it (Ruposh 2026-12-27). The old centred
+          // 9:16 box put the progress slider ~85dp above the
+          // screen bottom on tall phones, across the title row,
+          // so seek touches hit the title instead.
           return LayoutBuilder(
             builder: (BuildContext context, BoxConstraints cons) {
-              double vw = cons.maxWidth;
-              double vh = vw * 16 / 9;
-              if (vh > cons.maxHeight) {
-                vh = cons.maxHeight;
-                vw = vh * 9 / 16;
-              }
+              final double vw = cons.maxWidth;
+              final double vh = cons.maxHeight;
               // "more..." only when truncated/expandable (old):
               // real caption beyond the label, tags, or ellipsis.
               final bool expandable =
@@ -16611,7 +17412,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                       child: Stack(
                         fit: StackFit.expand,
                         children: <Widget>[
-                          _itemPoster(item, cacheWidth: 720),
+                          _itemPoster(item, cacheWidth: 720, fit: BoxFit.contain),
                           // Inline autoplay: settled page only,
                           // proven stream only. Gestures (bridge):
                           // tap play/pause, double-tap like-ON,
@@ -16711,7 +17512,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                   // ---- Right rail: Like(count) / Comments(count) / Save / Mute ----
                   Positioned(
                     right: 6,
-                    bottom: MediaQuery.of(context).padding.bottom + 92,
+                    bottom: MediaQuery.of(context).padding.bottom + 100,
                     child: ListenableBuilder(
                       listenable: Listenable.merge(<Listenable>[
                         shortLiked.ids,
@@ -16759,7 +17560,9 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                   Positioned(
                     left: 14,
                     right: 78,
-                    bottom: MediaQuery.of(context).padding.bottom + 46,
+                    // Above the seek row (inset+4..+40): title/
+                    // profile first, progress bar below it.
+                    bottom: MediaQuery.of(context).padding.bottom + 54,
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
@@ -17895,38 +18698,91 @@ class _JavShortsSearchState extends State<JavShortsSearchScreen>
   }
 
   /// One more feed page, deduped. Returns new items added.
+  /// Each source repaints the grid as it lands (segment
+  /// tracked by url, re-mixed 2:1:1 in phase); the returned
+  /// future completes when all sources landed, but painting
+  /// never waits for the slowest one.
   Future<int> _loadMoreFeed() async {
     if (_loading || _end) return 0;
     _loading = true;
     if (mounted) setState(() {});
+    final int page = _feedPage + 1;
+    List<JavItem> jav = <JavItem>[];
+    List<JavItem> trailer = <JavItem>[];
+    List<JavItem> red = <JavItem>[];
+    Set<String> segmentUrls = <String>{};
+    int segmentLen = 0;
+    void land() {
+      if (!mounted) return;
+      // Protect the visible grid prefix (same C4 rule): a
+      // slow source must not remove/reorder tiles the user
+      // already scrolled to; only below-fold re-mixes.
+      int keep = 0;
+      if (_scroll.hasClients) {
+        final double w = MediaQuery.sizeOf(context).width;
+        final double rowH = ((w - 16) / 3) / 0.62 + 4;
+        final double seenPx =
+            _scroll.position.pixels + _scroll.position.viewportDimension;
+        keep = rowH > 0 ? (seenPx / rowH).ceil() * 3 : 0;
+      }
+      keep = keep.clamp(0, _feed.length);
+      final List<JavItem> base = <JavItem>[
+        ..._feed.sublist(0, keep),
+        for (final JavItem e in _feed.sublist(keep))
+          if (!segmentUrls.contains(e.url)) e,
+      ];
+      final Set<String> seen = base.map((JavItem e) => e.url).toSet();
+      final List<JavItem> segment = _mixShortsPhase(
+          _freshShorts(jav, seen),
+          _freshShorts(trailer, seen),
+          _freshShorts(red, seen),
+          _shortsPhaseAfter(base));
+      segmentUrls = segment.map((JavItem e) => e.url).toSet();
+      segmentLen = segment.length;
+      if (segment.isNotEmpty || base.length != _feed.length) {
+        setState(() {
+          _feed = <JavItem>[...base, ...segment];
+          _busy = false;
+        });
+      }
+    }
+
     try {
-      final List<List<JavItem>> both =
-          await Future.wait(<Future<List<JavItem>>>[
-        fetchJavShorts(page: _feedPage + 1),
-        fetchTrailerShorts(page: _feedPage + 1)
-            .catchError((Object _) => <JavItem>[]),
-        fetchRedgifsJavShorts(page: _feedPage + 1)
-            .catchError((Object _) => <JavItem>[]),
+      await Future.wait(<Future<void>>[
+        () async {
+          try {
+            jav = _javtifulOnly(await fetchJavShorts(page: page));
+          } catch (e) {
+            if (kDebugMode) debugPrint('shorts search feed failed: $e');
+          }
+          land();
+        }(),
+        () async {
+          try {
+            trailer =
+                await fetchTrailerShorts(page: page, timeoutSec: 12);
+          } catch (_) {
+            trailer = <JavItem>[];
+          }
+          land();
+        }(),
+        () async {
+          try {
+            red = await fetchRedgifsJavShorts(page: page, timeoutSec: 8);
+          } catch (_) {
+            red = <JavItem>[];
+          }
+          land();
+        }(),
       ]);
-      final List<JavItem> r =
-          _mixShorts(_javtifulOnly(both[0]), both[1], both[2]);
-      // Feed pages are query-independent: a query typed mid-fetch
-      // must not discard the page or stall _ensureMatches.
       if (!mounted) return 0;
-      _feedPage++;
-      final Set<String> seen = _feed.map((JavItem e) => e.url).toSet();
-      final List<JavItem> more =
-          r.where((JavItem e) => seen.add(e.url)).toList();
-      if (more.isEmpty) {
+      _feedPage = page;
+      if (segmentLen == 0) {
         if (++_stale >= 2) _end = true;
       } else {
         _stale = 0;
-        setState(() => _feed = <JavItem>[..._feed, ...more]);
       }
-      return more.length;
-    } catch (e) {
-      if (kDebugMode) debugPrint('shorts search feed failed: $e');
-      return 0;
+      return segmentLen;
     } finally {
       _loading = false;
       if (mounted) setState(() {});
@@ -22365,6 +23221,152 @@ class _JavAirState extends State<JavAirScreen> with _GateLoad {
 final LocalMarks exclusiveFollowed = LocalMarks('exclusiveFollowed');
 final LocalMarks exclusiveSeenStories = LocalMarks('exclusiveSeenStories');
 
+// ---- Exclusive own user profile + activity (Ruposh 2026-12-27) ----
+// Profile tab in the glass nav. First tap asks username / name /
+// bio + DP; everything persists phone-local in bridge prefs
+// (exclusiveUserProfile / exclusiveUserActivity). Followers are
+// fake but activity-driven: comments, likes, saves, follows,
+// shares and comment-likes all grow them fast, plus a slow
+// hourly drip after the profile is created. Following is REAL:
+// exactly the catalogue models in exclusiveFollowed.
+class _ExUserProfile {
+  const _ExUserProfile(
+      this.username, this.name, this.bio, this.avatar, this.created);
+  final String username;
+  final String name;
+  final String bio;
+  final String avatar; // image URL, '' = initial letter
+  final int created; // epoch ms
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'u': username,
+        'n': name,
+        'b': bio,
+        'a': avatar,
+        'c': created,
+      };
+  static _ExUserProfile? fromJson(Object? raw) {
+    try {
+      final Object? v = raw is String ? jsonDecode(raw) : raw;
+      if (v is Map && '${v['u'] ?? ''}'.isNotEmpty) {
+        return _ExUserProfile('${v['u']}', '${v['n'] ?? ''}',
+            '${v['b'] ?? ''}', '${v['a'] ?? ''}',
+            (v['c'] as num?)?.toInt() ?? 0);
+      }
+    } catch (_) {}
+    return null;
+  }
+}
+
+final ValueNotifier<_ExUserProfile?> _exUser =
+    ValueNotifier<_ExUserProfile?>(null);
+final ValueNotifier<Map<String, int>> _exActivity =
+    ValueNotifier<Map<String, int>>(<String, int>{});
+bool _exUserLoaded = false;
+Future<void>? _exUserFuture;
+
+Future<void> _exLoadUser() => _exUserFuture ??= _exLoadUserNow();
+
+Future<void> _exLoadUserNow() async {
+  try {
+    _exUser.value =
+        _ExUserProfile.fromJson(await getPref('exclusiveUserProfile'));
+    final String? raw = await getPref('exclusiveUserActivity');
+    if (raw != null && raw.isNotEmpty) {
+      final Object? v = jsonDecode(raw);
+      if (v is Map) {
+        _exActivity.value = <String, int>{
+          for (final MapEntry<dynamic, dynamic> e in v.entries)
+            '${e.key}': (e.value as num?)?.toInt() ?? 0,
+        };
+      }
+    }
+  } catch (_) {}
+  _exUserLoaded = true;
+}
+
+Future<void> _exSaveUser(_ExUserProfile profile) async {
+  _exUser.value = profile;
+  await setPref('exclusiveUserProfile', jsonEncode(profile.toJson()));
+}
+
+/// One real user action. Every kind feeds the follower formula,
+/// so commenting/liking/following visibly grows the profile.
+void _exBump(String kind) {
+  if (!_exUserLoaded) {
+    // Never clobber stored activity with a pre-load bump.
+    _exLoadUser().then((_) => _exBump(kind));
+    return;
+  }
+  final Map<String, int> next =
+      Map<String, int>.from(_exActivity.value);
+  next[kind] = (next[kind] ?? 0) + 1;
+  _exActivity.value = next;
+  setPref('exclusiveUserActivity', jsonEncode(next));
+}
+
+int _exAct(String kind) => _exActivity.value[kind] ?? 0;
+
+/// Fake-but-earned followers: seeded base + heavy activity
+/// weights (a comment is worth far more than a like) + an
+/// hourly drip since creation, so the number keeps climbing.
+int _exUserFollowers() {
+  final _ExUserProfile? u = _exUser.value;
+  if (u == null) return 0;
+  final int hours = u.created <= 0
+      ? 0
+      : (DateTime.now().millisecondsSinceEpoch - u.created) ~/
+          3600000;
+  final int drip = hours * 4 > 6000 ? 6000 : hours * 4;
+  return 128 +
+      _exHash('${u.username}|followers') % 240 +
+      _exAct('comments') * 47 +
+      _exAct('commentLikes') * 9 +
+      _exAct('likes') * 13 +
+      _exAct('saves') * 23 +
+      _exAct('follows') * 31 +
+      _exAct('shares') * 19 +
+      _exAct('reposts') * 27 +
+      drip;
+}
+
+/// Exclusive DP (recheck C7): chain image (direct+Referer
+/// -> proxy) over an initial-letter disc, so a dead /
+/// hotlink-403 avatar URL shows the initial, never a blank
+/// coloured disc. Same pattern as _shortAvatar.
+Widget _exAvatar(String url, String name, double radius,
+        {Color? bg}) =>
+    Stack(alignment: Alignment.center, children: <Widget>[
+      CircleAvatar(
+        radius: radius,
+        backgroundColor: bg,
+        child: Text(
+            name.trim().isEmpty ? '?' : name.trim()[0].toUpperCase(),
+            style: TextStyle(
+                color: bg == null ? null : Colors.white,
+                fontSize: radius * 0.8,
+                fontWeight: FontWeight.w800)),
+      ),
+      if (url.startsWith('http') && !url.startsWith('data:'))
+        ClipOval(
+          child: SizedBox(
+            width: radius * 2,
+            height: radius * 2,
+            child: _ChainImage(
+              candidates: _photoCandidates(url),
+              cacheWidth: (radius * 4).round().clamp(48, 384),
+              placeholder: (BuildContext c, bool loading) =>
+                  const SizedBox.shrink(),
+            ),
+          ),
+        ),
+    ]);
+
+Widget _exUserAvatar(double radius) {
+  final _ExUserProfile? u = _exUser.value;
+  return _exAvatar(u?.avatar ?? '', u?.username ?? '', radius);
+}
+
+
 // ---- part 3: follow/like/save by email + guest gate ----
 // Signed-in (google) marks sync to Firestore exclusiveMarks/{uid}
 // (bridge exclusiveMarksLoad/Save); app-data clear + same-email
@@ -22401,6 +23403,7 @@ void _exQueueSync() {
       exclusiveFollowed.ids.value.toList(),
       exclusiveLiked.ids.value.toList(),
       exclusiveSaved.ids.value.toList(),
+      exclusiveReposted.ids.value.toList(),
     );
   });
 }
@@ -22416,6 +23419,7 @@ Future<void> _exSyncMarks() async {
     exclusiveFollowed.ids.addListener(_exQueueSync);
     exclusiveLiked.ids.addListener(_exQueueSync);
     exclusiveSaved.ids.addListener(_exQueueSync);
+    exclusiveReposted.ids.addListener(_exQueueSync);
   }
   if (!_exSignedIn || _exSyncBusy) return;
   _exSyncBusy = true;
@@ -22424,6 +23428,7 @@ Future<void> _exSyncMarks() async {
       exclusiveFollowed.load(),
       exclusiveLiked.load(),
       exclusiveSaved.load(),
+      exclusiveReposted.load(),
     ]);
     final Map r = await exclusiveMarksLoad();
     final String state = '${r['state'] ?? 'error'}';
@@ -22439,6 +23444,8 @@ Future<void> _exSyncMarks() async {
     await _exApplyMarks(exclusiveFollowed, pick('followed', exclusiveFollowed));
     await _exApplyMarks(exclusiveLiked, pick('liked', exclusiveLiked));
     await _exApplyMarks(exclusiveSaved, pick('saved', exclusiveSaved));
+    await _exApplyMarks(
+        exclusiveReposted, pick('reposted', exclusiveReposted));
     await setPref(flagKey, '1');
     _exSyncBusy = false;
     _exQueueSync();
@@ -22454,6 +23461,7 @@ Future<void> _exSyncMarks() async {
 Future<void> _exFollowTap(BuildContext context, String handle) async {
   if (_exSignedIn) {
     await exclusiveFollowed.toggle(handle);
+    if (exclusiveFollowed.has(handle)) _exBump('follows');
     return;
   }
   if (!context.mounted) return;
@@ -22466,6 +23474,7 @@ Future<void> _exFollowTap(BuildContext context, String handle) async {
         if (code == 'ok') {
           await _exSyncMarks();
           await exclusiveFollowed.toggle(handle);
+          if (exclusiveFollowed.has(handle)) _exBump('follows');
         }
       },
     ),
@@ -22502,12 +23511,393 @@ Future<void> _exAutoUpdate(List<_ExProfile> all) async {
           .take(12)
           .toList();
       if (fresh.isNotEmpty) {
-        p.media.insertAll(0, fresh);
+        // Interleaved photo/video, and a fresh video must never
+        // overwrite a photo-first profile (feed pic+video rule):
+        // keep the seated photo at the front, fresh goes after it.
+        final List<_ExMedia> mixed = _exInterleave(fresh);
+        final bool keepPhotoFirst = p.media.isNotEmpty &&
+            !p.media.first.isVideo &&
+            mixed.first.isVideo;
+        p.media.insertAll(keepPhotoFirst ? 1 : 0, mixed);
         _exNewHandles.add(p.handle);
       }
     } catch (_) {}
   }
 }
+
+/// Photo/video interleave (Ruposh 2026-12-27 feed pic+video):
+/// p,v,p,v... then the remainder of whichever type is left, so
+/// no list is ever a long run of one type while the other waits
+/// at the end (enrichment used to fill 60 videos before photos).
+List<_ExMedia> _exInterleave(List<_ExMedia> media) {
+  final List<_ExMedia> photos = <_ExMedia>[
+    for (final _ExMedia m in media)
+      if (!m.isVideo) m,
+  ];
+  final List<_ExMedia> videos = <_ExMedia>[
+    for (final _ExMedia m in media)
+      if (m.isVideo) m,
+  ];
+  final List<_ExMedia> out = <_ExMedia>[];
+  int i = 0, j = 0;
+  while (i < photos.length || j < videos.length) {
+    if (i < photos.length) out.add(photos[i++]);
+    if (j < videos.length) out.add(videos[j++]);
+  }
+  return out;
+}
+
+int _exDaySeed() {
+  final DateTime now = DateTime.now();
+  return now.year * 372 + now.month * 31 + now.day;
+}
+
+/// The one media a profile shows in the Home feed today. Type is
+/// a daily coin per profile (photo ~half the mixed profiles,
+/// video the other half) instead of media.first (87% video in
+/// the seated data), and the item inside the type rotates daily
+/// too. Stable within the day, and auto-update prepending fresh
+/// media can never flip a photo day into a video day.
+_ExMedia _exFeedMedia(_ExProfile p) {
+  final List<_ExMedia> photos = <_ExMedia>[
+    for (final _ExMedia m in p.media)
+      if (!m.isVideo) m,
+  ];
+  final List<_ExMedia> videos = <_ExMedia>[
+    for (final _ExMedia m in p.media)
+      if (m.isVideo) m,
+  ];
+  if (photos.isEmpty) return videos.first;
+  if (videos.isEmpty) return photos.first;
+  final int day = _exDaySeed();
+  // Photo-bearing profiles are the scarce feed photo supply:
+  // they show a photo in feed (their videos live in Reels /
+  // profile), so the 1:1 interleave really reads pic,video.
+  final List<_ExMedia> pool = photos;
+  return pool[_exHash('${p.handle}|item|$day') % pool.length];
+}
+
+/// Identity of one post/reel for seeds + user comments: handle +
+/// media url + post page + thumb, so two posts of one profile
+/// (or two profiles sharing a post page) never share a comment
+/// set, while the same post is stable on reopen.
+String _exPostIdentity(_ExProfile p, _ExMedia m) =>
+    '${p.handle}|${m.url}|${m.post}|${m.thumb}';
+
+/// Random reels (Ruposh 2026-12-27): the Reels grid used to
+/// walk profile by profile, so one model's videos sat in a
+/// row (@thatyoungblonde x8 in his screenshot). Now profiles
+/// are hash-shuffled by a per-open seed and each round takes
+/// ONE random video per profile, so the 240 grid/player reels
+/// are 240 different users (2,421 seated video profiles) in
+/// random order; a second round only happens if the limit
+/// ever exceeds the user count. Hash order (not feed order)
+/// keeps the same seed stable across follow toggles/rebuilds.
+List<(_ExProfile, _ExMedia)> _exRandomReels(
+    List<_ExProfile> profiles, int seed,
+    {int limit = 240}) {
+  final List<_ExProfile> withVideo = <_ExProfile>[
+    for (final _ExProfile p in profiles)
+      if (p.media.any((_ExMedia m) => m.isVideo)) p,
+  ];
+  final List<(_ExProfile, _ExMedia)> out =
+      <(_ExProfile, _ExMedia)>[];
+  final Set<String> seen = <String>{};
+  for (int round = 0; out.length < limit; round++) {
+    final List<_ExProfile> order = List<_ExProfile>.of(withVideo)
+      ..sort((_ExProfile a, _ExProfile b) {
+        final int c = _exHash('${a.handle}|reels|$seed|$round')
+            .compareTo(_exHash('${b.handle}|reels|$seed|$round'));
+        return c != 0 ? c : a.handle.compareTo(b.handle);
+      });
+    final List<(_ExProfile, _ExMedia)> picks =
+        <(_ExProfile, _ExMedia)>[];
+    for (final _ExProfile p in order) {
+      final List<_ExMedia> vids = <_ExMedia>[
+        for (final _ExMedia m in p.media)
+          if (m.isVideo) m,
+      ]..sort((_ExMedia a, _ExMedia b) =>
+            _exHash('${_exPostIdentity(p, a)}|reels|$seed').compareTo(
+                _exHash('${_exPostIdentity(p, b)}|reels|$seed')));
+      if (round >= vids.length) continue;
+      final _ExMedia m = vids[round];
+      if (seen.add(_exPostIdentity(p, m))) picks.add((p, m));
+      if (out.length + picks.length >= limit) break;
+    }
+    if (picks.isEmpty) break;
+    // Round boundary: rotate so the boundary user does not
+    // repeat while another user remains in the round.
+    if (out.isNotEmpty &&
+        picks.length > 1 &&
+        picks.first.$1.handle == out.last.$1.handle) {
+      picks.add(picks.removeAt(0));
+    }
+    out.addAll(picks);
+  }
+  return out;
+}
+
+/// Explore tap queue: tapped reel first, the rest hash-shuffled
+/// with no same user twice in a row (explore sampling can pick
+/// one profile several times). Profile/Reposts queues are NOT
+/// passed through here — same-user there is the point.
+List<(_ExProfile, _ExMedia)> _exReelQueue(
+    List<(_ExProfile, _ExMedia)> vids, int start, int seed) {
+  if (vids.length < 2) return vids;
+  final List<(_ExProfile, _ExMedia)> rest =
+      List<(_ExProfile, _ExMedia)>.of(vids)..removeAt(start);
+  rest.sort(((_ExProfile, _ExMedia) a, (_ExProfile, _ExMedia) b) {
+    final int c =
+        _exHash('${_exPostIdentity(a.$1, a.$2)}|queue|$seed').compareTo(
+            _exHash('${_exPostIdentity(b.$1, b.$2)}|queue|$seed'));
+    return c != 0 ? c : a.$1.handle.compareTo(b.$1.handle);
+  });
+  final List<(_ExProfile, _ExMedia)> out =
+      <(_ExProfile, _ExMedia)>[vids[start]];
+  while (rest.isNotEmpty) {
+    int at = rest.indexWhere(
+        ((_ExProfile, _ExMedia) e) => e.$1.handle != out.last.$1.handle);
+    if (at < 0) at = 0; // only same-user reels left
+    out.add(rest.removeAt(at));
+  }
+  return out;
+}
+
+String _exRepostId(_ExProfile p, _ExMedia m) =>
+    'r${_exHash(_exPostIdentity(p, m))}';
+
+/// Save/repost counts (Ruposh 2026-12-27: count under the
+/// Save icon, repost button with its count, like Instagram).
+/// Seeded by the post identity, so the same post shows the
+/// same count in the feed, the reel rail and every reel
+/// entry point, stable on reopen; different posts differ.
+/// Scale is a seeded fraction of that post's like count
+/// (saves 4.0-18.0% of likes, reposts 0.8-6.0%), so a
+/// popular reel never shows fewer saves than a tiny one
+/// just by seed luck. The user's own save/repost is +1
+/// while the mark is on, -1 when toggled off — the marks
+/// themselves are the persisted/email-synced exclusiveSaved
+/// and exclusiveReposted, both per post, so count, icon
+/// state, Saved grid and Reposts grid can never disagree.
+int _exSaveCount(String identity, bool saved) {
+  final int likes = 120 + _exHash(identity) % 48000;
+  final int permille = 40 + _exHash('$identity|save-count') % 141;
+  final int base = likes * permille ~/ 1000;
+  return (base < 1 ? 1 : base) + (saved ? 1 : 0);
+}
+
+int _exRepostCount(String identity, bool reposted) {
+  final int likes = 120 + _exHash(identity) % 48000;
+  final int permille = 8 + _exHash('$identity|repost-count') % 53;
+  final int base = likes * permille ~/ 1000;
+  return (base < 1 ? 1 : base) + (reposted ? 1 : 0);
+}
+
+Map<String, dynamic> _exRepostMeta = <String, dynamic>{};
+bool _exRepostMetaLoaded = false;
+
+Future<void> _exLoadRepostMeta() async {
+  if (_exRepostMetaLoaded) return;
+  _exRepostMetaLoaded = true;
+  try {
+    final String? raw = await getPref('exclusiveRepostMeta');
+    if (raw != null && raw.isNotEmpty) {
+      final Object? v = jsonDecode(raw);
+      if (v is Map) _exRepostMeta = Map<String, dynamic>.from(v);
+    }
+  } catch (_) {}
+}
+
+/// Toggle repost on one post/reel. Returns true when it turned
+/// ON (caller bumps activity + shows the toast).
+Future<bool> _exToggleRepost(_ExProfile p, _ExMedia m) async {
+  await _exLoadRepostMeta();
+  final String id = _exRepostId(p, m);
+  final bool was = exclusiveReposted.has(id);
+  await exclusiveReposted.toggle(id);
+  if (was) {
+    _exRepostMeta.remove(id);
+  } else {
+    _exRepostMeta[id] = <String, dynamic>{
+      'handle': p.handle,
+      'name': p.name,
+      'avatar': p.avatar,
+      'followers': p.followers,
+      'sources': p.sources,
+      'type': m.type,
+      'thumb': m.thumb,
+      'url': m.url,
+      'post': m.post,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    _exBump('reposts');
+  }
+  await setPref('exclusiveRepostMeta', jsonEncode(_exRepostMeta));
+  return !was;
+}
+
+
+/// Like/save per POST (recheck C2): marks keyed by post
+/// identity hash ('post:<hash>'), never the profile handle,
+/// so liking/saving one post marks only that post and its
+/// count is exactly +1. Legacy handle marks (persisted /
+/// email-synced by older builds, where one like marked
+/// every post of the model) still read as ON for her posts
+/// and migrate to per-post ids for all her seated media —
+/// the visible state is preserved, then each post toggles
+/// alone. Meta (handle/thumb/url/...) persists beside the
+/// ids like reposts, so Liked/Saved grids render after
+/// restart; ids ride the same email sync as before.
+String _exPostMarkId(_ExProfile p, _ExMedia m) =>
+    'post:${_exHash(_exPostIdentity(p, m))}';
+
+bool _exIdsMarked(Set<String> ids, _ExProfile p, _ExMedia m) =>
+    ids.contains(_exPostMarkId(p, m)) || ids.contains(p.handle);
+
+bool _exPostMarked(LocalMarks marks, _ExProfile p, _ExMedia m) =>
+    _exIdsMarked(marks.ids.value, p, m);
+
+Map<String, dynamic> _exMarkMeta = <String, dynamic>{};
+bool _exMarkMetaLoaded = false;
+
+Future<void> _exLoadMarkMeta() async {
+  if (_exMarkMetaLoaded) return;
+  _exMarkMetaLoaded = true;
+  try {
+    final String? raw = await getPref('exclusiveMarkMeta');
+    if (raw != null && raw.isNotEmpty) {
+      final Object? v = jsonDecode(raw);
+      if (v is Map) _exMarkMeta = Map<String, dynamic>.from(v);
+    }
+  } catch (_) {}
+}
+
+Map<String, dynamic> _exMarkMetaEntry(_ExProfile p, _ExMedia m,
+        {int ts = -1}) =>
+    <String, dynamic>{
+      'handle': p.handle,
+      'name': p.name,
+      'avatar': p.avatar,
+      'followers': p.followers,
+      'sources': p.sources,
+      'type': m.type,
+      'thumb': m.thumb,
+      'url': m.url,
+      'post': m.post,
+      'ts': ts < 0 ? DateTime.now().millisecondsSinceEpoch : ts,
+    };
+
+Future<void> _exPersistMarkMeta() =>
+    setPref('exclusiveMarkMeta', jsonEncode(_exMarkMeta));
+
+/// Toggle like/save on ONE post. Returns true when it
+/// turned ON (caller bumps activity). Turning off a post
+/// covered only by a legacy handle mark materialises the
+/// legacy mark into per-post ids for her other seated
+/// posts first, so they stay on and only this one goes off.
+Future<bool> _exTogglePostMark(
+    LocalMarks marks, _ExProfile p, _ExMedia m) async {
+  await marks.load();
+  await _exLoadMarkMeta();
+  final String id = _exPostMarkId(p, m);
+  final bool was = _exPostMarked(marks, p, m);
+  final Set<String> next = Set<String>.from(marks.ids.value);
+  if (was) {
+    next.remove(id);
+    if (next.remove(p.handle)) {
+      for (final _ExMedia other in p.media) {
+        final String oid = _exPostMarkId(p, other);
+        if (oid == id) continue;
+        next.add(oid);
+        _exMarkMeta[oid] ??= _exMarkMetaEntry(p, other, ts: 0);
+      }
+    }
+    // Meta survives while the OTHER mark still holds it.
+    final LocalMarks other =
+        identical(marks, exclusiveLiked) ? exclusiveSaved : exclusiveLiked;
+    if (!other.has(id)) _exMarkMeta.remove(id);
+  } else {
+    next.add(id);
+    _exMarkMeta[id] = _exMarkMetaEntry(p, m);
+  }
+  await _exApplyMarks(marks, next);
+  await _exPersistMarkMeta();
+  return !was;
+}
+
+/// Double-tap like: ON only, never un-like, per post.
+Future<void> _exLikePostOn(_ExProfile p, _ExMedia m) async {
+  await exclusiveLiked.load();
+  if (_exPostMarked(exclusiveLiked, p, m)) return;
+  await _exTogglePostMark(exclusiveLiked, p, m);
+}
+
+/// Expand legacy handle marks to per-post ids (see above).
+/// Idempotent; handles with no seated media stay legacy so
+/// nothing is lost, and the grids still show them.
+Future<void> _exMigrateLegacyMarks(List<_ExProfile> all) async {
+  if (all.isEmpty) return;
+  await Future.wait(<Future<void>>[
+    exclusiveLiked.load(),
+    exclusiveSaved.load(),
+    _exLoadMarkMeta(),
+  ]);
+  final Map<String, _ExProfile> byHandle = <String, _ExProfile>{
+    for (final _ExProfile p in all) p.handle: p,
+  };
+  bool metaChanged = false;
+  for (final LocalMarks marks in <LocalMarks>[
+    exclusiveLiked,
+    exclusiveSaved,
+  ]) {
+    final Set<String> next = Set<String>.from(marks.ids.value);
+    bool changed = false;
+    for (final String id in marks.ids.value) {
+      if (id.startsWith('post:')) continue;
+      final _ExProfile? p = byHandle[id];
+      if (p == null || p.media.isEmpty) continue;
+      next.remove(id);
+      changed = true;
+      for (final _ExMedia m in p.media) {
+        final String pid = _exPostMarkId(p, m);
+        next.add(pid);
+        if (!_exMarkMeta.containsKey(pid)) {
+          _exMarkMeta[pid] = _exMarkMetaEntry(p, m, ts: 0);
+          metaChanged = true;
+        }
+      }
+    }
+    if (changed) await _exApplyMarks(marks, next);
+  }
+  if (metaChanged) await _exPersistMarkMeta();
+}
+
+/// Fake following count, small enough that the Following list
+/// can show exactly that many catalogue models (count matches
+/// list length, Ruposh 2026-12-27).
+int _exFollowingCount(_ExProfile p) =>
+    36 + _exHash('${p.handle}|following-count') % 84;
+
+/// Seeded catalogue models a profile "follows" / is followed
+/// by: stable per profile+kind, unique, never itself, avatar
+/// profiles preferred. Tap opens the real profile page.
+List<_ExProfile> _exSeededModels(_ExProfile self, String kind, int count) {
+  if (_exCatalogue.isEmpty || count <= 0) return <_ExProfile>[];
+  final Random rnd = Random(_exHash('${self.handle}|$kind'));
+  final List<_ExProfile> out = <_ExProfile>[];
+  final Set<String> seen = <String>{self.handle};
+  int attempts = 0;
+  while (out.length < count && attempts < count * 40 + 200) {
+    attempts++;
+    final _ExProfile p = _exCatalogue[rnd.nextInt(_exCatalogue.length)];
+    if (p.avatar.isEmpty && attempts < count * 12) continue;
+    if (seen.add(p.handle)) out.add(p);
+  }
+  return out;
+}
+
+bool _exThumbUsable(String thumb) =>
+    thumb.startsWith('http') && !thumb.startsWith('data:');
 
 class _ExMedia {
   const _ExMedia(this.type, this.thumb, this.url, this.post);
@@ -22549,11 +23939,23 @@ List<_ExProfile> _parseExcat(String js) {
           <_ExMedia>[
             for (final dynamic m in (r[7] as List<dynamic>? ?? <dynamic>[]))
               if (m is List && m.length >= 4)
-                _ExMedia('${m[0]}', '${m[1]}', '${m[2]}', '${m[3]}'),
+                // 1,391 seated thumbs are 1x1 data: placeholder
+                // GIFs (blank posters): avatar stands in instead.
+                _ExMedia(
+                    '${m[0]}',
+                    _exThumbUsable('${m[1]}')
+                        ? '${m[1]}'
+                        : (_exThumbUsable('${r[2]}') ? '${r[2]}' : ''),
+                    '${m[2]}',
+                    '${m[3]}'),
           ],
         ),
   ];
 }
+
+/// Loaded catalogue, shared so a profile page can build its
+/// seeded Following/Followers lists of real catalogue models.
+List<_ExProfile> _exCatalogue = <_ExProfile>[];
 
 Future<List<_ExProfile>>? _excatFuture;
 Future<List<_ExProfile>> _loadExcat() => _excatFuture ??= () async {
@@ -22565,7 +23967,10 @@ Future<List<_ExProfile>> _loadExcat() => _excatFuture ??= () async {
         bb.add(part.buffer
             .asUint8List(part.offsetInBytes, part.lengthInBytes));
       }
-      return compute(_parseExcat, utf8.decode(bb.takeBytes()));
+      final List<_ExProfile> rows =
+          await compute(_parseExcat, utf8.decode(bb.takeBytes()));
+      _exCatalogue = rows;
+      return rows;
     }();
 
 int _exHash(String s) {
@@ -22582,6 +23987,33 @@ String _exCount(int n) {
   return '$n';
 }
 
+/// Blue tick (Ruposh 2026-12-27): verified at 10K+ followers —
+/// catalogue models (real summed followers), the user's own
+/// profile (activity followers) and comment bots (seeded
+/// followers) all use the same rule, Instagram-style.
+const int _exTickAt = 10000;
+bool _exVerified(int followers) => followers >= _exTickAt;
+
+Widget _exNameTick(String text, int followers,
+        {TextStyle? style, double tick = 15}) =>
+    Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Flexible(
+          child: Text(text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: style),
+        ),
+        if (_exVerified(followers))
+          Padding(
+            padding: const EdgeInsets.only(left: 4),
+            child: Icon(Icons.verified,
+                size: tick, color: const Color(0xFF0095F6)),
+          ),
+      ],
+    );
+
 class ExclusiveScreen extends StatefulWidget {
   const ExclusiveScreen({super.key});
   @override
@@ -22591,17 +24023,53 @@ class ExclusiveScreen extends StatefulWidget {
 class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
   List<_ExProfile> _all = <_ExProfile>[];
   bool _busy = true;
-  int _tab = 0; // 0 Home | 1 Search | 2 Reels
+  int _tab = 0; // 0 Home | 1 Search | 2 Reels | 3 Profile
   String _q = '';
+  // Feed inline autoplay: exactly one active (most-visible) card
+  // index, -1 while another tab is showing. Cards listen to this
+  // notifier only, so scrolling never rebuilds the whole feed.
+  final ScrollController _feedScroll = ScrollController();
+  final ValueNotifier<int> _activeFeed = ValueNotifier<int>(0);
+  final TextEditingController _searchCtl = TextEditingController();
+  // Explore shuffle is per-open (new seed each Exclusive entry),
+  // cached so rebuilds/typing never reshuffle under the user.
+  final int _exploreSeed = Random().nextInt(1 << 30);
+  // Reels shuffle is per-open too (new seed each Exclusive
+  // entry), cached so tab switches/rebuilds never reshuffle
+  // under the user; re-entering Exclusive re-randomizes.
+  final int _reelsSeed = Random().nextInt(1 << 30);
+  List<_ExProfile>? _feedCache;
+  String _feedCacheKey = '';
+  bool _exUserWaitWired = false;
+  List<(_ExProfile, _ExMedia)>? _exploreCache;
+  int _exploreCacheFor = -1;
+  List<(_ExProfile, _ExMedia)>? _reelsCache;
+  List<_ExProfile>? _reelsCacheFeed;
+  int _feedLen = 0;
+  double _cardExtent = 600;
+  double _mediaH = 450;
+  static const double _storiesH = 112;
+  static const double _headerH = 52;
 
   @override
   void initState() {
     super.initState();
+    _feedScroll.addListener(_onFeedScroll);
     exclusiveLiked.load();
     exclusiveSaved.load();
+    exclusiveReposted.load();
+    _exLoadRepostMeta();
+    _exLoadMarkMeta();
     exclusiveFollowed.load();
+    _exLoadBotFollows();
     exclusiveSeenStories.load();
-    _exSyncMarks();
+    _exLoadUser().then((_) => _exLoadNotifSeen());
+    // Legacy handle like/save -> per-post ids once both the
+    // email sync and the catalogue have landed (either
+    // order; migration is idempotent).
+    _exSyncMarks().then((_) {
+      if (_all.isNotEmpty) _exMigrateLegacyMarks(_all);
+    });
     gateLoad(() {
       _loadExcat().then((List<_ExProfile> r) {
         if (mounted) {
@@ -22609,6 +24077,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
             _all = r;
             _busy = false;
           });
+          _exMigrateLegacyMarks(r);
           _exAutoUpdate(r).then((_) {
             if (mounted && _exNewHandles.isNotEmpty) setState(() {});
           });
@@ -22620,13 +24089,60 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
     });
   }
 
+  @override
+  void dispose() {
+    _feedScroll.removeListener(_onFeedScroll);
+    _feedScroll.dispose();
+    _searchCtl.dispose();
+    super.dispose();
+  }
+
+  /// Most-visible feed card from scroll position. Card height is
+  /// fixed (SliverFixedExtentList), so this stays exact however
+  /// far the user scrolls: the active card is the one whose
+  /// media centre is nearest the viewport centre.
+  void _onFeedScroll() {
+    if (_tab != 0 || !_feedScroll.hasClients || _feedLen == 0) return;
+    final ScrollPosition pos = _feedScroll.position;
+    final double centre = pos.pixels + pos.viewportDimension / 2;
+    final int idx =
+        ((centre - _storiesH - _headerH - _mediaH / 2) / _cardExtent)
+            .round()
+            .clamp(0, _feedLen - 1);
+    if (idx != _activeFeed.value) _activeFeed.value = idx;
+  }
+
+  void _selectTab(int i) {
+    if (i == _tab) return;
+    setState(() => _tab = i);
+    // Leaving Home unmounts the one inline player (IndexedStack
+    // keeps the feed alive underneath, so this is what stops it
+    // playing under Search/Reels); returning re-activates the
+    // most-visible card.
+    if (i != 0) {
+      _activeFeed.value = -1;
+    } else {
+      _onFeedScroll();
+    }
+  }
+
   /// Daily-seeded shuffle: feed order changes per day, stable
-  /// within the day (no reshuffle jump while scrolling).
+  /// within the day (no reshuffle jump while scrolling). Cached:
+  /// typing in Search / switching tabs must not reshuffle or
+  /// re-sort 48k profiles on every rebuild.
   List<_ExProfile> get _feedProfiles {
+    // Frozen per Exclusive open (recheck C8): follow/unfollow
+    // or auto-update landing must not re-sort the feed
+    // mid-scroll (_activeFeed would point at another card).
+    // Followed/new-first applies on the next entry, when a
+    // fresh state recomputes. Empty (catalogue not loaded
+    // yet) never caches.
+    final List<_ExProfile>? cached = _feedCache;
+    if (cached != null && cached.isNotEmpty) return cached;
+    final String key = '${_all.length}|${_exDaySeed()}';
     final List<_ExProfile> withMedia =
         _all.where((_ExProfile p) => p.media.isNotEmpty).toList();
-    final DateTime now = DateTime.now();
-    withMedia.shuffle(Random(now.year * 372 + now.month * 31 + now.day));
+    withMedia.shuffle(Random(_exDaySeed()));
     // Followed profiles first (Instagram-like), then random rest.
     withMedia.sort((_ExProfile a, _ExProfile b) {
       final int na = _exNewHandles.contains(a.handle) ? 0 : 1;
@@ -22636,7 +24152,38 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
       final int fb = exclusiveFollowed.has(b.handle) ? 0 : 1;
       return fa.compareTo(fb);
     });
-    return withMedia;
+    // Pic+video both in feed (Ruposh): only ~312/2,428 media
+    // profiles carry a photo, so plain shuffle reads ~93%
+    // video. Interleave photo-bearing and video-only profiles
+    // 1:1 inside each priority bucket (new > followed > rest),
+    // photo first; photo profiles force a photo post below.
+    int bucket(_ExProfile p) => _exNewHandles.contains(p.handle)
+        ? 0
+        : exclusiveFollowed.has(p.handle)
+            ? 1
+            : 2;
+    final List<_ExProfile> mixed = <_ExProfile>[];
+    for (int b = 0; b < 3; b++) {
+      final List<_ExProfile> inBucket =
+          withMedia.where((_ExProfile p) => bucket(p) == b).toList();
+      final List<_ExProfile> withPhoto = inBucket
+          .where((_ExProfile p) =>
+              p.media.any((_ExMedia m) => !m.isVideo))
+          .toList();
+      final List<_ExProfile> videoOnly = inBucket
+          .where((_ExProfile p) =>
+              !p.media.any((_ExMedia m) => !m.isVideo))
+          .toList();
+      int pi = 0;
+      int vi = 0;
+      while (pi < withPhoto.length || vi < videoOnly.length) {
+        if (pi < withPhoto.length) mixed.add(withPhoto[pi++]);
+        if (vi < videoOnly.length) mixed.add(videoOnly[vi++]);
+      }
+    }
+    _feedCache = mixed;
+    _feedCacheKey = key;
+    return mixed;
   }
 
   @override
@@ -22645,20 +24192,88 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
 
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
+      // Content scrolls underneath the floating glass pill.
+      extendBody: true,
       appBar: AppBar(
+        // Minimal slim top bar (Ruposh 2026-12-27): small back,
+        // title, heart, bookmark — more screen for the feed.
+        toolbarHeight: 44,
+        leadingWidth: 40,
+        titleSpacing: 0,
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back, size: 20),
+          visualDensity: VisualDensity.compact,
+          padding: EdgeInsets.zero,
+          constraints:
+              const BoxConstraints.tightFor(width: 40, height: 44),
+          onPressed: () => Navigator.of(context).maybePop(),
+        ),
         title: const Text('Exclusive',
-            style: TextStyle(fontWeight: FontWeight.w800)),
+            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
         actions: <Widget>[
+          AnimatedBuilder(
+            animation: Listenable.merge(
+                <Listenable>[_exNotifSeen, _exActivity, _exUser]),
+            builder: (BuildContext context, Widget? _) {
+              final int unread = _exNotifUnread();
+              return Stack(
+                clipBehavior: Clip.none,
+                children: <Widget>[
+                  IconButton(
+                    icon: const Icon(Icons.notifications_none,
+                        size: 20),
+                    tooltip: 'Notifications',
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(
+                        width: 38, height: 44),
+                    onPressed: () => pushOnce(
+                        context,
+                        opaqueRoute<void>((_) =>
+                            const _ExNotificationsScreen())),
+                  ),
+                  if (unread > 0)
+                    Positioned(
+                      right: 2,
+                      top: 6,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 4, vertical: 1),
+                        decoration: BoxDecoration(
+                            color: Colors.red,
+                            borderRadius:
+                                BorderRadius.circular(8)),
+                        child: Text(
+                            unread > 99 ? '99+' : '$unread',
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 9,
+                                fontWeight: FontWeight.w800)),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
           IconButton(
-            icon: const Icon(Icons.favorite_border),
+            icon: const Icon(Icons.favorite_border, size: 19),
             tooltip: 'Liked',
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            constraints:
+                const BoxConstraints.tightFor(width: 38, height: 44),
             onPressed: () => _openMarks(context, liked: true),
           ),
           IconButton(
-            icon: const Icon(Icons.bookmark_border),
+            icon: const Icon(Icons.bookmark_border, size: 19),
             tooltip: 'Saved',
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            constraints:
+                const BoxConstraints.tightFor(width: 38, height: 44),
             onPressed: () => _openMarks(context, liked: false),
           ),
+          const SizedBox(width: 4),
         ],
       ),
       body: _busy
@@ -22671,30 +24286,441 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                     _homeTab(context),
                     _searchTab(context),
                     _reelsTab(context),
+                    _profileTab(context),
                   ],
                 ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        onDestinationSelected: (int i) => setState(() => _tab = i),
-        destinations: const <NavigationDestination>[
-          NavigationDestination(icon: Icon(Icons.home), label: 'Home'),
-          NavigationDestination(icon: Icon(Icons.search), label: 'Search'),
-          NavigationDestination(
-              icon: Icon(Icons.smart_display), label: 'Reels'),
-        ],
+      bottomNavigationBar: _glassNav(context),
+    );
+  }
+
+  /// Liquid-glass floating bottom pill (Ruposh 2026-12-27),
+  /// same watercolor glass as the Jerk search pill: saturating
+  /// frosted blur, translucent tint, gloss + specular hairline,
+  /// soft shadow, floating with margins above the bottom edge.
+  /// Compact height/icons/labels; Home/Search/Reels/Profile.
+  Widget _glassNav(BuildContext context) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final BorderRadius r = BorderRadius.circular(999);
+    final double h = 50 * fontGrow(context);
+    final Color base = cs.surface.withValues(alpha: dark ? 0.34 : 0.40);
+    Widget item(int i, IconData icon, String label) {
+      final bool selected = _tab == i;
+      final Color ink = selected
+          ? cs.primary
+          : cs.onSurface.withValues(alpha: 0.72);
+      return Expanded(
+        child: Semantics(
+          button: true,
+          selected: selected,
+          label: label,
+          child: InkWell(
+            onTap: () => _selectTab(i),
+            borderRadius: r,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+              margin: const EdgeInsets.all(4),
+              decoration: BoxDecoration(
+                borderRadius: r,
+                color: selected
+                    ? cs.primary.withValues(alpha: dark ? 0.30 : 0.18)
+                    : Colors.transparent,
+                border: selected
+                    ? Border.all(
+                        color: Colors.white
+                            .withValues(alpha: dark ? 0.35 : 0.60))
+                    : null,
+              ),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  Icon(icon, size: 19, color: ink, shadows: <Shadow>[
+                    Shadow(
+                        color: Colors.black
+                            .withValues(alpha: dark ? 0.35 : 0.18),
+                        blurRadius: 6),
+                  ]),
+                  Text(label,
+                      style: TextStyle(
+                          fontSize: 10,
+                          height: 1.1,
+                          fontWeight:
+                              selected ? FontWeight.w800 : FontWeight.w600,
+                          color: ink)),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+        child: DecoratedBox(
+          decoration: BoxDecoration(borderRadius: r, boxShadow: <BoxShadow>[
+            BoxShadow(
+                color:
+                    Colors.black.withValues(alpha: dark ? 0.28 : 0.12),
+                blurRadius: 22,
+                offset: const Offset(0, 8),
+                blurStyle: BlurStyle.outer),
+            BoxShadow(
+                color:
+                    Colors.white.withValues(alpha: dark ? 0.10 : 0.16),
+                blurRadius: 26,
+                offset: const Offset(0, 4),
+                blurStyle: BlurStyle.outer),
+          ]),
+          child: ClipRRect(
+            borderRadius: r,
+            child: BackdropFilter(
+              filter: ui.ImageFilter.compose(
+                outer: const ui.ColorFilter.matrix(<double>[
+                  1.4722, -0.429, -0.0432, 0, 0, //
+                  -0.1278, 1.171, -0.0432, 0, 0, //
+                  -0.1278, -0.429, 1.5568, 0, 0, //
+                  0, 0, 0, 1, 0,
+                ]),
+                inner: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+              ),
+              child: Container(
+                height: h,
+                decoration: BoxDecoration(
+                  borderRadius: r,
+                  border: Border.all(
+                      color: Colors.white
+                          .withValues(alpha: dark ? 0.28 : 0.65)),
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: <Color>[
+                      Color.alphaBlend(
+                          Colors.white
+                              .withValues(alpha: dark ? 0.20 : 0.42),
+                          base),
+                      base,
+                      Color.alphaBlend(
+                          const Color(0xFF9FD8E8)
+                              .withValues(alpha: dark ? 0.10 : 0.16),
+                          base),
+                      Color.alphaBlend(
+                          const Color(0xFFF2B8D0)
+                              .withValues(alpha: dark ? 0.08 : 0.14),
+                          base),
+                    ],
+                    stops: const <double>[0, 0.45, 0.78, 1],
+                  ),
+                ),
+                child: Stack(
+                  children: <Widget>[
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            borderRadius: r,
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: <Color>[
+                                Colors.white.withValues(
+                                    alpha: dark ? 0.16 : 0.30),
+                                Colors.white.withValues(alpha: 0),
+                                Colors.white.withValues(alpha: 0),
+                              ],
+                              stops: const <double>[0, 0.55, 1],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      left: 20,
+                      right: 20,
+                      top: 1,
+                      child: IgnorePointer(
+                        child: Container(
+                          height: 1,
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: <Color>[
+                                Colors.white.withValues(alpha: 0),
+                                Colors.white.withValues(
+                                    alpha: dark ? 0.55 : 0.85),
+                                Colors.white.withValues(alpha: 0),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Row(
+                      children: <Widget>[
+                        item(0, Icons.home, 'Home'),
+                        item(1, Icons.search, 'Search'),
+                        item(2, Icons.smart_display, 'Reels'),
+                        item(3, Icons.person, 'Profile'),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
 
+
+  /// Own profile (Ruposh 2026-12-27): first tap = setup form
+  /// (username/name/bio/DP); after that an Instagram-style page.
+  /// Following = real followed catalogue models, tap opens the
+  /// model; Followers = activity-grown fake count with a seeded
+  /// catalogue-model list behind it.
+  Widget _profileTab(BuildContext context) {
+    return ValueListenableBuilder<_ExUserProfile?>(
+      valueListenable: _exUser,
+      builder: (BuildContext context, _ExUserProfile? u, Widget? _) {
+        if (u == null && !_exUserLoaded) {
+          // Setup flash/overwrite risk (recheck C9): never
+          // show the blank setup before the stored profile
+          // load lands. _exUser null->null does not notify,
+          // so rebuild once the load completes.
+          if (!_exUserWaitWired) {
+            _exUserWaitWired = true;
+            _exLoadUser().then((_) {
+              if (mounted) setState(() {});
+            });
+          }
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (u == null) {
+          return _ExProfileSetup(all: _all, initial: null);
+        }
+        return ValueListenableBuilder<Map<String, int>>(
+          valueListenable: _exActivity,
+          builder: (BuildContext context, Map<String, int> act,
+              Widget? _) {
+            return ValueListenableBuilder<Set<String>>(
+              valueListenable: exclusiveFollowed.ids,
+              builder:
+                  (BuildContext context, Set<String> ids, Widget? _) {
+                final List<_ExProfile> following = _all
+                    .where((_ExProfile p) => ids.contains(p.handle))
+                    .toList();
+                final List<String> botIds = <String>[
+                  for (final String id in ids)
+                    if (id.startsWith('bot:')) id,
+                ];
+                final int followers = _exUserFollowers();
+                Widget stat(String value, String label,
+                        VoidCallback? onTap) =>
+                    Expanded(
+                      child: InkWell(
+                        onTap: onTap,
+                        child: Column(
+                          children: <Widget>[
+                            Text(value,
+                                style: const TextStyle(
+                                    fontSize: 17,
+                                    fontWeight: FontWeight.w800)),
+                            Text(label,
+                                style: const TextStyle(
+                                    fontSize: 12, color: Colors.grey)),
+                          ],
+                        ),
+                      ),
+                    );
+                return ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 112),
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        _exUserAvatar(42),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Row(
+                            children: <Widget>[
+                              stat(
+                                  '${following.length + botIds.length}',
+                                  'following', () {
+                                pushOnce(
+                                    context,
+                                    opaqueRoute<void>((_) => botIds
+                                            .isEmpty
+                                        ? _ExProfileListScreen(
+                                            title: 'Following',
+                                            profiles: following)
+                                        : _ExMixedFollowingScreen(
+                                            models: following)));
+                              }),
+                              stat(_exCount(followers), 'followers',
+                                  () {
+                                final _ExProfile self = _ExProfile(
+                                    u.username,
+                                    u.name,
+                                    u.avatar,
+                                    followers,
+                                    0,
+                                    '',
+                                    u.bio,
+                                    const <_ExMedia>[]);
+                                final List<_ExProfile> rows =
+                                    _exSeededModels(self, 'my-followers',
+                                        followers > 120
+                                            ? 120
+                                            : followers);
+                                pushOnce(
+                                    context,
+                                    opaqueRoute<void>((_) =>
+                                        _ExProfileListScreen(
+                                            title: 'Followers',
+                                            subtitle:
+                                                'Showing ${rows.length} of ${_exCount(followers)} followers',
+                                            profiles: rows)));
+                              }),
+                              stat(
+                                  '${_exAct('comments') + _exAct('likes') + _exAct('saves') + _exAct('follows')}',
+                                  'activity',
+                                  null),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    _exNameTick('@${u.username}', followers,
+                        tick: 17,
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w800)),
+                    if (u.name.isNotEmpty)
+                      Text(u.name,
+                          style:
+                              const TextStyle(fontWeight: FontWeight.w600)),
+                    if (u.bio.isNotEmpty) Text(u.bio),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: FilledButton(
+                            onPressed: () => pushOnce(
+                                context,
+                                opaqueRoute<void>((_) => Scaffold(
+                                      appBar: AppBar(
+                                          title: const Text(
+                                              'Edit profile')),
+                                      body: _ExProfileSetup(
+                                          all: _all, initial: u),
+                                    ))),
+                            child: const Text('Edit profile'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: () =>
+                                _openMarks(context, liked: true),
+                            child: const Text('Liked'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: () =>
+                                _openMarks(context, liked: false),
+                            child: const Text('Saved'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: () => pushOnce(
+                                context,
+                                opaqueRoute<void>((_) =>
+                                    _ExRepostsScreen(all: _all))),
+                            child: const Text('Reposts'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            const Text('Your activity grows followers',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.w800)),
+                            const SizedBox(height: 6),
+                            Text(
+                                'Comments ${_exAct('comments')} · Likes ${_exAct('likes')} · Saves ${_exAct('saves')} · Reposts ${_exAct('reposts')} · Following ${following.length + botIds.length} · Shares ${_exAct('shares')}'),
+                            const Text(
+                                'Comment, like and follow more — followers climb fast.',
+                                style: TextStyle(
+                                    fontSize: 12, color: Colors.grey)),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    const Text('Following',
+                        style: TextStyle(
+                            fontSize: 15, fontWeight: FontWeight.w800)),
+                    if (following.isEmpty && botIds.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 8),
+                        child: Text(
+                            'You are not following anyone yet. Follow a model and she will show here.',
+                            style: TextStyle(color: Colors.grey)),
+                      ),
+                    for (final _ExProfile p in following.take(30))
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: _exAvatar(p.avatar, p.handle, 20),
+                        title: _exNameTick(p.handle, p.followers),
+                        subtitle: Text(
+                            '${_exCount(p.followers)} followers · ${p.sources}'),
+                        trailing: _ExFollowButton(handle: p.handle),
+                        onTap: () => _openProfile(context, p),
+                      ),
+                    for (final String id in botIds.take(30))
+                      () {
+                        final _ExBot b = _exBotFollowedBot(id);
+                        return ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: _exBotAvatar(b, 20),
+                          title: _exNameTick(b.name, b.followers),
+                          subtitle: Text('@${b.handle} · '
+                              '${_exCount(b.followers)} followers'),
+                          trailing: _ExBotFollowButton(bot: b),
+                          onTap: () => _openBotProfile(context, b),
+                        );
+                      }(),
+                  ],
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
   void _openMarks(BuildContext context, {required bool liked}) {
-    final LocalMarks marks = liked ? exclusiveLiked : exclusiveSaved;
-    final List<_ExProfile> rows = _all
-        .where((_ExProfile p) => marks.has(p.handle))
-        .toList();
     pushOnce(
         context,
-        opaqueRoute<void>((_) => _ExProfileListScreen(
-            title: liked ? 'Liked' : 'Saved', profiles: rows)));
+        opaqueRoute<void>((_) => _ExMarksScreen(
+            title: liked ? 'Liked' : 'Saved',
+            marks: liked ? exclusiveLiked : exclusiveSaved,
+            all: _all,
+            icon: liked ? Icons.favorite : Icons.bookmark,
+            iconColor: liked ? Colors.red : Colors.white)));
   }
 
   Widget _homeTab(BuildContext context) {
@@ -22702,13 +24728,38 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
     if (feed.isEmpty) {
       return Center(child: Text(tr('No posts yet')));
     }
-    return ListView.builder(
-      itemCount: feed.length + 1,
-      itemBuilder: (BuildContext context, int i) {
-        if (i == 0) return _storiesRow(context, feed);
-        final _ExProfile p = feed[i - 1];
-        return _ExPostCard(profile: p, media: p.media.first);
-      },
+    _feedLen = feed.length;
+    final double width = MediaQuery.sizeOf(context).width;
+    _mediaH = width * 5 / 4; // 4:5 media
+    // Fixed card extent: header + media + actions + likes line.
+    // Exact extent is what makes most-visible autoplay exact.
+    _cardExtent = _headerH + _mediaH + 44 + 30;
+    return CustomScrollView(
+      controller: _feedScroll,
+      cacheExtent: _cardExtent,
+      slivers: <Widget>[
+        SliverToBoxAdapter(child: _storiesRow(context, feed)),
+        SliverFixedExtentList(
+          itemExtent: _cardExtent,
+          delegate: SliverChildBuilderDelegate(
+            (BuildContext context, int i) {
+              final _ExProfile p = feed[i];
+              // Daily photo/video rotation, never media.first only.
+              final _ExMedia m = _exFeedMedia(p);
+              return _ExPostCard(
+                key: ValueKey<String>(_exPostIdentity(p, m)),
+                profile: p,
+                media: m,
+                index: i,
+                activeFeed: _activeFeed,
+              );
+            },
+            childCount: feed.length,
+          ),
+        ),
+        // Last card clears the floating glass pill.
+        const SliverToBoxAdapter(child: SizedBox(height: 112)),
+      ],
     );
   }
 
@@ -22718,7 +24769,9 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
         .take(30)
         .toList();
     return SizedBox(
-      height: 96,
+      // 112: ring 65 + 'new' + gap + handle fits with the
+      // vertical padding (96 overflowed, recheck C3).
+      height: 112,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
@@ -22744,12 +24797,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                               Color(0xFF962FBF),
                             ]),
                     ),
-                    child: CircleAvatar(
-                      radius: 30,
-                      backgroundImage: NetworkImage(p.avatar),
-                      onBackgroundImageError: (_, __) {},
-                      child: const Icon(Icons.person),
-                    ),
+                    child: _exAvatar(p.avatar, p.handle, 30),
                   ),
                   if (_exNewHandles.contains(p.handle))
                     const Text('● new',
@@ -22775,98 +24823,252 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
     );
   }
 
+  /// Search/Explore (Ruposh 2026-12-27): the search bar lives
+  /// in the scrolling header — it scrolls away with the grid and
+  /// comes back at the top, keyboard dismisses on drag. Empty
+  /// query = random explore media (photo+video mixed); typing
+  /// searches profiles by handle/name, instantly.
   Widget _searchTab(BuildContext context) {
     final String q = _q.trim().toLowerCase();
-    final List<_ExProfile> rows = q.isEmpty
-        ? _all.where((_ExProfile p) => p.avatar.isNotEmpty).take(300).toList()
-        : _all
+    final bool searching = q.isNotEmpty;
+    final List<_ExProfile> rows = searching
+        ? _all
             .where((_ExProfile p) =>
                 p.handle.toLowerCase().contains(q) ||
                 p.name.toLowerCase().contains(q))
             .take(300)
-            .toList();
-    return Column(
-      children: <Widget>[
-        Padding(
-          padding: const EdgeInsets.all(12),
-          child: TextField(
-            decoration: InputDecoration(
-              hintText: 'Search ${_all.length} profiles…',
-              prefixIcon: const Icon(Icons.search),
-              border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(24)),
-              isDense: true,
+            .toList()
+        : const <_ExProfile>[];
+    final List<(_ExProfile, _ExMedia)> explore =
+        searching ? const <(_ExProfile, _ExMedia)>[] : _exploreItems();
+    final int count = searching ? rows.length : explore.length;
+    return CustomScrollView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      slivers: <Widget>[
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+            child: TextField(
+              controller: _searchCtl,
+              decoration: InputDecoration(
+                hintText: 'Search ${_all.length} profiles…',
+                prefixIcon: const Icon(Icons.search),
+                border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(24)),
+                isDense: true,
+              ),
+              onChanged: (String v) => setState(() => _q = v),
             ),
-            onChanged: (String v) => setState(() => _q = v),
           ),
         ),
-        Expanded(
-          child: rows.isEmpty
-              ? Center(child: Text(tr('No profile found')))
-              : GridView.builder(
-                  padding: const EdgeInsets.all(2),
-                  gridDelegate:
-                      const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 3,
-                    crossAxisSpacing: 2,
-                    mainAxisSpacing: 2,
-                  ),
-                  itemCount: rows.length,
-                  itemBuilder: (BuildContext context, int i) {
-                    final _ExProfile p = rows[i];
-                    final String img = p.media.isNotEmpty
-                        ? p.media.first.thumb
-                        : p.avatar;
-                    return InkWell(
-                      onTap: () => _openProfile(context, p),
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: <Widget>[
-                          img.isEmpty
-                              ? const Center(child: Icon(Icons.person))
-                              : _ChainImage(
-                                  candidates: _photoCandidates(img),
-                                  cacheWidth: 300,
-                                  placeholder:
-                                      (BuildContext c, bool loading) =>
-                                          const Center(
-                                              child: Icon(Icons.person))),
-                          Positioned(
-                            left: 4,
-                            right: 4,
-                            bottom: 4,
-                            child: Text('@${p.handle}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                    shadows: <Shadow>[
-                                      Shadow(blurRadius: 4)
-                                    ])),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
-        ),
+        if (count == 0)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(
+                child: Text(tr(
+                    searching ? 'No profile found' : 'No posts yet'))),
+          )
+        else
+          SliverPadding(
+            // Bottom clears the floating glass pill.
+            padding: const EdgeInsets.fromLTRB(2, 0, 2, 112),
+            sliver: SliverGrid(
+              gridDelegate:
+                  const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                crossAxisSpacing: 2,
+                mainAxisSpacing: 2,
+              ),
+              delegate: SliverChildBuilderDelegate(
+                (BuildContext context, int i) => searching
+                    ? _searchProfileTile(context, rows[i])
+                    : _exploreTile(context, explore, i),
+                childCount: count,
+              ),
+            ),
+          ),
       ],
     );
   }
 
+  Widget _tileLabel(String handle) => Positioned(
+        left: 4,
+        right: 4,
+        bottom: 4,
+        child: Text('@$handle',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+                color: Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                shadows: <Shadow>[Shadow(blurRadius: 4)])),
+      );
+
+  Widget _searchProfileTile(BuildContext context, _ExProfile p) {
+    final String thumb =
+        p.media.isNotEmpty ? _exFeedMedia(p).thumb : '';
+    final String img = thumb.isNotEmpty ? thumb : p.avatar;
+    return InkWell(
+      onTap: () => _openProfile(context, p),
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          img.isEmpty
+              ? const Center(child: Icon(Icons.person))
+              : _ChainImage(
+                  candidates: _photoCandidates(img),
+                  cacheWidth: 300,
+                  placeholder: (BuildContext c, bool loading) =>
+                      const Center(child: Icon(Icons.person))),
+          _tileLabel(p.handle),
+        ],
+      ),
+    );
+  }
+
+  Widget _exploreTile(BuildContext context,
+      List<(_ExProfile, _ExMedia)> explore, int i) {
+    final (_ExProfile p, _ExMedia m) = explore[i];
+    return InkWell(
+      onTap: () {
+        if (m.isVideo) {
+          // Reel opens in the vertical player: tapped reel
+          // first, then the other explore videos shuffled with
+          // no same user twice in a row; photo opens gallery.
+          final List<(_ExProfile, _ExMedia)> vids =
+              <(_ExProfile, _ExMedia)>[
+            for (final (_ExProfile, _ExMedia) e in explore)
+              if (e.$2.isVideo) e,
+          ];
+          final int at = vids.indexOf((p, m));
+          _openReels(
+              context,
+              _exReelQueue(vids, at < 0 ? 0 : at, _exploreSeed),
+              0);
+        } else {
+          _exPlayMedia(context, p, m);
+        }
+      },
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          _ChainImage(
+              candidates: _photoCandidates(m.thumb),
+              cacheWidth: 300,
+              placeholder: (BuildContext c, bool loading) =>
+                  const Center(child: Icon(Icons.photo))),
+          if (m.isVideo)
+            const Positioned(
+                right: 4,
+                top: 4,
+                child:
+                    Icon(Icons.play_arrow, color: Colors.white, size: 18)),
+          _tileLabel(p.handle),
+        ],
+      ),
+    );
+  }
+
+  /// Random explore media, half photo / half video, interleaved.
+  /// Sampled from profiles that actually have media; cached per
+  /// open so the grid never reshuffles on rebuild.
+  List<(_ExProfile, _ExMedia)> _exploreItems() {
+    final List<(_ExProfile, _ExMedia)>? cached = _exploreCache;
+    if (cached != null && _exploreCacheFor == _all.length) {
+      return cached;
+    }
+    final List<_ExProfile> feed = _feedProfiles;
+    if (feed.isEmpty) return const <(_ExProfile, _ExMedia)>[];
+    final Random rnd = Random(_exploreSeed);
+    final List<(_ExProfile, _ExMedia)> photos =
+        <(_ExProfile, _ExMedia)>[];
+    final List<(_ExProfile, _ExMedia)> videos =
+        <(_ExProfile, _ExMedia)>[];
+    final Set<String> seen = <String>{};
+    int attempts = 0;
+    while ((photos.length < 150 || videos.length < 150) &&
+        attempts < 8000) {
+      attempts++;
+      final _ExProfile p = feed[rnd.nextInt(feed.length)];
+      final _ExMedia m = p.media[rnd.nextInt(p.media.length)];
+      if (m.thumb.isEmpty) continue;
+      if (!seen.add(_exPostIdentity(p, m))) continue;
+      if (m.isVideo) {
+        if (videos.length < 150) videos.add((p, m));
+      } else if (photos.length < 150) {
+        photos.add((p, m));
+      }
+    }
+    final List<(_ExProfile, _ExMedia)> out =
+        <(_ExProfile, _ExMedia)>[];
+    // 1:1 photo/video, never the same user twice in a row
+    // when another user remains (medium): prefer the
+    // alternating type, and inside it the user with the
+    // most items left (plain skip-ahead strands a same-user
+    // tail that then sits adjacent).
+    final Map<String, int> left = <String, int>{};
+    for (final (_ExProfile, _ExMedia) e in <(_ExProfile, _ExMedia)>[
+      ...photos,
+      ...videos,
+    ]) {
+      left[e.$1.handle] = (left[e.$1.handle] ?? 0) + 1;
+    }
+    bool wantPhoto = true;
+    while (photos.isNotEmpty || videos.isNotEmpty) {
+      List<(_ExProfile, _ExMedia)> pool =
+          wantPhoto && photos.isNotEmpty ? photos : videos;
+      if (pool.isEmpty) pool = photos;
+      int choose(List<(_ExProfile, _ExMedia)> from) {
+        int best = -1;
+        for (int i = 0; i < from.length; i++) {
+          if (out.isNotEmpty &&
+              from[i].$1.handle == out.last.$1.handle) {
+            continue;
+          }
+          if (best < 0 ||
+              (left[from[i].$1.handle] ?? 0) >
+                  (left[from[best].$1.handle] ?? 0)) {
+            best = i;
+          }
+        }
+        return best;
+      }
+
+      int at = choose(pool);
+      if (at < 0) {
+        final List<(_ExProfile, _ExMedia)> other =
+            identical(pool, photos) ? videos : photos;
+        at = choose(other);
+        if (at >= 0) pool = other;
+      }
+      if (at < 0) at = 0; // only the last user remains
+      final (_ExProfile, _ExMedia) pick = pool.removeAt(at);
+      left[pick.$1.handle] = (left[pick.$1.handle] ?? 1) - 1;
+      out.add(pick);
+      wantPhoto = pick.$2.isVideo;
+    }
+    _exploreCache = out;
+    _exploreCacheFor = _all.length;
+    return out;
+  }
+
   Widget _reelsTab(BuildContext context) {
-    // Part 1: reels grid (model videos only); vertical swipe
-    // player is part 2. Tap plays in-app.
-    final List<(_ExProfile, _ExMedia)> reels = <(_ExProfile, _ExMedia)>[
-      for (final _ExProfile p in _feedProfiles)
-        for (final _ExMedia m in p.media)
-          if (m.isVideo) (p, m),
-    ].take(240).toList();
+    // Reels grid (model videos only) in random order, one reel
+    // per user — never the same user in a row (Ruposh
+    // 2026-12-27). Tap opens the vertical swipe player in the
+    // same random order. Cached against the feed list identity
+    // + per-open seed, so scrolling/tab switches never jump.
+    final List<_ExProfile> feed = _feedProfiles;
+    if (_reelsCache == null || !identical(_reelsCacheFeed, feed)) {
+      _reelsCache = _exRandomReels(feed, _reelsSeed);
+      _reelsCacheFeed = feed;
+    }
+    final List<(_ExProfile, _ExMedia)> reels = _reelsCache!;
     if (reels.isEmpty) return Center(child: Text(tr('No reels yet')));
     return GridView.builder(
-      padding: const EdgeInsets.all(2),
+      // Bottom clears the floating glass pill.
+      padding: const EdgeInsets.fromLTRB(2, 2, 2, 112),
       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: 3,
         crossAxisSpacing: 2,
@@ -22885,25 +25087,14 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                   candidates: _photoCandidates(m.thumb),
                   cacheWidth: 300,
                   placeholder: (BuildContext c, bool loading) =>
-                      const Center(child: Icon(Icons.play_circle_outline))),
+                      const Center(
+                          child: Icon(Icons.play_circle_outline))),
               const Positioned(
                   right: 4,
                   top: 4,
                   child: Icon(Icons.play_arrow,
                       color: Colors.white, size: 18)),
-              Positioned(
-                left: 4,
-                right: 4,
-                bottom: 4,
-                child: Text('@${p.handle}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        shadows: <Shadow>[Shadow(blurRadius: 4)])),
-              ),
+              _tileLabel(p.handle),
             ],
           ),
         );
@@ -22918,12 +25109,12 @@ void _openProfile(BuildContext context, _ExProfile p) {
       opaqueRoute<void>((_) => _ExProfileScreen(profile: p)));
 }
 
-Future<void> _exPlayMedia(
-    BuildContext context, _ExProfile p, _ExMedia m) async {
+Future<void> _exPlayMedia(BuildContext context, _ExProfile p, _ExMedia m,
+    {List<_ExMedia>? gallery}) async {
   if (!AdultGate.open) return;
   if (!m.isVideo) {
     final List<String> urls = <String>[
-      for (final _ExMedia e in p.media)
+      for (final _ExMedia e in gallery ?? p.media)
         if (!e.isVideo && e.thumb.startsWith('http')) e.thumb,
     ];
     final int at = urls.indexOf(m.thumb);
@@ -22980,238 +25171,2603 @@ class _ExFollowButton extends StatelessWidget {
   }
 }
 
-class _ExPostCard extends StatelessWidget {
-  const _ExPostCard({required this.profile, required this.media});
+/// Feed post card with inline autoplay (Ruposh 2026-12-27):
+/// the ONE most-visible video card mounts InlineReelVideo
+/// (muted + loop, tap mute/unmute, double-tap pause/play);
+/// every other card is poster-only, and scrolling away
+/// unmounts the player (native side releases it). The feed
+/// NEVER calls the native main player play(). Post-page-only
+/// media resolve lazily when the card becomes active, poster
+/// (with spinner) until the stream lands. Photo cards stay
+/// photo; tapping a photo opens its gallery, tapping an
+/// inactive video makes it the active inline card.
+class _ExPostCard extends StatefulWidget {
+  const _ExPostCard(
+      {super.key,
+      required this.profile,
+      required this.media,
+      required this.index,
+      required this.activeFeed});
   final _ExProfile profile;
   final _ExMedia media;
+  final int index;
+  final ValueNotifier<int> activeFeed;
+  @override
+  State<_ExPostCard> createState() => _ExPostCardState();
+}
+
+/// Resolved feed streams by post identity, so scrolling back
+/// to a card never re-resolves its post page.
+final Map<String, (String, String)> _exFeedResolved =
+    <String, (String, String)>{};
+
+class _ExPostCardState extends State<_ExPostCard> {
+  String? _url;
+  String _referer = '';
+  bool _resolving = false;
+  bool _failed = false;
+
+  _ExProfile get profile => widget.profile;
+  _ExMedia get media => widget.media;
+  bool get _isActive => widget.activeFeed.value == widget.index;
+  bool get _direct =>
+      media.isVideo &&
+      media.url.startsWith('http') &&
+      (media.url.contains('.mp4') || media.url.contains('.m3u8'));
+
+  @override
+  void initState() {
+    super.initState();
+    if (_direct) {
+      _url = media.url;
+      _referer = media.post;
+    } else if (media.isVideo) {
+      final (String, String)? hit =
+          _exFeedResolved[_exPostIdentity(profile, media)];
+      if (hit != null) {
+        _url = hit.$1;
+        _referer = hit.$2;
+      }
+    }
+    widget.activeFeed.addListener(_onActiveChanged);
+    if (_isActive) {
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => _maybeResolve());
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.activeFeed.removeListener(_onActiveChanged);
+    super.dispose();
+  }
+
+  void _onActiveChanged() {
+    if (!_isActive) return;
+    // Deferred a frame: active changes arrive from the scroll
+    // listener, and resolve setState must never land mid-build.
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _maybeResolve());
+  }
+
+  /// Lazy resolve for post-page-only media, only while this is
+  /// the active card. Same resolver + quality order as the
+  /// reels player; result cached by post identity.
+  Future<void> _maybeResolve() async {
+    if (!mounted ||
+        !_isActive ||
+        !media.isVideo ||
+        _url != null ||
+        _resolving ||
+        !AdultGate.open) {
+      return;
+    }
+    if (!media.post.startsWith('http')) {
+      if (mounted) setState(() => _failed = true);
+      return;
+    }
+    setState(() {
+      _resolving = true;
+      _failed = false;
+    });
+    try {
+      final List<AdultServer> servers = await raceResolve(
+          <JavSource>[JavSource(profile.sources, media.post, 0)]);
+      final List<AdultServer> usable = servers
+          .where((AdultServer sv) =>
+              sv.status != 0 &&
+              sv.playUrl.isNotEmpty &&
+              !isAdStreamUrl(sv.playUrl))
+          .toList()
+        ..sort((AdultServer a, AdultServer b) =>
+            b.quality.compareTo(a.quality));
+      if (!mounted) return;
+      if (usable.isNotEmpty) {
+        final String url = usable.first.playUrl;
+        final String ref = usable.first.pageUrl.isNotEmpty
+            ? usable.first.pageUrl
+            : media.post;
+        _exFeedResolved[_exPostIdentity(profile, media)] = (url, ref);
+        setState(() {
+          _url = url;
+          _referer = ref;
+          _resolving = false;
+        });
+        return;
+      }
+    } catch (_) {}
+    if (mounted) {
+      setState(() {
+        _resolving = false;
+        _failed = true;
+      });
+    }
+  }
+
+  Widget _mediaArea(BuildContext context) {
+    final Widget poster = _ChainImage(
+        candidates: _photoCandidates(media.thumb),
+        cacheWidth: 900,
+        placeholder: (BuildContext c, bool loading) =>
+            const Center(child: Icon(Icons.photo)));
+    if (!media.isVideo) {
+      return InkWell(
+        onTap: () => _exPlayMedia(context, profile, media),
+        child: poster,
+      );
+    }
+    return ValueListenableBuilder<int>(
+      valueListenable: widget.activeFeed,
+      builder: (BuildContext context, int active, Widget? _) {
+        final bool isActive = active == widget.index;
+        if (isActive && _url != null) {
+          // The one inline player. feedMode: starts muted +
+          // loop, tap mute/unmute, double-tap pause/play.
+          return Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              poster,
+              InlineReelVideo(
+                key: ValueKey<String>(_url!),
+                url: _url!,
+                referer: _referer,
+                posterUrl: media.thumb,
+                compactProgress: true,
+                feedMode: true,
+                // Feed card is a fixed 4:5 box (Instagram feed
+                // fill); actual-ratio letterbox is for reels.
+                actualRatio: false,
+              ),
+            ],
+          );
+        }
+        // Poster until active / resolved. Tap activates this
+        // card inline (and retries a failed resolve) — never
+        // the native main player.
+        return InkWell(
+          onTap: () {
+            if (!isActive) {
+              widget.activeFeed.value = widget.index;
+            }
+            _maybeResolve();
+          },
+          child: Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              poster,
+              Center(
+                child: isActive && _resolving
+                    ? const CircularProgressIndicator(color: Colors.white)
+                    : const Icon(Icons.play_circle_fill,
+                        color: Colors.white70, size: 64),
+              ),
+              if (isActive && _failed)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 14,
+                  child: Center(
+                    child: Chip(
+                      avatar: const Icon(Icons.error_outline, size: 16),
+                      label: Text(tr('Video did not load — tap to retry')),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final int seed = _exHash('${profile.handle}|${media.post}');
+    final String identity = _exPostIdentity(profile, media);
+    final int seed = _exHash(identity);
     final int fakeLikes = 120 + seed % 48000;
     final int fakeComments = 3 + seed % 900;
     final int fakeShares = 1 + seed % 400;
+    // Fixed-height rows (header 52 + 4:5 media + actions 44 +
+    // likes 30) = the SliverFixedExtentList extent the feed's
+    // most-visible autoplay math relies on.
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        ListTile(
-          leading: InkWell(
-            onTap: () => _openProfile(context, profile),
-            child: CircleAvatar(
-              backgroundImage: profile.avatar.isEmpty
-                  ? null
-                  : NetworkImage(profile.avatar),
-              onBackgroundImageError: (_, __) {},
-              child: const Icon(Icons.person),
-            ),
-          ),
-          title: InkWell(
-            onTap: () => _openProfile(context, profile),
-            child: Text(profile.handle,
-                style: const TextStyle(fontWeight: FontWeight.w700)),
-          ),
-          subtitle: profile.followers > 0
-              ? Text('${_exCount(profile.followers)} followers')
-              : null,
-          trailing: _ExFollowButton(handle: profile.handle),
-        ),
-        InkWell(
-          onTap: () => _exPlayMedia(context, profile, media),
-          child: AspectRatio(
-            aspectRatio: 4 / 5,
-            child: Stack(
-              fit: StackFit.expand,
-              children: <Widget>[
-                _ChainImage(
-                    candidates: _photoCandidates(media.thumb),
-                    cacheWidth: 900,
-                    placeholder: (BuildContext c, bool loading) =>
-                        const Center(child: Icon(Icons.photo))),
-                if (media.isVideo)
-                  const Center(
-                      child: Icon(Icons.play_circle_fill,
-                          color: Colors.white70, size: 64)),
-              ],
-            ),
+        SizedBox(
+          height: 52,
+          child: Row(
+            children: <Widget>[
+              const SizedBox(width: 12),
+              InkWell(
+                onTap: () => _openProfile(context, profile),
+                child: _exAvatar(profile.avatar, profile.handle, 19),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: InkWell(
+                  onTap: () => _openProfile(context, profile),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      _exNameTick(profile.handle, profile.followers,
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w700, fontSize: 14)),
+                      if (profile.followers > 0)
+                        Text('${_exCount(profile.followers)} followers',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 11.5, color: Colors.grey)),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              _ExFollowButton(handle: profile.handle),
+              const SizedBox(width: 12),
+            ],
           ),
         ),
-        Row(
-          children: <Widget>[
-            ValueListenableBuilder<Set<String>>(
-              valueListenable: exclusiveLiked.ids,
-              builder: (BuildContext context, Set<String> ids, Widget? _) {
-                final bool liked = ids.contains(profile.handle);
-                return IconButton(
-                  icon: Icon(
-                      liked ? Icons.favorite : Icons.favorite_border,
-                      color: liked ? Colors.red : null),
-                  onPressed: () => exclusiveLiked.toggle(profile.handle),
-                );
-              },
-            ),
-            IconButton(
-              icon: const Icon(Icons.chat_bubble_outline),
-              onPressed: () => _exComments(context, seed),
-            ),
-            IconButton(
-              icon: const Icon(Icons.send_outlined),
-              onPressed: () async {
-                await Clipboard.setData(
-                    ClipboardData(text: media.post));
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Link copied')));
-                }
-              },
-            ),
-            const Spacer(),
-            ValueListenableBuilder<Set<String>>(
-              valueListenable: exclusiveSaved.ids,
-              builder: (BuildContext context, Set<String> ids, Widget? _) {
-                final bool saved = ids.contains(profile.handle);
-                return IconButton(
-                  icon: Icon(
-                      saved ? Icons.bookmark : Icons.bookmark_border),
-                  onPressed: () => exclusiveSaved.toggle(profile.handle),
-                );
-              },
-            ),
-          ],
+        AspectRatio(aspectRatio: 4 / 5, child: _mediaArea(context)),
+        SizedBox(
+          height: 44,
+          child: Row(
+            children: <Widget>[
+              ValueListenableBuilder<Set<String>>(
+                valueListenable: exclusiveLiked.ids,
+                builder: (BuildContext context, Set<String> ids, Widget? _) {
+                  final bool liked =
+                      _exIdsMarked(ids, profile, media);
+                  return IconButton(
+                    icon: Icon(
+                        liked ? Icons.favorite : Icons.favorite_border,
+                        color: liked ? Colors.red : null),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () async {
+                      final bool on = await _exTogglePostMark(
+                          exclusiveLiked, profile, media);
+                      if (on) _exBump('likes');
+                    },
+                  );
+                },
+              ),
+              IconButton(
+                icon: const Icon(Icons.chat_bubble_outline),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _exComments(context, seed, identity),
+              ),
+              ValueListenableBuilder<Set<String>>(
+                valueListenable: exclusiveReposted.ids,
+                builder: (BuildContext context, Set<String> ids,
+                    Widget? _) {
+                  final bool on =
+                      ids.contains(_exRepostId(profile, media));
+                  return IconButton(
+                    icon: Icon(Icons.repeat,
+                        color: on ? const Color(0xFF00C853) : null),
+                    visualDensity: VisualDensity.compact,
+                    tooltip: on ? 'Remove repost' : 'Repost',
+                    onPressed: () async {
+                      final bool turnedOn =
+                          await _exToggleRepost(profile, media);
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                                content: Text(turnedOn
+                                    ? 'Reposted to your profile'
+                                    : 'Repost removed')));
+                      }
+                    },
+                  );
+                },
+              ),
+              IconButton(
+                icon: const Icon(Icons.send_outlined),
+                visualDensity: VisualDensity.compact,
+                onPressed: () async {
+                  // Never copy '' and claim success (medium):
+                  // post page, else media url, else thumb.
+                  final String link = media.post.isNotEmpty
+                      ? media.post
+                      : (media.url.isNotEmpty
+                          ? media.url
+                          : media.thumb);
+                  if (link.isEmpty) {
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                              content: Text('No link to copy')));
+                    }
+                    return;
+                  }
+                  _exBump('shares');
+                  await Clipboard.setData(ClipboardData(text: link));
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Link copied')));
+                  }
+                },
+              ),
+              const Spacer(),
+              ValueListenableBuilder<Set<String>>(
+                valueListenable: exclusiveSaved.ids,
+                builder: (BuildContext context, Set<String> ids, Widget? _) {
+                  final bool saved =
+                      _exIdsMarked(ids, profile, media);
+                  return IconButton(
+                    icon: Icon(
+                        saved ? Icons.bookmark : Icons.bookmark_border),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () async {
+                      final bool on = await _exTogglePostMark(
+                          exclusiveSaved, profile, media);
+                      if (on) _exBump('saves');
+                    },
+                  );
+                },
+              ),
+            ],
+          ),
         ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
-          child: Text(
-              '${_exCount(fakeLikes)} likes · ${_exCount(fakeComments)} comments · ${_exCount(fakeShares)} shares',
-              style: const TextStyle(fontWeight: FontWeight.w600)),
+        SizedBox(
+          height: 30,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 2, 16, 0),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              // Saves/reposts ride the same line (Ruposh
+              // 2026-12-27) with the exact reel-rail counts
+              // for this post; listening to both marks makes
+              // the user's own toggle +1/-1 here live too.
+              child: AnimatedBuilder(
+                animation: Listenable.merge(<Listenable>[
+                  exclusiveLiked.ids,
+                  exclusiveSaved.ids,
+                  exclusiveReposted.ids,
+                ]),
+                builder: (BuildContext context, Widget? _) => Text(
+                  '${_exCount(fakeLikes + (_exPostMarked(exclusiveLiked, profile, media) ? 1 : 0))} likes · ${_exCount(fakeComments)} comments · ${_exCount(fakeShares)} shares · ${_exCount(_exSaveCount(identity, _exPostMarked(exclusiveSaved, profile, media)))} saves · ${_exCount(_exRepostCount(identity, exclusiveReposted.has(_exRepostId(profile, media))))} reposts',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontWeight: FontWeight.w600, fontSize: 13)),
+              ),
+            ),
+          ),
         ),
       ],
     );
   }
 }
 
-void _exComments(BuildContext context, int seed) {
-  const List<String> lines = <String>[
-    '🔥🔥🔥', 'So beautiful 😍', 'Queen 👑', 'Amazing post!',
-    'Love this ❤️', 'Perfect!', 'Wow 😮', 'Gorgeous!',
-    'This is insane 🔥', 'My favourite ❤️', 'Stunning!',
-    'Need more of this 😍',
-  ];
-  final String key = '$seed';
-  final TextEditingController ctl = TextEditingController();
+
+/// Massive vulgar bot comments (Ruposh 2026-12-27): bots are
+/// fragment-combined, not a fixed line list — real BD/JP/global
+/// names, own-language lines with See-translation, seeded by
+/// post identity, so every reel/post gets its own dirty set and
+/// the same post is stable on reopen. The user can comment and
+/// reply to any bot; bots reply back to the user (staggered,
+/// persisted, revealed as they "arrive") and bot-like the user's
+/// comments (count grows with time). Every comment/reply has a
+/// working like heart; the user's own thread + likes persist in
+/// bridge prefs (exclusiveThreads) across restarts.
+/// Bot identities (Ruposh 2026-12-27): REAL names, not
+/// thirsty_wolf4821 handles — Bangladeshi, Japanese and global
+/// people, each commenting in their own language (Bangla /
+/// Japanese / English) with a working See-translation toggle,
+/// exactly like Instagram. Seeded followers decide the blue
+/// tick: 10K+ = verified, same rule as models and the user.
+/// Fragment triples are (en, bn, ja) so the translation shown
+/// is the exact translation of the line on screen, never a
+/// different random line. 12 x 28 x 10 = 3,360 lines/language.
+/// Bot follower distribution (Ruposh 2026-12-27): 70% 0-2K,
+/// 20% 2K-5K, 5% 5K-15K, 3% 15K-50K, 1.5% 50K-200K,
+/// 0.5% 200K-1M. Derived from the HANDLE, so the same bot
+/// shows the same followers/following/posts/bio/DP in every
+/// comment, notification and on its profile page.
+int _exBotFollowers(String handle) {
+  final int roll = _exHash('$handle|followers') % 1000;
+  final int h = _exHash('$handle|f-count');
+  if (roll < 700) return h % 2001; // 0-2,000
+  if (roll < 900) return 2001 + h % 3000; // 2,001-5,000
+  if (roll < 950) return 5001 + h % 10000; // 5,001-15,000
+  if (roll < 980) return 15001 + h % 35000; // 15,001-50,000
+  if (roll < 995) return 50001 + h % 150000; // 50,001-200,000
+  return 200001 + h % 800000; // 200,001-1,000,000
+}
+
+/// Random following count: most bots follow a few hundred,
+/// a few follow thousands (Instagram-like).
+int _exBotFollowing(String handle) {
+  final int roll = _exHash('$handle|following') % 100;
+  final int h = _exHash('$handle|g-count');
+  if (roll < 70) return 60 + h % 841; // 60-900
+  if (roll < 90) return 901 + h % 1600; // 901-2,500
+  return 2501 + h % 5000; // 2,501-7,500
+}
+
+int _exBotPosts(String handle) =>
+    6 + _exHash('$handle|posts') % 220;
+
+const List<String> _exBotBioBn = <String>[
+  'ঢাকা 🌙 রাত জাগা মানুষ',
+  'চট্টগ্রাম | খাই দাই ঘুমাই 😴',
+  'সিলেট 🍃 চা আর আড্ডা',
+  'খুলনা | ফুটবল পাগল ⚽',
+  'রাজশাহী 🌸 আমের শহর',
+  'বরিশাল | নদী আর হাওয়া',
+  'কুমিল্লা | রসমালাই লাভার 😋',
+  'নারায়ণগঞ্জ | কাজ আর ঘুম',
+];
+const List<String> _exBotBioJa = <String>[
+  '東京 🌙 夜型人間',
+  '大阪 | たこ焼き大好き 🐙',
+  '京都 🍵 ゆっくり生きる',
+  '福岡 | ラーメン巡り 🍜',
+  '札幌 ❄ 雪と音楽',
+  '名古屋 | 仕事と趣味',
+  '横浜 🌊 海が好き',
+  '神戸 ⚓ 夜景マニア',
+];
+const List<String> _exBotBioEn = <String>[
+  'night owl 🌙',
+  'coffee first ☕',
+  'here for the vibes ✨',
+  'gym | music | sleep',
+  'wanderer 🌍',
+  'no bio, just vibes',
+  'dog person 🐶',
+  'living slow 🍃',
+];
+
+String _exBotBio(String handle, String lang) {
+  final List<String> pool =
+      lang == 'bn' ? _exBotBioBn : lang == 'ja' ? _exBotBioJa : _exBotBioEn;
+  return pool[_exHash('$handle|bio') % pool.length];
+}
+
+class _ExBot {
+  const _ExBot(this.name, this.handle, this.lang, this.followers,
+      this.following, this.posts, this.bio);
+  factory _ExBot.fromHandle(String name, String handle, String lang) =>
+      _ExBot(
+          name,
+          handle,
+          lang,
+          _exBotFollowers(handle),
+          _exBotFollowing(handle),
+          _exBotPosts(handle),
+          _exBotBio(handle, lang));
+  final String name; // real display name
+  final String handle; // @username under it
+  final String lang; // 'bn' | 'ja' | 'en'
+  final int followers;
+  final int following;
+  final int posts;
+  final String bio;
+  bool get verified => _exVerified(followers);
+}
+
+// (display name, handle base) — Bangladeshi people.
+const List<(String, String)> _exBotBd = <(String, String)>[
+  ('আরিফুল হাসান', 'ariful.hasan'), ('রাকিবুল ইসলাম', 'rakibul.islam'),
+  ('তানভীর আহমেদ', 'tanvir.ahmed'), ('সাকিব হোসেন', 'sakib.hossain'),
+  ('মেহেদী হাসান', 'mehedi.hasan'), ('নাঈমুল ইসলাম', 'naimul.islam'),
+  ('ফারহান কবির', 'farhan.kabir'), ('ইমরান খান', 'imran.khan.bd'),
+  ('শান্ত রহমান', 'shanto.rahman'), ('রিফাত চৌধুরী', 'rifat.chowdhury'),
+  ('আসিফ মাহমুদ', 'asif.mahmud'), ('নাদিম সরকার', 'nadim.sarkar'),
+  ('তামিম ইকবাল', 'tamim.iqbal07'), ('ফাহিম রহমান', 'fahim.rahman'),
+  ('সাব্বির আহমেদ', 'sabbir.ahmed'), ('রাশেদুল ইসলাম', 'rashedul.islam'),
+  ('মামুন হোসেন', 'mamun.hossain'), ('সুমন দাস', 'sumon.das'),
+  ('কামরুল হাসান', 'kamrul.hasan'), ('জাহিদ হাসান', 'jahid.hasan'),
+  ('নুসরাত জাহান', 'nusrat.jahan'), ('ফারহানা আক্তার', 'farhana.akter'),
+  ('শারমিন সুলতানা', 'sharmin.sultana'), ('তানজিনা আক্তার', 'tanzina.akter'),
+  ('সাদিয়া রহমান', 'sadia.rahman'), ('প্রিয়া দাস', 'priya.das'),
+  ('আনিকা তাবাসসুম', 'anika.tabassum'), ('মাহি আক্তার', 'mahi.akter'),
+  ('রুমা বেগম', 'ruma.begum'), ('শিরিন আক্তার', 'shirin.akter'),
+  ('Ariful Hasan', 'ariful.hasan07'), ('Rakib Hasan', 'rakib.hasan'),
+  ('Tanvir Rahman', 'tanvir.rahman'), ('Sakib Ahmed', 'sakib.ahmed'),
+  ('Mehedi Islam', 'mehedi.islam'), ('Farhan Ahmed', 'farhan.ahmed'),
+  ('Imran Hossain', 'imran.hossain'), ('Shanto Islam', 'shanto.islam'),
+  ('Rifat Hasan', 'rifat.hasan'), ('Asif Rahman', 'asif.rahman'),
+];
+// (display name, handle base) — Japanese people.
+const List<(String, String)> _exBotJp = <(String, String)>[
+  ('田中ゆき', 'tanaka.yuki'), ('佐藤健', 'sato.ken'),
+  ('鈴木あい', 'suzuki.ai'), ('高橋翔', 'takahashi.sho'),
+  ('渡辺美咲', 'watanabe.misaki'), ('山本大輔', 'yamamoto.daisuke'),
+  ('中村さくら', 'nakamura.sakura'), ('小林拓也', 'kobayashi.takuya'),
+  ('加藤恵', 'kato.megumi'), ('吉田直樹', 'yoshida.naoki'),
+  ('山田花', 'yamada.hana'), ('佐々木亮', 'sasaki.ryo'),
+  ('山口真理', 'yamaguchi.mari'), ('松本潤', 'matsumoto.jun'),
+  ('井上葵', 'inoue.aoi'), ('木村大樹', 'kimura.daiki'),
+  ('林美優', 'hayashi.miyu'), ('清水翔太', 'shimizu.shota'),
+  ('森田健', 'morita.ken'), ('池田彩', 'ikeda.aya'),
+  ('Yuki Tanaka', 'yuki.tanaka'), ('Ken Sato', 'ken.sato'),
+  ('Ai Suzuki', 'ai.suzuki'), ('Sho Takahashi', 'sho.takahashi'),
+  ('Misaki Watanabe', 'misaki.watanabe'),
+  ('Daisuke Yamamoto', 'daisuke.yamamoto'),
+  ('Sakura Nakamura', 'sakura.nakamura'),
+  ('Takuya Kobayashi', 'takuya.kobayashi'),
+  ('Megumi Kato', 'megumi.kato'), ('Naoki Yoshida', 'naoki.yoshida'),
+];
+// (display name, handle base) — global people.
+const List<(String, String)> _exBotGlobal = <(String, String)>[
+  ('James Miller', 'james.miller'), ('Emma Wilson', 'emma.wilson'),
+  ('Liam Carter', 'liam.carter'), ('Sophia Reed', 'sophia.reed'),
+  ('Noah Brooks', 'noah.brooks'), ('Ava Turner', 'ava.turner'),
+  ('Lucas Hall', 'lucas.hall'), ('Mia Bennett', 'mia.bennett'),
+  ('Ethan Wright', 'ethan.wright'), ('Isabella Ford', 'isabella.ford'),
+  ('Mason Cole', 'mason.cole'), ('Harper Lane', 'harper.lane'),
+  ('Logan Pierce', 'logan.pierce'), ('Ella Grant', 'ella.grant'),
+  ('Jack Morgan', 'jack.morgan'), ('Grace Kelly', 'grace.kelly'),
+  ('Ryan Cooper', 'ryan.cooper'), ('Chloe Adams', 'chloe.adams'),
+  ('Adam Scott', 'adam.scott'), ('Lily Evans', 'lily.evans'),
+];
+
+_ExBot _exBotOf(String key) {
+  final int h = _exHash('$key|who');
+  final int roll = h % 100;
+  // 40% Bangladeshi, 30% Japanese, 30% global.
+  final List<(String, String)> pool =
+      roll < 40 ? _exBotBd : roll < 70 ? _exBotJp : _exBotGlobal;
+  final String lang = roll < 40 ? 'bn' : roll < 70 ? 'ja' : 'en';
+  final (String, String) who =
+      pool[_exHash('$key|name') % pool.length];
+  final int suffixRoll = _exHash('$key|suffix') % 100;
+  final String handle = suffixRoll < 45
+      ? who.$2
+      : suffixRoll < 75
+          ? '${who.$2}${_exHash('$key|num') % 90 + 10}'
+          : '${who.$2}_${_exHash('$key|num') % 900 + 100}';
+  return _ExBot.fromHandle(who.$1, handle, lang);
+}
+
+/// Notification bots (seeded int -> same identity machinery).
+_ExBot _exBotIdentity(int seed) => _exBotOf('notif|$seed');
+
+/// Rebuild a bot from stored name/handle/lang (persisted
+/// replies): stats/bio/DP all derive from the handle, so the
+/// profile page matches the comment tile exactly.
+_ExBot _exBotFromHandle(String name, String handle, String lang) =>
+    _ExBot.fromHandle(
+        name.isEmpty ? handle : name,
+        handle,
+        lang == 'bn' || lang == 'ja' ? lang : 'en');
+
+/// Bot DP pool: catalogue avatars, stride-sampled ONCE and
+/// cached (rebuilt only if the catalogue size changes), so
+/// rendering 100+ bot rows never rescans 48K profiles.
+/// Each bot's DP is seeded by handle: same face everywhere.
+List<String> _exBotDpPool = <String>[];
+int _exBotDpPoolFor = -1;
+
+List<String> _exBotDps() {
+  if (_exBotDpPoolFor == _exCatalogue.length) {
+    return _exBotDpPool;
+  }
+  final List<String> out = <String>[];
+  if (_exCatalogue.isNotEmpty) {
+    final int step =
+        (_exCatalogue.length / 360).ceil().clamp(1, 1 << 30);
+    for (int i = 0; i < _exCatalogue.length && out.length < 360;
+        i += step) {
+      // Small forward scan for an avatar at this stride slot.
+      for (int j = i;
+          j < _exCatalogue.length && j < i + step;
+          j++) {
+        final String a = _exCatalogue[j].avatar;
+        if (_exThumbUsable(a)) {
+          out.add(a);
+          break;
+        }
+      }
+    }
+  }
+  _exBotDpPool = out;
+  _exBotDpPoolFor = _exCatalogue.length;
+  return out;
+}
+
+String _exBotDpUrl(_ExBot bot) {
+  final List<String> pool = _exBotDps();
+  if (pool.isEmpty) return '';
+  return pool[_exHash('${bot.handle}|dp') % pool.length];
+}
+
+/// Bot DP: real photo when the catalogue is loaded (decoded
+/// small via ResizeImage so a long comment list stays
+/// lag-free), coloured initial only as the empty fallback —
+/// never a letter/icon over a loaded photo.
+Widget _exBotAvatar(_ExBot bot, double radius) {
+  return _exAvatar(_exBotDpUrl(bot), bot.name, radius,
+      bg: Color.fromARGB(
+          255,
+          60 + _exHash(bot.handle) % 140,
+          40 + _exHash('${bot.handle}|g') % 110,
+          90 + _exHash('${bot.handle}|b') % 140));
+}
+
+/// Catalogue-model commenters (Ruposh 2026-12-27): real
+/// catalogue ids comment alongside the bots. A seeded index
+/// into the already-loaded catalogue list is O(1) per slot
+/// (a few retries for a usable DP / fresh handle), never a
+/// 48K rescan per tile. Real handle/name/DP, blue tick by
+/// the model's real summed followers, English vulgar line —
+/// no fake BD/JP identity. The post owner never comments on
+/// their own post; a handle never repeats in one thread.
+_ExProfile? _exCatalogueCommenter(
+    String key, String owner, Set<String> seen) {
+  if (_exCatalogue.isEmpty) return null;
+  for (int t = 0; t < 24; t++) {
+    final _ExProfile p =
+        _exCatalogue[_exHash('$key|cat|$t') % _exCatalogue.length];
+    if (p.handle.isEmpty ||
+        p.handle == owner ||
+        seen.contains(p.handle) ||
+        !_exThumbUsable(p.avatar)) {
+      continue;
+    }
+    return p;
+  }
+  return null;
+}
+
+/// Handle -> catalogue profile, built once per catalogue
+/// load (persisted catalogue replies re-open the real
+/// profile page after restart without scanning per tile).
+Map<String, _ExProfile> _exCatByHandle = <String, _ExProfile>{};
+int _exCatByHandleFor = -1;
+
+_ExProfile? _exCatalogueByHandle(String handle) {
+  if (_exCatByHandleFor != _exCatalogue.length) {
+    _exCatByHandle = <String, _ExProfile>{
+      for (final _ExProfile p in _exCatalogue) p.handle: p,
+    };
+    _exCatByHandleFor = _exCatalogue.length;
+  }
+  return _exCatByHandle[handle];
+}
+
+/// Catalogue model DP in a comment tile: her real avatar,
+/// decoded small like bot DPs so the lazy list stays smooth.
+Widget _exModelAvatar(_ExProfile p, double radius) =>
+    _exAvatar(p.avatar, p.name.isEmpty ? p.handle : p.name, radius);
+
+/// Bot post thumbs: catalogue photo media, stride-sampled
+/// once + cached like the DP pool (no per-build 48K scan).
+List<_ExMedia> _exBotMediaPool = <_ExMedia>[];
+int _exBotMediaPoolFor = -1;
+
+List<_ExMedia> _exBotMedia() {
+  if (_exBotMediaPoolFor == _exCatalogue.length) {
+    return _exBotMediaPool;
+  }
+  final List<_ExMedia> out = <_ExMedia>[];
+  if (_exCatalogue.isNotEmpty) {
+    final int step =
+        (_exCatalogue.length / 240).ceil().clamp(1, 1 << 30);
+    for (int i = 0; i < _exCatalogue.length && out.length < 240;
+        i += step) {
+      for (int j = i;
+          j < _exCatalogue.length && j < i + step;
+          j++) {
+        _ExMedia? hit;
+        for (final _ExMedia m in _exCatalogue[j].media) {
+          if (!m.isVideo && _exThumbUsable(m.thumb)) {
+            hit = m;
+            break;
+          }
+        }
+        if (hit != null) {
+          out.add(hit);
+          break;
+        }
+      }
+    }
+  }
+  _exBotMediaPool = out;
+  _exBotMediaPoolFor = _exCatalogue.length;
+  return out;
+}
+
+/// Seeded unique bots for a followers/following list.
+List<_ExBot> _exBotCrowd(_ExBot self, String kind, int count) {
+  final List<_ExBot> out = <_ExBot>[];
+  final Set<String> seen = <String>{self.handle};
+  for (int i = 0; out.length < count && i < count * 4 + 40; i++) {
+    final _ExBot b = _exBotOf('${self.handle}|$kind|$i');
+    if (seen.add(b.handle)) out.add(b);
+  }
+  return out;
+}
+
+// ---- Following a bot: meta (name/lang) persists phone-local;
+// the follow mark itself rides exclusiveFollowed as
+// 'bot:<handle>' so it email-syncs with model follows and
+// the own-profile Following count/list can include bots. ----
+final ValueNotifier<Map<String, dynamic>> _exBotFollowMeta =
+    ValueNotifier<Map<String, dynamic>>(<String, dynamic>{});
+bool _exBotFollowLoaded = false;
+
+Future<void> _exLoadBotFollows() async {
+  if (_exBotFollowLoaded) return;
+  _exBotFollowLoaded = true;
+  try {
+    final String? raw = await getPref('exclusiveBotFollows');
+    if (raw != null && raw.isNotEmpty) {
+      final Object? v = jsonDecode(raw);
+      if (v is Map) {
+        _exBotFollowMeta.value = Map<String, dynamic>.from(v);
+      }
+    }
+  } catch (_) {}
+}
+
+bool _exBotFollowingNow(_ExBot bot) =>
+    exclusiveFollowed.has('bot:${bot.handle}') ||
+    _exBotFollowMeta.value.containsKey(bot.handle);
+
+_ExBot _exBotFollowedBot(String id) {
+  final String handle =
+      id.startsWith('bot:') ? id.substring(4) : id;
+  final Object? meta = _exBotFollowMeta.value[handle];
+  if (meta is Map) {
+    return _exBotFromHandle(
+        '${meta['name'] ?? handle}', handle, '${meta['lang'] ?? 'en'}');
+  }
+  return _exBotFromHandle(handle, handle, 'en');
+}
+
+Future<void> _exBotFollowTap(BuildContext context, _ExBot bot) async {
+  if (!_exSignedIn) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(tr('Sign in with Google to follow')),
+      action: SnackBarAction(
+        label: tr('Sign in'),
+        onPressed: () async {
+          final String code = await signInWithGoogle();
+          if (code == 'ok' && context.mounted) {
+            await _exSyncMarks();
+            await _exBotFollowTap(context, bot);
+          }
+        },
+      ),
+    ));
+    return;
+  }
+  await _exLoadBotFollows();
+  final bool was = _exBotFollowingNow(bot);
+  final Map<String, dynamic> next =
+      Map<String, dynamic>.from(_exBotFollowMeta.value);
+  if (was) {
+    next.remove(bot.handle);
+    if (exclusiveFollowed.has('bot:${bot.handle}')) {
+      await exclusiveFollowed.toggle('bot:${bot.handle}');
+    }
+  } else {
+    next[bot.handle] = <String, dynamic>{
+      'name': bot.name,
+      'lang': bot.lang,
+    };
+    if (!exclusiveFollowed.has('bot:${bot.handle}')) {
+      await exclusiveFollowed.toggle('bot:${bot.handle}');
+    }
+    _exBump('follows');
+  }
+  _exBotFollowMeta.value = next;
+  await setPref('exclusiveBotFollows', jsonEncode(next));
+}
+
+class _ExBotFollowButton extends StatelessWidget {
+  const _ExBotFollowButton({required this.bot});
+  final _ExBot bot;
+  @override
+  Widget build(BuildContext context) =>
+      ValueListenableBuilder<Set<String>>(
+        valueListenable: exclusiveFollowed.ids,
+        builder: (BuildContext context, Set<String> ids, Widget? _) =>
+            ValueListenableBuilder<Map<String, dynamic>>(
+          valueListenable: _exBotFollowMeta,
+          builder: (BuildContext context, Map<String, dynamic> meta,
+              Widget? _) {
+            final bool following = _exBotFollowingNow(bot);
+            return following
+                ? OutlinedButton(
+                    onPressed: () => _exBotFollowTap(context, bot),
+                    child: const Text('Following'))
+                : FilledButton(
+                    onPressed: () => _exBotFollowTap(context, bot),
+                    child: const Text('Follow'));
+          },
+        ),
+      );
+}
+
+void _openBotProfile(BuildContext context, _ExBot bot) {
+  if (!AdultGate.open) return;
+  _exLoadBotFollows();
+  pushOnce(context,
+      opaqueRoute<void>((_) => _ExBotProfileScreen(bot: bot)));
+}
+
+/// Bot followers/following list: lazy builder (only visible
+/// rows build/load DPs), tap a row = that bot's profile.
+class _ExBotListScreen extends StatelessWidget {
+  const _ExBotListScreen(
+      {required this.title, required this.bots, this.subtitle = ''});
+  final String title;
+  final List<_ExBot> bots;
+  final String subtitle;
+  @override
+  Widget build(BuildContext context) => _gateGuard(() => Scaffold(
+        appBar: AppBar(title: Text(title)),
+        body: bots.isEmpty
+            ? Center(child: Text(tr('Nothing here yet')))
+            : Column(
+                children: <Widget>[
+                  if (subtitle.isNotEmpty)
+                    Padding(
+                      padding:
+                          const EdgeInsets.fromLTRB(16, 10, 16, 2),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(subtitle,
+                            style: const TextStyle(
+                                fontSize: 12, color: Colors.grey)),
+                      ),
+                    ),
+                  Expanded(
+                    child: ListView.builder(
+                      cacheExtent: 300,
+                      itemCount: bots.length,
+                      itemBuilder: (BuildContext context, int i) {
+                        final _ExBot b = bots[i];
+                        return ListTile(
+                          leading: _exBotAvatar(b, 22),
+                          title: _exNameTick(b.name, b.followers),
+                          subtitle: Text('@${b.handle} · '
+                              '${_exCount(b.followers)} followers'),
+                          trailing: _ExBotFollowButton(bot: b),
+                          onTap: () => _openBotProfile(context, b),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+      ));
+}
+
+/// Own-profile Following when bots are in it: models + bots
+/// in one lazy list, each row opens the right profile.
+class _ExMixedFollowingScreen extends StatelessWidget {
+  const _ExMixedFollowingScreen({required this.models});
+  final List<_ExProfile> models;
+  @override
+  Widget build(BuildContext context) => _gateGuard(() => Scaffold(
+        appBar: AppBar(title: const Text('Following')),
+        body: ValueListenableBuilder<Set<String>>(
+          valueListenable: exclusiveFollowed.ids,
+          builder: (BuildContext context, Set<String> ids, Widget? _) {
+            final List<_ExBot> bots = <_ExBot>[
+              for (final String id in ids)
+                if (id.startsWith('bot:')) _exBotFollowedBot(id),
+            ];
+            final int total = models.length + bots.length;
+            if (total == 0) {
+              return Center(child: Text(tr('Nothing here yet')));
+            }
+            return ListView.builder(
+              cacheExtent: 300,
+              itemCount: total,
+              itemBuilder: (BuildContext context, int i) {
+                if (i < models.length) {
+                  final _ExProfile p = models[i];
+                  return ListTile(
+                    leading: _exAvatar(p.avatar, p.handle, 20),
+                    title: _exNameTick(p.handle, p.followers),
+                    subtitle: Text(
+                        '${_exCount(p.followers)} followers · ${p.sources}'),
+                    trailing: _ExFollowButton(handle: p.handle),
+                    onTap: () => _openProfile(context, p),
+                  );
+                }
+                final _ExBot b = bots[i - models.length];
+                return ListTile(
+                  leading: _exBotAvatar(b, 22),
+                  title: _exNameTick(b.name, b.followers),
+                  subtitle: Text('@${b.handle} · '
+                      '${_exCount(b.followers)} followers'),
+                  trailing: _ExBotFollowButton(bot: b),
+                  onTap: () => _openBotProfile(context, b),
+                );
+              },
+            );
+          },
+        ),
+      ));
+}
+
+/// Bot profile page (Ruposh 2026-12-27): DP, name + blue
+/// tick at 10K+, bio, posts/followers/following counts,
+/// Follow button, seeded post grid. Followers/Following
+/// open seeded bot lists (sample capped, count honest).
+class _ExBotProfileScreen extends StatelessWidget {
+  const _ExBotProfileScreen({required this.bot});
+  final _ExBot bot;
+
+  void _openCrowd(BuildContext context, String kind, int total) {
+    final int show = total < 120 ? total : 120;
+    final List<_ExBot> rows = _exBotCrowd(bot, kind, show);
+    pushOnce(
+        context,
+        opaqueRoute<void>((_) => _ExBotListScreen(
+            title: kind == 'followers' ? 'Followers' : 'Following',
+            bots: rows,
+            subtitle: rows.length < total
+                ? 'Showing ${rows.length} of ${_exCount(total)}'
+                : '')));
+  }
+
+  Widget _stat(String value, String label,
+          VoidCallback? onTap) =>
+      Expanded(
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(8),
+          child: Padding(
+            padding:
+                const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            child: Column(
+              children: <Widget>[
+                Text(value,
+                    style: const TextStyle(
+                        fontWeight: FontWeight.w800, fontSize: 17)),
+                Text(label, style: const TextStyle(fontSize: 12)),
+              ],
+            ),
+          ),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) => _gateGuard(() {
+        final List<_ExMedia> pool = _exBotMedia();
+        final List<_ExMedia> posts = <_ExMedia>[];
+        if (pool.isNotEmpty) {
+          final Random rnd =
+              Random(_exHash('${bot.handle}|grid'));
+          final Set<int> picked = <int>{};
+          while (posts.length < 12 &&
+              picked.length < pool.length) {
+            final int at = rnd.nextInt(pool.length);
+            if (picked.add(at)) posts.add(pool[at]);
+          }
+        }
+        final _ExProfile asProfile = _ExProfile(bot.handle, bot.name,
+            _exBotDpUrl(bot), bot.followers, bot.posts, '', bot.bio,
+            posts);
+        return Scaffold(
+          appBar: AppBar(
+              title: _exNameTick('@${bot.handle}', bot.followers)),
+          body: ListView(
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.all(16),
+                child: Row(
+                  children: <Widget>[
+                    _exBotAvatar(bot, 42),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Row(
+                        children: <Widget>[
+                          _stat('${bot.posts}', 'posts', null),
+                          _stat(
+                              _exCount(bot.followers),
+                              'followers',
+                              () => _openCrowd(
+                                  context, 'followers', bot.followers)),
+                          _stat(
+                              _exCount(bot.following),
+                              'following',
+                              () => _openCrowd(
+                                  context, 'following', bot.following)),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    _exNameTick(bot.name, bot.followers,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w800)),
+                    if (bot.bio.isNotEmpty) Text(bot.bio),
+                    const SizedBox(height: 10),
+                    SizedBox(
+                        width: double.infinity,
+                        child: _ExBotFollowButton(bot: bot)),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              const Divider(height: 1),
+              if (posts.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Center(
+                      child: Text('No posts yet',
+                          style: TextStyle(color: Colors.grey))),
+                )
+              else
+                GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  padding: const EdgeInsets.all(2),
+                  gridDelegate:
+                      const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 3,
+                    mainAxisSpacing: 2,
+                    crossAxisSpacing: 2,
+                  ),
+                  itemCount: posts.length,
+                  itemBuilder: (BuildContext context, int i) =>
+                      InkWell(
+                    onTap: () => _exPlayMedia(
+                        context, asProfile, posts[i],
+                        gallery: posts),
+                    child: _ChainImage(
+                        candidates: _photoCandidates(posts[i].thumb),
+                        cacheWidth: 300,
+                        placeholder: (BuildContext c, bool loading) =>
+                            const Center(
+                                child: Icon(Icons.photo))),
+                  ),
+                ),
+            ],
+          ),
+        );
+      });
+}
+
+// (en, bn, ja) fragment triples — vulgar/explicit, Ruposh rule.
+const List<(String, String, String)> _exBotOpen3 =
+    <(String, String, String)>[
+  ('Fuck,', 'উফ্,', 'やばい、'),
+  ('God damn,', 'হায়রে,', 'マジで、'),
+  ('Damn baby,', 'সোনা,', 'ねえ、'),
+  ('Holy shit,', 'ওরে বাবা,', 'すごい、'),
+  ('Listen slut,', 'শোন মাগি,', '聞いて、'),
+  ('Dirty girl,', 'নোংরা মেয়ে,', 'エッチな子、'),
+  ('Bad girl,', 'খারাপ মেয়ে,', '悪い子、'),
+  ('On your knees,', 'হাঁটু গেড়ে বস,', 'ひざまずいて、'),
+  ('Come here,', 'এদিকে আয়,', 'こっち来て、'),
+  ('No way,', 'অসম্ভব,', '信じられない、'),
+  ('Wow,', 'ওয়াও,', 'わあ、'),
+  ('Such a slut,', 'কী মাগি রে,', 'なんて子、'),
+];
+const List<(String, String, String)> _exBotMid3 =
+    <(String, String, String)>[
+  ('that ass is unreal', 'ওই পাছাটা অবিশ্বাস্য', 'そのお尻は信じられない'),
+  ('those tits deserve worship', 'ওই দুধ দুটো পূজা পাওয়ার যোগ্য',
+      'その胸は崇拝に値する'),
+  ('that body was made to be fucked hard',
+      'ওই শরীরটা জোরে চোদার জন্যই বানানো', 'その体は激しく愛されるためにある'),
+  ('imagine that mouth on me', 'ওই মুখটা আমার উপর ভাবলেই হয়',
+      'その口を想像するだけで'),
+  ('that pussy looks tight and wet', 'ভোদাটা টাইট আর ভেজা লাগছে',
+      'あそこが濡れて見える'),
+  ('such a fuckable body', 'কী চোদনযোগ্য শরীর', 'なんて魅力的な体'),
+  ('those hips were built for getting pounded',
+      'ওই কোমরটা ধাক্কা খাওয়ার জন্যই', 'その腰はたまらない'),
+  ('I need you naked and begging', 'তোকে ন্যাংটা হয়ে ভিক্ষা চাইতে দেখতে চাই',
+      '裸でお願いしてほしい'),
+  ('every inch of you is fucking gorgeous',
+      'তোর প্রতিটা ইঞ্চি মারাত্মক সুন্দর', '全部が本当に美しい'),
+  ('ride me until you cannot walk tomorrow',
+      'আমার উপর চড়ে কাল হাঁটতে পারবি না', '明日歩けなくなるまで乗って'),
+  ('such a good cock-hungry slut', 'কী ভালো ধোন-পাগল মাগি',
+      'なんて欲しがりな子'),
+  ('I would fill every hole', 'সব গর্ত ভরে দিতাম', '全部埋めてあげたい'),
+  ('moan my name while I ruin you', 'আমি তোকে শেষ করার সময় আমার নাম ধরে ডাক',
+      '私の名前を呼んで'),
+  ('post the uncensored one already', 'আনসেন্সরডটা এবার পোস্ট কর',
+      '無修正を早く投稿して'),
+  ('beg for it like a desperate bitch', 'মরিয়া মাগির মতো ভিক্ষা চা',
+      '必死にお願いして'),
+  ('your body is pure sin', 'তোর শরীরটাই পাপ', 'その体は罪そのもの'),
+  ('I would spank that ass red', 'ওই পাছায় চড় মেরে লাল করে দিতাম',
+      'そのお尻を叩きたい'),
+  ('those lips were made for sucking', 'ওই ঠোঁট চোষার জন্যই বানানো',
+      'その唇は吸うためにある'),
+  ('you are sex on legs', 'তুই হাঁটা-চলা সেক্স', '歩くセックスみたい'),
+  ('show us how deep you can take it', 'দেখা কত গভীরে নিতে পারিস',
+      'どれだけ深くできるか見せて'),
+  ('I want to fuck you all night, slut',
+      'সারারাত তোকে চুদতে চাই মাগি', '一晩中愛したい'),
+  ('that wet pussy is begging for my cock',
+      'ওই ভেজা ভোদা আমার ধোনের জন্য কাঁদছে', '濡れたあそこが欲しがってる'),
+  ('suck it like you mean it, whore',
+      'মন দিয়ে চোষ মাগি', '本気で吸って'),
+  ('your ass cheeks clapping drives me mad',
+      'তোর পাছার থাপ্পড়ে পাগল হয়ে যাই', 'そのお尻の音で狂いそう'),
+  ('I would breed that tight little pussy',
+      'ওই টাইট ভোদায় বীজ ঢেলে দিতাম', 'その中に注ぎたい'),
+  ('moan louder, dirty bitch', 'আরো জোরে আহ্ কর নোংরা মাগি',
+      'もっと大きな声で喘いで'),
+  ('those bouncing tits made me cum already',
+      'ওই লাফানো দুধ দেখেই মাল বেরিয়ে গেছে', 'その胸でイってしまった'),
+  ('bend over and take it deep, slut',
+      'ঝুঁকে গভীরে নে মাগি', '曲がって深く受けて'),
+];
+const List<(String, String, String)> _exBotEnd3 =
+    <(String, String, String)>[
+  ('🍑🔥', '🍑🔥', '🍑🔥'),
+  ('you dirty slut', 'তুই নোংরা মাগি', 'エッチな子'),
+  ('more please', 'আরো চাই', 'もっとちょうだい'),
+  ('I am hard as fuck', 'আমারটা শক্ত হয়ে গেছে', 'もう我慢できない'),
+  ('cum for us', 'আমাদের জন্য ঝর', '私たちのためにイって'),
+  ('keep posting like this', 'এমনই পোস্ট করতে থাক', 'このまま投稿し続けて'),
+  ('holy fuck', 'ওরে চোদন', 'すごすぎる'),
+  ('all night long', 'সারারাত ধরে', '一晩中'),
+  ('instant save', 'সেভ করে ফেললাম', '即保存した'),
+  ('do not stop', 'থামিস না', '止まらないで'),
+];
+const List<(String, String, String)> _exBotReply3 =
+    <(String, String, String)>[
+  ('finally someone said it, this slut is unreal 🔥',
+      'অবশেষে কেউ বলল, এই মাগিটা অবিশ্বাস্য 🔥', 'やっと言ってくれた、この子はすごい 🔥'),
+  ('bro knows, that ass deserves a religion',
+      'ভাই জানে, ওই পাছা ধর্ম পাওয়ার যোগ্য', '兄貴は分かってる、そのお尻は宗教レベル'),
+  ('you are so right, I would ruin her too',
+      'তুই ঠিক বলেছিস, আমিও ওকে শেষ করতাম', 'その通り、私もそうしたい'),
+  ('horny minds think alike 😈', 'কামুক মন একই ভাবে 😈',
+      'エッチな頭は同じことを考える 😈'),
+  ('exactly, she was made to be used hard',
+      'ঠিক, ওকে জোরে ব্যবহারের জন্যই বানানো', 'その通り、彼女はそうされるためにいる'),
+  ('this comment made me even harder, fuck',
+      'এই কমেন্টে আরো শক্ত হয়ে গেলাম', 'このコメントでさらに興奮した'),
+  ('king behaviour, she is begging for it',
+      'রাজার মতো কথা, ও নিজেই চাইছে', '王様みたい、彼女も欲しがってる'),
+  ('we are all stroking to the same slut tonight',
+      'আজ রাতে সবাই একই মাগিকে দেখে হাত মারছি', '今夜みんな同じ子を見てる'),
+  ('true, those tits should be illegal',
+      'সত্যি, ওই দুধ বেআইনি হওয়া উচিত', '本当、その胸は違法レベル'),
+  ('respect, that pussy is a masterpiece',
+      'সম্মান, ওই ভোদা একটা শিল্পকর্ম', '尊敬する、あそこは芸術作品'),
+  ('she loves comments like yours, keep going',
+      'ও তোর মতো কমেন্টই ভালোবাসে, চালিয়ে যা',
+      '彼女はあなたのコメントが大好き、続けて'),
+  ('facts, I would fill her up too', 'সত্য কথা, আমিও ভরে দিতাম',
+      '事実、私も埋めたい'),
+  ('bro said it, that slut needs a hard fuck tonight',
+      'ভাই ঠিক বলেছে, এই মাগির আজ জোরে চোদন দরকার',
+      '兄貴の言う通り、今夜彼女は激しくされたい'),
+  ('same here, stroking to her pussy right now',
+      'আমিও এখন ওর ভোদা দেখে হাত মারছি', '私も今彼女を見てる'),
+  ('she is a born whore and we all love it',
+      'ও জন্মগত মাগি আর আমরা সবাই সেটা ভালোবাসি',
+      '彼女は生まれつきで、みんな大好き'),
+];
+
+String _exFrag((String, String, String) f, String lang) =>
+    lang == 'bn' ? f.$2 : lang == 'ja' ? f.$3 : f.$1;
+
+/// (text in bot language, translation). BD/JP lines translate
+/// to English; English lines translate to Bangla — the toggle
+/// always has a real translation to show.
+(String, String) _exBotLine3(String key, String lang) {
+  final (String, String, String) o =
+      _exBotOpen3[_exHash('$key|o') % _exBotOpen3.length];
+  final (String, String, String) m =
+      _exBotMid3[_exHash('$key|m') % _exBotMid3.length];
+  final (String, String, String) e =
+      _exBotEnd3[_exHash('$key|e') % _exBotEnd3.length];
+  final String text =
+      '${_exFrag(o, lang)} ${_exFrag(m, lang)}, ${_exFrag(e, lang)}';
+  final String transLang = lang == 'en' ? 'bn' : 'en';
+  final String trans = '${_exFrag(o, transLang)} '
+      '${_exFrag(m, transLang)}, ${_exFrag(e, transLang)}';
+  return (text, trans);
+}
+
+(String, String) _exBotReplyLine(String key, String lang) {
+  final (String, String, String) r =
+      _exBotReply3[_exHash(key) % _exBotReply3.length];
+  return (_exFrag(r, lang), _exFrag(r, lang == 'en' ? 'bn' : 'en'));
+}
+
+
+/// Persisted user threads: identity -> {mine:[...], liked:[...]}.
+/// mine entry: {id,parent,text,ts,seed,replies:[{name,text,ts,seed}]}
+/// parent '' = top-level, 'f<at>' = reply under bot comment <at>.
+Map<String, dynamic> _exThreads = <String, dynamic>{};
+bool _exThreadsLoaded = false;
+
+Future<void> _exLoadThreads() async {
+  if (_exThreadsLoaded) return;
+  _exThreadsLoaded = true;
+  try {
+    final String? raw = await getPref('exclusiveThreads');
+    if (raw != null && raw.isNotEmpty) {
+      final Object? v = jsonDecode(raw);
+      if (v is Map) {
+        _exThreads = Map<String, dynamic>.from(v);
+      }
+    }
+  } catch (_) {}
+}
+
+void _exSaveThreads() =>
+    setPref('exclusiveThreads', jsonEncode(_exThreads));
+
+Map<String, dynamic> _exThread(String identity) {
+  final Object? hit = _exThreads[identity];
+  if (hit is Map) return Map<String, dynamic>.from(hit);
+  final Map<String, dynamic> fresh = <String, dynamic>{
+    'mine': <dynamic>[],
+    'liked': <dynamic>[],
+  };
+  _exThreads[identity] = fresh;
+  return fresh;
+}
+
+void _exComments(BuildContext context, int seed, String identity) {
+  _exLoadUser();
   showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
-    builder: (BuildContext context) => StatefulBuilder(
-      builder: (BuildContext context, StateSetter setSheet) {
-        final List<String> mine =
-            _exLocalComments[key] ?? <String>[];
-        return Padding(
-          padding: EdgeInsets.only(
-              bottom: MediaQuery.of(context).viewInsets.bottom),
-          child: SizedBox(
-            height: MediaQuery.of(context).size.height * 0.62,
+    builder: (BuildContext context) =>
+        _ExCommentsSheet(seed: seed, identity: identity),
+  );
+}
+
+class _ExCommentsSheet extends StatefulWidget {
+  const _ExCommentsSheet({required this.seed, required this.identity});
+  final int seed;
+  final String identity;
+  @override
+  State<_ExCommentsSheet> createState() => _ExCommentsState();
+}
+
+class _ExCommentsState extends State<_ExCommentsSheet> {
+  // More bots (Ruposh 2026-12-27), no lag: the sheet is a
+  // lazy builder, so only visible tiles build / load DPs.
+  static const int _botCount = 120;
+  final TextEditingController _ctl = TextEditingController();
+  final FocusNode _focus = FocusNode();
+  Timer? _tick;
+  bool _ready = false;
+  String _replyParent = '';
+  final Set<String> _translated = <String>{};
+  String _replyLabel = '';
+
+  String get _identity => widget.identity;
+  Map<String, dynamic> get _thread => _exThread(_identity);
+  List<dynamic> get _mine =>
+      (_thread['mine'] as List<dynamic>? ?? <dynamic>[]);
+  Set<String> get _liked => <String>{
+        for (final dynamic e
+            in (_thread['liked'] as List<dynamic>? ?? <dynamic>[]))
+          '$e',
+      };
+
+  @override
+  void initState() {
+    super.initState();
+    _exLoadThreads().then((_) {
+      if (mounted) setState(() => _ready = true);
+    });
+    // Bot replies land + bot likes grow while the sheet is open.
+    _tick = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    _ctl.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  void _toggleLike(String key) {
+    final Set<String> liked = _liked;
+    final bool turningOn = !liked.contains(key);
+    if (turningOn) {
+      liked.add(key);
+      _exBump('commentLikes');
+    } else {
+      liked.remove(key);
+    }
+    final Map<String, dynamic> thread = _thread;
+    thread['liked'] = liked.toList();
+    _exThreads[_identity] = thread;
+    _exSaveThreads();
+    setState(() {});
+  }
+
+  /// Bots reply to the user: 2-4 staggered vulgar replies,
+  /// persisted with future timestamps so they keep arriving
+  /// even if the sheet is closed and reopened later.
+  List<Map<String, dynamic>> _makeBotReplies(String id, int now) {
+    final int count = 2 + _exHash('$id|rc') % 3;
+    const List<int> delays = <int>[6000, 22000, 50000, 110000];
+    final String owner = _identity.split('|').first;
+    final Set<String> seen = <String>{};
+    return <Map<String, dynamic>>[
+      for (int i = 0; i < count; i++)
+        () {
+          final String key = '$_identity|reply|$id|$i';
+          // Same mix as the thread: ~30% catalogue models
+          // reply to the user too, English line, real DP.
+          final _ExProfile? model =
+              _exHash('$key|mix') % 100 < 30
+                  ? _exCatalogueCommenter(key, owner, seen)
+                  : null;
+          if (model != null) {
+            seen.add(model.handle);
+            final (String, String) line =
+                _exBotReplyLine(key, 'en');
+            return <String, dynamic>{
+              'name': model.name.isEmpty ? model.handle : model.name,
+              'handle': model.handle,
+              'verified': _exVerified(model.followers) ? 1 : 0,
+              'lang': 'en',
+              'cat': 1,
+              'avatar': model.avatar,
+              'followers': model.followers,
+              'text': line.$1,
+              'trans': line.$2,
+              'ts': now + delays[i] + _exHash('$id|d|$i') % 5000,
+              'seed': _exHash(key),
+            };
+          }
+          // Unique in this reply set too (a bot handle could
+          // otherwise repeat across the 2-4 replies).
+          _ExBot bot = _exBotOf(key);
+          for (int t = 1; seen.contains(bot.handle) && t < 9; t++) {
+            bot = _exBotOf('$key|dup$t');
+          }
+          seen.add(bot.handle);
+          final (String, String) line =
+              _exBotReplyLine(key, bot.lang);
+          return <String, dynamic>{
+            'name': bot.name,
+            'handle': bot.handle,
+            'verified': bot.verified ? 1 : 0,
+            'lang': bot.lang,
+            'text': line.$1,
+            'trans': line.$2,
+            'ts': now + delays[i] + _exHash('$id|d|$i') % 5000,
+            'seed': _exHash(key),
+          };
+        }(),
+    ];
+  }
+
+  void _post() {
+    final String text = _ctl.text.trim();
+    if (text.isEmpty || !_ready) return;
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    final String id = '$now-${_exHash('$_identity|$now|$text')}';
+    final Map<String, dynamic> entry = <String, dynamic>{
+      'id': id,
+      'parent': _replyParent,
+      'text': text,
+      'ts': now,
+      'seed': _exHash(id),
+      'replies': _makeBotReplies(id, now),
+    };
+    final Map<String, dynamic> thread = _thread;
+    final List<dynamic> mine = List<dynamic>.from(_mine)
+      ..insert(0, entry);
+    thread['mine'] = mine;
+    _exThreads[_identity] = thread;
+    _exSaveThreads();
+    _exBump('comments');
+    setState(() {
+      _ctl.clear();
+      _replyParent = '';
+      _replyLabel = '';
+    });
+  }
+
+  /// Bot likes on a user comment/reply: seeded base, then a
+  /// fast climb with age so the user sees bots liking them.
+  int _botLikes(int seed, int ts) {
+    final int ageSec =
+        (DateTime.now().millisecondsSinceEpoch - ts) ~/ 1000;
+    final int climb = ageSec < 0 ? 0 : ageSec ~/ 12 + ageSec ~/ 90;
+    return seed % 23 + (climb > 480 ? 480 : climb);
+  }
+
+  String _ago(int ts) {
+    final int sec =
+        (DateTime.now().millisecondsSinceEpoch - ts) ~/ 1000;
+    if (sec < 60) return 'now';
+    if (sec < 3600) return '${sec ~/ 60}m';
+    if (sec < 86400) return '${sec ~/ 3600}h';
+    return '${sec ~/ 86400}d';
+  }
+
+  Widget _tile({
+    required Widget avatar,
+    required String name,
+    required String text,
+    required int likes,
+    required String likeKey,
+    required String ago,
+    required VoidCallback onReply,
+    bool indent = false,
+    String handle = '',
+    bool verified = false,
+    String translation = '',
+    VoidCallback? onProfile,
+  }) {
+    final bool liked = _liked.contains(likeKey);
+    final bool showTrans = translation.isNotEmpty &&
+        translation != text &&
+        _translated.contains(likeKey);
+    return Padding(
+      padding: EdgeInsets.fromLTRB(indent ? 56 : 16, 7, 8, 7),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          InkWell(
+              onTap: onProfile,
+              borderRadius: BorderRadius.circular(20),
+              child: avatar),
+          const SizedBox(width: 10),
+          Expanded(
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                const Padding(
-                  padding: EdgeInsets.all(12),
-                  child: Text('Comments',
-                      style: TextStyle(fontWeight: FontWeight.w800)),
-                ),
-                Expanded(
-                  child: ListView.builder(
-                    itemCount: mine.length + 24,
-                    itemBuilder: (BuildContext context, int i) {
-                      if (i < mine.length) {
-                        return ListTile(
-                          leading: const CircleAvatar(
-                              child: Icon(Icons.person)),
-                          title: const Text('you',
-                              style:
-                                  TextStyle(fontWeight: FontWeight.w700)),
-                          subtitle: Text(mine[i]),
-                        );
-                      }
-                      final int h = _exHash('$seed-${i - mine.length}');
-                      return ListTile(
-                        leading: const CircleAvatar(
-                            child: Icon(Icons.person)),
-                        title: Text('user${h % 90000 + 10000}',
+                Row(
+                  children: <Widget>[
+                    Flexible(
+                      child: InkWell(
+                        onTap: onProfile,
+                        child: Text(name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                                fontWeight: FontWeight.w700)),
-                        subtitle: Text(lines[h % lines.length]),
-                        trailing: Text('${_exCount(h % 5000)} ♥'),
-                      );
-                    },
-                  ),
+                                fontWeight: FontWeight.w700,
+                                fontSize: 13)),
+                      ),
+                    ),
+                    if (verified)
+                      const Padding(
+                        padding: EdgeInsets.only(left: 3),
+                        child: Icon(Icons.verified,
+                            size: 14, color: Color(0xFF0095F6)),
+                      ),
+                    if (handle.isNotEmpty)
+                      Flexible(
+                        child: Text('  @$handle',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 11.5, color: Colors.grey)),
+                      ),
+                  ],
                 ),
-                Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: TextField(
-                          controller: ctl,
-                          decoration: const InputDecoration(
-                            hintText: 'Add a comment…',
-                            isDense: true,
-                            border: OutlineInputBorder(
-                                borderRadius:
-                                    BorderRadius.all(Radius.circular(24))),
-                          ),
-                        ),
+                Text(showTrans ? translation : text,
+                    style: const TextStyle(fontSize: 14)),
+                if (translation.isNotEmpty && translation != text)
+                  InkWell(
+                    onTap: () => setState(() {
+                      if (!_translated.remove(likeKey)) {
+                        _translated.add(likeKey);
+                      }
+                    }),
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                          showTrans
+                              ? 'Show original'
+                              : 'See translation',
+                          style: const TextStyle(
+                              fontSize: 11.5,
+                              color: Colors.grey,
+                              fontWeight: FontWeight.w600)),
+                    ),
+                  ),
+                Row(
+                  children: <Widget>[
+                    Text('$ago · ${_exCount(likes + (liked ? 1 : 0))} likes',
+                        style: const TextStyle(
+                            fontSize: 11.5, color: Colors.grey)),
+                    TextButton(
+                      onPressed: onReply,
+                      style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8)),
+                      child: const Text('Reply',
+                          style: TextStyle(fontSize: 12)),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            icon: Icon(
+                liked ? Icons.favorite : Icons.favorite_border,
+                size: 18,
+                color: liked ? Colors.red : Colors.grey),
+            onPressed: () => _toggleLike(likeKey),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _startReply(String parent, String label) {
+    setState(() {
+      _replyParent = parent;
+      _replyLabel = label;
+    });
+    _focus.requestFocus();
+  }
+
+  List<Widget> _mineWidgets(Map<dynamic, dynamic> entry,
+      {required bool indent}) {
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    final String id = '${entry['id']}';
+    final int ts = (entry['ts'] as num?)?.toInt() ?? now;
+    final int seed = (entry['seed'] as num?)?.toInt() ?? 0;
+    final _ExUserProfile? u = _exUser.value;
+    final List<Widget> out = <Widget>[
+      _tile(
+        avatar: _exUserAvatar(17),
+        name: u == null
+            ? 'you'
+            : u.name.isNotEmpty
+                ? u.name
+                : '@${u.username}',
+        handle: u?.username ?? '',
+        verified: _exVerified(_exUserFollowers()),
+        text: '${entry['text'] ?? ''}',
+        likes: _botLikes(seed, ts),
+        likeKey: 'm$id',
+        ago: _ago(ts),
+        indent: indent,
+        onReply: () => _startReply(
+            '${entry['parent'] ?? ''}',
+            u == null ? 'you' : '@${u.username}'),
+      ),
+    ];
+    final List<dynamic> replies =
+        entry['replies'] as List<dynamic>? ?? <dynamic>[];
+    for (int i = 0; i < replies.length; i++) {
+      final Object? r = replies[i];
+      if (r is! Map) continue;
+      final int rts = (r['ts'] as num?)?.toInt() ?? 0;
+      if (rts > now) continue; // bot has not "arrived" yet
+      final int rseed = (r['seed'] as num?)?.toInt() ?? 0;
+      final _ExBot rbot = _exBotFromHandle('${r['name'] ?? 'bot'}',
+          '${r['handle'] ?? ''}', '${r['lang'] ?? 'en'}');
+      // Catalogue reply: real profile (map hit normally;
+      // stored fields stand in before the catalogue loads).
+      final _ExProfile? rmodel = r['cat'] == 1
+          ? _exCatalogueByHandle(rbot.handle) ??
+              _ExProfile(
+                  rbot.handle,
+                  rbot.name,
+                  '${r['avatar'] ?? ''}',
+                  (r['followers'] as num?)?.toInt() ?? 0,
+                  0,
+                  '',
+                  '',
+                  const <_ExMedia>[])
+          : null;
+      out.add(_tile(
+        avatar: rmodel != null
+            ? _exModelAvatar(rmodel, 17)
+            : _exBotAvatar(rbot, 17),
+        name: rbot.name,
+        handle: rbot.handle,
+        verified: rmodel != null
+            ? _exVerified(rmodel.followers)
+            : rbot.verified,
+        onProfile: () => rmodel != null
+            ? _openProfile(context, rmodel)
+            : _openBotProfile(context, rbot),
+        translation: '${r['trans'] ?? ''}',
+        text: '${r['text'] ?? ''}',
+        likes: _botLikes(rseed, rts),
+        likeKey: 'r$id:$i',
+        ago: _ago(rts),
+        indent: true,
+        onReply: () => _startReply(
+            '${entry['parent'] ?? ''}', '${r['name'] ?? 'bot'}'),
+      ));
+    }
+    return out;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Lazy row builders: 120 bots cost nothing until scrolled
+    // to (no eager 120-tile build, no 120 DP loads at open).
+    final List<Widget Function()> rows = <Widget Function()>[];
+    if (_ready) {
+      final List<Map<dynamic, dynamic>> mine =
+          <Map<dynamic, dynamic>>[
+        for (final dynamic e in _mine)
+          if (e is Map) e,
+      ];
+      // User top-level comments first, newest on top.
+      for (final Map<dynamic, dynamic> e in mine) {
+        if ('${e['parent'] ?? ''}'.isEmpty) {
+          for (final Widget w in _mineWidgets(e, indent: false)) {
+            rows.add(() => w);
+          }
+        }
+      }
+      // Then the commenter crowd, each with the user's
+      // replies under it: majority bots (BD/JP/EN vulgar +
+      // translation), ~30% real catalogue models (Ruposh
+      // 2026-12-27). Seeded per post + slot, so the mix is
+      // stable on reopen and different posts differ; bot
+      // slots keep their old identity, so existing replies/
+      // likes under f<at> mostly stay under the same bot.
+      // Unique handles across both pools (nobody comments
+      // twice in one sheet), except a commenter the user
+      // already replied to always stays.
+      final String owner = _identity.split('|').first;
+      final Set<String> seenHandles = <String>{};
+      int shown = 0;
+      for (int at = 0; shown < _botCount && at < _botCount * 4;
+          at++) {
+        final String key = '$_identity|bot|$at';
+        final bool hasReply = mine.any((Map<dynamic, dynamic> e) =>
+            '${e['parent'] ?? ''}' == 'f$at');
+        final _ExProfile? model = _exHash('$key|mix') % 100 < 30
+            ? _exCatalogueCommenter(key, owner, seenHandles)
+            : null;
+        final _ExBot bot = _exBotOf(key);
+        final String handle = model?.handle ?? bot.handle;
+        if (!hasReply && !seenHandles.add(handle)) continue;
+        seenHandles.add(handle);
+        shown++;
+        final int atF = at;
+        final (String, String) line =
+            _exBotLine3(key, model != null ? 'en' : bot.lang);
+        final int h = _exHash('$key|like');
+        final String name = model == null
+            ? bot.name
+            : model.name.isEmpty
+                ? model.handle
+                : model.name;
+        rows.add(() => _tile(
+              avatar: model != null
+                  ? _exModelAvatar(model, 17)
+                  : _exBotAvatar(bot, 17),
+              name: name,
+              handle: handle,
+              verified: model != null
+                  ? _exVerified(model.followers)
+                  : bot.verified,
+              translation: line.$2,
+              text: line.$1,
+              likes: h % 5000,
+              likeKey: 'f$atF',
+              ago: '${1 + h % 23}h',
+              onReply: () => _startReply('f$atF', name),
+              onProfile: () => model != null
+                  ? _openProfile(context, model)
+                  : _openBotProfile(context, bot),
+            ));
+        for (final Map<dynamic, dynamic> e in mine) {
+          if ('${e['parent'] ?? ''}' == 'f$atF') {
+            for (final Widget w in _mineWidgets(e, indent: true)) {
+              rows.add(() => w);
+            }
+          }
+        }
+      }
+    }
+    return Padding(
+      padding: EdgeInsets.only(
+          bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: SizedBox(
+        height: MediaQuery.of(context).size.height * 0.72,
+        child: Column(
+          children: <Widget>[
+            const Padding(
+              padding: EdgeInsets.all(12),
+              child: Text('Comments',
+                  style: TextStyle(fontWeight: FontWeight.w800)),
+            ),
+            Expanded(
+              child: !_ready
+                  ? const Center(child: CircularProgressIndicator())
+                  : ListView.builder(
+                      cacheExtent: 300,
+                      itemCount: rows.length,
+                      itemBuilder: (BuildContext context, int i) =>
+                          rows[i](),
+                    ),
+            ),
+            if (_replyLabel.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 8, 0),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                        child: Text('Replying to $_replyLabel',
+                            style: const TextStyle(
+                                fontSize: 12, color: Colors.grey))),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.close, size: 16),
+                      onPressed: () => setState(() {
+                        _replyParent = '';
+                        _replyLabel = '';
+                      }),
+                    ),
+                  ],
+                ),
+              ),
+            Padding(
+              padding: const EdgeInsets.all(8),
+              child: Row(
+                children: <Widget>[
+                  _exUserAvatar(17),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _ctl,
+                      focusNode: _focus,
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: (_) => _post(),
+                      decoration: const InputDecoration(
+                        hintText: 'Add a comment…',
+                        isDense: true,
+                        border: OutlineInputBorder(
+                            borderRadius: BorderRadius.all(
+                                Radius.circular(24))),
                       ),
-                      IconButton(
-                        icon: const Icon(Icons.send),
-                        onPressed: () {
-                          final String t = ctl.text.trim();
-                          if (t.isEmpty) return;
-                          setSheet(() {
-                            (_exLocalComments[key] ??= <String>[])
-                                .insert(0, t);
-                            ctl.clear();
-                          });
-                        },
-                      ),
-                    ],
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.send),
+                    onPressed: _post,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Profile setup / edit (Ruposh 2026-12-27): username, name,
+/// bio and DP. No image-picker dependency in the app, so the
+/// DP is picked from catalogue avatars or an image URL (or the
+/// initial letter). Username must be free in the catalogue.
+class _ExProfileSetup extends StatefulWidget {
+  const _ExProfileSetup({required this.all, required this.initial});
+  final List<_ExProfile> all;
+  final _ExUserProfile? initial;
+  @override
+  State<_ExProfileSetup> createState() => _ExProfileSetupState();
+}
+
+class _ExProfileSetupState extends State<_ExProfileSetup> {
+  late final TextEditingController _username =
+      TextEditingController(text: widget.initial?.username ?? '');
+  late final TextEditingController _name =
+      TextEditingController(text: widget.initial?.name ?? '');
+  late final TextEditingController _bio =
+      TextEditingController(text: widget.initial?.bio ?? '');
+  late final TextEditingController _avatarUrl =
+      TextEditingController(text: widget.initial?.avatar ?? '');
+  late String _avatar = widget.initial?.avatar ?? '';
+  String _error = '';
+
+  @override
+  void dispose() {
+    _username.dispose();
+    _name.dispose();
+    _bio.dispose();
+    _avatarUrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickAvatar() async {
+    final Set<String> seen = <String>{};
+    final List<String> options = <String>[];
+    for (final _ExProfile p in widget.all) {
+      if (p.avatar.isNotEmpty && seen.add(p.avatar)) {
+        options.add(p.avatar);
+        if (options.length >= 90) break;
+      }
+    }
+    final String? picked = await showDialog<String>(
+      context: context,
+      builder: (BuildContext context) => AlertDialog(
+        title: const Text('Choose profile picture'),
+        content: SizedBox(
+          width: double.maxFinite,
+          height: 420,
+          child: GridView.builder(
+            shrinkWrap: true,
+            gridDelegate:
+                const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 4,
+                    mainAxisSpacing: 8,
+                    crossAxisSpacing: 8),
+            itemCount: options.length,
+            itemBuilder: (BuildContext context, int i) => InkWell(
+              onTap: () => Navigator.of(context).pop(options[i]),
+              child: _exAvatar(options[i], '?', 20),
+            ),
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(''),
+            child: const Text('No picture'),
+          ),
+        ],
+      ),
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        _avatar = picked;
+        _avatarUrl.text = picked;
+      });
+    }
+  }
+
+  Future<void> _save() async {
+    final String username =
+        _username.text.trim().toLowerCase().replaceFirst('@', '');
+    if (!RegExp(r'^[a-z0-9_.]{3,24}$').hasMatch(username)) {
+      setState(() => _error =
+          'Username: 3-24 letters, numbers, dot or underscore.');
+      return;
+    }
+    final bool taken = widget.all.any((_ExProfile p) =>
+        p.handle.toLowerCase() == username &&
+        username != widget.initial?.username);
+    if (taken) {
+      setState(
+          () => _error = 'That username is taken by a model.');
+      return;
+    }
+    final String url = _avatarUrl.text.trim();
+    final _ExUserProfile profile = _ExUserProfile(
+      username,
+      _name.text.trim().isEmpty ? username : _name.text.trim(),
+      _bio.text.trim(),
+      url.startsWith('http') ? url : _avatar,
+      widget.initial?.created ??
+          DateTime.now().millisecondsSinceEpoch,
+    );
+    await _exSaveUser(profile);
+    if (!mounted) return;
+    if (widget.initial != null) {
+      Navigator.of(context).maybePop();
+    } else {
+      setState(() => _error = '');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool first = widget.initial == null;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(20, 18, 20, 112),
+      children: <Widget>[
+        Text(first ? 'Create your profile' : 'Edit profile',
+            style: const TextStyle(
+                fontSize: 20, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 4),
+        const Text(
+            'Comment, like and follow — your followers will grow fast.',
+            style: TextStyle(color: Colors.grey)),
+        const SizedBox(height: 18),
+        Center(
+          child: InkWell(
+            onTap: _pickAvatar,
+            child: Stack(
+              children: <Widget>[
+                _exAvatar(_avatar, _username.text, 46),
+                const Positioned(
+                  right: 0,
+                  bottom: 0,
+                  child: CircleAvatar(
+                    radius: 14,
+                    child: Icon(Icons.camera_alt, size: 15),
                   ),
                 ),
               ],
             ),
           ),
-        );
-      },
-    ),
-  );
+        ),
+        const SizedBox(height: 6),
+        Center(
+          child: TextButton(
+              onPressed: _pickAvatar,
+              child: const Text('Set profile picture')),
+        ),
+        TextField(
+          controller: _username,
+          decoration: const InputDecoration(
+              labelText: 'Username', prefixText: '@'),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _name,
+          decoration: const InputDecoration(labelText: 'Name'),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _bio,
+          maxLines: 3,
+          decoration: const InputDecoration(labelText: 'Bio'),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _avatarUrl,
+          decoration: const InputDecoration(
+              labelText: 'Profile picture URL (optional)'),
+          onChanged: (String v) => setState(
+              () => _avatar = v.trim().startsWith('http')
+                  ? v.trim()
+                  : _avatar),
+        ),
+        if (_error.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Text(_error,
+                style: const TextStyle(color: Colors.red)),
+          ),
+        const SizedBox(height: 18),
+        FilledButton(
+          onPressed: _save,
+          child: Text(first ? 'Create profile' : 'Save'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Own-profile Reposts: every post/reel the user reposted,
+/// newest first, from persisted meta (catalogue scan fills any
+/// id synced from another phone). Tap a photo = gallery, tap a
+/// video = reels player — never the main player. Long-press
+/// removes the repost.
+/// Instagram-style notifications (Ruposh 2026-12-27): bots
+/// follow the user, like their comments/reposts and mention
+/// @username in replies. Seeded by username+day+activity, so
+/// the list is stable within a day, grows with activity, and
+/// refreshes daily. Unread badge = generated minus seen count
+/// (persisted); opening the list marks all seen.
+final ValueNotifier<int> _exNotifSeen = ValueNotifier<int>(-1);
+
+int _exNotifCount() {
+  final _ExUserProfile? u = _exUser.value;
+  if (u == null) return 0;
+  final int activity = _exAct('comments') * 3 +
+      _exAct('likes') +
+      _exAct('follows') * 2 +
+      _exAct('reposts') * 2 +
+      _exAct('commentLikes');
+  return (14 + activity).clamp(0, 80);
+}
+
+int _exNotifUnread() {
+  final int seen = _exNotifSeen.value;
+  if (seen < 0) return 0;
+  final int n = _exNotifCount() - seen;
+  return n < 0 ? 0 : n;
+}
+
+Future<void> _exLoadNotifSeen() async {
+  try {
+    final String? raw = await getPref(
+        'exclusiveNotifSeen:${_exDaySeed()}');
+    _exNotifSeen.value = int.tryParse(raw ?? '') ?? 0;
+  } catch (_) {
+    _exNotifSeen.value = 0;
+  }
+}
+
+class _ExNotif {
+  const _ExNotif(this.bot, this.kind, this.text, this.ago);
+  final _ExBot bot;
+  final String kind; // follow | like | mention | reply | repost
+  final String text;
+  final String ago;
+}
+
+List<_ExNotif> _exNotifications() {
+  final _ExUserProfile? u = _exUser.value;
+  if (u == null) return const <_ExNotif>[];
+  const List<String> kinds = <String>[
+    'follow', 'like', 'mention', 'follow', 'reply', 'like',
+    'repost', 'mention', 'follow', 'like',
+  ];
+  const List<String> mentionBn = <String>[
+    'তোকে মেনশন করলাম, আয় এদিকে',
+    'তোর কমেন্টটা দেখে মাথা ঘুরে গেল',
+    'তুই কোথায়, তোকে খুঁজছি',
+    'তোর প্রোফাইলটা সেই লাগলো',
+  ];
+  const List<String> mentionJa = <String>[
+    'メンションしたよ、見て',
+    'あなたのコメント最高',
+    'プロフィール見たよ、すごい',
+    'こっち来て、話したい',
+  ];
+  const List<String> mentionEn = <String>[
+    'mentioned you: come here, I want you',
+    'mentioned you: your comment made me crazy',
+    'mentioned you: checked your profile, wow',
+    'mentioned you: where are you hiding',
+  ];
+  final int count = _exNotifCount();
+  final List<_ExNotif> out = <_ExNotif>[];
+  for (int i = 0; i < count; i++) {
+    final int seed =
+        _exHash('${u.username}|notif|${_exDaySeed()}|$i');
+    final _ExBot bot = _exBotIdentity(seed);
+    final String kind = kinds[seed % kinds.length];
+    final int mins = 2 + (seed >> 4) % 1400;
+    final String ago = mins < 60
+        ? '${mins}m'
+        : mins < 1440
+            ? '${mins ~/ 60}h'
+            : '${mins ~/ 1440}d';
+    final String text = switch (kind) {
+      'follow' => 'started following you',
+      'like' => 'liked your comment',
+      'repost' => 'liked your repost',
+      'reply' => bot.lang == 'bn'
+          ? 'তোর কমেন্টে রিপ্লাই দিলো: @${u.username} সত্যি বলছি, তোকে চাই'
+          : bot.lang == 'ja'
+              ? 'replied to your comment: @${u.username} 本当に欲しい'
+              : 'replied to your comment: @${u.username} I really want you',
+      _ => bot.lang == 'bn'
+          ? '@${u.username} ${mentionBn[seed % mentionBn.length]}'
+          : bot.lang == 'ja'
+              ? '@${u.username} ${mentionJa[seed % mentionJa.length]}'
+              : mentionEn[seed % mentionEn.length],
+    };
+    out.add(_ExNotif(bot, kind, text, ago));
+  }
+  return out;
+}
+
+class _ExNotificationsScreen extends StatefulWidget {
+  const _ExNotificationsScreen();
+  @override
+  State<_ExNotificationsScreen> createState() =>
+      _ExNotificationsState();
+}
+
+class _ExNotificationsState extends State<_ExNotificationsScreen> {
+  @override
+  void initState() {
+    super.initState();
+    // Opening marks all seen (badge clears).
+    final int count = _exNotifCount();
+    _exNotifSeen.value = count;
+    setPref('exclusiveNotifSeen:${_exDaySeed()}', '$count');
+  }
+
+  IconData _icon(String kind) => switch (kind) {
+        'follow' => Icons.person_add,
+        'like' => Icons.favorite,
+        'repost' => Icons.repeat,
+        'reply' => Icons.reply,
+        _ => Icons.alternate_email,
+      };
+
+  Color _color(String kind) => switch (kind) {
+        'follow' => const Color(0xFF0095F6),
+        'like' => Colors.red,
+        'repost' => const Color(0xFF00C853),
+        'reply' => Colors.purple,
+        _ => Colors.orange,
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final List<_ExNotif> rows = _exNotifications();
+    return Scaffold(
+      appBar: AppBar(title: const Text('Notifications')),
+      body: rows.isEmpty
+          ? const Center(
+              child: Padding(
+              padding: EdgeInsets.all(24),
+              child: Text(
+                  'Set up your profile first — then followers, likes and mentions will show here.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.grey)),
+            ))
+          : ListView.builder(
+              itemCount: rows.length,
+              itemBuilder: (BuildContext context, int i) {
+                final _ExNotif n = rows[i];
+                return ListTile(
+                  onTap: () => _openBotProfile(context, n.bot),
+                  leading: Stack(
+                    clipBehavior: Clip.none,
+                    children: <Widget>[
+                      _exBotAvatar(n.bot, 22),
+                      Positioned(
+                        right: -3,
+                        bottom: -3,
+                        child: Container(
+                          padding: const EdgeInsets.all(3),
+                          decoration: BoxDecoration(
+                              color: _color(n.kind),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                  color: Colors.black, width: 1.5)),
+                          child: Icon(_icon(n.kind),
+                              size: 11, color: Colors.white),
+                        ),
+                      ),
+                    ],
+                  ),
+                  title: Row(
+                    children: <Widget>[
+                      Flexible(
+                          child: Text(n.bot.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13.5))),
+                      if (n.bot.verified)
+                        const Padding(
+                          padding: EdgeInsets.only(left: 3),
+                          child: Icon(Icons.verified,
+                              size: 14,
+                              color: Color(0xFF0095F6)),
+                        ),
+                      const SizedBox(width: 6),
+                      Text(n.ago,
+                          style: const TextStyle(
+                              fontSize: 11.5, color: Colors.grey)),
+                    ],
+                  ),
+                  subtitle: Text(
+                      '@${n.bot.handle} ${n.text}',
+                      style: const TextStyle(fontSize: 13)),
+                );
+              },
+            ),
+    );
+  }
+}
+
+class _ExRepostsScreen extends StatefulWidget {
+  const _ExRepostsScreen({required this.all});
+  final List<_ExProfile> all;
+  @override
+  State<_ExRepostsScreen> createState() => _ExRepostsState();
+}
+
+class _ExRepostsState extends State<_ExRepostsScreen> {
+  @override
+  void initState() {
+    super.initState();
+    _exLoadRepostMeta().then((_) {
+      if (mounted) setState(() {});
+    });
+    exclusiveReposted.load();
+  }
+
+  List<(_ExProfile, _ExMedia)> get _rows {
+    final List<(_ExProfile, _ExMedia, int)> out =
+        <(_ExProfile, _ExMedia, int)>[];
+    for (final String id in exclusiveReposted.ids.value) {
+      final Object? meta = _exRepostMeta[id];
+      if (meta is Map) {
+        final _ExProfile p = _ExProfile(
+            '${meta['handle'] ?? ''}',
+            '${meta['name'] ?? ''}',
+            '${meta['avatar'] ?? ''}',
+            (meta['followers'] as num?)?.toInt() ?? 0,
+            0,
+            '${meta['sources'] ?? ''}',
+            '',
+            const <_ExMedia>[]);
+        final _ExMedia m = _ExMedia('${meta['type'] ?? 'p'}',
+            '${meta['thumb'] ?? ''}', '${meta['url'] ?? ''}',
+            '${meta['post'] ?? ''}');
+        out.add((p, m, (meta['ts'] as num?)?.toInt() ?? 0));
+        continue;
+      }
+      // Synced id without local meta: find it in the catalogue.
+      for (final _ExProfile p in widget.all) {
+        bool found = false;
+        for (final _ExMedia m in p.media) {
+          if (_exRepostId(p, m) == id) {
+            out.add((p, m, 0));
+            found = true;
+            break;
+          }
+        }
+        if (found) break;
+      }
+    }
+    out.sort((a, b) => b.$3.compareTo(a.$3));
+    return <(_ExProfile, _ExMedia)>[
+      for (final (_ExProfile, _ExMedia, int) e in out) (e.$1, e.$2)
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Reposts')),
+      body: ValueListenableBuilder<Set<String>>(
+        valueListenable: exclusiveReposted.ids,
+        builder: (BuildContext context, Set<String> ids, Widget? _) {
+          final List<(_ExProfile, _ExMedia)> rows = _rows;
+          if (rows.isEmpty) {
+            return const Center(
+                child: Padding(
+              padding: EdgeInsets.all(24),
+              child: Text(
+                  'No reposts yet. Tap the repost icon on any post or reel and it will show here.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.grey)),
+            ));
+          }
+          return GridView.builder(
+            padding: const EdgeInsets.all(2),
+            gridDelegate:
+                const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 3,
+                    mainAxisSpacing: 2,
+                    crossAxisSpacing: 2,
+                    childAspectRatio: 0.8),
+            itemCount: rows.length,
+            itemBuilder: (BuildContext context, int i) {
+              final (_ExProfile p, _ExMedia m) = rows[i];
+              return InkWell(
+                onTap: () {
+                  if (m.isVideo) {
+                    pushOnce(
+                        context,
+                        opaqueRoute<void>((_) => _ExReelsPlayer(
+                            reels: rows
+                                .where((e) => e.$2.isVideo)
+                                .toList(),
+                            start: rows
+                                .where((e) => e.$2.isVideo)
+                                .toList()
+                                .indexOf(rows[i]))));
+                  } else {
+                    _exPlayMedia(context, p, m,
+                        gallery: <_ExMedia>[
+                          for (final e in rows)
+                            if (!e.$2.isVideo) e.$2
+                        ]);
+                  }
+                },
+                onLongPress: () async {
+                  await _exToggleRepost(p, m);
+                  if (mounted) setState(() {});
+                },
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    _ChainImage(
+                        candidates: _photoCandidates(
+                            _exThumbUsable(m.thumb)
+                                ? m.thumb
+                                : p.avatar),
+                        cacheWidth: 360,
+                        placeholder: (BuildContext c, bool l) =>
+                            const Center(
+                                child: Icon(Icons.repeat,
+                                    color: Colors.white54))),
+                    if (m.isVideo)
+                      const Positioned(
+                          top: 4,
+                          right: 4,
+                          child: Icon(Icons.play_arrow,
+                              color: Colors.white, size: 18)),
+                    const Positioned(
+                        left: 4,
+                        bottom: 4,
+                        child: Icon(Icons.repeat,
+                            color: Color(0xFF00C853), size: 16)),
+                  ],
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+
+/// Liked/Saved post grid (recheck C2): one tile per marked
+/// POST (was a profile list), live on toggle, count in the
+/// title. Meta renders after restart; synced ids without
+/// meta resolve through one catalogue scan for the wanted
+/// ids only; legacy handle marks show her seated posts.
+class _ExMarksScreen extends StatefulWidget {
+  const _ExMarksScreen(
+      {required this.title,
+      required this.marks,
+      required this.all,
+      required this.icon,
+      required this.iconColor});
+  final String title;
+  final LocalMarks marks;
+  final List<_ExProfile> all;
+  final IconData icon;
+  final Color iconColor;
+  @override
+  State<_ExMarksScreen> createState() => _ExMarksState();
+}
+
+class _ExMarksState extends State<_ExMarksScreen> {
+  final Map<String, (_ExProfile, _ExMedia)> _catalogueRows =
+      <String, (_ExProfile, _ExMedia)>{};
+  final Set<String> _indexedFor = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    _exLoadMarkMeta().then((_) {
+      if (mounted) setState(() {});
+    });
+    widget.marks.load();
+  }
+
+  void _indexCatalogue(Set<String> wanted) {
+    if (wanted.difference(_indexedFor).isEmpty) return;
+    _indexedFor.addAll(wanted);
+    final Set<String> handles = <String>{
+      for (final String id in wanted)
+        if (!id.startsWith('post:')) id,
+    };
+    for (final _ExProfile p in widget.all) {
+      if (handles.contains(p.handle)) {
+        for (final _ExMedia m in p.media) {
+          _catalogueRows[_exPostMarkId(p, m)] = (p, m);
+        }
+      }
+      for (final _ExMedia m in p.media) {
+        final String id = _exPostMarkId(p, m);
+        if (wanted.contains(id)) _catalogueRows[id] = (p, m);
+      }
+    }
+  }
+
+  List<(_ExProfile, _ExMedia)> get _rows {
+    final Set<String> ids = widget.marks.ids.value;
+    final bool needIndex = ids.any((String id) =>
+        !id.startsWith('post:') || !_exMarkMeta.containsKey(id));
+    if (needIndex) _indexCatalogue(ids);
+    final List<(_ExProfile, _ExMedia, int)> out =
+        <(_ExProfile, _ExMedia, int)>[];
+    final Set<String> seen = <String>{};
+    for (final String id in ids) {
+      if (!id.startsWith('post:')) {
+        // Legacy handle: her seated posts (migration normally
+        // expands these before the grid opens).
+        for (final MapEntry<String, (_ExProfile, _ExMedia)> e
+            in _catalogueRows.entries) {
+          if (e.value.$1.handle == id && seen.add(e.key)) {
+            out.add((e.value.$1, e.value.$2, 0));
+          }
+        }
+        continue;
+      }
+      if (!seen.add(id)) continue;
+      final Object? meta = _exMarkMeta[id];
+      if (meta is Map) {
+        final _ExProfile p = _ExProfile(
+            '${meta['handle'] ?? ''}',
+            '${meta['name'] ?? ''}',
+            '${meta['avatar'] ?? ''}',
+            (meta['followers'] as num?)?.toInt() ?? 0,
+            0,
+            '${meta['sources'] ?? ''}',
+            '',
+            const <_ExMedia>[]);
+        final _ExMedia m = _ExMedia('${meta['type'] ?? 'p'}',
+            '${meta['thumb'] ?? ''}', '${meta['url'] ?? ''}',
+            '${meta['post'] ?? ''}');
+        out.add((p, m, (meta['ts'] as num?)?.toInt() ?? 0));
+      } else {
+        final (_ExProfile, _ExMedia)? row = _catalogueRows[id];
+        if (row != null) out.add((row.$1, row.$2, 0));
+      }
+    }
+    out.sort((a, b) => b.$3.compareTo(a.$3));
+    return <(_ExProfile, _ExMedia)>[
+      for (final (_ExProfile, _ExMedia, int) e in out) (e.$1, e.$2)
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<Set<String>>(
+        valueListenable: widget.marks.ids,
+        builder: (BuildContext context, Set<String> ids, Widget? _) {
+          final List<(_ExProfile, _ExMedia)> rows = _rows;
+          return Scaffold(
+            appBar:
+                AppBar(title: Text('${widget.title} (${rows.length})')),
+            body: rows.isEmpty
+                ? Center(
+                    child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                        'Nothing here yet. Tap the ${widget.title == 'Liked' ? 'heart' : 'bookmark'} on any post or reel and it will show here.',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.grey)),
+                  ))
+                : GridView.builder(
+                    padding: const EdgeInsets.all(2),
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 3,
+                            mainAxisSpacing: 2,
+                            crossAxisSpacing: 2,
+                            childAspectRatio: 0.8),
+                    itemCount: rows.length,
+                    itemBuilder: (BuildContext context, int i) {
+                      final (_ExProfile p, _ExMedia m) = rows[i];
+                      return InkWell(
+                        onTap: () {
+                          if (m.isVideo) {
+                            final List<(_ExProfile, _ExMedia)> vids =
+                                rows
+                                    .where((e) => e.$2.isVideo)
+                                    .toList();
+                            pushOnce(
+                                context,
+                                opaqueRoute<void>(
+                                    (_) => _ExReelsPlayer(
+                                        reels: vids,
+                                        start: vids.indexOf(rows[i]))));
+                          } else {
+                            _exPlayMedia(context, p, m,
+                                gallery: <_ExMedia>[
+                                  for (final e in rows)
+                                    if (!e.$2.isVideo) e.$2
+                                ]);
+                          }
+                        },
+                        onLongPress: () async {
+                          await _exTogglePostMark(widget.marks, p, m);
+                          if (mounted) setState(() {});
+                        },
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: <Widget>[
+                            _ChainImage(
+                                candidates: _photoCandidates(
+                                    _exThumbUsable(m.thumb)
+                                        ? m.thumb
+                                        : p.avatar),
+                                cacheWidth: 360,
+                                placeholder:
+                                    (BuildContext c, bool l) =>
+                                        Center(
+                                            child: Icon(widget.icon,
+                                                color: Colors.white54))),
+                            if (m.isVideo)
+                              const Positioned(
+                                  top: 4,
+                                  right: 4,
+                                  child: Icon(Icons.play_arrow,
+                                      color: Colors.white, size: 18)),
+                            Positioned(
+                                left: 4,
+                                bottom: 4,
+                                child: Icon(widget.icon,
+                                    color: widget.iconColor, size: 16)),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+          );
+        },
+    );
+  }
 }
 
 class _ExProfileListScreen extends StatelessWidget {
-  const _ExProfileListScreen({required this.title, required this.profiles});
+  const _ExProfileListScreen(
+      {required this.title, required this.profiles, this.subtitle = ''});
   final String title;
   final List<_ExProfile> profiles;
+  final String subtitle;
+
   @override
-  Widget build(BuildContext context) => _gateGuard(() => Scaffold(
+  Widget build(BuildContext context) => _screen(context, profiles);
+
+  Widget _screen(BuildContext context, List<_ExProfile> profiles) =>
+      _gateGuard(() => Scaffold(
         appBar: AppBar(title: Text(title)),
         body: profiles.isEmpty
             ? Center(child: Text(tr('Nothing here yet')))
-            : ListView.builder(
+            : Column(
+                children: <Widget>[
+                  if (subtitle.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(subtitle,
+                            style: const TextStyle(
+                                fontSize: 12, color: Colors.grey)),
+                      ),
+                    ),
+                  Expanded(
+                    child: ListView.builder(
                 itemCount: profiles.length,
                 itemBuilder: (BuildContext context, int i) {
                   final _ExProfile p = profiles[i];
                   return ListTile(
-                    leading: CircleAvatar(
-                      backgroundImage: p.avatar.isEmpty
-                          ? null
-                          : NetworkImage(p.avatar),
-                      onBackgroundImageError: (_, __) {},
-                      child: const Icon(Icons.person),
-                    ),
-                    title: Text(p.handle),
+                    leading: _exAvatar(p.avatar, p.handle, 20),
+                    title: _exNameTick(p.handle, p.followers),
                     subtitle: Text(
                         '${_exCount(p.followers)} followers · ${p.sources}'),
                     trailing: _ExFollowButton(handle: p.handle),
                     onTap: () => _openProfile(context, p),
                   );
                 },
+                    ),
+                  ),
+                ],
               ),
       ));
 }
@@ -23227,20 +27783,22 @@ class _ExProfileState extends State<_ExProfileScreen> {
   List<_ExMedia> _live = <_ExMedia>[];
   bool _loading = false;
   bool _tried = false;
+  // 0 Posts (photos only) | 1 Reels (videos/gifs only).
+  // Default to whichever type the profile actually has.
+  late int _tab =
+      widget.profile.media.any((_ExMedia m) => !m.isVideo) ? 0 : 1;
 
   @override
   void initState() {
     super.initState();
-    // Part 2 enrichment: profiles without seated sample media
-    // load posts live from their own source sites on open.
-    if (widget.profile.media.isEmpty) {
-      WidgetsBinding.instance
-          .addPostFrameCallback((_) => _enrich());
-    }
+    // Live posts auto-load on open (Ruposh 2026-12-27): no
+    // manual "Load posts" button anywhere. Seated media shows
+    // at once; enrichment merges in when it lands.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _enrich());
   }
 
   Future<void> _enrich() async {
-    if (_loading || !AdultGate.open) return;
+    if (_loading || _tried || !AdultGate.open) return;
     setState(() {
       _loading = true;
       _tried = true;
@@ -23261,36 +27819,83 @@ class _ExProfileState extends State<_ExProfileScreen> {
     });
   }
 
+  void _selectTab(int i) {
+    setState(() => _tab = i);
+    // Switching tabs auto-loads too if enrichment has not run
+    // yet (e.g. gate was locked on open); never a manual button.
+    if (!_tried) _enrich();
+  }
+
+  void _openFollowing(BuildContext context, _ExProfile p) {
+    final int count = _exFollowingCount(p);
+    final List<_ExProfile> rows = _exSeededModels(p, 'following', count);
+    pushOnce(
+        context,
+        opaqueRoute<void>((_) => _ExProfileListScreen(
+            title: 'Following',
+            profiles: rows,
+            subtitle: rows.length == count
+                ? ''
+                : 'Showing ${rows.length} of $count')));
+  }
+
+  void _openFollowers(BuildContext context, _ExProfile p) {
+    // Real follower counts can be huge: show a seeded sample
+    // of catalogue models and say so honestly.
+    final int show = p.followers <= 0
+        ? 0
+        : p.followers < 60
+            ? p.followers
+            : 60;
+    final List<_ExProfile> rows = _exSeededModels(p, 'followers', show);
+    pushOnce(
+        context,
+        opaqueRoute<void>((_) => _ExProfileListScreen(
+            title: 'Followers',
+            profiles: rows,
+            subtitle: rows.length < p.followers
+                ? 'Showing ${rows.length} of '
+                    '${_exCount(p.followers)} followers'
+                : '')));
+  }
+
   @override
   Widget build(BuildContext context) => _gateGuard(() => _buildOpen(context));
 
   Widget _buildOpen(BuildContext context) {
     final _ExProfile p = widget.profile;
     final List<_ExMedia> allMedia = <_ExMedia>[...p.media, ..._live];
-    final int fakeFollowing = 40 + _exHash(p.handle) % 900;
+    // Posts = photos only, Reels = videos/gifs only; live
+    // enrichment media sorts into the correct tab by type.
+    final List<_ExMedia> posts = <_ExMedia>[
+      for (final _ExMedia m in allMedia)
+        if (!m.isVideo) m,
+    ];
+    final List<_ExMedia> reels = <_ExMedia>[
+      for (final _ExMedia m in allMedia)
+        if (m.isVideo) m,
+    ];
+    final List<_ExMedia> shown = _tab == 0 ? posts : reels;
     final int postCount = p.posts > 0 ? p.posts : allMedia.length;
     return Scaffold(
-      appBar: AppBar(title: Text(p.handle)),
+      appBar: AppBar(title: _exNameTick(p.handle, p.followers)),
       body: ListView(
         children: <Widget>[
           Padding(
             padding: const EdgeInsets.all(16),
             child: Row(
               children: <Widget>[
-                CircleAvatar(
-                  radius: 42,
-                  backgroundImage:
-                      p.avatar.isEmpty ? null : NetworkImage(p.avatar),
-                  onBackgroundImageError: (_, __) {},
-                  child: const Icon(Icons.person, size: 42),
-                ),
+                _exAvatar(p.avatar, p.handle, 42),
                 Expanded(
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                     children: <Widget>[
-                      _stat('$postCount', 'posts'),
-                      _stat(_exCount(p.followers), 'followers'),
-                      _stat('$fakeFollowing', 'following'),
+                      _stat('$postCount', 'posts',
+                          onTap: () => _selectTab(0)),
+                      _stat(_exCount(p.followers), 'followers',
+                          onTap: () => _openFollowers(context, p)),
+                      _stat('${_exFollowingCount(p)}', 'following',
+                          onTap: () => _openFollowing(context, p)),
                     ],
                   ),
                 ),
@@ -23302,7 +27907,7 @@ class _ExProfileState extends State<_ExProfileScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text(p.name,
+                _exNameTick(p.name, p.followers,
                     style: const TextStyle(fontWeight: FontWeight.w800)),
                 if (p.bio.isNotEmpty) Text(p.bio),
                 if (p.sources.isNotEmpty)
@@ -23313,33 +27918,38 @@ class _ExProfileState extends State<_ExProfileScreen> {
                 SizedBox(
                     width: double.infinity,
                     child: _ExFollowButton(handle: p.handle)),
-                const SizedBox(height: 8),
-                SizedBox(
-                  width: double.infinity,
-                  child: OutlinedButton.icon(
-                    onPressed: _loading ? null : _enrich,
-                    icon: _loading
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2))
-                        : const Icon(Icons.refresh),
-                    label: Text(tr('Load posts from source sites')),
+                if (_loading)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 10),
+                    child: Center(
+                      child: SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    ),
                   ),
-                ),
               ],
             ),
           ),
           const SizedBox(height: 14),
-          if (allMedia.isEmpty)
+          Row(
+            children: <Widget>[
+              _tabButton(0, Icons.grid_on, 'Posts (${posts.length})'),
+              _tabButton(
+                  1, Icons.smart_display, 'Reels (${reels.length})'),
+            ],
+          ),
+          const Divider(height: 1),
+          if (shown.isEmpty)
             Padding(
               padding: const EdgeInsets.all(24),
               child: Center(
                   child: _loading
                       ? const CircularProgressIndicator()
-                      : Text(tr(_tried
-                          ? 'No posts could be loaded from the source sites'
-                          : 'Loading posts…'))),
+                      : Text(tr(_tab == 0
+                          ? 'No photo posts yet'
+                          : 'No reels yet'))),
             )
           else
             GridView.builder(
@@ -23347,16 +27957,30 @@ class _ExProfileState extends State<_ExProfileScreen> {
               physics: const NeverScrollableScrollPhysics(),
               padding: const EdgeInsets.all(2),
               gridDelegate:
-                  const SliverGridDelegateWithFixedCrossAxisCount(
+                  SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 3,
                 crossAxisSpacing: 2,
                 mainAxisSpacing: 2,
+                childAspectRatio: _tab == 0 ? 1 : 9 / 16,
               ),
-              itemCount: allMedia.length,
+              itemCount: shown.length,
               itemBuilder: (BuildContext context, int i) {
-                final _ExMedia m = allMedia[i];
+                final _ExMedia m = shown[i];
                 return InkWell(
-                  onTap: () => _exPlayMedia(context, p, m),
+                  onTap: () {
+                    if (m.isVideo) {
+                      // Vertical inline reels player, same as
+                      // the Reels tab — never the main player.
+                      _openReels(
+                          context,
+                          <(_ExProfile, _ExMedia)>[
+                            for (final _ExMedia e in reels) (p, e),
+                          ],
+                          i);
+                    } else {
+                      _exPlayMedia(context, p, m, gallery: posts);
+                    }
+                  },
                   child: Stack(
                     fit: StackFit.expand,
                     children: <Widget>[
@@ -23381,22 +28005,60 @@ class _ExProfileState extends State<_ExProfileScreen> {
     );
   }
 
-  Widget _stat(String value, String label) => Column(
-        children: <Widget>[
-          Text(value,
-              style: const TextStyle(
-                  fontWeight: FontWeight.w800, fontSize: 17)),
-          Text(label, style: const TextStyle(fontSize: 12)),
-        ],
+  Widget _tabButton(int i, IconData icon, String label) {
+    final bool selected = _tab == i;
+    final Color ink = selected
+        ? Theme.of(context).colorScheme.primary
+        : Colors.grey;
+    return Expanded(
+      child: InkWell(
+        onTap: () => _selectTab(i),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 9),
+          decoration: BoxDecoration(
+            border: Border(
+              bottom: BorderSide(
+                  color: selected ? ink : Colors.transparent, width: 2),
+            ),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              Icon(icon, size: 17, color: ink),
+              const SizedBox(width: 6),
+              Text(label,
+                  style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight:
+                          selected ? FontWeight.w800 : FontWeight.w600,
+                      color: ink)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _stat(String value, String label, {VoidCallback? onTap}) =>
+      InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(8),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+          child: Column(
+            children: <Widget>[
+              Text(value,
+                  style: const TextStyle(
+                      fontWeight: FontWeight.w800, fontSize: 17)),
+              Text(label, style: const TextStyle(fontSize: 12)),
+            ],
+          ),
+        ),
       );
 }
 
-
 // ---- Exclusive part 2: story viewer, vertical reels player,
 // live per-profile enrichment, richer comments ----
-
-final Map<String, List<String>> _exLocalComments =
-    <String, List<String>>{};
 
 void _openStory(
     BuildContext context, List<_ExProfile> stories, int start) {
@@ -23425,7 +28087,7 @@ class _ExStoryState extends State<_ExStoryViewer> {
 
   List<_ExMedia> _items(_ExProfile p) => p.media.isEmpty
       ? <_ExMedia>[_ExMedia('p', p.avatar, '', '')]
-      : p.media.take(12).toList();
+      : _exInterleave(p.media).take(12).toList();
 
   @override
   void initState() {
@@ -23572,19 +28234,12 @@ class _ExStoryState extends State<_ExStoryViewer> {
                         const SizedBox(height: 10),
                         Row(
                           children: <Widget>[
-                            CircleAvatar(
-                              radius: 16,
-                              backgroundImage: p.avatar.isEmpty
-                                  ? null
-                                  : NetworkImage(p.avatar),
-                              onBackgroundImageError: (_, __) {},
-                              child: const Icon(Icons.person, size: 16),
-                            ),
+                            _exAvatar(p.avatar, p.handle, 16),
                             const SizedBox(width: 8),
                             Expanded(
                               child: InkWell(
                                 onTap: () => _openProfile(context, p),
-                                child: Text(p.handle,
+                                child: _exNameTick(p.handle, p.followers,
                                     style: const TextStyle(
                                         color: Colors.white,
                                         fontWeight: FontWeight.w700)),
@@ -23631,33 +28286,125 @@ class _ExReelsState extends State<_ExReelsPlayer> {
   late final PageController _pc =
       PageController(initialPage: widget.start);
   late int _page = widget.start;
-  final Map<int, String> _resolved = <int, String>{};
-  final Set<int> _resolving = <int>{};
+
+  /// Resolved streams keyed by POST IDENTITY (handle|url|post|
+  /// thumb), never by queue index: a result can only ever play
+  /// on its own reel, however fast the user scrolls while it
+  /// resolves. Pruned to the window around the current page.
+  final Map<String, String> _resolved = <String, String>{};
+  final Set<String> _pending = <String>{}; // queued or resolving
+  List<int> _resolveQueue = <int>[];
+  int _resolveActive = 0;
+  final Set<String> _activeIds = <String>{};
+  bool _disposed = false;
+  String _lastWarmKey = '';
+
+  String _identityAt(int i) =>
+      _exPostIdentity(widget.reels[i].$1, widget.reels[i].$2);
 
   @override
   void initState() {
     super.initState();
-    _resolve(widget.start);
-    _resolve(widget.start + 1);
+    _queueWindow();
   }
 
   @override
   void dispose() {
+    _disposed = true;
+    // Leaving reels drops every pending/in-flight preload:
+    // nothing keeps downloading behind the user's back.
+    preloadReelWindow(const <String>[], const <String>[]);
     _pc.dispose();
     super.dispose();
   }
 
+  /// Preload window (Ruposh 2026-12-27): current reel first,
+  /// then the next 5 in queue order resolve ahead and warm
+  /// the native reel cache (first ~5s each) so scrolling is
+  /// bufferless; the previous reel resolves last so
+  /// back-scroll is ready too. At most 2 resolves run at
+  /// once (native warming is 1 worker), so the playing reel
+  /// keeps the line. The window slides on every page change;
+  /// stale queued resolves are dropped, stale warms are
+  /// superseded natively.
+  void _queueWindow() {
+    final List<int> order = <int>[
+      _page,
+      for (int j = _page + 1; j <= _page + 5; j++) j,
+      _page - 1,
+    ];
+    _resolveQueue = <int>[
+      for (final int j in order)
+        if (j >= 0 &&
+            j < widget.reels.length &&
+            !_resolved.containsKey(_identityAt(j)) &&
+            !_activeIds.contains(_identityAt(j)))
+          j,
+    ];
+    _pending
+      ..clear()
+      ..addAll(_resolveQueue.map(_identityAt))
+      ..addAll(_activeIds);
+    // Bounded memory: keep resolved streams only around here.
+    final Set<String> keep = <String>{
+      for (int j = _page - 2; j <= _page + 8; j++)
+        if (j >= 0 && j < widget.reels.length) _identityAt(j),
+    };
+    _resolved.removeWhere((String k, String v) => !keep.contains(k));
+    _pumpResolve();
+    _warmWindow();
+  }
+
+  void _pumpResolve() {
+    while (!_disposed &&
+        _resolveActive < 2 &&
+        _resolveQueue.isNotEmpty) {
+      final int i = _resolveQueue.removeAt(0);
+      _resolveActive++;
+      _activeIds.add(_identityAt(i));
+      _resolve(i).whenComplete(() {
+        _resolveActive--;
+        _activeIds.remove(_identityAt(i));
+        if (_disposed) return;
+        _pending.remove(_identityAt(i));
+        if (mounted) setState(() {});
+        _warmWindow();
+        _pumpResolve();
+      });
+    }
+  }
+
+  /// Hand native the ordered next-5 window (known streams
+  /// only, each with its own post-page referer). Called on
+  /// page change and as each ahead-resolve lands, so next-1
+  /// warms first and 2-5 follow; identical windows are not
+  /// re-sent.
+  void _warmWindow() {
+    if (_disposed) return;
+    final List<String> urls = <String>[];
+    final List<String> referers = <String>[];
+    for (int j = _page + 1; j <= _page + 5; j++) {
+      if (j < 0 || j >= widget.reels.length) continue;
+      final String? url = _resolved[_identityAt(j)];
+      if (url == null || url.isEmpty) continue;
+      urls.add(url);
+      referers.add(widget.reels[j].$2.post);
+    }
+    final String key = urls.join('\n');
+    if (key == _lastWarmKey) return;
+    _lastWarmKey = key;
+    preloadReelWindow(urls, referers);
+  }
+
   Future<void> _resolve(int i) async {
-    if (i < 0 || i >= widget.reels.length) return;
-    if (_resolved.containsKey(i) || _resolving.contains(i)) return;
     final (_ExProfile p, _ExMedia m) = widget.reels[i];
+    final String identity = _identityAt(i);
     if (m.url.startsWith('http') &&
         (m.url.contains('.mp4') || m.url.contains('.m3u8'))) {
-      _resolved[i] = m.url;
+      _resolved[identity] = m.url;
       return;
     }
     if (!m.post.startsWith('http')) return;
-    _resolving.add(i);
     try {
       final List<AdultServer> servers = await raceResolve(
           <JavSource>[JavSource(p.sources, m.post, 0)]);
@@ -23669,10 +28416,8 @@ class _ExReelsState extends State<_ExReelsPlayer> {
           .toList()
         ..sort((AdultServer a, AdultServer b) =>
             b.quality.compareTo(a.quality));
-      if (usable.isNotEmpty) _resolved[i] = usable.first.playUrl;
+      if (usable.isNotEmpty) _resolved[identity] = usable.first.playUrl;
     } catch (_) {}
-    _resolving.remove(i);
-    if (mounted) setState(() {});
   }
 
   @override
@@ -23685,13 +28430,15 @@ class _ExReelsState extends State<_ExReelsPlayer> {
             itemCount: widget.reels.length,
             onPageChanged: (int i) {
               setState(() => _page = i);
-              _resolve(i);
-              _resolve(i + 1);
+              _queueWindow();
             },
             itemBuilder: (BuildContext context, int i) {
               final (_ExProfile p, _ExMedia m) = widget.reels[i];
-              final String? url = _resolved[i];
-              final int seed = _exHash('${p.handle}|${m.post}');
+              final String identity = _exPostIdentity(p, m);
+              final String? url = _resolved[identity];
+              // Seed includes this reel's own identity, so each
+              // reel gets its own counts + comment set.
+              final int seed = _exHash(identity);
               return Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
@@ -23709,8 +28456,12 @@ class _ExReelsState extends State<_ExReelsPlayer> {
                         referer: m.post,
                         posterUrl: m.thumb,
                         compactProgress: true,
-                        onDoubleTapLike: () =>
-                            exclusiveLiked.set(p.handle, true)),
+                        // Reads through the same native reel
+                        // cache preloadReelWindow warms, so a
+                        // preloaded reel starts from its first
+                        // ~5s already on disk.
+                        cacheMedia: true,
+                        onDoubleTapLike: () => _exLikePostOn(p, m)),
                   if (i == _page && url == null)
                     Center(
                         child: _resolving.contains(i)
@@ -23721,33 +28472,30 @@ class _ExReelsState extends State<_ExReelsPlayer> {
                                 icon: const Icon(
                                     Icons.play_circle_fill,
                                     color: Colors.white70),
-                                onPressed: () =>
-                                    _exPlayMedia(context, p, m))),
+                                onPressed: () {
+                                  // Never main player (Ruposh):
+                                  // retry the inline resolve.
+                                  _resolved.remove(identity);
+                                  _queueWindow();
+                                  setState(() {});
+                                })),
                   Positioned(
                     left: 12,
                     right: 84,
                     bottom:
-                        MediaQuery.of(context).padding.bottom + 44,
+                        MediaQuery.of(context).padding.bottom + 54,
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Row(
                           children: <Widget>[
-                            CircleAvatar(
-                              radius: 16,
-                              backgroundImage: p.avatar.isEmpty
-                                  ? null
-                                  : NetworkImage(p.avatar),
-                              onBackgroundImageError: (_, __) {},
-                              child: const Icon(Icons.person, size: 16),
-                            ),
+                            _exAvatar(p.avatar, p.handle, 16),
                             const SizedBox(width: 8),
                             Flexible(
                               child: InkWell(
                                 onTap: () => _openProfile(context, p),
-                                child: Text('@${p.handle}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
+                                child: _exNameTick(
+                                    '@${p.handle}', p.followers,
                                     style: const TextStyle(
                                         color: Colors.white,
                                         fontWeight: FontWeight.w800)),
@@ -23780,38 +28528,96 @@ class _ExReelsState extends State<_ExReelsPlayer> {
                           valueListenable: exclusiveLiked.ids,
                           builder: (BuildContext c, Set<String> ids,
                               Widget? _) {
-                            final bool liked = ids.contains(p.handle);
+                            final bool liked =
+                                _exIdsMarked(ids, p, m);
                             return _exRail(
                                 liked
                                     ? Icons.favorite
                                     : Icons.favorite_border,
-                                _exCount(120 + seed % 48000),
+                                _exCount(120 +
+                                    seed % 48000 +
+                                    (liked ? 1 : 0)),
                                 liked ? Colors.red : Colors.white,
-                                () => exclusiveLiked.toggle(p.handle));
+                                () async {
+                                  final bool on =
+                                      await _exTogglePostMark(
+                                          exclusiveLiked, p, m);
+                                  if (on) _exBump('likes');
+                                });
                           },
                         ),
                         _exRail(Icons.chat_bubble_outline,
                             _exCount(3 + seed % 900), Colors.white,
-                            () => _exComments(context, seed)),
+                            () => _exComments(context, seed, identity)),
+                        // Rail order: like / comment / save /
+                        // repost / share. Save shows its count
+                        // under the icon (Ruposh 2026-12-27),
+                        // not the word Save.
                         ValueListenableBuilder<Set<String>>(
                           valueListenable: exclusiveSaved.ids,
                           builder: (BuildContext c, Set<String> ids,
                               Widget? _) {
-                            final bool saved = ids.contains(p.handle);
+                            final bool saved =
+                                _exIdsMarked(ids, p, m);
                             return _exRail(
                                 saved
                                     ? Icons.bookmark
                                     : Icons.bookmark_border,
-                                'Save',
+                                _exCount(
+                                    _exSaveCount(identity, saved)),
                                 Colors.white,
-                                () => exclusiveSaved.toggle(p.handle));
+                                () async {
+                                  final bool on =
+                                      await _exTogglePostMark(
+                                          exclusiveSaved, p, m);
+                                  if (on) _exBump('saves');
+                                });
+                          },
+                        ),
+                        ValueListenableBuilder<Set<String>>(
+                          valueListenable: exclusiveReposted.ids,
+                          builder: (BuildContext c, Set<String> ids,
+                              Widget? _) {
+                            final bool on =
+                                ids.contains(_exRepostId(p, m));
+                            return _exRail(
+                                Icons.repeat,
+                                _exCount(
+                                    _exRepostCount(identity, on)),
+                                on
+                                    ? const Color(0xFF00C853)
+                                    : Colors.white,
+                                () async {
+                              final bool turnedOn =
+                                  await _exToggleRepost(p, m);
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context)
+                                    .showSnackBar(SnackBar(
+                                        content: Text(turnedOn
+                                            ? 'Reposted to your profile'
+                                            : 'Repost removed')));
+                              }
+                            });
                           },
                         ),
                         _exRail(Icons.send_outlined,
                             _exCount(1 + seed % 400), Colors.white,
                             () async {
+                          final String link = m.post.isNotEmpty
+                              ? m.post
+                              : (m.url.isNotEmpty ? m.url : m.thumb);
+                          if (link.isEmpty) {
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context)
+                                  .showSnackBar(const SnackBar(
+                                      content:
+                                          Text('No link to copy')));
+                            }
+                            return;
+                          }
+                          _exBump('shares');
                           await Clipboard.setData(
-                              ClipboardData(text: m.post));
+                              ClipboardData(text: link));
                           if (context.mounted) {
                             ScaffoldMessenger.of(context)
                                 .showSnackBar(const SnackBar(
@@ -23860,8 +28666,18 @@ class _ExReelsState extends State<_ExReelsPlayer> {
 /// Live enrichment: fetch the profile's own source-site pages
 /// and parse real media URLs out of them. Nothing invented —
 /// only URLs present in the fetched page, deduped, capped.
+/// Photos and videos are collected in separate pools and
+/// interleaved (p,v,p,v...) so videos can never fill the cap
+/// before photos are even looked at. Non-empty results are
+/// cached per handle for the session (profile auto-load +
+/// auto-update share one fetch).
+final Map<String, List<_ExMedia>> _exEnrichCache =
+    <String, List<_ExMedia>>{};
+
 Future<List<_ExMedia>> _exEnrich(_ExProfile p) async {
   if (!AdultGate.open) return <_ExMedia>[];
+  final List<_ExMedia>? hit = _exEnrichCache[p.handle];
+  if (hit != null) return hit;
   final String h = Uri.encodeComponent(p.handle);
   final Map<String, String> shapes = <String, String>{
     'redgifs': 'https://www.redgifs.com/users/$h',
@@ -23877,10 +28693,11 @@ Future<List<_ExMedia>> _exEnrich(_ExProfile p) async {
     for (final String src in p.sources.split(','))
       if (shapes.containsKey(src.trim())) shapes[src.trim()]!,
   ].take(3).toList();
-  final List<_ExMedia> out = <_ExMedia>[];
+  final List<_ExMedia> videos = <_ExMedia>[];
+  final List<_ExMedia> photos = <_ExMedia>[];
   final Set<String> seen = <String>{};
   for (final String page in urls) {
-    if (out.length >= 60) break;
+    if (videos.length >= 60 && photos.length >= 60) break;
     try {
       final Map<dynamic, dynamic>? r =
           await nativeHttpText(page, timeoutSec: 15);
@@ -23895,8 +28712,8 @@ Future<List<_ExMedia>> _exEnrich(_ExProfile p) async {
               r'''https?://[^\s"'<>]+\.(?:mp4|m3u8)(?:\?[^\s"'<>]*)?''')
           .allMatches(body)) {
         final String u = mm.group(0)!;
-        if (seen.add(u)) out.add(_ExMedia('v', og, u, page));
-        if (out.length >= 60) break;
+        if (seen.add(u)) videos.add(_ExMedia('v', og, u, page));
+        if (videos.length >= 60) break;
       }
       for (final RegExpMatch mm in RegExp(
               r'''(?:src|data-src|data-original)="([^"]+\.(?:jpg|jpeg|png|webp)(?:\?[^"]*)?)"''')
@@ -23912,11 +28729,16 @@ Future<List<_ExMedia>> _exEnrich(_ExProfile p) async {
             low.contains('placeholder')) {
           continue;
         }
-        if (seen.add(u)) out.add(_ExMedia('p', u, '', page));
-        if (out.length >= 60) break;
+        if (seen.add(u)) photos.add(_ExMedia('p', u, '', page));
+        if (photos.length >= 60) break;
       }
     } catch (_) {}
   }
+  final List<_ExMedia> out = _exInterleave(<_ExMedia>[
+    ...photos,
+    ...videos,
+  ]).take(60).toList();
+  if (out.isNotEmpty) _exEnrichCache[p.handle] = out;
   return out;
 }
 
@@ -24403,7 +29225,7 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
                                       : r.source == 'Shorties'
                                           ? 'https://www.pornhub.com/'
                                           : r.pageUrl,
-                              tapToMute: true),
+                                    tapToMute: true),
                         Positioned(
                           left: 14,
                           right: 14,

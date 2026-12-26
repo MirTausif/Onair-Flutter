@@ -3033,6 +3033,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       if (cur.headers.isNotEmpty) 'headers': cur.headers,
                       'muted': false,
                       'loop': false,
+                      // Same fit the setAspect below sends, but
+                      // at creation: no centre-crop first frame.
+                      'aspect': 'fit',
                       // Shared with the main player on expand.
                       'shared': true,
                     },
@@ -3132,8 +3135,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
                   Positioned(
                     left: 16,
                     right: 16,
-                    // Above control row + lowest progress bar.
-                    bottom: 68,
+                    // Above progress bar + control row (48dp).
+                    bottom: 56,
                     child: Center(
                       child: Container(
                         padding: const EdgeInsets.symmetric(
@@ -3155,7 +3158,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                   Positioned(
                     top: 6,
                     right: 8,
-                    bottom: 66,
+                    bottom: 54,
                     child: Align(
                         alignment: Alignment.bottomRight, child: _menuBox()),
                   ),
@@ -3173,7 +3176,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
     const white = Colors.white;
     Widget btn(IconData icon, String tip, VoidCallback? onTap) => IconButton(
           tooltip: tr(tip),
-          visualDensity: VisualDensity.compact,
+          // Tight 34dp control row (Ruposh 2026-12-27): no
+          // default IconButton padding inflating the gap
+          // between the progress bar and this row.
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints.tightFor(width: 40, height: 34),
           icon: Icon(icon, color: white, size: 22),
           onPressed: onTap,
         );
@@ -3188,36 +3195,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
         // this route exactly as before.
         const Spacer(),
         if (cur != null || _variants.isNotEmpty) ...[
-          Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                btn(_playing ? Icons.pause : Icons.play_arrow,
-                    _playing ? 'Pause' : 'Play',
-                    cur == null ? null : _togglePlay),
-                btn(_muted ? Icons.volume_off : Icons.volume_up,
-                    _muted ? 'Unmute' : 'Mute',
-                    cur == null ? null : _toggleMute),
-                Flexible(
-                  child: Text('${_clock(_posMs)} / ${_clock(_durMs)}',
-                      maxLines: 1,
-                      style: const TextStyle(
-                          color: Colors.white70, fontSize: 12)),
-                ),
-                Text(q,
-                    style: const TextStyle(
-                        color: white,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700)),
-                btn(Icons.tune, 'Settings',
-                    _variants.isEmpty ? null : _gearMenu),
-                btn(Icons.fullscreen, 'Fullscreen',
-                    cur == null ? null : _fullscreen),
-              ]),
-          // Progress lowest + thin (Ruposh 2026-12-27, same as
-          // Shorts): flush under the control row at the frame
-          // bottom, 2dp track; seek drag/tap unchanged.
+          // Progress ABOVE the control row, thin, small gap
+          // between the two rows (Ruposh 2026-12-27): 14dp
+          // slider row + 34dp control row, 2dp track; seek
+          // drag/tap unchanged.
           SizedBox(
-            height: 20,
+            height: 14,
             child: SliderTheme(
               data: SliderTheme.of(context).copyWith(
                 trackHeight: 2,
@@ -3244,6 +3227,34 @@ class _MiniWatchState extends State<MiniWatchScreen>
                 },
               ),
             ),
+          ),
+          SizedBox(
+            height: 34,
+            child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  btn(_playing ? Icons.pause : Icons.play_arrow,
+                      _playing ? 'Pause' : 'Play',
+                      cur == null ? null : _togglePlay),
+                  btn(_muted ? Icons.volume_off : Icons.volume_up,
+                      _muted ? 'Unmute' : 'Mute',
+                      cur == null ? null : _toggleMute),
+                  Flexible(
+                    child: Text('${_clock(_posMs)} / ${_clock(_durMs)}',
+                        maxLines: 1,
+                        style: const TextStyle(
+                            color: Colors.white70, fontSize: 12)),
+                  ),
+                  Text(q,
+                      style: const TextStyle(
+                          color: white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700)),
+                  btn(Icons.tune, 'Settings',
+                      _variants.isEmpty ? null : _gearMenu),
+                  btn(Icons.fullscreen, 'Fullscreen',
+                      cur == null ? null : _fullscreen),
+                ]),
           ),
         ],
       ]),

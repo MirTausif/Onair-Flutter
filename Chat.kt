@@ -662,6 +662,8 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
                             "liked" to ((d.get("liked") as? String)
                                 ?.take(400000) ?: "[]"),
                             "saved" to ((d.get("saved") as? String)
+                                ?.take(400000) ?: "[]"),
+                            "reposted" to ((d.get("reposted") as? String)
                                 ?.take(400000) ?: "[]")))
                     }
                 }
@@ -693,6 +695,7 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
                     "followed" to arr("followed"),
                     "liked" to arr("liked"),
                     "saved" to arr("saved"),
+                    "reposted" to arr("reposted"),
                     "updatedAt" to FieldValue.serverTimestamp()))
                 .addOnSuccessListener { reply(result, true) }
                 .addOnFailureListener { reply(result, false) }

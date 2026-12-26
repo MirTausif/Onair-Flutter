@@ -473,10 +473,11 @@ if(tk<=3){ini[s]=1;continue;}
 if(!im[i].complete||im[i].naturalWidth<400)continue;
 if(s.indexOf('data:image/')===0||((im[i].alt||'').indexOf('seed=')>=0&&s.indexOf('https://')===0)||(s.indexOf('uploads.dev/')>=0&&!ini[s])){out(s);return 1;}}
 }catch(e){}return 0;}
-setInterval(function(){try{tk++;var tx=((document.body?document.body.innerText:'')||'').replace(DG,' '),al=tx;try{al=(tx+' '+document.body.textContent).replace(DG,' ');}catch(e){}
+setInterval(function(){try{tk++;var tx=((document.body?document.body.innerText:'')||'').replace(DG,' '),al=tx;
+if(tk%4===0){try{al=(tx+' '+document.body.textContent).replace(DG,' ');}catch(e){}
 var dg=document.getElementById('slopDiag');if(!dg){document.body.insertAdjacentHTML('beforeend','<div id=slopDiag></div>');dg=document.getElementById('slopDiag');}
 dg.style.cssText='display:block;font:10px monospace';
-dg.textContent='DIAG[api href='+location.href.slice(0,50)+' t='+(document.title||'')+' msgs='+JSON.stringify(seen)+' last='+last+' text='+tx.split('\n').join(' ').slice(0,120)+']DIAG';
+dg.textContent='DIAG[api href='+location.href.slice(0,50)+' t='+(document.title||'')+' msgs='+JSON.stringify(seen)+' last='+last+' text='+tx.split('\n').join(' ').slice(0,120)+']DIAG';}
 if(scanText(al))return;scanDoc(document);
 }catch(e){}},350);}catch(e){}})()
 ''';
@@ -602,9 +603,22 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   }
   List<_SlopHistory> _history = const [];
   bool _savingAll = false;
+  // NOT repeating from birth: an always-ticking controller
+  // schedules a frame every vsync (120Hz on Ruposh's phone)
+  // even with nothing generating, and the painter it drove
+  // starved the very WebViews doing the generation.
+  // _syncWave runs it only while a tile is generating.
   late final AnimationController _wave = AnimationController(
-      vsync: this, duration: const Duration(milliseconds: 3600))
-    ..repeat();
+      vsync: this, duration: const Duration(milliseconds: 3600));
+
+  void _syncWave() {
+    final busy = _generating || _tiles.any((t) => t.active);
+    if (busy && !_wave.isAnimating) {
+      _wave.repeat();
+    } else if (!busy && _wave.isAnimating) {
+      _wave.stop();
+    }
+  }
 
   @override
   void initState() {
@@ -708,30 +722,34 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       _current = 0;
       _tiles = [for (var i = 0; i < _count; i++) _SlopTile()];
     });
+    _syncWave();
     _runGenerate(seq, styled, negative, resolution);
   }
 
-  /// ALL tiles in parallel (Ruposh 2026-12-27: ~1min+ for
-  /// one image sequential). The old sequential rule came
-  /// from parallel embeds dying on a 40s cap; the lane cap
-  /// is 80s now and the native hidden-page queue runs 3
-  /// pages at once, queueing the rest — page load, verify
+  /// ALL tiles in parallel (Ruposh 2026-12-27: still slow).
+  /// Native runs 4 Ai Slop pages at once (MainActivity
+  /// hpPump: slop jobs may take a 4th slot, other callers
+  /// keep the old 3), queueing the rest — page load, verify
   /// and Perchance's own queue overlap instead of stacking
   /// tile after tile. queueSec tells the Dart bridge how
   /// long this tile may legitimately wait for a native
-  /// slot (waves of 3) so a queued tile is not timed out
+  /// slot (waves of 4) so a queued tile is not timed out
   /// by Dart while native is still going to run it.
+  /// Warm-up is NOT awaited here any more: it starts on
+  /// prompt tap (while typing), and awaiting it put two
+  /// page loads in front of tile 1 whenever it had not
+  /// finished — each tile lane injects the safety setting
+  /// itself, so a late warm-up is not fatal.
   Future<void> _runGenerate(int seq, String prompt, String negative,
       String resolution) async {
-    await _warmEmbed();
-    if (!mounted || seq != _genSeq) return;
     await Future.wait([
       for (var i = 0; i < _tiles.length; i++)
         _genOne(seq, i, prompt, negative, resolution,
-            queueSec: (i ~/ 3) * 90 + 30),
+            queueSec: (i ~/ 4) * 90 + 30),
     ]);
     if (!mounted || seq != _genSeq) return;
     setState(() => _generating = false);
+    _syncWave();
     final ok = _tiles.where((t) => t.bytes != null).length;
     if (ok == 0) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
@@ -794,6 +812,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     final diag = _SlopDiag();
     if (mounted && seq == _genSeq) {
       setState(() => _tiles[index].active = true);
+      _syncWave();
     }
     for (var attempt = 0; attempt < 2; attempt++) {
       final seed = _fixedSeed != null
@@ -813,6 +832,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       }
       if (!mounted || seq != _genSeq) return;
       if (bytes != null) {
+        // (wave stops via _syncWave after the setState)
         setState(() {
           _tiles[index].bytes = bytes;
           _tiles[index].failed = false;
@@ -823,6 +843,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
               .length
               .clamp(0, _tiles.length - 1);
         });
+        _syncWave();
         return;
       }
     }
@@ -836,6 +857,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
           .length
           .clamp(0, _tiles.length - 1);
     });
+    _syncWave();
   }
 
   /// Official Image API lane: perchance.org/perchance-ai-api
@@ -1786,8 +1808,15 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         ),
       );
     }
+    // Only the first 4 unfinished tiles run the wave (the
+    // native slot count); queued tiles show the same net
+    // still and dimmer instead of 9 painters at once.
+    var ahead = 0;
+    for (var j = 0; j < i; j++) {
+      if (_tiles[j].bytes == null && !_tiles[j].failed) ahead++;
+    }
     return _DotWaveTile(
-        wave: _wave, index: i, active: t.active);
+        wave: _wave, index: i, active: t.active && ahead < 4);
   }
 
   Widget _glass({required Widget child}) => Container(
@@ -1900,6 +1929,22 @@ class _SlopViewerState extends State<_SlopViewer>
   // bars after the double-tap window.
   Timer? _tapTimer;
   int _lastTapMs = 0;
+  // Optimistic edge target (recheck C6): _page only moves
+  // on page-settle / roll-centre crossing, so a second fast
+  // edge tap inside the 180ms animation repeated the same
+  // target and stalled. Edge taps step from the last
+  // target while it is fresh; settle/manual scroll after
+  // the window falls back to the real _page.
+  int? _edgeTarget;
+  int _edgeAtMs = 0;
+  int get _edgeBase {
+    final int? t = _edgeTarget;
+    if (t != null &&
+        DateTime.now().millisecondsSinceEpoch - _edgeAtMs < 700) {
+      return t;
+    }
+    return _page;
+  }
   Offset _lastTapPos = Offset.zero;
   int _pageDownPointer = -1;
   Offset _pageDownPos = Offset.zero;
@@ -1936,7 +1981,10 @@ class _SlopViewerState extends State<_SlopViewer>
   void _armBarTimer() {
     _barTimer?.cancel();
     _tapTimer?.cancel();
-    _rollAnim.dispose();
+    // NEVER dispose _rollAnim here: arming runs on open and on
+    // every tap/scroll, and a disposed controller made roll
+    // toggle, double-tap zoom and edge tap all throw/no-op.
+    // It is disposed once, in dispose() below.
     if (_barState != 0) return;
     _barTimer = Timer(const Duration(seconds: 5), () {
       if (!mounted || _barState != 0) return;
@@ -1987,6 +2035,8 @@ class _SlopViewerState extends State<_SlopViewer>
     _rollAnim.stop();
     _tapTimer?.cancel();
     _lastTapMs = 0;
+    if (widget.images.isEmpty) return;
+    _edgeTarget = target.clamp(0, widget.images.length - 1);
     if (target < 0 || target >= widget.images.length) return;
     _armBarTimer();
     if (_rolling) {
@@ -2006,11 +2056,15 @@ class _SlopViewerState extends State<_SlopViewer>
     final bool zoomedPage =
         !_rolling && _zoom.value.getMaxScaleOnAxis() > 1.05;
     if (!zoomedPage && pos.dx < w * 0.18) {
-      _goEdge(_page - 1);
+      _edgeTarget = _edgeBase - 1;
+      _edgeAtMs = DateTime.now().millisecondsSinceEpoch;
+      _goEdge(_edgeTarget!);
       return;
     }
     if (!zoomedPage && pos.dx > w * 0.82) {
-      _goEdge(_page + 1);
+      _edgeTarget = _edgeBase + 1;
+      _edgeAtMs = DateTime.now().millisecondsSinceEpoch;
+      _goEdge(_edgeTarget!);
       return;
     }
     final int now = DateTime.now().millisecondsSinceEpoch;
@@ -2196,8 +2250,10 @@ class _SlopViewerState extends State<_SlopViewer>
   }
 
   void _toggleRolling() {
+    _zoomAnim.stop();
     _tapTimer?.cancel();
     _lastTapMs = 0;
+    _edgeTarget = null;
     _rollAnim.stop();
     _armBarTimer();
     _zoom.value = Matrix4.identity();
@@ -2287,6 +2343,8 @@ class _SlopViewerState extends State<_SlopViewer>
     photoAutoRotate(false);
     SystemChrome.setPreferredOrientations(
         const <DeviceOrientation>[DeviceOrientation.portraitUp]);
+    _tapTimer?.cancel();
+    _rollAnim.dispose();
     _zoomAnim.dispose();
     _zoom.dispose();
     _pages.dispose();
@@ -2392,6 +2450,7 @@ class _SlopViewerState extends State<_SlopViewer>
               itemCount: widget.images.length,
               onPageChanged: (i) {
                 _zoom.value = Matrix4.identity();
+                if (i == _edgeTarget) _edgeTarget = null;
                 setState(() {
                   _page = i;
                   _zoomed = false;
@@ -2595,12 +2654,22 @@ class _SlopViewerState extends State<_SlopViewer>
   }
 }
 
-/// Generating tile: a field of bright dots rippling in a wave
-/// under a light blur, like a video forming out of static.
-/// Small balls in an irregular random wave (Ruposh phone
-/// verdict 2026-12-26), light blur, and a label on the image
-/// being made now. Waiting
-/// images run the same wave dimmer.
+/// Generating tile: a random net of small balls joined by
+/// thin lines, rippling in an irregular wave (Ruposh
+/// 2026-12-27: random net wave, and the animation must not
+/// lag the app / generation). Lag fixes vs the old tile:
+///  - NO BackdropFilter: a blur readback per tile per frame
+///    was the single most expensive thing on screen.
+///  - At most 26x18 dots (was width/10 x height/10, ~1500
+///    on a big tile), hashes/positions/net path precomputed
+///    once per size+index and cached, 2 sine waves per dot
+///    (was 3 hashes + 3 sines + Color.lerp per dot).
+///  - Repaint quantized to 90 steps per 3.6s loop (~25fps,
+///    was every 120Hz vsync), RepaintBoundary per tile.
+///  - Only the first 4 unfinished tiles animate (see
+///    _tile); waiting tiles paint the net once, still.
+///  - The controller itself only ticks while generating
+///    (_syncWave), never at idle.
 class _DotWaveTile extends StatelessWidget {
   const _DotWaveTile(
       {required this.wave, required this.index, required this.active});
@@ -2612,15 +2681,24 @@ class _DotWaveTile extends StatelessWidget {
   Widget build(BuildContext context) => ClipRRect(
         borderRadius: BorderRadius.circular(20),
         child: Stack(fit: StackFit.expand, children: [
-          AnimatedBuilder(
-            animation: wave,
-            builder: (_, __) => CustomPaint(
-              painter: _DotWavePainter(wave.value, index, active),
-              child: BackdropFilter(
-                filter: ImageFilter.blur(sigmaX: 1.2, sigmaY: 1.2),
-                child: const SizedBox.expand(),
-              ),
-            ),
+          RepaintBoundary(
+            child: active
+                ? AnimatedBuilder(
+                    animation: wave,
+                    builder: (_, __) => CustomPaint(
+                      // Quantized time: shouldRepaint sees the
+                      // same value between steps, so the net
+                      // repaints ~25x/s, not 120x/s.
+                      painter: _DotWavePainter(
+                          (wave.value * 90).floor() / 90, index, true),
+                      size: Size.infinite,
+                    ),
+                  )
+                : CustomPaint(
+                    painter: _DotWavePainter(
+                        (index * .37) % 1, index, false),
+                    size: Size.infinite,
+                  ),
           ),
           Center(
             child: Container(
@@ -2632,8 +2710,7 @@ class _DotWaveTile extends StatelessWidget {
                 border: Border.all(
                     color: const Color(0xFF9D6BFF).withValues(alpha: .5)),
               ),
-              child: Text(
-                  active ? 'Generating...' : 'Waiting...',
+              child: Text(active ? 'Generating...' : 'Waiting...',
                   style: const TextStyle(
                       color: Color(0xFFE6DCFF),
                       fontSize: 14,
@@ -2644,29 +2721,33 @@ class _DotWaveTile extends StatelessWidget {
       );
 }
 
+/// Precomputed net geometry for one tile size+index: jittered
+/// dot positions, per-dot random phases, and the joining
+/// lines as ONE cached path (one drawPath per repaint).
+class _NetField {
+  _NetField(this.pts, this.phase, this.sizeMix, this.net);
+  final List<Offset> pts;
+  final List<double> phase;
+  final List<double> sizeMix;
+  final Path net;
+}
+
 class _DotWavePainter extends CustomPainter {
   _DotWavePainter(this.t, this.index, this.active);
   final double t;
   final int index;
   final bool active;
 
-  @override
-  void paint(Canvas canvas, Size size) {
-    canvas.drawRect(
-        Offset.zero & size, Paint()..color = const Color(0xFF120B24));
-    // Small balls, irregular elomelo wave (Ruposh phone
-    // verdict 2026-12-26: balls were too big, wave too
-    // regular). Fixed ~15px spacing; each dot gets a
-    // deterministic pseudo-random phase/size/jitter from
-    // its grid position, and two travelling waves cross at
-    // different angles/speeds, so the field ripples
-    // randomly instead of one neat diagonal sweep. The
-    // hash is fixed per dot, so dots shimmer in place
-    // rather than flickering to new random values.
-    final cols = math.max(16, (size.width / 10).round());
-    final rows = math.max(16, (size.height / 10).round());
+  static final Map<String, _NetField> _cache = {};
+
+  _NetField _field(Size size) {
+    final key = '${size.width.round()}x${size.height.round()}x$index';
+    final hit = _cache[key];
+    if (hit != null) return hit;
+    if (_cache.length > 24) _cache.clear();
+    final cols = (size.width / 15).round().clamp(14, 26);
+    final rows = (size.height / 15).round().clamp(10, 18);
     final dx = size.width / cols, dy = size.height / rows;
-    final dim = active ? 1.0 : .45;
     double hash(int x, int y, int k) {
       var h = (x * 374761393 + y * 668265263 + index * 974634211 +
               k * 2246822519) &
@@ -2675,33 +2756,65 @@ class _DotWavePainter extends CustomPainter {
       return (h % 10000) / 10000.0;
     }
 
-    // Seamless loop: every wave uses a whole number of cycles
-    // per controller loop (1, 2, 1), so the end flows into the
-    // start with no jump. Dots are small and dense; radius and
-    // alpha follow a smoothstep of the wave for a soft pulse.
-    final paint = Paint();
-    const tau = math.pi * 2;
+    final pts = <Offset>[];
+    final phase = <double>[];
+    final sizeMix = <double>[];
     for (var y = 0; y < rows; y++) {
       for (var x = 0; x < cols; x++) {
-        final h1 = hash(x, y, 1), h2 = hash(x, y, 2), h3 = hash(x, y, 3);
-        final w1 = math.sin(t * tau - (x * .21 + y * .09) - h1 * 1.6);
-        final w2 = math.sin(t * 2 * tau + (x * .07 - y * .24) + h2 * 2.2);
-        final w3 = math.sin(t * tau + (x * .13 + y * .17) + h3 * 6.28);
-        final raw = (.5 + .30 * w1 + .13 * w2 + .12 * w3)
-            .clamp(0.0, 1.0)
-            .toDouble();
-        final s = raw * raw * (3 - 2 * raw);
-        final r = (0.35 + 1.15 * s) * (0.7 + 0.5 * h3) * (active ? 1 : .8);
-        paint.color = Color.lerp(
-                const Color(0xFF6D3DF5), const Color(0xFFF0E8FF), s)!
-            .withValues(alpha: (.25 + .75 * s) * dim);
-        canvas.drawCircle(
-          Offset(dx * (x + .5 + (h2 - .5) * .4),
-              dy * (y + .5 + (h1 - .5) * .4)),
-          r,
-          paint,
-        );
+        final h1 = hash(x, y, 1), h2 = hash(x, y, 2);
+        pts.add(Offset(dx * (x + .5 + (h2 - .5) * .55),
+            dy * (y + .5 + (h1 - .5) * .55)));
+        // Random per-dot phase + a loose diagonal drift, so
+        // the ripple reads elomelo, never one neat sweep.
+        phase.add(h1 * 6.28 + x * .16 + y * .07);
+        sizeMix.add(.7 + .55 * h2);
       }
+    }
+    final net = Path();
+    for (var y = 0; y < rows; y++) {
+      for (var x = 0; x < cols; x++) {
+        final i = y * cols + x;
+        if (x + 1 < cols) {
+          net.moveTo(pts[i].dx, pts[i].dy);
+          net.lineTo(pts[i + 1].dx, pts[i + 1].dy);
+        }
+        if (y + 1 < rows) {
+          net.moveTo(pts[i].dx, pts[i].dy);
+          net.lineTo(pts[i + cols].dx, pts[i + cols].dy);
+        }
+      }
+    }
+    final field = _NetField(pts, phase, sizeMix, net);
+    _cache[key] = field;
+    return field;
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawRect(
+        Offset.zero & size, Paint()..color = const Color(0xFF120B24));
+    final f = _field(size);
+    final dim = active ? 1.0 : .45;
+    canvas.drawPath(
+        f.net,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = .7
+          ..color =
+              const Color(0xFF9D6BFF).withValues(alpha: .16 * dim));
+    // Seamless loop: whole cycles per controller loop.
+    const tau = math.pi * 2;
+    final paint = Paint();
+    for (var i = 0; i < f.pts.length; i++) {
+      final w1 = math.sin(t * tau - f.phase[i]);
+      final w2 = math.sin(t * 2 * tau + f.phase[i] * 1.7);
+      final raw = (.5 + .34 * w1 + .16 * w2).clamp(0.0, 1.0).toDouble();
+      final s = raw * raw * (3 - 2 * raw);
+      paint.color = Color.lerp(
+              const Color(0xFF6D3DF5), const Color(0xFFF0E8FF), s)!
+          .withValues(alpha: (.25 + .75 * s) * dim);
+      canvas.drawCircle(
+          f.pts[i], (0.5 + 1.35 * s) * f.sizeMix[i], paint);
     }
   }
 
@@ -2709,5 +2822,3 @@ class _DotWavePainter extends CustomPainter {
   bool shouldRepaint(_DotWavePainter old) =>
       old.t != t || old.index != index || old.active != active;
 }
-
-
