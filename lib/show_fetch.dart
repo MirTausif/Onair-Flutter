@@ -6295,19 +6295,38 @@ Future<List<StreamOption>> resolveDownloadOptions(
   // caller's cap and get proven results discarded whole.
   final clock = Stopwatch()..start();
   int chainSec() {
-    if (budgetSec <= 0) return 16;
+    // MoviBD chain floor is token+worker+verify ~7.6s; a 9s
+    // cap stops batch 1 eating the whole budget so batch 2
+    // (remaining cards) still races inside it.
+    final capSec = s.site == 'movibd' ? 9 : 16;
+    if (budgetSec <= 0) return capSec;
     final left = budgetSec - 1 - clock.elapsed.inSeconds;
-    return left < 2 ? 2 : (left > 16 ? 16 : left);
+    return left < 2 ? 2 : (left > capSec ? capSec : left);
   }
 
   final packs = <StreamOption>[];
   final perQuality = <int, int>{};
+  // Rtally all-links (phone 2026-12-26: kichu kichu ashe, shob
+  // na): cap 6 / 2-per-quality / break-after-2-hits meant most
+  // mirrors never even raced, so Source listed a subset of the
+  // site's links. Rtally races up to 12 packs, 4 per quality,
+  // and keeps going through batches inside the caller's budget
+  // (partial return at the budget edge below). Other sites keep
+  // their exact caps.
+  // MoviBD all-links (phone 2026-12-26: kichu kichu ashe, shob
+  // na): cap 3 / 2-per-quality / break-after-2-hits / 480-never
+  // meant a 2160+1080x2+720+480 card page seated only a subset.
+  // MoviBD races up to 8 cards, 4 per quality, low card last
+  // (quality sort), batches continue inside the budget with
+  // partial return. MLBD keeps cap 3 / low-fallback exactly.
   final cap = s.site == 'rtally'
-      ? 6
-      : (s.site == 'movibd' || s.site == 'movielinkbd')
-          ? 3
-          : 4;
-  const perCap = 2;
+      ? 12
+      : s.site == 'movibd'
+          ? 8
+          : s.site == 'movielinkbd'
+              ? 3
+              : 4;
+  final perCap = (s.site == 'rtally' || s.site == 'movibd') ? 4 : 2;
   // Best hosts first per quality (MultiCloud/HubCloud before
   // Cloudflare-gated mirrors and the Rtally download page itself,
   // which only repeats the same mirrors): the cap must not spend
@@ -6343,10 +6362,11 @@ Future<List<StreamOption>> resolveDownloadOptions(
       if (r != 0) return r;
       return qualityRank(a.quality).compareTo(qualityRank(b.quality));
     });
-  // MoviBD: when a 720p+ card exists, a 480p card never races
-  // or seats — it only stole bandwidth/time from 1080p and
-  // could win the queue on a slow phone (phone FAIL).
-  final movibdHasHi = (s.site == 'movibd' || s.site == 'movielinkbd') &&
+  // MLBD: when a 720p+ card exists, a 480p card is fallback
+  // only. MoviBD all-links: the 480p card races too, sorted
+  // last, so it seats in Source without ever beating 1080p
+  // in the quality-first queue (phone 2026-12-26).
+  final movibdHasHi = s.site == 'movielinkbd' &&
       candidates.any((o) => o.isDownload && o.quality >= 720);
   final mlbdLow = <StreamOption>[];
   for (final o in candidates) {
@@ -6406,7 +6426,7 @@ Future<List<StreamOption>> resolveDownloadOptions(
           batchHits[j] = v;
         }),
     ];
-    if (s.site == 'rtally' && budgetSec > 0) {
+    if ((s.site == 'rtally' || s.site == 'movibd') && budgetSec > 0) {
       final leftMs = budgetSec * 1000 - clock.elapsedMilliseconds - 500;
       await Future.wait(tracked).timeout(
           Duration(milliseconds: leftMs < 500 ? 500 : leftMs),
@@ -6417,8 +6437,12 @@ Future<List<StreamOption>> resolveDownloadOptions(
     resolved.addAll(batchHits);
     // Two files (best quality + backup) are enough queue; more
     // batches only burn the resolve budget on demoted hosts.
-    if (resolved.whereType<_DlHit>().length >= 2) break;
-    if (s.site == 'rtally' &&
+    if (s.site != 'rtally' &&
+        s.site != 'movibd' &&
+        resolved.whereType<_DlHit>().length >= 2) {
+      break;
+    }
+    if ((s.site == 'rtally' || s.site == 'movibd') &&
         budgetSec > 0 &&
         clock.elapsed.inSeconds >= budgetSec - 1) {
       break;
@@ -7579,14 +7603,20 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
               // Anix: four ~3s-floor AJAX hops + MegaPlay hidden
               // render legitimately exceed 40s on a phone VPN;
               // cutting there discarded a stream about to seat.
+              // Queue wait (24s) + chain (26s) + landing wave
+              // (20s) legitimately exceeds the old 55/40 caps
+              // for the 4th/5th anime site: the backstop returned
+              // empty and that Where website never joined mini
+              // Source (phone 2026-12-26). Background pre-resolve
+              // + tail emit seat it late; Play never waits on it.
               seconds: (s.site == 'anix' || s.site == 'animesuge')
-                  ? 55
+                  ? 80
                   : const {
                         'aniwatch',
                         'animedekho',
                         'animelok'
                       }.contains(s.site)
-                      ? 40
+                      ? 70
                       : 35),
           onTimeout: () => ResolveOutcome(const [],
               note: fetchErrorNote('timeout', s.siteName),
@@ -7678,6 +7708,12 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   final rtallyDl = s.site == 'rtally' &&
       spec.any((o) => o.isDownload && !o.isDirect);
   Future<List<StreamOption>>? rtallyDlFuture;
+  // Partial seating: proven download files + title-page SR
+  // landing rows update this as they arrive, so a caller
+  // timeout returns what already seated instead of discarding
+  // the whole leg (all-links phone FAIL: slow page/chain ate
+  // every extra server).
+  var rtallyPartial = <StreamOption>[];
   if (rtallyDl) {
     rtallyDlFuture = () async {
       // Catalogue packs resolve IMMEDIATELY, in parallel with the
@@ -7704,17 +7740,28 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
       } catch (_) {
         // Catalogue dlq rows still resolve without the page.
       }
-      final base = await specDl;
       // Title-page SR servers not in the catalogue spec (RSC
       // abyss/filemoon/lulu/vidara/streamorigin ids) join as
       // yellow landing rows: extras used to feed ONLY the
       // download resolver, so a spec subset early-returned and
-      // the site's other servers never reached Source.
+      // the site's other servers never reached Source. Seat
+      // them BEFORE awaiting the download chains: the page is
+      // already here, a hung chain must not hold them hostage
+      // past the caller's wait.
       final landingExtras = extras.where((o) => o.isLanding).toList();
       List<StreamOption> withLanding(List<StreamOption> rows) {
         final seen = rows.map((o) => o.url).toSet();
-        return [...rows, for (final o in landingExtras) if (seen.add(o.url)) o];
+        final out = [
+          ...rows,
+          for (final o in landingExtras) if (seen.add(o.url)) o
+        ];
+        rtallyPartial = out;
+        return out;
       }
+
+      if (landingExtras.isNotEmpty) withLanding(rtallyPartial);
+      final base = await specDl;
+      withLanding(base);
 
       if (!extras.any((o) => o.isDownload && !o.isDirect)) {
         return withLanding(base);
@@ -7731,8 +7778,8 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
           [...base, for (final o in extra) if (seen.add(o.url)) o]);
     }()
         .timeout(const Duration(seconds: 30),
-            onTimeout: () => const <StreamOption>[])
-        .catchError((Object _) => const <StreamOption>[]);
+            onTimeout: () => rtallyPartial)
+        .catchError((Object _) => rtallyPartial);
   }
   // MLBD excluded: its spec file may be the 720p FSL while the
   // pack chain holds 1080p — the page/host resolve below is the
@@ -7752,7 +7799,7 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
         // instead of the old 10s timeout discarding every embed.
         resolveLandingOptions(spec, deadlineSec: 9, keepLanding: true),
         rtallyDlFuture.timeout(const Duration(seconds: 11),
-            onTimeout: () => const <StreamOption>[]),
+            onTimeout: () => rtallyPartial),
       ]);
       spec = both[0];
       droppedLanding = spec.length < before ||
@@ -8016,13 +8063,16 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
     // and dlSec shrinks so batch+fallback fits the bound
     // instead of being cut mid-fallback. MLBD unchanged.
     final legLeft = 22 - watch.elapsed.inSeconds;
-    if (isMovibd && dlSec > legLeft - 9) {
-      dlSec = legLeft - 9 < 2 ? 2 : legLeft - 9;
+    // All-links: every card (480 included) races inside this
+    // one resolver with partial return at the budget edge, so
+    // the old 9s low-fallback reserve only starved the chains
+    // (dlSec 7 on a 6s page). Reserve 2s tail instead; both
+    // legs still end by 22s elapsed. MLBD unchanged.
+    if (isMovibd && dlSec > legLeft - 2) {
+      dlSec = legLeft - 2 < 2 ? 2 : legLeft - 2;
     }
     final watchSec = legLeft < 1 ? 1 : (legLeft > 8 ? 8 : legLeft);
-    final dlWait = isMovibd
-        ? (legLeft < 1 ? 1 : (legLeft < dlSec + 9 ? legLeft : dlSec + 9))
-        : dlSec;
+    final dlWait = isMovibd ? (legLeft < 1 ? 1 : legLeft) : dlSec;
     final both = await Future.wait([
       isMovibd
           ? resolveLandingOptions(found,
@@ -8126,7 +8176,8 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
                 : s.site == 'movibd'
                     ? (specLeft < 0 ? 0 : (specLeft > 6 ? 6 : specLeft))
                     : 6),
-        onTimeout: () => const <StreamOption>[]);
+        onTimeout: () =>
+            s.site == 'rtally' ? rtallyPartial : const <StreamOption>[]);
     if (specStreams.isNotEmpty) {
       usedDownloadHost = true;
       final byUrl = <String, StreamOption>{

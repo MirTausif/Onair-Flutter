@@ -4581,7 +4581,17 @@ class _ShowDetailState extends State<ShowDetail> {
           // hidden render; 26 s discarded it on the phone VPN
           // and the site read failed. Anime sites 48 s.
           .timeout(
-              Duration(seconds: animeSites.contains(src.site) ? 48 : 26),
+              // Match the resolve backstop: a shorter caller cap
+              // discarded the seated outcome and the site read
+              // failed forever (queue+chain+landing > 48s for
+              // late anime sites, phone 2026-12-26).
+              Duration(
+                  seconds: (src.site == 'anix' ||
+                          src.site == 'animesuge')
+                      ? 82
+                      : animeSites.contains(src.site)
+                          ? 72
+                          : 26),
               onTimeout: () => const ResolveOutcome([]))
           .then((o) {
         if (o.options.isNotEmpty) {
@@ -4670,12 +4680,26 @@ class _ShowDetailState extends State<ShowDetail> {
           _dedupeOptions(specOptions(s, episode: ep, season: widget.item.season));
     });
     ResolveOutcome outcome;
+    // Anime primary finishing after the 40s UI cap below: the
+    // shared resolve keeps running, but nobody wrote its servers
+    // into the cache, so the selected website itself could be
+    // missing from mini Source while Where listed it (phone
+    // 2026-12-26). Cache on completion under the captured
+    // episode key; the tail emit merges it behind playback.
+    final primaryFut = resolveSourceDetailed(s,
+        episode: ep, season: widget.item.season);
+    if (_isAnimeTitle) {
+      final key = '${s.site}|${s.pageUrl}|$ep';
+      primaryFut.then((o) {
+        if (o.options.isNotEmpty) _optsCache[key] = o.options;
+        if (o.hasStream) _sourceState[key] = 'found';
+      }, onError: (Object _) {});
+    }
     try {
       // Bounded (Bungaku Shoujo: Finding/Checking forever): a slow
       // primary ends in an honest timeout outcome and auto-next
       // below tries the other websites instead of spinning.
-      outcome = await resolveSourceDetailed(s,
-              episode: ep, season: widget.item.season)
+      outcome = await primaryFut
           // Anime chain alone measured ~13 s VM (4 AJAX hops
           // ~3 s floor each, live 2026-12-26) before embed
           // fetch + hidden render, so the old 12 s anime cap
@@ -5036,6 +5060,12 @@ class _ShowDetailState extends State<ShowDetail> {
                   // must not replay from cache); report lists
                   // every Where website, not only queued rows.
                   refreshVariants: () async {
+                    // Kill the previous queue's background tail
+                    // now, not after the re-resolve below: it
+                    // must not emit the old Source list over
+                    // the refresh (anime tail, recheck
+                    // 2026-12-26).
+                    ++_queueGen;
                     _optsCache.clear();
                     _sourceState.clear();
                     await _resolve()
@@ -5089,6 +5119,12 @@ class _ShowDetailState extends State<ShowDetail> {
   /// season card's catalogue sources directly, priority order,
   /// landing embeds resolved to files, proven servers first.
   Future<MiniEpisodeData> _miniEpisode(int season, int ep) async {
+    // Any season/episode pick (or Refresh through here)
+    // supersedes the previous queue: its background tail
+    // must not emit into this episode — same episode number
+    // in another season included (recheck 2026-12-26). The
+    // same-season path bumps again in _miniVariants.
+    ++_queueGen;
     if (season == widget.item.season || season <= 0) {
       if (ep != episode) {
         episode = ep;
@@ -5131,7 +5167,8 @@ class _ShowDetailState extends State<ShowDetail> {
         meta: _miniMeta(season, ep, list.map((x) => x.site).toSet().length),
       );
     }
-    // First 6 distinct websites in priority order, parallel.
+    // First 6 distinct websites in priority order, parallel
+    // (anime spans 7-8: the 6 cap dropped Where sites).
     final jobs = <(ShowSource, Future<ResolveOutcome>)>[];
     final seenSites = <String>{};
     for (final s in list) {
@@ -5140,12 +5177,12 @@ class _ShowDetailState extends State<ShowDetail> {
         s,
         resolveSourceDetailed(s, episode: ep, season: season)
             .timeout(
-                Duration(seconds: s.isAnime ? 40 : 16),
+                Duration(seconds: s.isAnime ? 72 : 16),
                 onTimeout: () => ResolveOutcome(
                     specOptions(s, episode: ep, season: season)))
             .catchError((Object e) => const ResolveOutcome([])),
       ));
-      if (jobs.length >= 6) break;
+      if (jobs.length >= (_isAnimeTitle ? 8 : 6)) break;
     }
     final outcomes = await Future.wait([for (final j in jobs) j.$2]);
     for (var i = 0; i < jobs.length; i++) {
@@ -5327,6 +5364,14 @@ class _ShowDetailState extends State<ShowDetail> {
   /// the Play Now button.
   Future<List<MiniVariant>> _miniVariants(
       {StreamOption? first, ShowSource? firstSource}) async {
+    // One queue generation per Play/Refresh/episode load,
+    // shared by every _readyVariants race peer below: the
+    // peer's gen bump used to kill the winner's tail, and
+    // exempting anime from the gen check let a superseded
+    // tail emit over a later manual tap/Refresh/season pick
+    // (recheck 2026-12-26). Allocating here, before any
+    // await, also stops the previous tail at once.
+    final int queueGen = ++_queueGen;
     // Detail opened before the catalogue finished loading: wait
     // for its sources instead of declaring no stream.
     for (var i = 0; i < 40 && sources.isEmpty && mounted; i++) {
@@ -5341,9 +5386,15 @@ class _ShowDetailState extends State<ShowDetail> {
     // had burned the whole budget, then the elapsed gate
     // skipped the fallback entirely ('No direct stream').
     bool readyRow(StreamOption o) => o.isReadyStream;
+    // Current episode only: a previous episode's cached ready
+    // row counted here, so an episode switch skipped awaiting
+    // the new resolve and raced with no chosen server (phone
+    // 2026-12-26).
     final haveReady = (first != null && readyRow(first)) ||
         options.any(readyRow) ||
-        _optsCache.values.any((l) => l.any(readyRow));
+        sources.any((src) =>
+            (_optsCache[_optKey(src)] ?? const <StreamOption>[])
+                .any(readyRow));
     if (!haveReady && resolving) {
       // Await the same fetch (bounded); on timeout the parallel
       // race below takes over, visibly, per website.
@@ -5392,6 +5443,7 @@ class _ShowDetailState extends State<ShowDetail> {
     List<(ShowSource, StreamOption)> ready;
     if (chosen != null && chosen.isReadyStream) {
       ready = await _readyVariants(chosen, chosenSource,
+          queueGen: queueGen,
           optionsSource: s,
           keepFirst: first != null,
           landingCap: landingCap,
@@ -5407,6 +5459,7 @@ class _ShowDetailState extends State<ShowDetail> {
       final jobs = <Future<List<(ShowSource, StreamOption)>>>[
         if (chosen != null)
           _readyVariants(chosen, chosenSource,
+              queueGen: queueGen,
               optionsSource: s,
               keepFirst: first != null,
               landingCap: landingCap,
@@ -5421,6 +5474,7 @@ class _ShowDetailState extends State<ShowDetail> {
             return const <(ShowSource, StreamOption)>[];
           }
           return _readyVariants(other.$2, other.$1,
+              queueGen: queueGen,
               landingCap: landingCap,
               probeCap: const Duration(seconds: 2));
         }),
@@ -5510,11 +5564,15 @@ class _ShowDetailState extends State<ShowDetail> {
   /// stream pinned by the mini player, position untouched).
   Future<List<(ShowSource, StreamOption)>> _readyVariants(
       StreamOption o, ShowSource s,
-      {ShowSource? optionsSource,
+      {required int queueGen,
+      ShowSource? optionsSource,
       bool keepFirst = false,
       Duration landingCap = const Duration(seconds: 14),
       Duration probeCap = const Duration(seconds: 4)}) async {
-    final int gen = ++_queueGen;
+    // Shared with the race peer (see _miniVariants): neither
+    // peer's tail is stale to the other, both go stale
+    // together when the next load allocates a new generation.
+    final int gen = queueGen;
     final int ep = episode;
     // Cross-source queue (old watch page): chosen server first,
     // then the selected site's other servers, then every other
@@ -5555,18 +5613,109 @@ class _ShowDetailState extends State<ShowDetail> {
     // to ExoPlayer were ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED.
     Future<List<(ShowSource, StreamOption)>> complete(
         List<(ShowSource, StreamOption)> variants) async {
+      // Fair landing selection (anime): the global first-12 cap
+      // let the first websites' embeds eat every slot, so later
+      // Where websites never resolved into Source (phone
+      // 2026-12-26). Anime: up to 6 embeds per website, 24
+      // total, round-robin by website. Others unchanged.
+      final animeQ = _isAnimeTitle;
+      final landingPick = <int>{};
+      final landingRank = <int, int>{};
+      if (animeQ) {
+        final perSite = <String, int>{};
+        var round = 0;
+        while (landingPick.length < 24 && round < 6) {
+          var added = false;
+          for (var i = 0; i < variants.length; i++) {
+            if (landingPick.length >= 24) break;
+            final v = variants[i];
+            if (!v.$2.isLanding || landingPick.contains(i)) continue;
+            if ((perSite[v.$1.site] ?? 0) > round) continue;
+            landingRank[i] = perSite[v.$1.site] ?? 0;
+            perSite[v.$1.site] = (perSite[v.$1.site] ?? 0) + 1;
+            landingPick.add(i);
+            added = true;
+          }
+          if (!added) break;
+          round++;
+        }
+      }
+      // Rtally all-links (phone 2026-12-26: kichu kichu ashe):
+      // the global first-12 landing cap dropped every Rtally
+      // SR server past the first 12 embeds in the cross-site
+      // queue, and the 14s cap cut slow SR resolves to [].
+      // Every Rtally landing row (up to 20) is picked on top
+      // of the other sites' 12, staggered in waves of 4, with
+      // a 22s resolve slice. Other sites unchanged.
+      final rtallyRank = <int, int>{};
+      var rtSeen = 0;
+      for (var i = 0; i < variants.length; i++) {
+        if (!animeQ &&
+            (variants[i].$1.site == 'rtally' ||
+                variants[i].$1.site == 'movibd') &&
+            variants[i].$2.isLanding &&
+            rtSeen < 20) {
+          rtallyRank[i] = rtSeen++;
+        }
+      }
       var landingSeen = 0;
-      final readyLists = await Future.wait([
-        for (final v in variants)
-          if (v.$2.isLanding && ++landingSeen <= 12)
-            resolveLandingOptions([v.$2])
-                .timeout(landingCap,
-                    onTimeout: () => const <StreamOption>[])
-          else if (v.$2.isLanding)
-            Future<List<StreamOption>>.value(const [])
+      // Tracked partial completion (Rtally): emit what resolved
+      // by 16s instead of holding every server behind the
+      // slowest SR embed; the tail re-runs complete() and the
+      // embed cache seats the rest. Non-Rtally queues keep the
+      // old all-or-nothing wait exactly.
+      final readyLists = List<List<StreamOption>>.filled(
+          variants.length, const <StreamOption>[]);
+      final landingJobs = <Future<List<StreamOption>>>[
+        for (var vi = 0; vi < variants.length; vi++)
+          if (variants[vi].$2.isLanding &&
+              (animeQ
+                  ? landingPick.contains(vi)
+                  : rtallyRank.containsKey(vi) ||
+                      ++landingSeen <= 12))
+            // Stagger by per-website rank: starting all 24 at
+            // once queues hidden renders past their cap and the
+            // late websites die again. First embed per website
+            // starts now, siblings follow in waves.
+            (animeQ && (landingRank[vi] ?? 0) > 0
+                    ? Future<void>.delayed(Duration(
+                        seconds: (landingRank[vi] ?? 0) * 4))
+                    : (rtallyRank[vi] ?? 0) >= 4
+                        ? Future<void>.delayed(Duration(
+                            seconds: ((rtallyRank[vi] ?? 0) ~/ 4) * 3))
+                        : Future<void>.value())
+                .then((_) => resolveLandingOptions([variants[vi].$2])
+                    .timeout(
+                        rtallyRank.containsKey(vi)
+                            ? const Duration(seconds: 22)
+                            : landingCap,
+                        onTimeout: () => const <StreamOption>[]))
+          else if (variants[vi].$2.isLanding)
+            // Past the resolve cap (anime 24 / other 12 /
+            // Rtally+MoviBD 20 on top): the row itself stays
+            // in Source, exactly as base 09f916e's else
+            // branch seated it — the cap bounds landing
+            // resolves, it must not delete servers from
+            // Source (all-links, recheck 2026-12-26). The
+            // mini player's landing gate still drops known
+            // embed hosts from the playing queue.
+            Future<List<StreamOption>>.value([variants[vi].$2])
           else
-            Future<List<StreamOption>>.value([v.$2]),
-      ]);
+            Future<List<StreamOption>>.value([variants[vi].$2]),
+      ];
+      final trackedJobs = <Future<void>>[
+        for (var vi = 0; vi < landingJobs.length; vi++)
+          landingJobs[vi].then((v) {
+            readyLists[vi] = v;
+          }, onError: (_) {}),
+      ];
+      if (rtallyRank.isNotEmpty) {
+        await Future.wait(trackedJobs)
+            .timeout(const Duration(seconds: 16),
+                onTimeout: () => const <void>[]);
+      } else {
+        await Future.wait(trackedJobs);
+      }
       final ready = <(ShowSource, StreamOption)>[];
       final readyUrls = <String>{};
       for (var i = 0; i < variants.length; i++) {
@@ -5611,10 +5760,55 @@ class _ShowDetailState extends State<ShowDetail> {
       return ready;
     }
 
+    // Race peers share one generation (allocated in
+    // _miniVariants), so the winner's tail survives the peer
+    // call and late Where websites still merge into Source;
+    // the next Play/Refresh/episode/season load allocates a
+    // new generation and every older tail goes stale, anime
+    // included (recheck 2026-12-26).
+    bool stale() =>
+        !mounted || episode != ep || gen != _queueGen;
     void emit(List<(ShowSource, StreamOption)> pairs) {
-      if (!mounted || gen != _queueGen || episode != ep) return;
+      if (stale()) return;
       if (pairs.isEmpty || _variantFeed.isClosed) return;
       _variantFeed.add(_toMiniVariants(pairs));
+    }
+
+    // Background completion behind playback + pre-resolve tail:
+    // emit as websites seat, playing stream pinned by mini.
+    void scheduleTail() {
+      () async {
+        await Future<void>.delayed(
+            const Duration(milliseconds: 2500));
+        if (stale()) return;
+        emit(await complete(buildVariants()));
+        final pre = _preResolve;
+        if (pre != null) {
+          // Anime queue+chain+landing can seat the last website
+          // ~70s in; a 52s tail still lost it. Ready rows emit
+          // at once each slice, before the landing completion.
+          final tailSec = _isAnimeTitle ? 110 : 20;
+          final tailWatch = Stopwatch()..start();
+          var preDone = false;
+          pre.then((_) => preDone = true);
+          while (!preDone &&
+              tailWatch.elapsed < Duration(seconds: tailSec)) {
+            await pre.timeout(const Duration(seconds: 8),
+                onTimeout: () {});
+            if (stale()) return;
+            if (_isAnimeTitle) {
+              final readyNow = <(ShowSource, StreamOption)>[
+                for (final v in buildVariants())
+                  if (!v.$2.isLanding) v,
+              ];
+              if (readyNow.isNotEmpty) emit(readyNow);
+            }
+            emit(await complete(buildVariants()));
+          }
+        }
+        if (stale()) return;
+        emit(await complete(buildVariants()));
+      }();
     }
 
     if (o.isReadyStream) {
@@ -5668,49 +5862,29 @@ class _ShowDetailState extends State<ShowDetail> {
                 ...tail.where((v) => v.$2.status == 0),
               ]
             : <(ShowSource, StreamOption)>[head, ...tail];
-        // Background completion behind playback: short delay so
-        // landing/probe fetches do not compete with the first
-        // seconds of buffering (problem 46), then emit; then wait
-        // out the pre-resolve tail (Rtally/MLSBD still resolving)
-        // and emit the rebuilt full queue once more.
-        () async {
-          await Future<void>.delayed(
-              const Duration(milliseconds: 2500));
-          if (!mounted || gen != _queueGen) return;
-          emit(await complete(buildVariants()));
-          final pre = _preResolve;
-          if (pre != null) {
-            // Anime pre-resolve runs to 48s (gate queue + chain);
-            // one 20s wait + final emit lost every site seating
-            // after ~22s, so Source showed only Anix+MLBD while
-            // Where listed 6 websites (phone 2026-12-26). Emit
-            // as the tail lands, bounded, playing stream pinned.
-            final tailSec = _isAnimeTitle ? 52 : 20;
-            var waited = 0;
-            var preDone = false;
-            pre.then((_) => preDone = true);
-            while (!preDone && waited < tailSec) {
-              await pre.timeout(const Duration(seconds: 8),
-                  onTimeout: () {});
-              waited += 8;
-              if (gen != _queueGen) return;
-              emit(await complete(buildVariants()));
-            }
-          }
-          if (!mounted || gen != _queueGen) return;
-          emit(await complete(buildVariants()));
-        }();
+        scheduleTail();
         return fast;
       }
     }
     // No ready chosen server (landing race path): pre-resolve
-    // grace, then full completion as before.
+    // grace, then full completion as before. Anime also gets
+    // the background tail: this one-shot snapshot was why
+    // Where websites seating after Play never joined Source.
     final pre = _preResolve;
     if (pre != null) {
       await pre.timeout(const Duration(seconds: 2), onTimeout: () {});
       if (!mounted) return const <(ShowSource, StreamOption)>[];
     }
-    return complete(buildVariants());
+    final done = await complete(buildVariants());
+    // Rtally SR servers resolving past the partial slice seat
+    // through the same background tail as anime.
+    if (_isAnimeTitle ||
+        buildVariants().any((v) =>
+            (v.$1.site == 'rtally' || v.$1.site == 'movibd') &&
+            v.$2.isLanding)) {
+      scheduleTail();
+    }
+    return done;
   }
 
   Future<void> _pickSource() async {

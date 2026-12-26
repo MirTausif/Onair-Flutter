@@ -1299,6 +1299,7 @@ class MainActivity : FlutterActivity() {
         val url: String,
         val waitFor: String,
         val limitMs: Long,
+        val initJs: String,
         val cb: (String?) -> Unit
     )
 
@@ -1314,8 +1315,12 @@ class MainActivity : FlutterActivity() {
             result.success(null); return
         }
         val waitFor = (call.argument<String>("waitFor") ?: "").take(200)
+        // Ai Slop generation queues inside the Perchance embed and
+        // can legitimately take over 40s; other callers pass <= 40
+        // and are unchanged by the higher cap.
         val limitMs = ((call.argument<Number>("timeoutSec")?.toInt() ?: 18)
-            .coerceIn(5, 40)) * 1000L
+            .coerceIn(5, 90)) * 1000L
+        val initJs = (call.argument<String>("initJs") ?: "").take(4000)
         var replied = false
         val cb: (String?) -> Unit = { t ->
             if (!replied) {
@@ -1327,7 +1332,7 @@ class MainActivity : FlutterActivity() {
             if (hpQueue.size >= 20) {
                 cb(null)
             } else {
-                hpQueue.add(HpJob(url, waitFor, limitMs, cb))
+                hpQueue.add(HpJob(url, waitFor, limitMs, initJs, cb))
                 hpPump()
             }
         }
@@ -1385,7 +1390,10 @@ class MainActivity : FlutterActivity() {
             v.settings.javaScriptEnabled = true
             v.settings.domStorageEnabled = true
             v.settings.userAgentString = ua
-            v.settings.blockNetworkImage = true
+            // Ai Slop (initJs job): the generated image itself must
+            // load in the embed so it can be read back; every other
+            // hidden page keeps images blocked as before.
+            v.settings.blockNetworkImage = job.initJs.isEmpty()
             v.settings.mediaPlaybackRequiresUserGesture = true
             v.settings.javaScriptCanOpenWindowsAutomatically = false
             v.settings.setSupportMultipleWindows(false)
@@ -1395,6 +1403,11 @@ class MainActivity : FlutterActivity() {
                 android.webkit.CookieManager.getInstance()
                     .setAcceptThirdPartyCookies(v, true)
             } catch (e: Exception) { }
+            fun injectInitJs() {
+                if (job.initJs.isEmpty() || done) return
+                try { v.evaluateJavascript(job.initJs) { } }
+                catch (e: Exception) { }
+            }
             v.webViewClient = object : android.webkit.WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     view: android.webkit.WebView,
@@ -1403,15 +1416,24 @@ class MainActivity : FlutterActivity() {
                     val sc = request.url.scheme ?: ""
                     return !(sc == "http" || sc == "https")
                 }
+                override fun onPageStarted(
+                    view: android.webkit.WebView, url: String?,
+                    favicon: android.graphics.Bitmap?
+                ) {
+                    // Earliest chance to set page-origin state (Ai
+                    // Slop: Perchance safety setting) before the
+                    // page's own scripts finish; poll re-injects.
+                    injectInitJs()
+                }
             }
-            val chalTitle = Regex("(?i)^(just a moment|attention required|" +
-                "checking your browser|verify you are human|security check|" +
+            val chalTitle = Regex("(?i)(^(just a moment|attention required)|" +
+                "checking (your )?browser|verify you are human|security check|" +
                 "are you human)")
             val chalBody = Regex("(?i)cf-challenge-running|id=\"challenge-form\"")
             val probe = "(function(){try{var t=document.title||'';" +
                 "var r=document.readyState;" +
-                "if(r!=='complete'||/^(just a moment|attention required|" +
-                "checking your browser|verify you are human|security check|" +
+                "if(r!=='complete'||/(^(just a moment|attention required)|" +
+                "checking (your )?browser|verify you are human|security check|" +
                 "are you human)/i.test(t.trim())){" +
                 "return JSON.stringify({r:r,t:t,n:0,h:''})}" +
                 "var h=document.documentElement?" +
@@ -1423,6 +1445,10 @@ class MainActivity : FlutterActivity() {
                 if (System.currentTimeMillis() - born > job.limitMs) {
                     end(lastHtml); return
                 }
+                // Re-inject every poll: onPageStarted can land before
+                // the origin document exists, and Ai Slop's capture
+                // hook must be installed whenever the image arrives.
+                injectInitJs()
                 try {
                     v.evaluateJavascript(probe) { raw ->
                         try {

@@ -800,15 +800,19 @@ Future<Uint8List?> nativeMitakuImage(String url,
 /// Hidden browser page (old hiddenPageText): the rendered HTML of a
 /// page that a plain HTTP request cannot read (Cloudflare check or a
 /// JS-built list). [waitFor] = text that must be in the HTML before it
-/// is returned (the list cards). null = no page.
+/// is returned (the list cards). [initJs] (Ai Slop only) is evaluated
+/// in the page from load start and on every poll, e.g. to set the
+/// Perchance embed's own safety setting in its localStorage before
+/// generation finishes. null = no page.
 Future<String?> nativeHiddenPage(String url,
-    {String waitFor = '', int timeoutSec = 18}) async {
+    {String waitFor = '', int timeoutSec = 18, String initJs = ''}) async {
   if (url.length > 8192 || !_isWebUrl(url)) return null;
   try {
     final String? r = await _ch.invokeMethod<String>('hiddenPage', {
       'url': url,
       'waitFor': waitFor,
       'timeoutSec': timeoutSec,
+      'initJs': initJs,
     }).timeout(Duration(seconds: timeoutSec + 5));
     return (r == null || r.isEmpty) ? null : r;
   } catch (_) {

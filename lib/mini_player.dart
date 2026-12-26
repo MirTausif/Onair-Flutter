@@ -879,8 +879,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
 
   /// Season/episode pick inside the mini player: resolve that
   /// episode's queue and start it from 0 (Refresh keeps the
-  /// position instead). The old queue keeps playing until the
-  /// new one lands, so a slow website never blacks the page.
+  /// position instead). The old episode pauses at once: it
+  /// kept playing for seconds after the switch (phone
+  /// 2026-12-26), which read as the switch not working.
   Future<void> _pickEpisode(int season, int episode,
       {bool keepPosition = false}) async {
     final loader = widget.loadEpisode;
@@ -904,11 +905,21 @@ class _MiniWatchState extends State<MiniWatchScreen>
         _reportT0 = DateTime.now();
         _resumeMs = 0;
         _posMs = 0;
+        _durMs = 0;
+        _lastBufferedMs = -1;
+        _everPlayed = false;
+        _playing = false;
+        _wantPlay = false;
+        _buffering = true;
       }
     });
+    if (!keepPosition) _send('pause');
     try {
+      // Anime episode resolve (queue+chain+landing) can pass
+      // 50s; discarding the landed queue then left the paused
+      // old episode on an error instead of the new episode.
       final data =
-          await loader(season, episode).timeout(const Duration(seconds: 50));
+          await loader(season, episode).timeout(const Duration(seconds: 80));
       if (!mounted || gen != _loadGen) return;
       final list = _dedupe(data.variants);
       setState(() {
@@ -948,6 +959,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
         }
         _empty = _variants.isEmpty;
         if (list.isEmpty) {
+          _buffering = false;
           _error = widget.emptyNote.isNotEmpty
               ? widget.emptyNote
               : tr('No direct stream found. Tap Refresh to try again.');
@@ -959,6 +971,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       if (!mounted || gen != _loadGen) return;
       setState(() {
         _loading = false;
+        _buffering = false;
         _empty = _variants.isEmpty;
         _error = widget.emptyNote.isNotEmpty
             ? widget.emptyNote

@@ -3680,13 +3680,22 @@ Future<LiveSiteResult> liveSearchSite(AdultSite site, String query,
           // hidden-browser search render below (Verify jar)
           // needs the longer tail; other sites keep 25 s.
           Duration(
-              seconds:
-                  (site.id == 'supjav' || site.id == 'missav') ? 45 : 25),
+              seconds: (site.id == 'supjav' || site.id == 'missav')
+                  ? 45
+                  // JavGG: main wall 6 + fuzzy backup 6 + hidden
+                  // render 14 = 26 s stack; the flat 25 s cap
+                  // discarded it whole (verify=false, site
+                  // silently vanished, phone STAR-687/FC2).
+                  : site.id == 'javgg'
+                      ? 35
+                      : 25),
           onTimeout: () => LiveSiteResult(
               site,
               <JavItem>[],
               page <= 1 &&
-                  (site.id == 'supjav' || site.id == 'missav'),
+                  (site.id == 'supjav' ||
+                      site.id == 'missav' ||
+                      site.id == 'javgg'),
               false))).then(
       (LiveSiteResult r) {
     return LiveSiteResult(
@@ -5058,14 +5067,22 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
       // third-mirror success always seats and clears Verify
       // instead of being discarded by the cap. SupJav keeps
       // its plain 10 s render unchanged.
-      int renderSec = 10;
+      // JavGG challenge ('JAVGG | Checking Browser') needs
+      // the longer tail to clear and inject cards.
+      int renderSec = site.id == 'javgg' ? 14 : 10;
       if (site.id == 'missav') {
         renderSec = 42 - missavClock.elapsed.inSeconds;
         if (renderSec > 10) renderSec = 10;
         if (renderSec < 3) break;
       }
-      final String? rendered =
-          await nativeHiddenPage(u, waitFor: 'video', timeoutSec: renderSec);
+      final String? rendered = await nativeHiddenPage(u,
+          // JavGG: 'video' is a substring of the wall shell
+          // itself, so the render returned the challenge page
+          // stable before cards injected; wait for a title
+          // href instead (genuine-empty returns lastHtml at
+          // timeout and still proves absence below).
+          waitFor: site.id == 'javgg' ? '/jav/' : 'video',
+          timeoutSec: renderSec);
       if (rendered == null || rendered.isEmpty) continue;
       final List<JavItem> ri =
           await parseListingBg(rendered, site, u, exactCode: code);
@@ -9817,13 +9834,14 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
                           caseSensitive: false)
                       .hasMatch(s.playUrl))))
       .toList();
-  // BestJavPorn only (phone MIZD-428 Failed): .com is
+  // BestJavPorn + JAV GIGA (phone MIZD-428 / GIGA still
+  // Failed 2026-12-26): .com is
   // Cloudflare-walled (7 s fetch + 10 s render, empty) and
   // the .me backup then repeated 7+10 s serially, past
   // raceResolve's 30 s cap, discarding every row either
   // mirror found. Race main + backup in parallel, main
   // preferred; other sites keep the serial backup below.
-  if (source.site == 'bestjavporn') {
+  if (source.site == 'bestjavporn' || source.site == 'javgiga') {
     final Uri? buri = Uri.tryParse(source.url);
     final List<String> burls = <String>[source.url];
     if (buri != null) {
@@ -9840,13 +9858,15 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
               r'/(?:video/)?([a-z]{2,10}-\d{2,5})(?:-|/|$)')
           .firstMatch(buri.path.toLowerCase())
           ?.group(1);
-      if (bjpCode != null && !buri.host.contains('bestjavporn.me')) {
+      if (source.site == 'bestjavporn' &&
+          bjpCode != null &&
+          !buri.host.contains('bestjavporn.me')) {
         final String me = 'https://bestjavporn.me/$bjpCode'
             '${source.uncensored ? '-rm' : ''}';
         if (!burls.contains(me)) burls.add(me);
       }
       for (final AdultSite bs in allAdultSites) {
-        if (bs.id != 'bestjavporn') continue;
+        if (bs.id != source.site) continue;
         for (final List<String> b in bs.backups) {
           if (b.isEmpty) continue;
           final String u = '${b[0]}${buri.path}'
@@ -9857,27 +9877,74 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
     }
     // Real race: the first mirror with rows wins at once (a slow
     // walled mirror no longer holds a fast one's rows back).
-    final Completer<List<AdultServer>> first =
-        Completer<List<AdultServer>>();
-    int pendingMirrors = burls.length;
-    for (final String u in burls) {
-      () async {
-        List<AdultServer> rows = <AdultServer>[];
-        try {
-          rows = clean(await _resolveServersPage(
-              JavSource(source.site, u, source.tier,
-                  proven: source.uncensored),
-              u));
-        } catch (_) {
-          rows = <AdultServer>[];
-        }
-        pendingMirrors--;
-        if (!first.isCompleted && (rows.isNotEmpty || pendingMirrors == 0)) {
-          first.complete(rows);
-        }
-      }();
+    // BestJavPorn only (phone still Failed 2026-12-26): first-wins
+    // let a fast .com wall/generic row complete the race and the
+    // translated .me page's real SP/VH datalink rows, still in
+    // flight, were discarded whole. BJP waits for the .me leg
+    // (bounded 22 s; mirrors run parallel, page 10 + render 10)
+    // and merges every finished mirror, .me rows first, deduped
+    // by playUrl. GIGA keeps first-wins exact.
+    final Map<String, List<AdultServer>> mirrorRows =
+        <String, List<AdultServer>>{};
+    final List<Future<void>> mirrorJobs = <Future<void>>[
+      for (final String u in burls)
+        () async {
+          try {
+            mirrorRows[u] = clean(await _resolveServersPage(
+                JavSource(source.site, u, source.tier,
+                    proven: source.uncensored),
+                u));
+          } catch (_) {
+            mirrorRows[u] = <AdultServer>[];
+          }
+        }(),
+    ];
+    if (source.site != 'bestjavporn') {
+      final Completer<List<AdultServer>> first =
+          Completer<List<AdultServer>>();
+      int pendingMirrors = burls.length;
+      for (int i = 0; i < burls.length; i++) {
+        final String u = burls[i];
+        unawaited(mirrorJobs[i].then((_) {
+          pendingMirrors--;
+          final List<AdultServer> rows =
+              mirrorRows[u] ?? <AdultServer>[];
+          if (!first.isCompleted &&
+              (rows.isNotEmpty || pendingMirrors == 0)) {
+            first.complete(rows);
+          }
+        }));
+      }
+      return first.future;
     }
-    return first.future;
+    final int meIdx =
+        burls.indexWhere((String u) => u.contains('bestjavporn.me/'));
+    if (meIdx >= 0) {
+      await mirrorJobs[meIdx]
+          .timeout(const Duration(seconds: 22), onTimeout: () {});
+      // Short grace for a mirror finishing just behind .me so
+      // its extra servers merge too; never past the 30 s cap.
+      await Future.wait(mirrorJobs)
+          .timeout(const Duration(seconds: 4), onTimeout: () => <void>[]);
+    } else {
+      await Future.wait(mirrorJobs)
+          .timeout(const Duration(seconds: 26), onTimeout: () => <void>[]);
+    }
+    final List<AdultServer> merged = <AdultServer>[];
+    final Set<String> mergedSeen = <String>{};
+    final List<String> order = <String>[
+      if (meIdx >= 0) burls[meIdx],
+      for (final String u in burls)
+        if (meIdx < 0 || u != burls[meIdx]) u,
+    ];
+    for (final String u in order) {
+      for (final AdultServer r in mirrorRows[u] ?? <AdultServer>[]) {
+        if (r.playUrl.isEmpty || mergedSeen.add(r.playUrl)) {
+          merged.add(r);
+        }
+      }
+    }
+    return merged;
   }
   final List<AdultServer> main =
       clean(await _resolveServersPage(source, source.url));
@@ -11214,7 +11281,7 @@ Future<List<AdultServer>> _resolveServersPage(
       // hard-bounded; <2 s left = no render, return inside
       // the cap instead of seating rows the cap discards.
       final int phRenderSec = pornhubClock == null
-          ? 10
+          ? (source.site == 'javgg' ? 14 : 10)
           : _pornhubLeftSec(pornhubClock, 23).clamp(0, 10);
       if (pornhubClock == null || phRenderSec >= 2) {
         renderedOnce = true;
@@ -11792,7 +11859,7 @@ Future<List<AdultServer>> _resolveServersPage(
   // <2 s of shared budget left means rows already found
   // return inside the cap, no late render past it.
   final int phRender2Sec = pornhubClock == null
-      ? 10
+      ? (source.site == 'javgg' ? 14 : 10)
       : _pornhubLeftSec(pornhubClock, 23).clamp(0, 10);
   if (needsRender &&
       !renderedOnce &&
@@ -12434,7 +12501,15 @@ void _siteServers(JavSource source, String html, Set<String> seen,
         return;
       }
       if (!seen.add(u)) return;
-      final String label = _jvmLabel(u, text);
+      // Website labels SP/VH/SW/DO: _jvmLabel's known list has
+      // none of them, so every row fell back to 'SERVER n' /
+      // host text and the SP>VH>SW>DO rank below never matched.
+      final String bjpLab = RegExp(r'(^|[^A-Za-z])(SP|VH|SW|DO1|DO2|DO)([^A-Za-z]|$)')
+              .firstMatch(text.toUpperCase())
+              ?.group(2) ??
+          '';
+      final String label =
+          bjpLab.isNotEmpty ? bjpLab : _jvmLabel(u, text);
       final bool stream = u.contains('.m3u8') || u.contains('.mp4');
       // Website server order SP > VH > SW > DO (live .me
       // MIZD-428/MISM-193 buttons): equal rank 20 let sort
@@ -12616,7 +12691,7 @@ void _siteServers(JavSource source, String html, Set<String> seen,
   // carries exactly one such embed, iframe or JSON).
   if (source.site == 'javgiga' || source.site == 'bestjavporn') {
     for (final RegExpMatch m in RegExp(
-            r'https://javplayers\.com/video/[A-Za-z0-9]+(?:\?captions=[A-Za-z]+)?',
+            r'(?:https:)?//javplayers\.com/video/[A-Za-z0-9_-]+(?:\?captions=[A-Za-z]+)?',
             caseSensitive: false)
         .allMatches(flat)) {
       add(m.group(0) ?? '', 'SERVER 1');
@@ -14294,7 +14369,7 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
     final Uri? gu = Uri.tryParse(embed);
     final String gid = gu == null
         ? ''
-        : (RegExp(r'/video/([A-Za-z0-9]+)').firstMatch(gu.path)?.group(1) ??
+        : (RegExp(r'/video/([A-Za-z0-9_-]+)').firstMatch(gu.path)?.group(1) ??
             '');
     if (gu != null && gid.isNotEmpty) {
       final String gRef =
@@ -14308,18 +14383,47 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
       // each, redirect followed once): r=<title page>, then
       // r='' (live VM: both answer the same master.txt).
       final Stopwatch gClock = Stopwatch()..start();
-      for (final String rVal in <String>[gRef, '']) {
-        final (int gStatus, String gText) = await _javmostPost(
-            '${gu.origin}/player/index.php?data=$gid&do=getVideo',
-            'hash=${Uri.encodeQueryComponent(gid)}'
-                '&r=${Uri.encodeQueryComponent(rVal)}',
-            'application/x-www-form-urlencoded',
-            referer: embed,
-            headers: const <String, String>{
-              'X-Requested-With': 'XMLHttpRequest',
-            },
-            timeoutSec: 7,
-            followRedirectOnce: true);
+      // GIGA only (phone still Failed 2026-12-26): the plain
+      // Dart POST carries no CookieManager jar / WebView UA,
+      // the exact stack javplayers' wall answers differently
+      // (detail page already rides native-first adultGet for
+      // this reason; getVideo never did). Route 1 = native
+      // POST (jar + WebView UA, r=<title page>), route 2 =
+      // plain Dart (r=''). 7 + 7 + 10 render fits the 25 s
+      // probe slot. BestJavPorn javplayers rows get the same
+      // native-first route (phone still Failed 2026-12-26).
+      for (final int route in <int>[0, 1]) {
+        final String rVal = route == 0 ? gRef : '';
+        final String gBody = 'hash=${Uri.encodeQueryComponent(gid)}'
+            '&r=${Uri.encodeQueryComponent(rVal)}';
+        final String gUrl =
+            '${gu.origin}/player/index.php?data=$gid&do=getVideo';
+        int gStatus = 0;
+        String gText = '';
+        if (route == 0) {
+          final Map<dynamic, dynamic>? nat = await nativeHttpText(gUrl,
+                  referer: embed,
+                  method: 'POST',
+                  body: gBody,
+                  headers: const <String, String>{
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'X-Requested-With': 'XMLHttpRequest',
+                  },
+                  timeoutSec: 7)
+              .timeout(const Duration(seconds: 8),
+                  onTimeout: () => null);
+          gStatus = (nat?['status'] as num?)?.toInt() ?? 0;
+          gText = '${nat?['body'] ?? ''}';
+        } else {
+          (gStatus, gText) = await _javmostPost(gUrl, gBody,
+              'application/x-www-form-urlencoded',
+              referer: embed,
+              headers: const <String, String>{
+                'X-Requested-With': 'XMLHttpRequest',
+              },
+              timeoutSec: 7,
+              followRedirectOnce: true);
+        }
         if (gStatus != 200 || gText.isEmpty) continue;
         try {
           final dynamic gj = jsonDecode(gText);
@@ -14458,7 +14562,13 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
       !embedDead &&
       (isLandingEmbedUrl(embed) || embed.contains('/searcho/'))) {
     final String? rendered = await nativeHiddenPage(embed,
-        waitFor: 'video', timeoutSec: bjpVideplay ? 18 : 10);
+        // BJP videplay: waitFor 'video' is a substring of the
+        // shell itself, so the hidden page returned 'stable'
+        // before the script built #sp-player and no hop ever
+        // existed (phone still Failed 2026-12-26). Wait for
+        // the player node; timeout still returns lastHtml.
+        waitFor: bjpVideplay ? 'sp-player' : 'video',
+        timeoutSec: bjpVideplay ? 18 : 10);
     if (rendered != null && rendered.isNotEmpty) {
       direct = server.site == 'xmovies' &&
               _hostOf(embed).contains('streamtape')
@@ -14468,6 +14578,27 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
       if (direct != null &&
           (isLandingEmbedUrl(direct) || _isJunkStreamUrl(direct))) {
         direct = null;
+      }
+      // GIGA only: rendered javplayers DOM carries the HLS
+      // playlist as <video src=".../cdn/hls/.../master.txt">
+      // (or a JS string); extractDirectStream knows .txt only
+      // via hls3:/file: keys, so the render rescue seated
+      // nothing when both getVideo routes failed on the phone
+      // line. Narrow: https .txt with hls/playlist in path,
+      // junk/ad filtered, green still probe-only.
+      if (direct == null && server.site == 'javgiga') {
+        for (final RegExpMatch m in RegExp(
+                r'''https://[^"'\s<>]+\.txt(?:\?[^"'\s<>]*)?''',
+                caseSensitive: false)
+            .allMatches(rendered.replaceAll(r'\/', '/'))) {
+          final String u = m.group(0) ?? '';
+          if (isDirectStreamUrl(u) &&
+              !_isJunkStreamUrl(u) &&
+              !isAdStreamUrl(u)) {
+            direct = u;
+            break;
+          }
+        }
       }
       // GIGA/BestJavPorn/JavMost only (phone d54ba31): the
       // JS-built player iframe exists ONLY in the rendered
@@ -14516,6 +14647,26 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
         });
         for (final String hop in hops.take(2)) {
           direct = await fromPage(hop, embed, 1);
+          // BJP videplay player page is itself a JS shell:
+          // raw fetch seats no file, so render the hop and
+          // extract from its DOM (wait for the playlist URL
+          // itself; timeout returns lastHtml). Late-seat emit
+          // covers finishing past the 25 s probe slot.
+          if (direct == null &&
+              server.site == 'bestjavporn' &&
+              _hostOf(hop).contains('videplay')) {
+            final String? hopHtml = await nativeHiddenPage(hop,
+                waitFor: '.m3u8', timeoutSec: 12);
+            if (hopHtml != null && hopHtml.isNotEmpty) {
+              direct = extractDirectStream(hopHtml, hop);
+              direct ??= await resolveDoodPassMd5(hopHtml, hop);
+              if (direct != null &&
+                  (isLandingEmbedUrl(direct) ||
+                      _isJunkStreamUrl(direct))) {
+                direct = null;
+              }
+            }
+          }
           if (direct != null) break;
         }
       }

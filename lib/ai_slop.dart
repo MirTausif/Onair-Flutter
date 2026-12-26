@@ -13,10 +13,12 @@ import 'icons.dart';
 
 /// Ai Slop — Perchance photo generator in Onair's own interface
 /// (Ruposh layout 2026-12-26: dark purple glass, prompt card,
-/// Art Style / Shape rows, Negative Prompt, white Generate pill,
-/// 3-column result grid). Last nav tab, no 18+ gate: adult
-/// generation is always unblocked here, and nothing is silently
-/// added to the negative prompt.
+/// Art Style / Shape rows, Negative Prompt, white Generate pill).
+/// Results are big, one below another (Ruposh phone verdict
+/// 2026-12-26: 3-column tiles were too small). Last nav tab, no
+/// 18+ gate or label: adult generation is
+/// always unblocked here, and nothing is silently added to the
+/// negative prompt.
 ///
 /// Part 3: full-screen viewer (swipe + pinch zoom), save to
 /// gallery (Pictures/Onair via savePhotoBytes), copy prompt/seed,
@@ -91,6 +93,35 @@ const _shapeResolution = <String, String>{
   'Square': '512x512',
 };
 
+/// Injected into the Perchance embed from load start (native
+/// initJs, re-injected every poll):
+/// 1. The embed's Content Safety setting lives in its own
+///    localStorage as okayToShowNsfwUntil (website: change
+///    settings -> Disable filter permanently + over-18 tick +
+///    save). Setting it to a far-future time is exactly that
+///    saved state, so 18+ images are never blocked by the PG-13
+///    filter. It persists in the app WebView profile.
+/// 2. A capture hook: when the generated <img> is in the page
+///    (data:/blob:/https src, whichever the embed uses), it is
+///    drawn to a canvas and its JPEG data URL is put in the DOM
+///    as #slopOut, where the existing HTML parse reads it. This
+///    does not depend on the embed exposing a data URL itself.
+/// 3. #slopReady marks that injection ran (warm-up load).
+const _embedInitJs = r'''
+(function(){try{localStorage.okayToShowNsfwUntil='9999999999999';}catch(e){}
+try{if(document.body&&!document.getElementById('slopReady')){var m=document.createElement('div');m.id='slopReady';m.textContent='slopReady';m.style.display='none';document.body.appendChild(m);}}catch(e){}
+try{if(window.__slopCap)return;window.__slopCap=1;setInterval(function(){try{
+if(document.getElementById('slopOut'))return;
+var best=null,area=0,imgs=document.images;
+for(var i=0;i<imgs.length;i++){var im=imgs[i];if(im.complete&&im.naturalWidth>=400){var a=im.naturalWidth*im.naturalHeight;if(a>area){area=a;best=im;}}}
+if(!best)return;
+var c=document.createElement('canvas');c.width=best.naturalWidth;c.height=best.naturalHeight;
+c.getContext('2d').drawImage(best,0,0);
+var d=document.createElement('div');d.id='slopOut';d.style.display='none';
+d.textContent=c.toDataURL('image/jpeg',0.92);document.body.appendChild(d);
+}catch(e){}},700);}catch(e){}})()
+''';
+
 class _SlopTile {
   Uint8List? bytes;
   bool failed = false;
@@ -135,7 +166,10 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   String _lastPrompt = '';
   String _lastNegative = '';
   String _lastResolution = '768x512';
+  String _lastShape = 'Landscape';
   String _lastRawPrompt = '';
+  int _current = 0;
+  static bool _embedWarmed = false;
   List<_SlopHistory> _history = const [];
   bool _savingAll = false;
   late final AnimationController _wave = AnimationController(
@@ -229,27 +263,49 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     _lastPrompt = styled;
     _lastNegative = negative;
     _lastResolution = resolution;
+    _lastShape = _shape;
     final seq = ++_genSeq;
     setState(() {
       _generating = true;
+      _current = 0;
       _tiles = [for (var i = 0; i < _count; i++) _SlopTile()];
     });
-    // Native hidden-page lane runs 3 WebViews at once and queues
-    // the rest, so all tiles can start together; each lands in
-    // its own tile as it finishes.
-    Future.wait([
-      for (var i = 0; i < _tiles.length; i++)
-        _genOne(seq, i, styled, negative, resolution),
-    ]).whenComplete(() {
+    _runGenerate(seq, styled, negative, resolution);
+  }
+
+  /// One image at a time, top to bottom (Ruposh 2026-12-26).
+  /// Parallel embeds queue inside Perchance itself ("waiting for
+  /// another embed... 30s" on the website) and every tile then
+  /// died on the old 40s cap — 0 of 6 on his phone. Sequential
+  /// also gives each embed the full verify/generate lane.
+  Future<void> _runGenerate(int seq, String prompt, String negative,
+      String resolution) async {
+    await _warmEmbed();
+    for (var i = 0; i < _tiles.length; i++) {
       if (!mounted || seq != _genSeq) return;
-      setState(() => _generating = false);
-      final ok = _tiles.where((t) => t.bytes != null).length;
-      if (ok == 0) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text(
-                'Generate হলো না — VPN/line check করে আবার try করো')));
-      }
-    });
+      setState(() => _current = i);
+      await _genOne(seq, i, prompt, negative, resolution);
+    }
+    if (!mounted || seq != _genSeq) return;
+    setState(() => _generating = false);
+    final ok = _tiles.where((t) => t.bytes != null).length;
+    if (ok == 0) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text(
+              'Generate হলো না — VPN/line check করে আবার try করো')));
+    }
+  }
+
+  /// First generate per app session: load the embed once so the
+  /// injected safety setting (filter disabled permanently) is
+  /// saved in the WebView profile before the first real image,
+  /// exactly like saving it on the website. Later tiles also
+  /// inject it, so a failed warm-up is not fatal.
+  Future<void> _warmEmbed() async {
+    if (_embedWarmed) return;
+    _embedWarmed = true;
+    await nativeHiddenPage('https://image-generation.perchance.org/embed',
+        waitFor: 'slopReady', timeoutSec: 15, initJs: _embedInitJs);
   }
 
   Future<void> _genOne(int seq, int index, String prompt,
@@ -299,8 +355,12 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     // results are data:image/jpeg;base64,/9j/...; a PNG/WebP
     // result simply waits out the timeout and is parsed from the
     // last HTML the native side returns.
+    // 70s: verify + embed queue + generation on a slow line can
+    // pass the old 40s cap even when everything is working.
     final html = await nativeHiddenPage(url,
-        waitFor: 'data:image/jpeg;base64,/9j/', timeoutSec: 40);
+        waitFor: 'data:image/jpeg;base64,/9j/',
+        timeoutSec: 70,
+        initJs: _embedInitJs);
     if (html == null) return null;
     return _imageFromEmbedHtml(html);
   }
@@ -447,7 +507,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
 
   @override
   Widget build(BuildContext context) {
-    final bottom = MediaQuery.paddingOf(context).bottom;
+    final pad = MediaQuery.paddingOf(context);
     return DecoratedBox(
       decoration: const BoxDecoration(
         gradient: LinearGradient(
@@ -457,7 +517,9 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         ),
       ),
       child: ListView(
-        padding: EdgeInsets.fromLTRB(18, 18, 18, 24 + bottom),
+        // Shell clips content at the status bar; the page itself
+        // must clear it or the title is cut (phone verdict).
+        padding: EdgeInsets.fromLTRB(18, pad.top + 14, 18, 24 + pad.bottom),
         children: [
           Row(children: [
             NavIcon(aiSlopIcon(),
@@ -468,22 +530,6 @@ class _AiSlopScreenState extends State<AiSlopScreen>
                     color: Color(0xFFCDBBFF),
                     fontSize: 30,
                     fontWeight: FontWeight.w800)),
-            const Spacer(),
-            Container(
-              padding:
-                  const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(
-                    color: const Color(0xFF9D6BFF).withValues(alpha: .55)),
-                color: const Color(0xFF9D6BFF).withValues(alpha: .14),
-              ),
-              child: const Text('18+ unblocked',
-                  style: TextStyle(
-                      color: Color(0xFFCDBBFF),
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700)),
-            ),
           ]),
           const SizedBox(height: 4),
           const Text('Create unlimited slops for free',
@@ -504,6 +550,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
                     hintText: 'Describe what you want to see...',
                     hintStyle: TextStyle(color: Colors.white38),
                     border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
                   ),
                 ),
               ),
@@ -564,6 +612,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
                     hintText: "What you don't want in the image...",
                     hintStyle: TextStyle(color: Colors.white38),
                     border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
                   ),
                 ),
             ]),
@@ -594,8 +644,6 @@ class _AiSlopScreenState extends State<AiSlopScreen>
           if (_tiles.isNotEmpty) ...[
             const SizedBox(height: 22),
             Row(children: [
-              const Expanded(child: Divider(color: Color(0xFF3A2A5E))),
-              const SizedBox(width: 14),
               SizedBox(
                 width: 30,
                 height: 30,
@@ -611,13 +659,13 @@ class _AiSlopScreenState extends State<AiSlopScreen>
               ),
               const SizedBox(width: 14),
               Expanded(
-                flex: 2,
                 child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                           _generating
-                              ? 'Generating ${_tiles.length} images...'
+                              ? 'Generating image ${_current + 1} '
+                                  'of ${_tiles.length}...'
                               : '${_tiles.where((t) => t.bytes != null).length}'
                                   ' of ${_tiles.length} ready',
                           style: const TextStyle(
@@ -625,26 +673,19 @@ class _AiSlopScreenState extends State<AiSlopScreen>
                               fontWeight: FontWeight.w700)),
                       Text(
                           _generating
-                              ? 'This may take a few seconds'
-                              : 'Tap a failed tile to retry it',
+                              ? 'Images arrive one by one, big size'
+                              : 'Tap a failed image to retry it',
                           style: const TextStyle(
                               color: Colors.white54, fontSize: 12)),
                     ]),
               ),
-              const Expanded(child: Divider(color: Color(0xFF3A2A5E))),
             ]),
             const SizedBox(height: 16),
-            GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate:
-                  const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
-                      mainAxisSpacing: 10,
-                      crossAxisSpacing: 10),
-              itemCount: _tiles.length,
-              itemBuilder: (_, i) => _tile(i),
-            ),
+            // Big images, one below another, in the chosen shape.
+            for (var i = 0; i < _tiles.length; i++) ...[
+              AspectRatio(aspectRatio: _tileAspect, child: _tile(i)),
+              const SizedBox(height: 14),
+            ],
             if (_tiles.any((t) => t.bytes != null)) ...[
               const SizedBox(height: 14),
               OutlinedButton.icon(
@@ -729,11 +770,17 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     );
   }
 
+  double get _tileAspect => switch (_lastShape) {
+        'Portrait' => 512 / 768,
+        'Square' => 1,
+        _ => 768 / 512,
+      };
+
   Widget _tile(int i) {
     final t = _tiles[i];
     if (t.bytes != null) {
       return ClipRRect(
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(20),
         child: GestureDetector(
           onTap: () => _openViewer(i),
           child: Image.memory(t.bytes!, fit: BoxFit.cover),
@@ -743,26 +790,31 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     if (t.failed) {
       return Material(
         color: const Color(0xFF171126),
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(20),
         child: InkWell(
-          borderRadius: BorderRadius.circular(16),
+          borderRadius: BorderRadius.circular(20),
           onTap: () {
-            setState(() => t.failed = false);
+            if (_generating) return;
+            setState(() {
+              t.failed = false;
+              _current = i;
+            });
             _genOne(_genSeq, i, _lastPrompt, _lastNegative,
                 _lastResolution);
           },
           child: const Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.refresh, color: Color(0xFFB79CFF)),
-                SizedBox(height: 4),
+                Icon(Icons.refresh, color: Color(0xFFB79CFF), size: 34),
+                SizedBox(height: 6),
                 Text('Retry',
-                    style: TextStyle(color: Colors.white54, fontSize: 12)),
+                    style: TextStyle(color: Colors.white54, fontSize: 14)),
               ]),
         ),
       );
     }
-    return _DotWaveTile(wave: _wave, index: i);
+    return _DotWaveTile(
+        wave: _wave, index: i, active: _generating && i == _current);
   }
 
   Widget _glass({required Widget child}) => Container(
@@ -923,52 +975,83 @@ class _SlopViewerState extends State<_SlopViewer> {
       );
 }
 
-/// Generating tile: a field of dots rippling in a wave under a
-/// soft blur, like a video forming out of static.
+/// Generating tile: a field of bright dots rippling in a wave
+/// under a light blur, like a video forming out of static.
+/// Clearer on Ruposh's phone verdict: bigger, brighter dots at
+/// a fixed spacing (not a fixed 9x9 stretched over a big tile),
+/// less blur, and a label on the image being made now. Waiting
+/// images run the same wave dimmer.
 class _DotWaveTile extends StatelessWidget {
-  const _DotWaveTile({required this.wave, required this.index});
+  const _DotWaveTile(
+      {required this.wave, required this.index, required this.active});
   final Animation<double> wave;
   final int index;
+  final bool active;
 
   @override
   Widget build(BuildContext context) => ClipRRect(
-        borderRadius: BorderRadius.circular(16),
-        child: AnimatedBuilder(
-          animation: wave,
-          builder: (_, __) => CustomPaint(
-            painter: _DotWavePainter(wave.value, index),
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 2.5, sigmaY: 2.5),
-              child: const SizedBox.expand(),
+        borderRadius: BorderRadius.circular(20),
+        child: Stack(fit: StackFit.expand, children: [
+          AnimatedBuilder(
+            animation: wave,
+            builder: (_, __) => CustomPaint(
+              painter: _DotWavePainter(wave.value, index, active),
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 1.2, sigmaY: 1.2),
+                child: const SizedBox.expand(),
+              ),
             ),
           ),
-        ),
+          Center(
+            child: Container(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: Colors.black.withValues(alpha: .45),
+                border: Border.all(
+                    color: const Color(0xFF9D6BFF).withValues(alpha: .5)),
+              ),
+              child: Text(
+                  active ? 'Generating...' : 'Waiting...',
+                  style: const TextStyle(
+                      color: Color(0xFFE6DCFF),
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700)),
+            ),
+          ),
+        ]),
       );
 }
 
 class _DotWavePainter extends CustomPainter {
-  _DotWavePainter(this.t, this.index);
+  _DotWavePainter(this.t, this.index, this.active);
   final double t;
   final int index;
+  final bool active;
 
   @override
   void paint(Canvas canvas, Size size) {
     canvas.drawRect(
         Offset.zero & size, Paint()..color = const Color(0xFF120B24));
-    const cols = 9, rows = 9;
+    // Fixed ~26px spacing at any tile size, so dots stay round
+    // and readable on the big one-by-one tiles.
+    final cols = math.max(6, (size.width / 26).round());
+    final rows = math.max(6, (size.height / 26).round());
     final dx = size.width / cols, dy = size.height / rows;
+    final dim = active ? 1.0 : .45;
     for (var y = 0; y < rows; y++) {
       for (var x = 0; x < cols; x++) {
         final phase = (x + y) / (cols + rows) + index * .13;
         final s = .5 + .5 * math.sin((t - phase) * math.pi * 2);
-        final r = 1.1 + 2.6 * s;
+        final r = (1.8 + 4.2 * s) * (active ? 1 : .8);
         canvas.drawCircle(
           Offset(dx * (x + .5), dy * (y + .5)),
           r,
           Paint()
-            ..color = Color.lerp(const Color(0xFF4A2E8F),
-                    const Color(0xFFCDBBFF), s)!
-                .withValues(alpha: .35 + .6 * s),
+            ..color = Color.lerp(const Color(0xFF6D3DF5),
+                    const Color(0xFFF0E8FF), s)!
+                .withValues(alpha: (.5 + .5 * s) * dim),
         );
       }
     }
@@ -976,5 +1059,5 @@ class _DotWavePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_DotWavePainter old) =>
-      old.t != t || old.index != index;
+      old.t != t || old.index != index || old.active != active;
 }
