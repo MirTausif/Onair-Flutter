@@ -1300,6 +1300,8 @@ class MainActivity : FlutterActivity() {
         val waitFor: String,
         val limitMs: Long,
         val initJs: String,
+        val html: String,
+        val baseUrl: String,
         val cb: (String?) -> Unit
     )
 
@@ -1321,6 +1323,22 @@ class MainActivity : FlutterActivity() {
         val limitMs = ((call.argument<Number>("timeoutSec")?.toInt() ?: 18)
             .coerceIn(5, 90)) * 1000L
         val initJs = (call.argument<String>("initJs") ?: "").take(4000)
+        // Ai Slop parent page: loaded from the embed's own origin
+        // so the embed iframe has a real parent (handshake) and
+        // shared localStorage. Only Perchance origins may be
+        // spoofed as a base — anything else is refused.
+        val html = (call.argument<String>("html") ?: "").take(30000)
+        val baseUrl = (call.argument<String>("baseUrl") ?: "").take(200)
+        if (html.isNotEmpty()) {
+            val host = try {
+                android.net.Uri.parse(baseUrl).host?.lowercase() ?: ""
+            } catch (e: Exception) { "" }
+            if (!baseUrl.startsWith("https://", true) ||
+                (host != "image-generation.perchance.org" &&
+                    host != "perchance.org")) {
+                result.success(null); return
+            }
+        }
         var replied = false
         val cb: (String?) -> Unit = { t ->
             if (!replied) {
@@ -1332,7 +1350,7 @@ class MainActivity : FlutterActivity() {
             if (hpQueue.size >= 20) {
                 cb(null)
             } else {
-                hpQueue.add(HpJob(url, waitFor, limitMs, initJs, cb))
+                hpQueue.add(HpJob(url, waitFor, limitMs, initJs, html, baseUrl, cb))
                 hpPump()
             }
         }
@@ -1358,9 +1376,15 @@ class MainActivity : FlutterActivity() {
         var lastLen = -1
         var stable = 0
         var lastHtml: String? = null
+        val childWindows = mutableListOf<android.webkit.WebView>()
         fun end(t: String?) {
             if (done) return
             done = true
+            for (c in childWindows) {
+                try { (c.parent as? android.view.ViewGroup)?.removeView(c) } catch (e: Exception) { }
+                try { c.stopLoading(); c.destroy() } catch (e: Exception) { }
+            }
+            childWindows.clear()
             try { (w?.parent as? android.view.ViewGroup)?.removeView(w) } catch (e: Exception) { }
             try { w?.stopLoading(); w?.destroy() } catch (e: Exception) { }
             w = null
@@ -1393,10 +1417,75 @@ class MainActivity : FlutterActivity() {
             // Ai Slop (initJs job): the generated image itself must
             // load in the embed so it can be read back; every other
             // hidden page keeps images blocked as before.
-            v.settings.blockNetworkImage = job.initJs.isEmpty()
+            v.settings.blockNetworkImage = !job.initJs.contains("slopOut")
             v.settings.mediaPlaybackRequiresUserGesture = true
-            v.settings.javaScriptCanOpenWindowsAutomatically = false
-            v.settings.setSupportMultipleWindows(false)
+            if (job.initJs.isNotEmpty()) {
+                // Ai Slop: the Perchance embed runs Turnstile and
+                // may open a verify/ad window; without a chrome
+                // client and multiple-window support that handshake
+                // can stall forever in a bare WebView. Dialogs are
+                // answered silently — this page is never shown.
+                v.settings.javaScriptCanOpenWindowsAutomatically = true
+                v.settings.setSupportMultipleWindows(true)
+                v.settings.mixedContentMode =
+                    android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                try {
+                    android.webkit.CookieManager.getInstance()
+                        .setAcceptCookie(true)
+                } catch (e: Exception) { }
+                v.webChromeClient = object : android.webkit.WebChromeClient() {
+                    override fun onJsAlert(
+                        view: android.webkit.WebView?, url: String?,
+                        message: String?,
+                        result: android.webkit.JsResult?
+                    ): Boolean { result?.confirm(); return true }
+                    override fun onJsConfirm(
+                        view: android.webkit.WebView?, url: String?,
+                        message: String?,
+                        result: android.webkit.JsResult?
+                    ): Boolean { result?.confirm(); return true }
+                    override fun onJsPrompt(
+                        view: android.webkit.WebView?, url: String?,
+                        message: String?, defaultValue: String?,
+                        result: android.webkit.JsPromptResult?
+                    ): Boolean { result?.confirm(defaultValue ?: ""); return true }
+                    override fun onCreateWindow(
+                        view: android.webkit.WebView?, isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: android.os.Message?
+                    ): Boolean {
+                        return try {
+                            val child = android.webkit.WebView(this@MainActivity)
+                            child.settings.javaScriptEnabled = true
+                            child.settings.domStorageEnabled = true
+                            child.settings.userAgentString = ua
+                            child.webViewClient = android.webkit.WebViewClient()
+                            child.translationX = -6000f
+                            (window.decorView as android.view.ViewGroup)
+                                .addView(child, FrameLayout.LayoutParams(1080, 1920))
+                            childWindows.add(child)
+                            val transport = resultMsg?.obj as?
+                                android.webkit.WebView.WebViewTransport
+                            transport?.webView = child
+                            resultMsg?.sendToTarget()
+                            true
+                        } catch (e: Exception) { false }
+                    }
+                    override fun onCloseWindow(view: android.webkit.WebView?) {
+                        if (view != null) {
+                            childWindows.remove(view)
+                            try {
+                                (view.parent as? android.view.ViewGroup)
+                                    ?.removeView(view)
+                            } catch (e: Exception) { }
+                            try { view.destroy() } catch (e: Exception) { }
+                        }
+                    }
+                }
+            } else {
+                v.settings.javaScriptCanOpenWindowsAutomatically = false
+                v.settings.setSupportMultipleWindows(false)
+            }
             v.settings.allowFileAccess = false
             v.settings.allowContentAccess = false
             try {
@@ -1430,7 +1519,26 @@ class MainActivity : FlutterActivity() {
                 "checking (your )?browser|verify you are human|security check|" +
                 "are you human)")
             val chalBody = Regex("(?i)cf-challenge-running|id=\"challenge-form\"")
-            val probe = "(function(){try{var t=document.title||'';" +
+            // Ai Slop probe (initJs carrying slopOut) returns only #slopOut;
+            // other initJs jobs (BestJavPorn videplay click-drive)
+            // keep the full-HTML probe below so their marker +
+            // built iframe are readable. Ai Slop probe returns only #slopOut (+ ready marker
+            // + a body-text snippet): hauling the whole outerHTML
+            // through evaluateJavascript every 700ms starves the
+            // embed/Turnstile JS on the UI thread, and the result
+            // image is already seated in #slopOut by the capture
+            // hook / finished message. Other callers keep the
+            // full-HTML probe exactly as before.
+            val probe = if (job.initJs.contains("slopOut"))
+                "(function(){try{var t=document.title||'';" +
+                "var r=document.readyState;" +
+                "var out=document.getElementById('slopOut');" +
+                "var h=out?out.textContent:'';" +
+                "if(document.getElementById('slopReady'))h+=' slopReady';" +
+                "h+=' '+((document.body?document.body.innerText:'')||'').slice(0,1200);" +
+                "return JSON.stringify({r:r,t:t,n:h.length,h:h})}" +
+                "catch(e){return ''}})()"
+            else "(function(){try{var t=document.title||'';" +
                 "var r=document.readyState;" +
                 "if(r!=='complete'||/(^(just a moment|attention required)|" +
                 "checking (your )?browser|verify you are human|security check|" +
@@ -1461,9 +1569,34 @@ class MainActivity : FlutterActivity() {
                                 val html = o.optString("h")
                                 val chal = chalTitle.containsMatchIn(title.trim()) ||
                                     chalBody.containsMatchIn(html.take(20000))
+                                if (job.initJs.isNotEmpty() && chal &&
+                                    System.currentTimeMillis() - born > 40000) {
+                                    // Ai Slop only: a Cloudflare
+                                    // challenge still standing after
+                                    // 40s will not mint a Turnstile
+                                    // token in this WebView; fail
+                                    // fast into the fallback lane
+                                    // instead of burning the full cap.
+                                    end(lastHtml)
+                                    return@evaluateJavascript
+                                }
                                 val n = o.optInt("n")
+                                if (job.initJs.isNotEmpty() && !chal &&
+                                    ((job.waitFor.isNotEmpty() &&
+                                        html.contains(job.waitFor)) ||
+                                        html.contains("slopError:") ||
+                                        html.contains("data:image/png;base64,iVBOR") ||
+                                        html.contains("data:image/webp;base64,UklGR"))) {
+                                    // Finished image (or a definite
+                                    // blocked verdict) is seated;
+                                    // waiting for HTML length to
+                                    // stabilise only risks the cap.
+                                    end(html)
+                                    return@evaluateJavascript
+                                }
                                 if (!chal && o.optString("r") == "complete" &&
-                                    n > 3000) {
+                                    (n > 3000 ||
+                                        (job.initJs.isNotEmpty() && n > 0))) {
                                     lastHtml = html
                                     if (n == lastLen) stable++
                                     else { stable = 0; lastLen = n }
@@ -1480,7 +1613,17 @@ class MainActivity : FlutterActivity() {
                     }
                 } catch (e: Exception) { end(null) }
             }
-            v.loadUrl(job.url)
+            if (job.html.isNotEmpty()) {
+                v.loadDataWithBaseURL(job.baseUrl, job.html,
+                    "text/html", "utf-8", null)
+            } else if (job.initJs.isNotEmpty()) {
+                // Drop the app-identifying X-Requested-With header
+                // on the main frame (a plain WebView tell for
+                // Turnstile/Cloudflare); subresources are unchanged.
+                v.loadUrl(job.url, mapOf("X-Requested-With" to ""))
+            } else {
+                v.loadUrl(job.url)
+            }
             hpUi.postDelayed({ poll() }, 1200L)
         } catch (e: Exception) { end(null) }
     }

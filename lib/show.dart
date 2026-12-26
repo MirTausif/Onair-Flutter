@@ -4086,6 +4086,7 @@ class _ShowDetailState extends State<ShowDetail> {
   final StreamController<List<MiniVariant>> _variantFeed =
       StreamController<List<MiniVariant>>.broadcast();
   int _queueGen = 0; // stale background completion must not emit
+  int _animeTailGen = -1; // one anime auto-Source tail per load
   bool _runtimeFromFile = false; // actual file length beats TMDB
 
   final Set<int> _mlsbdMissEps = {};
@@ -5777,6 +5778,144 @@ class _ShowDetailState extends State<ShowDetail> {
     // Background completion behind playback + pre-resolve tail:
     // emit as websites seat, playing stream pinned by mini.
     void scheduleTail() {
+      if (_isAnimeTitle) {
+        // Race peers share the generation; only one tail polls.
+        if (_animeTailGen == gen) return;
+        _animeTailGen = gen;
+        // Anime auto Source (phone 2026-12-26): Play pressed
+        // right after entering the card showed only the first
+        // 2 websites; leaving and re-entering showed all,
+        // because the cache had warmed meanwhile. The old tail
+        // emitted only after complete() — which waits every
+        // landing resolve (stagger + 20s cap) on a snapshot
+        // taken at its start — so websites seating in the
+        // cache during that wait missed the emit, slice after
+        // slice. Now: poll the fresh cache every 2s and emit
+        // the moment a new ready row seats (playing stream
+        // pinned by mini), run landing completion alongside
+        // instead of in front, and once pre-resolve ends,
+        // retry each still-empty anime website once in place —
+        // the re-enter the user had to do by hand. Bounded
+        // 150s, stale gen/episode stops everything.
+        () async {
+          final watch = Stopwatch()..start();
+          final seenUrls = <String>{};
+          var lastGrowthSec = 0;
+          var growth = 0;
+          var preDone = _preResolve == null;
+          _preResolve?.then((_) => preDone = true);
+          var completeRunning = false;
+          var completeAfterPre = false;
+          var retried = false;
+          var retryDone = false;
+          void kickComplete() {
+            if (completeRunning || stale()) return;
+            completeRunning = true;
+            final atGrowth = growth;
+            complete(buildVariants()).then((pairs) {
+              completeRunning = false;
+              if (preDone && retried) completeAfterPre = true;
+              emit(pairs);
+              // Cache grew while this snapshot resolved: its
+              // landing rows still need a completion pass.
+              if (growth != atGrowth) kickComplete();
+            }).catchError((Object _) {
+              completeRunning = false;
+            });
+          }
+
+          void retryEmptySites() {
+            retried = true;
+            final jobs = <Future<void>>[];
+            final perSite = <String, int>{};
+            for (final src in sources) {
+              if ((perSite[src.site] ?? 0) >= 2) continue;
+              if (perSite.length >= 8 &&
+                  !perSite.containsKey(src.site)) {
+                continue;
+              }
+              final cached =
+                  _optsCache[_optKey(src)] ??
+                      const <StreamOption>[];
+              if (cached.any((x) => x.isReadyStream)) continue;
+              // Selected site with ready options already plays;
+              // its landing siblings ride complete(), no retry.
+              if (identical(src, s) &&
+                  options.any((x) => x.isReadyStream)) {
+                continue;
+              }
+              perSite[src.site] =
+                  (perSite[src.site] ?? 0) + 1;
+              final key = '${src.site}|${src.pageUrl}|$ep';
+              jobs.add(resolveSourceDetailed(src,
+                      episode: ep,
+                      season: widget.item.season,
+                      allowSearchFallback: false)
+                  .timeout(
+                      Duration(
+                          seconds: (src.site == 'anix' ||
+                                  src.site == 'animesuge')
+                              ? 82
+                              : animeSites.contains(src.site)
+                                  ? 72
+                                  : 26),
+                      onTimeout: () =>
+                          const ResolveOutcome([]))
+                  .then((o) {
+                if (o.options.isNotEmpty) {
+                  _optsCache[key] = o.options;
+                }
+                _sourceState[key] =
+                    o.hasStream ? 'found' : 'failed';
+              }).catchError((Object _) {
+                _sourceState[key] = 'failed';
+              }));
+            }
+            if (jobs.isEmpty) {
+              retryDone = true;
+              return;
+            }
+            Future.wait(jobs).then((_) => retryDone = true);
+          }
+
+          kickComplete();
+          while (watch.elapsed < const Duration(seconds: 150)) {
+            await Future<void>.delayed(
+                const Duration(seconds: 2));
+            if (stale()) return;
+            final readyNow = <(ShowSource, StreamOption)>[
+              for (final v in buildVariants())
+                if (!v.$2.isLanding) v,
+            ];
+            final fresh = readyNow
+                .where((v) => !seenUrls.contains(v.$2.url))
+                .toList();
+            if (fresh.isNotEmpty) {
+              seenUrls.addAll(
+                  readyNow.map((v) => v.$2.url));
+              growth++;
+              lastGrowthSec = watch.elapsed.inSeconds;
+              emit(readyNow);
+              kickComplete();
+            }
+            if (preDone && !retried) retryEmptySites();
+            if (preDone &&
+                retryDone &&
+                !completeRunning &&
+                !completeAfterPre) {
+              kickComplete();
+            }
+            if (preDone &&
+                retryDone &&
+                completeAfterPre &&
+                !completeRunning &&
+                watch.elapsed.inSeconds - lastGrowthSec >= 6) {
+              return;
+            }
+          }
+        }();
+        return;
+      }
       () async {
         await Future<void>.delayed(
             const Duration(milliseconds: 2500));

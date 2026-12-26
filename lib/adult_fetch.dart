@@ -3563,8 +3563,18 @@ List<JavItem> _parseListing(String html, AdultSite site, String pageUrl,
           break;
         }
       }
-      final bool exactHit =
-          it.code.replaceAll('-MR', '') == want || flatHit;
+      // JavGG/KissJav only (phone 2026-12-26, other videos'
+      // sources inside one card): a card whose own extracted
+      // code is a different code is another video even when
+      // the wanted code appears somewhere in its title/href
+      // (fuzzy KVS look-alike / compilation mention). Code-less
+      // cards keep the flat exact hit.
+      final bool wrongCode = (site.id == 'javgg' ||
+              site.id == 'kissjav') &&
+          it.code.isNotEmpty &&
+          it.code.replaceAll('-MR', '') != want;
+      final bool exactHit = !wrongCode &&
+          (it.code.replaceAll('-MR', '') == want || flatHit);
       if (!exactHit) continue;
       if (title.isEmpty) title = want;
     } else {
@@ -4883,6 +4893,10 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
       final AdultFetchResult br = await adultGet(url,
           timeoutSec: site.id == 'missav' ? 3 : 6);
       if (br.blocked) blocked = true;
+      // JAV GIGA only: .com backup catalogue differs from
+      // .icu (live HOMA-147: .com embed dead, .icu alive);
+      // a reachable-but-empty .com search proves nothing
+      // about the .icu title, same discipline as JavGG.
       // JavGG only (phone 2026-12-26, STAR-687: Where had no
       // JavGG row and no Verify chip at all): javgg.net answers
       // a 403 'Checking Browser' wall (live VM same day), and
@@ -4894,7 +4908,8 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
       // backup with no exact card proves nothing about the
       // .net title; exact backup cards still seat below and
       // reachable follows from items at return.
-      if (br.ok && !br.blocked && site.id != 'javgg') reachable = true;
+      if (br.ok && !br.blocked && site.id != 'javgg' && site.id != 'javgiga')
+        reachable = true;
       if (!br.ok) continue;
       final List<JavItem> bi = landedHome(br.url)
           ? <JavItem>[]
@@ -5046,7 +5061,8 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
       (site.id == 'supjav' ||
           site.id == 'missav' ||
           site.id == 'javtiful' ||
-          site.id == 'javgg') &&
+          site.id == 'javgg' ||
+          site.id == 'javgiga') &&
       blocked &&
       !reachable) {
     // JavGG: render ONLY the .net search (the Verify jar's
@@ -5055,7 +5071,7 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
     // clear Verify while the .net title never seats.
     final List<String> urls = <String>[
       site.searchUrl(query, page: page),
-      if (site.id != 'javgg')
+      if (site.id != 'javgg' && site.id != 'javgiga')
         for (final List<String> b in site.backups)
           if (b.length >= 2) b[0] + fillPath(b[1], query),
     ];
@@ -9832,7 +9848,21 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
                   _hostOf(s.playUrl).contains('playersb') ||
                   RegExp(r'\.(?:png|jpe?g|gif|webp|svg|ico)(?:[/?#]|$)',
                           caseSensitive: false)
-                      .hasMatch(s.playUrl))))
+                      .hasMatch(s.playUrl))) &&
+          // JAV GIGA only (phone HOMA-147 Source absent
+          // 2026-12-26): the two mirrors carry DIFFERENT slug
+          // shapes (.icu long slug, .com /<code>/), so a
+          // same-path transplant lands on a 404 page or the
+          // .icu home page, whose generic rank-60 preview
+          // streams seated as fake GIGA rows and won the
+          // first-wins race over the real javplayers embed.
+          // Real GIGA servers are named rows / known-host
+          // embeds; generic stream scrape is preview junk.
+          !(s.site == 'javgiga' &&
+              s.rank >= 60 &&
+              !(s.streamUrl.isEmpty &&
+                  s.embedUrl.isNotEmpty &&
+                  _serverHostRe.hasMatch(_hostOf(s.embedUrl)))))
       .toList();
   // BestJavPorn + JAV GIGA (phone MIZD-428 / GIGA still
   // Failed 2026-12-26): .com is
@@ -9861,9 +9891,44 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
       if (source.site == 'bestjavporn' &&
           bjpCode != null &&
           !buri.host.contains('bestjavporn.me')) {
-        final String me = 'https://bestjavporn.me/$bjpCode'
-            '${source.uncensored ? '-rm' : ''}';
-        if (!burls.contains(me)) burls.add(me);
+        // Phone HOMA-147 Failed 2026-12-26, live proof:
+        // uncensored source raced ONLY /homa-147-rm, which
+        // 404s; the real SP/VH/SW/DO datalink buttons sit
+        // on plain /homa-147 (200). Race BOTH twins always
+        // (preferred first), merge dedupes.
+        final List<String> meLegs = source.uncensored
+            ? <String>[
+                'https://bestjavporn.me/$bjpCode-rm',
+                'https://bestjavporn.me/$bjpCode',
+              ]
+            : <String>[
+                'https://bestjavporn.me/$bjpCode',
+                'https://bestjavporn.me/$bjpCode-rm',
+              ];
+        for (final String me in meLegs) {
+          if (!burls.contains(me)) burls.add(me);
+        }
+      }
+      // JAV GIGA only (phone HOMA-147, live 2026-12-26):
+      // .icu title = /homa-147-<long slug>/ (javplayers
+      // embed, getVideo hls:true alive); .com title =
+      // /homa-147/ (javhdz.site embed, live 'File is no
+      // longer available'). Same-path transplant either
+      // 404s (.com/long) or redirects home (.icu/short),
+      // so the real .icu server was never reached from a
+      // .com-shaped source and a dead .com row could head
+      // the queue from an .icu source. Race the translated
+      // .com /<code>/ leg always, plus an .icu search leg
+      // (exact card -> its long-slug title) when the source
+      // itself is not already the .icu title.
+      if (source.site == 'javgiga' && bjpCode != null) {
+        final String comLeg = 'https://javgiga.com/$bjpCode/';
+        if (!burls.contains(comLeg)) burls.add(comLeg);
+        if (!buri.host.contains('javgiga.icu')) {
+          final String icuLeg =
+              'https://javgiga.icu/?s=${bjpCode.toUpperCase()}';
+          if (!burls.contains(icuLeg)) burls.add(icuLeg);
+        }
       }
       for (final AdultSite bs in allAdultSites) {
         if (bs.id != source.site) continue;
@@ -9883,45 +9948,73 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
     // flight, were discarded whole. BJP waits for the .me leg
     // (bounded 22 s; mirrors run parallel, page 10 + render 10)
     // and merges every finished mirror, .me rows first, deduped
-    // by playUrl. GIGA keeps first-wins exact.
+    // by playUrl. GIGA gets the same merge-wait (phone
+    // HOMA-147): first-wins let a fast dead .com javhdz row /
+    // home-page junk complete the race while the .icu
+    // javplayers leg was still in flight, discarding the
+    // only playable server whole. Preferred legs (.me for
+    // BJP, .icu for GIGA) merge first.
     final Map<String, List<AdultServer>> mirrorRows =
         <String, List<AdultServer>>{};
     final List<Future<void>> mirrorJobs = <Future<void>>[
       for (final String u in burls)
         () async {
           try {
+            String legUrl = u;
+            // GIGA .icu search leg: resolve the exact card's
+            // long-slug title, never scrape the search page
+            // itself (related-article previews are not this
+            // title's servers).
+            if (source.site == 'javgiga' &&
+                u.contains('javgiga.icu/?s=')) {
+              legUrl = '';
+              AdultSite? gigaSite;
+              for (final AdultSite x in allAdultSites) {
+                if (x.id == 'javgiga') gigaSite = x;
+              }
+              final AdultFetchResult sr =
+                  await adultGet(u, timeoutSec: 6);
+              if (gigaSite != null && sr.ok && !sr.blocked) {
+                final List<JavItem> cards = await parseListingBg(
+                    sr.body, gigaSite, sr.url,
+                    exactCode: normalizeCode(
+                        Uri.tryParse(u)?.queryParameters['s'] ?? ''));
+                for (final JavItem c in cards) {
+                  if (_hostOf(c.url).contains('javgiga.icu') &&
+                      !c.url.contains('?s=')) {
+                    legUrl = c.url;
+                    break;
+                  }
+                }
+              }
+              if (legUrl.isEmpty) {
+                mirrorRows[u] = <AdultServer>[];
+                return;
+              }
+            }
             mirrorRows[u] = clean(await _resolveServersPage(
-                JavSource(source.site, u, source.tier,
+                JavSource(source.site, legUrl, source.tier,
                     proven: source.uncensored),
-                u));
+                legUrl));
           } catch (_) {
             mirrorRows[u] = <AdultServer>[];
           }
         }(),
     ];
-    if (source.site != 'bestjavporn') {
-      final Completer<List<AdultServer>> first =
-          Completer<List<AdultServer>>();
-      int pendingMirrors = burls.length;
-      for (int i = 0; i < burls.length; i++) {
-        final String u = burls[i];
-        unawaited(mirrorJobs[i].then((_) {
-          pendingMirrors--;
-          final List<AdultServer> rows =
-              mirrorRows[u] ?? <AdultServer>[];
-          if (!first.isCompleted &&
-              (rows.isNotEmpty || pendingMirrors == 0)) {
-            first.complete(rows);
-          }
-        }));
-      }
-      return first.future;
-    }
-    final int meIdx =
-        burls.indexWhere((String u) => u.contains('bestjavporn.me/'));
+    final List<int> meIdxs = <int>[
+      for (int i = 0; i < burls.length; i++)
+        if ((source.site == 'bestjavporn' &&
+                burls[i].contains('bestjavporn.me/') &&
+                !burls[i].contains('/video/')) ||
+            (source.site == 'javgiga' &&
+                burls[i].contains('javgiga.icu')))
+          i,
+    ];
+    final int meIdx = meIdxs.isEmpty ? -1 : meIdxs.first;
     if (meIdx >= 0) {
-      await mirrorJobs[meIdx]
-          .timeout(const Duration(seconds: 22), onTimeout: () {});
+      await Future.wait(<Future<void>>[
+        for (final int i in meIdxs) mirrorJobs[i],
+      ]).timeout(const Duration(seconds: 22), onTimeout: () => <void>[]);
       // Short grace for a mirror finishing just behind .me so
       // its extra servers merge too; never past the 30 s cap.
       await Future.wait(mirrorJobs)
@@ -9933,9 +10026,9 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
     final List<AdultServer> merged = <AdultServer>[];
     final Set<String> mergedSeen = <String>{};
     final List<String> order = <String>[
-      if (meIdx >= 0) burls[meIdx],
+      for (final int i in meIdxs) burls[i],
       for (final String u in burls)
-        if (meIdx < 0 || u != burls[meIdx]) u,
+        if (!meIdxs.any((int i) => burls[i] == u)) u,
     ];
     for (final String u in order) {
       for (final AdultServer r in mirrorRows[u] ?? <AdultServer>[]) {
@@ -14561,14 +14654,41 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   if (direct == null &&
       !embedDead &&
       (isLandingEmbedUrl(embed) || embed.contains('/searcho/'))) {
+    // BJP videplay (live HOMA-147 embed 2026-12-26): raw
+    // HTML already contains #sp-player (empty, display:none)
+    // and every server name, so waitFor 'sp-player' matched
+    // the shell instantly and no player ever built. The real
+    // iframe is built only after consent + jfun_show_<SP|VH|
+    // SW|DO>() (packed AES script; cannot replicate). Drive
+    // the page like a website click: grant consent, call the
+    // row's own server function, and stamp a bjpReady marker
+    // with the built iframe src — that marker exists only
+    // after the player builds, so waitFor cannot false-fire.
+    final String bjpLab =
+        RegExp(r'^(SP|VH|SW|DO1|DO2|DO)$')
+                .firstMatch(server.name.trim().toUpperCase())
+                ?.group(1) ??
+            'SP';
+    final String bjpFn = bjpLab.startsWith('DO') ? 'DO' : bjpLab;
     final String? rendered = await nativeHiddenPage(embed,
-        // BJP videplay: waitFor 'video' is a substring of the
-        // shell itself, so the hidden page returned 'stable'
-        // before the script built #sp-player and no hop ever
-        // existed (phone still Failed 2026-12-26). Wait for
-        // the player node; timeout still returns lastHtml.
-        waitFor: bjpVideplay ? 'sp-player' : 'video',
-        timeoutSec: bjpVideplay ? 18 : 10);
+        waitFor: bjpVideplay ? 'bjpReady:' : 'video',
+        timeoutSec: bjpVideplay ? 18 : 10,
+        initJs: bjpVideplay
+            ? "(function(){try{"
+                "var t=document.getElementById('mvspan_2_top');"
+                "if(t)t.classList.remove('awaiting-consent');"
+                "document.querySelectorAll('.player-cover,.player-overlay')"
+                ".forEach(function(e){e.style.display='none'});"
+                "var f=document.querySelector('#mvspan_2 iframe');"
+                "if(f&&f.src&&f.src.indexOf('http')===0){"
+                "if(!document.getElementById('bjpReady')){"
+                "var d=document.createElement('div');d.id='bjpReady';"
+                "d.textContent='bjpReady:'+f.src;"
+                "document.body.appendChild(d);}}"
+                "else if(typeof jfun_show_$bjpFn==='function'){"
+                "jfun_show_$bjpFn();}"
+                "}catch(e){}})()"
+            : '');
     if (rendered != null && rendered.isNotEmpty) {
       direct = server.site == 'xmovies' &&
               _hostOf(embed).contains('streamtape')
@@ -14630,19 +14750,37 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
           }
           if (_serverHostRe.hasMatch(_hostOf(hop)) ||
               _hostOf(hop).contains('videplay') ||
-              _hostOf(hop).contains('javplayers')) {
+              _hostOf(hop).contains('javplayers') ||
+              // BJP videplay built iframe hosts (live
+              // HOMA-147): SP=7tv030 play.php, SW=mmsi02
+              // (streamhide), VH=mmvh02 (vidhide), DO=
+              // playmogo. None were known-host, so the built
+              // player hop was filtered out whole.
+              (server.site == 'bestjavporn' &&
+                  (_hostOf(hop).contains('7tv030') ||
+                      _hostOf(hop).contains('mmsi') ||
+                      _hostOf(hop).contains('mmvh') ||
+                      hop.contains('/assets/js/play/play.php')))) {
             hops.add(hop);
           }
         }
+        // Marker hop first: initJs stamped the exact built
+        // iframe src; trust it over DOM order.
+        final String? marker = RegExp(r'bjpReady:(https?://[^\s<>"]+)')
+            .firstMatch(rendered)
+            ?.group(1);
+        if (marker != null && seen.add(marker)) hops.insert(0, marker);
         // The videplay player hop first: DOM order can put
         // a consent/ad iframe ahead of it and take(2) then
         // never reached the real player.
         hops.sort((String a, String b) {
-          int pri(String u) => _hostOf(u).contains('videplay')
-              ? 0
-              : _hostOf(u).contains('javplayers')
-                  ? 1
-                  : 2;
+          int pri(String u) => u == marker
+              ? -1
+              : _hostOf(u).contains('videplay')
+                  ? 0
+                  : _hostOf(u).contains('javplayers')
+                      ? 1
+                      : 2;
           return pri(a).compareTo(pri(b));
         });
         for (final String hop in hops.take(2)) {

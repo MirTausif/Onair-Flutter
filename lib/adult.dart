@@ -8457,6 +8457,61 @@ List<JavSource> _dedupeSources(List<JavSource> list) {
   ];
 }
 
+/// JavGG/KissJav only (phone 2026-12-26): one card's Where was
+/// flooded with 10+ identical JavGG 720p / KissJav Verified rows
+/// — other videos' sources merged into this card (catalogue rows
+/// can carry hundreds of same-site sources for one code, and the
+/// fuzzy KVS search seats look-alikes). A JavGG/KissJav row now
+/// survives only when its own URL proves this exact code, or
+/// proves nothing (numeric KVS id) — and then only one row per
+/// site+host+part, so duplicate uploads / other videos cannot
+/// flood Where/Source. Legit JavGG part pages (slug carries the
+/// code + part number) and censored/uncensored twins each keep
+/// their row. Every other site is untouched.
+List<JavSource> _filterJavggKissjav(
+    List<JavSource> list, String detailCode) {
+  final String want =
+      normalizeCode(detailCode).replaceAll('-MR', '');
+  if (want.isEmpty) return list;
+  final Set<String> seen = <String>{};
+  final List<JavSource> out = <JavSource>[];
+  for (final JavSource s in list) {
+    final String site = s.site.toLowerCase();
+    if (site != 'javgg' && site != 'kissjav') {
+      out.add(s);
+      continue;
+    }
+    final String urlCode =
+        codeInText(s.url).replaceAll('-MR', '');
+    // Exact code as a URL segment proves this video even when
+    // extraction reads a suffix variant (star-687-part-1 ->
+    // STAR-687-P, star-687-uncensored -> STAR-687-U) or an
+    // earlier slug word as the first code.
+    final bool exactInUrl = RegExp(
+            '${want.split('').join(r'[-_ ]?')}(?![0-9])',
+            caseSensitive: false)
+        .hasMatch(s.url);
+    // URL proves a DIFFERENT video: never seat it on this card.
+    if (!exactInUrl &&
+        urlCode.isNotEmpty &&
+        urlCode != want &&
+        !urlCode.startsWith('$want-')) {
+      continue;
+    }
+    final String host =
+        (Uri.tryParse(s.url)?.host ?? '').toLowerCase();
+    final RegExpMatch? part = RegExp(
+            r'part[-_ ]?(\d{1,2})(?![0-9])',
+            caseSensitive: false)
+        .firstMatch(s.url);
+    final String key = '$site|$host|${part?.group(1) ?? '0'}'
+        '|${s.uncensored ? 'u' : 'c'}';
+    if (!seen.add(key)) continue;
+    out.add(s);
+  }
+  return out;
+}
+
 /// Noodlemagazine same-site ladder order (Part8/29): quality
 /// before probe status when both rungs are usable (status >= 1,
 /// never red). The cookieless Dart probe 403'd on the CDN while
@@ -8845,10 +8900,12 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     // not appear in Where or be resolved in Source. Lane filter
     // too: catalogue rows merged with western sources must not
     // show them in a JAV Where/Source.
-    _sources = _dedupeSources(widget.item.sources
-        .where((JavSource s) =>
-            AdultGate.siteOn(s.site) && _sourceAllowed(s))
-        .toList());
+    _sources = _filterJavggKissjav(
+        _dedupeSources(widget.item.sources
+            .where((JavSource s) =>
+                AdultGate.siteOn(s.site) && _sourceAllowed(s))
+            .toList()),
+        widget.item.code);
     if (_western) {
       // Single Where row: own site only, even if an earlier merge
       // seated other sites (XNXX + Sxyprn ...) on this item.
@@ -8973,6 +9030,19 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           if (!_siteAllowed(it.site)) {
             continue;
           }
+          // JavGG/KissJav only: a live item whose own code is
+          // not this card's exact code is another video (fuzzy
+          // KVS search look-alike) — fold nothing, lend no
+          // poster. Code-less items still pass to the URL
+          // filter below.
+          final String itSite = it.site.toLowerCase();
+          if ((itSite == 'javgg' || itSite == 'kissjav') &&
+              it.code.isNotEmpty &&
+              normalizeCode(it.code).replaceAll('-MR', '') !=
+                  normalizeCode(widget.item.code)
+                      .replaceAll('-MR', '')) {
+            continue;
+          }
           widget.item.addPosterAlt(it.poster);
           for (final JavSource src in it.sources) {
             if (_sources.length + added.length >= 40) break;
@@ -8983,6 +9053,20 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             }
           }
         }
+        // JavGG/KissJav flood guard on the merged list too:
+        // existing rows keep their slots, only surviving new
+        // rows count as added (resolve/Verify-clear below).
+        final List<JavSource> mergedAll = _filterJavggKissjav(
+            <JavSource>[..._sources, ...added], widget.item.code);
+        final Set<String> beforeKeys = _sources
+            .map((JavSource s) =>
+                '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')
+            .toSet();
+        added
+          ..clear()
+          ..addAll(mergedAll.where((JavSource s) => !beforeKeys
+              .contains(
+                  '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')));
         // A site that seated a source is not blocked: its
         // stale Verify row goes (success disappears). Seated
         // includes catalogue sources already on the detail —
@@ -9022,7 +9106,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
         setState(() {
           // Dedupe by site+canonical URL on every fold, so a
           // repeated fold can never re-add a Where row.
-          _sources = _dedupeSources(<JavSource>[..._sources, ...added]);
+          _sources = _filterJavggKissjav(
+              _dedupeSources(<JavSource>[..._sources, ...added]),
+              widget.item.code);
           _verify = <AdultSite>[
             for (final AdultSite v in _verify)
               if (!seated.contains(canonicalSiteId(v.id)) &&

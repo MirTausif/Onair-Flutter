@@ -107,18 +107,37 @@ const _shapeResolution = <String, String>{
 ///    as #slopOut, where the existing HTML parse reads it. This
 ///    does not depend on the embed exposing a data URL itself.
 /// 3. #slopReady marks that injection ran (warm-up load).
+/// 4. The plugin handshake: the embed posts readyForData to its
+///    parent and waits for originNotify, then posts finished
+///    {dataUrl} back. Loaded top-level there is no parent, so
+///    this answers readyForData itself and captures finished.
+///    Capture only takes data:/blob: images (or an https image
+///    whose alt carries seed=, the finished marker) — a plain
+///    https placeholder/example image must never be seated as
+///    the result and block the real one (Retry on his phone).
 const _embedInitJs = r'''
 (function(){try{localStorage.okayToShowNsfwUntil='9999999999999';}catch(e){}
 try{if(document.body&&!document.getElementById('slopReady')){var m=document.createElement('div');m.id='slopReady';m.textContent='slopReady';m.style.display='none';document.body.appendChild(m);}}catch(e){}
-try{if(window.__slopCap)return;window.__slopCap=1;setInterval(function(){try{
-if(document.getElementById('slopOut'))return;
+try{if(window.__slopCap)return;window.__slopCap=1;
+function setOut(v){try{var d=document.getElementById('slopOut');if(!d){d=document.createElement('div');d.id='slopOut';d.style.display='none';document.body.appendChild(d);}if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}
+var fid='';try{fid=JSON.parse(decodeURIComponent(location.hash.slice(1))).iframeId||'';}catch(e){}
+window.addEventListener('message',function(e){try{var d=e.data||{};
+if(d.type==='readyForData'&&fid)window.postMessage({type:'originNotify',frameId:fid},location.origin);
+if(d.type==='finished'&&d.dataUrl)setOut(d.dataUrl);
+}catch(err){}});
+setInterval(function(){try{
 var best=null,area=0,imgs=document.images;
-for(var i=0;i<imgs.length;i++){var im=imgs[i];if(im.complete&&im.naturalWidth>=400){var a=im.naturalWidth*im.naturalHeight;if(a>area){area=a;best=im;}}}
-if(!best)return;
-var c=document.createElement('canvas');c.width=best.naturalWidth;c.height=best.naturalHeight;
-c.getContext('2d').drawImage(best,0,0);
-var d=document.createElement('div');d.id='slopOut';d.style.display='none';
-d.textContent=c.toDataURL('image/jpeg',0.92);document.body.appendChild(d);
+for(var i=0;i<imgs.length;i++){var im=imgs[i],src=im.src||'';
+var ok=src.indexOf('data:image/')===0||src.indexOf('blob:')===0||((im.alt||'').indexOf('seed=')>=0&&src.indexOf('https://')===0);
+if(ok&&im.complete&&im.naturalWidth>=400){var a=im.naturalWidth*im.naturalHeight;if(a>area){area=a;best=im;}}}
+if(best){var bs=best.src;
+if(bs.indexOf('data:image/')===0||bs.indexOf('https://')===0){setOut(bs);return;}
+fetch(bs).then(function(r){return r.blob();}).then(function(b){var fr=new FileReader();fr.onload=function(){setOut(fr.result);};fr.readAsDataURL(b);}).catch(function(){});
+return;}
+var t=(document.body?document.body.innerText:'')||'';
+if(t.indexOf('safety settings have blocked')>=0){setOut('slopError:blocked');return;}
+var links=document.links||[];
+for(var j=0;j<links.length;j++){if((links[j].href||'').indexOf('downloadTemporaryImage')>=0){setOut(links[j].href);return;}}
 }catch(e){}},700);}catch(e){}})()
 ''';
 
@@ -292,7 +311,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     if (ok == 0) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
           content: Text(
-              'Generate হলো না — VPN/line check করে আবার try করো')));
+              'Generate হলো না — VPN off / line check করে আবার try করো')));
     }
   }
 
@@ -310,12 +329,16 @@ class _AiSlopScreenState extends State<AiSlopScreen>
 
   Future<void> _genOne(int seq, int index, String prompt,
       String negative, String resolution) async {
-    // One retry: the first embed load also warms the Turnstile
-    // verification, so a cold first failure often passes second.
+    // Attempt 1 loads the embed in an iframe inside a parent
+    // page we control, exactly like the plugin does on the
+    // website (readyForData -> originNotify -> finished
+    // dataUrl). Top-level embed loads failed on his phone
+    // (Retry, 0 ready) — no parent ever answered the handshake.
+    // Attempt 2 is the old top-level load as a fallback lane.
     for (var attempt = 0; attempt < 2; attempt++) {
       final seed = math.Random().nextInt(1000000000);
-      final bytes =
-          await _perchanceImage(prompt, negative, resolution, seed);
+      final bytes = await _perchanceImage(prompt, negative,
+          resolution, seed, parentMode: attempt == 0);
       if (!mounted || seq != _genSeq) return;
       if (bytes != null) {
         setState(() {
@@ -331,7 +354,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   }
 
   Future<Uint8List?> _perchanceImage(String prompt, String negative,
-      String resolution, int seed) async {
+      String resolution, int seed,
+      {required bool parentMode}) async {
     final rnd = math.Random();
     final payload = <String, Object?>{
       'saveChannel': 'ai-photo-generator',
@@ -345,6 +369,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       'defaultGuidanceScale': 7,
       'requestId': '${rnd.nextDouble()}',
       'iframeId': 'slop${rnd.nextInt(1 << 30)}',
+      'hideGalleryButtons': true,
     };
     final url = 'https://image-generation.perchance.org/embed#'
         '${Uri.encodeComponent(jsonEncode(payload))}';
@@ -359,10 +384,77 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     // pass the old 40s cap even when everything is working.
     final html = await nativeHiddenPage(url,
         waitFor: 'data:image/jpeg;base64,/9j/',
-        timeoutSec: 70,
-        initJs: _embedInitJs);
+        timeoutSec: parentMode ? 70 : 60,
+        initJs: _embedInitJs,
+        html: parentMode ? _parentHtml(payload) : '',
+        baseUrl:
+            parentMode ? 'https://image-generation.perchance.org/' : '');
     if (html == null) return null;
     return _imageFromEmbedHtml(html);
+  }
+
+  /// Parent page for the embed iframe, served (native
+  /// loadDataWithBaseURL) from the embed's own origin so the
+  /// parent can set the embed's safety setting in the shared
+  /// localStorage before the iframe is created, answer its
+  /// readyForData with originNotify like the plugin does, and
+  /// receive the finished {dataUrl} message. Same-origin also
+  /// lets it read the iframe DOM as a fallback (finished img /
+  /// download link / blocked text) if the message never comes.
+  String _parentHtml(Map<String, Object?> payload) {
+    final json = jsonEncode(payload)
+        .replaceAll('<', r'\u003c')
+        .replaceAll('\u2028', r'\u2028')
+        .replaceAll('\u2029', r'\u2029');
+    return '<!doctype html><html><head><meta name="viewport" '
+        'content="width=device-width,initial-scale=1"></head>'
+        '<body style="margin:0;background:#111"><script>'
+        "try{localStorage.okayToShowNsfwUntil='9999999999999';}catch(e){}"
+        'var payload=$json;var fid=payload.iframeId;'
+        'function setOut(v){try{var d=document.getElementById("slopOut");'
+        'if(!d){d=document.createElement("div");d.id="slopOut";'
+        'd.style.display="none";document.body.appendChild(d);}'
+        'if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}'
+        'var iframe=document.createElement("iframe");'
+        'iframe.style.cssText="width:100vw;height:100vh;border:0;display:block";'
+        'iframe.setAttribute("allow","cross-origin-isolated; autoplay; encrypted-media");'
+        'window.addEventListener("message",function(e){try{'
+        'if(e.origin!=="https://image-generation.perchance.org")return;'
+        'var d=e.data||{};'
+        'if(d.type==="readyForData"&&iframe.contentWindow)'
+        'iframe.contentWindow.postMessage({type:"originNotify",frameId:fid},e.origin);'
+        'if(d.type==="finished"&&d.dataUrl)setOut(d.dataUrl);'
+        '}catch(err){}});'
+        'iframe.src="https://image-generation.perchance.org/embed#"'
+        '+encodeURIComponent(JSON.stringify(payload));'
+        'document.body.appendChild(iframe);'
+        'var chalTicks=0;'
+        'setInterval(function(){try{var w=iframe.contentWindow;if(!w)return;'
+        'try{w.localStorage.okayToShowNsfwUntil="9999999999999";}catch(e){}'
+        'var doc=w.document;if(!doc||!doc.body)return;'
+        'if(/just a moment|checking (your )?browser/i.test(doc.title||""))'
+        '{if(++chalTicks>40)setOut("slopError:challenge");return;}chalTicks=0;'
+        'var imgs=doc.images,best=null,area=0;'
+        'for(var i=0;i<imgs.length;i++){var im=imgs[i],src=im.src||"";'
+        'var ok=src.indexOf("data:image/")===0||src.indexOf("blob:")===0'
+        '||((im.alt||"").indexOf("seed=")>=0&&src.indexOf("https://")===0);'
+        'if(ok&&im.complete&&im.naturalWidth>=400)'
+        '{var a=im.naturalWidth*im.naturalHeight;if(a>area){area=a;best=im;}}}'
+        'if(best){var bs=best.src;'
+        'if(bs.indexOf("data:image/")===0||bs.indexOf("https://")===0){setOut(bs);return;}'
+        'fetch(bs).then(function(r){return r.blob();})'
+        '.then(function(b){var fr=new FileReader();'
+        'fr.onload=function(){setOut(fr.result);};fr.readAsDataURL(b);})'
+        '.catch(function(){});return;}'
+        'var t=doc.body.innerText||"";'
+        'if(t.indexOf("safety settings have blocked")>=0)'
+        '{setOut("slopError:blocked");return;}'
+        'var links=doc.links||[];'
+        'for(var j=0;j<links.length;j++)'
+        'if((links[j].href||"").indexOf("downloadTemporaryImage")>=0)'
+        '{setOut(links[j].href);return;}'
+        '}catch(e){}},700);'
+        '</script></body></html>';
   }
 
   /// Finished embed page carries the image as a data URL; older
@@ -399,6 +491,16 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         .firstMatch(html);
     if (cdn != null) {
       final bytes = await nativeHttpBytes(cdn.group(0)!, timeoutSec: 30);
+      if (bytes != null && _looksImage(bytes)) return bytes;
+    }
+    // Capture may seat a finished https image URL alone in
+    // #slopOut (seed= alt marker). Fetch it, magic-byte checked.
+    final bare = RegExp(r'https://[^\s"<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^\s"<>]*)?')
+        .firstMatch(html);
+    if (bare != null) {
+      final bytes = await nativeHttpBytes(
+          bare.group(0)!.replaceAll('&amp;', '&'),
+          timeoutSec: 30);
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
     return null;

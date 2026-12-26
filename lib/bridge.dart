@@ -803,17 +803,31 @@ Future<Uint8List?> nativeMitakuImage(String url,
 /// is returned (the list cards). [initJs] (Ai Slop only) is evaluated
 /// in the page from load start and on every poll, e.g. to set the
 /// Perchance embed's own safety setting in its localStorage before
-/// generation finishes. null = no page.
+/// generation finishes. [html]/[baseUrl] (Ai Slop only) load a
+/// parent page we control from [baseUrl]'s origin instead of [url],
+/// so the Perchance embed runs in an iframe with a real parent
+/// answering its handshake, like on the website. null = no page.
 Future<String?> nativeHiddenPage(String url,
-    {String waitFor = '', int timeoutSec = 18, String initJs = ''}) async {
+    {String waitFor = '',
+    int timeoutSec = 18,
+    String initJs = '',
+    String html = '',
+    String baseUrl = ''}) async {
   if (url.length > 8192 || !_isWebUrl(url)) return null;
+  if (html.length > 30000) return null;
   try {
     final String? r = await _ch.invokeMethod<String>('hiddenPage', {
       'url': url,
       'waitFor': waitFor,
       'timeoutSec': timeoutSec,
       'initJs': initJs,
-    }).timeout(Duration(seconds: timeoutSec + 5));
+      'html': html,
+      'baseUrl': baseUrl,
+      // Ai Slop jobs may wait in the native queue behind other
+      // hidden pages; the native limit only starts when the job
+      // runs, so the Dart side needs queue margin or it gives up
+      // on a generation that is still legitimately running.
+    }).timeout(Duration(seconds: timeoutSec + (initJs.isEmpty ? 5 : 40)));
     return (r == null || r.isEmpty) ? null : r;
   } catch (_) {
     return null;

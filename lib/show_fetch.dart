@@ -314,6 +314,17 @@ bool isDirectStreamUrl(String url) {
           host.endsWith('.trafficdeposit.com'))) {
     return true;
   }
+  // Drivecloud R2 file (MoviBD Watch Online api/r2.php answer):
+  // extensionless signed file on the drivecloud host itself.
+  // The embed page is /embed/<id> and stays landing; any other
+  // drivecloud path returned by that API is the file, and
+  // without this the resolved Watch row read as landing and
+  // dropped (MoviBD phone FAIL 2026-12-26).
+  if (RegExp(r'(^|\.)drivecloud\.[a-z]+$').hasMatch(host) &&
+      !path.startsWith('/embed/') &&
+      path.length > 1) {
+    return true;
+  }
   if ((host == 'cdn.fnckcdn.com' && path.startsWith('/d/')) ||
       (RegExp(r'^fsl-cdn\.movielinkbdcdn\d*\.workers\.dev$')
               .hasMatch(host) &&
@@ -4502,6 +4513,32 @@ Future<String?> _postMultipart(
         'Content-Disposition: form-data; name="$k"\r\n\r\n$v\r\n');
   });
   body.write('--$boundary--\r\n');
+  // Native first (MoviBD phone FAIL 2026-12-26): every caller is
+  // the MoviBD/Drivecloud plugin flow, and plain Dart POSTs carry
+  // no CookieManager cookies and a non-browser TLS fingerprint —
+  // the token/worker flow that passed from the VM never seated a
+  // file on the phone. Native httpText sends the WebView UA +
+  // jar cookies like the title-page fetch. Dart stays as the
+  // fallback when native is unavailable or fails fast; a slow
+  // native failure does not stack a second full POST chain.
+  final nativeWatch = Stopwatch()..start();
+  final native = await nativeHttpText(url,
+      referer: referer,
+      method: 'POST',
+      body: body.toString(),
+      headers: {
+        'Content-Type': 'multipart/form-data; boundary=$boundary',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      timeoutSec: 7);
+  if (native != null) {
+    final status = (native['status'] as num).toInt();
+    final text = '${native['body'] ?? ''}';
+    if (status >= 200 && status < 300 && text.isNotEmpty) return text;
+    if (nativeWatch.elapsed > const Duration(seconds: 5)) return null;
+  } else if (nativeWatch.elapsed > const Duration(seconds: 5)) {
+    return null;
+  }
   final client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 8);
   try {
@@ -4571,10 +4608,10 @@ Future<String?> _drivecloudApiStream(
             : '';
     u = u.replaceAll(r'\/', '/').trim();
     if (u.startsWith('//')) u = 'https:$u';
-    return u.startsWith('http') &&
-            isDirectStreamUrl(u) &&
-            !_junkStream(u) &&
-            !isAdStreamUrl(u)
+    // The r2.php answer is the file itself; it may be an
+    // extensionless signed R2 URL isDirectStreamUrl cannot
+    // shape-prove. Junk/ad shapes still never seat.
+    return u.startsWith('http') && !_junkStream(u) && !isAdStreamUrl(u)
         ? u
         : null;
   }
@@ -5948,14 +5985,21 @@ Future<_DlHit?> _movibdLinkHit(String url, String referer) async {
     }
   }
 
-  final worker = urlOf(await _postMultipart(
-      '${uri.origin}/plugins/worker.php', fields, url));
+  // Worker and Drivecloud-top POSTs race in parallel: serial
+  // worker-then-fallback meant a dead/slow worker answer ate
+  // the whole chain cap before the fallback even started
+  // (MoviBD phone FAIL 2026-12-26). Worker still wins when it
+  // proves a file; the fallback is already in flight.
+  final workerFuture =
+      _postMultipart('${uri.origin}/plugins/worker.php', fields, url);
+  final dcFuture = _postMultipart(
+      '${uri.origin}/plugins/drivecloud_top_link.php', fields, url);
+  final worker = urlOf(await workerFuture);
   if (worker.startsWith('http')) {
     final hit = await gate(worker, url);
     if (hit != null) return hit;
   }
-  final dcPage = urlOf(await _postMultipart(
-      '${uri.origin}/plugins/drivecloud_top_link.php', fields, url));
+  final dcPage = urlOf(await dcFuture);
   if (dcPage.startsWith('http') &&
       RegExp(r'(^|\.)drivecloud\.[a-z]+$')
           .hasMatch(Uri.tryParse(dcPage)?.host.toLowerCase() ?? '')) {
@@ -6298,7 +6342,7 @@ Future<List<StreamOption>> resolveDownloadOptions(
     // MoviBD chain floor is token+worker+verify ~7.6s; a 9s
     // cap stops batch 1 eating the whole budget so batch 2
     // (remaining cards) still races inside it.
-    final capSec = s.site == 'movibd' ? 9 : 16;
+    final capSec = s.site == 'movibd' ? 12 : 16;
     if (budgetSec <= 0) return capSec;
     final left = budgetSec - 1 - clock.elapsed.inSeconds;
     return left < 2 ? 2 : (left > capSec ? capSec : left);
@@ -6399,11 +6443,48 @@ Future<List<StreamOption>> resolveDownloadOptions(
   // MoviBD cards (480/720/1080/1080) race in one batch of 4 too:
   // batches of 2 sequential outran the UI's 16s source cap and
   // the whole outcome was discarded (phone FAIL 2026-12-26).
-  final batchSize =
-      (s.site == 'rtally' || s.site == 'movibd' || s.site == 'movielinkbd')
+  // MoviBD batches of 2: four parallel token+worker chains on
+  // the phone VPN contend and all time out together; two at a
+  // time with the longer chain cap seats the top cards, and
+  // later batches still race inside the budget below.
+  final batchSize = s.site == 'movibd'
+      ? 2
+      : (s.site == 'rtally' || s.site == 'movielinkbd')
           ? 4
           : 2;
-  for (var i = 0; i < packs.length; i += batchSize) {
+  if (s.site == 'movibd' && budgetSec > 0) {
+    // MoviBD concurrency queue (phone FAIL 2026-12-26): batch
+    // barriers meant one slow chain held its whole batch and
+    // cards 5-8 never started inside the budget. Two workers
+    // pull the next card as soon as one finishes; hits proven
+    // by the budget edge seat (partial return), the rest are
+    // abandoned in flight, never discarding proven rows.
+    final hits = List<_DlHit?>.filled(packs.length, null);
+    var nextPack = 0;
+    Future<void> worker() async {
+      while (nextPack < packs.length &&
+          clock.elapsed.inSeconds < budgetSec - 2) {
+        final j = nextPack++;
+        hits[j] = await _resolveDownloadUrl(packs[j].url,
+                packs[j].referer.isNotEmpty
+                    ? packs[j].referer
+                    : s.pageUrl,
+                episode: packs[j].episode)
+            .timeout(Duration(seconds: chainSec()),
+                onTimeout: () => null)
+            .catchError((Object _) => null);
+      }
+    }
+
+    final leftMs = budgetSec * 1000 - clock.elapsedMilliseconds - 500;
+    await Future.wait([worker(), worker()]).timeout(
+        Duration(milliseconds: leftMs < 500 ? 500 : leftMs),
+        onTimeout: () => const <void>[]);
+    resolved.addAll(hits);
+  }
+  for (var i = s.site == 'movibd' && budgetSec > 0 ? packs.length : 0;
+      i < packs.length;
+      i += batchSize) {
     if (budgetSec > 0 && i > 0 && clock.elapsed.inSeconds >= budgetSec - 2) {
       break;
     }
@@ -8054,6 +8135,16 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
     final dlBudget = (isMovibd ? 15 : 13) - watch.elapsed.inSeconds;
     final dlFloor = isMovibd ? 9 : 2;
     var dlSec = dlBudget < dlFloor ? dlFloor : dlBudget;
+    // MoviBD all-links budget (phone FAIL 2026-12-26): dlSec was
+    // capped at 15s elapsed, so batch 1 (8s chains) ate the
+    // whole budget and cards 5-8 never raced — the batch loop
+    // breaks at budget-2. The legs already end by 22s elapsed
+    // (legLeft below); give the download leg that full bound
+    // minus the 2s tail reserve instead of the 15s cap.
+    if (isMovibd) {
+      final full = 22 - watch.elapsed.inSeconds - 2;
+      if (full > dlSec) dlSec = full;
+    }
     // MoviBD total bound (Part 2 recheck 2026-12-26): the 9s
     // floor + 9s fallback slack let a slow title page push
     // the legs past the 26s pre-resolve cap, and Future.wait
