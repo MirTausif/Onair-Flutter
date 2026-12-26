@@ -4874,7 +4874,18 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
       final AdultFetchResult br = await adultGet(url,
           timeoutSec: site.id == 'missav' ? 3 : 6);
       if (br.blocked) blocked = true;
-      if (br.ok && !br.blocked) reachable = true;
+      // JavGG only (phone 2026-12-26, STAR-687: Where had no
+      // JavGG row and no Verify chip at all): javgg.net answers
+      // a 403 'Checking Browser' wall (live VM same day), and
+      // the javgg.com KVS backup search is fuzzy — STAR--687
+      // answers 200 with unrelated SPSE-043/BLK-687/JUR-687
+      // cards and no exact hit. That reachable-but-empty backup
+      // cleared the wall verdict, so no hidden render ran and
+      // no Verify surfaced: the site silently vanished. A
+      // backup with no exact card proves nothing about the
+      // .net title; exact backup cards still seat below and
+      // reachable follows from items at return.
+      if (br.ok && !br.blocked && site.id != 'javgg') reachable = true;
       if (!br.ok) continue;
       final List<JavItem> bi = landedHome(br.url)
           ? <JavItem>[]
@@ -4898,6 +4909,38 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
   // fetch lacks) and re-parse; still zero = surface Verify,
   // never silently drop an ON JAV site.
   bool zeroCard = false;
+  bool javggGenuine = false;
+  // JavGG plain-fetch genuine absence (Claude recheck
+  // 2026-12-26): after a successful Verify the plain .net
+  // search can answer a normal 200 page with no exact card;
+  // genuineEmpty was only set inside the hidden-render
+  // branch, which never runs when nothing is blocked, so
+  // recheck returned false forever and the chip stuck.
+  // A real unwalled .net search page (unrelated listing
+  // cards or an explicit empty state, no wall markers, not
+  // the home page) proves the code is simply absent. A
+  // zero-card shell with no empty-state text proves
+  // nothing and keeps the render/Verify path below. The
+  // fuzzy .com backup never proves this (r is still the
+  // main .net answer whenever items is empty).
+  if (site.id == 'javgg' &&
+      items.isEmpty &&
+      page <= 1 &&
+      r.ok &&
+      !r.blocked &&
+      !landedHome(r.url) &&
+      !r.body.contains('Just a moment') &&
+      !r.body.contains('cf-chl') &&
+      !r.body.contains('Verify you are human') &&
+      !r.body.contains('Checking Browser') &&
+      !r.body.contains('Attention Required') &&
+      (r.body.toLowerCase().contains('no videos') ||
+          r.body.toLowerCase().contains('no results') ||
+          (await parseListingBg(r.body, site, r.url)).isNotEmpty)) {
+    javggGenuine = true;
+    reachable = true;
+    blocked = false;
+  }
   // Javtiful only: its search answers 200 with an explicit
   // "No videos found." empty-state for a code it simply does
   // not carry (live 2026-12-25: MBRAA-364/PPV-5028207 empty,
@@ -4993,13 +5036,19 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
       page <= 1 &&
       (site.id == 'supjav' ||
           site.id == 'missav' ||
-          site.id == 'javtiful') &&
+          site.id == 'javtiful' ||
+          site.id == 'javgg') &&
       blocked &&
       !reachable) {
+    // JavGG: render ONLY the .net search (the Verify jar's
+    // clearance lives there); rendering the fuzzy .com backup
+    // would 'prove' reachability with unrelated cards and
+    // clear Verify while the .net title never seats.
     final List<String> urls = <String>[
       site.searchUrl(query, page: page),
-      for (final List<String> b in site.backups)
-        if (b.length >= 2) b[0] + fillPath(b[1], query),
+      if (site.id != 'javgg')
+        for (final List<String> b in site.backups)
+          if (b.length >= 2) b[0] + fillPath(b[1], query),
     ];
     for (final String u in urls) {
       // MissAV renders share one budget ending at 42 s from
@@ -5035,6 +5084,7 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
       final bool renderedWall = rendered.contains('Just a moment') ||
           rendered.contains('cf-chl') ||
           rendered.contains('Verify you are human') ||
+          rendered.contains('Checking Browser') ||
           rendered.contains('Attention Required');
       if (!renderedWall &&
           (javtifulGenuineEmpty(rendered) ||
@@ -5044,6 +5094,10 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
         reachable = true;
         blocked = false;
         zeroCard = false;
+        // JavGG: a rendered real .net search page with no
+        // exact card is proven genuine absence — recheck may
+        // clear on it, never on the fuzzy .com backup.
+        if (site.id == 'javgg') javggGenuine = true;
         break;
       }
     }
@@ -5069,7 +5123,8 @@ Future<LiveSiteResult> _liveSearchSiteInner(AdultSite site, String query,
           items.isEmpty &&
           ((!reachable && blocked) || zeroCard),
       backup,
-      reachable: reachable || items.isNotEmpty);
+      reachable: reachable || items.isNotEmpty,
+      genuineEmpty: javggGenuine);
 }
 
 /// Enabled JAV sites in priority waves, never all 12 at once:
@@ -9772,6 +9827,24 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
     final Uri? buri = Uri.tryParse(source.url);
     final List<String> burls = <String>[source.url];
     if (buri != null) {
+      // Phone JUR-905 Failed while the website played: the
+      // catalogue URL is .com-shaped (/video/jur-905-.../)
+      // and the mirror race transplanted that path onto
+      // .me, which answers 404 (live 2026-12-26) — .me
+      // titles live at /<code> (uncensored twin /<code>-rm),
+      // where the raw page carries the SP/VH datalink
+      // buttons this file already decodes. Race the
+      // translated .me title page too; the same-path
+      // transplant stays for .me-shaped sources.
+      final String? bjpCode = RegExp(
+              r'/(?:video/)?([a-z]{2,10}-\d{2,5})(?:-|/|$)')
+          .firstMatch(buri.path.toLowerCase())
+          ?.group(1);
+      if (bjpCode != null && !buri.host.contains('bestjavporn.me')) {
+        final String me = 'https://bestjavporn.me/$bjpCode'
+            '${source.uncensored ? '-rm' : ''}';
+        if (!burls.contains(me)) burls.add(me);
+      }
       for (final AdultSite bs in allAdultSites) {
         if (bs.id != 'bestjavporn') continue;
         for (final List<String> b in bs.backups) {
@@ -13515,11 +13588,28 @@ Future<bool> _javmostResolveEmbed(AdultServer server) async {
   }
   final Uri? streamUri = Uri.tryParse(stream);
   final String lower = stream.toLowerCase();
+  // Phone START-695 (2026-12-26) JavMost Failed while the
+  // website's SERVER 1 played: its only server is dooplayer,
+  // whose x-embed API answers an extensionless direct MP4
+  // (cdn.mostplayer.com/stream?t=..., ftypisom live VM same
+  // day) — no .m3u8/.mp4 spelling, so this guard rejected
+  // the real file and the row settled Failed. The API answer
+  // itself is the provenance: accept its extensionless CDN
+  // file on the embed family's own CDN hosts only, proven
+  // by ftyp below before seating. Any other extensionless
+  // host still rejects exactly as before.
+  final String streamHost = streamUri?.host.toLowerCase() ?? '';
+  final bool apiCdnFile = (streamHost == 'mostplayer.com' ||
+          streamHost.endsWith('.mostplayer.com') ||
+          streamHost == 'dooplayer.com' ||
+          streamHost.endsWith('.dooplayer.com')) &&
+      streamUri != null &&
+      streamUri.path.contains('/stream');
   if (streamUri == null ||
       streamUri.scheme != 'https' ||
       streamUri.host.isEmpty ||
       isLoopbackOrMetadataHost(streamUri.host) ||
-      !(lower.contains('.m3u8') || lower.contains('.mp4')) ||
+      !(lower.contains('.m3u8') || lower.contains('.mp4') || apiCdnFile) ||
       _isJunkStreamUrl(stream) ||
       isAdStreamUrl(stream)) {
     return false;
@@ -13538,6 +13628,41 @@ Future<bool> _javmostResolveEmbed(AdultServer server) async {
     final (int plStatus, String pl) =
         await _javmostGet(stream, referer: server.embedUrl);
     if (plStatus == 200 && pl.contains('#EXTM3U')) {
+      // Phone AVSA-287 (2026-12-26) JavMost low quality: a
+      // master playlist seated as-is lets the player start
+      // on its lowest adaptive rung. Seat the highest
+      // RESOLUTION variant playlist directly (proven
+      // #EXTM3U first); a media playlist (AVSA-287 live:
+      // single encode, no variants) seats unchanged.
+      String bestVariant = '';
+      int bestHeight = 0;
+      final List<String> lines = pl.split('\n');
+      for (int i = 0; i < lines.length; i++) {
+        if (!lines[i].contains('#EXT-X-STREAM-INF')) continue;
+        final int h = int.tryParse(RegExp(r'RESOLUTION=\d+x(\d+)')
+                    .firstMatch(lines[i])
+                    ?.group(1) ??
+                '') ??
+            0;
+        for (int j = i + 1; j < lines.length; j++) {
+          final String cand = lines[j].trim();
+          if (cand.isEmpty || cand.startsWith('#')) continue;
+          if (h > bestHeight) {
+            bestHeight = h;
+            bestVariant = streamUri.resolve(cand).toString();
+          }
+          break;
+        }
+      }
+      if (bestVariant.isNotEmpty && bestVariant != stream) {
+        final (int vStatus, String vPl) =
+            await _javmostGet(bestVariant, referer: server.embedUrl);
+        if (vStatus == 200 && vPl.contains('#EXTM3U')) {
+          server.streamUrl = bestVariant;
+          server.referer = server.embedUrl;
+          return true;
+        }
+      }
       server.streamUrl = stream;
       server.referer = server.embedUrl;
       return true;
@@ -13547,6 +13672,33 @@ Future<bool> _javmostResolveEmbed(AdultServer server) async {
         plStatus == 410 ||
         plStatus == 502 ||
         plStatus == 503) {
+      server.status = 0;
+      return true;
+    }
+    return false;
+  }
+  if (apiCdnFile && !lower.contains('.mp4')) {
+    // Extensionless API file: prove MP4 (ftyp at byte 4,
+    // 1 KB Range) before seating; definitive death marks
+    // red so auto-next reaches the next server, a timeout
+    // stays honest yellow via the generic path.
+    final (int fStatus, String fBody) = await _javmostGet(stream,
+        referer: server.embedUrl,
+        headers: const <String, String>{'Range': 'bytes=0-1023'},
+        timeoutSec: 7,
+        followRedirectOnce: true);
+    if ((fStatus == 200 || fStatus == 206) &&
+        fBody.length >= 8 &&
+        fBody.substring(4, 8) == 'ftyp') {
+      server.streamUrl = stream;
+      server.referer = server.embedUrl;
+      return true;
+    }
+    if (fStatus == 403 ||
+        fStatus == 404 ||
+        fStatus == 410 ||
+        fStatus == 502 ||
+        fStatus == 503) {
       server.status = 0;
       return true;
     }
@@ -14282,8 +14434,20 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
     return null;
   }
 
-  String? direct =
-      ggVidaraSlowFail ? null : await fromPage(embed, ref, 0);
+  // BestJavPorn videplay embed only (phone JUR-905 Failed,
+  // website played): api.videplay.us raw HTML is a JS
+  // shell with no file and no iframe src (live JUR-905/
+  // MIZD-428 pages 2026-12-26; the player iframe is built
+  // by script behind a consent cover). The generic fetch
+  // burned up to 12 s of the 25 s probe slot proving that,
+  // leaving the render 10 s to build the player — not
+  // enough on the phone VPN line. Skip the fetch for this
+  // shell and give the render the slot instead.
+  final bool bjpVideplay = server.site == 'bestjavporn' &&
+      _hostOf(embed).contains('videplay');
+  String? direct = (ggVidaraSlowFail || bjpVideplay)
+      ? null
+      : await fromPage(embed, ref, 0);
   // JS-built embed players (xMovies dood/mixdrop/streamtape played
   // in the browser, raw HTML carried no file): rendered page via
   // the hidden browser (old hiddenPageText), then extract again.
@@ -14293,8 +14457,8 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   if (direct == null &&
       !embedDead &&
       (isLandingEmbedUrl(embed) || embed.contains('/searcho/'))) {
-    final String? rendered =
-        await nativeHiddenPage(embed, waitFor: 'video', timeoutSec: 10);
+    final String? rendered = await nativeHiddenPage(embed,
+        waitFor: 'video', timeoutSec: bjpVideplay ? 18 : 10);
     if (rendered != null && rendered.isNotEmpty) {
       direct = server.site == 'xmovies' &&
               _hostOf(embed).contains('streamtape')
@@ -14339,6 +14503,17 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
             hops.add(hop);
           }
         }
+        // The videplay player hop first: DOM order can put
+        // a consent/ad iframe ahead of it and take(2) then
+        // never reached the real player.
+        hops.sort((String a, String b) {
+          int pri(String u) => _hostOf(u).contains('videplay')
+              ? 0
+              : _hostOf(u).contains('javplayers')
+                  ? 1
+                  : 2;
+          return pri(a).compareTo(pri(b));
+        });
         for (final String hop in hops.take(2)) {
           direct = await fromPage(hop, embed, 1);
           if (direct != null) break;

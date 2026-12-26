@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'adult.dart' show AdultGate, adultSettingsBuilder, showAdultPinDialog;
+import 'ai_slop.dart';
 import 'bridge.dart';
 import 'cast.dart';
 import 'community.dart';
@@ -250,7 +251,7 @@ class Shell extends StatefulWidget {
 /// other buttons); YouTube was never in the nav either (opens
 /// from Home). 5 visible, then scroll: 0 Home, 1 Live TV, 2 Show,
 /// 3 Sports, 4 Gaming Arena, then 5 Settings, 6 Community,
-/// 7 Cast, 8 Adult, 9 Manga.
+/// 7 Cast, 8 Adult, 9 Manga, 10 Ai Slop (last, Ruposh 2026-12-26).
 
 /// Floating nav footprint above the system bottom inset:
 /// 62 bar + 12 bottom margin (see _NavBar). extendBody lets
@@ -332,7 +333,7 @@ class _ShellState extends State<Shell> {
   }
 
   void _go(int i, {bool record = true}) {
-    if (i < 0 || i > 9) return; // stale index from a removed tab
+    if (i < 0 || i > 10) return; // stale index from a removed tab
     _userMoved = true;
     // Tapping the current tab rebuilt the whole shell (IndexedStack
     // + nav) and rewrote the pref for no change.
@@ -386,6 +387,7 @@ class _ShellState extends State<Shell> {
     4: const GamingScreen(),
     6: const CommunityScreen(),
     7: const CastScreen(),
+    10: const AiSlopScreen(),
   };
 
   // Settings was the only page rebuilt as a NEW widget on every
@@ -444,6 +446,8 @@ class _ShellState extends State<Shell> {
       // instead of costing an extra 'Enter PIN' tap (problem 50).
       _gated(8, 'Adult', widget.adultPage),
       _gated(9, 'Manga', widget.mangaPage),
+      // Ai Slop: no 18+ gate, always unblocked (Ruposh 2026-12-26).
+      _fixedPages[10]!,
     ];
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
@@ -519,6 +523,7 @@ const _labels = [
   'Cast',
   'Adult',
   'Manga',
+  'Ai Slop',
 ];
 final _paths = [
   homeIcon(),
@@ -531,6 +536,7 @@ final _paths = [
   castIcon(),
   adultIcon(),
   mangaIcon(),
+  aiSlopIcon(),
 ];
 
 /// 18+ gate for Adult/Manga. Listens to AdultGate.enabled live, so
@@ -724,7 +730,7 @@ class _NavBarState extends State<_NavBar> {
     final w = _NavButton(
       label: tr(_labels[i]),
       path: _paths[i],
-      filled: i == 4,
+      filled: i == 4 || i == 10,
       active: active,
       dark: dark,
       onTap: () => widget.onTap(i),

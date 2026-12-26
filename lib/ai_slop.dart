@@ -1,0 +1,980 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:typed_data' show Uint8List;
+import 'dart:ui';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+
+import 'bridge.dart'
+    show getPref, nativeHiddenPage, nativeHttpBytes, savePhotoBytes, setPref;
+import 'icons.dart';
+
+/// Ai Slop — Perchance photo generator in Onair's own interface
+/// (Ruposh layout 2026-12-26: dark purple glass, prompt card,
+/// Art Style / Shape rows, Negative Prompt, white Generate pill,
+/// 3-column result grid). Last nav tab, no 18+ gate: adult
+/// generation is always unblocked here, and nothing is silently
+/// added to the negative prompt.
+///
+/// Part 3: full-screen viewer (swipe + pinch zoom), save to
+/// gallery (Pictures/Onair via savePhotoBytes), copy prompt/seed,
+/// prompt history (getPref/setPref, tap = reuse, cap 30).
+/// Part 1: layout, controls, generating animation.
+/// Part 2: Perchance engine. Each image loads the official
+/// text-to-image embed (image-generation.perchance.org/embed#JSON)
+/// in the app's hidden WebView — the embed itself runs the
+/// Turnstile verifyUser handshake on the phone's own line, then
+/// generates; the finished image is read back from the rendered
+/// page. No key is stored or shipped, no content filter is sent,
+/// and the user's prompt/negative go exactly as typed (style
+/// suffix only, 'No Style' = fully raw).
+class AiSlopScreen extends StatefulWidget {
+  const AiSlopScreen({super.key});
+  @override
+  State<AiSlopScreen> createState() => _AiSlopScreenState();
+}
+
+const _styles = <String>[
+  'Casual Photo',
+  'Professional Photo',
+  'Cinematic',
+  'Anime',
+  'Painted Anime',
+  'Digital Painting',
+  'Concept Art',
+  'Oil Painting',
+  'Watercolor',
+  'Pixel Art',
+  'Dark Fantasy',
+  'Cyberpunk',
+  'No Style',
+];
+const _shapes = <String>['Landscape', 'Portrait', 'Square'];
+const _counts = <int>[1, 3, 6, 9];
+
+/// Style = prompt suffix only. Nothing is ever added to the
+/// negative prompt, so 18+ words in the main prompt stay in the
+/// main prompt (Ruposh 2026-12-26).
+const _styleSuffix = <String, String>{
+  'Casual Photo':
+      ', raw candid smartphone photo, natural skin texture, visible '
+          'pores, imperfect lighting, real background, shot on iPhone, '
+          'no retouching, photorealistic',
+  'Professional Photo':
+      ', professional photography, sharp focus, detailed skin texture, '
+          'studio lighting, photorealistic, high detail',
+  'Cinematic':
+      ', cinematic film still, dramatic lighting, shallow depth of '
+          'field, rich colour grade, photorealistic',
+  'Anime': ', anime style, clean line art, vibrant colours, detailed',
+  'Painted Anime':
+      ', painted anime style, soft brushwork, detailed background',
+  'Digital Painting':
+      ', digital painting, detailed, smooth shading, concept art quality',
+  'Concept Art': ', concept art, detailed environment, matte painting',
+  'Oil Painting':
+      ', oil painting, visible brushstrokes, classical composition',
+  'Watercolor': ', watercolor painting, soft washes, paper texture',
+  'Pixel Art': ', pixel art, crisp pixels, retro game style',
+  'Dark Fantasy':
+      ', dark fantasy art, moody atmosphere, dramatic rim light',
+  'Cyberpunk':
+      ', cyberpunk style, neon lighting, futuristic, high detail',
+  'No Style': '',
+};
+
+const _shapeResolution = <String, String>{
+  'Landscape': '768x512',
+  'Portrait': '512x768',
+  'Square': '512x512',
+};
+
+class _SlopTile {
+  Uint8List? bytes;
+  bool failed = false;
+  int? seed;
+}
+
+class _SlopHistory {
+  _SlopHistory(this.prompt, this.negative, this.style, this.shape,
+      this.count, this.at);
+  final String prompt, negative, style, shape;
+  final int count, at;
+  Map<String, Object?> toJson() => {
+        'p': prompt, 'n': negative, 's': style, 'h': shape,
+        'c': count, 't': at,
+      };
+  static _SlopHistory? fromJson(Object? j) {
+    if (j is! Map) return null;
+    final prompt = '${j['p'] ?? ''}'.trim();
+    if (prompt.isEmpty) return null;
+    return _SlopHistory(
+      prompt,
+      '${j['n'] ?? ''}',
+      _styles.contains(j['s']) ? '${j['s']}' : 'Cinematic',
+      _shapes.contains(j['h']) ? '${j['h']}' : 'Landscape',
+      _counts.contains(j['c']) ? j['c'] as int : 6,
+      j['t'] is int ? j['t'] as int : 0,
+    );
+  }
+}
+
+class _AiSlopScreenState extends State<AiSlopScreen>
+    with SingleTickerProviderStateMixin {
+  final _prompt = TextEditingController();
+  final _negative = TextEditingController();
+  String _style = 'Cinematic';
+  String _shape = 'Landscape';
+  int _count = 6;
+  bool _negativeOpen = false;
+  bool _generating = false;
+  List<_SlopTile> _tiles = const [];
+  int _genSeq = 0;
+  String _lastPrompt = '';
+  String _lastNegative = '';
+  String _lastResolution = '768x512';
+  String _lastRawPrompt = '';
+  List<_SlopHistory> _history = const [];
+  bool _savingAll = false;
+  late final AnimationController _wave = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 1600))
+    ..repeat();
+
+  @override
+  void initState() {
+    super.initState();
+    _loadHistory();
+  }
+
+  Future<void> _loadHistory() async {
+    try {
+      final raw = await getPref('aiSlopHistory');
+      if (raw == null || raw.isEmpty || !mounted) return;
+      final list = jsonDecode(raw);
+      if (list is! List) return;
+      final loaded = <_SlopHistory>[];
+      for (final j in list) {
+        final h = _SlopHistory.fromJson(j);
+        if (h != null) loaded.add(h);
+        if (loaded.length >= 30) break;
+      }
+      setState(() => _history = loaded);
+    } catch (_) {}
+  }
+
+  void _persistHistory() {
+    setState(() {});
+    setPref('aiSlopHistory',
+        jsonEncode([for (final h in _history) h.toJson()]));
+  }
+
+  void _remember(String prompt, String negative) {
+    final entry = _SlopHistory(prompt, negative, _style, _shape,
+        _count, DateTime.now().millisecondsSinceEpoch);
+    _history = [
+      entry,
+      for (final h in _history)
+        if (!(h.prompt == prompt &&
+            h.negative == negative &&
+            h.style == _style &&
+            h.shape == _shape))
+          h,
+    ].take(30).toList();
+    _persistHistory();
+  }
+
+  void _reuse(_SlopHistory h) {
+    setState(() {
+      _prompt.text = h.prompt;
+      _negative.text = h.negative;
+      _negativeOpen = h.negative.isNotEmpty;
+      _style = h.style;
+      _shape = h.shape;
+      _count = h.count;
+    });
+  }
+
+  @override
+  void dispose() {
+    _genSeq++;
+    _wave.dispose();
+    _prompt.dispose();
+    _negative.dispose();
+    super.dispose();
+  }
+
+  void _generate() {
+    if (_generating) return;
+    if (_prompt.text.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Describe what you want to see first')));
+      return;
+    }
+    final prompt = _prompt.text.trim();
+    final negative = _negative.text.trim();
+    // The embed payload rides in the URL hash; the native hidden
+    // page refuses URLs over 8192 chars, which would fail every
+    // tile silently. Say so instead.
+    if (prompt.length + negative.length > 4000) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Prompt too long — ektu chhoto koro')));
+      return;
+    }
+    final styled = prompt + (_styleSuffix[_style] ?? '');
+    final resolution = _shapeResolution[_shape] ?? '768x512';
+    _lastRawPrompt = prompt;
+    _remember(prompt, negative);
+    _lastPrompt = styled;
+    _lastNegative = negative;
+    _lastResolution = resolution;
+    final seq = ++_genSeq;
+    setState(() {
+      _generating = true;
+      _tiles = [for (var i = 0; i < _count; i++) _SlopTile()];
+    });
+    // Native hidden-page lane runs 3 WebViews at once and queues
+    // the rest, so all tiles can start together; each lands in
+    // its own tile as it finishes.
+    Future.wait([
+      for (var i = 0; i < _tiles.length; i++)
+        _genOne(seq, i, styled, negative, resolution),
+    ]).whenComplete(() {
+      if (!mounted || seq != _genSeq) return;
+      setState(() => _generating = false);
+      final ok = _tiles.where((t) => t.bytes != null).length;
+      if (ok == 0) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text(
+                'Generate হলো না — VPN/line check করে আবার try করো')));
+      }
+    });
+  }
+
+  Future<void> _genOne(int seq, int index, String prompt,
+      String negative, String resolution) async {
+    // One retry: the first embed load also warms the Turnstile
+    // verification, so a cold first failure often passes second.
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final seed = math.Random().nextInt(1000000000);
+      final bytes =
+          await _perchanceImage(prompt, negative, resolution, seed);
+      if (!mounted || seq != _genSeq) return;
+      if (bytes != null) {
+        setState(() {
+          _tiles[index].bytes = bytes;
+          _tiles[index].failed = false;
+          _tiles[index].seed = seed;
+        });
+        return;
+      }
+    }
+    if (!mounted || seq != _genSeq) return;
+    setState(() => _tiles[index].failed = true);
+  }
+
+  Future<Uint8List?> _perchanceImage(String prompt, String negative,
+      String resolution, int seed) async {
+    final rnd = math.Random();
+    final payload = <String, Object?>{
+      'saveChannel': 'ai-photo-generator',
+      'saveTitle': prompt.length > 80 ? prompt.substring(0, 80) : prompt,
+      'saveDescription': '',
+      'prompt': prompt,
+      'negativePrompt': negative,
+      'seed': seed,
+      'resolution': resolution,
+      'guidanceScale': 7,
+      'defaultGuidanceScale': 7,
+      'requestId': '${rnd.nextDouble()}',
+      'iframeId': 'slop${rnd.nextInt(1 << 30)}',
+    };
+    final url = 'https://image-generation.perchance.org/embed#'
+        '${Uri.encodeComponent(jsonEncode(payload))}';
+    // waitFor must be the finished JPEG itself, not the bare
+    // 'data:image' string: the embed's own script text can contain
+    // that, and an early match would destroy the WebView (and the
+    // running generation) before the image exists. Perchance
+    // results are data:image/jpeg;base64,/9j/...; a PNG/WebP
+    // result simply waits out the timeout and is parsed from the
+    // last HTML the native side returns.
+    final html = await nativeHiddenPage(url,
+        waitFor: 'data:image/jpeg;base64,/9j/', timeoutSec: 40);
+    if (html == null) return null;
+    return _imageFromEmbedHtml(html);
+  }
+
+  /// Finished embed page carries the image as a data URL; older
+  /// shapes link the temporary download / CDN file instead.
+  Future<Uint8List?> _imageFromEmbedHtml(String html) async {
+    String? best;
+    for (final m in RegExp(
+            r'data:image/(?:jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)')
+        .allMatches(html)) {
+      final b64 = m.group(1)!;
+      if (best == null || b64.length > best.length) best = b64;
+    }
+    if (best != null && best.length > 8000) {
+      try {
+        final bytes = base64Decode(best);
+        if (_looksImage(bytes)) return bytes;
+      } catch (_) {}
+    }
+    final dl = RegExp(
+            r'https://image-generation\.perchance\.org/api/downloadTemporaryImage[^"'
+            r"'\s<>]*")
+        .firstMatch(html);
+    if (dl != null) {
+      final bytes = await nativeHttpBytes(
+          dl.group(0)!.replaceAll('&amp;', '&'),
+          timeoutSec: 30);
+      // An expired temporary link answers an HTML error page;
+      // seating that as the image would show a broken tile that
+      // still counts as ready and saves as a fake .jpg.
+      if (bytes != null && _looksImage(bytes)) return bytes;
+    }
+    final cdn = RegExp(
+            r'https://(?:aigc|user)\.uploads\.dev/image/[A-Za-z0-9._-]+')
+        .firstMatch(html);
+    if (cdn != null) {
+      final bytes = await nativeHttpBytes(cdn.group(0)!, timeoutSec: 30);
+      if (bytes != null && _looksImage(bytes)) return bytes;
+    }
+    return null;
+  }
+
+  static bool _looksImage(Uint8List b) =>
+      b.length > 12 &&
+      ((b[0] == 0xFF && b[1] == 0xD8) || // jpeg
+          (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) ||
+          (b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
+              b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50));
+
+  static String _extOf(Uint8List b) {
+    if (b.length > 8 &&
+        b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) {
+      return 'png';
+    }
+    if (b.length > 12 &&
+        b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
+        b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50) {
+      return 'webp';
+    }
+    return 'jpg';
+  }
+
+  static Future<bool> saveOne(Uint8List bytes, int index) =>
+      savePhotoBytes(bytes,
+          'ai-slop-${DateTime.now().millisecondsSinceEpoch}-${index + 1}',
+          _extOf(bytes));
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _saveAll() async {
+    if (_savingAll) return;
+    final ready = [for (final t in _tiles) if (t.bytes != null) t];
+    if (ready.isEmpty) return;
+    setState(() => _savingAll = true);
+    var ok = 0;
+    for (var i = 0; i < ready.length; i++) {
+      if (await saveOne(ready[i].bytes!, i)) ok++;
+    }
+    if (!mounted) return;
+    setState(() => _savingAll = false);
+    _toast(ok == ready.length
+        ? '$ok images saved to Pictures/Onair'
+        : '$ok of ${ready.length} saved');
+  }
+
+  void _openViewer(int tileIndex) {
+    final ready = [for (final t in _tiles) if (t.bytes != null) t];
+    final start = ready.indexOf(_tiles[tileIndex]);
+    if (start < 0) return;
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => _SlopViewer(
+        images: [for (final t in ready) t.bytes!],
+        seeds: [for (final t in ready) t.seed],
+        initial: start,
+        prompt: _lastRawPrompt,
+        onSave: saveOne,
+      ),
+    ));
+  }
+
+  Future<void> _pick(String title, List<String> options,
+      String current, ValueChanged<String> onPick) async {
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: const Color(0xFF14101F),
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (sheet) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 10),
+              child: Text(title,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700)),
+            ),
+            for (final o in options)
+              ListTile(
+                title: Text(o,
+                    style: TextStyle(
+                        color: o == current
+                            ? const Color(0xFFB79CFF)
+                            : Colors.white70)),
+                trailing: o == current
+                    ? const Icon(Icons.check, color: Color(0xFFB79CFF))
+                    : null,
+                onTap: () => Navigator.pop(sheet, o),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (picked != null && mounted) setState(() => onPick(picked));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottom = MediaQuery.paddingOf(context).bottom;
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF0B0714), Color(0xFF050308)],
+        ),
+      ),
+      child: ListView(
+        padding: EdgeInsets.fromLTRB(18, 18, 18, 24 + bottom),
+        children: [
+          Row(children: [
+            NavIcon(aiSlopIcon(),
+                color: const Color(0xFF9D6BFF), filled: true),
+            const SizedBox(width: 10),
+            const Text('Ai Slop',
+                style: TextStyle(
+                    color: Color(0xFFCDBBFF),
+                    fontSize: 30,
+                    fontWeight: FontWeight.w800)),
+            const Spacer(),
+            Container(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                    color: const Color(0xFF9D6BFF).withValues(alpha: .55)),
+                color: const Color(0xFF9D6BFF).withValues(alpha: .14),
+              ),
+              child: const Text('18+ unblocked',
+                  style: TextStyle(
+                      color: Color(0xFFCDBBFF),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700)),
+            ),
+          ]),
+          const SizedBox(height: 4),
+          const Text('Create unlimited slops for free',
+              style: TextStyle(color: Colors.white70, fontSize: 15)),
+          const SizedBox(height: 20),
+          _glass(
+            child: Row(children: [
+              const Icon(Icons.auto_fix_high,
+                  color: Colors.white54, size: 22),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TextField(
+                  controller: _prompt,
+                  minLines: 1,
+                  maxLines: 3,
+                  style: const TextStyle(color: Colors.white),
+                  decoration: const InputDecoration(
+                    hintText: 'Describe what you want to see...',
+                    hintStyle: TextStyle(color: Colors.white38),
+                    border: InputBorder.none,
+                  ),
+                ),
+              ),
+              Material(
+                color: Colors.white,
+                shape: const CircleBorder(),
+                child: IconButton(
+                  onPressed: _generate,
+                  icon: const Icon(Icons.arrow_forward,
+                      color: Colors.black, size: 20),
+                ),
+              ),
+            ]),
+          ),
+          const SizedBox(height: 12),
+          _row(Icons.palette_outlined, 'Art Style', _style,
+              () => _pick('Art Style', _styles, _style, (v) => _style = v)),
+          const SizedBox(height: 12),
+          _row(Icons.crop_landscape, 'Shape', _shape,
+              () => _pick('Shape', _shapes, _shape, (v) => _shape = v)),
+          const SizedBox(height: 12),
+          _row(Icons.grid_view_rounded, 'How many', '$_count images',
+              () => _pick('How many',
+                  [for (final n in _counts) '$n images'], '$_count images',
+                  (v) => _count = int.parse(v.split(' ').first))),
+          const SizedBox(height: 12),
+          _glass(
+            child: Column(children: [
+              InkWell(
+                onTap: () =>
+                    setState(() => _negativeOpen = !_negativeOpen),
+                child: Row(children: [
+                  const Icon(Icons.block,
+                      color: Color(0xFFFF5A6E), size: 20),
+                  const SizedBox(width: 10),
+                  const Text('Negative Prompt (Optional)',
+                      style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w600)),
+                  const SizedBox(width: 6),
+                  const Icon(Icons.info_outline,
+                      color: Colors.white38, size: 16),
+                  const Spacer(),
+                  Icon(
+                      _negativeOpen
+                          ? Icons.keyboard_arrow_up
+                          : Icons.keyboard_arrow_down,
+                      color: Colors.white54),
+                ]),
+              ),
+              if (_negativeOpen)
+                TextField(
+                  controller: _negative,
+                  minLines: 1,
+                  maxLines: 3,
+                  style: const TextStyle(color: Colors.white),
+                  decoration: const InputDecoration(
+                    hintText: "What you don't want in the image...",
+                    hintStyle: TextStyle(color: Colors.white38),
+                    border: InputBorder.none,
+                  ),
+                ),
+            ]),
+          ),
+          const SizedBox(height: 18),
+          Material(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(999),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(999),
+              onTap: _generating ? null : _generate,
+              child: const Padding(
+                padding: EdgeInsets.symmetric(vertical: 16),
+                child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(Icons.auto_awesome, color: Colors.black),
+                      SizedBox(width: 8),
+                      Text('Generate',
+                          style: TextStyle(
+                              color: Colors.black,
+                              fontSize: 17,
+                              fontWeight: FontWeight.w800)),
+                    ]),
+              ),
+            ),
+          ),
+          if (_tiles.isNotEmpty) ...[
+            const SizedBox(height: 22),
+            Row(children: [
+              const Expanded(child: Divider(color: Color(0xFF3A2A5E))),
+              const SizedBox(width: 14),
+              SizedBox(
+                width: 30,
+                height: 30,
+                child: _generating
+                    ? CircularProgressIndicator(
+                        strokeWidth: 3,
+                        color: const Color(0xFF9D6BFF),
+                        backgroundColor: const Color(0xFF9D6BFF)
+                            .withValues(alpha: .18),
+                      )
+                    : const Icon(Icons.check_circle,
+                        color: Color(0xFF9D6BFF), size: 28),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                flex: 2,
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                          _generating
+                              ? 'Generating ${_tiles.length} images...'
+                              : '${_tiles.where((t) => t.bytes != null).length}'
+                                  ' of ${_tiles.length} ready',
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w700)),
+                      Text(
+                          _generating
+                              ? 'This may take a few seconds'
+                              : 'Tap a failed tile to retry it',
+                          style: const TextStyle(
+                              color: Colors.white54, fontSize: 12)),
+                    ]),
+              ),
+              const Expanded(child: Divider(color: Color(0xFF3A2A5E))),
+            ]),
+            const SizedBox(height: 16),
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate:
+                  const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 3,
+                      mainAxisSpacing: 10,
+                      crossAxisSpacing: 10),
+              itemCount: _tiles.length,
+              itemBuilder: (_, i) => _tile(i),
+            ),
+            if (_tiles.any((t) => t.bytes != null)) ...[
+              const SizedBox(height: 14),
+              OutlinedButton.icon(
+                onPressed: _savingAll ? null : _saveAll,
+                icon: const Icon(Icons.download,
+                    color: Color(0xFFB79CFF), size: 18),
+                label: Text(_savingAll ? 'Saving...' : 'Save all',
+                    style: const TextStyle(color: Color(0xFFCDBBFF))),
+                style: OutlinedButton.styleFrom(
+                  side: const BorderSide(color: Color(0xFF4A2E8F)),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(999)),
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                ),
+              ),
+            ],
+          ],
+          if (_history.isNotEmpty) ...[
+            const SizedBox(height: 26),
+            Row(children: [
+              const Text('History',
+                  style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700)),
+              const Spacer(),
+              TextButton(
+                onPressed: () {
+                  _history = const [];
+                  _persistHistory();
+                },
+                child: const Text('Clear',
+                    style: TextStyle(color: Colors.white54)),
+              ),
+            ]),
+            for (final h in _history)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: _glass(
+                  child: InkWell(
+                    onTap: () => _reuse(h),
+                    child: Row(children: [
+                      const Icon(Icons.history,
+                          color: Color(0xFFB79CFF), size: 20),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                            crossAxisAlignment:
+                                CrossAxisAlignment.start,
+                            children: [
+                              Text(h.prompt,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      color: Colors.white)),
+                              Text(
+                                  '${h.style} · ${h.shape} · '
+                                  '${h.count} images',
+                                  style: const TextStyle(
+                                      color: Colors.white54,
+                                      fontSize: 12)),
+                            ]),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close,
+                            color: Colors.white38, size: 18),
+                        onPressed: () {
+                          _history = [
+                            for (final x in _history)
+                              if (!identical(x, h)) x,
+                          ];
+                          _persistHistory();
+                        },
+                      ),
+                    ]),
+                  ),
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _tile(int i) {
+    final t = _tiles[i];
+    if (t.bytes != null) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(16),
+        child: GestureDetector(
+          onTap: () => _openViewer(i),
+          child: Image.memory(t.bytes!, fit: BoxFit.cover),
+        ),
+      );
+    }
+    if (t.failed) {
+      return Material(
+        color: const Color(0xFF171126),
+        borderRadius: BorderRadius.circular(16),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: () {
+            setState(() => t.failed = false);
+            _genOne(_genSeq, i, _lastPrompt, _lastNegative,
+                _lastResolution);
+          },
+          child: const Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.refresh, color: Color(0xFFB79CFF)),
+                SizedBox(height: 4),
+                Text('Retry',
+                    style: TextStyle(color: Colors.white54, fontSize: 12)),
+              ]),
+        ),
+      );
+    }
+    return _DotWaveTile(wave: _wave, index: i);
+  }
+
+  Widget _glass({required Widget child}) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(22),
+          color: const Color(0xFF171126).withValues(alpha: .88),
+          border: Border.all(
+              color: const Color(0xFF9D6BFF).withValues(alpha: .22)),
+        ),
+        child: child,
+      );
+
+  Widget _row(IconData icon, String title, String value, VoidCallback tap) =>
+      _glass(
+        child: InkWell(
+          onTap: tap,
+          child: Row(children: [
+            Icon(icon, color: Colors.white70, size: 24),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600)),
+                    Text(value,
+                        style: const TextStyle(color: Colors.white54)),
+                  ]),
+            ),
+            const Icon(Icons.chevron_right, color: Colors.white54),
+          ]),
+        ),
+      );
+}
+
+/// Full-screen viewer: swipe between ready images, pinch zoom,
+/// save this one, copy prompt / seed. No share plugin in the app,
+/// so no fake Share button (same rule as adult Shorts sheet).
+class _SlopViewer extends StatefulWidget {
+  const _SlopViewer({
+    required this.images,
+    required this.seeds,
+    required this.initial,
+    required this.prompt,
+    required this.onSave,
+  });
+  final List<Uint8List> images;
+  final List<int?> seeds;
+  final int initial;
+  final String prompt;
+  final Future<bool> Function(Uint8List, int) onSave;
+  @override
+  State<_SlopViewer> createState() => _SlopViewerState();
+}
+
+class _SlopViewerState extends State<_SlopViewer> {
+  late final PageController _pages =
+      PageController(initialPage: widget.initial);
+  late int _page = widget.initial;
+  bool _saving = false;
+
+  @override
+  void dispose() {
+    _pages.dispose();
+    super.dispose();
+  }
+
+  void _toast(String msg) => ScaffoldMessenger.of(context)
+      .showSnackBar(SnackBar(content: Text(msg)));
+
+  Future<void> _save() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    final ok = await widget.onSave(widget.images[_page], _page);
+    if (!mounted) return;
+    setState(() => _saving = false);
+    _toast(ok ? 'Saved to Pictures/Onair' : 'Save হলো না');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final seed = widget.seeds[_page];
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: SafeArea(
+        child: Column(children: [
+          Row(children: [
+            IconButton(
+              icon: const Icon(Icons.arrow_back, color: Colors.white),
+              onPressed: () => Navigator.pop(context),
+            ),
+            Text('${_page + 1} / ${widget.images.length}',
+                style: const TextStyle(color: Colors.white70)),
+            const Spacer(),
+            if (seed != null)
+              Text('Seed $seed',
+                  style: const TextStyle(
+                      color: Colors.white38, fontSize: 12)),
+            const SizedBox(width: 14),
+          ]),
+          Expanded(
+            child: PageView.builder(
+              controller: _pages,
+              itemCount: widget.images.length,
+              onPageChanged: (i) => setState(() => _page = i),
+              itemBuilder: (_, i) => InteractiveViewer(
+                minScale: 1,
+                maxScale: 5,
+                child: Center(
+                    child: Image.memory(widget.images[i],
+                        fit: BoxFit.contain)),
+              ),
+            ),
+          ),
+          if (widget.prompt.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 10, 18, 0),
+              child: Text(widget.prompt,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white60)),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
+            child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  _action(Icons.download,
+                      _saving ? 'Saving...' : 'Save',
+                      _saving ? null : _save),
+                  _action(Icons.content_copy, 'Copy prompt', () async {
+                    await Clipboard.setData(
+                        ClipboardData(text: widget.prompt));
+                    if (mounted) _toast('Prompt copied');
+                  }),
+                  if (seed != null)
+                    _action(Icons.tag, 'Copy seed', () async {
+                      await Clipboard.setData(
+                          ClipboardData(text: '$seed'));
+                      if (mounted) _toast('Seed copied');
+                    }),
+                ]),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _action(IconData icon, String label, VoidCallback? tap) =>
+      TextButton.icon(
+        onPressed: tap,
+        icon: Icon(icon, color: const Color(0xFFB79CFF), size: 19),
+        label: Text(label,
+            style: const TextStyle(color: Color(0xFFCDBBFF))),
+      );
+}
+
+/// Generating tile: a field of dots rippling in a wave under a
+/// soft blur, like a video forming out of static.
+class _DotWaveTile extends StatelessWidget {
+  const _DotWaveTile({required this.wave, required this.index});
+  final Animation<double> wave;
+  final int index;
+
+  @override
+  Widget build(BuildContext context) => ClipRRect(
+        borderRadius: BorderRadius.circular(16),
+        child: AnimatedBuilder(
+          animation: wave,
+          builder: (_, __) => CustomPaint(
+            painter: _DotWavePainter(wave.value, index),
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 2.5, sigmaY: 2.5),
+              child: const SizedBox.expand(),
+            ),
+          ),
+        ),
+      );
+}
+
+class _DotWavePainter extends CustomPainter {
+  _DotWavePainter(this.t, this.index);
+  final double t;
+  final int index;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawRect(
+        Offset.zero & size, Paint()..color = const Color(0xFF120B24));
+    const cols = 9, rows = 9;
+    final dx = size.width / cols, dy = size.height / rows;
+    for (var y = 0; y < rows; y++) {
+      for (var x = 0; x < cols; x++) {
+        final phase = (x + y) / (cols + rows) + index * .13;
+        final s = .5 + .5 * math.sin((t - phase) * math.pi * 2);
+        final r = 1.1 + 2.6 * s;
+        canvas.drawCircle(
+          Offset(dx * (x + .5), dy * (y + .5)),
+          r,
+          Paint()
+            ..color = Color.lerp(const Color(0xFF4A2E8F),
+                    const Color(0xFFCDBBFF), s)!
+                .withValues(alpha: .35 + .6 * s),
+        );
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DotWavePainter old) =>
+      old.t != t || old.index != index;
+}

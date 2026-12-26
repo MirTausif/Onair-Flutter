@@ -632,6 +632,34 @@ Path mangaIcon() => Path()
   ..cubicTo(18, 4.5, 14.5, 4.5, 12, 6)
   ..lineTo(12, 19.5);
 
+/// Ai Slop (Ruposh icon zip 2026-12-26): picture frame with the
+/// top-right corner dissolving into pixels, mountains + sun inside.
+/// Traced on the same 24x24 grid; drawn filled. Other icons untouched.
+Path aiSlopIcon() => Path()
+  ..moveTo(3, 6)
+  ..lineTo(14.5, 6)
+  ..lineTo(12.8, 8)
+  ..lineTo(5, 8)
+  ..lineTo(5, 19)
+  ..lineTo(19, 19)
+  ..lineTo(19, 12.8)
+  ..lineTo(21, 11)
+  ..lineTo(21, 21)
+  ..lineTo(3, 21)
+  ..close()
+  ..moveTo(6.5, 18)
+  ..lineTo(10.5, 13)
+  ..lineTo(13, 15.6)
+  ..lineTo(15, 13.8)
+  ..lineTo(17.5, 18)
+  ..close()
+  ..addOval(Rect.fromCircle(center: const Offset(12.4, 11.2), radius: 1.5))
+  ..addRect(const Rect.fromLTWH(15.2, 3.4, 2.2, 2.2))
+  ..addRect(const Rect.fromLTWH(18.2, 2.2, 3, 3))
+  ..addRect(const Rect.fromLTWH(16.7, 5.6, 2.6, 2.6))
+  ..addRect(const Rect.fromLTWH(14.6, 8.4, 1.7, 1.7))
+  ..addRect(const Rect.fromLTWH(18.6, 8.8, 2, 2));
+
 class NavIcon extends StatelessWidget {
   const NavIcon(this.path, {super.key, required this.color, this.filled = false});
   final Path path;

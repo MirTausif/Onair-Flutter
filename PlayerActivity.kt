@@ -256,6 +256,18 @@ class PlayerActivity : Activity() {
         val host = uri.host?.lowercase() ?: return false
         val path = (uri.path ?: "").lowercase()
         if (Regex("""\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts)$""").containsMatchIn(path) ||
+            // JAV GIGA proven stream: HLS playlist named
+            // master.txt on javplayers.com/cdn/hls/…; JavMost
+            // only server: extensionless CDN MP4 on
+            // (cdn.)mostplayer/dooplayer.com/stream?t=…
+            // (ftyp-proven before seating). Same narrow
+            // exemption as bridge.dart/mini_player; embed
+            // pages (/video/<id>, /e/<id>) stay landing.
+            (path.endsWith(".txt") &&
+                Regex("""hls|playlist|index|stream""").containsMatchIn(path)) ||
+            ((host == "mostplayer.com" || host.endsWith(".mostplayer.com") ||
+                host == "dooplayer.com" || host.endsWith(".dooplayer.com")) &&
+                path.contains("/stream")) ||
             path.contains("/videoplayback") ||
             (path.endsWith("/get_video") &&
                 Regex("""(^|\.)streamtape\.[a-z]+$""").containsMatchIn(host))) {

@@ -321,6 +321,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// Decoded height of the CURRENT stream only (0 = unproven).
   int get _effVideoH =>
       _current != null && _videoForUrl == _current!.url ? _videoH : 0;
+  int get _effVideoW =>
+      _current != null && _videoForUrl == _current!.url ? _videoW : 0;
   bool _handedOff = false; // main player owns the shared player
   bool _leaving = false; // route moving: poster, no platform-view ghost
   Animation<double>? _routeAnim;
@@ -441,6 +443,28 @@ class _MiniWatchState extends State<MiniWatchScreen>
     if (uri == null || uri.host.isEmpty) return true;
     final path = uri.path.toLowerCase();
     if (RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts)$').hasMatch(path) ||
+        // JAV GIGA (phone HOMA-147, Where Verified but no
+        // Source row): getVideo's proven stream is an HLS
+        // playlist named master.txt on javplayers.com/cdn/
+        // hls/… — isDirectStreamUrl already accepts .txt
+        // HLS playlists, so the row probed green, but this
+        // gate had no .txt exemption and the javplayers
+        // host below read it as landing HTML, so _dedupe
+        // dropped the only GIGA variant. Same narrow rule
+        // as isDirectStreamUrl; the /video/<id> embed page
+        // itself stays landing.
+        (path.endsWith('.txt') &&
+            RegExp(r'hls|playlist|index|stream').hasMatch(path)) ||
+        // JavMost START-695: extensionless CDN MP4 on
+        // (cdn.)mostplayer/dooplayer.com/stream?t=…,
+        // ftyp-proven before seating; dooplayer is in the
+        // landing host list below, so without this the only
+        // JavMost server dropped from Source/fullscreen.
+        ((uri.host.toLowerCase() == 'mostplayer.com' ||
+                uri.host.toLowerCase().endsWith('.mostplayer.com') ||
+                uri.host.toLowerCase() == 'dooplayer.com' ||
+                uri.host.toLowerCase().endsWith('.dooplayer.com')) &&
+            path.contains('/stream')) ||
         path.contains('/videoplayback') ||
         path.endsWith('/get_video') ||
         (uri.host.toLowerCase() == 'cdn.fnckcdn.com' &&
@@ -1641,6 +1665,34 @@ class _MiniWatchState extends State<MiniWatchScreen>
     return diff <= (best * .18 > 60 ? best * .18 : 60) ? best : h;
   }
 
+  /// Quality class from BOTH decoded dimensions. Height alone
+  /// demoted cropped 1080p films: Evil Hunter's 1920x816 file
+  /// snapped to 720P in the bar and '720P (actual)' ticked in
+  /// the Quality menu while the 1080p source played (phone
+  /// 2026-12-26, fullscreen info proved 1920x816). Width class
+  /// (1920->1080, 1280->720) wins when it is higher; portrait
+  /// video keeps the height class.
+  static int _qSnapWH(int w, int h) {
+    var byW = 0;
+    if (w >= 3000) {
+      byW = 2160;
+    } else if (w >= 2200) {
+      byW = 1440;
+    } else if (w >= 1700) {
+      byW = 1080;
+    } else if (w >= 1100) {
+      byW = 720;
+    } else if (w >= 700) {
+      byW = 480;
+    } else if (w >= 560) {
+      byW = 360;
+    } else if (w >= 400) {
+      byW = 240;
+    }
+    final byH = _qSnap(h);
+    return byW > byH ? byW : byH;
+  }
+
   /// Old ppQLabel: nearest standard height, e.g. 1072 -> 1080P.
   static String _qLabel(int h) => h <= 0 ? '' : '${_qSnap(h)}P';
 
@@ -2236,7 +2288,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // website label claim (1080p button = 720p file): header, bar
     // and tick must all read the same number (problem 44).
     final int claimed = cur?.quality ?? 0;
-    final int effQ = _qSnap(_effVideoH);
+    final int effQ = _qSnapWH(_effVideoW, _effVideoH);
     final quality = effQ > 0
         ? '${effQ}P'
         : claimed > 0 && claimed <= 1080 && qualities.length > 1
@@ -2775,7 +2827,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
         );
     final int claimedQ = cur?.quality ?? 0;
     final q = _effVideoH > 0
-        ? _qLabel(_effVideoH)
+        ? '${_qSnapWH(_effVideoW, _effVideoH)}P'
         : (claimedQ > 0 && claimedQ <= 1080 ? '${claimedQ}P' : '');
     return Positioned.fill(
       child: Column(children: [

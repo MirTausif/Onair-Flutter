@@ -281,6 +281,19 @@ bool isDirectStreamUrl(String url) {
       RegExp(r'hls|playlist|index|stream').hasMatch(path)) {
     return true;
   }
+  // JavMost extensionless CDN MP4: (cdn.)mostplayer/
+  // dooplayer.com/stream?t=… is the ftyp-proven file itself
+  // (adult_fetch seats it only after that proof); both hosts
+  // are in _embedHostRe, so without this the seated row read
+  // as landing and dropped. Embed pages stay landing.
+  final String streamHost = uri.host.toLowerCase();
+  if ((streamHost == 'mostplayer.com' ||
+          streamHost.endsWith('.mostplayer.com') ||
+          streamHost == 'dooplayer.com' ||
+          streamHost.endsWith('.dooplayer.com')) &&
+      path.contains('/stream')) {
+    return true;
+  }
   // Extension-less direct files (old build-91 dlIsDirect + MLBD FSL):
   // MovieLinkBD's playable file lives on cdn.fnckcdn.com/d/<id> or
   // fsl-cdn.movielinkbdcdn*.workers.dev/<id> with no media extension.
@@ -892,7 +905,15 @@ List<List<Object?>> parseMlcat(String js) {
       'movielinkbd',
       title,
       _yearOf(at(1, r)),
-      ty == 'anime' ? 'anime' : (ty == 'movie' && season == 0 ? 'movie' : 'tv'),
+      // MLBD 'drama' with no season is a film filed under Drama
+      // (413 rows: Evil Hunter, The Handmaiden...); drama with a
+      // season is a series. Typing the films 'tv' showed Series
+      // + Ep 1 + a fake episode selector (phone 2026-12-26).
+      ty == 'anime'
+          ? 'anime'
+          : ((ty == 'movie' || ty == 'drama') && season == 0
+              ? 'movie'
+              : 'tv'),
       _i(at(7, r)),
       _pageUrl(showSites['movielinkbd']!.origin, at(6, r)),
       _posterFor('movielinkbd', _s(at(5, r))),
@@ -1801,6 +1822,41 @@ List<ShowSource> dedupeSources(List<ShowSource> list) {
 /// langs codes, meta, title, page slug or the server label itself.
 /// Unknown stays empty — a language is never invented for the menu.
 String showAudioLabel(ShowSource s, StreamOption o) {
+  // Anime: one stream carries ONE audio. Catalogue langs
+  // "ja,en" means sub AND dub servers exist on the site, not
+  // a dual-audio file; joining them showed "Japanese +
+  // English" for a single Anix server (phone 2026-12-26).
+  // The server label itself says which: Sub = Japanese audio
+  // with English subtitles, Dub = English dub. An explicit
+  // language in the label (AnimeLok/Dekho Hindi/Tamil rows)
+  // wins over both.
+  if (animeSites.contains(s.site)) {
+    final lab = '${o.label} ${o.server}'.toLowerCase();
+    for (final n in const [
+      'Hindi', 'Bangla', 'Tamil', 'Telugu', 'Malayalam',
+      'Kannada', 'Korean', 'Chinese', 'Thai', 'Urdu',
+    ]) {
+      if (lab.contains(n.toLowerCase())) return n;
+    }
+    if (RegExp(r'\bdub\b|/dub([/?#]|$)').hasMatch(lab) ||
+        o.url.toLowerCase().contains('/dub')) {
+      return 'English';
+    }
+    if (RegExp(r'\bsub\b|/sub([/?#]|$)').hasMatch(lab) ||
+        o.url.toLowerCase().contains('/sub')) {
+      return 'Japanese';
+    }
+    // No per-server proof: fall through to catalogue langs,
+    // but never join ja+en into a fake dual-audio claim.
+    final codes = s.langs
+        .toLowerCase()
+        .split(RegExp(r'[,+/ ]+'))
+        .where((c) => c.length == 2)
+        .toSet();
+    if (codes.contains('ja') && codes.contains('en')) {
+      return s.dub ? 'English' : 'Japanese';
+    }
+  }
   const names = <String, String>{
     'hi': 'Hindi', 'bn': 'Bangla', 'en': 'English', 'ta': 'Tamil',
     'te': 'Telugu', 'ml': 'Malayalam', 'kn': 'Kannada', 'ko': 'Korean',
@@ -3186,6 +3242,30 @@ int episodeCount(ShowSource s, {int season = 0}) {
   // says 8-26 episodes. Exact-gating of constructed URLs is
   // specOptions' job, not the selector's.
   final exact = specEpisodeSet(s, season: season);
+  // Anime ranged specs are per-season proof (AnimeDekho
+  // "1:1-26;2:1-18;3:1-11;4:1-8", Anix "1-26b") while meta[6]
+  // is the ALL-season total (Demon Slayer 64, Grand Blue 36):
+  // max(declared, exact) showed Episodes (64) under Season 1
+  // and (36) under Grand Blue Season 3 (phone 2026-12-26).
+  // Exact proof wins for these sites; AnimeLok P1 proof (Ep 1
+  // only) and ToonWorld keep the declared total below.
+  if (exact != null &&
+      const {'anix', 'aniwatch', 'animesuge', 'animedekho'}
+          .contains(s.site)) {
+    var top = 0;
+    for (final e in exact) {
+      if (e > top) top = e;
+    }
+    return top;
+  }
+  // AnimeDekho season-ranged spec with no range for the asked
+  // season proves that season is absent there; the all-season
+  // declared total must not invent it.
+  if (s.site == 'animedekho' &&
+      exact == null &&
+      RegExp(r'^\d+:\d+').hasMatch(s.spec)) {
+    return 0;
+  }
   var best = declared;
   if (exact != null) {
     for (final e in exact) {
@@ -4874,7 +4954,8 @@ Future<(String, String, int)?> _resolveEmbedUrl(String url, String referer,
 /// the embed origin as referer (CDN referer checks, old
 /// cgResolveLanding).
 Future<List<StreamOption>> resolveLandingOptions(
-    List<StreamOption> options) async {
+    List<StreamOption> options,
+    {int deadlineSec = 0, bool keepLanding = false}) async {
   if (!options.any((o) => o.isLanding)) return options;
   var landingSeen = 0;
   final jobs = <Future<(String, String, int)?>>[
@@ -4891,7 +4972,30 @@ Future<List<StreamOption>> resolveLandingOptions(
       else
         Future<(String, String, int)?>.value(null)
   ];
-  final resolved = await Future.wait(jobs);
+  // Rtally partial deadline (phone 2026-12-26, Evil Hunter: 5
+  // catalogue servers SR6/SR1/SR7/SR9/SR12 + 1080/720/480 packs,
+  // Source showed ONE 720p row): Future.wait was all-or-nothing,
+  // so the slowest embed (fetch + 12s hidden render, native cap
+  // 3) held every resolved server until the caller's 10s timeout
+  // discarded the whole landing list. With a deadline, servers
+  // resolved so far seat at once; unresolved embeds stay as
+  // honest yellow landing rows (keepLanding) for the mini
+  // player's background resolve instead of vanishing. Default
+  // (deadlineSec 0) is the old behaviour for every other site.
+  final resolved =
+      List<(String, String, int)?>.filled(options.length, null);
+  final tracked = <Future<void>>[
+    for (var i = 0; i < jobs.length; i++)
+      jobs[i].then((v) {
+        resolved[i] = v;
+      }, onError: (_) {}),
+  ];
+  if (deadlineSec > 0) {
+    await Future.wait(tracked).timeout(Duration(seconds: deadlineSec),
+        onTimeout: () => const <void>[]);
+  } else {
+    await Future.wait(tracked);
+  }
   final out = <StreamOption>[];
   final seenUrls = <String>{};
   for (var i = 0; i < options.length; i++) {
@@ -4905,9 +5009,17 @@ Future<List<StreamOption>> resolveLandingOptions(
       continue;
     }
     final hit = resolved[i];
-    if (hit == null || isAdStreamUrl(hit.$1) || !seenUrls.add(hit.$1)) {
+    if (hit == null || isAdStreamUrl(hit.$1)) {
+      // Keep the unresolved embed as a yellow landing row: it is
+      // a real website server, Source must list it, and the mini
+      // player resolves landing rows in the background / on tap
+      // (never handed to ExoPlayer as HTML).
+      if (keepLanding && o.isPlayable && seenUrls.add(o.url)) {
+        out.add(o);
+      }
       continue;
     }
+    if (!seenUrls.add(hit.$1)) continue;
     final direct = hit.$1;
     // Embed origin, not episode origin: MegaPlay's master m3u8
     // answers 403 without Referer https://megaplay.buzz/.
@@ -5241,6 +5353,8 @@ List<StreamOption> extractOptions(String html, ShowSource s,
       'Hindi Dubbed',
       'Bengali Dubbed',
       'Bangla Dubbed',
+      // Selfie card proves plain "Bangla" (no Dubbed suffix).
+      'Bangla',
       'Dual Audio',
       'Multi Audio',
     ];
@@ -5553,7 +5667,23 @@ List<StreamOption> extractOptions(String html, ShowSource s,
 int discoveredEpisodeTotal(String html, ShowSource s, {int season = 0}) {
   final effSeason = season > 0 ? season : s.season;
   if (s.type == 'movie') return 0;
-  final text = html.replaceAll(r'\/', '/').replaceAll(r'\"', '"');
+  // Anime title pages embed the all-season episode total
+  // (64/36) and related arcs; the catalogue per-season spec
+  // is authoritative (episodeCount), a page total only
+  // re-inflated the selector past the season's real count.
+  if (animeSites.contains(s.site)) return 0;
+  var text = html.replaceAll(r'\/', '/').replaceAll(r'\"', '"');
+  // MLBD title pages end with an 'Also Download' related rail:
+  // its cards carry other titles' episode ranges (Naruto
+  // 'Ep 394-404' on the Evil Hunter movie page built an
+  // Episodes (394) selector, phone 2026-12-26). Only the
+  // title's own page above the rail may declare episodes;
+  // own series pages keep their Ep links there (verified on
+  // saved MLBD series/movie pages: rail cut leaves epmax 7/0).
+  if (s.site == 'movielinkbd') {
+    final rail = text.indexOf('Also Download');
+    if (rail > 0) text = text.substring(0, rail);
+  }
   // Deepto: only THIS title's own total. The page embeds related
   // titles and every season: largest-total wins gave Bokulpur
   // Season 3 a 1148-episode selector (series total; season is 82).
@@ -5787,10 +5917,14 @@ Future<_DlHit?> _movibdLinkHit(String url, String referer) async {
     // the Range verify another ~4s; the full chain outran the
     // download leg cap, the 1080p card was discarded, and the
     // low Watch Online file played (phone FAIL). Bound verify
-    // to 2s: proven-dead still drops, slow proof seats yellow
-    // (player probe/auto-next still guards playback).
+    // to 1s: a fast proven-dead still drops, slow proof seats
+    // yellow (player probe/auto-next still guards playback).
+    // Selfie (2026) phone 2026-12-26: only 480+1080 cards, the
+    // single 1080 chain (token+worker ~6.6s + 2s verify) outran
+    // the leg budget after a slow page fetch and MoviBD vanished
+    // from Source entirely.
     final v = await _verifyDirectFile(candidate, ref)
-        .timeout(const Duration(seconds: 2), onTimeout: () => 1);
+        .timeout(const Duration(seconds: 1), onTimeout: () => 1);
     if (v == 0) return null;
     return (
       url: candidate,
@@ -6254,28 +6388,66 @@ Future<List<StreamOption>> resolveDownloadOptions(
       break;
     }
     final batch = packs.skip(i).take(batchSize).toList();
-    resolved.addAll(await Future.wait([
-      for (final o in batch)
-        _resolveDownloadUrl(
-                o.url, o.referer.isNotEmpty ? o.referer : s.pageUrl,
-                episode: o.episode)
+    // Rtally partial batch (Evil Hunter phone: HubCloud/GDFlix
+    // 1080+720 chains, none seated): Future.wait held a proven
+    // file behind the slowest chain until the caller's 11s wait
+    // discarded the whole download leg. Track each chain and, at
+    // the budget edge, return the hits already proven. Other
+    // sites keep the old all-or-nothing wait exactly.
+    final batchHits = List<_DlHit?>.filled(batch.length, null);
+    final tracked = <Future<void>>[
+      for (var j = 0; j < batch.length; j++)
+        _resolveDownloadUrl(batch[j].url,
+                batch[j].referer.isNotEmpty ? batch[j].referer : s.pageUrl,
+                episode: batch[j].episode)
             .timeout(Duration(seconds: chainSec()), onTimeout: () => null)
-            .catchError((Object _) => null),
-    ]));
+            .catchError((Object _) => null)
+            .then((v) {
+          batchHits[j] = v;
+        }),
+    ];
+    if (s.site == 'rtally' && budgetSec > 0) {
+      final leftMs = budgetSec * 1000 - clock.elapsedMilliseconds - 500;
+      await Future.wait(tracked).timeout(
+          Duration(milliseconds: leftMs < 500 ? 500 : leftMs),
+          onTimeout: () => const <void>[]);
+    } else {
+      await Future.wait(tracked);
+    }
+    resolved.addAll(batchHits);
     // Two files (best quality + backup) are enough queue; more
     // batches only burn the resolve budget on demoted hosts.
     if (resolved.whereType<_DlHit>().length >= 2) break;
+    if (s.site == 'rtally' &&
+        budgetSec > 0 &&
+        clock.elapsed.inSeconds >= budgetSec - 1) {
+      break;
+    }
   }
+  // MoviBD low fallback runs even at the budget edge: Selfie
+  // has only 480+1080 cards, so when the single 1080 chain
+  // timed out at the edge the old elapsed<budget-3 gate also
+  // killed the 480 fallback and no MoviBD row seated at all
+  // (phone 2026-12-26). The caller gives MoviBD the extra
+  // bounded seconds; MLBD keeps its old gate exactly.
   if ((s.site == 'movielinkbd' || s.site == 'movibd') &&
       resolved.whereType<_DlHit>().isEmpty &&
       mlbdLow.isNotEmpty &&
-      (budgetSec <= 0 || clock.elapsed.inSeconds < budgetSec - 3)) {
+      (s.site == 'movibd' ||
+          budgetSec <= 0 ||
+          clock.elapsed.inSeconds < budgetSec - 3)) {
     final lowResolved = await Future.wait([
       for (final o in mlbdLow)
         _resolveDownloadUrl(
                 o.url, o.referer.isNotEmpty ? o.referer : s.pageUrl,
                 episode: o.episode)
-            .timeout(Duration(seconds: chainSec() > 8 ? 8 : chainSec()),
+            .timeout(
+                Duration(
+                    seconds: s.site == 'movibd'
+                        ? 9
+                        : chainSec() > 8
+                            ? 8
+                            : chainSec()),
                 onTimeout: () => null)
             .catchError((Object _) => null),
     ]);
@@ -6298,7 +6470,7 @@ Future<List<StreamOption>> resolveDownloadOptions(
     // MoviBD card language (Hindi+English dual / Hindi Dubbed)
     // proven on the download card stays on its stream row.
     final lang = s.site == 'movibd'
-        ? RegExp(r'·\s*(Hindi\+English|Hindi Dubbed|Bengali Dubbed|Bangla Dubbed|Dual Audio|Multi Audio)\s*$')
+        ? RegExp(r'·\s*(Hindi\+English|Hindi Dubbed|Bengali Dubbed|Bangla Dubbed|Bangla|Dual Audio|Multi Audio)\s*$')
                 .firstMatch(packs[i].label)
                 ?.group(1) ??
             ''
@@ -7337,13 +7509,18 @@ Future<ResolveOutcome> _animeGatedResolve(ShowSource s,
     // Queue wait is capped: queue + chain + landing must fit
     // the caller's 55 s backstop, else the seated stream is
     // discarded by the caller timeout (deep recheck bug 5).
+    // 8s queue cap killed the 4th/5th anime site every time:
+    // chains run ~13s, so queued Aniwatch/Dekho/Lok timed out
+    // before starting and never joined Source (phone
+    // 2026-12-26, only Anix+MLBD shown). Wait out one chain;
+    // caller caps (40-48s) still bound the whole resolve.
     transferred = await turn.future
-        .timeout(const Duration(seconds: 8), onTimeout: () {
+        .timeout(const Duration(seconds: 24), onTimeout: () {
       _animeResolveQueue.remove(turn);
       return false;
     });
     if (!transferred &&
-        queued.elapsed > const Duration(seconds: 8)) {
+        queued.elapsed > const Duration(seconds: 24)) {
       return ResolveOutcome(const [],
           note: fetchErrorNote('timeout', s.siteName),
           episodeTotal: episodeCount(s, season: season));
@@ -7528,16 +7705,30 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
         // Catalogue dlq rows still resolve without the page.
       }
       final base = await specDl;
-      if (!extras.any((o) => o.isDownload && !o.isDirect)) return base;
+      // Title-page SR servers not in the catalogue spec (RSC
+      // abyss/filemoon/lulu/vidara/streamorigin ids) join as
+      // yellow landing rows: extras used to feed ONLY the
+      // download resolver, so a spec subset early-returned and
+      // the site's other servers never reached Source.
+      final landingExtras = extras.where((o) => o.isLanding).toList();
+      List<StreamOption> withLanding(List<StreamOption> rows) {
+        final seen = rows.map((o) => o.url).toSet();
+        return [...rows, for (final o in landingExtras) if (seen.add(o.url)) o];
+      }
+
+      if (!extras.any((o) => o.isDownload && !o.isDirect)) {
+        return withLanding(base);
+      }
       final leftX = 10 - sw.elapsed.inSeconds;
-      if (leftX < 3) return base;
+      if (leftX < 3) return withLanding(base);
       final extra = await resolveDownloadOptions(extras, s,
               budgetSec: leftX)
           .timeout(Duration(seconds: leftX),
               onTimeout: () => const <StreamOption>[])
           .catchError((Object _) => const <StreamOption>[]);
       final seen = base.map((o) => o.url).toSet();
-      return [...base, for (final o in extra) if (seen.add(o.url)) o];
+      return withLanding(
+          [...base, for (final o in extra) if (seen.add(o.url)) o]);
     }()
         .timeout(const Duration(seconds: 30),
             onTimeout: () => const <StreamOption>[])
@@ -7556,16 +7747,17 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
       // (14s) outran the UI's 16s source cap, the whole outcome
       // was discarded, and only a low embed ever played.
       final both = await Future.wait([
-        resolveLandingOptions(spec).timeout(
-            const Duration(seconds: 10),
-            onTimeout: () => spec
-                .where((o) => o.isDownload || o.isDirect)
-                .toList()),
+        // Partial deadline + keepLanding: resolved servers seat,
+        // unresolved SR rows stay yellow for background resolve,
+        // instead of the old 10s timeout discarding every embed.
+        resolveLandingOptions(spec, deadlineSec: 9, keepLanding: true),
         rtallyDlFuture.timeout(const Duration(seconds: 11),
             onTimeout: () => const <StreamOption>[]),
       ]);
       spec = both[0];
-      droppedLanding = spec.length < before;
+      droppedLanding = spec.length < before ||
+          (!spec.any((o) => o.isReadyStream) &&
+              spec.any((o) => o.isLanding));
       final byUrl = <String, StreamOption>{
         for (final o in spec) o.url: o,
       };
@@ -7579,13 +7771,19 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
             episodeTotal: episodeCount(s, season: effSeason));
       }
     } else {
-      spec = await resolveLandingOptions(spec);
-      droppedLanding = spec.length < before;
+      spec = s.site == 'rtally'
+          ? await resolveLandingOptions(spec,
+              deadlineSec: 10, keepLanding: true)
+          : await resolveLandingOptions(spec);
+      droppedLanding = spec.length < before ||
+          (s.site == 'rtally' &&
+              !spec.any((o) => o.isReadyStream) &&
+              spec.any((o) => o.isLanding));
       if (spec.any((o) => o.isReadyStream)) {
         return ResolveOutcome(
             s.site == 'rtally'
                 ? await _rtallySeatHighest(spec,
-                    probeSec: 3, variantSec: 2, maxProbe: 6)
+                    probeSec: 2, variantSec: 2, maxProbe: 6)
                 : spec,
             episodeTotal: episodeCount(s, season: effSeason));
       }
@@ -7793,23 +7991,64 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
     // slow title page push the leg past the cap, the whole
     // outcome was discarded and only the low Watch file (or a
     // spec row) played. Partial rows return, never discarded.
-    final dlBudget = 13 - watch.elapsed.inSeconds;
-    final dlSec = dlBudget < 2 ? 2 : dlBudget;
+    // MoviBD (Selfie phone 2026-12-26, only 480+1080 cards):
+    // a slow title page shrank dlSec below the single 1080
+    // chain's token+worker floor (~6.6s), the chain timed out,
+    // the 480 fallback was budget-gated off, the Watch row
+    // dropped on its 8s cap — MoviBD was in Where but never
+    // in Source. MoviBD gets a 9s floor and budget to 15s
+    // elapsed (pre-resolve cap is 26s; a primary 16s timeout
+    // still leaves the shared resolve to seat via pre-resolve),
+    // plus 9s caller slack for the low fallback leg. The
+    // unresolved Watch embed stays a yellow landing row
+    // (keepLanding, like Rtally) for background/on-tap resolve
+    // instead of vanishing. MLBD keeps the old numbers exactly.
+    final isMovibd = s.site == 'movibd';
+    final dlBudget = (isMovibd ? 15 : 13) - watch.elapsed.inSeconds;
+    final dlFloor = isMovibd ? 9 : 2;
+    var dlSec = dlBudget < dlFloor ? dlFloor : dlBudget;
+    // MoviBD total bound (Part 2 recheck 2026-12-26): the 9s
+    // floor + 9s fallback slack let a slow title page push
+    // the legs past the 26s pre-resolve cap, and Future.wait
+    // discarded the whole outcome — Watch row included.
+    // Both legs now end by 22s elapsed (tail reserve for
+    // spec/seatHighest), whichever leg proved a file seats,
+    // and dlSec shrinks so batch+fallback fits the bound
+    // instead of being cut mid-fallback. MLBD unchanged.
+    final legLeft = 22 - watch.elapsed.inSeconds;
+    if (isMovibd && dlSec > legLeft - 9) {
+      dlSec = legLeft - 9 < 2 ? 2 : legLeft - 9;
+    }
+    final watchSec = legLeft < 1 ? 1 : (legLeft > 8 ? 8 : legLeft);
+    final dlWait = isMovibd
+        ? (legLeft < 1 ? 1 : (legLeft < dlSec + 9 ? legLeft : dlSec + 9))
+        : dlSec;
     final both = await Future.wait([
-      resolveLandingOptions(found).timeout(const Duration(seconds: 8),
-          onTimeout: () =>
-              found.where((o) => o.isDownload || o.isDirect).toList()),
+      isMovibd
+          ? resolveLandingOptions(found,
+              deadlineSec: watchSec, keepLanding: true)
+          : resolveLandingOptions(found).timeout(const Duration(seconds: 8),
+              onTimeout: () =>
+                  found.where((o) => o.isDownload || o.isDirect).toList()),
       resolveDownloadOptions(found, s, budgetSec: dlSec)
-          .timeout(Duration(seconds: dlSec),
+          .timeout(Duration(seconds: dlWait),
               onTimeout: () => const <StreamOption>[])
           .catchError((Object _) => const <StreamOption>[]),
     ]);
     foundResolved = both[0];
     movibdDlStreams = both[1];
   } else {
-    foundResolved = within(animeSites.contains(s.site) ? 40 : 20)
-        ? await resolveLandingOptions(found)
-        : found.where((o) => o.isDownload || o.isDirect).toList();
+    // Rtally title-page servers: partial deadline inside the
+    // UI 16s cap (seatHighest still needs its probe slice) and
+    // unresolved SR rows kept yellow, same as the spec path.
+    final rtallyLeft = 13 - watch.elapsed.inSeconds;
+    foundResolved = s.site == 'rtally'
+        ? await resolveLandingOptions(found,
+            deadlineSec: rtallyLeft < 2 ? 2 : rtallyLeft,
+            keepLanding: true)
+        : within(animeSites.contains(s.site) ? 40 : 20)
+            ? await resolveLandingOptions(found)
+            : found.where((o) => o.isDownload || o.isDirect).toList();
   }
   if (foundResolved.length < found.length) droppedLanding = true;
   final seenUrls = <String>{};
@@ -7840,18 +8079,23 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
           s.site == 'movibd')) {
     // MLBD: finish inside the UI's 16s primary cap; a 22s
     // budget let the UI discard the outcome and play low.
+    // MoviBD bound 22s elapsed like the parallel legs above:
+    // 30s outran the 26s pre-resolve cap and discarded the
+    // outcome whole. Other sites keep their numbers exactly.
     final remaining = (s.site == 'movibd'
-            ? 30
+            ? 22
             : s.site == 'movielinkbd'
                 ? 15
                 : 22) -
         watch.elapsed.inSeconds;
+    final hostSec = s.site == 'movibd'
+        ? (remaining < 1 ? 1 : remaining)
+        : (remaining < 4 ? 4 : remaining);
     // MoviBD download cards already resolved in parallel above;
     // re-resolving merged would repeat the signed-URL chains.
     final dlStreams = movibdDlStreams ??
-        await resolveDownloadOptions(merged, s,
-                budgetSec: remaining < 4 ? 4 : remaining)
-            .timeout(Duration(seconds: remaining < 4 ? 4 : remaining),
+        await resolveDownloadOptions(merged, s, budgetSec: hostSec)
+            .timeout(Duration(seconds: hostSec),
                 onTimeout: () => const <StreamOption>[])
             .catchError((Object _) => const <StreamOption>[]);
     if (dlStreams.isNotEmpty) {
@@ -7873,8 +8117,15 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   }
   if (specDlFuture != null &&
       (!merged.any((o) => o.isReadyStream) || s.site == 'rtally')) {
+    // MoviBD tail inside the 26s pre-resolve cap too.
+    final specLeft = 25 - watch.elapsed.inSeconds;
     final specStreams = await specDlFuture.timeout(
-        Duration(seconds: s.site == 'rtally' ? 16 : 6),
+        Duration(
+            seconds: s.site == 'rtally'
+                ? 16
+                : s.site == 'movibd'
+                    ? (specLeft < 0 ? 0 : (specLeft > 6 ? 6 : specLeft))
+                    : 6),
         onTimeout: () => const <StreamOption>[]);
     if (specStreams.isNotEmpty) {
       usedDownloadHost = true;

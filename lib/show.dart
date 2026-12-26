@@ -4551,7 +4551,13 @@ class _ShowDetailState extends State<ShowDetail> {
       // here too doubled the same website fetches and raced itself.
       if (identical(src, selected)) continue;
       if ((perSite[src.site] ?? 0) >= 2) continue;
-      if (perSite.length >= 6 && !perSite.containsKey(src.site)) continue;
+      // Anime titles span 7 websites (5 anime + ToonWorld +
+      // MLBD); the 6-site cap silently dropped the last one
+      // from Source (phone 2026-12-26).
+      final siteCap = _isAnimeTitle ? 8 : 6;
+      if (perSite.length >= siteCap && !perSite.containsKey(src.site)) {
+        continue;
+      }
       perSite[src.site] = (perSite[src.site] ?? 0) + 1;
       if (_optsCache.containsKey(_optKey(src))) {
         if ((_optsCache[_optKey(src)] ?? const <StreamOption>[])
@@ -5674,8 +5680,22 @@ class _ShowDetailState extends State<ShowDetail> {
           emit(await complete(buildVariants()));
           final pre = _preResolve;
           if (pre != null) {
-            await pre.timeout(const Duration(seconds: 20),
-                onTimeout: () {});
+            // Anime pre-resolve runs to 48s (gate queue + chain);
+            // one 20s wait + final emit lost every site seating
+            // after ~22s, so Source showed only Anix+MLBD while
+            // Where listed 6 websites (phone 2026-12-26). Emit
+            // as the tail lands, bounded, playing stream pinned.
+            final tailSec = _isAnimeTitle ? 52 : 20;
+            var waited = 0;
+            var preDone = false;
+            pre.then((_) => preDone = true);
+            while (!preDone && waited < tailSec) {
+              await pre.timeout(const Duration(seconds: 8),
+                  onTimeout: () {});
+              waited += 8;
+              if (gen != _queueGen) return;
+              emit(await complete(buildVariants()));
+            }
           }
           if (!mounted || gen != _queueGen) return;
           emit(await complete(buildVariants()));

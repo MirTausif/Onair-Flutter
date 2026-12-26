@@ -5315,7 +5315,7 @@ class _VerifyState {
     // exact result, no proven genuine-empty) supersedes the
     // persisted ok, or the chip vanishes again (2026-12-26).
     bool clearedStale = false;
-    for (final String id in const <String>['supjav', 'missav']) {
+    for (final String id in const <String>['supjav', 'missav', 'javgg']) {
       if (blocked.containsKey(id) && _okUntil.remove(id) != null) {
         clearedStale = true;
       }
@@ -5350,7 +5350,7 @@ class _VerifyState {
   /// its isOk guard, so a genuine-empty/seated clear is never
   /// resurrected by a rebuild. Other sites: no-op.
   static void noteVerify(AdultSite s, String query) {
-    if (s.id != 'supjav' && s.id != 'missav') return;
+    if (s.id != 'supjav' && s.id != 'missav' && s.id != 'javgg') return;
     final bool staleOk = _okUntil.remove(s.id) != null;
     if (staleOk) {
       setPref('onair_verify_ok_v1', jsonEncode(_okUntil));
@@ -5444,7 +5444,7 @@ class _VerifyState {
       // own proven genuine-empty; otherwise the chip stays
       // Recheck and the next tap re-runs the strong lane
       // (phone 2026-12-26: button vanished, no source).
-      if ((s.id == 'supjav' || s.id == 'missav') &&
+      if ((s.id == 'supjav' || s.id == 'missav' || s.id == 'javgg') &&
           r.items.isEmpty &&
           !r.genuineEmpty) {
         opened.add(s.id);
@@ -5469,7 +5469,8 @@ class _VerifyState {
         if (home.ok &&
             !home.blocked &&
             s.id != 'supjav' &&
-            s.id != 'missav') {
+            s.id != 'missav' &&
+            s.id != 'javgg') {
           markOk(s.id);
           return true;
         }

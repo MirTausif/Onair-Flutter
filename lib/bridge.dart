@@ -1191,7 +1191,24 @@ bool _isLandingEmbedUrl(String url) {
   final Uri? uri = Uri.tryParse(url.trim());
   if (uri == null || !_isWebUrl(url)) return false;
   final String path = uri.path.toLowerCase();
+  final String host = uri.host.toLowerCase();
   if (_landingMediaRe.hasMatch(path) ||
+      // JAV GIGA proven stream is an HLS playlist named
+      // master.txt on javplayers.com/cdn/hls/… and JavMost's
+      // only server answers an extensionless CDN MP4 on
+      // (cdn.)mostplayer/dooplayer.com/stream?t=… (ftyp-proven
+      // before seating, adult_fetch). Mini/show_fetch already
+      // exempt both shapes; without the same narrow rule here
+      // fullscreen dropped the seated GIGA/JavMost row from
+      // the queue (Claude recheck 2026-12-26). Embed pages
+      // (/video/<id>, /e/<id>) stay landing.
+      (path.endsWith('.txt') &&
+          RegExp(r'hls|playlist|index|stream').hasMatch(path)) ||
+      ((host == 'mostplayer.com' ||
+              host.endsWith('.mostplayer.com') ||
+              host == 'dooplayer.com' ||
+              host.endsWith('.dooplayer.com')) &&
+          path.contains('/stream')) ||
       path.contains('/videoplayback') ||
       (path.endsWith('/get_video') &&
 _streamtapeRe.hasMatch(uri.host.toLowerCase()))) {
