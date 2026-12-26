@@ -34,6 +34,7 @@ class MiniVariant {
     this.referer = '',
     this.status,
     this.uncensored = false,
+    this.loading = false,
     this.headers = const <String, String>{},
     this.subs = const <MiniSub>[],
   });
@@ -47,6 +48,11 @@ class MiniVariant {
   // Null (Show) = no dot claimed.
   final int? status;
   final bool uncensored;
+  // Source loading row (anime, phone 2026-12-26): a Where
+  // website / proven Sub-or-Dub audio still resolving. Shown
+  // in Source with a spinner, auto-replaced by the real row
+  // when it seats; never playable, never auto-next/head.
+  final bool loading;
   // Per-stream headers (UA/Cookie the resolver proved with);
   // native scopes credentials to the stream/referer hosts.
   final Map<String, String> headers;
@@ -242,6 +248,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
     with WidgetsBindingObserver {
   List<MiniVariant> _variants = const <MiniVariant>[];
   int _index = -1;
+  // Anime Source spinners for this load are done (a merge
+  // arrived with no loading rows, or the empty finalClear):
+  // a late initial/episode return or completion emit must
+  // not resurrect them (must-fix 16). Reset on Refresh and
+  // on every episode pick, which start a fresh load.
+  bool _loadingCleared = false;
   bool _loading = false;
   bool _empty = false;
   String _error = '';
@@ -337,8 +349,89 @@ class _MiniWatchState extends State<MiniWatchScreen>
   String _cueUrl = '';
   Map<dynamic, dynamic> _tracks = const {};
 
+  // A loading row is a Source spinner, never the current
+  // stream: even if a stale _index lands on one, play /
+  // download / fullscreen / report see no current variant
+  // instead of a loading:// URL (must-fix 15).
   MiniVariant? get _current =>
-      _index >= 0 && _index < _variants.length ? _variants[_index] : null;
+      _index >= 0 &&
+              _index < _variants.length &&
+              !_variants[_index].loading
+          ? _variants[_index]
+          : null;
+
+  /// First playable (non-spinner) row, -1 when none: the
+  /// only index a queue replacement may fall back to.
+  static int _playableIndex(List<MiniVariant> list) =>
+      list.indexWhere((MiniVariant v) => !v.loading);
+
+  List<MiniVariant> _stripLoading(List<MiniVariant> list) =>
+      <MiniVariant>[
+        for (final MiniVariant v in list)
+          if (!v.loading) v,
+      ];
+
+  /// Must-fix 8/9 settle for a loader that ended with no new
+  /// playable row (empty / thrown / timed out / spinner- or
+  /// dead-only return): strip every loading row so no Source
+  /// spinner spins forever, and never unmount a real row
+  /// that is still playing — a transient Refresh re-resolve
+  /// failure keeps it playing with no error, only a return
+  /// carrying new playable rows may replace it. With no
+  /// playing row, an unfailed playable row already here
+  /// takes over at the same position; otherwise the honest
+  /// error + Retry shows instead of a dead row buffering
+  /// forever. Call inside setState; returns true when the
+  /// error is showing. [deadQueue] = the caller just seated
+  /// a proven-dead queue, which keeps the old could-not-play
+  /// text even when an emptyNote exists.
+  bool _settleNoNewPlayable({bool deadQueue = false}) {
+    final String? curUrl = _current?.url;
+    final bool keepPlaying =
+        curUrl != null && !_failed.contains(curUrl);
+    _variants = _stripLoading(_variants);
+    _loadingCleared = true;
+    if (keepPlaying) {
+      // Same stream, same nonce: the platform view is not
+      // remounted and no error unmounts it (9).
+      _index =
+          _variants.indexWhere((MiniVariant v) => v.url == curUrl);
+      _empty = false;
+      _error = '';
+      return false;
+    }
+    final int alive =
+        _variants.indexWhere((MiniVariant v) => !_failed.contains(v.url));
+    if (alive >= 0) {
+      _index = alive;
+      _resumeMs = _posMs;
+      _nonce++;
+      _buffering = true;
+      _wantPlay = true;
+      _empty = false;
+      _error = '';
+      _everPlayed = false;
+      _errTicks = 0;
+      _stallTicks = 0;
+      _noFrameTicks = 0;
+      _blackTicks = 0;
+      _lastPosMs = -1;
+      return false;
+    }
+    _index = _playableIndex(_variants);
+    _empty = _variants.isEmpty;
+    _buffering = false;
+    _error = deadQueue
+        ? tr('This video could not be played. Try another source.')
+        : widget.emptyNote.isNotEmpty
+            ? widget.emptyNote
+            : _variants.isNotEmpty
+                ? tr('This video could not be played. '
+                    'Try another source.')
+                : tr('No direct stream found. '
+                    'Tap Refresh to try again.');
+    return true;
+  }
 
   // Automatic screen-on while this page is the visible route
   // (Ruposh 2026-12-25): held on entry, released when another
@@ -356,7 +449,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
     _setScreenOn(true);
     WidgetsBinding.instance.addObserver(this);
     _variants = _dedupe(widget.initialVariants);
-    if (_variants.isNotEmpty) _index = 0;
+    _index = _playableIndex(_variants);
     _season = widget.season;
     _episode = widget.episode < 1 ? 1 : widget.episode;
     // Crash guard: a junk catalogue/website episode total must
@@ -525,7 +618,37 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // still survives. URL-shaped labels are junk, never shown.
     final seen = <String, int>{};
     final out = <MiniVariant>[];
+    // Real rows seated in this list retire their loading row:
+    // same website, and same audio when the loading row named
+    // one (a seated Sub must not retire a still-loading Dub).
+    // Tokenise dual labels too: a seated 'Japanese + Hindi'
+    // row retires the Japanese Sub spinner (must-fix 17);
+    // exact-label matching left it spinning beside the row.
+    final realKeys = <String>{
+      for (final v in list)
+        if (!v.loading && v.url.startsWith('http') && !_isLanding(v.url))
+          for (final part in v.audio.split('+'))
+            '${v.siteName.toLowerCase()}|'
+                '${part.replaceAll('(Dual Audio)', '').trim().toLowerCase()}',
+    };
+    final realSites = <String>{
+      for (final v in list)
+        if (!v.loading && v.url.startsWith('http') && !_isLanding(v.url))
+          v.siteName.toLowerCase(),
+    };
     for (final v in list) {
+      if (v.loading) {
+        final site = v.siteName.toLowerCase();
+        final retired = v.audio.isEmpty
+            ? realSites.contains(site)
+            : realKeys.contains('$site|${v.audio.toLowerCase()}');
+        if (retired) continue;
+        final key = 'loading|$site|${v.audio.toLowerCase()}';
+        if (seen.containsKey(key)) continue;
+        seen[key] = out.length;
+        out.add(v);
+        continue;
+      }
       if (!v.url.startsWith('http') || _isLanding(v.url)) continue;
       // MovieLinkBD's 1DM download-guide ad mp4 sits on the title
       // page and page scans handed it over as the movie stream
@@ -557,6 +680,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
               referer: v.referer,
               status: v.status,
               uncensored: v.uncensored,
+              loading: v.loading,
               headers: v.headers,
               subs: v.subs,
             )
@@ -591,11 +715,65 @@ class _MiniWatchState extends State<MiniWatchScreen>
 
   /// Live-append merge (see [MiniWatchScreen.variantUpdates]).
   void _mergeVariants(List<MiniVariant> incoming) {
-    if (!mounted || incoming.isEmpty) return;
+    if (!mounted) return;
+    if (incoming.isEmpty) {
+      // Empty emit = anime finalClear with no seated pairs
+      // (must-fix 14): clear every spinner, keep any real
+      // row already here, never leave _index on a spinner.
+      // No other feed emits empty (adult/show non-anime
+      // guard theirs), so neighbours are unchanged.
+      _loadingCleared = true;
+      final String? curUrl = _current?.url;
+      setState(() {
+        _variants = _stripLoading(_variants);
+        final int keep = curUrl == null
+            ? -1
+            : _variants.indexWhere((MiniVariant v) => v.url == curUrl);
+        _index = keep >= 0 ? keep : _playableIndex(_variants);
+        _empty = _variants.isEmpty;
+        if (_empty && !_loading && _error.isEmpty) {
+          _buffering = false;
+          _error = widget.emptyNote.isNotEmpty
+              ? widget.emptyNote
+              : tr('No direct stream found. Tap Refresh to try again.');
+        }
+      });
+      return;
+    }
+    // Resurrection guard (16): after the clear, a late emit
+    // may still merge real rows, never its spinners again.
+    final List<MiniVariant> offered =
+        _loadingCleared ? _stripLoading(incoming) : incoming;
+    if (!offered.any((MiniVariant v) => v.loading)) {
+      // A merge owing no spinner ends the loading phase.
+      _loadingCleared = true;
+    }
     // Fresh rows first so a re-signed twin wins its dedupe key.
-    final List<MiniVariant> merged =
-        _dedupe(<MiniVariant>[...incoming, ..._variants]);
-    if (merged.isEmpty) return;
+    // Incoming carries the current loading set; old loading
+    // rows not re-offered are done (seated or failed) and must
+    // not spin forever beside the real queue.
+    final List<MiniVariant> merged = _dedupe(<MiniVariant>[
+      ...offered,
+      for (final v in _variants)
+        if (!v.loading) v,
+    ]);
+    if (merged.isEmpty) {
+      // Only spinner/junk rows existed and none survived:
+      // honest empty, no stale _index (15). A real old row
+      // would have merged above, so this cannot wipe one.
+      setState(() {
+        _variants = const <MiniVariant>[];
+        _index = -1;
+        _empty = true;
+        if (!_loading && _error.isEmpty) {
+          _buffering = false;
+          _error = widget.emptyNote.isNotEmpty
+              ? widget.emptyNote
+              : tr('No direct stream found. Tap Refresh to try again.');
+        }
+      });
+      return;
+    }
     final MiniVariant? cur = _current;
     // Green-first: a yellow server that has not produced a
     // frame yet yields to a newly proven green server instead
@@ -605,7 +783,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // a green lower rung in the tail kept remounting ITSELF
     // on every variant emit, restarting buffering forever.
     final MiniVariant? head = merged
-        .where((MiniVariant v) => !_failed.contains(v.url))
+        .where((MiniVariant v) => !v.loading && !_failed.contains(v.url))
         .firstOrNull;
     // Rtally/MoviBD/MovieLinkBD quality rule (d54ba31): a
     // yellow seated 1080P row is tried before a green 720P
@@ -659,8 +837,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
         _index = 0;
       } else {
         _variants = merged;
-        final int next =
-            merged.indexWhere((MiniVariant v) => !_failed.contains(v.url));
+        final int next = merged.indexWhere(
+              (MiniVariant v) => !v.loading && !_failed.contains(v.url));
         if (next >= 0) {
           _index = next;
           _reportShown = false;
@@ -689,6 +867,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
           _errTicks = 0;
           _stallTicks = 0;
           _lastPosMs = -1;
+        } else {
+          // No unfailed playable row (only spinners, or every
+          // real row failed): _index falls to the first
+          // playable row or -1, never a stale spinner (15).
+          _index = _playableIndex(merged);
+          _empty = false;
         }
       }
     });
@@ -701,6 +885,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
     if (loader == null || _loading) return;
     final gen = ++_loadGen;
     _loadStarted = DateTime.now();
+    // Refresh is a fresh load: its spinners are allowed
+    // again even if the previous load already cleared (16).
+    if (refresh) _loadingCleared = false;
     setState(() {
       _loading = true;
       _empty = false;
@@ -710,70 +897,113 @@ class _MiniWatchState extends State<MiniWatchScreen>
       // Bounded: a hung website resolve must end in the honest
       // empty state with Retry, not Finding/Checking forever
       // (Bungaku Shoujo screenshot: 90s cap read as stuck).
-      final List<MiniVariant> loaded =
+      List<MiniVariant> loaded =
           _dedupe(await loader().timeout(const Duration(seconds: 50)));
       if (!mounted || gen != _loadGen) return;
+      // Spinner resurrection guard (16): the feed may have
+      // final-cleared while this loader waited, or this very
+      // return may owe no spinner any more; either way old
+      // spinner rows must not ride back in with the merge.
+      if (loaded.isNotEmpty &&
+          !loaded.any((MiniVariant v) => v.loading)) {
+        _loadingCleared = true;
+      }
+      if (_loadingCleared) loaded = _stripLoading(loaded);
       // Initial load merges (never wipes) servers the live feed
       // already seated while this loader was waiting; a refresh
       // replaces with fresh-signed rows.
       final List<MiniVariant> list = refresh
           ? loaded
-          : _dedupe(<MiniVariant>[...loaded, ..._variants]);
-      bool onlyDead = false;
+          : _dedupe(<MiniVariant>[
+              ...loaded,
+              if (_loadingCleared)
+                ..._stripLoading(_variants)
+              else
+                ..._variants,
+            ]);
+      // Must-fix 8: a return with no unfailed playable row
+      // (anime-movie Refresh empty, spinner-only, or only
+      // URLs already proven dead here) must not leave the
+      // old spinners spinning or a dead row buffering with
+      // no error/Retry; must-fix 9: it must not unmount a
+      // real row still playing either. Only a return with
+      // new playable rows replaces the queue below.
+      final bool listAlive = list.any(
+          (MiniVariant v) => !v.loading && !_failed.contains(v.url));
+      final bool listPlayable =
+          list.any((MiniVariant v) => !v.loading);
+      bool reportWanted = false;
       setState(() {
         _loading = false;
-        if (list.isNotEmpty) {
-          final playingUrl = _current?.url;
-          final bool wasFailed = playingUrl != null &&
-              (_failed.contains(playingUrl) || _error.isNotEmpty);
-          // A refresh queue is fresh-signed: failed marks on the
-          // old URLs must not block their fresh twins.
-          // Refresh that only re-offers URLs already proven dead
-          // here must end in the all-sources report, not remount
-          // the same dead stream for another black stall cycle
-          // (Lady Conductor: could-not-play, no auto-next/report).
-          onlyDead = refresh &&
-              list.isNotEmpty &&
-              list.every((v) => _failed.contains(v.url));
-          if (refresh && !onlyDead) _failed.clear();
-          _variants = list;
-          final keep = list.indexWhere((v) => v.url == playingUrl);
-          if (keep >= 0 && !(refresh && wasFailed)) {
-            _index = keep; // same stream keeps playing, no remount
-          } else if (refresh && wasFailed) {
-            // Refresh after failure: best fresh server first,
-            // never remount the just-failed URL at the head
-            // while another server sits ready. Only when it is
-            // the sole row does it remount at the saved spot.
-            final int alt =
-                list.indexWhere((v) => v.url != playingUrl);
-            _index = alt >= 0 ? alt : keep;
+        if (!listAlive) {
+          final MiniVariant? cur = _current;
+          if (cur != null && !_failed.contains(cur.url)) {
+            // Playing row survives the transient empty/dead
+            // re-resolve; its spinners strip (8/9).
+            _settleNoNewPlayable();
+          } else if (listPlayable) {
+            // Refresh only re-offered proven-dead URLs: seat
+            // them stripped for Source/report and end in the
+            // all-sources report, not another black stall
+            // cycle remounting the same dead stream (Lady
+            // Conductor: could-not-play, no auto-next/report).
+            _variants = _stripLoading(list);
+            _index = _playableIndex(_variants);
+            reportWanted = _settleNoNewPlayable(deadQueue: true);
+          } else {
+            // Empty / spinner-only: settle the queue already
+            // here (dead rows stay for the report, an
+            // unfailed row takes over, else error + Retry).
+            reportWanted = _settleNoNewPlayable() &&
+                _siteReports.isNotEmpty;
+          }
+          return;
+        }
+        final playingUrl = _current?.url;
+        final bool wasFailed = playingUrl != null &&
+            (_failed.contains(playingUrl) || _error.isNotEmpty);
+        // A refresh queue is fresh-signed: failed marks on the
+        // old URLs must not block their fresh twins.
+        if (refresh) _failed.clear();
+        _variants = list;
+        final int keepRaw =
+            list.indexWhere((v) => v.url == playingUrl);
+        // keep must be a playable row, never a spinner (15).
+        final int keep =
+            keepRaw >= 0 && !list[keepRaw].loading ? keepRaw : -1;
+        if (keep >= 0 && !(refresh && wasFailed)) {
+          _index = keep; // same stream keeps playing, no remount
+        } else if (refresh && wasFailed) {
+          // Refresh after failure: best fresh server first,
+          // never remount the just-failed URL at the head
+          // while another server sits ready. Only when it is
+          // the sole row does it remount at the saved spot.
+          final int alt =
+              list.indexWhere((v) => !v.loading && v.url != playingUrl);
+          _index = alt >= 0 ? alt : keep;
+          if (_index >= 0) {
             _resumeMs = _posMs;
             _nonce++;
             _buffering = true;
             _wantPlay = true;
             _error = '';
-          } else if (_index < 0 || playingUrl == null) {
-            _index = 0;
-            _nonce++;
-            _buffering = true;
-          } else {
-            // Loader replaced the queue under a playing stream:
-            // keep the position on the new best server.
-            _index = 0;
-            _resumeMs = _posMs;
+          }
+        } else if (_index < 0 || playingUrl == null) {
+          // First playable row, not row 0: row 0 can be a
+          // spinner when only loading rows have seated (15).
+          _index = _playableIndex(list);
+          if (_index >= 0) {
             _nonce++;
             _buffering = true;
           }
-        }
-        if (onlyDead) {
-          _error = tr(
-              'This video could not be played. Try another source.');
-          if (!_reportShown) {
-            _reportShown = true;
-            Future<void>.delayed(const Duration(milliseconds: 500), () {
-              if (mounted && _error.isNotEmpty) _showReport();
-            });
+        } else {
+          // Loader replaced the queue under a playing stream:
+          // keep the position on the new best server.
+          _index = _playableIndex(list);
+          if (_index >= 0) {
+            _resumeMs = _posMs;
+            _nonce++;
+            _buffering = true;
           }
         }
         _empty = _variants.isEmpty;
@@ -791,10 +1021,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
       });
       _beginTrace(_current);
       // All sources failed and the fresh re-resolve found
-      // nothing: still the old all-sources-failed report,
-      // not a bare empty note. A first load that never tried
-      // a source keeps the empty note only (old not-found).
-      if (_empty && _siteReports.isNotEmpty && !_reportShown) {
+      // nothing playable: still the old all-sources-failed
+      // report, not a bare empty note. A first load that
+      // never tried a source keeps the empty note only
+      // (old not-found).
+      if (reportWanted && !_reportShown) {
         _reportShown = true;
         Future<void>.delayed(const Duration(milliseconds: 500),
             () {
@@ -802,24 +1033,33 @@ class _MiniWatchState extends State<MiniWatchScreen>
         });
       }
     } catch (e) {
+      // Timeout / throw (8): strip spinners; a playing real
+      // row keeps playing (9), an unfailed row takes over,
+      // else honest error + Retry — never a dead row left
+      // buffering forever with no way out.
       if (kDebugMode) debugPrint('Mini watch load failed: $e');
       if (!mounted || gen != _loadGen) return;
+      bool reportWanted = false;
       setState(() {
         _loading = false;
-        _empty = _variants.isEmpty;
-        if (_empty) {
-          _error = widget.emptyNote.isNotEmpty
-              ? widget.emptyNote
-              : tr(
-                  'No direct stream found. Tap Refresh to try again.');
-        }
+        reportWanted =
+            _settleNoNewPlayable() && _siteReports.isNotEmpty;
       });
+      _beginTrace(_current);
+      if (reportWanted && !_reportShown) {
+        _reportShown = true;
+        Future<void>.delayed(const Duration(milliseconds: 500),
+            () {
+          if (mounted && _error.isNotEmpty) _showReport();
+        });
+      }
     }
   }
 
   void _switchTo(int i, {bool manual = false}) {
-    if (manual) _manualPick = true;
     if (i < 0 || i >= _variants.length || i == _index) return;
+    if (_variants[i].loading) return; // spinner row, not a server
+    if (manual) _manualPick = true;
     _beginTrace(_variants[i]);
     _everPlayed = false;
     _lastBufferedMs = -1;
@@ -889,6 +1129,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
     _manualPick = false; // new episode: quality rule applies again
     final gen = ++_loadGen;
     _loadStarted = DateTime.now();
+    // Fresh resolve: this load's spinners are allowed again
+    // even if the previous episode already cleared (16).
+    _loadingCleared = false;
     setState(() {
       _season = season;
       _episode = episode;
@@ -897,6 +1140,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
       _empty = false;
       _error = '';
       if (!keepPosition) {
+        // Old episode rows + spinners go at once: an empty /
+        // failed switch must not leave them on screen as if
+        // they were the new episode (must-fix 16).
+        _variants = const <MiniVariant>[];
+        _index = -1;
         _failed.clear();
         _siteReports.clear();
         _trace.clear();
@@ -921,62 +1169,113 @@ class _MiniWatchState extends State<MiniWatchScreen>
       final data =
           await loader(season, episode).timeout(const Duration(seconds: 80));
       if (!mounted || gen != _loadGen) return;
-      final list = _dedupe(data.variants);
+      List<MiniVariant> list = _dedupe(data.variants);
+      // finalClear may have landed while resolving: its
+      // spinners must not ride back in with this return (16).
+      if (list.isNotEmpty &&
+          !list.any((MiniVariant v) => v.loading)) {
+        _loadingCleared = true;
+      }
+      if (_loadingCleared) list = _stripLoading(list);
+      bool reportWanted = false;
       setState(() {
         _loading = false;
         if (data.episodeTotal > 0) {
           _epTotal = data.episodeTotal.clamp(0, 2000);
         }
         if (data.meta.isNotEmpty) _meta = data.meta;
-        if (list.isNotEmpty) {
+        // Must-fix 9: a keepPosition Refresh whose re-resolve
+        // transiently returns empty / spinner-only / only
+        // proven-dead URLs must not set an error that
+        // unmounts the real row still playing; only a return
+        // carrying new playable rows replaces it. The same
+        // guard covers a fresh pick whose feed already
+        // seated a playing row for the new episode.
+        final int alive = list.indexWhere(
+            (v) => !v.loading && !_failed.contains(v.url));
+        final MiniVariant? cur = _current;
+        if (alive < 0 && cur != null && !_failed.contains(cur.url)) {
+          _settleNoNewPlayable();
+        } else if (list.isNotEmpty && alive >= 0) {
           _variants = list;
-          // Refresh (keepPosition) re-offering only proven-dead
-          // URLs: report, never remount row 0 dead. A fresh
-          // episode pick cleared _failed, so it starts at 0.
-          final int alive =
-              list.indexWhere((v) => !_failed.contains(v.url));
-          if (keepPosition && alive < 0) {
-            _error = tr(
-                'This video could not be played. Try another source.');
-            if (!_reportShown) {
-              _reportShown = true;
-              Future<void>.delayed(const Duration(milliseconds: 500),
-                  () {
-                if (mounted && _error.isNotEmpty) _showReport();
-              });
-            }
-          } else {
-            if (keepPosition) _failed.clear();
-            _index = alive >= 0 ? alive : 0;
-            _nonce++;
-            _buffering = true;
-            _wantPlay = true;
-            _blackTicks = 0;
-            _stallTicks = 0;
-            _lastPosMs = -1;
-            if (!keepPosition) _resumeMs = 0;
-          }
+          // A fresh episode pick cleared _failed, so it
+          // starts at the first playable row, never a
+          // spinner row 0 (15); Refresh clears the marks
+          // for its fresh-signed queue.
+          if (keepPosition) _failed.clear();
+          _index = alive;
+          _nonce++;
+          _buffering = true;
+          _wantPlay = true;
+          _blackTicks = 0;
+          _stallTicks = 0;
+          _lastPosMs = -1;
+          if (!keepPosition) _resumeMs = 0;
+        } else if (list.isEmpty) {
+          // Empty switch/Refresh (8/9): spinners strip; a
+          // real feed/playing row still plays instead of an
+          // error over it, an unfailed row takes over, else
+          // honest error + Retry. Fresh picks cleared old
+          // rows at pick start (16), so nothing stale seats.
+          reportWanted = _settleNoNewPlayable() &&
+              _siteReports.isNotEmpty;
+        } else if (keepPosition ||
+            list.any((MiniVariant v) => !v.loading)) {
+          // Refresh re-offering only proven-dead URLs (or a
+          // fresh return whose real rows all failed while
+          // resolving): seat them stripped, report, never
+          // remount row 0 dead or leave spinners spinning.
+          // Spinner-only Refresh strips to the honest empty
+          // error + Retry (8).
+          final bool deadQueue =
+              list.any((MiniVariant v) => !v.loading);
+          _variants = _stripLoading(list);
+          _index = _playableIndex(_variants);
+          reportWanted =
+              _settleNoNewPlayable(deadQueue: deadQueue) &&
+                  (deadQueue || _siteReports.isNotEmpty);
+        } else {
+          // Fresh pick, only spinner rows seated so far:
+          // they show in Source and auto-add from the feed
+          // tail; nothing plays yet and _index stays off
+          // them until a real row merges.
+          _variants = list;
+          _index = -1;
+          _buffering = true;
+          _wantPlay = false;
         }
         _empty = _variants.isEmpty;
-        if (list.isEmpty) {
-          _buffering = false;
-          _error = widget.emptyNote.isNotEmpty
-              ? widget.emptyNote
-              : tr('No direct stream found. Tap Refresh to try again.');
-        }
       });
       _beginTrace(_current);
+      if (reportWanted && !_reportShown) {
+        _reportShown = true;
+        Future<void>.delayed(const Duration(milliseconds: 500),
+            () {
+          if (mounted && _error.isNotEmpty) _showReport();
+        });
+      }
     } catch (e) {
+      // Timeout / throw (8/9): spinners strip; a playing
+      // real row keeps playing with no error unmount, an
+      // unfailed row takes over, else honest error + Retry.
+      // Fresh picks cleared old rows at start (16), so a
+      // failed switch leaves no old episode behind.
       if (kDebugMode) debugPrint('Mini episode load failed: $e');
       if (!mounted || gen != _loadGen) return;
+      bool reportWanted = false;
       setState(() {
         _loading = false;
-        _buffering = false;
-        _empty = _variants.isEmpty;
-        _error = widget.emptyNote.isNotEmpty
-            ? widget.emptyNote
-            : tr('No direct stream found. Tap Refresh to try again.');
+        reportWanted =
+            _settleNoNewPlayable() && _siteReports.isNotEmpty;
       });
+      _beginTrace(_current);
+      if (reportWanted && !_reportShown) {
+        _reportShown = true;
+        Future<void>.delayed(const Duration(milliseconds: 500),
+            () {
+          if (mounted && _error.isNotEmpty) _showReport();
+        });
+      }
     }
     _showControls();
   }
@@ -984,6 +1283,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// Old pp-dl: enabled once playback has a real stream; queues
   /// the playing file in Downloads with its referer.
   Future<void> _download(MiniVariant cur) async {
+    // A spinner row has no file to download (15).
+    if (cur.loading || !cur.url.startsWith('http')) return;
     await addDownload(DownloadEntry(
       title: _decodeHtml(widget.title) +
           (widget.loadEpisode != null && _epTotal > 0
@@ -1323,13 +1624,14 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // rung skipped untried higher rungs / SR4 entirely.
     final bool singleSite = cur.status != null &&
         _variants.every((MiniVariant v) =>
+            v.loading ||
             _failed.contains(v.url) ||
             v.siteName.toLowerCase() ==
                 cur.siteName.toLowerCase());
     if (singleSite) {
       for (var step = 1; step <= _variants.length; step++) {
         final i = (_index + step) % _variants.length;
-        if (!_failed.contains(_variants[i].url)) {
+        if (!_variants[i].loading && !_failed.contains(_variants[i].url)) {
           next = i;
           break;
         }
@@ -1340,7 +1642,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       for (var step = 1; step <= _variants.length; step++) {
         final i = (_index + step) % _variants.length;
         final v = _variants[i];
-        if (_failed.contains(v.url)) continue;
+        if (v.loading || _failed.contains(v.url)) continue;
         final int s = v.status ?? -1;
         if (tier == -1 ? (s == -1 || v.status == null) : s == tier) {
           next = i;
@@ -1393,7 +1695,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
   // (START / play / PLAYER ERROR / PLAYER STUCK / PLAYER
   // BLACK / GIVE UP this website), never invented steps.
   void _beginTrace(MiniVariant? v) {
-    if (v == null || v.url == _traceUrl) return;
+    // A spinner row is never a tried source in the report.
+    if (v == null || v.loading || v.url == _traceUrl) return;
     if (_trace.isNotEmpty) {
       _finishTrace('(এই সাইটের শেষ অবস্থা আলাদা করে ধরা '
           'পড়েনি — পরের সাইট শুরু হয়েছে; নিচের ধাপগুলো দেখুন)');
@@ -1515,7 +1818,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
     } else {
       rows = <String>[
         for (int i = 0; i < _variants.length; i++)
-          '- ${_variants[i].siteName} | '
+          if (!_variants[i].loading)
+            '- ${_variants[i].siteName} | '
               '${_variants[i].label.length > 60 ? _variants[i].label.substring(0, 60) : _variants[i].label} | '
               '${_variants[i].url.split('?').first} | '
               '${_failed.contains(_variants[i].url) ? 'FAILED' : 'not tried'}'
@@ -1534,9 +1838,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
     if (_trace.isNotEmpty) {
       _finishTrace('(এই সাইটটা চলার সময়েই সময় শেষ হয়েছে)');
     }
-    final String firstUrl = _variants.isEmpty
+    final MiniVariant? firstReal = _variants
+        .where((MiniVariant v) => !v.loading)
+        .firstOrNull;
+    final String firstUrl = firstReal == null
         ? widget.title
-        : _variants.first.url.replaceFirst(RegExp(r'^[^:]+://'), '');
+        : firstReal.url.replaceFirst(RegExp(r'^[^:]+://'), '');
     final String head = 'Play Now রিপোর্ট — '
         '${firstUrl.length > 70 ? firstUrl.substring(0, 70) : firstUrl}';
     String body = '${_reportText()}\n\n${_siteReports.join()}';
@@ -1715,7 +2022,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
     var fallback = -1;
     for (var i = 0; i < _variants.length; i++) {
       final v = _variants[i];
-      if (!test(v) || _failed.contains(v.url)) continue;
+      if (v.loading || !test(v) || _failed.contains(v.url)) continue;
       if (v.siteName == _current?.siteName) return i;
       if (fallback < 0) fallback = i;
     }
@@ -2281,12 +2588,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
     final cur = _current;
     final audios = <String>{
       for (final v in _variants)
-        if (v.audio.trim().isNotEmpty) v.audio.trim(),
+        if (!v.loading && v.audio.trim().isNotEmpty) v.audio.trim(),
     }.toList()
       ..sort();
     final qualities = <int>{
       for (final v in _variants)
-        if (v.quality > 0) v.quality,
+        if (!v.loading && v.quality > 0) v.quality,
     }.toList()
       ..sort((a, b) => b.compareTo(a));
     final audioTracks = _trackList('audio');
@@ -2481,21 +2788,35 @@ class _MiniWatchState extends State<MiniWatchScreen>
                   1 => const Color(0xFFF5C518),
                   _ => null,
                 };
-          rows.add(_mRow(_serverName(v.label, unnamed),
+          rows.add(_mRow(
+              v.loading ? v.label : _serverName(v.label, unnamed),
               uBadge: v.uncensored,
               value: [
-                if (v.quality > 0 && v.quality <= 1080) '${v.quality}P',
+                if (v.loading) tr('Checking'),
+                if (!v.loading && v.quality > 0 && v.quality <= 1080)
+                  '${v.quality}P',
                 // Best match = proven only; a yellow head row
                 // must not claim it (deep recheck bug 9).
                 if (i == visible.first && v.status == 2)
                   tr('Best match'),
               ].join(' · '),
               selected: i == _index,
-              mark: dot == null
-                  ? null
-                  : Padding(
-                      padding: const EdgeInsets.only(right: 5),
-                      child: Icon(Icons.circle, size: 8, color: dot)), onTap: () {
+              mark: v.loading
+                  ? const Padding(
+                      padding: EdgeInsets.only(right: 5),
+                      child: SizedBox(
+                          width: 10,
+                          height: 10,
+                          child: CircularProgressIndicator(
+                              strokeWidth: 1.6, color: Colors.white54)))
+                  : dot == null
+                      ? null
+                      : Padding(
+                          padding: const EdgeInsets.only(right: 5),
+                          child:
+                              Icon(Icons.circle, size: 8, color: dot)),
+              onTap: () {
+            if (v.loading) return; // still resolving; row auto-adds
             _closeMenu();
             if (i == _index) {
               _refresh();
@@ -2574,7 +2895,17 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// Quality gear menus and prev/next.
   Future<void> _fullscreen() async {
     final cur = _current;
-    if (cur == null || _handedOff) return;
+    if (cur == null || cur.loading || _handedOff) return;
+    // Loading rows are Source spinners, never player queue
+    // rows. Build + locate BEFORE handoff: an empty queue
+    // clamp(0, -1) threw and wedged the mini handed-off (15).
+    final queue = <MiniVariant>[
+      for (final v in _variants)
+        if (!v.loading) v,
+    ];
+    final int queueIndex =
+        queue.indexWhere((v) => v.url == cur.url);
+    if (queue.isEmpty || queueIndex < 0) return;
     setState(() => _menu = false);
     // Native detach: frees the texture surface for the main
     // player's PlayerView and reports the exact position.
@@ -2591,12 +2922,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
     if (!mounted) return;
     _handedOff = true;
     final launched = await play(
-      _variants.map((v) => v.url).toList(),
-      List<String>.filled(_variants.length, widget.title),
-      _index,
+      queue.map((v) => v.url).toList(),
+      List<String>.filled(queue.length, widget.title),
+      queueIndex,
       headers: cur.headers.isEmpty ? null : cur.headers,
-      referers: _variants.map((v) => v.referer).toList(),
-      metas: _variants
+      referers: queue.map((v) => v.referer).toList(),
+      metas: queue
           .map((v) =>
               '${v.siteName}|${v.audio}|${v.quality}|${v.label}')
           .toList(),
@@ -2628,7 +2959,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
     final pos = st?['positionMs'];
     setState(() {
       if (url.isNotEmpty && url != _current?.url) {
-        final i = _variants.indexWhere((v) => v.url == url);
+        final i = _variants.indexWhere(
+            (v) => !v.loading && v.url == url);
         if (i >= 0) {
           _index = i;
           _failed.remove(url);
@@ -3142,7 +3474,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
         ],
         const SizedBox(height: 8),
         for (int i = 0; i < _variants.length && i < 30; i++)
-          ListTile(
+          if (!_variants[i].loading)
+            ListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
             leading: dot(_failed.contains(_variants[i].url)

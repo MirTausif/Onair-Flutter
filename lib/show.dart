@@ -4087,6 +4087,11 @@ class _ShowDetailState extends State<ShowDetail> {
       StreamController<List<MiniVariant>>.broadcast();
   int _queueGen = 0; // stale background completion must not emit
   int _animeTailGen = -1; // one anime auto-Source tail per load
+  // Generation whose anime tail already sent finalClear: a
+  // late completion / the initial return for that same load
+  // must not resurrect spinners after they were cleared
+  // (must-fix 16). A new load allocates a new generation.
+  int _animeFinalClearGen = -1;
   bool _runtimeFromFile = false; // actual file length beats TMDB
 
   final Set<int> _mlsbdMissEps = {};
@@ -5528,11 +5533,87 @@ class _ShowDetailState extends State<ShowDetail> {
         episode: episode,
         season: widget.item.season,
         updated: DateTime.now().millisecondsSinceEpoch));
-    return _toMiniVariants(ready);
+    return _toMiniVariants(ready,
+        withLoading: _animeFinalClearGen != queueGen);
+  }
+
+  // Source loading rows (anime, phone 2026-12-26, Akame ga
+  // Kill: Where listed 4 websites, Source held 2, and Sub/Dub
+  // arrived one without the other; leaving and re-entering
+  // showed all). Every Where website with no seated row yet,
+  // and every catalogue-proven Sub/Dub audio still missing
+  // for a seated website, shows a spinner row in Source; the
+  // tail emit replaces it with the real row the moment it
+  // seats, no re-enter needed. Proven only, separately: a ja
+  // lang proves a Japanese Sub exists, an en lang proves an
+  // English Dub exists; nothing else does. A dub flag alone
+  // (e.g. a Hindi dub) proves neither and must not invent
+  // Sub+Dub spinners (must-fix 17).
+  List<MiniVariant> _animeLoadingRows(
+      List<(ShowSource, StreamOption)> pairs) {
+    if (!_isAnimeTitle) return const <MiniVariant>[];
+    final seatedAudio = <String, Set<String>>{};
+    final seatedSites = <String>{};
+    for (final v in pairs) {
+      if (v.$2.isLanding) continue;
+      seatedSites.add(v.$1.site);
+      // Tokenise dual labels: a seated 'Japanese + Hindi' (or
+      // 'Hindi (Dual Audio)') row IS the seated Sub, so its
+      // spinner must retire instead of spinning beside it.
+      final seated = seatedAudio.putIfAbsent(v.$1.site, () => <String>{});
+      for (final part in showAudioLabel(v.$1, v.$2).split('+')) {
+        final token =
+            part.replaceAll('(Dual Audio)', '').trim();
+        if (token.isNotEmpty) seated.add(token);
+      }
+    }
+    final out = <MiniVariant>[];
+    final seenSite = <String>{};
+    for (final src in sources) {
+      if (!seenSite.add(src.site)) continue;
+      if (!animeSites.contains(src.site)) continue;
+      if (_sourceState[_optKey(src)] == 'failed' &&
+          !seatedAudio.containsKey(src.site)) {
+        continue; // tried, honest empty: no spinner forever
+      }
+      final codes = src.langs
+          .toLowerCase()
+          .split(RegExp(r'[,+/ ]+'))
+          .where((c) => c.isNotEmpty)
+          .toSet();
+      final subProven =
+          codes.contains('ja') || codes.contains('japanese');
+      final dubProven =
+          codes.contains('en') || codes.contains('english');
+      final seated = seatedAudio[src.site] ?? const <String>{};
+      MiniVariant row(String label, String audio) => MiniVariant(
+            url: 'loading://${src.site}/${audio.toLowerCase()}',
+            label: label,
+            siteName: src.siteName,
+            audio: audio,
+            status: -1,
+            loading: true,
+          );
+      if (!seatedSites.contains(src.site) &&
+          !subProven &&
+          !dubProven) {
+        // No proven audio: one honest site spinner only.
+        out.add(row('Loading', ''));
+      } else {
+        if (subProven && !seated.contains('Japanese')) {
+          out.add(row('Sub', 'Japanese'));
+        }
+        if (dubProven && !seated.contains('English')) {
+          out.add(row('Dub', 'English'));
+        }
+      }
+    }
+    return out;
   }
 
   List<MiniVariant> _toMiniVariants(
-          List<(ShowSource, StreamOption)> pairs) =>
+          List<(ShowSource, StreamOption)> pairs,
+          {bool withLoading = true}) =>
       <MiniVariant>[
         for (final v in pairs)
           MiniVariant(
@@ -5548,6 +5629,7 @@ class _ShowDetailState extends State<ShowDetail> {
                 v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl,
             status: v.$2.status,
           ),
+        if (withLoading) ..._animeLoadingRows(pairs),
       ];
 
   /// The ready cross-source queue for [o] on [s] (landing embeds
@@ -5769,10 +5851,22 @@ class _ShowDetailState extends State<ShowDetail> {
     // included (recheck 2026-12-26).
     bool stale() =>
         !mounted || episode != ep || gen != _queueGen;
-    void emit(List<(ShowSource, StreamOption)> pairs) {
-      if (stale()) return;
-      if (pairs.isEmpty || _variantFeed.isClosed) return;
-      _variantFeed.add(_toMiniVariants(pairs));
+    void emit(List<(ShowSource, StreamOption)> pairs,
+        {bool finalClear = false}) {
+      if (stale() || _variantFeed.isClosed) return;
+      if (finalClear) _animeFinalClearGen = gen;
+      // Once this generation final-cleared, a late completion
+      // emit stays cleared: spinners never resurrect (16).
+      final bool cleared =
+          finalClear || _animeFinalClearGen == gen;
+      // finalClear with empty pairs still emits (empty list =
+      // clear every spinner in the mini player); the old
+      // empty-pairs no-op left a missing Dub/site spinner
+      // spinning forever (must-fix 14). Non-final empty
+      // emits stay a no-op, neighbours unchanged.
+      if (pairs.isEmpty && !cleared) return;
+      _variantFeed
+          .add(_toMiniVariants(pairs, withLoading: !cleared));
     }
 
     // Background completion behind playback + pre-resolve tail:
@@ -5910,8 +6004,25 @@ class _ShowDetailState extends State<ShowDetail> {
                 completeAfterPre &&
                 !completeRunning &&
                 watch.elapsed.inSeconds - lastGrowthSec >= 6) {
+              // Tail done: whatever never seated is honestly
+              // absent; clear its spinner instead of leaving
+              // a loading row spinning forever.
+              emit(
+                  <(ShowSource, StreamOption)>[
+                    for (final v in buildVariants())
+                      if (!v.$2.isLanding) v,
+                  ],
+                  finalClear: true);
               return;
             }
+          }
+          if (!stale()) {
+            emit(
+                <(ShowSource, StreamOption)>[
+                  for (final v in buildVariants())
+                    if (!v.$2.isLanding) v,
+                ],
+                finalClear: true);
           }
         }();
         return;

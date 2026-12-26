@@ -17,8 +17,9 @@ import 'icons.dart';
 /// Results are big, one below another (Ruposh phone verdict
 /// 2026-12-26: 3-column tiles were too small). Last nav tab, no
 /// 18+ gate or label: adult generation is
-/// always unblocked here, and nothing is silently added to the
-/// negative prompt.
+/// always unblocked here. Nothing adult-blocking is ever added
+/// to the negative prompt (see _laneNegative for the empty
+/// case, which only avoids the API's own NSFW default).
 ///
 /// Part 3: full-screen viewer (swipe + pinch zoom), save to
 /// gallery (Pictures/Onair via savePhotoBytes), copy prompt/seed,
@@ -31,7 +32,8 @@ import 'icons.dart';
 /// generates; the finished image is read back from the rendered
 /// page. No key is stored or shipped, no content filter is sent,
 /// and the user's prompt/negative go exactly as typed (style
-/// suffix only, 'No Style' = fully raw).
+/// suffix only, 'No Style' = fully raw; empty negative only
+/// gets the non-blocking quality words in _laneNegative).
 class AiSlopScreen extends StatefulWidget {
   const AiSlopScreen({super.key});
   @override
@@ -173,9 +175,9 @@ const _genres = <String, String>{
   'Slice of life': ', slice of life',
 };
 
-/// Style = prompt suffix only. Nothing is ever added to the
-/// negative prompt, so 18+ words in the main prompt stay in the
-/// main prompt (Ruposh 2026-12-26).
+/// Style = prompt suffix only. Nothing adult-blocking is ever
+/// added to the negative prompt, so 18+ words in the main
+/// prompt stay in the main prompt (Ruposh 2026-12-26).
 const _styleSuffix = <String, String>{
   'Casual Photo':
       ', raw candid smartphone photo, natural skin texture, visible '
@@ -342,6 +344,24 @@ const _shapeResolution = <String, String>{
   'Square': '512x512',
 };
 
+/// The example image in the perchance-ai-api docs. It must
+/// never seat as a result — not via the JS poll, not via a
+/// postMessage, and not via the Dart HTML parse (must-fix
+/// 2026-12-26: the exclusion existed only in JS, so the Dart
+/// parser could seat it and block the fallback lane).
+const _exampleUploadHash = 'c31bbf6118cf25d3577330b0b363b889';
+
+/// Negative sent to a generation lane. A typed negative goes
+/// exactly as typed. An empty one must NOT go empty: the API
+/// lane may then apply its own default negative ("NSFW,
+/// nudity"), which silently clothes/filters an 18+ prompt and
+/// seats that filtered image, so the unblocked embed lane
+/// never runs. A plain quality negative is non-empty, blocks
+/// nothing adult, and keeps 18+ unblocked (must-fix
+/// 2026-12-26). The user's own field/history stay empty.
+String _laneNegative(String negative) =>
+    negative.isEmpty ? 'blurry, low quality' : negative;
+
 /// Injected into the Perchance embed from load start (native
 /// initJs, re-injected every poll):
 /// 1. The embed's Content Safety setting lives in its own
@@ -364,16 +384,22 @@ const _shapeResolution = <String, String>{
 ///    whose alt carries seed=, the finished marker) — a plain
 ///    https placeholder/example image must never be seated as
 ///    the result and block the real one (Retry on his phone).
+///    Messages are only honoured from a perchance.org origin,
+///    so another frame cannot seat its image in this tile.
 const _embedInitJs = r'''
 (function(){try{localStorage.okayToShowNsfwUntil='9999999999999';}catch(e){}
 try{if(document.body&&!document.getElementById('slopReady')){var m=document.createElement('div');m.id='slopReady';m.textContent='slopReady';m.style.display='none';document.body.appendChild(m);}}catch(e){}
 try{if(window.__slopCap)return;window.__slopCap=1;
-function setOut(v){try{var d=document.getElementById('slopOut');if(!d){d=document.createElement('div');d.id='slopOut';d.style.display='none';document.body.appendChild(d);}if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}
+function setOut(v){try{if(v&&v.indexOf('slopError:')!==0)v='slopDone:'+v;var d=document.getElementById('slopOut');if(!d){d=document.createElement('div');d.id='slopOut';d.style.display='none';document.body.appendChild(d);}if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}
 function adCode(cb){if(window.__adCode){cb(window.__adCode);return;}try{fetch('https://perchance.org/api/getAccessCodeForAdPoweredStuff?__cacheBust='+Math.random(),{credentials:'include'}).then(function(r){return r.text();}).then(function(t){t=(t||'').trim();cb(/^[0-9a-f]{64}$/i.test(t)?t:'');}).catch(function(){cb('');});}catch(e){cb('');}}
 var fid='';try{fid=JSON.parse(decodeURIComponent(location.hash.slice(1))).iframeId||'';}catch(e){}
+var seen={},lastReq='';
 window.addEventListener('message',function(e){try{var d=e.data||{};
+seen[d.type||typeof d]=(seen[d.type||typeof d]||0)+1;
+if(d.type==='textEncoderRequest')lastReq=JSON.stringify(d).slice(0,300);
+if(!/^https:\/\/([a-z0-9-]+\.)*perchance\.org$/.test(e.origin||''))return;
 if(d.type==='readyForData'&&fid)window.postMessage({type:'originNotify',frameId:fid},location.origin);
-if(d.type==='finished'&&d.dataUrl)setOut(d.dataUrl);
+if(d.type==='finished'&&typeof d.dataUrl==='string'&&d.dataUrl.indexOf('data:image/')===0)setOut(d.dataUrl);
 if(d.type==='plsGibAccessCodeForAdPoweredStuff')adCode(function(c){if(c)window.postMessage({type:'okayYouMayHaveCodeForAdPoweredStuff\u2661',code:c},location.origin);});
 }catch(err){}});
 setInterval(function(){try{
@@ -389,6 +415,8 @@ var t=(document.body?document.body.innerText:'')||'';
 if(t.indexOf('safety settings have blocked')>=0){setOut('slopError:blocked');return;}
 var links=document.links||[];
 for(var j=0;j<links.length;j++){if((links[j].href||'').indexOf('downloadTemporaryImage')>=0){setOut(links[j].href);return;}}
+var dg=document.getElementById('diag');if(!dg){dg=document.createElement('div');dg.id='diag';dg.style.display='none';document.body.appendChild(dg);}
+dg.textContent='DIAG[msgs='+JSON.stringify(seen)+' req='+lastReq+']DIAG';
 }catch(e){}},700);}catch(e){}})()
 ''';
 
@@ -396,10 +424,10 @@ for(var j=0;j<links.length;j++){if((links[j].href||'').indexOf('downloadTemporar
 /// and which messages it sent. Written into the page body as
 /// DIAG[...]DIAG so a failed tile can show why (Ruposh 2026-12-26).
 const _parentDiagJs = r'''
-var seen={};window.addEventListener('message',function(e){try{var t=(e.data&&e.data.type)||typeof e.data;seen[t]=(seen[t]||0)+1;}catch(x){}});
+var seen={},lastReq='';window.addEventListener('message',function(e){try{var t=(e.data&&e.data.type)||typeof e.data;seen[t]=(seen[t]||0)+1;if(t==='textEncoderRequest')lastReq=JSON.stringify(e.data).slice(0,300);}catch(x){}});
 setInterval(function(){try{var s='';try{var w=iframe.contentWindow;var dc=w.document;s='href='+String(w.location.href).slice(0,50)+' title='+(dc.title||'')+' text='+((dc.body&&dc.body.innerText)||'').split('\n').join(' ').slice(0,240);}catch(e){s='iframe unreadable: '+e;}
 var d=document.getElementById('diag');if(!d){d=document.createElement('div');d.id='diag';d.style.cssText='color:#fff;font:10px monospace';document.body.appendChild(d);}
-d.textContent='DIAG[msgs='+JSON.stringify(seen)+' | '+s+']DIAG';}catch(e){}},1500);
+d.textContent='DIAG[msgs='+JSON.stringify(seen)+' req='+lastReq+' | '+s+']DIAG';}catch(e){}},1500);
 ''';
 
 class _SlopTile {
@@ -631,26 +659,48 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   /// inject it, so a failed warm-up is not fatal.
   Future<void> _warmEmbed() async {
     if (_embedWarmed) return;
-    _embedWarmed = true;
-    await nativeHiddenPage('https://image-generation.perchance.org/embed',
-        waitFor: 'slopReady', timeoutSec: 15, initJs: _embedInitJs);
+    // This top-level embed load is what seats the safety
+    // setting on the embed's OWN origin
+    // (image-generation.perchance.org) in the WebView profile;
+    // the API lane's parent page is perchance.org, a different
+    // origin, so its localStorage write alone cannot unblock
+    // the embed inside it. Only mark warmed when the load
+    // actually returned, so a failed warm-up retries on the
+    // next generate instead of leaving 18+ filtered all
+    // session (must-fix 2026-12-26).
+    final html = await nativeHiddenPage(
+        'https://image-generation.perchance.org/embed',
+        waitFor: 'slopReady',
+        timeoutSec: 15,
+        initJs: _embedInitJs);
+    if (html != null) _embedWarmed = true;
   }
 
   Future<void> _genOne(int seq, int index, String prompt,
       String negative, String resolution) async {
-    // Attempt 1 loads the embed in an iframe inside a parent
-    // page we control, exactly like the plugin does on the
-    // website (readyForData -> originNotify -> finished
-    // dataUrl). Top-level embed loads failed on his phone
-    // (Retry, 0 ready) — no parent ever answered the handshake.
-    // Attempt 2 is the old top-level load as a fallback lane.
+    // Attempt 1 is Perchance's official Image API page
+    // (perchance.org/perchance-ai-api) in an iframe inside a
+    // parent page we control. Phone diag 2026-12-26 proved the
+    // bare embed now posts a textEncoderRequest to its parent
+    // and dies ("this page didn't answer in time") when nobody
+    // answers — that answer comes from Perchance's own page
+    // runtime, which the API page carries and our fake parent
+    // does not. Inside the API page the full website hierarchy
+    // (runtime -> sandbox -> embed) runs, so textEncoder, the
+    // ad code and Turnstile are all handled by Perchance
+    // itself, and the result comes back as a permanent
+    // uploads.dev URL / postMessage.
+    // Attempt 2 is the previous embed-in-our-parent lane, kept
+    // as fallback (it is the lane with the 18+ safety setting
+    // seated in the embed's own localStorage).
     _diagAcc = '';
     for (var attempt = 0; attempt < 2; attempt++) {
       final seed = _fixedSeed != null
           ? (_fixedSeed! + index).abs() % 2000000000
           : math.Random().nextInt(1000000000);
-      final bytes = await _perchanceImage(prompt, negative,
-          resolution, seed, parentMode: attempt == 0);
+      final bytes = attempt == 0
+          ? await _perchanceApiImage(prompt, negative, resolution, seed)
+          : await _perchanceImage(prompt, negative, resolution, seed);
       if (!mounted || seq != _genSeq) return;
       if (bytes != null) {
         setState(() {
@@ -668,33 +718,190 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     });
   }
 
+  /// Official Image API lane: perchance.org/perchance-ai-api
+  /// with prompt/negativePrompt/resolution/guidanceScale/seed/
+  /// format=json/id, iframed inside our parent page (served
+  /// from perchance.org origin, which native already allows).
+  /// The API page's own runtime answers the embed's
+  /// textEncoderRequest / ad-code / Turnstile steps that our
+  /// fake parent cannot, and posts the result back / shows it
+  /// as JSON with a permanent uploads.dev URL.
+  Future<Uint8List?> _perchanceApiImage(String prompt, String negative,
+      String resolution, int seed) async {
+    final id = 'slop${math.Random().nextInt(1 << 30)}';
+    final guidance = _lastGuidance == _lastGuidance.roundToDouble()
+        ? '${_lastGuidance.toInt()}'
+        : '$_lastGuidance';
+    final url = Uri.https('perchance.org', '/perchance-ai-api', {
+      'prompt': prompt,
+      'negativePrompt': _laneNegative(negative),
+      'resolution': resolution,
+      'guidanceScale': guidance,
+      'seed': '$seed',
+      'format': 'json',
+      'id': id,
+    }).toString();
+    if (url.length > 7500) {
+      _diagAcc += 'A1(api): prompt too long for API lane\n';
+      return null;
+    }
+    final html = await nativeHiddenPage(url,
+        waitFor: 'slopDone:',
+        timeoutSec: 80,
+        initJs: _embedInitJs,
+        html: _apiParentHtml(url, id),
+        baseUrl: 'https://perchance.org/');
+    if (html == null) {
+      _diagAcc += 'A1(api): no page returned\n';
+      return null;
+    }
+    final img = await _imageFromEmbedHtml(html, tileId: id);
+    if (img == null) {
+      final m = RegExp(r'DIAG\[(.*?)\]DIAG', dotAll: true).firstMatch(html);
+      var t = m != null ? m.group(1)! : html;
+      t = t.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (t.length > 420) t = t.substring(0, 420);
+      _diagAcc += 'A1(api): $t\n';
+    }
+    return img;
+  }
+
+  String _apiParentHtml(String url, String id) {
+    final srcJson = jsonEncode(url).replaceAll('<', r'\u003c');
+    final idJson = jsonEncode(id).replaceAll('<', r'\u003c');
+    return '<!doctype html><html><head><meta name="viewport" '
+        'content="width=device-width,initial-scale=1"></head>'
+        '<body style="margin:0;background:#111"><script>'
+        "try{localStorage.okayToShowNsfwUntil='9999999999999';}catch(e){}"
+        'var SRC=$srcJson;var ID=$idJson;'
+        'function setOut(v){try{if(v&&v.indexOf("slopError:")!==0)'
+        'v="slopDone:"+v;var d=document.getElementById("slopOut");'
+        'if(!d){d=document.createElement("div");d.id="slopOut";'
+        'd.style.display="none";document.body.appendChild(d);}'
+        'if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}'
+        'var seen={},lastReq="";'
+        'function adCode(cb){try{fetch("https://perchance.org/api/getAccessCodeForAdPoweredStuff?__cacheBust="+Math.random(),'
+        '{credentials:"include"}).then(function(r){return r.text();})'
+        '.then(function(t){t=(t||"").trim();'
+        'cb(/^[0-9a-f]{64}\$/i.test(t)?t:"");})'
+        '.catch(function(){cb("");});}catch(e){cb("");}}'
+        'var iframe=document.createElement("iframe");'
+        'iframe.style.cssText="width:100vw;height:100vh;border:0;display:block";'
+        'iframe.setAttribute("allow","cross-origin-isolated; autoplay; encrypted-media");'
+        'window.addEventListener("message",function(e){try{'
+        'var d=e.data||{};var t=d.type||typeof d;'
+        'seen[t]=(seen[t]||0)+1;'
+        'if(t==="textEncoderRequest")lastReq=JSON.stringify(d).slice(0,300);'
+        // Only a perchance.org origin may talk to this tile;
+        // the ad code is never handed to any other frame.
+        'if(!/^https:\\/\\/([a-z0-9-]+\\.)*perchance\\.org$/.test(e.origin||""))return;'
+        'if(t==="plsGibAccessCodeForAdPoweredStuff"&&e.source)'
+        'adCode(function(c){if(c)try{e.source.postMessage('
+        '{type:"okayYouMayHaveCodeForAdPoweredStuff\\u2661",code:c},e.origin);}catch(x){}});'
+        // Seating needs all three: the API iframe itself as
+        // source, a perchance.org origin (above), and this
+        // tile's exact id. A message with no id, another
+        // frame's image, or the docs example never seats; the
+        // DOM poll below is the fallback if the real result
+        // message arrives from a nested frame instead.
+        'if(e.source!==iframe.contentWindow)return;'
+        'var mid=d.id||(d.result&&d.result.id)||(d.data&&d.data.id);'
+        'if(mid!==ID)return;'
+        'var cands=[d,d.result,d.data];'
+        'for(var i=0;i<cands.length;i++){var c=cands[i];'
+        'if(!c||typeof c!=="object")continue;'
+        'if(typeof c.dataUrl==="string"&&c.dataUrl.indexOf("data:image/")===0)'
+        '{setOut(c.dataUrl);return;}'
+        'if(typeof c.url==="string"&&/uploads\\.dev\\//.test(c.url)'
+        '&&c.url.indexOf("c31bbf6118cf25d3577330b0b363b889")<0)'
+        '{setOut(c.url);return;}}'
+        '}catch(err){}});'
+        'iframe.src=SRC;document.body.appendChild(iframe);'
+        'var chalTicks=0,initial=null,initialImg=null,initialBad=false,snapAt=0;'
+        'setInterval(function(){try{'
+        'var doc=iframe.contentDocument;'
+        'var dg=document.getElementById("diag");'
+        'if(!dg){dg=document.createElement("div");dg.id="diag";'
+        'dg.style.cssText="color:#fff;font:10px monospace";'
+        'document.body.appendChild(dg);}'
+        'if(!doc||!doc.body)return;'
+        'var href="";try{href=String(iframe.contentWindow.location.href);}catch(e){}'
+        'var text=doc.body.innerText||"";'
+        'dg.textContent="DIAG[api msgs="+JSON.stringify(seen)'
+        '+" req="+lastReq+" | href="+href.slice(0,50)'
+        '+" title="+(doc.title||"")+" text="'
+        '+text.split("\\n").join(" ").slice(0,240)+"]DIAG";'
+        'if(/just a moment|checking (your )?browser/i.test(doc.title||""))'
+        '{if(++chalTicks>40)setOut("slopError:challenge");return;}'
+        'chalTicks=0;'
+        'if(text.indexOf("safety settings have blocked")>=0)'
+        '{setOut("slopError:blocked");return;}'
+        'if(href.indexOf("perchance-ai-api")<0)return;'
+        'var urls=text.match(/https:\\/\\/(?:user\\.)?uploads\\.dev\\/file\\/[A-Za-z0-9._-]+/g)||[];'
+        'var bad=/"ok"\\s*:\\s*false/.test(text);'
+        // A result/error JSON carrying this tile\'s own id is
+        // never docs content, so it seats at once — even if
+        // the iframe only became readable after generation
+        // finished, or inside the docs-settle window below.
+        'if(text.indexOf("\\""+ID+"\\"")>=0){'
+        'if(bad){setOut("slopError:api");return;}'
+        'if(/"ok"\\s*:\\s*true/.test(text))'
+        'for(var i=0;i<urls.length;i++){var u=urls[i];'
+        'if(u.indexOf("c31bbf6118cf25d3577330b0b363b889")<0)'
+        '{setOut(u);return;}}}'
+        // Snapshot the docs content whenever the iframe first
+        // becomes readable — no 10s deadline after which the
+        // first uploads.dev URL seated unguarded — then keep
+        // absorbing for 6s while the docs finish rendering,
+        // so late docs URLs/images/ok:false are initial
+        // content, not this tile\'s result or failure. Only a
+        // URL/image appearing after that settle seats here;
+        // the id-matched message above covers a faster result.
+        'if(initial===null){initial={};initialImg={};snapAt=Date.now();}'
+        'if(Date.now()-snapAt<6000){initialBad=initialBad||bad;'
+        'for(var i=0;i<urls.length;i++)initial[urls[i]]=1;'
+        'for(var j=0;j<doc.images.length;j++)initialImg[doc.images[j].src]=1;'
+        'return;}'
+        'if(bad&&!initialBad){setOut("slopError:api");return;}'
+        'for(var i=0;i<urls.length;i++){var u=urls[i];'
+        'if(u.indexOf("c31bbf6118cf25d3577330b0b363b889")>=0)continue;'
+        'if(initial[u])continue;setOut(u);return;}'
+        'for(var j=0;j<doc.images.length;j++){var im=doc.images[j];'
+        'var src=im.src||"";'
+        'if(initialImg[src])continue;'
+        'if(src.indexOf("c31bbf6118cf25d3577330b0b363b889")>=0)continue;'
+        'if(im.complete&&im.naturalWidth>=200&&'
+        '(src.indexOf("data:image/")===0||/uploads\\.dev\\//.test(src)))'
+        '{setOut(src);return;}}'
+        '}catch(e){}},700);'
+        '</script></body></html>';
+  }
+
   Future<Uint8List?> _perchanceImage(String prompt, String negative,
-      String resolution, int seed,
-      {required bool parentMode}) async {
+      String resolution, int seed) async {
     final rnd = math.Random();
+    final iframeId = 'slop${rnd.nextInt(1 << 30)}';
     final payload = <String, Object?>{
       'saveChannel': 'ai-photo-generator',
       'saveTitle': prompt.length > 80 ? prompt.substring(0, 80) : prompt,
       'saveDescription': '',
       'prompt': prompt,
-      'negativePrompt': negative,
+      'negativePrompt': _laneNegative(negative),
       'seed': seed,
       'resolution': resolution,
       'guidanceScale': _lastGuidance,
       'defaultGuidanceScale': 7,
       'requestId': '${rnd.nextDouble()}',
-      'iframeId': 'slop${rnd.nextInt(1 << 30)}',
+      'iframeId': iframeId,
       'hideGalleryButtons': true,
     };
     final url = 'https://image-generation.perchance.org/embed#'
         '${Uri.encodeComponent(jsonEncode(payload))}';
-    // waitFor must be the finished JPEG itself, not the bare
-    // 'data:image' string: the embed's own script text can contain
-    // that, and an early match would destroy the WebView (and the
-    // running generation) before the image exists. Perchance
-    // results are data:image/jpeg;base64,/9j/...; a PNG/WebP
-    // result simply waits out the timeout and is parsed from the
-    // last HTML the native side returns.
+    // waitFor is the slopDone: marker our capture hook prefixes
+    // to a seated result (data URL or https URL alike), never a
+    // bare 'data:image' string the embed's own script text can
+    // contain. An https result now ends the job at once instead
+    // of waiting out the whole timeout.
     // 70s: verify + embed queue + generation on a slow line can
     // pass the old 40s cap even when everything is working.
     final ad = await _getAdCode();
@@ -702,18 +909,17 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         ? _embedInitJs
         : 'window.__adCode=${jsonEncode(ad)};$_embedInitJs';
     final html = await nativeHiddenPage(url,
-        waitFor: 'data:image/jpeg;base64,/9j/',
-        timeoutSec: parentMode ? 70 : 60,
+        waitFor: 'slopDone:',
+        timeoutSec: 70,
         initJs: initJs,
-        html: parentMode ? _parentHtml(payload, ad) : '',
-        baseUrl:
-            parentMode ? 'https://image-generation.perchance.org/' : '');
-    final tag = '${parentMode ? 'A1' : 'A2'}(ad:${ad.isEmpty ? 'none' : 'ok'})';
+        html: _parentHtml(payload, ad),
+        baseUrl: 'https://image-generation.perchance.org/');
+    final tag = 'A2(embed,ad:${ad.isEmpty ? 'none' : 'ok'})';
     if (html == null) {
       _diagAcc += '$tag: no page returned\n';
       return null;
     }
-    final img = await _imageFromEmbedHtml(html);
+    final img = await _imageFromEmbedHtml(html, tileId: iframeId);
     if (img == null) {
       final m = RegExp(r'DIAG\[(.*?)\]DIAG', dotAll: true).firstMatch(html);
       var t = m != null ? m.group(1)! : html;
@@ -743,7 +949,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         '<body style="margin:0;background:#111"><script>'
         "try{localStorage.okayToShowNsfwUntil='9999999999999';}catch(e){}"
         'var payload=$json;var fid=payload.iframeId;'
-        'function setOut(v){try{var d=document.getElementById("slopOut");'
+        'function setOut(v){try{if(v&&v.indexOf("slopError:")!==0)'
+        'v="slopDone:"+v;var d=document.getElementById("slopOut");'
         'if(!d){d=document.createElement("div");d.id="slopOut";'
         'd.style.display="none";document.body.appendChild(d);}'
         'if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}'
@@ -759,7 +966,9 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         'var d=e.data||{};'
         'if(d.type==="readyForData"&&iframe.contentWindow)'
         'iframe.contentWindow.postMessage({type:"originNotify",frameId:fid},e.origin);'
-        'if(d.type==="finished"&&d.dataUrl)setOut(d.dataUrl);'
+        'if(d.type==="finished"&&e.source===iframe.contentWindow'
+        '&&typeof d.dataUrl==="string"'
+        '&&d.dataUrl.indexOf("data:image/")===0)setOut(d.dataUrl);'
         'if(d.type==="plsGibAccessCodeForAdPoweredStuff")adCode(function(c){'
         'if(c&&iframe.contentWindow)iframe.contentWindow.postMessage('
         '{type:"okayYouMayHaveCodeForAdPoweredStuff\\u2661",code:c},e.origin);});'
@@ -797,9 +1006,106 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         '</script></body></html>';
   }
 
-  /// Finished embed page carries the image as a data URL; older
-  /// shapes link the temporary download / CDN file instead.
-  Future<Uint8List?> _imageFromEmbedHtml(String html) async {
+  /// Seated-only result parse (must-fix 3).
+  ///
+  /// The native Ai Slop probe does NOT return markup: it
+  /// returns TEXT — #slopOut's textContent, then ' slopReady',
+  /// then a body innerText snippet (docs/diag text). The old
+  /// id="slopOut" regex therefore never matched, and the
+  /// fallback scanned that whole body text, seating the
+  /// first unmarked uploads.dev URL in the docs snippet as
+  /// this tile's image (success shown, fallback lane never
+  /// ran). Whole-body scanning is gone. A result seats ONLY
+  /// from one of:
+  ///  1. a seated #slopOut payload in markup shape, or
+  ///  2. a slopDone: marker whose IMMEDIATE token is the
+  ///     payload (data URL / https URL) — that token alone
+  ///     is parsed, never the body text after it, or
+  ///  3. a result JSON carrying this tile's own [tileId]
+  ///     with "ok":true and an uploads.dev URL inside the
+  ///     same bounded window around the id.
+  /// An unmarked uploads.dev URL anywhere else in the body
+  /// (docs example or any other docs image) never seats:
+  /// null here sends the tile to the fallback lane / honest
+  /// failure. The docs example hash is excluded on every
+  /// path. A seated slopError: returns null at once.
+  Future<Uint8List?> _imageFromEmbedHtml(String html,
+      {String tileId = ''}) async {
+    // 1. Markup shape: seated #slopOut payload alone.
+    final seated =
+        RegExp(r'id="slopOut"[^>]*>([^<]*)<').firstMatch(html)?.group(1)?.trim();
+    if (seated != null && seated.isNotEmpty) {
+      if (seated.startsWith('slopError:')) return null;
+      if (seated.startsWith('slopDone:')) {
+        final payload = seated.substring('slopDone:'.length).trim();
+        if (payload.contains(_exampleUploadHash)) return null;
+        return _imageFromPayload(payload);
+      }
+      // Seated div with anything else is not a result.
+      return null;
+    }
+    // 2. Text-probe shape: slopDone:<token> seated payload.
+    // A quoted occurrence is script text ("slopDone:"+v),
+    // never a seated result; its following token is not a
+    // data/https payload either, so it is skipped twice over.
+    for (final m
+        in RegExp(r'(?<![\w\x22\x27])slopDone:').allMatches(html)) {
+      final rest = html.substring(m.end);
+      final token = RegExp(
+              r'^(data:image/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+|https://[^\s\x22\x27<>]+)')
+          .firstMatch(rest)
+          ?.group(1);
+      if (token == null || token.isEmpty) continue;
+      if (token.contains(_exampleUploadHash)) return null;
+      return _imageFromPayload(token);
+    }
+    // Seated failure in text shape: fail honest, next lane.
+    if (RegExp(r'(?<![\w\x22\x27])slopError:').hasMatch(html)) {
+      return null;
+    }
+    // 3. Own-tile-id result JSON (JS poll missed it, native
+    // returned the body at the cap). The id is random per
+    // tile, so docs text cannot carry it; the URL must sit
+    // in the same JSON window, ok must be true, and an
+    // ok:false for this id is a failure, never a seat.
+    if (tileId.isNotEmpty) {
+      final at = html.indexOf(tileId);
+      if (at >= 0) {
+        final lo = at - 600 < 0 ? 0 : at - 600;
+        final hi =
+            at + tileId.length + 600 > html.length
+                ? html.length
+                : at + tileId.length + 600;
+        final window = html.substring(lo, hi);
+        if (RegExp(r'"ok"\s*:\s*false').hasMatch(window)) {
+          return null;
+        }
+        if (RegExp(r'"ok"\s*:\s*true').hasMatch(window)) {
+          // Closest non-example URL to the id wins: a docs
+          // URL that merely falls inside the window must not
+          // beat the result URL sitting beside its own id.
+          String? bestUrl;
+          int bestDist = 1 << 30;
+          for (final u in RegExp(
+                  r'https://(?:(?:aigc|user)\.uploads\.dev/image|(?:user\.)?uploads\.dev/file)/[A-Za-z0-9._-]+')
+              .allMatches(window)) {
+            final url = u.group(0)!;
+            if (url.contains(_exampleUploadHash)) continue;
+            final int dist = (lo + u.start - at).abs();
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestUrl = url;
+            }
+          }
+          if (bestUrl != null) return _imageFromPayload(bestUrl);
+        }
+      }
+    }
+    // Unmarked body content only: docs/diag text. No seat.
+    return null;
+  }
+
+  Future<Uint8List?> _imageFromPayload(String html) async {
     String? best;
     for (final m in RegExp(
             r'data:image/(?:jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)')
@@ -813,11 +1119,16 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         if (_looksImage(bytes)) return bytes;
       } catch (_) {}
     }
-    final dl = RegExp(
+    // Every URL candidate skips the docs example image; a
+    // first match that is the example must not seat, and must
+    // not hide a real candidate after it either.
+    var tries = 0;
+    for (final dl in RegExp(
             r'https://image-generation\.perchance\.org/api/downloadTemporaryImage[^"'
             r"'\s<>]*")
-        .firstMatch(html);
-    if (dl != null) {
+        .allMatches(html)) {
+      if (dl.group(0)!.contains(_exampleUploadHash)) continue;
+      if (++tries > 2) break;
       final bytes = await nativeHttpBytes(
           dl.group(0)!.replaceAll('&amp;', '&'),
           timeoutSec: 30);
@@ -826,18 +1137,23 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       // still counts as ready and saves as a fake .jpg.
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
-    final cdn = RegExp(
-            r'https://(?:aigc|user)\.uploads\.dev/image/[A-Za-z0-9._-]+')
-        .firstMatch(html);
-    if (cdn != null) {
+    tries = 0;
+    for (final cdn in RegExp(
+            r'https://(?:(?:aigc|user)\.uploads\.dev/image|(?:user\.)?uploads\.dev/file)/[A-Za-z0-9._-]+')
+        .allMatches(html)) {
+      if (cdn.group(0)!.contains(_exampleUploadHash)) continue;
+      if (++tries > 4) break;
       final bytes = await nativeHttpBytes(cdn.group(0)!, timeoutSec: 30);
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
     // Capture may seat a finished https image URL alone in
     // #slopOut (seed= alt marker). Fetch it, magic-byte checked.
-    final bare = RegExp(r'https://[^\s"<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^\s"<>]*)?')
-        .firstMatch(html);
-    if (bare != null) {
+    tries = 0;
+    for (final bare in RegExp(
+            r'https://[^\s"<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^\s"<>]*)?')
+        .allMatches(html)) {
+      if (bare.group(0)!.contains(_exampleUploadHash)) continue;
+      if (++tries > 4) break;
       final bytes = await nativeHttpBytes(
           bare.group(0)!.replaceAll('&amp;', '&'),
           timeoutSec: 30);

@@ -7035,7 +7035,27 @@ Future<List<StreamOption>> _anixSugeOptions(
   int rank(String t) => t == 'sub' ? 0 : (t == 'dub' ? 1 : 2);
   final ordered = [...servers]
     ..sort((a, b) => rank(a.$1).compareTo(rank(b.$1)));
-  final picked = ordered.take(6).toList();
+  // Fair Sub/Dub pick (phone 2026-12-26, Akame ga Kill:
+  // AnimeSuge Source held Sub only): sub-first take(6) cut
+  // every dub server when a site listed 6+ sub servers, so
+  // the Dub the Where DUB badge promised never seated.
+  // Interleave type buckets inside the same cap of 6; the
+  // first wave of 2 then holds one Sub + one Dub too.
+  final buckets = <int, List<(String, String, String)>>{};
+  for (final sv in ordered) {
+    buckets.putIfAbsent(rank(sv.$1), () => []).add(sv);
+  }
+  final picked = <(String, String, String)>[];
+  while (picked.length < 6) {
+    var added = false;
+    for (final r in const [0, 1, 2]) {
+      final b = buckets[r];
+      if (b == null || b.isEmpty || picked.length >= 6) continue;
+      picked.add(b.removeAt(0));
+      added = true;
+    }
+    if (!added) break;
+  }
   final embeds = await Future.wait([
     for (final sv in picked)
       _animeFetch(
@@ -7153,8 +7173,27 @@ Future<List<StreamOption>> _animeLokOptions(
       if (aMega != bMega) return aMega.compareTo(bMega);
       return a.$1.compareTo(b.$1);
     });
+  // Fair audio pick (phone 2026-12-26): tier order alone let
+  // Hindi/dub rows eat the whole cap of 8 and the sub rows
+  // never seated. Round-robin the score tiers (Hindi still
+  // first pick), cap unchanged.
+  final tierBuckets = <int, List<(int, Map)>>{};
+  for (final e in indexed) {
+    tierBuckets.putIfAbsent(score(e.$2), () => []).add(e);
+  }
+  final fair = <(int, Map)>[];
+  while (fair.length < indexed.length) {
+    var added = false;
+    for (final t in const [0, 1, 2, 3]) {
+      final b = tierBuckets[t];
+      if (b == null || b.isEmpty) continue;
+      fair.add(b.removeAt(0));
+      added = true;
+    }
+    if (!added) break;
+  }
   final out = <StreamOption>[];
-  for (final (_, r) in indexed) {
+  for (final (_, r) in fair) {
     var url = '${r['url'] ?? ''}'.trim();
     url = _playerPhpUnwrap(url) ?? url;
     if (!url.startsWith('http') || isAdStreamUrl(url)) continue;
@@ -7221,8 +7260,33 @@ Future<List<StreamOption>> _aniwatchOptions(
   }
 
   embeds.sort((a, b) => rank(a).compareTo(rank(b)));
+  // Fair Sub/Dub pick (phone 2026-12-26, Akame ga Kill:
+  // Aniwatch Source held Dub only): preferred-audio-first
+  // take(4) cut every sub embed when 4+ dub embeds existed.
+  // Interleave sub/dub/other inside a cap of 6, matching the
+  // per-website landing pick in the mini queue.
+  final buckets = <int, List<String>>{};
+  for (final u in embeds) {
+    final kind = RegExp(r'/dub([/?#]|$)').hasMatch(u)
+        ? 1
+        : RegExp(r'/sub([/?#]|$)').hasMatch(u)
+            ? 0
+            : 2;
+    buckets.putIfAbsent(kind, () => []).add(u);
+  }
+  final fairEmbeds = <String>[];
+  while (fairEmbeds.length < 6) {
+    var added = false;
+    for (final k in wantDub ? const [1, 0, 2] : const [0, 1, 2]) {
+      final b = buckets[k];
+      if (b == null || b.isEmpty || fairEmbeds.length >= 6) continue;
+      fairEmbeds.add(b.removeAt(0));
+      added = true;
+    }
+    if (!added) break;
+  }
   return [
-    for (final u in embeds.take(4))
+    for (final u in fairEmbeds)
       StreamOption(
           label:
               'Aniwatch${RegExp(r'/dub([/?#]|$)').hasMatch(u) ? ' · Dub' : (RegExp(r'/sub([/?#]|$)').hasMatch(u) ? ' · Sub' : '')}',

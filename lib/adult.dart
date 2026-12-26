@@ -3266,6 +3266,13 @@ class JavHubScreen extends StatefulWidget {
 
 class _JavHubState extends State<JavHubScreen> with _GateLoad {
   final TextEditingController _search = TextEditingController();
+  // Own focus node so the hub can drop search focus itself:
+  // tapping anywhere else, scrolling, submitting, or leaving
+  // for a card/detail must not leave the field selected.
+  // A still-focused field makes Flutter reveal it on return,
+  // yanking the hub scroll back to the search bar at the top
+  // (Ruposh 2026-12-26).
+  final FocusNode _searchFocus = FocusNode();
   // Scroll restore (Ruposh 2026-12-26): entering a video and
   // coming back landed at the hub top. The offset is saved
   // while the hub is the current route, ignored while covered
@@ -3449,6 +3456,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     _aiLine.dispose();
     _hubScroll.removeListener(_onHubScroll);
     _hubScroll.dispose();
+    _searchFocus.dispose();
     _search.dispose();
     super.dispose();
   }
@@ -4024,6 +4032,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
   }
 
   void _push(Widget w) {
+    _searchFocus.unfocus();
     pushOnce(context, opaqueRoute<void>((_) => w));
   }
 
@@ -4069,6 +4078,15 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // rebuilds the hub, which is the back-from-video moment.
     final bool hubCurrent = ModalRoute.of(context)?.isCurrent ?? true;
     _hubCovered = !hubCurrent;
+    if (!hubCurrent && _searchFocus.hasFocus) {
+      // Card/detail opened over the hub (not every card tap
+      // goes through _push): drop search focus while covered
+      // so returning does not reveal the field and scroll
+      // the hub back to the top.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _searchFocus.unfocus();
+      });
+    }
     if (hubCurrent && _hubSavedOffset > 0) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || _hubCovered || !_hubScroll.hasClients) return;
@@ -4120,6 +4138,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         // 2026-12-24 00:00).
         child: CustomScrollView(
         controller: _hubScroll,
+        keyboardDismissBehavior:
+            ScrollViewKeyboardDismissBehavior.onDrag,
         // 300, not 800 (Part1/94-98): 800 built ~5 offscreen
         // grid rows whose posters competed with the visible
         // actress/Shorts/Latest cards for the same line.
@@ -4206,6 +4226,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                   const SizedBox(height: 12),
                 TextField(
                   controller: _search,
+                  focusNode: _searchFocus,
+                  onTapOutside: (_) => _searchFocus.unfocus(),
                   decoration: InputDecoration(
                     // Shorter hint + smaller type + compact icons
                     // (93): the long hint truncated behind the
@@ -4314,7 +4336,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                       }
                     });
                   },
-                  onSubmitted: (_) => _runLive(),
+                  onSubmitted: (_) {
+                    _searchFocus.unfocus();
+                    _runLive();
+                  },
                 ),
                 ],
               ),
@@ -16172,6 +16197,24 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
   final ScrollController _scroll = ScrollController();
   final List<Map<String, dynamic>> _chat = <Map<String, dynamic>>[];
   bool _busy = false;
+  // Chat generation: + (new chat) bumps it, so a reply/restore
+  // still in flight for the old chat can never land in the new one.
+  int _gen = 0;
+  // Stars matching index, rebuilt only when fetchStars hands back
+  // a different list object (seed -> Worker merge), never per
+  // message: per-star lowercase name/aliases + their tokens, and
+  // token -> star indexes, so a message scores only the handful
+  // of candidates its words can hit instead of split/RegExp/
+  // contains over all ~50k stars on the UI isolate (must-fix 11).
+  static List<StarItem>? _starHayFor;
+  static List<List<String>> _starParts = <List<String>>[];
+  static List<List<String>> _starNameTokens = <List<String>>[];
+  static List<List<String>> _starAliasTokens = <List<String>>[];
+  static Map<String, List<int>> _starTokenIndex =
+      <String, List<int>>{};
+  static int _starIndexSeq = 0;
+  static int _srcTotalFor = -1;
+  static int _srcTotal = 0;
 
   // Greeting/taglines follow the UI language (92): the old
   // greeting mixed Bangla with English words in every UI.
@@ -16199,16 +16242,37 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
         _uiText('Surprise me', 'চমকে দাও', 'おまかせでおすすめして'),
       ];
 
-  @override
-  void initState() {
-    super.initState();
+  Map<String, dynamic> _greeting() {
     final List<String> lines = _taglines;
-    _chat.add(<String, dynamic>{
+    return <String, dynamic>{
       'r': 'm',
       't': '${_uiText('Hi Ruposh!', 'হাই Ruposh!', 'やあ Ruposh!')} '
           '${lines[DateTime.now().minute % lines.length]}',
       'cards': <JavItem>[],
+    };
+  }
+
+  /// Top-right + : fresh chat. Old history pref cleared, any
+  /// in-flight reply for the old chat is gen-guarded out.
+  void _newChat() {
+    _gen++;
+    _box.clear();
+    setState(() {
+      _busy = false;
+      _chat
+        ..clear()
+        ..add(_greeting());
     });
+    setPref('javAiHistory', '');
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _scroll.hasClients) _scroll.jumpTo(0);
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _chat.add(_greeting());
     gateLoad(() {
       _restore();
       JavCatalogue.instance.load();
@@ -16216,11 +16280,12 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
   }
 
   Future<void> _restore() async {
+    final int gen = _gen;
     try {
       final String? saved = await getPref('javAiHistory');
       if (saved == null || saved.isEmpty) return;
       final List<dynamic> list = jsonDecode(saved) as List<dynamic>;
-      if (!mounted) return;
+      if (!mounted || gen != _gen) return;
       setState(() {
         // Sent before the restore landed: history is inserted after
         // the greeting, before the new messages. Dropping it let
@@ -16272,6 +16337,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     final String q = raw.trim();
     if (q.isEmpty || _busy || !AdultGate.open) return;
     _box.clear();
+    final int gen = _gen;
     setState(() {
       _chat.add(<String, dynamic>{'r': 'u', 't': q, 'cards': <JavItem>[]});
       _busy = true;
@@ -16282,10 +16348,10 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
       }
     });
     try {
-      await _sendInner(q);
+      await _sendInner(q, gen);
     } catch (e) {
       if (kDebugMode) debugPrint('JAV AI send failed: $e');
-      if (mounted) {
+      if (mounted && gen == _gen) {
         setState(() {
           _busy = false;
           _chat.add(<String, dynamic>{
@@ -16300,7 +16366,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     }
   }
 
-  Future<void> _sendInner(String q) async {
+  Future<void> _sendInner(String q, int gen) async {
     await JavCatalogue.instance.load();
     final JavCatalogue cat = JavCatalogue.instance;
     // Verified evidence first: only catalogue codes may become cards.
@@ -16308,62 +16374,704 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
             r'^(hi|hello|hey|হাই|হ্যালো|আসসালামু|কেমন আছো)[\s!.]*$',
             caseSensitive: false)
         .hasMatch(q);
+    // (7) Bound what retrieval scans: a pasted mega-message must
+    // not make every word/phrase check walk the whole paste.
+    // The full q still goes to the AI/history; only scanning is
+    // capped (first 600 runes carry the ask in practice).
+    final String scanQ = q.runes.length > 600
+        ? String.fromCharCodes(q.runes.take(600))
+        : q;
+    final String ql = scanQ.toLowerCase();
+    // (4) ONE uncensored intent for every evidence path (early,
+    // theme, star, pool). The old wantUnc2 missed 'no mosaic' /
+    // 'মোজাইক নেই', so theme/star evidence ignored those asks.
+    final bool wantUnc = ql.contains('uncensored') ||
+        scanQ.contains('আনসেন্সর') ||
+        scanQ.contains('無修正') ||
+        ql.contains('no mosaic') ||
+        ql.contains('no-mosaic') ||
+        scanQ.contains('মোজাইক নেই') ||
+        scanQ.contains('মোজাইক ছাড়া');
+    // Exact codes named anywhere in the ask (compare asks:
+    // "Meguri vs START-255 konta best"), capped at 3. Reserved
+    // in the evidence merge (6) instead of being pushed out by
+    // theme/star fills, and never uncensored-filtered away: the
+    // user named that code, the packet states its real status.
+    final List<JavItem> exactItems = <JavItem>[];
+    if (!greeting) {
+      final Set<String> exactSeen = <String>{};
+      void addExact(JavItem? it) {
+        if (it != null &&
+            exactItems.length < 3 &&
+            exactSeen.add(it.code)) {
+          exactItems.add(it);
+        }
+      }
+
+      addExact(cat.exact(scanQ));
+      for (final String tok
+          in scanQ.split(RegExp(r'\s+')).take(48)) {
+        if (exactItems.length >= 3) break;
+        if (tok.length >= 5 &&
+            (tok.contains('-') ||
+                RegExp(r'^[A-Za-z]{2,}\d{2,}').hasMatch(tok))) {
+          addExact(cat.exact(tok));
+        }
+      }
+      for (final RegExpMatch m in RegExp(
+              r'\b([A-Za-z][A-Za-z0-9]{1,14}-\d[0-9_-]*|\d{6}-\d{2,3})\b')
+          .allMatches(scanQ)) {
+        if (exactItems.length >= 3) break;
+        addExact(cat.exact(m.group(1) ?? ''));
+      }
+    }
     List<JavItem> evidence = <JavItem>[];
     if (!greeting) {
-      final JavItem? exact = cat.exact(q);
-      evidence = exact != null
-          ? <JavItem>[exact]
-          : cat.search(q, limit: 6);
       // Bangla/type requests ("Uncensored সাজেস্ট করো", married wife)
       // match no English catalogue title, so evidence was empty and
       // the model refused with nothing verified to fall back on.
       // Build evidence from the catalogue itself for those intents.
-      final String ql = q.toLowerCase();
-      final bool wantUnc = ql.contains('uncensored') ||
-          q.contains('আনসেন্সর') ||
-          q.contains('無修正') ||
-          ql.contains('no mosaic') ||
-          q.contains('মোজাইক নেই');
-      if (evidence.isEmpty &&
+      // (4) Filter BEFORE the take: uncensored asks fetch a wide
+      // pool first, so six censored head rows cannot empty it.
+      evidence = exactItems.isNotEmpty
+          ? <JavItem>[...exactItems]
+          : cat
+              .search(scanQ, limit: wantUnc ? 400 : 6)
+              .where((JavItem i) => !wantUnc || i.isUncensored)
+              .take(6)
+              .toList();
+      if (exactItems.isEmpty &&
+          evidence.isEmpty &&
           (ql.contains('married') || ql.contains('wife') ||
-              q.contains('বউ') || q.contains('স্ত্রী'))) {
-        evidence = cat.search('married wife', limit: 6);
-        if (evidence.isEmpty) evidence = cat.search('housewife', limit: 6);
-      }
-      if (wantUnc) {
-        evidence = evidence.where((JavItem i) => i.isUncensored).toList();
+              scanQ.contains('বউ') || scanQ.contains('স্ত্রী'))) {
+        evidence = cat
+            .search('married wife', limit: wantUnc ? 400 : 6)
+            .where((JavItem i) => !wantUnc || i.isUncensored)
+            .take(6)
+            .toList();
+        if (evidence.isEmpty) {
+          evidence = cat
+              .search('housewife', limit: wantUnc ? 400 : 6)
+              .where((JavItem i) => !wantUnc || i.isUncensored)
+              .take(6)
+              .toList();
+        }
       }
       final bool askedType = RegExp(
-              r'দাও|দেখাও|সাজেস্ট|চমক|suggest|recommend|surprise|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর|おすすめ|動画|無修正',
+              r'দাও|দেখাও|সাজেস্ট|চমক|suggest|recommend|surprise|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর|no[ -]mosaic|মোজাইক নেই|মোজাইক ছাড়া|おすすめ|動画|無修正',
               caseSensitive: false)
-          .hasMatch(q);
-      if (evidence.isEmpty && askedType && cat.items.isNotEmpty) {
+          .hasMatch(scanQ);
+      if (exactItems.isEmpty &&
+          evidence.length < 6 &&
+          askedType &&
+          cat.items.isNotEmpty) {
         // Verified pool: proven-uncensored when asked, else any;
         // most sources first (likeliest to play), rotated by chat
         // length so repeat asks do not return the same six.
-        final List<JavItem> pool = <JavItem>[
-          for (final JavItem i in cat.items)
-            if (!wantUnc || i.isUncensored) i
-        ]..sort((JavItem a, JavItem b) =>
-            b.sources.length.compareTo(a.sources.length));
+        // (7) Sliced top-60 scan: the old code built + sorted a
+        // list of the whole 96k catalogue on the UI isolate.
+        // Uncensored filter runs during the scan, before any
+        // limit, so the pool is non-empty whenever proven-
+        // uncensored rows exist at all (4).
+        final List<JavItem> pool = <JavItem>[];
+        for (int idx = 0; idx < cat.items.length; idx++) {
+          final JavItem i = cat.items[idx];
+          if (!wantUnc || i.isUncensored) {
+            if (pool.length < 60 ||
+                i.sources.length > pool.last.sources.length) {
+              int at = pool.length;
+              while (at > 0 &&
+                  pool[at - 1].sources.length < i.sources.length) {
+                at--;
+              }
+              pool.insert(at, i);
+              if (pool.length > 60) pool.removeLast();
+            }
+          }
+          if (idx % 4000 == 3999) {
+            await Future<void>.delayed(Duration.zero);
+            if (gen != _gen) return;
+          }
+        }
         if (pool.isNotEmpty) {
           final int start =
-              (_chat.length * 6) % (pool.length > 60 ? 60 : pool.length);
-          evidence = <JavItem>[
-            for (int k = 0; k < 6 && k < pool.length; k++)
-              pool[(start + k) % pool.length]
-          ];
+              (_chat.length * 6) % pool.length;
+          final Set<String> have = <String>{
+            for (final JavItem i in evidence) i.code
+          };
+          for (int k = 0;
+              k < pool.length && evidence.length < 6;
+              k++) {
+            final JavItem i = pool[(start + k) % pool.length];
+            if (have.add(i.code)) evidence.add(i);
+          }
         }
       }
     }
-    // Catalogue evidence packet: code, uncensored proof, how many
-    // websites carry it, title. The Worker adds web-search info on
-    // top for actress/studio/code facts; cards stay catalogue-only.
-    final String evidenceText = evidence
-        .map((JavItem i) =>
-            '${i.code} | ${i.isUncensored ? 'uncensored' : 'censored/unknown'} | '
-            '${i.sources.length} websites | ${i.title}')
-        .join('\n');
+    // Full-access retrieval (Ruposh 2026-12-26): the packet is
+    // built by searching the WHOLE JAV catalogue + Stars seed for
+    // this question (theme words, actress/star name+aliases,
+    // studio/prefix), so the AI answers from app data instead of
+    // "catalogue-এ পাইনি". Cards stay catalogue-only.
+    final String ql2 = ql;
+    // (7) Cap scanned words: candidate/prefix work is per word.
+    final Set<String> qWords = ql2
+        .split(RegExp(r'[^a-z0-9]+'))
+        .where((String w) => w.isNotEmpty)
+        .take(48)
+        .toSet();
+    // Theme words: cat.search needs every word in one title, so
+    // "mother and teacher" found nothing. Search each theme term
+    // (Bangla/Roman mapped) and rank by term hits + sources.
+    const Map<String, String> themeMap = <String, String>{
+      'mother': 'mother', 'mom': 'mother', 'teacher': 'teacher',
+      'wife': 'wife', 'married': 'married', 'sister': 'sister',
+      'aunt': 'aunt', 'nurse': 'nurse', 'maid': 'maid',
+      'student': 'student', 'office': 'office', 'boss': 'boss',
+      'neighbor': 'neighbor', 'neighbour': 'neighbor',
+      'daughter': 'daughter', 'widow': 'widow',
+      'lesbian': 'lesbian', 'massage': 'massage',
+      'bath': 'bath', 'onsen': 'onsen', 'uniform': 'uniform',
+      'glasses': 'glasses', 'big': 'big', 'bust': 'bust',
+      'tits': 'tits', 'ass': 'ass', 'mature': 'mature',
+      'young': 'young', 'first': 'first', 'virgin': 'virgin',
+      'cheating': 'cheating', 'affair': 'affair',
+    };
+    // Bangla theme words match as standalone tokens (plus common
+    // case suffixes: মাকে/মায়ের, শিক্ষকের, বউয়ের...), never as a
+    // substring: a bare contains-মা fired on তোমার/আমার/মানে, so
+    // almost every Bangla message pulled mother evidence (9).
+    final Set<String> bnTokens = scanQ
+        .split(RegExp(r'[\s,।.!?;:()\[\]{}"“”‘’/\\|_-]+'))
+        .where((String t) => t.isNotEmpty)
+        .toSet();
+    bool bnHas(String word) {
+      const Set<String> suffixes = <String>{
+        'কে', 'র', 'য়ের', 'এর', 'ের', 'দের', 'দেরকে', 'সহ', 'ও', 'ই',
+        'টিকে', 'টির',
+      };
+      for (final String t in bnTokens) {
+        if (t == word) return true;
+        if (t.length > word.length &&
+            t.startsWith(word) &&
+            suffixes.contains(t.substring(word.length))) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    final Set<String> terms = <String>{
+      for (final String w in qWords)
+        if (themeMap[w] != null) themeMap[w]!,
+      if (bnHas('মা') || bnHas('মাদার')) 'mother',
+      if (bnHas('শিক্ষক') || bnHas('শিক্ষিকা') || bnHas('টিচার'))
+        'teacher',
+      if (bnHas('বউ') || bnHas('স্ত্রী')) 'wife',
+      if (bnHas('বোন')) 'sister',
+      if (bnHas('খালা') || bnHas('ফুফু')) 'aunt',
+      if (bnHas('নার্স')) 'nurse',
+      if (scanQ.contains('কাজের মেয়ে') || bnHas('মেইড')) 'maid',
+      if (bnHas('ছাত্রী')) 'student',
+      if (scanQ.contains('বড় বুক')) 'big bust',
+    };
+    // (7) Cap theme terms: a paste full of theme words used to
+    // run one synchronous 96k cat.search per term on the UI
+    // isolate. Now at most 4 terms, ONE sliced pass over the
+    // catalogue scoring every term per row, yielding to the
+    // frame loop every 4000 rows. (4) The uncensored filter
+    // runs during that pass, before ranking/limit, so theme
+    // evidence cannot come back empty while uncensored theme
+    // rows exist deeper in the catalogue (the old search-limit
+    // 800-then-filter dropped them).
+    final List<String> termList = terms.take(4).toList();
+    if (!greeting && termList.isNotEmpty && cat.items.isNotEmpty) {
+      final List<List<String>> termWords = <List<String>>[
+        for (final String t in termList) t.split(' '),
+      ];
+      // Bounded buckets by hit count: top 120 per bucket by
+      // sources, catalogue order kept on ties. No 96k sort.
+      final List<List<JavItem>> buckets = <List<JavItem>>[
+        for (int i = 0; i <= termList.length; i++) <JavItem>[],
+      ];
+      for (int idx = 0; idx < cat.items.length; idx++) {
+        final JavItem i = cat.items[idx];
+        if (!wantUnc || i.isUncensored) {
+          final String hay = '${i.code} ${i.title}'.toLowerCase();
+          int hits = 0;
+          for (final List<String> tw in termWords) {
+            bool ok = true;
+            for (final String w in tw) {
+              if (!hay.contains(w)) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) hits++;
+          }
+          if (hits > 0) {
+            final List<JavItem> bucket = buckets[hits];
+            if (bucket.length < 120 ||
+                i.sources.length > bucket.last.sources.length) {
+              int at = bucket.length;
+              while (at > 0 &&
+                  bucket[at - 1].sources.length <
+                      i.sources.length) {
+                at--;
+              }
+              bucket.insert(at, i);
+              if (bucket.length > 120) bucket.removeLast();
+            }
+          }
+        }
+        if (idx % 4000 == 3999) {
+          await Future<void>.delayed(Duration.zero);
+          if (gen != _gen) return;
+        }
+      }
+      // Multi-term hits first (mother+teacher), then the rest;
+      // theme evidence replaces the random pool fallback but
+      // never the exact codes the user named (6).
+      final List<JavItem> ranked = <JavItem>[
+        for (int h = termList.length; h >= 1; h--) ...buckets[h],
+      ];
+      final List<JavItem> multi = <JavItem>[
+        for (int h = termList.length; h >= 2; h--) ...buckets[h],
+      ];
+      final List<JavItem> themed =
+          (multi.isNotEmpty ? multi : ranked).toList();
+      if (themed.isNotEmpty) {
+        final Set<String> seenCodes = <String>{};
+        evidence = <JavItem>[
+          for (final JavItem i in <JavItem>[
+            ...exactItems,
+            ...themed,
+          ])
+            if (seenCodes.add(i.code)) i,
+        ].take(12).toList();
+      }
+    }
+    // Stars seed match: full name, alias, or a name token the
+    // question carries ("megurir details" -> Meguri Fujiura).
+    final StringBuffer starPacket = StringBuffer();
+    int starsTotal = 0;
+    int starsJav = 0;
+    if (!greeting && RegExp(r'[a-z]{3,}').hasMatch(ql2)) {
+      try {
+        final List<StarItem> stars = await fetchStars()
+            .timeout(const Duration(seconds: 8));
+        if (gen != _gen) return;
+        starsTotal = stars.length;
+        starsJav = stars.where((StarItem s) => s.cat == 'jv').length;
+        // Index built once per stars list (11), in slices that
+        // yield to the frame loop: the old per-message scan did
+        // split + fresh RegExp + contains for all ~50k stars
+        // synchronously on the UI isolate, freezing the typing
+        // animation. A message now only scores index candidates.
+        if (!identical(_starHayFor, stars)) {
+          final int seq = ++_starIndexSeq;
+          final RegExp nonAlnum = RegExp(r'[^a-z0-9]+');
+          List<String> tokensOf(String v) => v
+              .split(nonAlnum)
+              .where((String t) => t.length >= 2)
+              .toList();
+          final List<List<String>> parts = <List<String>>[];
+          final List<List<String>> nameTokens = <List<String>>[];
+          final List<List<String>> aliasTokens = <List<String>>[];
+          final Map<String, List<int>> tokenIndex =
+              <String, List<int>>{};
+          for (int i = 0; i < stars.length; i++) {
+            final StarItem st = stars[i];
+            final List<String> ps = <String>[
+              st.name.toLowerCase(),
+              for (final String a in st.aliases) a.toLowerCase(),
+            ];
+            final List<String> nt = tokensOf(ps.first);
+            final List<String> at = <String>[
+              for (final String aL in ps.skip(1)) ...tokensOf(aL),
+            ];
+            parts.add(ps);
+            nameTokens.add(nt);
+            aliasTokens.add(at);
+            for (final String t in <String>{...nt, ...at}) {
+              (tokenIndex[t] ??= <int>[]).add(i);
+            }
+            if (i % 4000 == 3999) {
+              await Future<void>.delayed(Duration.zero);
+            }
+          }
+          // A newer build (seed -> merged list) wins; an older
+          // in-flight build must not overwrite it afterwards.
+          if (seq == _starIndexSeq) {
+            _starHayFor = stars;
+            _starParts = parts;
+            _starNameTokens = nameTokens;
+            _starAliasTokens = aliasTokens;
+            _starTokenIndex = tokenIndex;
+          }
+        }
+        if (gen != _gen) return;
+        // (5) Common/theme/ask words are not name evidence: a
+        // short ask ("mother video dao") used to token-match a
+        // star whose name merely contains that word (score 30,
+        // tokenOnlyOk on short asks) and her videos replaced
+        // the theme evidence. Such tokens neither generate
+        // candidates nor score; a real full-name/alias phrase
+        // hit still counts via its uncommon tokens.
+        const Set<String> commonWords = <String>{
+          'mother', 'mom', 'teacher', 'wife', 'married',
+          'sister', 'aunt', 'nurse', 'maid', 'student',
+          'office', 'boss', 'neighbor', 'neighbour',
+          'daughter', 'widow', 'lesbian', 'massage', 'bath',
+          'onsen', 'uniform', 'glasses', 'big', 'bust',
+          'tits', 'ass', 'mature', 'young', 'first', 'virgin',
+          'cheating', 'affair', 'video', 'videos', 'suggest',
+          'recommend', 'surprise', 'details', 'detail',
+          'actress', 'star', 'code', 'codes', 'uncensored',
+          'mosaic', 'censored', 'best', 'new', 'hot', 'love',
+          'girl', 'girls', 'woman', 'women', 'man', 'men',
+          'sex', 'jav', 'watch', 'show', 'give', 'dao', 'de',
+          'konta', 'compare', 'versus', 'vs', 'ai',
+        };
+        bool tokenHit(String token) => token.length >= 3 &&
+            !commonWords.contains(token) &&
+            qWords.any((String w) =>
+                w == token ||
+                (token.length >= 4 && w.startsWith(token)));
+        // Full name/alias counts only at a word boundary: an
+        // alias "meguri" sitting inside "megurir" scored 90 and
+        // beat the real Meguri Fujiura name-token hit (10).
+        bool phraseHit(String phrase) {
+          bool alnumAt(int i) {
+            if (i < 0 || i >= ql2.length) return false;
+            final int c = ql2.codeUnitAt(i);
+            return (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+          }
+
+          int from = 0;
+          while (true) {
+            final int at = ql2.indexOf(phrase, from);
+            if (at < 0) return false;
+            if (!alnumAt(at - 1) &&
+                !alnumAt(at + phrase.length)) {
+              return true;
+            }
+            from = at + 1;
+          }
+        }
+        // Candidates: exact token, plus any indexed token that
+        // is a >=4-char prefix of a question word ("megurir"
+        // -> token "meguri"). Full-name/alias hits surface via
+        // their tokens and are verified by contains below.
+        // (7) qWords is capped, common words generate nothing,
+        // and over-long paste tokens do no prefix expansion.
+        final Set<int> candidates = <int>{};
+        for (final String w in qWords) {
+          if (w.length < 3 || w.length > 32) continue;
+          if (commonWords.contains(w)) continue;
+          candidates.addAll(_starTokenIndex[w] ?? const <int>[]);
+          for (int len = w.length - 1; len >= 4; len--) {
+            candidates.addAll(
+                _starTokenIndex[w.substring(0, len)] ??
+                    const <int>[]);
+          }
+        }
+        // Token-only hit on a long theme question ("mother and
+        // teacher...") is usually a stage-name coincidence;
+        // full-name/alias hits always count.
+        final bool tokenOnlyOk = qWords.length <= 4 ||
+            ql2.contains('details') ||
+            ql2.contains('actress') ||
+            scanQ.contains('বিস্তারিত') ||
+            scanQ.contains('অভিনেত্রী');
+        // A phrase made only of common words ("Young Wife")
+        // is a theme ask, not name evidence (5): it needs at
+        // least one uncommon token to score as a phrase.
+        final RegExp nonAlnumSplit = RegExp(r'[^a-z0-9]+');
+        bool phraseSignal(String phrase) => phrase
+            .split(nonAlnumSplit)
+            .any((String t) =>
+                t.length >= 3 && !commonWords.contains(t));
+        final List<(int, int, StarItem)> scored =
+            <(int, int, StarItem)>[];
+        final List<int> candidateList = candidates.toList();
+        for (int ci = 0; ci < candidateList.length; ci++) {
+          final int i = candidateList[ci];
+          if (i < stars.length && i < _starParts.length) {
+            final StarItem s = stars[i];
+            final List<String> parts = _starParts[i];
+            final String nameL = parts.first;
+            // (5) Best single phrase only: alias hits used to
+            // stack +90 each, so two aliases (180) beat a real
+            // full-name hit (100). Alias contribution is capped
+            // at one 90; full name stays 100, never summed.
+            int phraseScore = 0;
+            if (nameL.length >= 4 &&
+                phraseSignal(nameL) &&
+                phraseHit(nameL)) {
+              phraseScore = 100;
+            }
+            for (final String aL in parts.skip(1).take(12)) {
+              if (aL.length >= 4 &&
+                  phraseSignal(aL) &&
+                  phraseHit(aL)) {
+                if (phraseScore < 90) phraseScore = 90;
+                break;
+              }
+            }
+            // Token score is capped too, below any phrase hit:
+            // distinct uncommon name tokens 30/55/80, alias
+            // tokens 20/35/50. Common-word tokens score 0 (5).
+            int tokenScore = 0;
+            final int nameHits = _starNameTokens[i]
+                .toSet()
+                .where(tokenHit)
+                .length;
+            if (nameHits > 0) {
+              tokenScore = 30 + 25 * (nameHits - 1);
+              if (tokenScore > 80) tokenScore = 80;
+            } else {
+              final int aliasHits = _starAliasTokens[i]
+                  .toSet()
+                  .where(tokenHit)
+                  .length;
+              if (aliasHits > 0) {
+                tokenScore = 20 + 15 * (aliasHits - 1);
+                if (tokenScore > 50) tokenScore = 50;
+              }
+            }
+            final int score =
+                phraseScore > tokenScore ? phraseScore : tokenScore;
+            if (score >= 90 || (score >= 30 && tokenOnlyOk)) {
+              scored.add((score + (s.cat == 'jv' ? 5 : 0), i, s));
+            }
+          }
+          // (7) A common surname can candidate thousands of
+          // stars; score in slices, never one UI-isolate block.
+          if (ci % 500 == 499) {
+            await Future<void>.delayed(Duration.zero);
+            if (gen != _gen) return;
+          }
+        }
+        // Seed order breaks score ties (Dart sort is unstable;
+        // an equal-score swap could drop the real match).
+        scored.sort(((int, int, StarItem) x, (int, int, StarItem) y) {
+          final int c = y.$1.compareTo(x.$1);
+          return c != 0 ? c : x.$2.compareTo(y.$2);
+        });
+        // Best star first (10): collect each star's videos in
+        // score order and merge once. The old loop replaced the
+        // evidence head per star, so the LOWEST-score of the
+        // top 3 ended up owning the cards and the real match
+        // (Meguri) was lost.
+        final List<List<JavItem>> starLists = <List<JavItem>>[];
+        int starRank = 0;
+        for (final (int, int, StarItem) hit in scored.take(3)) {
+          final StarItem s = hit.$3;
+          starRank++;
+          // Every seed field except photo URLs / id: bio, born,
+          // measurements, studios, socials, counts — all of it.
+          final Map<String, dynamic> raw = <String, dynamic>{
+            for (final MapEntry<String, dynamic> e in s.raw.entries)
+              if (!const <String>{
+                'i', 'fi', 'photo', 'avatar', 'img', 'cover',
+                'photos', 'gallery', 'pics', 'id'
+              }.contains(e.key))
+                e.key: e.value,
+          };
+          String dump = jsonEncode(raw);
+          // Per-star budget (13): best match keeps the detail,
+          // runners-up cannot crowd the evidence codes out.
+          final int dumpCap = starRank == 1 ? 1200 : 500;
+          if (dump.length > dumpCap) {
+            dump = dump.substring(0, dumpCap);
+          }
+          // (7) Reuse the catalogue actress index: prepareActress
+          // is instant when indexed and a sliced (yielding) scan
+          // when not, so byActress/actressCount below never run
+          // a synchronous 96k title scan per alias. Aliases are
+          // capped at 4 and common-word aliases are skipped
+          // (they would pull theme rows in as "hers").
+          final List<String> aliasPool = <String>[
+            for (final String al in s.aliases)
+              if (al.trim().length >= 4 &&
+                  al.trim().toLowerCase() !=
+                      s.name.trim().toLowerCase() &&
+                  !commonWords
+                      .contains(al.trim().toLowerCase()))
+                al,
+          ];
+          // The alias the user actually typed goes first, so
+          // the cap cannot drop the matching one.
+          final List<String> useAliases = <String>[
+            for (final String al in aliasPool)
+              if (phraseHit(al.trim().toLowerCase())) al,
+            for (final String al in aliasPool)
+              if (!phraseHit(al.trim().toLowerCase())) al,
+          ].take(4).toList();
+          await cat.prepareActress(s.name);
+          if (gen != _gen) return;
+          for (final String al in useAliases) {
+            await cat.prepareActress(al);
+            if (gen != _gen) return;
+          }
+          // (4) Filter BEFORE the limit: fetch her full indexed
+          // list, keep proven-uncensored when asked, sort, and
+          // only then cap at 24. The old limit-80-then-no-filter
+          // returned censored rows (or, filtered later, none)
+          // even when she has uncensored videos deeper down.
+          final List<JavItem> hers = <JavItem>[
+            ...cat.byActress(s.name, limit: 1 << 30),
+            for (final String al in useAliases)
+              ...cat.byActress(al, limit: 1 << 30),
+          ];
+          final Set<String> seenCodes = <String>{};
+          hers.retainWhere((JavItem i) =>
+              (!wantUnc || i.isUncensored) &&
+              seenCodes.add(i.code));
+          hers.sort((JavItem x, JavItem y) =>
+              y.sources.length.compareTo(x.sources.length));
+          starPacket.writeln(
+              'STAR (Stars seed): ${s.name} | cat=${s.cat} | '
+              'aliases=${s.aliases.join(', ')} | '
+              'catalogue videos=${cat.actressCount(s.name)} | '
+              'seed fields: $dump');
+          starLists.add(hers.take(24).toList());
+        }
+        final List<List<JavItem>> activeStars = <List<JavItem>>[
+          for (final List<JavItem> l in starLists)
+            if (l.isNotEmpty) l,
+        ];
+        if (activeStars.isNotEmpty) {
+          // (6) Reserve slots: the best star used to fill all
+          // 12 evidence rows, so a compare ask's second star
+          // (and any exact code) never reached the packet.
+          // Cap per star when another star/code is present
+          // (2 stars 8+4, 3 stars 6+3+3, star+code 8), exact
+          // codes first, then prior theme evidence, then any
+          // leftover star rows fill what is still empty.
+          final List<int> caps = activeStars.length >= 3
+              ? <int>[6, 3, 3]
+              : activeStars.length == 2
+                  ? <int>[8, 4]
+                  : exactItems.isNotEmpty
+                      ? <int>[8]
+                      : <int>[12];
+          // Shrink the largest cap until stars + exact codes
+          // fit 12, so every reserved party keeps slots.
+          while (caps.fold<int>(0, (int a, int b) => a + b) >
+              12 - exactItems.length) {
+            int big = 0;
+            for (int i = 1; i < caps.length; i++) {
+              if (caps[i] > caps[big]) big = i;
+            }
+            if (caps[big] <= 2) break;
+            caps[big]--;
+          }
+          final List<JavItem> merged = <JavItem>[];
+          final Set<String> mergedSeen = <String>{};
+          void addMerged(JavItem i) {
+            if (merged.length < 12 && mergedSeen.add(i.code)) {
+              merged.add(i);
+            }
+          }
+
+          for (final JavItem i in exactItems) {
+            addMerged(i);
+          }
+          for (int si = 0; si < activeStars.length; si++) {
+            for (final JavItem i in activeStars[si].take(caps[si])) {
+              addMerged(i);
+            }
+          }
+          for (final JavItem i in evidence) {
+            addMerged(i);
+          }
+          for (final List<JavItem> l in activeStars) {
+            for (final JavItem i in l) {
+              addMerged(i);
+            }
+          }
+          evidence = merged;
+        }
+      } catch (e) {
+        if (kDebugMode) debugPrint('JAV AI stars retrieval failed: $e');
+      }
+    }
+    // Studio / code-prefix match over the whole catalogue.
+    final StringBuffer studioPacket = StringBuffer();
+    if (!greeting && cat.loaded) {
+      final Map<String, int> prefixCounts = <String, int>{
+        for (final MapEntry<String, int> e in cat.studios())
+          e.key: e.value
+      };
+      for (final String w in qWords) {
+        final String up = w.toUpperCase();
+        final int? n = prefixCounts[up];
+        if (n != null && up.length >= 2) {
+          final List<JavItem> top = cat.byPrefix(up, limit: 80)
+            ..sort((JavItem x, JavItem y) =>
+                y.sources.length.compareTo(x.sources.length));
+          studioPacket.writeln(
+              'PREFIX/STUDIO $up: $n catalogue videos; top codes: '
+              '${top.take(8).map((JavItem i) => i.code).join(', ')}');
+        }
+      }
+      for (final String st in cat.javStudios) {
+        if (st.length >= 4 && ql2.contains(st.toLowerCase())) {
+          studioPacket.writeln('JAV STUDIO in app list: $st '
+              '(of ${cat.javStudios.length} studios)');
+        }
+      }
+    }
+    if (_srcTotalFor != cat.items.length) {
+      _srcTotalFor = cat.items.length;
+      _srcTotal = cat.items
+          .fold<int>(0, (int sum, JavItem i) => sum + i.sources.length);
+    }
+    // Packet budget (13): evidence codes come FIRST after the
+    // header and every section is capped, so the 7500-char
+    // ceiling can only trim star/studio detail at the tail —
+    // never the codes the AI must name. Old order (star dump +
+    // studio, codes last) cut the codes off entirely.
+    String capLines(String text, int cap) {
+      if (text.length <= cap) return text;
+      final String cut = text.substring(0, cap);
+      final int nl = cut.lastIndexOf('\n');
+      return nl > 0 ? cut.substring(0, nl) : cut;
+    }
+
+    final String evidenceLines = capLines(
+        evidence.map((JavItem i) {
+          final Set<String> sites = <String>{
+            for (final JavSource s in i.sources) s.name
+          };
+          final String actress = actressOfTitle(i.title);
+          final String title = i.title.length > 140
+              ? i.title.substring(0, 140)
+              : i.title;
+          return '${i.code} | ${i.isUncensored ? 'uncensored' : 'censored/unknown'} | '
+              '${i.sources.length} websites (${sites.take(8).join(', ')})'
+              '${i.durationSec > 0 ? ' | ${i.durationSec ~/ 60} min' : ''}'
+              '${actress.isEmpty ? '' : ' | actress: $actress'} | $title';
+        }).join('\n'),
+        3400);
+    String evidenceText = <String>[
+      'CATALOGUE ACCESS: ${cat.items.length} JAV codes, '
+          '$_srcTotal sources, ${cat.prefixes.length} code '
+          'prefixes/studios, ${cat.javStudios.length} JAV studios'
+          '${starsTotal > 0 ? ', Stars seed $starsTotal stars ($starsJav JAV)' : ''}. '
+          'Below is retrieval from that full data for this question.',
+      'EVIDENCE CODES:',
+      if (evidenceLines.isNotEmpty) evidenceLines,
+      if (starPacket.isNotEmpty)
+        capLines(starPacket.toString().trim(), 3300),
+      if (studioPacket.isNotEmpty)
+        capLines(studioPacket.toString().trim(), 500),
+    ].join('\n');
+    if (evidenceText.length > 7500) {
+      evidenceText = evidenceText.substring(0, 7500);
+    }
     final List<Map<String, String>> history = _chat
         .map((Map<String, dynamic> m) =>
             <String, String>{'r': '${m['r']}', 't': '${m['t']}'})
@@ -16371,6 +17079,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     String reply = greeting
         ? ''
         : await javAiReply(q, history, evidence: evidenceText);
+    if (!mounted || gen != _gen) return; // new chat meanwhile
     // Cards: codes named in the reply that exist in the catalogue,
     // max 6. If the Worker named none, fall back to the evidence list
     // only when the user actually asked for suggestions.
@@ -16383,7 +17092,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
       if (it != null && seen.add(it.code) && cards.length < 6) cards.add(it);
     }
     final bool asked = RegExp(
-            r'দাও|দেখাও|সাজেস্ট|চমক|suggest|recommend|surprise|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর|married|wife|おすすめ|動画|無修正|人妻',
+            r'দাও|দেখাও|সাজেস্ট|চমক|suggest|recommend|surprise|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর|no[ -]mosaic|মোজাইক নেই|মোজাইক ছাড়া|married|wife|details|বিস্তারিত|সম্পর্কে|actress|অভিনেত্রী|studio|স্টুডিও|おすすめ|動画|無修正|人妻',
             caseSensitive: false)
         .hasMatch(q);
     if (cards.isEmpty && asked && evidence.isNotEmpty) {
@@ -16432,7 +17141,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
                   '今回は答えが届かなかった。もう一度送って ― 女優かタイプを言えば'
                       '確認済みコードを持ってくるよ。');
     }
-    if (!mounted) return;
+    if (!mounted || gen != _gen) return;
     setState(() {
       _busy = false;
       _chat.add(<String, dynamic>{'r': 'm', 't': reply, 'cards': cards});
@@ -16490,13 +17199,31 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     // grows the panel goes and the chips sit above the input.
     final bool fresh = _chat.length <= 1 && !_busy;
     return Scaffold(
-      appBar: AppBar(title: const Text('JAV AI')),
+      appBar: AppBar(
+        title: const Text('JAV AI'),
+        actions: <Widget>[
+          IconButton(
+            tooltip: _uiText('New chat', 'নতুন চ্যাট', '新しいチャット'),
+            icon: const Icon(Icons.add),
+            onPressed: _newChat,
+          ),
+        ],
+      ),
       body: Column(
         children: <Widget>[
           Expanded(
             child: ListView.builder(
               controller: _scroll,
-              padding: const EdgeInsets.all(12),
+              // Whole chat scrolls as one: SelectableText inside
+              // each bubble had its own inner scroll (video
+              // 2026-12-26: greeting/user fixed, bubble text
+              // scrolled clipped inside the card, cards below
+              // unreachable). Plain Text + long-press copy below.
+              physics: const AlwaysScrollableScrollPhysics(
+                  parent: BouncingScrollPhysics()),
+              keyboardDismissBehavior:
+                  ScrollViewKeyboardDismissBehavior.onDrag,
+              padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
               itemCount: _chat.length + (fresh ? 1 : 0),
               itemBuilder: (BuildContext context, int i) {
                 if (i >= _chat.length) {
@@ -16543,7 +17270,17 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
-                          SelectableText('${m['t']}'),
+                          GestureDetector(
+                            onLongPress: () {
+                              Clipboard.setData(
+                                  ClipboardData(text: '${m['t']}'));
+                              ScaffoldMessenger.of(context)
+                                  .showSnackBar(SnackBar(
+                                      content: Text(_uiText(
+                                          'Copied', 'কপি হয়েছে', 'コピーした'))));
+                            },
+                            child: Text('${m['t']}'),
+                          ),
                           for (final JavItem it in cards)
                             ListTile(
                               dense: true,

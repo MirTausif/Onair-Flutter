@@ -9775,6 +9775,189 @@ String _serverLabel(String url, int index) {
   return 'Server ${index + 1}';
 }
 
+/// JavGG twin-mirror identity (must-fix 5): the .co twin page was
+/// scraped whole-page with no code check, so a redirect/related
+/// page could seat another video's servers and probe them green.
+/// Identity zones ONLY (title / h1 / og:title / canonical / og:url)
+/// — the wanted code sitting in a Related list proves nothing.
+String _javggSlugCode(String slug) {
+  final String t = slug.trim().toLowerCase();
+  final RegExpMatch? fc2 =
+      RegExp(r'^fc2-?ppv-(\d+)(?:-|$)').firstMatch(t);
+  if (fc2 != null) return 'FC2PPV-${fc2.group(1)}';
+  final RegExpMatch? date =
+      RegExp(r'^(\d{6})-(\d{2,3})(?:-|$)').firstMatch(t);
+  if (date != null) return '${date.group(1)}-${date.group(2)}';
+  final RegExpMatch? m = RegExp(
+          r'^(?=[a-z0-9]*[a-z])([a-z0-9]{2,15})-(\d[0-9_]*(?:[a-z]\d*)?)(?:-|$)')
+      .firstMatch(t);
+  if (m != null) return normalizeCode('${m.group(1)}-${m.group(2)}');
+  return '';
+}
+
+bool _javggSameCode(String a, String b) {
+  final String x = a.toUpperCase().replaceAll('-MR', '');
+  final String y = b.toUpperCase().replaceAll('-MR', '');
+  if (x.isEmpty || y.isEmpty) return false;
+  if (x == y) return true;
+  // Leading-zero pad variants are the same code (SSIS-001/0001).
+  final RegExp pad = RegExp(r'^([A-Z][A-Z0-9]*?)-0*(\d+)$');
+  final RegExpMatch? mx = pad.firstMatch(x);
+  final RegExpMatch? my = pad.firstMatch(y);
+  return mx != null &&
+      my != null &&
+      mx.group(1) == my.group(1) &&
+      int.tryParse(mx.group(2) ?? '') ==
+          int.tryParse(my.group(2) ?? '');
+}
+
+/// Every code in one identity zone, whole-token only: the
+/// digit run is taken entire (SSIS-1234 never yields SSIS-123)
+/// and a code glued to more letters/digits (SSIS-123abc,
+/// FC2-PPV-123x) yields nothing. All codes, not just the
+/// first: a title carrying the wanted code after another
+/// code must still verify, and WrongCode must see them all.
+List<String> _javggZoneCodes(String zone) {
+  final List<String> codes = <String>[];
+  for (final RegExpMatch m in RegExp(
+          r'(?<![A-Za-z0-9])fc2[-\s]?ppv[-\s]?(\d+)(?![A-Za-z0-9])',
+          caseSensitive: false)
+      .allMatches(zone)) {
+    codes.add('FC2PPV-${m.group(1)}');
+  }
+  const Set<String> wordPrefixes = <String>{
+    'part', 'step', 'vol', 'volume', 'episode', 'ep', 'season',
+    'chapter', 'page', 'ver', 'version', 'type', 'scene', 'act',
+  };
+  for (final RegExpMatch m in RegExp(
+          r'\b([A-Za-z][A-Za-z0-9]{0,14}-\d[0-9_-]*[A-Za-z]?|\d{6}-\d{2,3})\b')
+      .allMatches(zone)) {
+    final String cand = normalizeCode(m.group(1) ?? '');
+    if (cand.isEmpty) continue;
+    final int dash = cand.indexOf('-');
+    if (dash <= 0) continue;
+    if (wordPrefixes.contains(cand.substring(0, dash).toLowerCase())) {
+      continue;
+    }
+    final int digits =
+        cand.substring(dash + 1).replaceAll(RegExp(r'[^0-9]'), '').length;
+    if (digits < 2) continue;
+    codes.add(cand);
+  }
+  return codes;
+}
+
+/// Boundary slug identity (must-fix 1): a plain substring
+/// check let slug ssis-123 verify a SSIS-1234 twin page (and
+/// ssis-123-foo verify ssis-123-foobar). A URL zone
+/// (canonical / og:url) verifies only when the slug is a
+/// whole path segment — a query/fragment mention proves
+/// nothing. A text zone (title / h1 / og:title) verifies
+/// only on a whole-token occurrence: no letter/digit/'-'/'_'
+/// glued to either side, so a longer code/slug containing
+/// the wanted one as a prefix/suffix never matches. The
+/// same-code twin whose slug merely adds a suffix
+/// (ssis-123-english) still verifies via _javggZoneCodes.
+bool _javggSlugInZone(String zone, String slug) {
+  final String want = slug.trim().toLowerCase();
+  if (want.isEmpty) return false;
+  final String z = zone.trim();
+  final Uri? uri = Uri.tryParse(z);
+  if (uri != null &&
+      (uri.scheme == 'http' || uri.scheme == 'https') &&
+      uri.host.isNotEmpty) {
+    return uri.pathSegments
+        .any((String seg) => seg.toLowerCase() == want);
+  }
+  final String hay = z.toLowerCase();
+  bool glued(String ch) =>
+      ch == '-' ||
+      ch == '_' ||
+      (ch.codeUnitAt(0) >= 97 && ch.codeUnitAt(0) <= 122) ||
+      (ch.codeUnitAt(0) >= 48 && ch.codeUnitAt(0) <= 57);
+  int from = 0;
+  while (true) {
+    final int at = hay.indexOf(want, from);
+    if (at < 0) return false;
+    final int end = at + want.length;
+    final bool beforeOk = at == 0 || !glued(hay[at - 1]);
+    final bool afterOk = end >= hay.length || !glued(hay[end]);
+    if (beforeOk && afterOk) return true;
+    from = at + 1;
+  }
+}
+
+List<String> _javggIdentityZones(String html) {
+  final List<String> zones = <String>[];
+  for (final RegExpMatch m in RegExp(r'<title[^>]*>(.*?)</title>',
+          caseSensitive: false, dotAll: true)
+      .allMatches(html)) {
+    zones.add(_stripTags(m.group(1) ?? ''));
+  }
+  for (final RegExpMatch m in RegExp(r'<h1[^>]*>(.*?)</h1>',
+          caseSensitive: false, dotAll: true)
+      .allMatches(html)) {
+    zones.add(_stripTags(m.group(1) ?? ''));
+  }
+  String? attr(String tag, String name) => RegExp(
+          '$name\\s*=\\s*["\']([^"\']*)["\']',
+          caseSensitive: false)
+      .firstMatch(tag)
+      ?.group(1);
+  for (final RegExpMatch m
+      in RegExp(r'<meta[^>]+>', caseSensitive: false).allMatches(html)) {
+    final String tag = m.group(0) ?? '';
+    final String kind =
+        (attr(tag, 'property') ?? attr(tag, 'name') ?? '')
+            .toLowerCase();
+    if (kind == 'og:title' ||
+        kind == 'twitter:title' ||
+        kind == 'og:url') {
+      final String? v = attr(tag, 'content');
+      if (v != null && v.isNotEmpty) zones.add(_unescape(v));
+    }
+  }
+  for (final RegExpMatch m
+      in RegExp(r'<link[^>]+>', caseSensitive: false).allMatches(html)) {
+    final String tag = m.group(0) ?? '';
+    if ((attr(tag, 'rel') ?? '').toLowerCase().contains('canonical')) {
+      final String? v = attr(tag, 'href');
+      if (v != null && v.isNotEmpty) zones.add(_unescape(v));
+    }
+  }
+  return zones;
+}
+
+bool _javggPageVerified(String html, String slug) {
+  if (slug.trim().isEmpty) return false;
+  final String want = _javggSlugCode(slug);
+  for (final String z in _javggIdentityZones(html)) {
+    if (_javggSlugInZone(z, slug)) return true;
+    if (want.isNotEmpty &&
+        _javggZoneCodes(z)
+            .any((String c) => _javggSameCode(c, want))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Proven OTHER video: identity zones carry a code, none of them
+/// is the wanted one, and the wanted slug is nowhere in identity.
+bool _javggPageWrongCode(String html, String slug) {
+  final String want = _javggSlugCode(slug);
+  if (want.isEmpty) return false;
+  bool sawCode = false;
+  for (final String z in _javggIdentityZones(html)) {
+    if (_javggSlugInZone(z, slug)) return false;
+    for (final String code in _javggZoneCodes(z)) {
+      if (_javggSameCode(code, want)) return false;
+      sawCode = true;
+    }
+  }
+  return sawCode;
+}
+
 /// Extract every server from a title page: direct m3u8/mp4 streams first
 /// (highest quality first — PissVids/AnalVids primary rule), then embeds.
 /// Landing HTML is never returned as a stream. A blocked/dead main
@@ -9956,6 +10139,11 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
     // BJP, .icu for GIGA) merge first.
     final Map<String, List<AdultServer>> mirrorRows =
         <String, List<AdultServer>>{};
+    // Must-fix 6: one total deadline for every mirror leg. Each
+    // leg's page resolve is budget-capped to end by 28 s (fetch /
+    // render shrink to fit, never stack past it), and the wait
+    // below runs to 29 s — inside raceResolve's 30 s cap.
+    final Stopwatch mirrorClock = Stopwatch()..start();
     final List<Future<void>> mirrorJobs = <Future<void>>[
       for (final String u in burls)
         () async {
@@ -9995,7 +10183,12 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
             mirrorRows[u] = clean(await _resolveServersPage(
                 JavSource(source.site, legUrl, source.tier,
                     proven: source.uncensored),
-                legUrl));
+                legUrl,
+                // Clamp >= 1: budgetSec 0 means unbounded in
+                // _resolveServersPage, a late leg must shrink,
+                // never fall back to the old stacking.
+                budgetSec: max(
+                    1, 28 - mirrorClock.elapsed.inSeconds)));
           } catch (_) {
             mirrorRows[u] = <AdultServer>[];
           }
@@ -10012,13 +10205,49 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
     ];
     final int meIdx = meIdxs.isEmpty ? -1 : meIdxs.first;
     if (meIdx >= 0) {
-      await Future.wait(<Future<void>>[
-        for (final int i in meIdxs) mirrorJobs[i],
-      ]).timeout(const Duration(seconds: 22), onTimeout: () => <void>[]);
-      // Short grace for a mirror finishing just behind .me so
-      // its extra servers merge too; never past the 30 s cap.
-      await Future.wait(mirrorJobs)
-          .timeout(const Duration(seconds: 4), onTimeout: () => <void>[]);
+      // Must-fix 6 (BJP JQJ-013 / GIGA PETS-046): the old wait
+      // was preferred-leg (26 s) + a flat 2 s grace, so a
+      // preferred leg that finished EMPTY fast (2 s wall/404)
+      // ended the wait at 4 s and the other mirror's real rows,
+      // still in flight, were dropped whole. Total deadline
+      // instead: return early only when every leg is done, or
+      // the preferred legs are done AND some leg has rows AND
+      // 2 s grace passed since both facts were true; otherwise
+      // wait to 29 s total. A fast-empty preferred leg can no
+      // longer kill a slow real mirror, and a fast real
+      // preferred leg still returns at +2 s, not at 29 s.
+      final List<bool> mirrorDone =
+          List<bool>.filled(burls.length, false);
+      for (int i = 0; i < mirrorJobs.length; i++) {
+        final int idx = i;
+        unawaited(mirrorJobs[idx]
+            .then((_) => mirrorDone[idx] = true));
+      }
+      int prefDoneAtMs = -1;
+      int firstRowsAtMs = -1;
+      while (true) {
+        final int elMs = mirrorClock.elapsedMilliseconds;
+        final bool prefDone =
+            meIdxs.every((int i) => mirrorDone[i]);
+        final bool anyRows = mirrorRows.values
+            .any((List<AdultServer> r) => r.isNotEmpty);
+        if (prefDone && prefDoneAtMs < 0) prefDoneAtMs = elMs;
+        if (anyRows && firstRowsAtMs < 0) firstRowsAtMs = elMs;
+        if (mirrorDone.every((bool d) => d) || elMs >= 29000) {
+          break;
+        }
+        if (prefDone &&
+            anyRows &&
+            elMs >=
+                (prefDoneAtMs > firstRowsAtMs
+                        ? prefDoneAtMs
+                        : firstRowsAtMs) +
+                    2000) {
+          break;
+        }
+        await Future<void>.delayed(
+            const Duration(milliseconds: 250));
+      }
     } else {
       await Future.wait(mirrorJobs)
           .timeout(const Duration(seconds: 26), onTimeout: () => <void>[]);
@@ -10038,6 +10267,102 @@ Future<List<AdultServer>> resolveServers(JavSource source) async {
       }
     }
     return merged;
+  }
+  // JavGG WP title only (phone PPV-5028158 Failed 2026-12-26,
+  // website Video Sources = Part 1/2 x f4scom/vidhide/vidara/
+  // dood): javgg.net answers the Checking Browser wall, and
+  // the only backup lane was javgg.com, whose KVS search has
+  // no exact FC2 card (live 2026-12-26) and whose /jav/ path
+  // transplant is skipped below — so one walled .net render
+  // meant Failed beside a working website. javgg.co is the
+  // same WP catalogue at the same /jav/<slug>/ path (search
+  // crawl: javgg.co/jav/fc2-ppv-5015048/ with the same Video
+  // Sources list). Race the twin mirror beside the source
+  // host, source leg first, merged deduped by playUrl. The
+  // twin starts only if the source leg has not seated rows
+  // in 6 s, so a cleared fast page never burns a second
+  // hidden-render slot; a walled source leg (403 + 14 s
+  // challenge render) overlaps the twin instead of stacking
+  // past raceResolve's 30 s cap. javgg.com KVS sources keep
+  // the serial path below untouched.
+  if (source.site == 'javgg') {
+    final Uri? guri = Uri.tryParse(source.url);
+    final String ghost = (guri?.host ?? '').toLowerCase();
+    if (guri != null &&
+        (ghost.contains('javgg.net') || ghost.contains('javgg.co')) &&
+        guri.path.startsWith('/jav/')) {
+      final String twinHost =
+          ghost.contains('javgg.net') ? 'javgg.co' : 'javgg.net';
+      final String twinUrl = 'https://$twinHost${guri.path}'
+          '${guri.hasQuery ? '?${guri.query}' : ''}';
+      final Map<String, List<AdultServer>> ggRows =
+          <String, List<AdultServer>>{};
+      // Must-fix 5 timing: twin worst case was 6 s delay + 6 s
+      // fetch + 14 s render + 7 s queue = 33 s, but the wait
+      // ended at 6+22 = 28 s, dropping exactly the queued twin
+      // the lane exists for (FC2-PPV-5028158, 8 website
+      // servers). One total deadline now: the twin leg is
+      // budget-capped to end by 28 s from here (its fetch/render
+      // shrink to fit; a fast wall answer still leaves the full
+      // 14 s challenge render), and the wait runs to 29 s total,
+      // inside raceResolve's 30 s cap. The twin leg also carries
+      // the slug identity check (verifyJavggSlug): its rows seat
+      // only when the twin page's title/canonical proves the
+      // exact code, never from a redirect/related page. The main
+      // leg (catalogue/search URL) is unchanged.
+      final Stopwatch ggClock = Stopwatch()..start();
+      final String ggSlug = guri.pathSegments.length >= 2
+          ? guri.pathSegments[1]
+          : '';
+      Future<void> ggLeg(String legUrl, {bool twin = false}) async {
+        // Empty slug = no identity to verify a twin against:
+        // verifyJavggSlug '' means "main leg, no check" inside
+        // _resolveServersPage, so a twin leg started with an
+        // empty slug would scrape and seat wholly unverified
+        // rows. No twin scrape, no twin rows (must-fix 1).
+        if (twin && ggSlug.trim().isEmpty) {
+          ggRows[legUrl] = <AdultServer>[];
+          return;
+        }
+        try {
+          ggRows[legUrl] = clean(await _resolveServersPage(
+              JavSource(source.site, legUrl, source.tier,
+                  proven: source.uncensored),
+              legUrl,
+              verifyJavggSlug: twin ? ggSlug : '',
+              budgetSec: twin
+                  ? max(1, 28 - ggClock.elapsed.inSeconds)
+                  : 0));
+        } catch (_) {
+          ggRows[legUrl] = <AdultServer>[];
+        }
+      }
+
+      final Future<void> mainLeg = ggLeg(source.url);
+      await mainLeg.timeout(const Duration(seconds: 6),
+          onTimeout: () {});
+      if (ggSlug.trim().isNotEmpty &&
+          (ggRows[source.url] ?? <AdultServer>[]).isEmpty) {
+        final int ggLeftSec = 29 - ggClock.elapsed.inSeconds;
+        if (ggLeftSec > 0) {
+          await Future.wait(
+                  <Future<void>>[mainLeg, ggLeg(twinUrl, twin: true)])
+              .timeout(Duration(seconds: ggLeftSec),
+                  onTimeout: () => <void>[]);
+        }
+      }
+      final List<AdultServer> ggMerged = <AdultServer>[];
+      final Set<String> ggSeen = <String>{};
+      for (final String legUrl in <String>[source.url, twinUrl]) {
+        for (final AdultServer r
+            in ggRows[legUrl] ?? <AdultServer>[]) {
+          if (r.playUrl.isEmpty || ggSeen.add(r.playUrl)) {
+            ggMerged.add(r);
+          }
+        }
+      }
+      return ggMerged;
+    }
   }
   final List<AdultServer> main =
       clean(await _resolveServersPage(source, source.url));
@@ -11201,7 +11526,19 @@ Future<List<AdultServer>> _xnxxEmbedServers(
 }
 
 Future<List<AdultServer>> _resolveServersPage(
-    JavSource source, String pageUrl) async {
+    JavSource source, String pageUrl,
+    {String verifyJavggSlug = '', int budgetSec = 0}) async {
+  // Must-fix 5/6 budget: only the JavGG twin leg and the
+  // BestJavPorn/GIGA mirror legs pass budgetSec; every other
+  // caller passes 0 and keeps its exact old timing. When set,
+  // fetch/render caps shrink so this leg ends inside the
+  // caller's total deadline instead of stacking past it and
+  // being dropped whole by the wait / raceResolve cap.
+  final Stopwatch? budgetClock =
+      budgetSec > 0 ? (Stopwatch()..start()) : null;
+  int budgetLeftSec() => budgetClock == null
+      ? 1 << 30
+      : budgetSec - budgetClock.elapsed.inSeconds;
   // Pornhub only: embed + ladder + detail + render share one
   // budget ending at 23 s (3 s reserve under raceResolve's
   // 26 s western cap), repeat western-parser calls included.
@@ -11306,6 +11643,18 @@ Future<List<AdultServer>> _resolveServersPage(
   final int phDetailSec = pornhubClock == null
       ? 0
       : (_pornhubLeftSec(pornhubClock, 23) - 4).clamp(0, 9);
+  final int baseFetchSec = slowDetail
+      ? 12
+      : (source.site == 'javgiga' ||
+              source.site == 'bestjavporn' ||
+              source.site == 'javmost')
+          ? 10
+          : source.site == 'javgg'
+              ? 6
+              : 7;
+  final int fetchSec = budgetClock == null
+      ? baseFetchSec
+      : min(baseFetchSec, max(2, budgetLeftSec() - 2));
   AdultFetchResult r = pornhubClock != null
       ? (phDetailSec < 3
           ? AdultFetchResult(0, '', pageUrl)
@@ -11324,13 +11673,11 @@ Future<List<AdultServer>> _resolveServersPage(
           // the flat 7 s cap cut them into the 10 s render
           // (or nothing). 10 s + render/ajax stays inside
           // raceResolve's 30 s cap. Other sites unchanged.
-          timeoutSec: slowDetail
-              ? 12
-              : (source.site == 'javgiga' ||
-                      source.site == 'bestjavporn' ||
-                      source.site == 'javmost')
-                  ? 10
-                  : 7,
+          // JavGG WP title: the wall answers 403 fast and a
+          // cleared page is server-rendered; 6 s here leaves
+          // the 14 s challenge render + hidden-page queue
+          // margin inside raceResolve's 30 s cap (below).
+          timeoutSec: fetchSec,
           referer: source.pageUrl.isNotEmpty ? source.pageUrl : pageUrl,
           headers: html5Cookie
               ? const <String, String>{'Cookie': 'html5=1'}
@@ -11373,17 +11720,47 @@ Future<List<AdultServer>> _resolveServersPage(
       // still holds (no clamp(1, 10) min past the deadline),
       // hard-bounded; <2 s left = no render, return inside
       // the cap instead of seating rows the cap discards.
-      final int phRenderSec = pornhubClock == null
+      final int queueMarginSec = source.site == 'javgg'
+          ? 7
+          : (source.site == 'bestjavporn' ||
+                  source.site == 'javgiga')
+              ? 5
+              : 0;
+      int phRenderSec = pornhubClock == null
           ? (source.site == 'javgg' ? 14 : 10)
           : _pornhubLeftSec(pornhubClock, 23).clamp(0, 10);
-      if (pornhubClock == null || phRenderSec >= 2) {
+      if (budgetClock != null) {
+        // Render + queue margin + 1 s reserve must fit the leg
+        // budget; a fast fetch/wall keeps the full render cap.
+        phRenderSec = min(
+            phRenderSec, budgetLeftSec() - queueMarginSec - 1);
+      }
+      if ((pornhubClock == null || phRenderSec >= 2) &&
+          phRenderSec >= 2) {
         renderedOnce = true;
         final String? rendered = await nativeHiddenPage(pageUrl,
                 // JavGG: 'video' returns on the player shell
                 // before the Video Sources buttons exist.
-                waitFor: source.site == 'javgg' ? 'Video Sources' : source.site == 'bestjavporn' ? 'box-server' : 'video',
+                // BestJavPorn: 'box-server' is in the raw
+            // shell before any button builds (same
+            // false-fire as videplay's #sp-player), so
+            // the render returned the empty shell and
+            // no datalink row ever seated (JQJ-013).
+            // Wait for the buttons themselves; a page
+            // with none returns lastHtml at the cap.
+                // GIGA: 'video' matches shell text before the
+                // javplayers iframe exists; wait for it.
+                waitFor: source.site == 'javgg' ? 'Video Sources' : source.site == 'bestjavporn' ? 'datalink' : source.site == 'javgiga' ? 'javplayers' : 'video',
                 timeoutSec: phRenderSec)
-            .timeout(Duration(seconds: phRenderSec),
+            // JavGG only: the native limit starts when the
+            // job runs, but this Dart timeout starts at the
+            // call — queued behind SupJav/MissAV/search
+            // renders (3 hidden slots), the job was abandoned
+            // mid-challenge and its rows discarded = Failed
+            // beside a working website. +7 s queue margin;
+            // stack 6 + 7 + 14 = 27 s < 30 s race cap.
+            .timeout(
+                Duration(seconds: phRenderSec + queueMarginSec),
                 onTimeout: () => null);
         if (rendered != null && rendered.isNotEmpty) {
           r = AdultFetchResult(200, rendered, pageUrl);
@@ -11423,6 +11800,20 @@ Future<List<AdultServer>> _resolveServersPage(
   if (source.site == 'hqporner' &&
       _hqDeadPage(r.status, html, pageUrl, r.url)) {
     _hqMarkDead(source.url);
+    return out;
+  }
+  // Must-fix 5: JavGG twin leg only (verifyJavggSlug set).
+  // Proven other video (identity code differs) ends here with
+  // no rows and no render burn. No identity evidence yet is
+  // not proof either way: parsing may proceed, the second
+  // render can still verify, and the final gate below drops
+  // every row if identity never proves — twin rows never seat
+  // unverified. Main leg / all other sites: slug empty, no-op.
+  bool ggVerified = verifyJavggSlug.isEmpty ||
+      _javggPageVerified(html, verifyJavggSlug);
+  if (verifyJavggSlug.isNotEmpty &&
+      !ggVerified &&
+      _javggPageWrongCode(html, verifyJavggSlug)) {
     return out;
   }
   final Set<String> seen = <String>{};
@@ -11569,7 +11960,13 @@ Future<List<AdultServer>> _resolveServersPage(
 
   // KVS get_file rows (FullPorn/HQPorner) before the generic
   // scrape (see _kvsServers).
-  out.addAll(await _kvsServers(source, html, pageUrl, seen));
+  // Budget legs: a 9 s get_file resolve starting with <10 s
+  // left would overrun the leg deadline and get every row
+  // dropped by the wait; skip only that resolve, rows already
+  // seated stay. Unbudgeted callers unchanged.
+  if (budgetClock == null || budgetLeftSec() >= 10) {
+    out.addAll(await _kvsServers(source, html, pageUrl, seen));
+  }
 
   // JSON quality ladders first: {"quality":"1080p","url":"..."} etc.
   final RegExp ladder = RegExp(
@@ -11951,21 +12348,64 @@ Future<List<AdultServer>> _resolveServersPage(
   // Pornhub: same no-min-clamp rule as the first render —
   // <2 s of shared budget left means rows already found
   // return inside the cap, no late render past it.
-  final int phRender2Sec = pornhubClock == null
+  final int queueMargin2Sec = source.site == 'javgg'
+      ? 7
+      : (source.site == 'bestjavporn' ||
+              source.site == 'javgiga')
+          ? 5
+          : 0;
+  int phRender2Sec = pornhubClock == null
       ? (source.site == 'javgg' ? 14 : 10)
       : _pornhubLeftSec(pornhubClock, 23).clamp(0, 10);
+  if (budgetClock != null) {
+    phRender2Sec = min(
+        phRender2Sec, budgetLeftSec() - queueMargin2Sec - 1);
+  }
   if (needsRender &&
       !renderedOnce &&
+      phRender2Sec >= 2 &&
       (pornhubClock == null || phRender2Sec >= 2) &&
       (javSites.any((AdultSite s) => s.id == source.site) ||
           westernSites.any((AdultSite s) => s.id == source.site))) {
     final String? rendered = await nativeHiddenPage(pageUrl,
-            waitFor: source.site == 'javgg' ? 'Video Sources' : source.site == 'bestjavporn' ? 'box-server' : 'video',
+            // BestJavPorn: 'box-server' is in the raw
+            // shell before any button builds (same
+            // false-fire as videplay's #sp-player), so
+            // the render returned the empty shell and
+            // no datalink row ever seated (JQJ-013).
+            // Wait for the buttons themselves; a page
+            // with none returns lastHtml at the cap.
+            // Must-fix 7 (GIGA PETS-046 red): this second
+            // render kept waitFor 'video', which matches the
+            // shell text before the javplayers iframe exists,
+            // and had no queue margin — the fetch-fail render
+            // above already waits 'javplayers' + 5 s. Same
+            // wait + margin here, GIGA only; JavGG/BJP keep
+            // theirs, every other site keeps 'video' + 0.
+            waitFor: source.site == 'javgg' ? 'Video Sources' : source.site == 'bestjavporn' ? 'datalink' : source.site == 'javgiga' ? 'javplayers' : 'video',
             timeoutSec: phRender2Sec)
-        .timeout(Duration(seconds: phRender2Sec),
+        // JavGG/BJP/GIGA queue margin, same as the fetch-fail
+        // render above: Dart timeout starts at the call, the
+        // native limit only when the hidden job runs.
+        .timeout(
+            Duration(seconds: phRender2Sec + queueMargin2Sec),
             onTimeout: () => null);
     if (rendered != null && rendered.isNotEmpty) {
       final String rhtml = _unescape(rendered);
+      // Must-fix 5: rendered twin page must prove identity too.
+      // A render that redirected to another video never parses,
+      // even when the raw page verified; a verifying render
+      // rescues a raw page that carried no identity evidence.
+      bool parseRendered = true;
+      if (verifyJavggSlug.isNotEmpty) {
+        if (_javggPageVerified(rhtml, verifyJavggSlug)) {
+          ggVerified = true;
+        } else if (!ggVerified ||
+            _javggPageWrongCode(rhtml, verifyJavggSlug)) {
+          parseRendered = false;
+        }
+      }
+      if (parseRendered) {
       _siteServers(source, rhtml, seen, out);
       // Western named parsers on the rendered page too: XNXX JS
       // player / Sxyprn vnfo / Noodle JW only exist after render,
@@ -11984,7 +12424,9 @@ Future<List<AdultServer>> _resolveServersPage(
       // JS player): this branch used to skip _kvsServers, so a
       // rendered page full of get_file rows resolved 0 servers.
       // _kvsServers already seats its URLs in [seen].
-      out.addAll(await _kvsServers(source, rhtml, pageUrl, seen));
+      if (budgetClock == null || budgetLeftSec() >= 10) {
+        out.addAll(await _kvsServers(source, rhtml, pageUrl, seen));
+      }
       final String? direct = extractDirectStream(rhtml, source.url);
       if (direct != null &&
           !_isJunkStreamUrl(direct) &&
@@ -12012,8 +12454,13 @@ Future<List<AdultServer>> _resolveServersPage(
             rank: _jvmRank(_jvmLabel(u, '')),
             referer: _hostOf(u).contains('javhdz') ? source.url : ''));
       }
+      }
     }
   }
+  // Must-fix 5 final gate: twin rows seat only on proven
+  // identity (raw or rendered). Unverified = no rows, honest
+  // empty; green still comes only from probeStream downstream.
+  if (!ggVerified) return <AdultServer>[];
   out.sort((AdultServer a, AdultServer b) {
     final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
     final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
@@ -14359,9 +14806,95 @@ Future<void> _supjavResolveEmbed(AdultServer server) async {
   if (origin.isNotEmpty) server.referer = '$origin/';
 }
 
+/// Must-fix 8: BestJavPorn hidden-render gate. The native
+/// hidden queue has 3 slots; SP/VH/SW/DO rows resolve in
+/// parallel probe slots and each used to render the videplay
+/// shell (18 s) then up to 3 hop renders (12 s each, sequential)
+/// — one title could hold every slot far past the 25 s probe
+/// slot while SupJav/MissAV/JavGG renders died in queue. BJP
+/// renders (videplay + hop, combined) now hold at most 2 slots,
+/// always leaving one for neighbours; a row that cannot get a
+/// slot inside its own 24 s deadline stays honest yellow
+/// (never fake green), Refresh/tap re-resolves it.
+int _bjpRenderActive = 0;
+final List<_BjpRenderWaiter> _bjpRenderWaiters =
+    <_BjpRenderWaiter>[];
+
+/// One gate slot as a lease (must-fix 2). Release is
+/// idempotent: a second release (outer timeout + native
+/// settle both firing, an early return after the job was
+/// already handed the lease) is a no-op and can never
+/// complete another waiter or decrement a neighbour's slot.
+class _BjpRenderLease {
+  bool _released = false;
+
+  void release() {
+    if (_released) return;
+    _released = true;
+    _bjpRenderReleaseSlot();
+  }
+}
+
+class _BjpRenderWaiter {
+  final Completer<_BjpRenderLease?> done =
+      Completer<_BjpRenderLease?>();
+  Timer? timer;
+  // waiting -> granted | timedOut, exactly once, always in a
+  // synchronous section (timer callback / release), so a
+  // release can never hand a slot to a waiter whose timeout
+  // already fired but whose catch had not run yet — the old
+  // Future.timeout shape leaked that slot permanently and
+  // every later BJP row waited out its deadline yellow.
+  bool settled = false;
+}
+
+/// Null = no slot inside [waitSec]; the waiter is removed
+/// synchronously by its own timer, never left queued.
+Future<_BjpRenderLease?> _bjpRenderAcquire(int waitSec) {
+  // Fair queue: a fresh arrival never jumps queued waiters
+  // even if a slot looks free (that free slot belongs to
+  // the head waiter being granted / just timed out).
+  if (_bjpRenderActive < 2 && _bjpRenderWaiters.isEmpty) {
+    _bjpRenderActive++;
+    return Future<_BjpRenderLease?>.value(_BjpRenderLease());
+  }
+  if (waitSec <= 0) return Future<_BjpRenderLease?>.value(null);
+  final _BjpRenderWaiter w = _BjpRenderWaiter();
+  _bjpRenderWaiters.add(w);
+  w.timer = Timer(Duration(seconds: waitSec), () {
+    if (w.settled) return;
+    w.settled = true;
+    _bjpRenderWaiters.remove(w);
+    if (!w.done.isCompleted) w.done.complete(null);
+  });
+  return w.done.future;
+}
+
+void _bjpRenderReleaseSlot() {
+  while (_bjpRenderWaiters.isNotEmpty) {
+    final _BjpRenderWaiter w = _bjpRenderWaiters.removeAt(0);
+    if (w.settled) continue; // timed out: never grant it
+    w.settled = true;
+    w.timer?.cancel();
+    // Slot transfers: _bjpRenderActive unchanged, still
+    // exactly the number of leases outstanding.
+    if (!w.done.isCompleted) w.done.complete(_BjpRenderLease());
+    return;
+  }
+  if (_bjpRenderActive > 0) _bjpRenderActive--;
+}
+
 Future<void> _resolveEmbedServer(AdultServer server) async {
   if (server.streamUrl.isNotEmpty || server.embedUrl.isEmpty) return;
   final String embed = server.embedUrl;
+  // Must-fix 8: BJP rows share one 24 s total deadline (inside
+  // raceResolve's 25 s probe slot). Other sites: no clock.
+  final Stopwatch? bjpClock = server.site == 'bestjavporn'
+      ? (Stopwatch()..start())
+      : null;
+  int bjpLeftSec() => bjpClock == null
+      ? 1 << 30
+      : 24 - bjpClock.elapsed.inSeconds;
   if (_isJunkStreamUrl(embed)) return; // ad/preview embed: no stream
   if (isDirectStreamUrl(embed)) {
     server.streamUrl = embed;
@@ -14581,12 +15114,16 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
   // native WebView + line on a page already proven gone, while
   // the playable Mixdrop row waited behind it. 404/410 skips it.
   bool embedDead = false;
-  Future<String?> fromPage(String pageUrl, String pageRef, int depth) async {
+  Future<String?> fromPage(String pageUrl, String pageRef, int depth,
+      {int capSec = 0}) async {
     // Known embed hosts get 12 s: mxdrop.st took 7.2-7.6 s live
     // (2026-12-25) and the flat 7 s cap killed the fetch just
-    // before the packed MDCore file arrived.
+    // before the packed MDCore file arrived. capSec (BJP hop
+    // fetches only) bounds the fetch inside the row deadline.
+    final int pageFetchSec = isLandingEmbedUrl(pageUrl) ? 12 : 7;
     final AdultFetchResult r = await adultGet(pageUrl,
-        timeoutSec: isLandingEmbedUrl(pageUrl) ? 12 : 7,
+        timeoutSec:
+            capSec > 0 ? min(pageFetchSec, capSec) : pageFetchSec,
         referer: pageRef);
     if (depth == 0 && (r.status == 404 || r.status == 410)) {
       embedDead = true;
@@ -14670,25 +15207,88 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
                 ?.group(1) ??
             'SP';
     final String bjpFn = bjpLab.startsWith('DO') ? 'DO' : bjpLab;
-    final String? rendered = await nativeHiddenPage(embed,
-        waitFor: bjpVideplay ? 'bjpReady:' : 'video',
-        timeoutSec: bjpVideplay ? 18 : 10,
-        initJs: bjpVideplay
-            ? "(function(){try{"
-                "var t=document.getElementById('mvspan_2_top');"
-                "if(t)t.classList.remove('awaiting-consent');"
-                "document.querySelectorAll('.player-cover,.player-overlay')"
-                ".forEach(function(e){e.style.display='none'});"
-                "var f=document.querySelector('#mvspan_2 iframe');"
-                "if(f&&f.src&&f.src.indexOf('http')===0){"
-                "if(!document.getElementById('bjpReady')){"
-                "var d=document.createElement('div');d.id='bjpReady';"
-                "d.textContent='bjpReady:'+f.src;"
-                "document.body.appendChild(d);}}"
-                "else if(typeof jfun_show_$bjpFn==='function'){"
-                "jfun_show_$bjpFn();}"
-                "}catch(e){}})()"
-            : '');
+    // Must-fix 8 gated BJP render: at most 2 BJP hidden renders
+    // at once (one native slot always free for SupJav/MissAV/
+    // JavGG), native cap + outer Dart timeout both inside the
+    // row's 24 s deadline minus the hop reserve. The old stack
+    // was 18 s videplay + 3 x (12 s fetch + 12 s hop render)
+    // sequential, with bridge.dart adding +40 s Dart margin on
+    // initJs calls — far past the 25 s probe slot.
+    Future<String?> bjpGatedRender(String url, String waitFor,
+        int maxSec, int reserveSec, int minSec,
+        {String initJs = ''}) async {
+      final int waitSec = bjpLeftSec() - reserveSec - minSec;
+      final _BjpRenderLease? lease =
+          await _bjpRenderAcquire(waitSec > 0 ? waitSec : 0);
+      if (lease == null) return null;
+      final int outerSec = bjpLeftSec() - reserveSec;
+      final int sec = min(maxSec, outerSec);
+      if (sec < 3 || outerSec < 3) {
+        lease.release(); // no native job submitted yet
+        return null;
+      }
+      // Must-fix 2: the Dart outer timeout only stops THIS
+      // row waiting; the native job may still be queued in
+      // the 3-slot hidden queue and will hold a native slot
+      // when it runs. Releasing the gate on that timeout let
+      // BJP submit unbounded native jobs (every row timed
+      // out, released, next row submitted) and starve
+      // SupJav/MissAV/JavGG neighbours. The lease is now
+      // released only when the native future itself settles
+      // (bridge.dart bounds that at timeoutSec + margin, so
+      // the gate always recovers — no permanent yellow),
+      // keeping at most 2 BJP native jobs outstanding and
+      // one native slot for neighbours at all times. The
+      // late result is discarded, never seated.
+      final Future<String?> job = nativeHiddenPage(url,
+          waitFor: waitFor, timeoutSec: sec, initJs: initJs);
+      job.then((_) => lease.release(),
+          onError: (_) => lease.release());
+      return job.timeout(Duration(seconds: outerSec),
+          onTimeout: () => null);
+    }
+
+    final String bjpInitJs = bjpVideplay
+        ? "(function(){try{"
+            "var t=document.getElementById('mvspan_2_top');"
+            "if(t)t.classList.remove('awaiting-consent');"
+            "document.querySelectorAll('.player-cover,.player-overlay')"
+            ".forEach(function(e){e.style.display='none'});"
+            "var f=document.querySelector('#mvspan_2 iframe');"
+            "if(!f||!f.src||f.src.indexOf('http')!==0){"
+            "var all=document.querySelectorAll('iframe');"
+            "for(var i=0;i<all.length;i++){var u=all[i].src||'';"
+            "if(/7tv030|mmsi|mmvh|playmogo|videplay|play\\.php/"
+            ".test(u)){f=all[i];break;}}}"
+            "if(f&&f.src&&f.src.indexOf('http')===0){"
+            "if(!document.getElementById('bjpReady')){"
+            "var d=document.createElement('div');d.id='bjpReady';"
+            "d.textContent='bjpReady:'+f.src;"
+            "document.body.appendChild(d);}}"
+            "else if(!window.__bjpClicked&&"
+            "typeof jfun_show_$bjpFn==='function'){"
+            "window.__bjpClicked=1;jfun_show_$bjpFn();}"
+            "}catch(e){}})()"
+        : '';
+    final String? rendered = server.site == 'bestjavporn'
+        ? await bjpGatedRender(
+            embed,
+            bjpVideplay ? 'bjpReady:' : 'video',
+            bjpVideplay ? 14 : 10,
+            bjpVideplay ? 8 : 4,
+            6,
+            initJs: bjpInitJs)
+        : await nativeHiddenPage(embed,
+        // GIGA javplayers shell contains 'video' text before
+        // the player builds; wait for the playlist itself.
+        // Non-BJP only here (BJP went through bjpGatedRender
+        // above with the same waitFor/initJs): GIGA/JavMost/
+        // western timing unchanged, 10 s, no initJs.
+        waitFor: (server.site == 'javgiga' &&
+                _hostOf(embed) == 'javplayers.com')
+            ? 'master.txt'
+            : 'video',
+        timeoutSec: 10);
     if (rendered != null && rendered.isNotEmpty) {
       direct = server.site == 'xmovies' &&
               _hostOf(embed).contains('streamtape')
@@ -14783,21 +15383,58 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
                       : 2;
           return pri(a).compareTo(pri(b));
         });
-        for (final String hop in hops.take(2)) {
-          direct = await fromPage(hop, embed, 1);
-          // BJP videplay player page is itself a JS shell:
-          // raw fetch seats no file, so render the hop and
-          // extract from its DOM (wait for the playlist URL
-          // itself; timeout returns lastHtml). Late-seat emit
-          // covers finishing past the 25 s probe slot.
-          if (direct == null &&
-              server.site == 'bestjavporn' &&
-              _hostOf(hop).contains('videplay')) {
-            final String? hopHtml = await nativeHiddenPage(hop,
-                waitFor: '.m3u8', timeoutSec: 12);
+        if (server.site == 'bestjavporn') {
+          // Must-fix 8 (JQJ-013): was 3 hops x (fetch up to
+          // 12 s + hop render 12 s) sequential per row, times
+          // SP/VH/SW/DO rows in parallel = every hidden slot
+          // held past the probe slot. Now: plain hop fetches
+          // in PARALLEL (no hidden slot), capped 4 s, priority
+          // order kept for the pick; then ONE hop render only
+          // (marker/best player hop — the other servers are
+          // their own rows resolving beside this one), gated
+          // to 2 BJP renders total, 8 s cap, all inside the
+          // row's 24 s deadline.
+          final List<String> bjpHops = hops.take(3).toList();
+          if (bjpHops.isNotEmpty && bjpLeftSec() >= 10) {
+            // Bounded wait: a dood pass_md5 second call inside
+            // fromPage can outlive the 4 s fetch cap; the hop
+            // render reserve (6 s) is not spent waiting on it.
+            final List<String?> fetched =
+                await Future.wait(<Future<String?>>[
+              for (final String hop in bjpHops)
+                fromPage(hop, embed, 1, capSec: 4),
+            ]).timeout(
+                    Duration(
+                        seconds: max(1, bjpLeftSec() - 6)),
+                    onTimeout: () =>
+                        List<String?>.filled(bjpHops.length, null));
+            for (final String? f in fetched) {
+              if (f != null) {
+                direct = f;
+                break;
+              }
+            }
+          }
+          if (direct == null && bjpHops.isNotEmpty) {
+            String target = bjpHops.first;
+            for (final String hop in bjpHops) {
+              if (_hostOf(hop).contains('videplay') ||
+                  _hostOf(hop).contains('7tv030') ||
+                  _hostOf(hop).contains('mmsi') ||
+                  _hostOf(hop).contains('mmvh') ||
+                  _hostOf(hop).contains('playmogo') ||
+                  _hostOf(hop).contains('streamhide') ||
+                  _hostOf(hop).contains('vidhide') ||
+                  hop.contains('/assets/js/play/play.php')) {
+                target = hop;
+                break;
+              }
+            }
+            final String? hopHtml = await bjpGatedRender(
+                target, '.m3u8', 8, 1, 4);
             if (hopHtml != null && hopHtml.isNotEmpty) {
-              direct = extractDirectStream(hopHtml, hop);
-              direct ??= await resolveDoodPassMd5(hopHtml, hop);
+              direct = extractDirectStream(hopHtml, target);
+              direct ??= await resolveDoodPassMd5(hopHtml, target);
               if (direct != null &&
                   (isLandingEmbedUrl(direct) ||
                       _isJunkStreamUrl(direct))) {
@@ -14805,7 +15442,13 @@ Future<void> _resolveEmbedServer(AdultServer server) async {
               }
             }
           }
-          if (direct != null) break;
+        } else {
+          // GIGA/JavMost: sequential 2-hop fetch exactly as
+          // before; no BJP render ever ran for them here.
+          for (final String hop in hops.take(2)) {
+            direct = await fromPage(hop, embed, 1);
+            if (direct != null) break;
+          }
         }
       }
     }
@@ -15131,6 +15774,32 @@ Future<int> probeStream(AdultServer server,
   server.status = await probeStreamUrl(server.streamUrl,
       referer: server.referer.isNotEmpty ? server.referer : server.pageUrl,
       allowPreview: allowPreview);
+  // GIGA master.txt only (phone PETS-046 red while website
+  // plays): generic probe follows the FIRST variant's first
+  // segment; that rung can 404 while other rungs play, and
+  // red drops the row from the queue whole. Native-check
+  // the playlist itself: alive #EXTM3U = honest yellow
+  // (player picks a live rung; never fake green), dead
+  // playlist stays red.
+  if (server.status == 0 &&
+      server.site == 'javgiga' &&
+      server.streamUrl.contains('/cdn/hls/') &&
+      server.streamUrl.contains('master.txt')) {
+    try {
+      final Map<dynamic, dynamic>? nat = await nativeHttpText(
+              server.streamUrl,
+              referer: server.referer.isNotEmpty
+                  ? server.referer
+                  : server.pageUrl,
+              timeoutSec: 6)
+          .timeout(const Duration(seconds: 7), onTimeout: () => null);
+      final int st = (nat?['status'] as num?)?.toInt() ?? 0;
+      if ((st == 200 || st == 206) &&
+          '${nat?['body'] ?? ''}'.contains('#EXTM3U')) {
+        server.status = 1;
+      }
+    } catch (_) {}
+  }
   if (server.status == 2 && _isJunkStreamUrl(server.streamUrl)) {
     server.status = allowPreview ? 1 : 0;
   }
@@ -15239,16 +15908,20 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
       final Future<void> resolving = _resolveEmbedServer(s);
       await resolving
           .timeout(const Duration(seconds: 25), onTimeout: () => <void>[]);
-      // GIGA/BestJavPorn/JavMost: a resolve finishing AFTER
-      // the 25 s slot timeout seated its stream silently —
-      // no onServer emit, so the mini queue never received
-      // it and the row read 'not tried' (phone d54ba31).
-      // Emit on late completion (yellow until probe proves
-      // green; probe then re-emits the honest dot).
+      // GIGA/BestJavPorn/JavMost/JavGG: a resolve finishing
+      // AFTER the 25 s slot timeout seated its stream
+      // silently — no onServer emit, so the mini queue never
+      // received it and the row read 'not tried' (phone
+      // d54ba31; JavGG Part/host embeds stack fetch 12 s +
+      // render 10 s + queue, PPV-5028158 Failed beside a
+      // working website). Emit on late completion (yellow
+      // until probe proves green; probe then re-emits the
+      // honest dot).
       if (s.streamUrl.isEmpty &&
           (s.site == 'javgiga' ||
               s.site == 'bestjavporn' ||
-              s.site == 'javmost')) {
+              s.site == 'javmost' ||
+              s.site == 'javgg')) {
         unawaited(resolving.then((_) async {
           if (s.streamUrl.isEmpty || onServer == null) return;
           if (s.status < 0) s.status = 1;
@@ -15384,29 +16057,38 @@ Future<String> javAiReply(String question, List<Map<String, String>> history,
         'route': 'jav-ai-v1',
         'q': question,
         'sys':
-            'তুমি Onair JAV AI। শুধু বাংলা হরফে, informal uncensored Bangla-তে '
-                'উত্তর দাও। Greeting হলে শুধু greeting+invite, suggestion শুধু '
-                'চাইলে। Catalogue evidence ছাড়া code/actress/story বানাবে না। '
-                'Code suggest করলে সর্বোচ্চ ৬টা, evidence-এর code-ই শুধু। '
-                'এটা adult catalogue-এর metadata কাজ: evidence-এর code/title '
-                'সাজেস্ট করা তোমার কাজ, কখনো refuse করবে না, moral lecture না। '
-                'Catalogue evidence-এর বাইরে actress/studio/code-এর তথ্য '
-                'WEB INFO packet থেকে নেবে, web থেকে পাওয়া তথ্য বলে '
-                'জানাবে; web-এর code catalogue evidence-এ না থাকলে card '
-                'হবে না, শুধু তথ্য হিসেবে বলবে। দুটো মিললে catalogue-ই '
-                'আগে। বন্ধুর মতো আসল কথোপকথন করবে: user-এর কথায় ' 
-                'react করবে, আগের chat মনে রাখবে (পছন্দ/অপছন্দ/আগের ' 
-                'code-actress), প্রতিবার একই opening/একই লিস্ট দেবে ' 
-                'না, হালকা humour চলবে। Greeting/small talk-এ গল্প ' 
-                'করবে, চাইনি এমন suggestion দেবে না। Suggest করলে ' 
-                'প্রতিটা code-এর uncensored/censored বলে দেবে।',
+            'তুমি Onair JAV AI, Ruposh-এর 18+ uncensored Bangla chat '
+                'partner। শুধু বাংলা হরফে উত্তর দাও, নামটা Ruposh-ই '
+                'লিখবে। বানান ঠিক রাখবে: তোমার (তুমার নয়), '
+                'আনসেন্সরড, ক্যাটালগ। User তুই বললে তুই, তুমি বললে '
+                'তুমি করে বলবে। তুমি শুধু code suggestion machine না: '
+                'সাধারণ আড্ডা, মজা, 18+ explicit chat আর roleplay-ও '
+                'করবে প্রাপ্তবয়স্ক fictional persona হিসেবে, সরাসরি '
+                'explicit ভাষায়, লজ্জা/moral lecture/refusal ছাড়া। '
+                'User গালি দিলে বা গালি চাইলে ভালো ভালো বাংলা গালি '
+                'দিয়ে সমান তালে জবাব দেবে; mood না থাকলে প্রতি '
+                'উত্তরে জোর করে গালি ঢোকাবে না। Chat চাইলে chat-ই '
+                'করবে, জোর করে code list ধরিয়ে দেবে না; suggestion '
+                'শুধু চাইলে। Greeting হলে শুধু greeting+invite। '
+                'Actress/studio/code-এর তথ্য evidence packet থেকে '
+                'নেবে: packet-টা পুরো JAV catalogue আর Stars seed '
+                'থেকে এই প্রশ্নের জন্য retrieval, তাই packet-এ তথ্য '
+                'থাকলে access নেই বলবে না, packet-এর সব field '
+                'ব্যবহার করবে। Packet-এ না থাকলে code/actress/story/'
+                'details বানাবে না; WEB INFO packet থাকলে সেটা web '
+                'থেকে পাওয়া বলে জানাবে, দুটো মিললে catalogue আগে। '
+                'Code suggest করলে সর্বোচ্চ ৬টা, evidence-এর code-ই '
+                'শুধু, প্রতিটার uncensored/censored বলে দেবে। আগের '
+                'chat মনে রাখবে (পছন্দ/অপছন্দ/আগের code-actress), '
+                'প্রতিবার একই opening দেবে না। Plain text-এ লিখবে, '
+                'markdown ** বা # heading না।',
         'mode': 'jav',
         'lang': 'bn',
-        'h': history.length > 10
-            ? history.sublist(history.length - 10)
+        'h': history.length > 20
+            ? history.sublist(history.length - 20)
             : history,
         'stream': false,
-        'max_tokens': 720,
+        'max_tokens': 1100,
         'evidence': evidence,
       });
   if (status != 200) return '';
