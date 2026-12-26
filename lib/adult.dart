@@ -3897,9 +3897,11 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               }
             }
           }
-          if (r.verify &&
-              !_verify.any((AdultSite s) => s.id == r.site.id)) {
-            _verify = <AdultSite>[..._verify, r.site];
+          if (r.verify) {
+            _VerifyState.noteVerify(r.site, _query);
+            if (!_verify.any((AdultSite s) => s.id == r.site.id)) {
+              _verify = <AdultSite>[..._verify, r.site];
+            }
           }
         }
         _scheduleLiveRebuild();
@@ -3972,10 +3974,11 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
           if (!mounted || gen != _liveGen) return;
           raw += r.items.length;
           fresh += _mergeLiveItems(r.items, appendOnly: appendOnly).length;
-          if (!more &&
-              r.verify &&
-              !_verify.any((AdultSite s) => s.id == r.site.id)) {
-            _verify = <AdultSite>[..._verify, r.site];
+          if (!more && r.verify) {
+            _VerifyState.noteVerify(r.site, _query);
+            if (!_verify.any((AdultSite s) => s.id == r.site.id)) {
+              _verify = <AdultSite>[..._verify, r.site];
+            }
           }
           _scheduleLiveRebuild();
         });
@@ -3989,10 +3992,11 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               raw += r.items.length;
               fresh +=
                   _mergeLiveItems(r.items, appendOnly: appendOnly).length;
-              if (!more &&
-                  r.verify &&
-                  !_verify.any((AdultSite s) => s.id == r.site.id)) {
-                _verify = <AdultSite>[..._verify, r.site];
+              if (!more && r.verify) {
+                _VerifyState.noteVerify(r.site, q);
+                if (!_verify.any((AdultSite s) => s.id == r.site.id)) {
+                  _verify = <AdultSite>[..._verify, r.site];
+                }
               }
               _scheduleLiveRebuild();
             });
@@ -5305,7 +5309,20 @@ class _VerifyState {
       if (kDebugMode) debugPrint('verify state load failed: $e');
     }
     // Anything verified in a past session never chips again
-    // until its clearance window expires.
+    // until its clearance window expires. SupJav/MissAV
+    // excepted when a fresh verify verdict already registered
+    // this session before the pref landed: that verdict (no
+    // exact result, no proven genuine-empty) supersedes the
+    // persisted ok, or the chip vanishes again (2026-12-26).
+    bool clearedStale = false;
+    for (final String id in const <String>['supjav', 'missav']) {
+      if (blocked.containsKey(id) && _okUntil.remove(id) != null) {
+        clearedStale = true;
+      }
+    }
+    if (clearedStale) {
+      setPref('onair_verify_ok_v1', jsonEncode(_okUntil));
+    }
     blocked.removeWhere((String id, AdultSite s) => isOk(id));
     _bump();
   }
@@ -5321,6 +5338,25 @@ class _VerifyState {
     blocked[s.id] = s;
     if (query.isNotEmpty) blockedQuery[s.id] = query;
     if (fresh) _bump();
+  }
+
+  /// Fresh verify verdict from a live search (SupJav/MissAV
+  /// only): the search just proved no exact result and no
+  /// genuine-empty, so a stale 6 h ok from an earlier proof
+  /// must not hide the chip (phone 2026-12-26: Verify worked,
+  /// button vanished, source never arrived, then no button at
+  /// all). Called ONLY at fresh-verdict sites, never from the
+  /// chip widget's stale list entry — markBlocked above keeps
+  /// its isOk guard, so a genuine-empty/seated clear is never
+  /// resurrected by a rebuild. Other sites: no-op.
+  static void noteVerify(AdultSite s, String query) {
+    if (s.id != 'supjav' && s.id != 'missav') return;
+    final bool staleOk = _okUntil.remove(s.id) != null;
+    if (staleOk) {
+      setPref('onair_verify_ok_v1', jsonEncode(_okUntil));
+    }
+    markBlocked(s, query);
+    if (staleOk) _bump();
   }
 
   static void markOk(String id) {
@@ -8922,7 +8958,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     }
     _liveMerging = true;
     try {
-      void fold(List<JavItem> items, List<AdultSite> verify) {
+      void fold(List<JavItem> items, List<AdultSite> verify,
+          {String genuineSite = ''}) {
         if (!mounted || !AdultGate.open) return;
         final Set<String> seen = _sources
             .map((JavSource s) => '${s.site.toLowerCase()}|${_rowUrlKey(s.url)}')
@@ -8954,16 +8991,28 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           for (final JavSource s in _sources) canonicalSiteId(s.site),
           for (final JavSource s in added) canonicalSiteId(s.site),
         };
+        // Fresh SupJav/MissAV verify verdict, not seated and
+        // not proven genuine-empty: a stale ok must not hide
+        // the chip in this Where (2026-12-26). Genuine-empty
+        // removes any stale chip row below instead.
+        for (final AdultSite v in verify) {
+          if (!seated.contains(canonicalSiteId(v.id)) &&
+              v.id != genuineSite) {
+            _VerifyState.noteVerify(v, _detailQuery);
+          }
+        }
         final List<AdultSite> newVerify = <AdultSite>[
           for (final AdultSite v in verify)
             if (!_VerifyState.isOk(v.id) &&
+                v.id != genuineSite &&
                 !seated.contains(canonicalSiteId(v.id)) &&
                 !_verify.any((AdultSite x) => x.id == v.id))
               v,
         ];
         final bool verifyChanged = newVerify.isNotEmpty ||
-            _verify.any(
-                (AdultSite v) => seated.contains(canonicalSiteId(v.id)));
+            _verify.any((AdultSite v) =>
+                seated.contains(canonicalSiteId(v.id)) ||
+                v.id == genuineSite);
         if (added.isEmpty &&
             !verifyChanged &&
             widget.item.posterAlt == altBefore) {
@@ -8975,7 +9024,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           _sources = _dedupeSources(<JavSource>[..._sources, ...added]);
           _verify = <AdultSite>[
             for (final AdultSite v in _verify)
-              if (!seated.contains(canonicalSiteId(v.id))) v,
+              if (!seated.contains(canonicalSiteId(v.id)) &&
+                  v.id != genuineSite)
+                v,
             ...newVerify,
           ];
         });
@@ -8995,7 +9046,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
         await liveSearchJav(widget.item.code,
             enabled: AdultGate.enabledSiteIds,
             onSite: (LiveSiteResult r) => fold(
-                r.items, r.verify ? <AdultSite>[r.site] : <AdultSite>[]));
+                r.items, r.verify ? <AdultSite>[r.site] : <AdultSite>[],
+                genuineSite: r.genuineEmpty ? r.site.id : ''));
       } else if (kind == 'adult') {
         // Live web is the main source for adult: every enabled
         // western site searched separately by title, exact-ish
@@ -12093,6 +12145,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
 
     void addVerify(AdultSite s) {
       if (!mounted) return;
+      _VerifyState.noteVerify(s, widget.name);
       if (!_verify.any((AdultSite e) => e.id == s.id)) {
         setState(() => _verify = <AdultSite>[..._verify, s]);
       }
@@ -17301,6 +17354,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
         }
       }, onVerify: (AdultSite v) {
         if (!mounted || gen != _loadGen) return;
+        _VerifyState.noteVerify(v, q);
         if (!_verify.any((AdultSite e) => e.id == v.id)) {
           setState(() => _verify = <AdultSite>[..._verify, v]);
         }
@@ -17315,6 +17369,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                 page: page,
                 onVerify: (AdultSite v) {
               if (!mounted || gen != _loadGen) return;
+              _VerifyState.noteVerify(v, q);
               if (!_verify.any((AdultSite e) => e.id == v.id)) {
                 setState(() => _verify = <AdultSite>[..._verify, v]);
               }

@@ -2918,9 +2918,11 @@ List<StreamOption> sortOptions(List<StreamOption> list) {
 /// (1920x920 crop = 1080). Non-HLS rows take quality only from
 /// an explicit 1080p/720p/... token in label/URL. Unknown stays
 /// unlabelled, ranks below proven 720p+, above proven 480p.
-/// Other sites never reach here.
-Future<List<StreamOption>> _rtallySeatHighest(
-    List<StreamOption> list) async {
+/// MoviBD/MovieLinkBD reach here too (same seating, tighter
+/// probe budget): their Watch HLS master decoded 720P while
+/// its 1080P variant / download row sat unplayed (d54ba31).
+Future<List<StreamOption>> _rtallySeatHighest(List<StreamOption> list,
+    {int probeSec = 3, int variantSec = 2, int maxProbe = 12}) async {
   int qClass(int w, int h) => w >= 3840 || h >= 2000
       ? 2160
       : w >= 2560 || h >= 1400
@@ -2964,11 +2966,11 @@ Future<List<StreamOption>> _rtallySeatHighest(
           final q = m == null ? 0 : int.parse(m.group(1)!);
           return q > 0 ? seat(o, o.url, q) : o;
         }
-        if (probed >= 12) return o;
+        if (probeSec <= 0 || probed >= maxProbe) return o;
         probed++;
         final head = await _probeHead(o.url, o.referer, 65536,
                 range: false)
-            .timeout(const Duration(seconds: 3), onTimeout: () => null);
+            .timeout(Duration(seconds: probeSec), onTimeout: () => null);
         if (head == null || (head.$1 != 200 && head.$1 != 206)) return o;
         final text = String.fromCharCodes(head.$3);
         if (!text.contains('#EXTM3U')) return o;
@@ -3025,11 +3027,14 @@ Future<List<StreamOption>> _rtallySeatHighest(
         // keeps the master (adaptive) instead of seating a corpse.
         final vHead = await _probeHead(target, o.referer, 65536,
                 range: false)
-            .timeout(const Duration(seconds: 2), onTimeout: () => null);
+            .timeout(Duration(seconds: variantSec),
+                onTimeout: () => null);
         if (vHead == null ||
             (vHead.$1 != 200 && vHead.$1 != 206) ||
             !String.fromCharCodes(vHead.$3).contains('#EXTM3U')) {
-          return best.$1 > 0 ? seat(o, o.url, best.$1) : o;
+          // Unverified variant: never label the adaptive master with
+          // a quality it was not proven to play.
+          return o;
         }
         return seat(o, target, best.$1 > 0 ? best.$1 : o.quality);
       }(),
@@ -7569,7 +7574,8 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
       }
       if (byUrl.values.any((o) => o.isReadyStream)) {
         return ResolveOutcome(
-            await _rtallySeatHighest(byUrl.values.toList()),
+            await _rtallySeatHighest(byUrl.values.toList(),
+                probeSec: 2, variantSec: 2, maxProbe: 6),
             episodeTotal: episodeCount(s, season: effSeason));
       }
     } else {
@@ -7577,7 +7583,10 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
       droppedLanding = spec.length < before;
       if (spec.any((o) => o.isReadyStream)) {
         return ResolveOutcome(
-            s.site == 'rtally' ? await _rtallySeatHighest(spec) : spec,
+            s.site == 'rtally'
+                ? await _rtallySeatHighest(spec,
+                    probeSec: 3, variantSec: 2, maxProbe: 6)
+                : spec,
             episodeTotal: episodeCount(s, season: effSeason));
       }
     }
@@ -7780,8 +7789,12 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
     // Watch Online is the low fallback (live 720p file); the
     // download cards hold 1080p, so they get the budget up to
     // 15s of the UI's 16s cap, Watch only 8s.
-    final dlBudget = 15 - watch.elapsed.inSeconds;
-    final dlSec = dlBudget < 8 ? 8 : dlBudget;
+    // Inside the UI 16s cap with slack: the old 8s floor let a
+    // slow title page push the leg past the cap, the whole
+    // outcome was discarded and only the low Watch file (or a
+    // spec row) played. Partial rows return, never discarded.
+    final dlBudget = 13 - watch.elapsed.inSeconds;
+    final dlSec = dlBudget < 2 ? 2 : dlBudget;
     final both = await Future.wait([
       resolveLandingOptions(found).timeout(const Duration(seconds: 8),
           onTimeout: () =>
@@ -7892,8 +7905,20 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
         note: fetchErrorNote(outcome.error, s.siteName),
         episodeTotal: total);
   }
-  if (s.site == 'rtally' && merged.any((o) => o.isReadyStream)) {
-    merged = await _rtallySeatHighest(merged);
+  if ((s.site == 'rtally' ||
+          s.site == 'movibd' ||
+          s.site == 'movielinkbd') &&
+      merged.any((o) => o.isReadyStream)) {
+    // Seat the best HLS variant (not the adaptive master that
+    // starts/stays at 720P) and sort quality-first, inside the
+    // UI 16s cap: probe budget shrinks with elapsed time and
+    // at zero the rows still return quality-sorted, unprobed
+    // and honestly yellow, instead of being discarded whole.
+    final left = 15 - watch.elapsed.inSeconds;
+    merged = await _rtallySeatHighest(merged,
+        probeSec: left >= 4 ? 2 : left >= 2 ? 1 : 0,
+        variantSec: left >= 4 ? 2 : left >= 2 ? 1 : 0,
+        maxProbe: 6);
   }
   var note = '';
   if (merged.isEmpty) {

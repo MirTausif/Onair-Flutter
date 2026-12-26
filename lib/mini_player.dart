@@ -289,6 +289,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   int _lastPosMs = -1;
   int _lastBufferedMs = -1;
   bool _everPlayed = false; // this server produced a frame/position
+  bool _manualPick = false; // user chose quality/source: no auto-upgrade
   int _loadGen = 0; // stale loader completion must not clobber Retry
   DateTime? _loadStarted; // Finding elapsed shown in the source list
   StreamSubscription<List<MiniVariant>>? _updatesSub;
@@ -582,6 +583,27 @@ class _MiniWatchState extends State<MiniWatchScreen>
     final MiniVariant? head = merged
         .where((MiniVariant v) => !_failed.contains(v.url))
         .firstOrNull;
+    // Rtally/MoviBD/MovieLinkBD quality rule (d54ba31): a
+    // yellow seated 1080P row is tried before a green 720P
+    // row, and a late-seating higher quality upgrades the
+    // playing lower row at the same position (auto-next back
+    // to it if the 1080P fails). Green arrival must never
+    // abandon a higher-quality gated row for a lower green
+    // one. Other sites (anime/adult) keep the old behaviour.
+    bool gated(MiniVariant v) =>
+        v.siteName == 'Rtally' ||
+        v.siteName == 'MoviBD' ||
+        v.siteName == 'MovieLinkBD';
+    final bool qualityUpgrade = cur != null &&
+        head != null &&
+        !_manualPick &&
+        _error.isEmpty &&
+        gated(cur) &&
+        gated(head) &&
+        head.quality >= 720 &&
+        head.quality > cur.quality &&
+        head.status != 0 &&
+        _variantKey(head) != _variantKey(cur);
     final bool greenArrived = cur != null &&
         cur.status != null &&
         cur.status != 2 &&
@@ -589,11 +611,13 @@ class _MiniWatchState extends State<MiniWatchScreen>
         !_playing &&
         head != null &&
         head.status == 2 &&
+        !(gated(cur) && cur.quality > head.quality) &&
         _variantKey(head) != _variantKey(cur);
     final bool curFailed = cur == null ||
         _failed.contains(cur.url) ||
         _error.isNotEmpty ||
-        greenArrived;
+        greenArrived ||
+        qualityUpgrade;
     setState(() {
       if (!curFailed) {
         // Playing stream pinned at the head (no remount, exact
@@ -769,7 +793,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
     }
   }
 
-  void _switchTo(int i) {
+  void _switchTo(int i, {bool manual = false}) {
+    if (manual) _manualPick = true;
     if (i < 0 || i >= _variants.length || i == _index) return;
     _beginTrace(_variants[i]);
     _everPlayed = false;
@@ -836,6 +861,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       {bool keepPosition = false}) async {
     final loader = widget.loadEpisode;
     if (loader == null || _loading) return;
+    _manualPick = false; // new episode: quality rule applies again
     final gen = ++_loadGen;
     _loadStarted = DateTime.now();
     setState(() {
@@ -2262,7 +2288,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                 value: i >= 0 ? _variants[i].siteName : '',
                 selected: cur?.audio.trim() == a, onTap: () {
               _closeMenu();
-              if (i >= 0) _switchTo(i);
+              if (i >= 0) _switchTo(i, manual: true);
             }));
           }
         }
@@ -2324,7 +2350,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
               _closeMenu();
               if (q == tickQ) return; // already this quality
               final i = _bestMatch((v) => v.quality == q);
-              if (i >= 0) _switchTo(i);
+              if (i >= 0) _switchTo(i, manual: true);
             }));
           }
         } else {
@@ -2410,7 +2436,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
               _refresh();
             } else {
               _failed.remove(v.url);
-              _switchTo(i);
+              _switchTo(i, manual: true);
             }
           }));
         }
@@ -3077,7 +3103,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       _refresh();
                     } else {
                       _failed.remove(_variants[i].url);
-                      _switchTo(i);
+                      _switchTo(i, manual: true);
                     }
                   },
           ),

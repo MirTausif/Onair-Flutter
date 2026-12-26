@@ -3947,6 +3947,42 @@ List<ShowSource> _dedupeShowSources(List<ShowSource> list) {
   return uniq;
 }
 
+/// Quality-first queue order for Rtally/MoviBD/MovieLinkBD
+/// (Ruposh rule, phone FAIL d54ba31: Dune Part Three decoded
+/// 720P while a seated 1080P row sat in the Quality menu).
+/// Those sites' download rows seat preset-yellow when the
+/// verify gate is slow (status 1, never re-probed), so the old
+/// status-first sort let a green 720P Watch file beat a yellow
+/// 1080P file every time. Now a gated 720P+ row ranks by its
+/// proven quality label before probe status; it stays honestly
+/// yellow (no fake green) and auto-next falls to the green
+/// lower row if it fails. Proven-dead (0) keeps the old order,
+/// Deepto still leads its own titles, and anime rows keep the
+/// old status-then-order behaviour exactly (bucket 0), so the
+/// phone-PASS anime queue is unchanged among anime rows.
+int _qualityBucket((ShowSource, StreamOption) v) {
+  final o = v.$2;
+  if (o.status == 0 || o.quality < 720) return 0;
+  final gated = v.$1.site == 'rtally' ||
+      v.$1.site == 'movibd' ||
+      v.$1.site == 'movielinkbd';
+  if (!gated) return 0;
+  return o.quality > 1080 ? 1080 : o.quality;
+}
+
+int _queueCompare((ShowSource, StreamOption) a,
+    (ShowSource, StreamOption) b, Map<(ShowSource, StreamOption), int> order) {
+  final aDeepto = a.$1.site == 'deeptoplay' && a.$2.status != 0;
+  final bDeepto = b.$1.site == 'deeptoplay' && b.$2.status != 0;
+  if (aDeepto != bDeepto) return aDeepto ? -1 : 1;
+  final q = _qualityBucket(b).compareTo(_qualityBucket(a));
+  if (q != 0) return q;
+  if (a.$2.status != b.$2.status) {
+    return b.$2.status.compareTo(a.$2.status);
+  }
+  return (order[a] ?? 0).compareTo(order[b] ?? 0);
+}
+
 List<StreamOption> _dedupeOptions(List<StreamOption> list) {
   final Set<String> seen = <String>{};
   return <StreamOption>[
@@ -5154,15 +5190,7 @@ class _ShowDetailState extends State<ShowDetail> {
     final order = <(ShowSource, StreamOption), int>{
       for (var i = 0; i < pairs.length; i++) pairs[i]: i
     };
-    pairs.sort((a, b) {
-      final aDeepto = a.$1.site == 'deeptoplay' && a.$2.status != 0;
-      final bDeepto = b.$1.site == 'deeptoplay' && b.$2.status != 0;
-      if (aDeepto != bDeepto) return aDeepto ? -1 : 1;
-      if (a.$2.status != b.$2.status) {
-        return b.$2.status.compareTo(a.$2.status);
-      }
-      return (order[a] ?? 0).compareTo(order[b] ?? 0);
-    });
+    pairs.sort((a, b) => _queueCompare(a, b, order));
     if (pairs.isNotEmpty) {
       await saveContinue(ContinueEntry(
           title: widget.item.title,
@@ -5562,17 +5590,9 @@ class _ShowDetailState extends State<ShowDetail> {
       final order = <(ShowSource, StreamOption), int>{
         for (var i = 0; i < ready.length; i++) ready[i]: i
       };
-      ready.sort((a, b) {
-        // Deepto title plays from Deepto: a green MLBD backup
-        // must not jump ahead of a yellow Deepto stream.
-        final aDeepto = a.$1.site == 'deeptoplay' && a.$2.status != 0;
-        final bDeepto = b.$1.site == 'deeptoplay' && b.$2.status != 0;
-        if (aDeepto != bDeepto) return aDeepto ? -1 : 1;
-        if (a.$2.status != b.$2.status) {
-          return b.$2.status.compareTo(a.$2.status);
-        }
-        return (order[a] ?? 0).compareTo(order[b] ?? 0);
-      });
+      // Deepto still leads its own titles (inside the
+      // comparator); gated 1080P yellow now beats green 720P.
+      ready.sort((a, b) => _queueCompare(a, b, order));
       if (keepFirst && o.status != 0) {
         final mine = <String>{
           o.url,
@@ -5601,10 +5621,38 @@ class _ShowDetailState extends State<ShowDetail> {
         // Chosen head unless proven dead with a usable backup;
         // proven-dead tail rows stay for Source honesty/auto-next
         // last resort, never ahead of a usable server.
-        final head = readyNow.first;
-        final tail = readyNow.skip(1).toList()
-          ..sort((a, b) => (a.$2.status == 0 ? 1 : 0)
-              .compareTo(b.$2.status == 0 ? 1 : 0));
+        final order = <(ShowSource, StreamOption), int>{
+          for (var i = 0; i < readyNow.length; i++) readyNow[i]: i
+        };
+        var headAt = 0;
+        var head = readyNow.first;
+        // Highest proven quality plays first: a seated gated
+        // 1080P/720P row (yellow = slow verify, not dead) must
+        // not sit behind a lower-quality green head just
+        // because Play Now chose the first ready row before it
+        // seated. Manual tap (keepFirst), Deepto heads and
+        // anime heads are never overridden.
+        if (!keepFirst &&
+            head.$1.site != 'deeptoplay' &&
+            !head.$1.isAnime) {
+          for (var i = 1; i < readyNow.length; i++) {
+            final v = readyNow[i];
+            if (_qualityBucket(v) > 0 &&
+                v.$2.quality >= head.$2.quality &&
+                (v.$2.quality > head.$2.quality ||
+                    v.$2.status > head.$2.status) &&
+                (head.$2.status == 0 ||
+                    _queueCompare(v, head, order) < 0)) {
+              head = v;
+              headAt = i;
+            }
+          }
+        }
+        final tail = <(ShowSource, StreamOption)>[
+          for (var i = 0; i < readyNow.length; i++)
+            if (i != headAt) readyNow[i],
+        ]
+          ..sort((a, b) => _queueCompare(a, b, order));
         final bool headDead = head.$2.status == 0 &&
             tail.any((v) => v.$2.status != 0);
         final fast = headDead
