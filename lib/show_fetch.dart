@@ -277,6 +277,12 @@ bool isDirectStreamUrl(String url) {
     return true;
   }
   if (path.contains('/videoplayback')) return true;
+  // Google Drive direct download (Kissasian/Dramacool server):
+  // the file itself, not a landing page.
+  if (uri.host.toLowerCase() == 'drive.usercontent.google.com' &&
+      path == '/download') {
+    return true;
+  }
   if (path.endsWith('.txt') &&
       RegExp(r'hls|playlist|index|stream').hasMatch(path)) {
     return true;
@@ -3357,7 +3363,7 @@ List<StreamOption> specOptions(ShowSource s,
       // packs keep their season in the label (12 rows) so two 720p
       // packs for different seasons are not identical rows.
       add('${sn > 0 ? 'S$sn ' : ''}${q}p pack · KatDrama', url,
-          quality: q, download: true);
+          quality: q, download: true, epNo: s.type == 'movie' ? 0 : ep);
     }
     return sortOptions(out);
   }
@@ -6025,6 +6031,92 @@ Future<_DlHit?> _movibdLinkHit(String url, String referer) async {
 /// PixelServer demoted, vikingfile/gdtot dead. Every candidate
 /// file passes the Range verify gate; proven-bad never returns,
 /// verified beats unknown whatever the label claimed.
+/// KatDrama kdlinks quality archive (old katResolve0, Study Group
+/// phone proof 2026-12-15): the archive page lists EVERY episode's
+/// file links grouped per episode (HubCloud first in each group).
+/// Generic anchor racing picked the first groups whatever episode
+/// was asked, so Ep 5 played Ep 1's file. Pick only the wanted
+/// episode's group: episode number from the archive text before
+/// each file link, else group order. Wanted episode absent = null,
+/// never clamp to another episode.
+Future<_DlHit?> _katArchiveHit(String url, String referer, int episode,
+    int depth, Set<String> visited) async {
+  final out = await fetchTextDetailed(url, referer: referer, attempts: 1)
+      .timeout(const Duration(seconds: 11),
+          onTimeout: () => const FetchOutcome(null, 'timeout', 0));
+  if (!out.ok) return null;
+  final html = out.text!;
+  final labelEp = <String, int>{};
+  var lastEp = 0;
+  for (final m in RegExp(
+          r'''<a[^>]+href=["']([^"']+)["'][^>]*>.*?</a>|(?:episode|ep)\.?\s*0*(\d{1,4})\b''',
+          caseSensitive: false, dotAll: true)
+      .allMatches(html)) {
+    final epMark = m.group(2);
+    if (epMark != null) {
+      lastEp = int.tryParse(epMark) ?? lastEp;
+    } else if (m.group(1) != null && lastEp > 0) {
+      var href = m.group(1)!.replaceAll('&amp;', '&');
+      if (href.startsWith('//')) href = 'https:$href';
+      if (!href.startsWith('http')) {
+        final base = Uri.tryParse(url);
+        if (base != null) href = base.resolve(href).toString();
+      }
+      labelEp.putIfAbsent(href, () => lastEp);
+    }
+  }
+  final files = _anchorsIn(html, url).where((a) {
+    final host = Uri.tryParse(a.href)?.host.toLowerCase() ?? '';
+    final path = Uri.tryParse(a.href)?.path ?? '';
+    return RegExp(r'hubcloud|gdflix|gdxfiles|gdtot|filepress|vcloud|fastdl|hubdrive')
+            .hasMatch(host) &&
+        !RegExp(r'/packs?/', caseSensitive: false).hasMatch(path) &&
+        !RegExp(r'\b(zip|pack|batch|complete)\b', caseSensitive: false)
+            .hasMatch(a.label);
+  }).toList();
+  if (files.isEmpty) return null;
+  final groups = <List<_Anchor>>[];
+  for (final a in files) {
+    final host = Uri.tryParse(a.href)?.host.toLowerCase() ?? '';
+    if (host.contains('hubcloud') || groups.isEmpty) {
+      groups.add([]);
+    }
+    groups.last.add(a);
+  }
+  int groupEp(List<_Anchor> g) {
+    for (final a in g) {
+      final e = labelEp[a.href] ?? 0;
+      if (e > 0) return e;
+    }
+    return 0;
+  }
+
+  final want = episode < 1 ? 1 : episode;
+  List<_Anchor>? group;
+  if (groups.any((g) => groupEp(g) > 0)) {
+    for (final g in groups) {
+      if (groupEp(g) == want) group = g;
+    }
+  } else if (want >= 1 && want <= groups.length) {
+    group = groups[want - 1];
+  }
+  if (group == null) return null;
+  // HubCloud first (its gamerxyt FSL chain is the proven route);
+  // other hosts in the group only if HubCloud is absent/dead.
+  final ordered = [
+    ...group.where(
+        (a) => (Uri.tryParse(a.href)?.host ?? '').contains('hubcloud')),
+    ...group.where(
+        (a) => !(Uri.tryParse(a.href)?.host ?? '').contains('hubcloud')),
+  ];
+  for (final a in ordered.take(3)) {
+    final hit = await _resolveDownloadUrl(a.href, url,
+        depth: depth + 1, seen: {...visited}, episode: episode);
+    if (hit != null) return hit;
+  }
+  return null;
+}
+
 Future<_DlHit?> _resolveDownloadUrl(String rawUrl, String referer,
     {int depth = 0, Set<String>? seen, int episode = 0}) async {
   var url = rtallyMirrorRewrite(rawUrl.trim());
@@ -6051,6 +6143,11 @@ Future<_DlHit?> _resolveDownloadUrl(String rawUrl, String referer,
   if (depth > 3) return null;
   final visited = seen ?? <String>{};
   if (!visited.add(url) || visited.length > 12) return null;
+  // KatDrama kdlinks archive: episode-group pick, never generic
+  // first-anchor racing (wrong episode's file).
+  if ((Uri.tryParse(url)?.host.toLowerCase() ?? '').contains('kdlinks')) {
+    return _katArchiveHit(url, referer, episode, depth, visited);
+  }
   // MoviBD-link JS-button host: token + plugin POST flow, never
   // the anchor scan (its buttons are onclick, not anchors).
   if (RegExp(r'(^|\.)movibdlink\.[a-z]+$')
@@ -6254,7 +6351,7 @@ Future<_DlHit?> _dlAnchors(String html, String pageUrl, int depth,
     if (label.contains('turbo')) return 0; // MultiCloud Turbo R2
     if (_attrOf(a.attrs, 'data-host').toLowerCase() == 'fsl' ||
         _attrOf(a.attrs, 'data-btn').toLowerCase().contains('fsl') ||
-        RegExp(r'\bfsl\b').hasMatch(label)) {
+        label.contains('fsl')) { // FSLv2 label: \bfsl\b never matched
       return 1;
     }
     if ((label.contains('generate') && label.contains('direct')) ||
@@ -6333,7 +6430,7 @@ Future<_DlHit?> _dlAnchors(String html, String pageUrl, int depth,
 /// only the fallback. A series batch pack (ZIP) never streams.
 Future<List<StreamOption>> resolveDownloadOptions(
     List<StreamOption> options, ShowSource s,
-    {int budgetSec = 0}) async {
+    {int budgetSec = 0, int episode = 0}) async {
   // budgetSec > 0: caller's hard budget. Every chain gets a timeout
   // inside it, so a hung chain can never push the batch past the
   // caller's cap and get proven results discarded whole.
@@ -6423,7 +6520,13 @@ Future<List<StreamOption>> resolveDownloadOptions(
       }
       continue;
     }
-    if (o.label.toLowerCase().contains(' pack')) continue;
+    // KatDrama's "pack" is a quality archive page (kdlinks) holding
+    // per-episode file links, not a ZIP batch: skipping it discarded
+    // every KatDrama row and the site never played (phone 2026-12-26).
+    if (s.site != 'katdrama' &&
+        o.label.toLowerCase().contains(' pack')) {
+      continue;
+    }
     if (isAdStreamUrl(o.url)) continue;
     // Up to [perCap] servers per quality: a dead 1080p host must
     // not crowd out its same-quality backup.
@@ -6469,7 +6572,7 @@ Future<List<StreamOption>> resolveDownloadOptions(
                 packs[j].referer.isNotEmpty
                     ? packs[j].referer
                     : s.pageUrl,
-                episode: packs[j].episode)
+                episode: packs[j].episode > 0 ? packs[j].episode : episode)
             .timeout(Duration(seconds: chainSec()),
                 onTimeout: () => null)
             .catchError((Object _) => null);
@@ -6500,7 +6603,7 @@ Future<List<StreamOption>> resolveDownloadOptions(
       for (var j = 0; j < batch.length; j++)
         _resolveDownloadUrl(batch[j].url,
                 batch[j].referer.isNotEmpty ? batch[j].referer : s.pageUrl,
-                episode: batch[j].episode)
+                episode: batch[j].episode > 0 ? batch[j].episode : episode)
             .timeout(Duration(seconds: chainSec()), onTimeout: () => null)
             .catchError((Object _) => null)
             .then((v) {
@@ -6545,7 +6648,7 @@ Future<List<StreamOption>> resolveDownloadOptions(
       for (final o in mlbdLow)
         _resolveDownloadUrl(
                 o.url, o.referer.isNotEmpty ? o.referer : s.pageUrl,
-                episode: o.episode)
+                episode: o.episode > 0 ? o.episode : episode)
             .timeout(
                 Duration(
                     seconds: s.site == 'movibd'
@@ -6658,7 +6761,12 @@ String? exactTitleLink(String html, ShowSource s) {
     final originUri = Uri.tryParse(s.origin);
     if (hrefUri == null ||
         originUri == null ||
-        hrefUri.host != originUri.host) {
+        (hrefUri.host != originUri.host &&
+            // Dramacool search lives on .live, title/episode pages
+            // redirect to .online (live 2026-12-26): rejecting that
+            // host dead-ended every search-fallback link.
+            !(s.site == 'dramacool' &&
+                hrefUri.host == 'dramacool2.online'))) {
       continue;
     }
     if (href == s.pageUrl) continue;
@@ -7768,6 +7876,318 @@ Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
               episodeTotal: episodeCount(s, season: season)));
 }
 
+/// Kissasian / Dramacool / Kaidrama episode route (old kdResolve,
+/// phone-proven 2026-12-13/15; Flutter port lost it, so these sites
+/// never played: generic flow fetched the SERIES page, found no
+/// stream, and never followed the episode link). Direct episode
+/// URL first, series-page exact-slug episode anchor as fallback,
+/// every server embed seated, resolved in waves of 2 like anime.
+String _dramaSlug(ShowSource s) {
+  final parts = (Uri.tryParse(s.pageUrl)?.pathSegments ?? const <String>[])
+      .where((e) => e.isNotEmpty)
+      .toList();
+  if (parts.isEmpty) return '';
+  return parts.last.replaceAll(RegExp(r'-episode-\d+$'), '');
+}
+
+String? _dramaEpLink(String html, ShowSource s, String slug, int episode) {
+  final esc = RegExp.escape(slug);
+  final re = RegExp(
+      '/$esc(?:-episode-$episode(?:-with-english-subtitle)?|/episode-$episode)/?\$');
+  for (final a in _anchorsIn(html, s.pageUrl)) {
+    final path = Uri.tryParse(a.href)?.path ?? '';
+    if (re.hasMatch(path)) return a.href;
+  }
+  return null;
+}
+
+/// Dramacool episode page SSR JSON holds EVERY episode's
+/// streamUrls; parse only the wanted episode (Ep1 must not match
+/// Ep10), rank like the site, drop watchasian/embasic.
+List<StreamOption> _dcServers(
+    String html, String epUrl, ShowSource s, int episode, int season) {
+  final text = html.replaceAll(r'\u0026', '&').replaceAll(r'\/', '/');
+  final m = RegExp(
+          '"number":\\s*$episode(?![0-9])(?:(?!"number":\\s*\\d)[\\s\\S])*?"streamUrls":(\\[[^\\]]*\\])')
+      .firstMatch(text);
+  if (m == null) return const [];
+  Object? arr;
+  try {
+    arr = jsonDecode(m.group(1)!);
+  } catch (_) {
+    return const [];
+  }
+  if (arr is! List) return const [];
+  const order = [
+    'vidmoly', 'streamwish', 'vidhide', 'mixdrop', 'streamtape',
+    'vidbasic', 'asianctv', 'dood', 'mp4upload', 'hydrax'
+  ];
+  int rank(String n) {
+    final i = order.indexWhere((x) => n.contains(x));
+    return i < 0 ? 9 : i;
+  }
+
+  final rows = <(int, StreamOption)>[];
+  final seen = <String>{};
+  for (final e in arr) {
+    var url = '';
+    var prov = '';
+    if (e is String) {
+      url = e;
+    } else if (e is Map) {
+      url = '${e['url'] ?? e['link'] ?? e['embed'] ?? e['src'] ?? ''}';
+      prov = '${e['server'] ?? e['provider'] ?? e['name'] ?? e['source'] ?? ''}'
+          .toLowerCase();
+    }
+    url = url.trim().replaceAll('&amp;', '&');
+    if (url.startsWith('//')) url = 'https:$url';
+    if (!url.startsWith('http')) {
+      final base = Uri.tryParse(epUrl);
+      if (base == null || url.isEmpty) continue;
+      url = base.resolve(url).toString();
+    }
+    final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+    if (host.isEmpty ||
+        prov.contains('watchasian') ||
+        prov.contains('embasic') ||
+        host.contains('watchasian') ||
+        host.contains('embasic') ||
+        !seen.add(url)) {
+      continue;
+    }
+    rows.add((
+      rank(prov.isEmpty ? host : prov),
+      StreamOption(
+          label:
+              '${prov.isEmpty ? 'Server ${rows.length + 1}' : prov.replaceAll(RegExp(r'[-_]'), ' ')} · Dramacool',
+          url: url,
+          server: prov.isEmpty ? 'Dramacool' : prov,
+          referer: epUrl,
+          episode: episode,
+          season: season)
+    ));
+  }
+  rows.sort((a, b) => a.$1.compareTo(b.$1));
+  return rows.take(8).map((r) => r.$2).toList();
+}
+
+/// Kissasian/Kaidrama episode page servers (old kdServers): server
+/// <select> options, iframes, data-* embeds, Server N anchors, raw
+/// embed scan, Google Drive file -> direct download address.
+List<StreamOption> _kdServers(
+    String html, String epUrl, ShowSource s, int episode, int season) {
+  final text = html
+      .replaceAll(r'\/', '/')
+      .replaceAll(r'\"', '"')
+      .replaceAll('&amp;', '&');
+  final out = <StreamOption>[];
+  final seen = <String>{};
+  void add(String label, String raw) {
+    var u = raw.trim();
+    if (u.isEmpty || RegExp(r'^(javascript|data|blob|#)').hasMatch(u)) {
+      // Base64-hidden server value (old kdServers).
+      if (RegExp(r'^[A-Za-z0-9+/=]{24,}$').hasMatch(u)) {
+        try {
+          u = utf8.decode(base64Decode(u));
+        } catch (_) {
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+    if (u.startsWith('//')) u = 'https:$u';
+    if (!u.startsWith('http')) {
+      final base = Uri.tryParse(epUrl);
+      if (base == null) return;
+      u = base.resolve(u).toString();
+    }
+    final uri = Uri.tryParse(u);
+    if (uri == null || uri.host.isEmpty) return;
+    final host = uri.host.toLowerCase();
+    if (host == 'ouo.io' ||
+        RegExp(r'youtube|facebook|telegram|twitter|instagram|doubleclick|googlesyndication')
+        .hasMatch(host)) {
+      return;
+    }
+    if (u == epUrl) return;
+    if ((host.contains('kissasian.cam') ||
+            host.contains('kaidrama.com') ||
+            host.contains('dramacool')) &&
+        (RegExp(r'-episode-\d+/?$').hasMatch(uri.path) ||
+            uri.path.contains('/embed/'))) {
+      return;
+    }
+    // Google Drive player page is not a video; its direct
+    // download address is (public files, confirm=t).
+    final drive = RegExp(r'drive\.google\.com/file/d/([\w-]{10,})')
+        .firstMatch(u);
+    if (drive != null) {
+      u = 'https://drive.usercontent.google.com/download?id=${drive.group(1)}&export=download&confirm=t';
+      if (label.trim().isEmpty || RegExp(r'^server\s*\d+$', caseSensitive: false).hasMatch(label.trim())) {
+        label = 'Google Drive';
+      }
+    }
+    if (!seen.add(u) || out.length >= 8) return;
+    final clean = label.replaceAll(RegExp(r'\s+'), ' ').trim();
+    out.add(StreamOption(
+        label:
+            '${clean.isEmpty ? 'Server ${out.length + 1}' : clean} · ${s.siteName}',
+        url: u,
+        server: s.siteName,
+        referer: epUrl,
+        episode: episode,
+        season: season));
+  }
+
+  for (final m in RegExp(r'<option([^>]*)>(.*?)</option>',
+          caseSensitive: false, dotAll: true)
+      .allMatches(text)) {
+    final attrs = m.group(1)!;
+    final v = _attrOf(attrs, 'value').isNotEmpty
+        ? _attrOf(attrs, 'value')
+        : _attrOf(attrs, 'data-src').isNotEmpty
+            ? _attrOf(attrs, 'data-src')
+            : _attrOf(attrs, 'data-video');
+    add(m.group(2)!.replaceAll(RegExp(r'<[^>]+>'), ' '), v);
+  }
+  for (final m in RegExp(
+          r'''<iframe[^>]+(?:src|data-src|data-lazy-src)=["']([^"']+)["']''',
+          caseSensitive: false)
+      .allMatches(text)) {
+    add('Server ${out.length + 1}', m.group(1)!);
+  }
+  for (final m in RegExp(
+          r'''<[^>]+data-(?:video|embed|src|link|server|url)=["']([^"']+)["'][^>]*>([^<]*)''',
+          caseSensitive: false)
+      .allMatches(text)) {
+    final label = m.group(2)!.trim();
+    if (RegExp(r'server|play|watch', caseSensitive: false).hasMatch(label)) {
+      add(label, m.group(1)!);
+    }
+  }
+  for (final a in _anchorsIn(text, epUrl)) {
+    if (RegExp(r'^server\s*\d+$', caseSensitive: false)
+        .hasMatch(a.label.trim())) {
+      add(a.label, a.href);
+    }
+  }
+  for (final m in RegExp(
+          r'''https?://[A-Za-z0-9.-]+/(?:e|v|embed|watch|player|video)/[A-Za-z0-9._~!$&'()*+,;=:@%/-]+''')
+      .allMatches(text)) {
+    add('Server ${out.length + 1}',
+        m.group(0)!.replaceAll(RegExp(r'''["'<>].*$'''), ''));
+  }
+  for (final m in RegExp(r'https?://drive\.google\.com/file/d/[\w-]{10,}')
+      .allMatches(text)) {
+    add('Google Drive', m.group(0)!);
+  }
+  return out;
+}
+
+Future<ResolveOutcome?> _resolveDramaEpisode(
+    ShowSource s, int episode, int effSeason) async {
+  final slug = _dramaSlug(s);
+  if (slug.isEmpty) return null;
+  // Wrong season page = fail to next source, never play S1 as S2
+  // (old kdResolve guard).
+  final slugSeason =
+      RegExp(r'season[-_ ]?(\d{1,2})', caseSensitive: false)
+          .firstMatch(slug);
+  if (slugSeason != null &&
+      effSeason > 0 &&
+      (int.tryParse(slugSeason.group(1)!) ?? 0) != effSeason) {
+    return ResolveOutcome(const [],
+        note: tr('Season {sn} is not on {name} per the catalogue.')
+            .replaceAll('{sn}', '$effSeason')
+            .replaceAll('{name}', s.siteName),
+        episodeTotal: episodeCount(s, season: effSeason));
+  }
+  if (effSeason > 1 &&
+      slugSeason == null &&
+      !RegExp(r'[-_]s\d{1,2}([-_]|$)').hasMatch(slug)) {
+    return ResolveOutcome(const [],
+        note: tr('Season {sn} is not on {name} per the catalogue.')
+            .replaceAll('{sn}', '$effSeason')
+            .replaceAll('{name}', s.siteName),
+        episodeTotal: episodeCount(s, season: effSeason));
+  }
+  // Kissasian series slug may carry the year, episode slug strips it.
+  final slugBase = s.site == 'kissasian'
+      ? slug.replaceAll(RegExp(r'-(19|20)\d{2}$'), '')
+      : slug;
+  var epUrl = switch (s.site) {
+    'dramacool' => '${s.origin}/drama/$slug/episode-$episode',
+    'kaidrama' => '${s.origin}/$slug-episode-$episode-with-english-subtitle/',
+    _ => '${s.origin}/$slugBase-episode-$episode/',
+  };
+  bool validPage(String html) {
+    if (RegExp(r'just a moment|cf-chl|attention required',
+            caseSensitive: false)
+        .hasMatch(html.length > 4000 ? html.substring(0, 4000) : html)) {
+      return false;
+    }
+    return switch (s.site) {
+      'dramacool' => html.contains('"streamUrls"'),
+      'kissasian' =>
+        RegExp(r'select video server', caseSensitive: false).hasMatch(html) ||
+            _kdServers(html, epUrl, s, episode, effSeason).isNotEmpty,
+      _ => _kdServers(html, epUrl, s, episode, effSeason).isNotEmpty,
+    };
+  }
+
+  Future<FetchOutcome> fetchEp(String url, String ref) =>
+      _fetchPage(url, ref, attempts: 1).timeout(
+          const Duration(seconds: 10),
+          onTimeout: () => const FetchOutcome(null, 'timeout', 0));
+
+  var page = await fetchEp(epUrl, s.pageUrl);
+  if (!page.ok || !validPage(page.text!)) {
+    // Direct guess wrong: series page -> exact-slug episode anchor.
+    final series = await fetchEp(s.pageUrl, '${s.origin}/');
+    if (!series.ok) return null;
+    final link = _dramaEpLink(series.text!, s, slugBase, episode) ??
+        (slugBase != slug
+            ? _dramaEpLink(series.text!, s, slug, episode)
+            : null);
+    if (link == null) return null;
+    if (link != epUrl) {
+      epUrl = link;
+      page = await fetchEp(epUrl, s.pageUrl);
+    } else {
+      page = series;
+    }
+    if (!page.ok) return null;
+  }
+  final html = page.text!;
+  var servers = s.site == 'dramacool'
+      ? _dcServers(html, epUrl, s, episode, effSeason)
+      : _kdServers(html, epUrl, s, episode, effSeason);
+  if (servers.isEmpty) {
+    // Dramacool SSR present but wanted episode absent: honest
+    // empty, never generic-scan other episodes' embeds.
+    if (s.site == 'dramacool' && html.contains('"streamUrls"')) {
+      return ResolveOutcome(const [],
+          note: tr('Ep {ep} is not on {name} per the catalogue.')
+              .replaceAll('{ep}', '$episode')
+              .replaceAll('{name}', s.siteName),
+          episodeTotal: episodeCount(s, season: effSeason));
+    }
+    return null;
+  }
+  final resolved = <StreamOption>[];
+  var waveAt = 0;
+  while (waveAt < servers.length) {
+    final wave = servers.skip(waveAt).take(2).toList();
+    waveAt += wave.length;
+    resolved.addAll(
+        await resolveLandingOptions(wave, deadlineSec: 14, keepLanding: true));
+    if (resolved.any((o) => o.isReadyStream)) break;
+  }
+  return ResolveOutcome([...resolved, ...servers.skip(waveAt)],
+      episodeTotal: episodeCount(s, season: effSeason));
+}
+
 Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
     {int episode = 1, int season = 0, bool allowSearchFallback = true}) async {
   final watch = Stopwatch()..start();
@@ -7838,6 +8258,18 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
       }
     }
   }
+  // Kissasian/Dramacool/Kaidrama episode route (old kdResolve):
+  // Kaidrama catalogue spec only carries collected episodes
+  // (Running Man 790-832), so Ep 1 spec-empty must still try the
+  // website episode page instead of the exact-spec gate below.
+  if (const {'kissasian', 'dramacool', 'kaidrama'}.contains(s.site) &&
+      s.type != 'movie' &&
+      !(s.site == 'kaidrama' && spec.any((o) => o.isPlayable))) {
+    final drama = await _resolveDramaEpisode(s, episode, effSeason)
+        .timeout(const Duration(seconds: 26), onTimeout: () => null)
+        .catchError((Object _) => null);
+    if (drama != null) return drama;
+  }
   // Catalogue spec servers are often embed pages, not files (Rtally
   // Vidara/LuluVid/FileMoon…): resolve each to its actual stream
   // before anything reaches the player. One that will not resolve
@@ -7866,7 +8298,7 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
       // the 1080p chain even started, so the caller's merge wait
       // expired and only a low embed played (phone FAIL again).
       final sw = Stopwatch()..start();
-      final specDl = resolveDownloadOptions(spec, s, budgetSec: 10)
+      final specDl = resolveDownloadOptions(spec, s, budgetSec: 10, episode: episode)
           .catchError((Object _) => const <StreamOption>[]);
       var extras = const <StreamOption>[];
       try {
@@ -7999,7 +8431,7 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   final specDlFuture = spec.any((o) => o.isDownload && !o.isDirect) &&
           (!spec.any((o) => o.isReadyStream) || s.site == 'rtally')
       ? (rtallyDlFuture ??
-          resolveDownloadOptions(spec, s)
+          resolveDownloadOptions(spec, s, episode: episode)
               .catchError((Object _) => const <StreamOption>[]))
       : null;
   var pageUrl = s.pageUrl;
@@ -8299,7 +8731,7 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
     // MoviBD download cards already resolved in parallel above;
     // re-resolving merged would repeat the signed-URL chains.
     final dlStreams = movibdDlStreams ??
-        await resolveDownloadOptions(merged, s, budgetSec: hostSec)
+        await resolveDownloadOptions(merged, s, budgetSec: hostSec, episode: episode)
             .timeout(Duration(seconds: hostSec),
                 onTimeout: () => const <StreamOption>[])
             .catchError((Object _) => const <StreamOption>[]);

@@ -418,6 +418,55 @@ for(var j=0;j<links.length;j++){if((links[j].href||'').indexOf('downloadTemporar
 }catch(e){}},700);}catch(e){}})()
 ''';
 
+/// API page injection. MUST stay under 4000 characters: the
+/// native hiddenPage job cuts initJs at 4000 (take(4000) in
+/// MainActivity.kt), and a cut script is a syntax error that
+/// silently disables capture and the diag. Raw string, so no
+/// Dart escapes; "__ID__" is replaced with this tile's id.
+const _apiInitJsTpl = r'''
+try{localStorage.okayToShowNsfwUntil='9999999999999';}catch(e){}
+try{if(!document.getElementById('slopReady'))document.body.insertAdjacentHTML('beforeend','<div id=slopReady style=display:none>slopReady</div>');}catch(e){}
+(function(){try{if(window.__sa)return;window.__sa=1;
+var ID="__ID__",EX='c31bbf6118cf25d3577330b0b363b889',seen={},last='',ini={},tk=0,DG=/DIAG\[[\s\S]*?\]DIAG/g;
+function out(v){try{if(v&&v.indexOf('slopError:')!==0)v='slopDone:'+v;var d=document.getElementById('slopOut');if(!d){d=document.createElement('div');d.id='slopOut';d.style.display='none';document.body.appendChild(d);}if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}
+function seat(u){if(typeof u==='string'&&u&&u.indexOf(EX)<0&&(u.indexOf('https://')===0||u.indexOf('data:image/')===0))out(u);}
+function pick(x,n){var r={ok:undefined,id:'',url:''};try{
+if(typeof x==='string'){x=x.trim();var c=x.charAt(0);if(c==='{'||c==='[')try{return pick(JSON.parse(x),n+1);}catch(e){}
+if(x.indexOf('https://')===0||x.indexOf('data:image/')===0)r.url=x;return r;}
+if(!x||typeof x!=='object'||n>5)return r;
+if(typeof x.ok==='boolean')r.ok=x.ok;if(typeof x.id==='string')r.id=x.id;
+var K=['url','imageUrl','src','image','dataUrl','imageDataUrl','link','href'];
+for(var i=0;i<K.length;i++){var v=x[K[i]];if(typeof v==='string'&&(v.indexOf('https://')===0||v.indexOf('data:image/')===0)){r.url=v;break;}}
+for(var k in x){var q=x[k];if((q&&typeof q==='object')||(typeof q==='string'&&/^\s*[\[{]/.test(q))){var m=pick(q,n+1);if(r.ok===undefined&&m.ok!==undefined)r.ok=m.ok;if(!r.id&&m.id)r.id=m.id;if(!r.url&&m.url)r.url=m.url;}}
+}catch(e){}return r;}
+window.addEventListener('message',function(e){try{var d=e.data,t=(d&&(d.type||d.api))||typeof d;seen[t]=(seen[t]||0)+1;
+if(!/^https:\/\/([a-z0-9-]+\.)*perchance\.org$/.test(e.origin||''))return;
+var o=d;if(typeof d==='string'){try{o=JSON.parse(d);}catch(x){o=null;}}
+if(o&&typeof o==='object'){var g=pick(o,0);if((o.api==='perchance-image-api'||g.id===ID)&&(!g.id||g.id===ID)){if(g.ok===false)out('slopError:api');else seat(g.url);}}
+if(d&&d.api)last=(JSON.stringify(d)||'').slice(0,420);else if(!last)last=(JSON.stringify(d)||'').slice(0,100);
+}catch(err){}});
+function scanText(tx){try{
+if(tx.indexOf('safety settings have blocked')>=0){out('slopError:blocked');return 1;}
+var at=tx.indexOf(ID);if(at<0)return 0;var w=tx.slice(Math.max(0,at-800),at+1200);
+if(/"ok"\s*:\s*false/.test(w)){out('slopError:api');return 1;}
+if(!/"ok"\s*:\s*true/.test(w))return 0;
+var u=w.match(/https:\/\/[^\s"'<>\\]+/g)||[];
+for(var i=0;i<u.length;i++)if(u[i].indexOf(EX)<0&&/uploads\.dev|\.(jpe?g|png|webp)/i.test(u[i])){out(u[i]);return 1;}
+}catch(e){}return 0;}
+function scanDoc(doc){try{var im=doc.images||[];
+for(var i=0;i<im.length;i++){var s=im[i].src||'';if(!s||s.indexOf(EX)>=0)continue;
+if(tk<=3){ini[s]=1;continue;}
+if(!im[i].complete||im[i].naturalWidth<400)continue;
+if(s.indexOf('data:image/')===0||((im[i].alt||'').indexOf('seed=')>=0&&s.indexOf('https://')===0)||(s.indexOf('uploads.dev/')>=0&&!ini[s])){out(s);return 1;}}
+}catch(e){}return 0;}
+setInterval(function(){try{tk++;var tx=((document.body?document.body.innerText:'')||'').replace(DG,' '),al=tx;try{al=(tx+' '+document.body.textContent).replace(DG,' ');}catch(e){}
+var dg=document.getElementById('slopDiag');if(!dg){document.body.insertAdjacentHTML('beforeend','<div id=slopDiag></div>');dg=document.getElementById('slopDiag');}
+dg.style.cssText='display:block;font:10px monospace';
+dg.textContent='DIAG[api href='+location.href.slice(0,50)+' t='+(document.title||'')+' msgs='+JSON.stringify(seen)+' last='+last+' text='+tx.split('\n').join(' ').slice(0,120)+']DIAG';
+if(scanText(al))return;scanDoc(document);
+}catch(e){}},700);}catch(e){}})()
+''';
+
 /// Debug probe inside the parent page: what the embed iframe shows
 /// and which messages it sent. Written into the page body as
 /// DIAG[...]DIAG so a failed tile can show why (Ruposh 2026-12-26).
@@ -810,134 +859,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   /// message copied into the diag can never seat via channel 2.
   String _apiInitJs(String id) {
     final idJson = jsonEncode(id).replaceAll('<', r'\u003c');
-    return "try{localStorage.okayToShowNsfwUntil='9999999999999';}catch(e){}"
-        'try{if(!document.getElementById("slopReady"))document.body'
-        '.insertAdjacentHTML("beforeend",'
-        '"<div id=slopReady style=display:none>slopReady</div>");}'
-        'catch(e){}'
-        '(function(){try{if(window.__slopApi)return;window.__slopApi=1;'
-        'var ID=$idJson;var seen={},lastMsg="",initImgs={},ticks=0;'
-        'var EX="c31bbf6118cf25d3577330b0b363b889";'
-        'function setOut(v){try{if(v&&v.indexOf("slopError:")!==0)'
-        'v="slopDone:"+v;var d=document.getElementById("slopOut");'
-        'if(!d){d=document.createElement("div");d.id="slopOut";'
-        'd.style.display="none";document.body.appendChild(d);}'
-        'if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}'
-        'function seatUrl(u){if(typeof u==="string"&&'
-        'u.indexOf(EX)<0&&u.indexOf("https://")===0&&'
-        'u.indexOf("uploads.dev/")>=0)setOut(u);}'
-        'function tryResult(o){try{if(!o||typeof o!=="object")return false;'
-        'var r=(o.result&&typeof o.result==="object")?o.result:o;'
-        'var rid=r.id||o.id;if(rid!==ID)return false;'
-        'if(r.ok===false){setOut("slopError:api");return true;}'
-        'if(r.ok===true){seatUrl(r.url||r.imageUrl||r.src||"");'
-        'return true;}}catch(e){}return false;}'
-        'function seatAny(u){if(typeof u!=="string"||!u)return;'
-        'if(u.indexOf(EX)>=0)return;'
-        'if(u.indexOf("data:image/")===0||u.indexOf("https://")===0)'
-        'setOut(u);}'
-        'function pick(x,dp){var r={ok:undefined,id:"",url:""};try{'
-        'if(typeof x==="string"){var sx=x.trim();'
-        'if(sx.charAt(0)==="{"||sx.charAt(0)==="["){'
-        'try{return pick(JSON.parse(sx),dp+1);}catch(e){}}'
-        'if(sx.indexOf("data:image/")===0||sx.indexOf("https://")===0)'
-        'r.url=sx;return r;}'
-        'if(!x||typeof x!=="object"||dp>5)return r;'
-        'if(typeof x.ok==="boolean")r.ok=x.ok;'
-        'if(typeof x.id==="string")r.id=x.id;'
-        'var ks=["url","imageUrl","src","image","dataUrl",'
-        '"imageDataUrl","link","href"];'
-        'for(var i=0;i<ks.length;i++){var v=x[ks[i]];'
-        'if(typeof v==="string"&&(v.indexOf("https://")===0||'
-        'v.indexOf("data:image/")===0)){r.url=v;break;}}'
-        'var names=Object.keys(x);'
-        'for(var j=0;j<names.length;j++){var c=x[names[j]];'
-        'if(c&&(typeof c==="object"||(typeof c==="string"&&'
-        '(c.charAt(0)==="{"||c.charAt(0)==="[")))){var n=pick(c,dp+1);'
-        'if(r.ok===undefined&&n.ok!==undefined)r.ok=n.ok;'
-        'if(!r.id&&n.id)r.id=n.id;if(!r.url&&n.url)r.url=n.url;}}'
-        '}catch(e){}return r;}'
-        'window.addEventListener("message",function(e){try{'
-        'var d=e.data;var t=(d&&d.type)||(d&&d.api)||typeof d;'
-        'seen[t]=(seen[t]||0)+1;'
-        'if(!/^https:\\/\\/([a-z0-9-]+\\.)*perchance\\.org\$/'
-        '.test(e.origin||""))return;'
-        'var o=d;if(typeof d==="string"){try{o=JSON.parse(d);}'
-        'catch(x){o=null;}}'
-        'var hit=tryResult(o);'
-        'if(!hit&&o&&typeof o==="object"){var g=pick(o,0);'
-        'if((o.api==="perchance-image-api"||g.id===ID)&&'
-        '(!g.id||g.id===ID)){'
-        'if(g.ok===false)setOut("slopError:api");'
-        'else seatAny(g.url);}}'
-        'if(d&&d.api)lastMsg=(JSON.stringify(d)||"").slice(0,420);'
-        'else if(!lastMsg)lastMsg=(JSON.stringify(d)||"").slice(0,120);'
-        '}catch(err){}});'
-        'function scanText(text){try{'
-        'if(text.indexOf("safety settings have blocked")>=0)'
-        '{setOut("slopError:blocked");return true;}'
-        'var at=text.indexOf(ID);if(at<0)return false;'
-        'var win=text.slice(Math.max(0,at-800),at+1200);'
-        'if(/"ok"\\s*:\\s*false/.test(win))'
-        '{setOut("slopError:api");return true;}'
-        'if(!/"ok"\\s*:\\s*true/.test(win))return false;'
-        'var urls=win.match(/https:\\/\\/(?:(?:aigc|user)\\.uploads'
-        '\\.dev\\/image|(?:user\\.)?uploads\\.dev\\/file)'
-        '\\/[A-Za-z0-9._-]+/g)||[];'
-        'for(var i=0;i<urls.length;i++){'
-        'if(urls[i].indexOf(EX)<0){setOut(urls[i]);return true;}}'
-        '}catch(e){}return false;}'
-        'function scanDoc(doc){try{'
-        'var imgs=doc.images||[];'
-        'for(var i=0;i<imgs.length;i++){var im=imgs[i],src=im.src||"";'
-        'if(!src||src.indexOf(EX)>=0)continue;'
-        'if(ticks<=3){initImgs[src]=1;continue;}'
-        'if(!im.complete||im.naturalWidth<400)continue;'
-        'var marker=src.indexOf("data:image/")===0||'
-        'src.indexOf("blob:")===0||'
-        '((im.alt||"").indexOf("seed=")>=0&&'
-        'src.indexOf("https://")===0);'
-        'if(marker){if(src.indexOf("blob:")===0){'
-        'fetch(src).then(function(r){return r.blob();})'
-        '.then(function(b){var fr=new FileReader();'
-        'fr.onload=function(){setOut(fr.result);};'
-        'fr.readAsDataURL(b);}).catch(function(){});}'
-        'else setOut(src);return true;}'
-        'if(src.indexOf("uploads.dev/")>=0&&!initImgs[src])'
-        '{setOut(src);return true;}}'
-        'var links=doc.links||[];'
-        'for(var j=0;j<links.length;j++){var href=links[j].href||"";'
-        'if(href.indexOf("downloadTemporaryImage")<0||'
-        'href.indexOf(EX)>=0)continue;'
-        'if(ticks<=3){initImgs[href]=1;continue;}'
-        'if(!initImgs[href]){setOut(href);return true;}}'
-        '}catch(e){}return false;}'
-        'setInterval(function(){try{ticks++;'
-        'var text=(document.body?document.body.innerText:"")||"";'
-        'text=text.replace(/DIAG\\[[\\s\\S]*?\\]DIAG/g," ");'
-        'var all=text;try{all=(text+" "+'
-        '(document.body.textContent||""))'
-        '.replace(/DIAG\\[[\\s\\S]*?\\]DIAG/g," ");}catch(e){}'
-        'if(!document.getElementById("slopDiag"))document.body'
-        '.insertAdjacentHTML("beforeend","<div id=slopDiag></div>");'
-        'var dg=document.getElementById("slopDiag");'
-        'dg.style.cssText="display:block;font:10px monospace";'
-        'dg.textContent="DIAG[api href="+location.href.slice(0,50)'
-        '+" t="+(document.title||"")'
-        '+" msgs="+JSON.stringify(seen)+" last="+lastMsg'
-        '+" text="+text.split("\\n").join(" ").slice(0,200)+"]DIAG";'
-        'if(scanText(all))return;'
-        'if(scanDoc(document))return;'
-        'var fr=document.getElementsByTagName("iframe");'
-        'for(var i=0;i<fr.length;i++){try{'
-        'var doc=fr[i].contentWindow.document;'
-        'if(!doc||!doc.body)continue;'
-        'var ft=(doc.body.innerText||"")'
-        '.replace(/DIAG\\[[\\s\\S]*?\\]DIAG/g," ");'
-        'if(scanText(ft))return;'
-        'if(scanDoc(doc))return;'
-        '}catch(e){}}'
-        '}catch(e){}},700);}catch(e){}})()';
+    return _apiInitJsTpl.replaceFirst('"__ID__"', idJson);
   }
 
   Future<Uint8List?> _perchanceImage(String prompt, String negative,
