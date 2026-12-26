@@ -51,10 +51,127 @@ const _styles = <String>[
   'Pixel Art',
   'Dark Fantasy',
   'Cyberpunk',
+  '1920s Photo',
+  '1930s Photo',
+  '1940s Photo',
+  '1950s Photo',
+  '1960s Photo',
+  '1970s Photo',
+  '1980s Photo',
+  '1990s Photo',
+  '2D Disney Character',
+  '2D Pokemon',
+  '3D Disney Character',
+  '3D Emoji',
+  '3D Isometric Icon',
+  '3D Pokemon',
+  '50s Enamel Sign',
+  '50s Infomercial Anime',
+  'Anime Screencap',
+  'Cartoon',
+  'Claymation',
+  'Concept Art Icon',
+  'Concept Sketch',
+  'Crayon Drawing',
+  'Cursed Photo',
+  'Cute 3D Icon',
+  'Cute Anime',
+  'Cute Figurine',
+  'Cute Illustration',
+  'Digital Painting Icon',
+  'Disney Sketch',
+  'Drawn Anime',
+  'Fantasy City Map',
+  'Fantasy Landscape',
+  'Fantasy Painting',
+  'Fantasy Portrait',
+  'Fantasy World Map',
+  'Flat Illustration',
+  'Flat Style Icon',
+  'Flat Style Logo',
+  'Franco-Belgian Comic',
+  'Furry - Cinematic',
+  'Furry - Drawn',
+  'Furry - Oil',
+  'Furry - Painted',
+  'Game Art Icon',
+  'Illustration',
+  'Manga',
+  'Medieval',
+  'Neon Vintage Anime',
+  'Nihonga Painting',
+  'Oil Painting - 70s Pulp',
+  'Oil Painting - Old',
+  'Oil Painting - Realism',
+  'Old World Map',
+  'Painted Pokemon',
+  'Painterly',
+  'Pencil',
+  'Soft Anime',
+  'Studio Ghibli',
+  'Tattoo Design',
+  'Tintin Comic',
+  'Traditional Japanese',
+  'Vintage Anime',
+  'Vintage Comic',
+  'Vintage Pulp Art',
+  'Waifu',
+  'YuGiOh Art',
   'No Style',
 ];
 const _shapes = <String>['Landscape', 'Portrait', 'Square'];
-const _counts = <int>[1, 3, 6, 9];
+const _counts = <int>[1, 2, 3, 4, 6, 8, 9];
+
+/// "Add ..." helpers: each one only appends its words to the
+/// prompt (same as the website's drop-downs).
+const _shots = <String, String>{
+  'None': '',
+  'Close-up': ', close-up shot',
+  'Extreme close-up': ', extreme close-up',
+  'Portrait': ', portrait shot',
+  'Medium shot': ', medium shot',
+  'Full body': ', full body shot',
+  'Wide angle': ', wide angle shot',
+  'Low angle': ', low angle shot',
+  'Overhead view': ', overhead view',
+  'Aerial view': ', aerial establishing shot',
+  'Over the shoulder': ', over the shoulder shot',
+};
+const _colors = <String, String>{
+  'None': '',
+  'Vibrant': ', vibrant colors',
+  'Pastel': ', pastel colors',
+  'Warm earth tones': ', warm earth tones',
+  'Monochromatic blues': ', monochromatic blues',
+  'Black and white': ', black and white',
+  'High contrast': ', high contrast',
+  'Neon': ', neon colors',
+  'Muted': ', muted colors',
+};
+const _effects = <String, String>{
+  'None': '',
+  'Soft glow': ', ethereal soft glow',
+  'Bokeh': ', bokeh, shallow depth of field',
+  'Volumetric rays': ', volumetric light rays',
+  'Golden hour': ', golden hour lighting',
+  'Neon glow': ', neon glow',
+  'Dramatic shadows': ', dramatic shadows, moody lighting',
+  'Film grain': ', film grain',
+  'Motion blur': ', motion blur',
+};
+const _genres = <String, String>{
+  'None': '',
+  'Fantasy': ', fantasy',
+  'Sci-fi': ', science fiction',
+  'Horror': ', horror',
+  'Romance': ', romantic',
+  'Cyberpunk': ', cyberpunk',
+  'Steampunk': ', steampunk',
+  'Western': ', western',
+  'Noir': ', film noir',
+  'Shonen': ', shonen manga',
+  'Slice of life': ', slice of life',
+};
 
 /// Style = prompt suffix only. Nothing is ever added to the
 /// negative prompt, so 18+ words in the main prompt stay in the
@@ -84,6 +201,138 @@ const _styleSuffix = <String, String>{
       ', dark fantasy art, moody atmosphere, dramatic rim light',
   'Cyberpunk':
       ', cyberpunk style, neon lighting, futuristic, high detail',
+  '1920s Photo':
+      ', famous vintage 1920s photo, restored photograph, sepia, historical archive photo',
+  '1930s Photo':
+      ', vintage 1930s photo, grainy film, vignetting, retro',
+  '1940s Photo':
+      ', vintage 1940s photo, grainy film, vignetting, retro',
+  '1950s Photo':
+      ', vintage 1950s photo, film grain, vignetting, retro',
+  '1960s Photo':
+      ', vintage 1960s photo, film grain, vignetting, retro',
+  '1970s Photo':
+      ', vintage 1970s photo, film grain, vignetting, retro',
+  '1980s Photo':
+      ', vintage 80s color photo, film grain, vignetting, retro, slight wear and creasing',
+  '1990s Photo':
+      ', 90s home video look, nostalgic 90s photo, disposable camera',
+  '2D Disney Character':
+      ', 2D cartoon classic Disney-style character art, superb linework, character concept',
+  '2D Pokemon':
+      ', 2D creature concept, clean line art, beautiful colors, fakemon style',
+  '3D Disney Character':
+      ', 3D animated movie character portrait render, big reflective eyes, bokeh, subtle details, HDR',
+  '3D Emoji':
+      ', 3D emoji render, app icon, matte finish, simple design, centered, pure white background',
+  '3D Isometric Icon':
+      ', 3D isometric render, app icon, clean design, soft gradient background, centered, 8k render',
+  '3D Pokemon':
+      ', 3D render of a creature, fakemon, soft focus, soft lighting, 8k render',
+  '50s Enamel Sign':
+      ', 50s advert enamel sign, authentic vintage enamel sign',
+  '50s Infomercial Anime':
+      ', 1950s infomercial style, delicate linework, painted cel animation, soft focus',
+  'Anime Screencap':
+      ', anime screencap, high production value, remastered, beautiful composition and contrast',
+  'Cartoon':
+      ', cartoon-style art, bold linework, nice colors and composition, wholesome cute art style',
+  'Claymation':
+      ', claymation, clay texture, clay animation, stop-motion clay',
+  'Concept Art Icon':
+      ', concept art icon, digital art logo, illustration, fine details, high resolution icon',
+  'Concept Sketch':
+      ', black and white technical drawing, annotation details, pencil strokes, concept sketch',
+  'Crayon Drawing':
+      ', crayon drawing',
+  'Cursed Photo':
+      ', cursed photo, creepy and unsettling, no context, bad photo, weird, nightmare fuel',
+  'Cute 3D Icon':
+      ', cute 3D icon, cartoon 3D icon, very cute shape, stylized render, soft lighting, soft gradient background',
+  'Cute Anime':
+      ', adorable, cute, kawaii, moe anime character portrait, very detailed',
+  'Cute Figurine':
+      ', figurine, modern animated style, octane render, chibi',
+  'Cute Illustration':
+      ', soft cute minimalist webcomic-style illustration, gentle bold line art, flat pastel colors, plain light background',
+  'Digital Painting Icon':
+      ', app logo icon, digital art pictogram icon, 8k, high resolution, best quality',
+  'Disney Sketch':
+      ', rough pencil sketch, loose character concept art sketch, black and white, pencil texture',
+  'Drawn Anime':
+      ', anime-style illustration, perfect clean lines, bold linework, cel shaded, screencap look',
+  'Fantasy City Map':
+      ', aerial view of a city, TTRPG city map, fantasy art, beautiful fantasy map',
+  'Fantasy Landscape':
+      ', fantasy matte painting, detailed, superb composition, vivid fantasy art',
+  'Fantasy Painting':
+      ', d&d, fantasy, highly detailed, digital painting, sharp focus, fantasy art, illustration, 8k',
+  'Fantasy Portrait':
+      ', d&d, fantasy, highly detailed, digital painting, sharp focus, character art, illustration, 8k',
+  'Fantasy World Map':
+      ', beautiful fantasy world map, crisp high-resolution artistic map, topographic terrain',
+  'Flat Illustration':
+      ', illustration, flat, 2D, vector art, crisp lines, 4k',
+  'Flat Style Icon':
+      ', creative icon, flat style icon, high resolution, crisp, beautiful color choice',
+  'Flat Style Logo':
+      ', flat-style logo design, minimal flat design, vector logo, plain background',
+  'Franco-Belgian Comic':
+      ', franco-belgian color comic panel, bande dessinee, intricate, detailed',
+  'Furry - Cinematic':
+      ', anthro, cinematic shot, dynamic lighting, sharp focus, fine details, 8k, HDR, film still, depth of field',
+  'Furry - Drawn':
+      ', anthro illustration, hand-drawn, bold linework, cel shaded, 4k, fine details',
+  'Furry - Oil':
+      ', anthro, crisp vibrant soft painterly digital art, volumetric lighting, crisp oil painting, depth of field',
+  'Furry - Painted':
+      ', anthro digital art, 4k, fine details',
+  'Game Art Icon':
+      ', game art icon, rpg ability/spell/item icon, digital art, very detailed, sharp, high resolution',
+  'Illustration':
+      ', breathtaking illustration, detailed',
+  'Manga':
+      ', hand-drawn manga, black and white, detailed manga art',
+  'Medieval':
+      ', medieval illuminated manuscript art, 16th century, high-resolution scan, detailed',
+  'Neon Vintage Anime':
+      ', neon vintage anime style, 90s anime style, anime art, 4k, high quality',
+  'Nihonga Painting':
+      ', japanese nihonga painting, ancient japanese painting, intricate, detailed',
+  'Oil Painting - 70s Pulp':
+      ', 1970s vintage pulp art, glossy pulp art, polished, restored, exquisite lighting and composition',
+  'Oil Painting - Old':
+      ', old oil painting, 19th century realist painting, rural scene',
+  'Oil Painting - Realism':
+      ', photorealistic oil painting, fine details, very detailed',
+  'Old World Map':
+      ', old world map, fantasy world map, highly detailed, map illustration, 8k',
+  'Painted Pokemon':
+      ', painterly digital creature concept art, 8k digital painting, incredible composition',
+  'Painterly':
+      ', painterly digital painting, visible painterly brush strokes',
+  'Pencil':
+      ', black and white pencil drawing, highly detailed, textured paper, pencil texture, sketch',
+  'Soft Anime':
+      ', anime masterpiece with soft lighting, gentle intricate style, highly detailed, pixiv, 4k',
+  'Studio Ghibli':
+      ', Studio Ghibli style artwork, film still, sharp, very detailed, high resolution, anime',
+  'Tattoo Design':
+      ', amazing tattoo design, breathtaking tattoo design',
+  'Tintin Comic':
+      ', color comic panel, ligne claire, franco-belgian style, high-resolution',
+  'Traditional Japanese':
+      ', ukiyo-e art style, traditional japanese masterpiece',
+  'Vintage Anime':
+      ', 1990s anime, vintage anime, 90s anime style, anime masterpiece, 4k, high quality',
+  'Vintage Comic':
+      ', comic book style art, drawing, 1940s 1950s, hand-drawn, color, high resolution',
+  'Vintage Pulp Art':
+      ', 1970s vintage pulp art, glossy pulp art, 8k, high resolution, best quality',
+  'Waifu':
+      ', waifu character portrait, 1girl, very high resolution, semi-realistic anime art',
+  'YuGiOh Art':
+      ', trading card monster art, painterly details, centered, amazing composition',
   'No Style': '',
 };
 
@@ -120,10 +369,12 @@ const _embedInitJs = r'''
 try{if(document.body&&!document.getElementById('slopReady')){var m=document.createElement('div');m.id='slopReady';m.textContent='slopReady';m.style.display='none';document.body.appendChild(m);}}catch(e){}
 try{if(window.__slopCap)return;window.__slopCap=1;
 function setOut(v){try{var d=document.getElementById('slopOut');if(!d){d=document.createElement('div');d.id='slopOut';d.style.display='none';document.body.appendChild(d);}if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}
+function adCode(cb){try{fetch('https://perchance.org/api/getAccessCodeForAdPoweredStuff?__cacheBust='+Math.random(),{credentials:'include'}).then(function(r){return r.text();}).then(function(t){t=(t||'').trim();cb(/^[0-9a-f]{64}$/i.test(t)?t:'');}).catch(function(){cb('');});}catch(e){cb('');}}
 var fid='';try{fid=JSON.parse(decodeURIComponent(location.hash.slice(1))).iframeId||'';}catch(e){}
 window.addEventListener('message',function(e){try{var d=e.data||{};
 if(d.type==='readyForData'&&fid)window.postMessage({type:'originNotify',frameId:fid},location.origin);
 if(d.type==='finished'&&d.dataUrl)setOut(d.dataUrl);
+if(d.type==='plsGibAccessCodeForAdPoweredStuff')adCode(function(c){if(c)window.postMessage({type:'okayYouMayHaveCodeForAdPoweredStuff\u2661',code:c},location.origin);});
 }catch(err){}});
 setInterval(function(){try{
 var best=null,area=0,imgs=document.images;
@@ -179,6 +430,14 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   String _shape = 'Landscape';
   int _count = 6;
   bool _negativeOpen = false;
+  String _shot = 'None';
+  String _color = 'None';
+  String _effect = 'None';
+  String _genre = 'None';
+  double _guidance = 7;
+  final _seedCtl = TextEditingController();
+  int? _fixedSeed;
+  double _lastGuidance = 7;
   bool _generating = false;
   List<_SlopTile> _tiles = const [];
   int _genSeq = 0;
@@ -255,6 +514,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     _wave.dispose();
     _prompt.dispose();
     _negative.dispose();
+    _seedCtl.dispose();
     super.dispose();
   }
 
@@ -275,7 +535,14 @@ class _AiSlopScreenState extends State<AiSlopScreen>
           content: Text('Prompt too long — ektu chhoto koro')));
       return;
     }
-    final styled = prompt + (_styleSuffix[_style] ?? '');
+    final styled = prompt +
+        (_shots[_shot] ?? '') +
+        (_colors[_color] ?? '') +
+        (_effects[_effect] ?? '') +
+        (_genres[_genre] ?? '') +
+        (_styleSuffix[_style] ?? '');
+    _fixedSeed = int.tryParse(_seedCtl.text.trim());
+    _lastGuidance = _guidance;
     final resolution = _shapeResolution[_shape] ?? '768x512';
     _lastRawPrompt = prompt;
     _remember(prompt, negative);
@@ -336,7 +603,9 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     // (Retry, 0 ready) — no parent ever answered the handshake.
     // Attempt 2 is the old top-level load as a fallback lane.
     for (var attempt = 0; attempt < 2; attempt++) {
-      final seed = math.Random().nextInt(1000000000);
+      final seed = _fixedSeed != null
+          ? (_fixedSeed! + index).abs() % 2000000000
+          : math.Random().nextInt(1000000000);
       final bytes = await _perchanceImage(prompt, negative,
           resolution, seed, parentMode: attempt == 0);
       if (!mounted || seq != _genSeq) return;
@@ -365,7 +634,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       'negativePrompt': negative,
       'seed': seed,
       'resolution': resolution,
-      'guidanceScale': 7,
+      'guidanceScale': _lastGuidance,
       'defaultGuidanceScale': 7,
       'requestId': '${rnd.nextDouble()}',
       'iframeId': 'slop${rnd.nextInt(1 << 30)}',
@@ -415,6 +684,9 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         'if(!d){d=document.createElement("div");d.id="slopOut";'
         'd.style.display="none";document.body.appendChild(d);}'
         'if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}'
+        'function adCode(cb){try{fetch("https://perchance.org/api/getAccessCodeForAdPoweredStuff?__cacheBust="+Math.random(),'
+        '{credentials:"include"}).then(function(r){return r.text();}).then(function(t){t=(t||"").trim();'
+        'cb(/^[0-9a-f]{64}$/i.test(t)?t:"");}).catch(function(){cb("");});}catch(e){cb("");}}'
         'var iframe=document.createElement("iframe");'
         'iframe.style.cssText="width:100vw;height:100vh;border:0;display:block";'
         'iframe.setAttribute("allow","cross-origin-isolated; autoplay; encrypted-media");'
@@ -424,6 +696,9 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         'if(d.type==="readyForData"&&iframe.contentWindow)'
         'iframe.contentWindow.postMessage({type:"originNotify",frameId:fid},e.origin);'
         'if(d.type==="finished"&&d.dataUrl)setOut(d.dataUrl);'
+        'if(d.type==="plsGibAccessCodeForAdPoweredStuff")adCode(function(c){'
+        'if(c&&iframe.contentWindow)iframe.contentWindow.postMessage('
+        '{type:"okayYouMayHaveCodeForAdPoweredStuff\\u2661",code:c},e.origin);});'
         '}catch(err){}});'
         'iframe.src="https://image-generation.perchance.org/embed#"'
         '+encodeURIComponent(JSON.stringify(payload));'
@@ -679,6 +954,70 @@ class _AiSlopScreenState extends State<AiSlopScreen>
               () => _pick('How many',
                   [for (final n in _counts) '$n images'], '$_count images',
                   (v) => _count = int.parse(v.split(' ').first))),
+          const SizedBox(height: 12),
+          _row(Icons.camera_alt_outlined, 'Add shot', _shot,
+              () => _pick('Add shot', _shots.keys.toList(), _shot,
+                  (v) => _shot = v)),
+          const SizedBox(height: 12),
+          _row(Icons.color_lens_outlined, 'Add color', _color,
+              () => _pick('Add color', _colors.keys.toList(), _color,
+                  (v) => _color = v)),
+          const SizedBox(height: 12),
+          _row(Icons.flare, 'Add effect', _effect,
+              () => _pick('Add effect', _effects.keys.toList(), _effect,
+                  (v) => _effect = v)),
+          const SizedBox(height: 12),
+          _row(Icons.theater_comedy_outlined, 'Add genre', _genre,
+              () => _pick('Add genre', _genres.keys.toList(), _genre,
+                  (v) => _genre = v)),
+          const SizedBox(height: 12),
+          _glass(
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(children: [
+                    const Icon(Icons.tune,
+                        color: Colors.white70, size: 22),
+                    const SizedBox(width: 12),
+                    const Expanded(
+                        child: Text('Guidance Scale',
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w600))),
+                    Text(_guidance.toStringAsFixed(1),
+                        style: const TextStyle(color: Colors.white54)),
+                  ]),
+                  Slider(
+                    value: _guidance,
+                    min: 1,
+                    max: 30,
+                    divisions: 58,
+                    onChanged: (v) => setState(() => _guidance = v),
+                  ),
+                ]),
+          ),
+          const SizedBox(height: 12),
+          _glass(
+            child: Row(children: [
+              const Icon(Icons.casino_outlined,
+                  color: Colors.white70, size: 22),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TextField(
+                  controller: _seedCtl,
+                  keyboardType: TextInputType.number,
+                  style: const TextStyle(color: Colors.white),
+                  decoration: const InputDecoration(
+                    hintText: 'Seed (optional, empty = random)',
+                    hintStyle: TextStyle(color: Colors.white38),
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                  ),
+                ),
+              ),
+            ]),
+          ),
           const SizedBox(height: 12),
           _glass(
             child: Column(children: [
