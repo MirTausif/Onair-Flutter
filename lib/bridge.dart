@@ -1446,6 +1446,7 @@ Future<bool> play(List<String> urls, List<String> names, int index,
         List<String>? metas,
         List<String>? subs,
         bool shorts = false,
+        bool allowPreview = false,
         int startSec = 0,
         int startMs = 0,
         bool shared = false,
@@ -1492,7 +1493,7 @@ Future<bool> play(List<String> urls, List<String> names, int index,
     // stream. Shorts queues keep preview-class clips (the short IS
     // the clip) but hard ads still go; downloaded/local files and
     // googlevideo are exempt inside the helper.
-    if (_isWebUrl(url) && isAdStreamUrl(url, allowPreview: shorts)) {
+    if (_isWebUrl(url) && isAdStreamUrl(url, allowPreview: shorts || allowPreview)) {
       continue;
     }
     // An image URL is never a queue item (Img junk row), and

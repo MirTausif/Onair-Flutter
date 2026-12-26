@@ -179,6 +179,7 @@ class MiniWatchScreen extends StatefulWidget {
     this.episode = 1,
     this.episodeTotal = 0,
     this.loadEpisode,
+    this.allowPreview = false,
   });
   final String title;
   final String poster;
@@ -240,6 +241,10 @@ class MiniWatchScreen extends StatefulWidget {
   final int episodeTotal;
   final Future<MiniEpisodeData> Function(int season, int episode)?
       loadEpisode;
+  // Trailer page only: the chosen clip IS preview-class media,
+  // so fullscreen must not drop it as an ad/preview (bridge
+  // allowPreview, no shorts orientation/loop).
+  final bool allowPreview;
   @override
   State<MiniWatchScreen> createState() => _MiniWatchState();
 }
@@ -2933,6 +2938,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
           .toList(),
       startMs: posMs,
       shared: true,
+      allowPreview: widget.allowPreview,
     );
     // Main player never opened: take the shared player back
     // instead of sitting handed-off on a black mini.

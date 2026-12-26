@@ -1437,6 +1437,9 @@ class ShortsMeta {
       return;
     }
     items[item.url] = <String, dynamic>{
+      'site': item.site,
+      'live': item.shortLive,
+      'quality': item.shortQuality,
       'title': item.title,
       'code': item.code,
       'poster': item.poster,
@@ -1490,18 +1493,25 @@ class ShortsMeta {
         media = 'https://shorts.avtik.com/shorts/playback/$uid/v1/v720.m3u8';
       }
     }
+    final String savedSite = '${m['site'] ?? ''}';
+    final String site =
+        (savedSite == 'javtrailers' || savedSite == 'redgifsjav')
+            ? savedSite
+            : 'javtiful';
     final JavItem out = JavItem(
       code: '${m['code'] ?? ''}',
-      site: 'javtiful',
+      site: site,
       title: '${m['title'] ?? ''}'.isEmpty ? 'Short' : '${m['title']}',
       poster: '${m['poster'] ?? ''}',
       url: url,
-      siteName: 'Javtiful',
-      sources: <JavSource>[JavSource('javtiful', url, 1)],
+      siteName: adultSiteName(site),
+      sources: <JavSource>[JavSource(site, url, 1)],
       durationSec: (m['duration'] as num?)?.toInt() ?? 0,
       views: (m['views'] as num?)?.toInt() ?? 0,
     );
     out.shortMedia = media;
+    out.shortLive = m['live'] == true;
+    out.shortQuality = '${m['quality'] ?? ''}';
     out.actSlug = '${m['slug'] ?? ''}';
     out.actName = '${m['actName'] ?? ''}';
     out.actAvatar = '${m['avatar'] ?? ''}';
@@ -2486,7 +2496,7 @@ List<(String, Map<String, String>)> _posterCandidates(JavItem item) {
     // the Shorts page Referer, not the site root the generic
     // header sends (Part1/96: whole row clapper placeholders).
     if (item.shortMedia.isNotEmpty) {
-      h['Referer'] = 'https://javtiful.com/shorts';
+      h['Referer'] = item.shortReferer;
     }
     return h;
   }
@@ -3205,6 +3215,36 @@ List<JavItem> _javtifulOnly(List<JavItem> items) => items
         i.site == 'javtiful' || i.url.contains('javtiful.com'))
     .toList();
 
+/// Reel-legal shorts: Javtiful + JavTrailers uploads +
+/// RedGIFs JAV niche only (Ruposh 2026-12-27). Catalogue
+/// posters and other RedGIFs content never enter.
+List<JavItem> _shortsOnly(List<JavItem> items) => items
+    .where((JavItem i) =>
+        i.site == 'javtiful' ||
+        i.site == 'javtrailers' ||
+        i.site == 'redgifsjav' ||
+        i.url.contains('javtiful.com'))
+    .toList();
+
+/// Mix the three shorts sources 2:1:1 (Javtiful leads, then
+/// a JavTrailers upload, then a RedGIFs JAV-niche upload);
+/// any source alone still fills the reel when others fail.
+List<JavItem> _mixShorts(List<JavItem> javtiful, List<JavItem> trailer,
+    [List<JavItem> redgifs = const <JavItem>[]]) {
+  final List<JavItem> out = <JavItem>[];
+  int a = 0;
+  int b = 0;
+  int c = 0;
+  while (a < javtiful.length || b < trailer.length || c < redgifs.length) {
+    for (int k = 0; k < 2 && a < javtiful.length; k++) {
+      out.add(javtiful[a++]);
+    }
+    if (b < trailer.length) out.add(trailer[b++]);
+    if (c < redgifs.length) out.add(redgifs[c++]);
+  }
+  return out;
+}
+
 /// Banner/wordmark decoded once (base64Decode ran on every hub
 /// build before, and the short header cropped the art away).
 final Uint8List _javBannerBytes = base64Decode(javBannerB64);
@@ -3481,6 +3521,15 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       setState(() => _hubShortsBusy = true);
     }
     try {
+      // JavTrailers uploads join the row (mixed 2:1 at the end);
+      // bounded + no hidden page here so a blocked trailer site
+      // never delays the Javtiful row.
+      final Future<List<JavItem>> trailerF =
+          fetchTrailerShorts(timeoutSec: 8, hidden: false)
+              .catchError((Object _) => <JavItem>[]);
+      final Future<List<JavItem>> redgifsF =
+          fetchRedgifsJavShorts(timeoutSec: 8)
+              .catchError((Object _) => <JavItem>[]);
       final List<JavItem> acc = <JavItem>[];
       final Set<String> seen = <String>{};
       for (int page = 1; page <= 3 && acc.length < 16; page++) {
@@ -3506,15 +3555,17 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                   it.poster,
                   <String, String>{
                     ...imageHeadersFor(it.poster, siteId: it.site),
-                    'Referer': 'https://javtiful.com/shorts',
+                    'Referer': it.shortReferer,
                   }
                 ),
           ]);
         }
       }
+      final List<JavItem> trailer = await trailerF;
+      final List<JavItem> redgifs = await redgifsF;
       if (!mounted) return;
       setState(() {
-        _hubShorts = acc.take(16).toList();
+        _hubShorts = _mixShorts(acc, trailer, redgifs).take(16).toList();
         _hubShortsBusy = false;
       });
     } catch (e) {
@@ -10043,6 +10094,19 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     }
     gateLoad(() => _afterRoute(() {
       _resolveAll();
+      // Trailer check runs beside the resolve (JAV hub only):
+      // Play Now / Where never wait on the two trailer sites.
+      if (_provenJav && !_western) {
+        fetchJavTrailer(_detailQuery).then((JavTrailer? t) {
+          if (!mounted) return;
+          setState(() {
+            _trailer = t;
+            _trailerChecked = true;
+          });
+        }).catchError((Object _) {
+          if (mounted) setState(() => _trailerChecked = true);
+        });
+      }
       // xHamster card with empty / 16x9-pixel listing poster:
       // rescue the real detail poster (thumbBig/og:image
       // 526-640 wide) into posterAlt so the hero is not the
@@ -10424,7 +10488,53 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
     }
   }
 
+  // JAV hub trailer (javtrailers/javfilms only, Ruposh
+  // 2026-12-27): checked beside the detail resolve, never a
+  // Where/Source row. Null + checked = honest not-available.
+  JavTrailer? _trailer;
+  bool _trailerChecked = false;
+
   bool _miniOpen = false; // double-tap Play Now / server row
+
+  /// Trailer tap: the trailer alone in the mini-player, its
+  /// own site as referer. Never joins the full-video queue.
+  void _openTrailer() {
+    final JavTrailer? t = _trailer;
+    if (!AdultGate.open || t == null || _miniOpen) return;
+    _miniOpen = true;
+    pushOnce(
+        context,
+        opaqueRoute<void>((_) => MiniWatchScreen(
+                  title: '${_headline} ${tr('Trailer')}',
+                  poster: widget.item.poster,
+                  meta: <String>[tr('ADULT 18+'), t.siteName].join(' · '),
+                  emptyNote: tr('Trailer not available'),
+                  allowPreview: true,
+                  initialVariants: <MiniVariant>[
+                    MiniVariant(
+                      url: t.streamUrl,
+                      label: tr('Trailer'),
+                      siteName: t.siteName,
+                      referer: t.pageUrl,
+                      status: 1,
+                    ),
+                  ],
+                  loadVariants: () async {
+                    final JavTrailer? fresh =
+                        await fetchJavTrailer(_detailQuery);
+                    final JavTrailer use = fresh ?? t;
+                    return <MiniVariant>[
+                      MiniVariant(
+                        url: use.streamUrl,
+                        label: tr('Trailer'),
+                        siteName: use.siteName,
+                        referer: use.pageUrl,
+                        status: 1,
+                      ),
+                    ];
+                  },
+                ))).whenComplete(() => _miniOpen = false);
+  }
 
   /// Server-row tap: opens the mini-player/watch page with that
   /// server first, never fullscreen direct (old watch page).
@@ -11121,6 +11231,9 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                       icon: const Icon(Icons.refresh),
                       onPressed: _busy ? null : _resolveAll,
                     ),
+                    // JAV hub: Play Now lives in the Trailer row
+                    // below Where (screenshot layout), not here.
+                    if (!_provenJav || _western)
                     // Honest state (80): after a proven failure
                     // this is Retry (fresh resolve + mini), not
                     // an unchanged Play Now pretending the last
@@ -11255,6 +11368,86 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                       _verifyOpened,
                       _detailQuery,
                       _liveMerge),
+                // JAV hub trailer row (Ruposh 2026-12-27):
+                // trailer from javtrailers/javfilms only, never
+                // a Where row. Found = Trailer beside Play Now;
+                // checked-none = not-available pill above a
+                // full-width Play Now (screenshot layout).
+                if (_provenJav && !_western) ...<Widget>[
+                  const SizedBox(height: 6),
+                  if (_trailer != null || !_trailerChecked)
+                    Row(children: <Widget>[
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: _trailer == null ? null : _openTrailer,
+                          icon: _trailer == null
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                      strokeWidth: 2))
+                              : const Icon(Icons.play_arrow),
+                          label: Text(tr(_trailer == null
+                              ? 'Checking trailer'
+                              : 'Trailer')),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: _detailFailed
+                              ? () {
+                                  _resolveAll();
+                                  _playNow();
+                                }
+                              : _playNow,
+                          icon: Icon(_detailFailed
+                              ? Icons.refresh
+                              : Icons.play_arrow),
+                          label: Text(
+                              tr(_detailFailed ? 'Retry' : 'Play Now')),
+                        ),
+                      ),
+                    ])
+                  else ...<Widget>[
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      decoration: BoxDecoration(
+                        color: c.surfaceContainerHighest
+                            .withValues(alpha: .55),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: <Widget>[
+                          const Icon(Icons.info_outline, size: 16),
+                          const SizedBox(width: 6),
+                          Text(tr('Trailer not available'),
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w600)),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: _detailFailed
+                            ? () {
+                                _resolveAll();
+                                _playNow();
+                              }
+                            : _playNow,
+                        icon: Icon(_detailFailed
+                            ? Icons.refresh
+                            : Icons.play_arrow),
+                        label:
+                            Text(tr(_detailFailed ? 'Retry' : 'Play Now')),
+                      ),
+                    ),
+                  ],
+                ],
                 const SizedBox(height: 16),
                 if (actress.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 18),
@@ -15718,7 +15911,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
         // or never for a finite Saved/Liked/search list.
         _loadGen++;
         setState(() {
-          _items = _javtifulOnly(widget.initialItems);
+          _items = _shortsOnly(widget.initialItems);
           _busy = false;
           _page = widget.startIndex.clamp(0, _items.length - 1);
           _growPage = widget.growStartPage;
@@ -15735,15 +15928,30 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
       // list's shorts after a reload.
       final int gen = ++_loadGen;
       JavCatalogue.instance.load();
-      fetchJavShorts(actress: widget.actress).then((List<JavItem> r) async {
-        // Javtiful only: the catalogue-poster fallback inside
-        // fetchJavShorts is not shorts. One retry, then the
-        // honest Retry screen — never catalogue cards in the reel.
-        List<JavItem> items = _javtifulOnly(r);
-        if (items.isEmpty) {
-          items = _javtifulOnly(
+      // General reel mixes JavTrailers uploads in; an actress
+      // reel stays her Javtiful shorts only.
+      Future<List<JavItem>> loadMixed() async {
+        if (widget.actress.isNotEmpty) {
+          return _javtifulOnly(
               await fetchJavShorts(actress: widget.actress));
         }
+        final List<List<JavItem>> both =
+            await Future.wait(<Future<List<JavItem>>>[
+          fetchJavShorts(),
+          fetchTrailerShorts()
+              .catchError((Object _) => <JavItem>[]),
+          fetchRedgifsJavShorts()
+              .catchError((Object _) => <JavItem>[]),
+        ]);
+        return _mixShorts(_javtifulOnly(both[0]), both[1], both[2]);
+      }
+
+      loadMixed().then((List<JavItem> r) async {
+        // Shorts only: the catalogue-poster fallback inside
+        // fetchJavShorts is not shorts. One retry, then the
+        // honest Retry screen — never catalogue cards in the reel.
+        List<JavItem> items = r;
+        if (items.isEmpty) items = await loadMixed();
         if (!mounted || gen != _loadGen) return;
         setState(() {
           _items = items;
@@ -15784,11 +15992,18 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     // (manifest + first segments) so a swipe starts instantly
     // instead of buffering (Ruposh 2026-12-24). shortMedia is
     // known from the API, no resolve wait.
-    preloadReels(<String>[
-      for (final int j in <int>[i, i + 1, i + 2, i + 3])
-        if (j >= 0 && j < _items.length && _items[j].shortMedia.isNotEmpty)
-          _items[j].shortMedia,
-    ], referer: 'https://javtiful.com/shorts');
+    final Map<String, List<String>> preload = <String, List<String>>{};
+    for (final int j in <int>[i, i + 1, i + 2, i + 3]) {
+      if (j < 0 || j >= _items.length || _items[j].shortMedia.isEmpty) {
+        continue;
+      }
+      preload
+          .putIfAbsent(_items[j].shortReferer, () => <String>[])
+          .add(_items[j].shortMedia);
+    }
+    preload.forEach((String referer, List<String> urls) {
+      preloadReels(urls, referer: referer);
+    });
     // Infinite reel: resolved-stream cache must not grow forever.
     _streams.removeWhere((int k, AdultServer? v) => k < i - 2 || k > i + 8);
     for (final int j in <int>[i - 1, i, i + 1, i + 2, i + 3]) {
@@ -15835,17 +16050,29 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
       () async {
         try {
           for (int attempt = 0; attempt < 2; attempt++) {
-            final List<JavItem> r = await fetchJavShorts(
-                actress: widget.actress,
-                page: _growPage + 1,
-                sort: widget.growSort);
+            final List<JavItem> r;
+            if (widget.actress.isNotEmpty) {
+              r = _javtifulOnly(await fetchJavShorts(
+                  actress: widget.actress,
+                  page: _growPage + 1,
+                  sort: widget.growSort));
+            } else {
+              final List<List<JavItem>> both =
+                  await Future.wait(<Future<List<JavItem>>>[
+                fetchJavShorts(page: _growPage + 1),
+                fetchTrailerShorts(page: _growPage + 1)
+                    .catchError((Object _) => <JavItem>[]),
+                fetchRedgifsJavShorts(page: _growPage + 1)
+                    .catchError((Object _) => <JavItem>[]),
+              ]);
+              r = _mixShorts(_javtifulOnly(both[0]), both[1], both[2]);
+            }
             if (!mounted || gen != _loadGen) return;
             _growPage++;
             final Set<String> seen =
                 _items.map((JavItem e) => e.url).toSet();
-            final List<JavItem> more = _javtifulOnly(r)
-                .where((JavItem e) => seen.add(e.url))
-                .toList();
+            final List<JavItem> more =
+                r.where((JavItem e) => seen.add(e.url)).toList();
             if (more.isNotEmpty) {
               setState(() => _items = <JavItem>[..._items, ...more]);
               return;
@@ -16085,7 +16312,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                             fontWeight: FontWeight.w800)),
                     const SizedBox(height: 4),
                     const Text(
-                        'Local comments — saved on this phone only, not posted to Javtiful.',
+                        'Local comments — saved on this phone only, not posted to ${item.siteName}.',
                         style: TextStyle(
                             color: Color(0xFF9A9A9A), fontSize: 12.5)),
                     const SizedBox(height: 10),
@@ -16237,7 +16464,9 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     }
     // Queue = this + already-resolved following shorts, in order.
     final List<String> urls = <String>[srv.playUrl];
-    final List<String> names = <String>['${tapped.code} Short'];
+    final List<String> names = <String>[
+      tapped.code.isNotEmpty ? '${tapped.code} Short' : tapped.title
+    ];
     final List<String> referers = <String>[srv.pageUrl];
     for (int j = i + 1; j < _items.length && urls.length < 20; j++) {
       final AdultServer? n = _streams[j];
@@ -16247,7 +16476,9 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
           !isHardAdStreamUrl(n.playUrl) &&
           !urls.contains(n.playUrl)) {
         urls.add(n.playUrl);
-        names.add('${_items[j].code} Short');
+        names.add(_items[j].code.isNotEmpty
+            ? '${_items[j].code} Short'
+            : _items[j].title);
         referers.add(n.pageUrl);
       }
     }
@@ -16313,8 +16544,8 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
               precacheImage(
                       ResizeImage(
                           DiskImage(_items[j].poster,
-                              headers: const <String, String>{
-                                'Referer': 'https://javtiful.com/shorts'
+                              headers: <String, String>{
+                                'Referer': _items[j].shortReferer
                               }),
                           width: 720),
                       context)
@@ -16338,6 +16569,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                           : '${w[0].toUpperCase()}${w.substring(1)}')
                       .join(' ')
                   : '';
+          final bool trailer = item.isUploadShort;
           final String caption = item.shortCaption;
           final List<String> tags = item.shortTags.take(6).toList();
           final AdultServer? srv = _streams[i];
@@ -16539,19 +16771,23 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                         Row(children: <Widget>[
                             InkWell(
                               customBorder: const CircleBorder(),
-                              onTap: () => _openProfile(name, avatarUrl),
+                              onTap: trailer
+                                  ? null
+                                  : () => _openProfile(name, avatarUrl),
                               child: _shortAvatar(avatarUrl, name, 20, fallback: photo),
                             ),
                             const SizedBox(width: 10),
                             Flexible(
                               child: InkWell(
-                                onTap: () => _openProfile(name, avatarUrl),
+                                onTap: trailer
+                                    ? null
+                                    : () => _openProfile(name, avatarUrl),
                                 child: Column(
                                   crossAxisAlignment:
                                       CrossAxisAlignment.start,
                                   mainAxisSize: MainAxisSize.min,
                                   children: <Widget>[
-                                    Text(name,
+                                    Text(trailer ? '@$name' : name,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(
@@ -16564,18 +16800,37 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                                                   color: Colors.black87,
                                                   blurRadius: 6)
                                             ])),
-                                    Text('@${_handleOf(item, name)}',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                            color: Color(0xFFC9C9C9),
-                                            fontSize: 12.5,
-                                            height: 1.25)),
+                                    if (!trailer)
+                                      Text('@${_handleOf(item, name)}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                              color: Color(0xFFC9C9C9),
+                                              fontSize: 12.5,
+                                              height: 1.25)),
                                   ],
                                 ),
                               ),
                             ),
+                            if (trailer && item.shortLive) ...<Widget>[
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: _red,
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: const Text('LIVE',
+                                    style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w900,
+                                        letterSpacing: 0.6)),
+                              ),
+                            ],
                             const SizedBox(width: 10),
+                            if (!trailer)
                             ListenableBuilder(
                               listenable: actressSaved.ids,
                               builder: (BuildContext c, Widget? child) {
@@ -16665,7 +16920,7 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                                 ),
                               ),
                             InkWell(
-                              onTap: () => _dotsSheet(item, name, avatarUrl),
+                              onTap: () => _dotsSheet(item, trailer ? '' : name, avatarUrl),
                               child: const Padding(
                                 padding: EdgeInsets.fromLTRB(4, 0, 4, 2),
                                 child: Text('•••',
@@ -16678,6 +16933,25 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                             ),
                           ],
                         ),
+                        if (trailer && item.shortQuality.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 6),
+                              decoration: BoxDecoration(
+                                color: Colors.white24,
+                                borderRadius: BorderRadius.circular(99),
+                                border: Border.all(color: Colors.white38),
+                              ),
+                              child: Text(
+                                  '▶ ${item.shortQuality} · ${item.siteName}',
+                                  style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w800)),
+                            ),
+                          ),
                         if (expanded && tags.isNotEmpty)
                           Padding(
                             padding: const EdgeInsets.only(top: 8),
@@ -17592,7 +17866,7 @@ class _JavShortsSearchState extends State<JavShortsSearchScreen>
   void initState() {
     super.initState();
     final Set<String> seen = <String>{};
-    _feed = _javtifulOnly(widget.seed)
+    _feed = _shortsOnly(widget.seed)
         .where((JavItem e) => seen.add(e.url))
         .toList();
     _scroll.addListener(_onScroll);
@@ -17626,8 +17900,16 @@ class _JavShortsSearchState extends State<JavShortsSearchScreen>
     _loading = true;
     if (mounted) setState(() {});
     try {
+      final List<List<JavItem>> both =
+          await Future.wait(<Future<List<JavItem>>>[
+        fetchJavShorts(page: _feedPage + 1),
+        fetchTrailerShorts(page: _feedPage + 1)
+            .catchError((Object _) => <JavItem>[]),
+        fetchRedgifsJavShorts(page: _feedPage + 1)
+            .catchError((Object _) => <JavItem>[]),
+      ]);
       final List<JavItem> r =
-          _javtifulOnly(await fetchJavShorts(page: _feedPage + 1));
+          _mixShorts(_javtifulOnly(both[0]), both[1], both[2]);
       // Feed pages are query-independent: a query typed mid-fetch
       // must not discard the page or stall _ensureMatches.
       if (!mounted) return 0;
@@ -17789,6 +18071,28 @@ class _JavShortsSearchState extends State<JavShortsSearchScreen>
                                     fit: StackFit.expand,
                                     children: <Widget>[
                                       _itemPoster(item, cacheWidth: 300),
+                                      if (item.shortLive)
+                                        Positioned(
+                                          left: 6,
+                                          top: 6,
+                                          child: Container(
+                                            padding:
+                                                const EdgeInsets.symmetric(
+                                                    horizontal: 7,
+                                                    vertical: 2),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFFE50914),
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                            ),
+                                            child: const Text('LIVE',
+                                                style: TextStyle(
+                                                    color: Colors.white,
+                                                    fontSize: 10,
+                                                    fontWeight:
+                                                        FontWeight.w900)),
+                                          ),
+                                        ),
                                       const Positioned(
                                         left: 0,
                                         right: 0,
@@ -24256,6 +24560,24 @@ class _HubShortsRowState extends State<_HubShortsRow> {
                           ),
                         ),
                         _itemPoster(it, cacheWidth: 300),
+                        if (it.shortLive)
+                          Positioned(
+                            left: 5,
+                            top: 5,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFE50914),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: const Text('LIVE',
+                                  style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w900)),
+                            ),
+                          ),
                         // Views scrim only (Part1/97): 60dp at
                         // 72% black darkened ~40% of the small
                         // card; 34dp at 45% keeps views readable

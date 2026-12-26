@@ -250,6 +250,23 @@ class JavItem {
   // title stays the CODE Name Part N label.
   String shortCaption = '';
   List<String> shortTags = <String>[];
+  // JavTrailers Shorts (random user uploads, Ruposh 2026-12-27):
+  // live flag + quality label from the shorts page ("1080p"); the
+  // uploader handle rides actName/actSlug and no profile opens.
+  bool shortLive = false;
+  String shortQuality = '';
+  bool get isTrailerShort => site == 'javtrailers';
+  // RedGIFs JAV niche uploads (Ruposh 2026-12-27): ONLY the
+  // jav-japanese-adult-video niche, nothing else from RedGIFs.
+  // Same upload-short UI as JavTrailers: @handle only, no
+  // profile/Follow opens from the reel.
+  bool get isRedgifsShort => site == 'redgifsjav';
+  bool get isUploadShort => isTrailerShort || isRedgifsShort;
+  String get shortReferer => isTrailerShort
+      ? 'https://javtrailers.com/shorts'
+      : isRedgifsShort
+          ? 'https://www.redgifs.com/niches/jav-japanese-adult-video'
+          : 'https://javtiful.com/shorts';
   void addPosterAlt(String url) {
     final String u = url.trim();
     if (u.isEmpty || u == poster || u == posterAlt) return;
@@ -640,6 +657,8 @@ String adultSiteName(String id) {
     'javgg': 'JavGG',
     'bestjavporn': 'BestJavPorn',
     'javtiful': 'Javtiful',
+    'javtrailers': 'JavTrailers',
+    'redgifsjav': 'RedGIFs',
   };
   return extra[cid] ?? (cid.isEmpty ? id : cid);
 }
@@ -1947,6 +1966,210 @@ Future<AdultFetchResult> adultGet(String url,
   } finally {
     client.close(force: true);
   }
+}
+
+// ------------------------------------------------ JAV trailer (hub only)
+
+/// One proven trailer stream for a JAV code. Trailer sources are
+/// ONLY javtrailers.com + javfilms.com (Ruposh 2026-12-27) and a
+/// trailer never enters Where/Source/full-video queues.
+class JavTrailer {
+  const JavTrailer(
+      {required this.streamUrl, required this.pageUrl, required this.siteName});
+  final String streamUrl;
+  final String pageUrl;
+  final String siteName;
+}
+
+final Map<String, JavTrailer> _javTrailerCache = <String, JavTrailer>{};
+
+RegExp _trailerCodeRe(String code) {
+  final RegExpMatch? m =
+      RegExp(r'^([A-Za-z]+)-?0*(\d+)$').firstMatch(code.trim());
+  if (m == null) return RegExp(RegExp.escape(code), caseSensitive: false);
+  return RegExp(
+      '(?<![A-Za-z0-9])${m.group(1)}[-_ ]?0*${m.group(2)}(?![0-9])',
+      caseSensitive: false);
+}
+
+String _trailerUnescape(String s) => s
+    .replaceAll(r'\/', '/')
+    .replaceAll('&amp;', '&')
+    .replaceAll(r'\u0026', '&')
+    .replaceAll('&quot;', '"');
+
+/// Best trailer stream in [html], or '' when none is proven.
+/// [trailerOnlySite] (javtrailers) accepts its own stream as the
+/// trailer; javfilms is a full-length site, so there a stream
+/// seats ONLY with a trailer/sample/preview marker in the URL or
+/// its surrounding markup — the full video must never seat as a
+/// "trailer".
+String _trailerStreamIn(String html, String pageUrl, String code,
+    {required bool trailerOnlySite}) {
+  final String body = _trailerUnescape(html);
+  final RegExp codeRe = _trailerCodeRe(code);
+  final RegExp streamRe = RegExp(
+      r'''(?:https?:)?//[^\s"'<>\\]+?\.(?:mp4|m3u8|webm|m4v)(?:\?[^\s"'<>\\]*)?|/[^\s"'<>\\]+?\.(?:mp4|m3u8|webm|m4v)(?:\?[^\s"'<>\\]*)?''',
+      caseSensitive: false);
+  String best = '';
+  int bestScore = -1;
+  for (final RegExpMatch m in streamRe.allMatches(body)) {
+    String url = m.group(0) ?? '';
+    if (url.startsWith('//')) url = 'https:$url';
+    if (url.startsWith('/')) {
+      url = Uri.parse(pageUrl).resolve(url).toString();
+    }
+    final String low = url.toLowerCase();
+    if (low.contains('thumb') ||
+        low.contains('poster') ||
+        low.contains('sprite') ||
+        low.contains('storyboard') ||
+        low.contains('banner') ||
+        isAdStreamUrl(url, allowPreview: true)) {
+      continue;
+    }
+    final int from = m.start - 350 < 0 ? 0 : m.start - 350;
+    final int to = m.end + 350 > body.length ? body.length : m.end + 350;
+    final String ctx = body.substring(from, to).toLowerCase();
+    final bool marker = RegExp(r'trailer|sample|preview|teaser|freepv|litevideo')
+            .hasMatch(low) ||
+        RegExp(r'trailer|sample|preview|teaser').hasMatch(ctx);
+    if (!trailerOnlySite && !marker) continue;
+    int score = marker ? 5 : 0;
+    if (codeRe.hasMatch(url)) score += 3;
+    if (low.contains('litevideo') || low.contains('dmm')) score += 2;
+    if (low.contains('1080') || low.contains('720')) score += 1;
+    if (low.contains('.m3u8')) score += 1;
+    if (score > bestScore) {
+      bestScore = score;
+      best = url;
+    }
+  }
+  return best;
+}
+
+/// Exact-code detail-page URLs on one trailer site, from its own
+/// search pages. A card for another code (PKPD-3820 beside
+/// PKPD-382) never seats: the code match is digit-boundary exact.
+Future<List<String>> _trailerDetailUrls(
+    String host, String code) async {
+  final String q = Uri.encodeQueryComponent(code);
+  final List<AdultFetchResult> pages = await Future.wait(<Future<AdultFetchResult>>[
+    adultGet('https://$host/search?q=$q', timeoutSec: 10),
+    adultGet('https://$host/?s=$q', timeoutSec: 10),
+  ]);
+  final RegExp codeRe = _trailerCodeRe(code);
+  final RegExp anchorRe = RegExp(
+      r'''<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>''',
+      caseSensitive: false, dotAll: true);
+  final List<String> out = <String>[];
+  for (final AdultFetchResult page in pages) {
+    if (!page.ok) continue;
+    final String body = _trailerUnescape(page.body);
+    for (final RegExpMatch m in anchorRe.allMatches(body)) {
+      final String href = (m.group(1) ?? '').trim();
+      final String text =
+          (m.group(2) ?? '').replaceAll(RegExp(r'<[^>]+>'), ' ');
+      if (!codeRe.hasMatch(href) && !codeRe.hasMatch(text)) continue;
+      final Uri? uri = Uri.tryParse(Uri.parse(page.url).resolve(href).toString());
+      if (uri == null) continue;
+      final String h = uri.host.toLowerCase().replaceFirst('www.', '');
+      if (h != host) continue;
+      final String path = uri.path.toLowerCase();
+      if (path.contains('/search') ||
+          path.contains('/category') ||
+          path.contains('/tag/') ||
+          path.contains('/actress') ||
+          path.contains('/studio') ||
+          path == '/' ||
+          path.isEmpty) {
+        continue;
+      }
+      final String url = uri.toString();
+      if (!out.contains(url)) out.add(url);
+      if (out.length >= 3) return out;
+    }
+  }
+  return out;
+}
+
+Future<JavTrailer?> _trailerFromSite(
+    String host, String siteName, String code,
+    {required bool trailerOnlySite}) async {
+  try {
+    final List<String> details = await _trailerDetailUrls(host, code);
+    for (final String detail in details) {
+      AdultFetchResult page = await adultGet(detail, timeoutSec: 12);
+      String stream = page.ok
+          ? _trailerStreamIn(page.body, page.url, code,
+              trailerOnlySite: trailerOnlySite)
+          : '';
+      if (stream.isEmpty && (page.blocked || !page.ok)) {
+        // Cloudflare/JS page: the hidden browser page, same as
+        // every other blocked JAV site. Still exact-code gated
+        // below before anything seats.
+        final String? rendered =
+            await nativeHiddenPage(detail, waitFor: code, timeoutSec: 15);
+        if (rendered != null && _trailerCodeRe(code).hasMatch(rendered)) {
+          stream = _trailerStreamIn(rendered, detail, code,
+              trailerOnlySite: trailerOnlySite);
+        }
+      }
+      if (stream.isEmpty) {
+        // One iframe hop (trailer player embed on the detail page).
+        final String body = _trailerUnescape(page.body);
+        for (final RegExpMatch m in RegExp(
+                r'''<iframe\b[^>]*src\s*=\s*["']([^"']+)["']''',
+                caseSensitive: false)
+            .allMatches(body)) {
+          final String src = (m.group(1) ?? '').trim();
+          if (!RegExp(r'trailer|sample|preview|litevideo|dmm',
+                  caseSensitive: false)
+              .hasMatch(src)) {
+            continue;
+          }
+          final String hop =
+              Uri.parse(detail).resolve(src).toString();
+          final AdultFetchResult hopPage =
+              await adultGet(hop, timeoutSec: 10, referer: detail);
+          if (!hopPage.ok) continue;
+          stream = _trailerStreamIn(hopPage.body, hopPage.url, code,
+              trailerOnlySite: true);
+          if (stream.isNotEmpty) break;
+        }
+      }
+      if (stream.isEmpty) continue;
+      // Proven-dead (404/HTML) never seats; timeout stays usable
+      // (timeout != dead, standing rule).
+      final int probe = await probeStreamUrl(stream,
+          referer: detail, allowPreview: true);
+      if (probe == 0) continue;
+      return JavTrailer(
+          streamUrl: stream, pageUrl: detail, siteName: siteName);
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
+/// Trailer for [code] from javtrailers.com / javfilms.com only,
+/// both checked in parallel; javtrailers wins when both answer.
+/// Null = no trailer found on either (honest not-available).
+Future<JavTrailer?> fetchJavTrailer(String code) async {
+  final String c = code.trim().toUpperCase();
+  if (!RegExp(r'^[A-Z]+-\d+$').hasMatch(c)) return null;
+  final JavTrailer? hit = _javTrailerCache[c];
+  if (hit != null) return hit;
+  final List<JavTrailer?> both = await Future.wait(<Future<JavTrailer?>>[
+    _trailerFromSite('javtrailers.com', 'JavTrailers', c,
+        trailerOnlySite: true),
+    _trailerFromSite('javfilms.com', 'JAVFilms', c,
+        trailerOnlySite: false),
+  ]);
+  final JavTrailer? found = both[0] ?? both[1];
+  if (found != null) _javTrailerCache[c] = found;
+  return found;
 }
 
 /// POST JSON with the same body cap; returns (status, body), (0,'') on
@@ -17701,6 +17924,335 @@ Future<List<JavItem>> _fetchJavShorts(
   return out;
 }
 
+
+/// JavTrailers Shorts (javtrailers.com/shorts, Ruposh
+/// 2026-12-27): random user uploads mixed into JAV Shorts.
+/// Shape-tolerant like the trailer button (site is domain-blocked
+/// in the VM, markup UNVERIFIED live): every real stream URL on
+/// the shorts page seats one short, quality variants of the same
+/// file collapse to the HIGHEST quality, and the uploader handle
+/// / avatar / poster / LIVE badge / quality label are read from
+/// the markup nearest that stream. No stream = no card (never a
+/// fake short); a live upload seats like any other, flagged.
+Future<List<JavItem>> fetchTrailerShorts(
+    {int page = 1, int timeoutSec = 12, bool hidden = true}) async {
+  try {
+    final List<String> urls = page <= 1
+        ? <String>['https://javtrailers.com/shorts']
+        : <String>[
+            'https://javtrailers.com/shorts?page=$page',
+            'https://javtrailers.com/shorts/page/$page',
+          ];
+    for (final String url in urls) {
+      final AdultFetchResult r = await adultGet(url,
+          timeoutSec: timeoutSec,
+          referer: 'https://javtrailers.com/shorts');
+      if (r.ok && !r.blocked) {
+        final List<JavItem> items =
+            _trailerShortsIn(r.body, r.url.isEmpty ? url : r.url);
+        if (items.isNotEmpty) return items;
+      }
+    }
+    if (hidden) {
+      // JS/Cloudflare shell: the hidden browser page, same as
+      // every other blocked JAV site.
+      final String? rendered = await nativeHiddenPage(urls.first,
+          waitFor: 'shorts', timeoutSec: 18);
+      if (rendered != null) {
+        return _trailerShortsIn(rendered, urls.first);
+      }
+    }
+  } catch (e) {
+    if (kDebugMode) debugPrint('trailer shorts failed: $e');
+  }
+  return <JavItem>[];
+}
+
+List<JavItem> _trailerShortsIn(String html, String pageUrl) {
+  if (html.isEmpty) return <JavItem>[];
+  final String body = _trailerUnescape(html);
+  final RegExp streamRe = RegExp(
+      r'''(?:https?:)?//[^\s"'<>\\]+?\.(?:mp4|m3u8|webm|m4v)(?:\?[^\s"'<>\\]*)?''',
+      caseSensitive: false);
+  final RegExp imgRe = RegExp(
+      r'''(?:https?:)?//[^\s"'<>\\]+?\.(?:jpg|jpeg|png|webp)(?:\?[^\s"'<>\\]*)?''',
+      caseSensitive: false);
+  // Same file at several qualities = one short, highest wins:
+  // identity strips the quality token, never the file id.
+  String ident(String u) => u
+      .toLowerCase()
+      .replaceAllMapped(
+          RegExp(
+              r'([_\-/])(?:2160|1440|1080|720|576|480|360|240)p?(?=[_\-./])'),
+          (Match m) => m.group(1)!)
+      .split('?')
+      .first;
+  String nearestImg(String ctx, int centre, bool avatar) {
+    String best = '';
+    int bestDist = 1 << 30;
+    for (final RegExpMatch m in imgRe.allMatches(ctx)) {
+      String u = m.group(0) ?? '';
+      if (u.startsWith('//')) u = 'https:$u';
+      final String low = u.toLowerCase();
+      final bool isAvatar = low.contains('avatar') ||
+          low.contains('profile') ||
+          low.contains('/users/') ||
+          low.contains('/user/');
+      if (avatar != isAvatar) continue;
+      if (low.contains('logo') ||
+          low.contains('icon') ||
+          low.contains('sprite') ||
+          low.contains('banner') ||
+          isAdStreamUrl(u, allowPreview: true)) {
+        continue;
+      }
+      final int dist = (m.start - centre).abs();
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = u;
+      }
+    }
+    return best;
+  }
+
+  final Map<String, JavItem> byIdent = <String, JavItem>{};
+  final List<String> order = <String>[];
+  for (final RegExpMatch m in streamRe.allMatches(body)) {
+    String url = m.group(0) ?? '';
+    if (url.startsWith('//')) url = 'https:$url';
+    final String low = url.toLowerCase();
+    if (low.contains('thumb') ||
+        low.contains('poster') ||
+        low.contains('sprite') ||
+        low.contains('storyboard') ||
+        low.contains('banner') ||
+        isAdStreamUrl(url, allowPreview: true)) {
+      continue;
+    }
+    final int from = m.start - 1400 < 0 ? 0 : m.start - 1400;
+    final int to = m.end + 1400 > body.length ? body.length : m.end + 1400;
+    final String ctx = body.substring(from, to);
+    final int centre = m.start - from;
+    // Uploader handle nearest the stream: @handle in markup, or
+    // a username/user field in embedded JSON.
+    String handle = '';
+    int handleDist = 1 << 30;
+    for (final RegExp re in <RegExp>[
+      RegExp(r'@([A-Za-z0-9][A-Za-z0-9_.\-]{1,39})'),
+      RegExp(
+          r'''"(?:username|user_name|handle|uploader)"\s*:\s*"@?([A-Za-z0-9][A-Za-z0-9_.\-]{1,39})"''',
+          caseSensitive: false),
+    ]) {
+      for (final RegExpMatch hm in re.allMatches(ctx)) {
+        final int dist = (hm.start - centre).abs();
+        if (dist < handleDist) {
+          handleDist = dist;
+          handle = hm.group(1) ?? '';
+        }
+      }
+    }
+    if (RegExp(r'^(javtrailers|support|admin)$', caseSensitive: false)
+        .hasMatch(handle)) {
+      handle = '';
+    }
+    final String avatar = nearestImg(ctx, centre, true);
+    String poster = nearestImg(ctx, centre, false);
+    if (poster.isEmpty) poster = avatar;
+    if (poster.isEmpty) continue; // no dead-poster card
+    int quality = _qualityOf(url);
+    if (quality == 0) {
+      final RegExpMatch? qm =
+          RegExp(r'\b(2160|1440|1080|720|576|480|360)p\b').firstMatch(ctx);
+      if (qm != null) quality = int.tryParse(qm.group(1)!) ?? 0;
+    }
+    final bool live = RegExp(
+            r'''>\s*LIVE\s*<|"is_live"\s*:\s*true|"live"\s*:\s*true|live[-_ ]?badge|badge[-_ ]?live''',
+            caseSensitive: false)
+        .hasMatch(ctx);
+    String title = '';
+    final RegExpMatch? tm = RegExp(
+            r'''"(?:title|caption)"\s*:\s*"([^"]{3,140})"''',
+            caseSensitive: false)
+        .firstMatch(ctx);
+    if (tm != null) title = _stripTags(tm.group(1) ?? '');
+    final String code = codeInText(title);
+    if (title.isEmpty) {
+      title = handle.isNotEmpty ? '@$handle' : 'JavTrailers Short';
+    }
+    final String slug = ident(url)
+        .split('/')
+        .last
+        .replaceAll(RegExp(r'\.(mp4|m3u8|webm|m4v)$'), '');
+    final String id = ident(url);
+    final JavItem? prev = byIdent[id];
+    if (prev != null) {
+      // Quality variant of a seated short: keep the highest.
+      final int prevQ = _qualityOf(prev.shortMedia);
+      if (quality > prevQ) {
+        prev.shortMedia = url;
+        if (quality > 0) prev.shortQuality = '${quality}p';
+      }
+      if (live) prev.shortLive = true;
+      continue;
+    }
+    final JavItem out = JavItem(
+      code: code,
+      site: 'javtrailers',
+      title: title,
+      poster: poster,
+      url: 'https://javtrailers.com/shorts#$slug',
+      siteName: 'JavTrailers',
+      sources: <JavSource>[
+        JavSource('javtrailers', 'https://javtrailers.com/shorts', 1)
+      ],
+    );
+    out.shortMedia = url;
+    out.actSlug = handle;
+    out.actName = handle;
+    out.actAvatar = avatar;
+    out.shortLive = live;
+    if (quality > 0) out.shortQuality = '${quality}p';
+    out.shortCaption = title.startsWith('@') ? '' : title;
+    byIdent[id] = out;
+    order.add(id);
+    if (order.length >= 30) break;
+  }
+  return <JavItem>[for (final String id in order) byIdent[id]!];
+}
+
+
+/// RedGIFs JAV niche shorts (Ruposh 2026-12-27): ONLY
+/// redgifs.com/niches/jav-japanese-adult-video, nothing else
+/// from RedGIFs — no trending/search/other niche ever enters
+/// JAV Shorts. Official niche API shape
+/// (/v2/niches/{id}/gifs, temporary token like Wetreel);
+/// highest rendition (hd) seats, sd only when hd is absent,
+/// no poster/id/stream = no card.
+Future<List<JavItem>> fetchRedgifsJavShorts(
+    {int page = 1, int timeoutSec = 12}) async {
+  const String niche = 'jav-japanese-adult-video';
+  final String url = 'https://api.redgifs.com/v2/niches/$niche/gifs'
+      '?order=trending&count=30&page=${page < 1 ? 1 : page}';
+  try {
+    AdultFetchResult r = AdultFetchResult(0, '', url);
+    for (int attempt = 0; attempt < 2; attempt++) {
+      final AdultFetchResult tok = await adultGet(
+          'https://api.redgifs.com/v2/auth/temporary',
+          timeoutSec: timeoutSec,
+          referer: 'https://www.redgifs.com/');
+      String token = '';
+      try {
+        final dynamic j = jsonDecode(tok.body);
+        if (j is Map && j['token'] is String) {
+          token = j['token'] as String;
+          if (token.contains(RegExp(r'\s'))) token = '';
+        }
+      } catch (_) {
+        token = '';
+      }
+      r = await adultGet(url,
+          timeoutSec: timeoutSec,
+          referer: 'https://www.redgifs.com/niches/$niche',
+          headers: <String, String>{
+            HttpHeaders.acceptHeader: 'application/json',
+            if (token.isNotEmpty)
+              HttpHeaders.authorizationHeader: 'Bearer $token',
+          });
+      if (r.status != 401) break;
+    }
+    if (r.status != 200) return <JavItem>[];
+    final dynamic j = jsonDecode(r.body);
+    if (j is! Map) return <JavItem>[];
+    // Creator avatars when the reply carries a users list.
+    final Map<String, String> avatars = <String, String>{};
+    final dynamic users = j['users'];
+    if (users is List) {
+      for (final dynamic u in users) {
+        if (u is! Map) continue;
+        final String name = '${u['username'] ?? u['name'] ?? ''}'
+            .trim()
+            .toLowerCase();
+        final String img =
+            '${u['profileImageUrl'] ?? u['profileUrl'] ?? u['avatar'] ?? ''}';
+        if (name.isNotEmpty && img.startsWith('https://')) {
+          avatars[name] = img;
+        }
+      }
+    }
+    final dynamic gifs = j['gifs'];
+    if (gifs is! List) return <JavItem>[];
+    final List<JavItem> out = <JavItem>[];
+    final Set<String> seen = <String>{};
+    for (final dynamic g in gifs) {
+      if (g is! Map) continue;
+      // type 2 = still image, never a short.
+      if ('${g['type'] ?? ''}' == '2') continue;
+      final String id = '${g['id'] ?? ''}'.trim();
+      final Map<dynamic, dynamic> urls = g['urls'] is Map
+          ? g['urls'] as Map<dynamic, dynamic>
+          : <dynamic, dynamic>{};
+      final String hd = '${urls['hd'] ?? ''}';
+      final String sd = '${urls['sd'] ?? ''}';
+      final String stream = hd.startsWith('https://') ? hd : sd;
+      final String poster =
+          '${urls['poster'] ?? urls['thumbnail'] ?? urls['thumb'] ?? ''}';
+      if (id.isEmpty ||
+          !seen.add(id.toLowerCase()) ||
+          !stream.startsWith('https://') ||
+          isHardAdStreamUrl(stream) ||
+          !poster.startsWith('https://')) {
+        continue;
+      }
+      String handle = '${g['userName'] ?? g['username'] ?? ''}'.trim();
+      if (handle.startsWith('@')) handle = handle.substring(1);
+      String title = '${g['title'] ?? ''}'.trim();
+      if (title.isEmpty) title = '${g['description'] ?? ''}'.trim();
+      if (title.isEmpty) {
+        title = handle.isNotEmpty ? '@$handle' : 'RedGIFs Short';
+      }
+      final JavItem item = JavItem(
+        code: codeInText(title),
+        site: 'redgifsjav',
+        title: title,
+        poster: poster,
+        url: 'https://www.redgifs.com/watch/${Uri.encodeComponent(id)}',
+        siteName: 'RedGIFs',
+        sources: <JavSource>[
+          JavSource('redgifsjav',
+              'https://www.redgifs.com/niches/$niche', 1)
+        ],
+        durationSec: (g['duration'] as num?)?.toInt() ?? 0,
+        views: (g['views'] as num?)?.toInt() ?? 0,
+      );
+      item.shortMedia = stream;
+      item.actSlug = handle;
+      item.actName = handle;
+      item.actAvatar = avatars[handle.toLowerCase()] ?? '';
+      item.likes = (g['likes'] as num?)?.toInt() ?? 0;
+      // Rendition label only: source height can exceed the hd
+      // rendition actually seated, never overclaim a p-number.
+      item.shortQuality = stream == hd ? 'HD' : 'SD';
+      item.shortCaption = title.startsWith('@') ? '' : title;
+      final dynamic tags = g['tags'];
+      if (tags is List) {
+        item.shortTags = <String>[
+          for (final dynamic t in tags)
+            if (t is Map)
+              '${t['name'] ?? ''}'
+            else
+              '$t',
+        ].where((String t) => t.isNotEmpty).take(12).toList();
+      }
+      out.add(item);
+      if (out.length >= 30) break;
+    }
+    return out;
+  } catch (e) {
+    if (kDebugMode) debugPrint('redgifs jav shorts failed: $e');
+    return <JavItem>[];
+  }
+}
+
 Future<AdultServer?> resolveShortStream(JavItem item) async {
   // Real short (Shorts API): the stream is already known, no page
   // scraping and no full-length video fallback.
@@ -17714,15 +18266,24 @@ Future<AdultServer?> resolveShortStream(JavItem item) async {
         item.shortMedia.replaceFirst('v720', 'v480'),
       if (item.shortMedia.contains('v720'))
         item.shortMedia.replaceFirst('v720', 'v360'),
+      // JavTrailers highest first: a proven-dead top quality
+      // falls to the same file's lower rung, never seats dead.
+      if (item.isTrailerShort && item.shortMedia.contains('1080'))
+        item.shortMedia.replaceFirst('1080', '720'),
+      if (item.isTrailerShort && item.shortMedia.contains('1080'))
+        item.shortMedia.replaceFirst('1080', '480'),
+      // RedGIFs hd proven dead: same file's sd rung.
+      if (item.isRedgifsShort && item.shortMedia.contains('-hd.'))
+        item.shortMedia.replaceFirst('-hd.', '-sd.'),
     ];
     for (final String u in rungs) {
       final AdultServer srv = AdultServer(
-        site: 'javtiful',
-        pageUrl: 'https://javtiful.com/shorts',
-        name: 'Javtiful Short',
+        site: item.site,
+        pageUrl: item.isRedgifsShort ? item.url : item.shortReferer,
+        name: '${item.siteName} Short',
         streamUrl: u,
         quality: _qualityOf(u),
-        referer: 'https://javtiful.com/shorts',
+        referer: item.shortReferer,
       );
       await probeStream(srv, allowPreview: true);
       if (srv.status == 2) return srv;
