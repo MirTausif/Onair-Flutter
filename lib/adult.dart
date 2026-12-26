@@ -15268,6 +15268,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                                           : const Icon(Icons.broken_image,
                                               color: Colors.white)),
                                 ),
+                            ),
                   );
                 },
                         ),
@@ -15346,7 +15347,6 @@ class _PhotoViewerState extends State<_PhotoViewer>
                                             color: Colors.white))
                                     : const Icon(Icons.broken_image,
                                         color: Colors.white)),
-                  ),
                   ),
                 );
               },
@@ -22429,7 +22429,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                 children: <Widget>[
                   Container(
                     padding: const EdgeInsets.all(2.5),
-                    decoration: const BoxDecoration(
+                    decoration: BoxDecoration(
                       shape: BoxShape.circle,
                       gradient: LinearGradient(colors: exclusiveSeenStories.has(p.handle)
                           ? const <Color>[Color(0xFF555555), Color(0xFF888888)]
