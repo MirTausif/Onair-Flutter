@@ -23,6 +23,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import 'adult_fetch.dart';
+import 'data_server.dart';
 import 'show_fetch.dart'
     show isLandingEmbedUrl, probeStreamUrl, showNorm, tmdbViaWorker;
 import 'jav_hub_assets.dart';
@@ -24002,19 +24003,54 @@ List<_ExProfile> _exCatalogue = <_ExProfile>[];
 
 Future<List<_ExProfile>>? _excatFuture;
 Future<List<_ExProfile>> _loadExcat() => _excatFuture ??= () async {
-      // excat.js seated in 5 byte parts (push size limit, same as
-      // stars-seed.js.part1-3); rejoined bytes are identical.
-      final BytesBuilder bb = BytesBuilder(copy: false);
-      for (int i = 1; i <= 5; i++) {
-        final ByteData part = await rootBundle.load('excat.js.part$i');
-        bb.add(part.buffer
-            .asUint8List(part.offsetInBytes, part.lengthInBytes));
+      // Paint-first local fallback (2026-12-27): bundled hot
+      // subset (excat-hot.js, ~10k) seats first; the
+      // live Exclusive server merges its 589k behind it exactly
+      // as before (frozen). Legacy excat.js parts / single file
+      // are only the transition fallback when no hot is seated.
+      final Uint8List? hot =
+          await DataServer.instance.hotBytes(DataSets.excat);
+      if (hot != null) {
+        final List<_ExProfile> rows =
+            await compute(_parseExcatHot, hot);
+        if (rows.isNotEmpty) {
+          _exCatalogue = rows;
+          return rows;
+        }
       }
-      final List<_ExProfile> rows =
-          await compute(_parseExcat, utf8.decode(bb.takeBytes()));
-      _exCatalogue = rows;
-      return rows;
+      try {
+        // excat.js seated in 5 byte parts (push size limit, same
+        // as stars-seed.js.part1-3); rejoined bytes are identical.
+        final BytesBuilder bb = BytesBuilder(copy: false);
+        for (int i = 1; i <= 5; i++) {
+          final ByteData part =
+              await rootBundle.load('excat.js.part$i');
+          bb.add(part.buffer
+              .asUint8List(part.offsetInBytes, part.lengthInBytes));
+        }
+        final List<_ExProfile> rows =
+            await compute(_parseExcat, utf8.decode(bb.takeBytes()));
+        _exCatalogue = rows;
+        return rows;
+      } catch (_) {
+        final ByteData whole = await rootBundle.load('excat.js');
+        final List<_ExProfile> rows = await compute(
+            _parseExcat,
+            utf8.decode(whole.buffer.asUint8List(
+                whole.offsetInBytes, whole.lengthInBytes)));
+        _exCatalogue = rows;
+        return rows;
+      }
     }();
+
+/// Hot excat payload: {"rows": [legacy excat row, ...]} or a
+/// bare row list, gzip JSON. Same row shape as _parseExcat.
+List<_ExProfile> _parseExcatHot(Uint8List bytes) {
+  final dynamic shard = dataDecodeJsonBytes(bytes);
+  final dynamic rows = shard is Map ? shard['rows'] : shard;
+  if (rows is! List) return <_ExProfile>[];
+  return _parseExcat(jsonEncode(rows));
+}
 
 int _exHash(String s) {
   int h = 2166136261;

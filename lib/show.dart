@@ -1351,6 +1351,11 @@ class _ShowScreenState extends State<ShowScreen> {
     AdultGate.enabled.addListener(_gateChanged);
     AdultGate.unlockTick.addListener(_gateChanged);
     loadPlatformLogos().then((_) { if (mounted) setState(() {}); });
+    // Fuller server catalogue landed behind the hot paint:
+    // re-seat and rebuild rows from it (Source stays
+    // catalogue-only; only the transport changed).
+    ShowCatalogue.tick.addListener(_catalogueUpgraded);
+    platformLogosTick.addListener(_logosUpgraded);
     _adultFilter.load().then((_) { if (mounted) setState(() {}); });
     javSaved.load();
     _heroTimer = Timer.periodic(const Duration(seconds: 4), (_) {
@@ -1380,8 +1385,28 @@ class _ShowScreenState extends State<ShowScreen> {
     _load();
   }
 
+  void _logosUpgraded() {
+    if (mounted) setState(() {});
+  }
+
+  void _catalogueUpgraded() {
+    final ShowCatalogue? next = ShowCatalogue.loaded;
+    if (!mounted || next == null || identical(cat, next)) return;
+    setState(() {
+      cat = next;
+      _rowItems.clear();
+      _rowSeeded.clear();
+      _searchKey = '';
+      _contCache.clear();
+    });
+    _loadRows(chip);
+    if (chip != 'Trending') _loadRows('Trending');
+  }
+
   @override
   void dispose() {
+    ShowCatalogue.tick.removeListener(_catalogueUpgraded);
+    platformLogosTick.removeListener(_logosUpgraded);
     if (layerBackHandler == _layerBack) layerBackHandler = null;
     AdultGate.enabled.removeListener(_gateChanged);
     AdultGate.unlockTick.removeListener(_gateChanged);
@@ -2611,23 +2636,30 @@ class _ShowScreenState extends State<ShowScreen> {
           _continueRow(visibleCont),
         ],
         _heading('Platforms'),
+        // Real platform chips even while the catalogue decodes:
+        // names/logos are static data (logos warmed at app
+        // start), grey skeleton boxes here were pure waiting.
+        // Tap is inert until the catalogue lands (_openPlatform
+        // guards cat == null), then the same chips go live.
         for (var r = 0; r < 2; r++)
           SizedBox(
-            height: 99,
+            height: 118,
             child: ListView.separated(
               addAutomaticKeepAlives: false,
               scrollDirection: Axis.horizontal,
-              physics: const NeverScrollableScrollPhysics(),
-              itemCount: 6,
+              itemCount: 8,
               separatorBuilder: (_, __) => const SizedBox(width: 8),
-              itemBuilder: (_, __) => SizedBox(
-                width: 80,
-                child: Column(children: [
-                  bar(80, 80, 18),
-                  const SizedBox(height: 4),
-                  bar(48, 10, 5),
-                ]),
-              ),
+              itemBuilder: (_, i) {
+                final names = [
+                  for (final n in platformNames)
+                    if (!adultPlatforms.contains(n)) n,
+                ];
+                final half = (names.length + 1) ~/ 2;
+                final idx = r == 0 ? i : half + i;
+                return idx < names.length
+                    ? _platformChip(names[idx])
+                    : const SizedBox(width: 80);
+              },
             ),
           ),
         const SizedBox(height: 14),
@@ -4095,6 +4127,7 @@ class _ShowDetailState extends State<ShowDetail> {
   bool _runtimeFromFile = false; // actual file length beats TMDB
 
   final Set<int> _mlsbdMissEps = {};
+  Timer? _probePaint; // coalesced probe-dot repaint (lag fix)
   List<ShowSource>? _qualitySrc;
   int _qualityEp = -1;
   int _qualityOptLen = -1;
@@ -4166,6 +4199,7 @@ class _ShowDetailState extends State<ShowDetail> {
 
   @override
   void dispose() {
+    _probePaint?.cancel();
     _variantFeed.close();
     _scroll.removeListener(_pinTop);
     _scroll.dispose();
@@ -4550,7 +4584,13 @@ class _ShowDetailState extends State<ShowDetail> {
   void _preResolveOthers() {
     final gen = ++_preGen;
     final ep = episode;
-    final jobs = <Future<void>>[];
+    // Starters, not futures: creating the resolve future
+    // starts it, so all 6-8 websites fetched/regexed their
+    // 100-360KB pages on the UI isolate at once and detail
+    // scroll dropped frames (Ruposh 2026-12-27). Pool of 3
+    // below; primary resolve already runs in parallel, late
+    // websites still merge into Source via the tail feed.
+    final jobs = <Future<void> Function()>[];
     final perSite = <String, int>{};
     for (final src in sources) {
       // The selected source is the main resolve's job; resolving it
@@ -4578,7 +4618,7 @@ class _ShowDetailState extends State<ShowDetail> {
       // switch would otherwise write its servers/state under
       // the new episode (the old gen guard prevented this).
       final key = '${src.site}|${src.pageUrl}|$ep';
-      jobs.add(resolveSourceDetailed(src,
+      jobs.add(() => resolveSourceDetailed(src,
               episode: ep,
               season: widget.item.season,
               allowSearchFallback: false)
@@ -4632,7 +4672,7 @@ class _ShowDetailState extends State<ShowDetail> {
           spec: '',
           meta: '',
           langs: '');
-      jobs.add(resolveSourceDetailed(mlsbd,
+      jobs.add(() => resolveSourceDetailed(mlsbd,
               episode: ep, season: widget.item.season)
           .timeout(const Duration(seconds: 26),
               onTimeout: () => const ResolveOutcome([]))
@@ -4665,7 +4705,24 @@ class _ShowDetailState extends State<ShowDetail> {
         if (kDebugMode) debugPrint('MLSBD live check failed: $e');
       }));
     }
-    _preResolve = jobs.isEmpty ? null : Future.wait(jobs).then((_) {});
+    _preResolve = jobs.isEmpty
+        ? null
+        : () async {
+            var next = 0;
+            Future<void> worker() async {
+              while (next < jobs.length) {
+                final job = jobs[next++];
+                try {
+                  await job();
+                } catch (_) {
+                  // Each job already records its own failure.
+                }
+              }
+            }
+
+            await Future.wait(
+                [worker(), worker(), worker()]);
+          }();
   }
 
   Future<void> _resolve() => _resolveFuture = _resolveInner();
@@ -4894,7 +4951,16 @@ class _ShowDetailState extends State<ShowDetail> {
               referer: o.referer.isNotEmpty ? o.referer : src.pageUrl)
           .then((int st) {
         o.status = st;
-        if (mounted && identical(options, opts)) setState(() {});
+        // Up to 16 probes landing one by one each rebuilt the
+        // whole detail (hero/cast/Where/similar) — frame drops
+        // while scrolling. Coalesce dot repaints to ~4/s; the
+        // dots themselves are unchanged.
+        if (mounted && identical(options, opts)) {
+          _probePaint ??= Timer(const Duration(milliseconds: 250), () {
+            _probePaint = null;
+            if (mounted) setState(() {});
+          });
+        }
       }).catchError((Object _) {
         o.status = 1;
       });
@@ -6333,7 +6399,10 @@ class _ShowDetailState extends State<ShowDetail> {
             children: [
         // Old hero: 16/11 backdrop fading into the page, glass X
         // top-left, poster overlapping the hero's bottom edge.
-        Stack(clipBehavior: Clip.none, children: [
+        // Own layer: the sigma-14 backdrop blur + hero image
+        // repainted with every detail rebuild/scroll frame.
+        RepaintBoundary(
+            child: Stack(clipBehavior: Clip.none, children: [
           SizedBox(
             width: width,
             height: heroH,
@@ -6395,7 +6464,7 @@ class _ShowDetailState extends State<ShowDetail> {
                   ]),
             ),
           ),
-        ]),
+        ])),
         // Title + meta beside the overlapping poster.
         Padding(
           padding: const EdgeInsets.fromLTRB(136, 10, 16, 0),

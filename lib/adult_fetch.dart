@@ -34,6 +34,7 @@ import 'bridge.dart'
         nativeHiddenPage,
         nativeHttpText,
         setPref;
+import 'data_server.dart';
 import 'i18n.dart' show tr;
 import 'show_fetch.dart'
     show extractDirectStream, isDirectStreamUrl, isLandingEmbedUrl,
@@ -851,6 +852,98 @@ List<dynamic> _parseCatalogueAssets(List<String> assets) {
   ];
 }
 
+/// Server/hot/cache JAV shards -> catalogue build (isolate).
+/// Each shard: {"rows": [legacy JAVCAT row, ...]} or a bare list.
+/// Row shape and merge rules are exactly the legacy asset build.
+_Built _buildJavShards((List<String>, List<Uint8List>) arg) {
+  final (List<String> names, List<Uint8List> shards) = arg;
+  final List<dynamic> rows = <dynamic>[];
+  for (int i = 0; i < shards.length; i++) {
+    final Uint8List bytes = shards[i];
+    final bool gzip = bytes.length > 2 &&
+        bytes[0] == 0x1f &&
+        bytes[1] == 0x8b;
+    if (!gzip && (i >= names.length || names[i].isEmpty)) {
+      // Bundled hot fallback jav-hot.js (original B85 format).
+      final String js = utf8.decode(bytes, allowMalformed: true);
+      final String enc = _extractB85(js, 'JAVCAT_B85');
+      if (enc.isNotEmpty) {
+        final dynamic data = jsonDecode(
+            utf8.decode(GZipCodec().decode(b85Decode(enc))));
+        if (data is List) rows.addAll(data);
+      }
+      continue;
+    }
+    final dynamic shard = dataDecodeJsonBytes(bytes);
+    final dynamic r = shard is Map ? shard['rows'] : shard;
+    if (r is List) rows.addAll(r);
+  }
+  return _buildFromRows(rows, <dynamic>[null]);
+}
+
+/// Server logo shards -> _assignLogos layout (isolate), keyed
+/// by manifest path (data-lane logos/* packs).
+List<dynamic> _parseLogoPack((List<String>, List<Uint8List>) arg) {
+  final (List<String> names, List<Uint8List> shards) = arg;
+  final Map<String, dynamic> indian = <String, dynamic>{};
+  final Map<String, dynamic> javAir = <String, dynamic>{};
+  final Map<String, dynamic> stLogos = <String, dynamic>{};
+  Map<String, dynamic> queues = <String, dynamic>{};
+  List<dynamic> stList = <dynamic>[];
+  List<dynamic> javStudios = <dynamic>[];
+  Map<String, dynamic> javLogos = <String, dynamic>{};
+  Map<String, dynamic> javBg = <String, dynamic>{};
+  for (int i = 0; i < shards.length; i++) {
+    final String name = i < names.length ? names[i] : '';
+    final dynamic shard = dataDecodeJsonBytes(shards[i]);
+    if (name.startsWith('logos/indian/') && shard is Map) {
+      shard.forEach((dynamic k, dynamic v) => indian['$k'] = v);
+    } else if (name.startsWith('logos/adult-studios/') &&
+        shard is Map) {
+      shard.forEach((dynamic k, dynamic v) => stLogos['$k'] = v);
+    } else if (name == 'logos/adult-studios-list.json.gz' &&
+        shard is List) {
+      stList = shard;
+    } else if (name == 'logos/jav-studios.json.gz' && shard is Map) {
+      final dynamic ord = shard['JVH_STU_ORD'];
+      javStudios = ord is List && ord.isNotEmpty
+          ? ord
+          : (shard['JVH_STU'] is List
+              ? shard['JVH_STU'] as List<dynamic>
+              : <dynamic>[]);
+      if (shard['JVH_LOGO'] is Map) {
+        javLogos = Map<String, dynamic>.from(
+            shard['JVH_LOGO'] as Map<dynamic, dynamic>);
+      }
+      if (shard['JVH_LOGO_BG'] is Map) {
+        javBg = Map<String, dynamic>.from(
+            shard['JVH_LOGO_BG'] as Map<dynamic, dynamic>);
+      }
+    } else if (name == 'logos/javair-queues.json.gz' &&
+        shard is Map) {
+      queues = Map<String, dynamic>.from(shard);
+    } else if (name.startsWith('logos/javair-') && shard is Map) {
+      shard.forEach((dynamic k, dynamic v) => javAir['$k'] = v);
+    } else if (shard is Map && shard.containsKey('indian')) {
+      // Nested-pack variant (tolerated).
+      final dynamic ind = shard['indian'];
+      if (ind is Map) {
+        ind.forEach((dynamic k, dynamic v) => indian['$k'] = v);
+      }
+    }
+  }
+  return <dynamic>[
+    indian,
+    javAir,
+    queues,
+    stList,
+    stLogos,
+    javStudios,
+    javLogos,
+    javBg,
+  ];
+}
+
 typedef _Built = ({
   List<dynamic> parsed,
   Map<String, JavItem> byCode,
@@ -879,6 +972,13 @@ _Built _buildCatalogue(List<String> assets) {
   final List<dynamic> parsed = _parseCatalogueAssets(assets);
   final List<dynamic> rows =
       parsed[0] is List ? parsed[0] as List<dynamic> : <dynamic>[];
+  return _buildFromRows(rows, parsed);
+}
+
+/// Shared row build: legacy assets and server shards seat the
+/// exact same items/indexes/search text. [parsed] carries the
+/// logo tail for the legacy path; server logos arrive separately.
+_Built _buildFromRows(List<dynamic> rows, List<dynamic> parsed) {
     final Map<String, JavItem> map = <String, JavItem>{};
     for (final dynamic r in rows) {
       if (r is! List || r.length < 7) continue;
@@ -1195,8 +1295,15 @@ class JavCatalogue {
       javAirQueues =
           Map<String, dynamic>.from(at(2) as Map<dynamic, dynamic>);
     }
+    // Legacy layout: stList/stLogos at 3/4. Server logo pack
+    // carries studioList/studioLogos at 8/9 instead; either way
+    // the seated studio strip is the same data.
+    final dynamic rawStudios =
+        (at(8) is List && (at(8) as List<dynamic>).isNotEmpty)
+            ? at(8)
+            : at(3);
     final List<List<String>> studios =
-        (at(3) is List ? at(3) as List<dynamic> : <dynamic>[])
+        (rawStudios is List ? rawStudios : <dynamic>[])
             .whereType<List<dynamic>>()
             .where((List<dynamic> e) => e.isNotEmpty)
             .map((List<dynamic> e) =>
@@ -1204,9 +1311,14 @@ class JavCatalogue {
             .where((List<String> e) => e[0].isNotEmpty)
             .toList();
     if (studios.isNotEmpty || studioList.isEmpty) studioList = studios;
-    final Map<String, Map<String, String>> logos = at(4) is Map
-        ? (at(4) as Map<dynamic, dynamic>).map((dynamic k, dynamic v) =>
-            MapEntry<String, Map<String, String>>('$k', strMap(v)))
+    final dynamic rawLogos =
+        (at(9) is Map && (at(9) as Map<dynamic, dynamic>).isNotEmpty)
+            ? at(9)
+            : at(4);
+    final Map<String, Map<String, String>> logos = rawLogos is Map
+        ? (rawLogos as Map<dynamic, dynamic>).map(
+            (dynamic k, dynamic v) =>
+                MapEntry<String, Map<String, String>>('$k', strMap(v)))
         : <String, Map<String, String>>{};
     if (logos.isNotEmpty || studioLogos.isEmpty) studioLogos = logos;
     final List<String> jav = (at(5) is List ? at(5) as List<dynamic> : [])
@@ -1231,66 +1343,89 @@ class JavCatalogue {
     logoTick.value++;
   }
 
+  bool _serverFullSeated = false;
+
+  /// Paint-first (2026-12-27): hot fallback / disk cache seats
+  /// first so hub, search and the JAV AI greeting never wait on
+  /// the network; the full server dataset swaps in behind the
+  /// screen (logoTick rebuild). Logos paint from their own pack
+  /// in parallel. Legacy bundled assets are only the transition
+  /// fallback. A smaller payload never shrinks a fuller seated
+  /// catalogue — local wins over a slower server. Live search
+  /// stays the main JAV path exactly as before.
   Future<void> _load() async {
     loading = true;
     final Stopwatch watch = Stopwatch()..start();
-    // Start every asset once; the logo branch joins only the two
-    // logo-bearing files and publishes as soon as they parse,
-    // while the catalogue branch below waits for all three and
-    // builds items/indexes exactly as before.
-    final Future<String> fIndian = _loadParts('indian-logos.js', 3);
-    final Future<String> fNewcat = _loadParts('newcat.js', 2);
-    final Future<String> fJav = rootBundle.loadString('jav-studios.js');
+    // Logo first-paint, parallel with the catalogue.
+    // Keep-local (final merge 2026-12-27): bundled jav-studios.js
+    // (996 studios / 647 logos, ~29 KB gz) seats first, parsed
+    // off the UI isolate — any network RTT is slower. The server
+    // logo pack (indian/adult-studio/javair + jav-studios refresh)
+    // then merges behind it; _assignLogos never blanks seated
+    // data with an empty pack. loadLogos() completes at local
+    // paint, not after the network.
     _logoFuture = () async {
       try {
-        final List<String> logoAssets =
-            await Future.wait(<Future<String>>[fIndian, fJav]);
-        _assignLogos(await compute(_parseLogoAssets, logoAssets));
+        final String js =
+            await rootBundle.loadString('jav-studios.js');
+        _assignLogos(
+            await compute(_parseLogoAssets, <String>['', js]));
       } catch (e) {
-        // Catalogue branch below re-parses the same assets; a
-        // logo-branch failure must not fail the whole load.
-        if (kDebugMode) debugPrint('studio logo-first parse failed: $e');
+        if (kDebugMode) debugPrint('jav-studios local failed: $e');
+      }
+      final Future<void> server = DataServer.instance.loadDataset(
+        DataSets.javLogos,
+        onPayload: (DataPayload p) async {
+          if (p.rawShards.isEmpty) return false;
+          _assignLogos(await compute(_parseLogoPack, (p.shardNames, p.rawShards)));
+          return logosReady;
+        },
+      ).catchError((Object e) {
+        if (kDebugMode) debugPrint('jav logo pack failed: $e');
+      });
+      if (logosReady) {
+        unawaited(server);
+      } else {
+        await server;
       }
     }();
     try {
-      final List<String> assets =
-          await Future.wait(<Future<String>>[fIndian, fNewcat, fJav]);
-      // Parsing, card objects, indexes and search text are all built in
-      // the background isolate, so the screen never stops for them.
-      final _Built built = await compute(_buildCatalogue, assets);
-      final List<dynamic> parsed = built.parsed;
-      final List<dynamic> failures =
-          parsed.length > 6 && parsed[6] is List
-              ? parsed[6] as List<dynamic>
-              : <dynamic>[];
-      if (!logosReady) {
-        // Logo branch failed/empty: publish from the catalogue
-        // parse (same layout, shifted indices) as before.
-        _assignLogos(<dynamic>[
-          if (parsed.length > 1) parsed[1],
-          if (parsed.length > 2) parsed[2],
-          if (parsed.length > 3) parsed[3],
-          if (parsed.length > 4) parsed[4],
-          if (parsed.length > 5) parsed[5],
-          if (parsed.length > 7) parsed[7],
-          if (parsed.length > 8) parsed[8],
-          if (parsed.length > 9) parsed[9],
-        ]);
+      bool painted = false;
+      await DataServer.instance.loadDataset(
+        DataSets.jav,
+        onPayload: (DataPayload p) async {
+          if (p.rawShards.isEmpty) return false;
+          final _Built built =
+              await compute(_buildJavShards, (p.shardNames, p.rawShards));
+          if (built.items.isEmpty) return false;
+          if (built.items.length < items.length) return false;
+          _seatBuilt(built, watch);
+          painted = true;
+          if (p.complete) _serverFullSeated = true;
+          return true;
+        },
+      );
+      if (!painted) {
+        // No hot/cache/server paint: legacy bundled assets.
+        await _loadLegacyAssets(watch);
+      } else if (!_serverFullSeated) {
+        // Hot/partial painted; if the full server dataset fails
+        // and legacy assets are still bundled, upgrade behind
+        // the screen instead of staying on the hot subset.
+        unawaited(DataServer.instance
+            .whenFull(DataSets.jav)
+            .then((_) async {
+          if (_serverFullSeated) return;
+          try {
+            final int before = items.length;
+            await _loadLegacyAssets(watch, onlyIfFuller: before);
+          } catch (_) {
+            // Assets removed: hot subset + retry next open.
+          }
+        }));
       }
-      byCode = built.byCode;
-      items = built.items;
-      _byPrefix = built.byPrefix;
-      _byActress = built.byActress;
-      _studiosCache = null;
-      _actressesCache = null;
-      _hay = built.hay;
-      loadMs = watch.elapsedMilliseconds;
-      loaded = items.isNotEmpty;
-      error = !loaded
-          ? 'Catalogue empty — assets missing in pubspec?'
-          : failures.isNotEmpty
-              ? 'Catalogue partial: ${failures.join(', ')} failed to decode'
-              : '';
+      // Search index shards are per-key on demand (idx-code);
+      // nothing to prefetch whole behind paint.
     } catch (e) {
       error = '$e';
       if (kDebugMode) debugPrint('JAV catalogue load failed: $e');
@@ -1298,6 +1433,70 @@ class JavCatalogue {
       loading = false;
       _future = null;
     }
+  }
+
+  void _seatBuilt(_Built built, Stopwatch watch) {
+    byCode = built.byCode;
+    items = built.items;
+    _byPrefix = built.byPrefix;
+    _byActress = built.byActress;
+    _studiosCache = null;
+    _actressesCache = null;
+    _hay = built.hay;
+    loadMs = watch.elapsedMilliseconds;
+    loaded = items.isNotEmpty;
+    if (loaded) error = '';
+    logoTick.value++;
+  }
+
+  Future<void> _loadLegacyAssets(Stopwatch watch,
+      {int onlyIfFuller = 0}) async {
+    final Future<String> fIndian = _loadParts('indian-logos.js', 3);
+    final Future<String> fNewcat = _loadParts('newcat.js', 2);
+    final Future<String> fJav = rootBundle.loadString('jav-studios.js');
+    if (!logosReady) {
+      _logoFuture = () async {
+        try {
+          final List<String> logoAssets =
+              await Future.wait(<Future<String>>[fIndian, fJav]);
+          _assignLogos(await compute(_parseLogoAssets, logoAssets));
+        } catch (e) {
+          if (kDebugMode) {
+            debugPrint('studio logo-first parse failed: $e');
+          }
+        }
+      }();
+    }
+    final List<String> assets =
+        await Future.wait(<Future<String>>[fIndian, fNewcat, fJav]);
+    final _Built built = await compute(_buildCatalogue, assets);
+    if (built.items.length <= onlyIfFuller && onlyIfFuller > 0) {
+      return;
+    }
+    final List<dynamic> parsed = built.parsed;
+    final List<dynamic> failures =
+        parsed.length > 6 && parsed[6] is List
+            ? parsed[6] as List<dynamic>
+            : <dynamic>[];
+    if (!logosReady) {
+      _assignLogos(<dynamic>[
+        if (parsed.length > 1) parsed[1],
+        if (parsed.length > 2) parsed[2],
+        if (parsed.length > 3) parsed[3],
+        if (parsed.length > 4) parsed[4],
+        if (parsed.length > 5) parsed[5],
+        if (parsed.length > 7) parsed[7],
+        if (parsed.length > 8) parsed[8],
+        if (parsed.length > 9) parsed[9],
+      ]);
+    }
+    _seatBuilt(built, watch);
+    _serverFullSeated = true;
+    error = !loaded
+        ? 'Catalogue empty — assets missing in pubspec?'
+        : failures.isNotEmpty
+            ? 'Catalogue partial: ${failures.join(', ')} failed to decode'
+            : '';
   }
 
   JavItem? exact(String query) {
@@ -1313,6 +1512,21 @@ class JavCatalogue {
             : null) ??
         // FC2-PPV-1234567 is how users write catalogue FC2PPV-1234567.
         byCode[code.replaceFirst('FC2-PPV-', 'FC2PPV-')];
+  }
+
+  /// True when the light server search index knows this code but
+  /// the full row has not landed yet (hot subset painted). The
+  /// code is catalogue-verified to exist, but no card may seat
+  /// from the index alone — callers keep live search running and
+  /// the full dataset swap (logoTick) re-runs exact(). Reading
+  /// the index is synchronous: AI greeting/search never wait.
+  bool exactKnownViaIndex(String query) {
+    final String code = normalizeCode(query);
+    if (code.isEmpty || exact(query) != null) return false;
+    final bool known = DataServer.instance
+        .indexKnownSync('jav/idx-code', code);
+    if (known && !_serverFullSeated) load();
+    return known;
   }
 
   bool hasPrefix(String prefix) =>
@@ -9884,6 +10098,16 @@ List<dynamic> _parseXmAsset(String js) {
   return <dynamic>[];
 }
 
+List<dynamic> _parseXmShards(List<Uint8List> shards) {
+  final List<dynamic> out = <dynamic>[];
+  for (final Uint8List bytes in shards) {
+    final dynamic shard = dataDecodeJsonBytes(bytes);
+    final dynamic v = shard is Map ? shard['v'] : shard;
+    if (v is List) out.addAll(v);
+  }
+  return out;
+}
+
 class XmCatalogue {
   XmCatalogue._();
   static final XmCatalogue instance = XmCatalogue._();
@@ -9895,10 +10119,33 @@ class XmCatalogue {
     if (loaded) return Future<void>.value();
     return _future ??= () async {
       try {
-        final String js = await rootBundle.loadString('sitecat.js');
-        final List<dynamic> parsed = await compute(_parseXmAsset, js);
-        rows = parsed.whereType<List<dynamic>>().toList();
-        loaded = rows.isNotEmpty;
+        // Paint-first: hot/cache rows seat, server pack swaps in
+        // behind; legacy sitecat.js XMOVIES_B85 is the fallback.
+        bool painted = false;
+        await DataServer.instance.loadDataset(
+          DataSets.xmovies,
+          onPayload: (DataPayload p) async {
+            if (p.rawShards.isEmpty) return false;
+            final List<dynamic> parsed =
+                await compute(_parseXmShards, p.rawShards);
+            final List<List<dynamic>> next =
+                parsed.whereType<List<dynamic>>().toList();
+            if (next.isEmpty || next.length < rows.length) {
+              return false;
+            }
+            rows = next;
+            loaded = true;
+            painted = true;
+            return true;
+          },
+        );
+        if (!painted) {
+          final String js = await rootBundle.loadString('sitecat.js');
+          final List<dynamic> parsed =
+              await compute(_parseXmAsset, js);
+          rows = parsed.whereType<List<dynamic>>().toList();
+          loaded = rows.isNotEmpty;
+        }
       } catch (e) {
         if (kDebugMode) debugPrint('xmovies catalogue load failed: $e');
       } finally {
@@ -17461,6 +17708,13 @@ List<Map<String, dynamic>> _parseStarsSeed(String body) {
   }
   if (t.endsWith(';')) t = t.substring(0, t.length - 1).trim();
   final dynamic j = jsonDecode(t);
+  return _parseStarsRows(j);
+}
+
+/// Seed rows (legacy asset or server shard {"rows": [...]}) ->
+/// Worker row shape. Same id/photo/alias rules either way.
+List<Map<String, dynamic>> _parseStarsRows(dynamic raw) {
+  final dynamic j = raw is Map ? raw['rows'] : raw;
   if (j is! List) return <Map<String, dynamic>>[];
   final List<Map<String, dynamic>> out = <Map<String, dynamic>>[];
   final Set<String> usedIds = <String>{};
@@ -17502,7 +17756,48 @@ List<Map<String, dynamic>> _parseStarsSeed(String body) {
   return out;
 }
 
+List<Map<String, dynamic>> _parseStarsShards(
+    List<Uint8List> shards) {
+  final List<Map<String, dynamic>> out = <Map<String, dynamic>>[];
+  for (final Uint8List bytes in shards) {
+    out.addAll(_parseStarsRows(dataDecodeJsonBytes(bytes)));
+  }
+  return out;
+}
+
+/// Paint-first Stars seed: hot/cache seats instantly, full
+/// server dataset merges behind (fetchStars cache swap), legacy
+/// stars-seed.js parts only as transition fallback.
 Future<List<StarItem>> _loadStarsSeed() async {
+  List<StarItem> painted = <StarItem>[];
+  try {
+    await DataServer.instance.loadDataset(
+      DataSets.stars,
+      onPayload: (DataPayload p) async {
+        if (p.rawShards.isEmpty) return false;
+        final List<Map<String, dynamic>> rows =
+            await compute(_parseStarsShards, p.rawShards);
+        if (rows.isEmpty) return false;
+        final List<StarItem> next = rows.map(StarItem.new).toList();
+        if (next.length < painted.length) return false;
+        painted = next;
+        final List<StarItem>? cache = _starsCache;
+        if (cache != null) {
+          // Merge keeps cache-only stars; a fuller server set
+          // wins field-by-field, never shrinks the seated list.
+          _starsCache = _mergeStars(cache, next);
+        }
+        return true;
+      },
+    );
+  } catch (e) {
+    if (kDebugMode) debugPrint('stars server seed failed: $e');
+  }
+  if (painted.isNotEmpty) return painted;
+  return _loadStarsSeedLegacy();
+}
+
+Future<List<StarItem>> _loadStarsSeedLegacy() async {
   try {
     // Exact stars-seed.js, seated in 3 byte parts (push size limit,
     // same as newcat.js.part1/2); rejoined bytes are identical.

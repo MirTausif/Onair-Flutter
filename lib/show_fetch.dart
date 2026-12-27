@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'bridge.dart';
+import 'data_server.dart';
 import 'i18n.dart' show tr;
 
 /// Show catalogue + website fetching (parts 7-33).
@@ -332,12 +333,25 @@ bool isDirectStreamUrl(String url) {
       path.length > 1) {
     return true;
   }
-  // HDPlay4u proven stream: extensionless HLS master playlist at
+  // HDPlay4u proven stream: HLS master playlist at
   // /range/<long token> on rotating .vip/.top hosts (862/862
-  // catalogue titles playlist-verified 2026-12-26). The token is
-  // the file; without this the seated row read as landing HTML
-  // and dropped. Scoped to the long-token shape only.
-  if (RegExp(r'^/range/[A-Za-z0-9_-]{40,}$').hasMatch(path)) {
+  // catalogue titles playlist-verified 2026-12-26). The token
+  // now carries a disguised extension (.js master, .html 1080
+  // variant, .css audio, .jpg subs — live 2026-12-27): the
+  // extensionless-only shape dropped every seated row and the
+  // site read failed. Scoped to the long-token shape only.
+  if (RegExp(r'^/range/[A-Za-z0-9_-]{40,}(\.[a-z0-9]{2,5})?$')
+      .hasMatch(path)) {
+    return true;
+  }
+  // MovieLinkBD Watch HLS (live 2026-12-27): extensionless
+  // master/variant on mlbd-hls*.edge-*.workers.dev /m|hly/<token>
+  // (image/jpeg content-type disguise, #EXTM3U body). Without
+  // this the __PD2 master read as landing and only the FSL
+  // download file (403 FILE DELETED) ever reached the player.
+  if (RegExp(r'^mlbd-hls(-[a-z0-9]+)?\.[a-z0-9-]+\.workers\.dev$')
+          .hasMatch(host) &&
+      RegExp(r'^/(m|hly)/[A-Za-z0-9_-]{40,}$').hasMatch(path)) {
     return true;
   }
   if ((host == 'cdn.fnckcdn.com' && path.startsWith('/d/')) ||
@@ -478,7 +492,21 @@ Future<int> probeStreamUrl(String url,
   final head = await _probeHead(url, referer, 65536, headers: headers);
   if (head == null) return 1; // timeout/transport != dead
   if (head.$1 == 404 || head.$1 == 410) return 0;
-  if (head.$1 != 200 && head.$1 != 206) return 1;
+  if (head.$1 != 200 && head.$1 != 206) {
+    // A host that answers in words (MLBD FSL 403 "FILE
+    // DELETED!", live 2026-12-27) is proven dead, not yellow:
+    // yellow seated it as Play head and the player spun on a
+    // deleted file instead of advancing. Challenge/block
+    // bodies carry none of these words and stay yellow.
+    final bodyText =
+        String.fromCharCodes(head.$3.take(4096)).toLowerCase();
+    if (RegExp(r'file deleted|file not found|link expired|'
+            r'this file (was|has been) (deleted|removed)')
+        .hasMatch(bodyText)) {
+      return 0;
+    }
+    return 1;
+  }
   // Redirect final landed on an ad/preview file: same red.
   if (isAdStreamUrl(head.$4, allowPreview: allowPreview)) return 0;
   final bytes = head.$3;
@@ -551,12 +579,28 @@ bool _htmlOrArchiveBytes(String type, List<int> bytes) {
   if (bytes.length > 2 && bytes[0] == 0x50 && bytes[1] == 0x4B) {
     return true; // PK zip
   }
+  // Media magic beats a lying content-type: HDPlay4u/MLBD HLS
+  // segments ship as text/html / image/jpeg (live 2026-12-27)
+  // and the type alone painted proven streams red. Only an
+  // actual HTML body is evidence against, below.
+  if (bytes.isNotEmpty && bytes.first == 0x47) return false; // TS
+  if (bytes.length > 8 &&
+      String.fromCharCodes(bytes.sublist(4, 8)) == 'ftyp') {
+    return false;
+  }
+  if (bytes.length > 4 &&
+      bytes[0] == 0x1A &&
+      bytes[1] == 0x45 &&
+      bytes[2] == 0xDF &&
+      bytes[3] == 0xA3) {
+    return false; // EBML
+  }
   final headText =
       String.fromCharCodes(bytes.take(256)).trimLeft().toLowerCase();
-  if (headText.startsWith('<') ||
-      headText.startsWith('<!doctype') ||
-      type.contains('text/html')) {
+  if (headText.startsWith('<')) {
     // A video/* type with an HTML body is a landing page lying.
+    // A text/html TYPE with a non-HTML body (disguised HLS
+    // playlist/segment) is not evidence against.
     return !headText.contains('#extm3u');
   }
   return false;
@@ -907,8 +951,13 @@ bool _dubFrom(String title, String meta, dynamic flag) {
 }
 
 /// mlcat.js: columnar JSON, 10 columns x 19695 rows (decoded + counted).
-List<List<Object?>> parseMlcat(String js) {
-  final data = decodeCatalogueJson(js, 'MLCAT_B85');
+List<List<Object?>> parseMlcat(String js) =>
+    parseMlcatData(decodeCatalogueJson(js, 'MLCAT_B85'));
+
+/// Columnar MLCAT data (legacy asset decode or server shard
+/// {"cols": [...]} / bare column list) -> catalogue rows.
+List<List<Object?>> parseMlcatData(dynamic rawData) {
+  final data = rawData is Map ? rawData['cols'] : rawData;
   if (data is! List || data.isEmpty || data.first is! List) return [];
   // A non-List column (malformed asset) used to throw on cast and
   // kill the whole catalogue load; it now reads as empty cells.
@@ -963,9 +1012,14 @@ List<List<Object?>> parseMlcat(String js) {
 /// for newcat sites) are kept ONLY in the gated adult lane (col 12 = 1,
 /// e.g. Ullu titles for part 27); ShowCatalogue separates them so they
 /// never reach Show search/browse.
-List<List<Object?>> parseSiteCat(List<String> args) {
-  final data = decodeCatalogueJson(args[0], args[1]);
-  final rows = (data is Map ? data['rows'] : null);
+List<List<Object?>> parseSiteCat(List<String> args) =>
+    parseSiteCatData(decodeCatalogueJson(args[0], args[1]));
+
+/// Decoded sitecat/newcat/newcat2/hdcat data (legacy asset or
+/// server shard {"rows": [...]}) -> catalogue rows. Same row
+/// rules either way: Show Source stays catalogue-only.
+List<List<Object?>> parseSiteCatData(dynamic data) {
+  final rows = (data is Map ? data['rows'] : data);
   if (rows is! List) return [];
   final out = <List<Object?>>[];
   for (final row in rows) {
@@ -1974,23 +2028,66 @@ const Set<String> adultPlatforms = {'Ullu', 'ALTT', 'Kooku', 'PrimeShots'};
 /// Exact old OTT_LIST platform logos (49/49, data URIs in
 /// platform-logos.js extracted from old build-91 index).
 Map<String, String> platformLogos = <String, String>{};
+
+/// Bumped when a fuller server logo pack lands behind the
+/// hot/cache paint; Show rebuilds its platform chips on it.
+final ValueNotifier<int> platformLogosTick = ValueNotifier<int>(0);
 Future<void>? _platformLogosFuture;
+Map<String, String> _parsePlatformLogos(String js) {
+  final int a = js.indexOf('{');
+  final int b = js.lastIndexOf('}');
+  if (a < 0 || b <= a) return const {};
+  final dynamic j = jsonDecode(js.substring(a, b + 1));
+  if (j is! Map) return const {};
+  return j.map((dynamic k, dynamic v) =>
+      MapEntry<String, String>('$k', '$v'));
+}
+
 Future<void> loadPlatformLogos() {
+  // Keep-local paint-first (final merge 2026-12-27): bundled
+  // platform-logos.js (49 logos, ~0.12 MB gz) seats first, parsed
+  // off the UI isolate — any network RTT is slower than local.
+  // The server pack then merges behind it (idle refresh /
+  // update-without-build) and never shrinks the seated set.
   return _platformLogosFuture ??= () async {
     try {
-      final String js = await rootBundle.loadString('platform-logos.js');
-      final int a = js.indexOf('{');
-      final int b = js.lastIndexOf('}');
-      if (a >= 0 && b > a) {
-        final dynamic j = jsonDecode(js.substring(a, b + 1));
-        if (j is Map) {
-          platformLogos = j.map((dynamic k, dynamic v) =>
-              MapEntry<String, String>('$k', '$v'));
-        }
+      final String js =
+          await rootBundle.loadString('platform-logos.js');
+      final Map<String, String> local =
+          await compute(_parsePlatformLogos, js);
+      if (local.isNotEmpty) {
+        platformLogos = local;
+        platformLogosTick.value++;
       }
     } catch (e) {
-      if (kDebugMode) debugPrint('platform logos failed: $e');
+      if (kDebugMode) debugPrint('platform logos local failed: $e');
     }
+    unawaited(DataServer.instance.loadDataset(
+      DataSets.platformLogos,
+      onPayload: (DataPayload p) async {
+        final Map<String, String> next = <String, String>{};
+        for (final dynamic shard in p.shards) {
+          if (shard is Map) {
+            shard.forEach((dynamic k, dynamic v) {
+              next['$k'] = '$v';
+            });
+          }
+        }
+        if (next.isEmpty) return false;
+        // Merge, never shrink: a partial/older server pack cannot
+        // blank a logo the bundled file already seated.
+        final Map<String, String> merged = <String, String>{
+          ...platformLogos,
+          ...next,
+        };
+        if (merged.length < platformLogos.length) return false;
+        platformLogos = merged;
+        platformLogosTick.value++;
+        return true;
+      },
+    ).catchError((Object e) {
+      if (kDebugMode) debugPrint('platform logos server failed: $e');
+    }));
   }();
 }
 
@@ -2110,12 +2207,43 @@ bool _containsFlat(String hay, String word) {
   }
 }
 
+/// One server/hot/cache shard -> catalogue rows (isolate).
+/// {"rows": [...]} sitecat shape, {"cols": [...]} mlcat shape;
+/// a hot payload may carry both.
+List<List<Object?>> _parseShowShard((String, Uint8List) arg) {
+  final (String name, Uint8List bytes) = arg;
+  final bool gzip = bytes.length > 2 &&
+      bytes[0] == 0x1f &&
+      bytes[1] == 0x8b;
+  if (!gzip && name.isEmpty) {
+    // Bundled hot fallback show-hot.js (original B85 format):
+    // MLBD columnar subset + site rows subset, same parsers.
+    final String js = utf8.decode(bytes, allowMalformed: true);
+    return <List<Object?>>[
+      ...parseMlcat(js),
+      ...parseSiteCat(<String>[js, 'NEWCAT_B85']),
+    ];
+  }
+  final dynamic shard = dataDecodeJsonBytes(bytes);
+  if (name.contains('mlcat-')) {
+    // Bare columnar list (MLCAT shape).
+    return parseMlcatData(shard);
+  }
+  if (shard is Map && shard['cols'] is List) {
+    return parseMlcatData(shard);
+  }
+  return parseSiteCatData(shard);
+}
+
 class ShowCatalogue {
   ShowCatalogue(List<ShowSource> all, this.counts)
       : sources = [for (final s in all) if (!s.adult) s],
-        adultSources = [for (final s in all) if (s.adult) s] {
-    _keyIndex; // built eagerly at load; shed/rebuilt under pressure
-  }
+        adultSources = [for (final s in all) if (s.adult) s];
+  // Key index is NOT built eagerly: building it over ~87k rows
+  // on the UI isolate was part of every cold-start Show skeleton.
+  // load() warms it in frame-budget slices after first paint;
+  // a sourcesFor() before that builds it synchronously (correct,
+  // just the old cost, only on a very fast detail tap).
   final List<ShowSource> sources;
 
   /// Adult-flagged catalogue rows (Ullu/ALTT-type platform titles).
@@ -2137,6 +2265,25 @@ class ShowCatalogue {
     return _byKey = m;
   }
 
+  Future<void> _warmKeyIndex() async {
+    if (_byKey != null) return;
+    final m = <String, List<ShowSource>>{};
+    for (var at = 0; at < sources.length; at += 8000) {
+      if (_byKey != null) return; // demanded meanwhile, already built
+      final end =
+          at + 8000 > sources.length ? sources.length : at + 8000;
+      for (var r = at; r < end; r++) {
+        final k = sources[r].key;
+        if (k.isEmpty) continue;
+        (m[k] ??= []).add(sources[r]);
+      }
+      if (end < sources.length) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+    _byKey ??= m;
+  }
+
   /// Memory-pressure eviction: drop the rebuildable key index, keep
   /// the sources themselves so browse/search keep working and the
   /// next sourcesFor/seasonCards lazily rebuilds the index.
@@ -2153,12 +2300,18 @@ class ShowCatalogue {
   static Future<ShowCatalogue>? _loading;
   static ShowCatalogue? loaded;
 
+  /// Bumped when a fuller (server) catalogue replaces the painted
+  /// hot/cache one behind the screen; Show rebuilds on it.
+  static final ValueNotifier<int> tick = ValueNotifier<int>(0);
+  static bool _serverFullSeated = false;
+
   /// Lazy: nothing is decoded until Show/search first asks. Each file is
   /// B85+gzip+JSON decoded in its own isolate (compute).
   static Future<ShowCatalogue> load() {
     if (loaded != null) return Future.value(loaded);
     return _loading ??= _load().then((c) {
       loaded = c;
+      unawaited(c._warmKeyIndex());
       return c;
     }).catchError((Object e) {
       _loading = null;
@@ -2166,7 +2319,163 @@ class ShowCatalogue {
     });
   }
 
+  /// Paint-first (2026-12-27): complete disk cache, else the
+  /// bundled hot subset, seats first so Show paints at once; the
+  /// full server dataset then swaps in behind the screen (tick).
+  /// Legacy bundled assets are only the transition fallback when
+  /// neither cache, hot nor server can paint. A server payload
+  /// smaller than what already painted is never seated — the
+  /// fuller local catalogue wins over a slower server. Source
+  /// stays catalogue-only either way; only the transport changed.
   static Future<ShowCatalogue> _load() async {
+    ShowCatalogue? painted;
+    await DataServer.instance.loadDataset(
+      DataSets.show,
+      onPayload: (DataPayload p) async {
+        final ShowCatalogue? next = await _fromPayload(p);
+        if (next == null || next.sources.isEmpty) return false;
+        final ShowCatalogue? current = loaded ?? painted;
+        if (current != null &&
+            next.sources.length < current.sources.length) {
+          return false;
+        }
+        painted = next;
+        if (loaded != null) {
+          loaded = next;
+          unawaited(next._warmKeyIndex());
+          tick.value++;
+        }
+        if (p.complete) _serverFullSeated = true;
+        return true;
+      },
+      legacy: () async => <String, dynamic>{'legacy': true},
+    );
+    if (painted != null) {
+      if (!_serverFullSeated) {
+        // Keep-local hdcat.js (862 HDPlay4u rows, ~44 KB gz) is
+        // bundled: merge it behind the hot paint so HDPlay4u is
+        // present offline / before the full server dataset lands.
+        // The complete server/cache catalogue already contains
+        // these rows, so the merge guards on _serverFullSeated
+        // and on hdplay4u rows already being seated.
+        unawaited(_mergeHdcatLocal());
+        // Hot/partial painted but the full server dataset has not
+        // landed: if it fails and the legacy big assets are still
+        // bundled (transition build), upgrade from them behind
+        // the screen instead of staying on the hot subset.
+        unawaited(DataServer.instance.whenFull(DataSets.show).then(
+            (_) async {
+          if (_serverFullSeated || loaded == null) return;
+          try {
+            final ShowCatalogue legacyCat =
+                await _loadLegacyAssets();
+            if (legacyCat.sources.length >
+                (loaded?.sources.length ?? 0)) {
+              loaded = legacyCat;
+              _serverFullSeated = true;
+              unawaited(legacyCat._warmKeyIndex());
+              tick.value++;
+            }
+          } catch (_) {
+            // Assets removed from pubspec: hot subset + live
+            // retry on next open is the honest state.
+          }
+        }));
+      }
+      return painted!;
+    }
+    // No cache/hot/server paint: legacy bundled assets, exactly
+    // as before (also the offline first-install safety net while
+    // the big assets are still seated in the APK).
+    final ShowCatalogue legacyCat = await _loadLegacyAssets();
+    _serverFullSeated = true;
+    return legacyCat;
+  }
+
+  /// Bundled hdcat.js -> merge into the painted catalogue.
+  /// No-op once the full server/cache dataset (which contains
+  /// the same HDPlay4u rows) has seated; check-and-assign after
+  /// the parse await is synchronous, so a server swap landing
+  /// mid-parse cannot be overwritten by this smaller merge.
+  static Future<void> _mergeHdcatLocal() async {
+    try {
+      final String js = await rootBundle.loadString('hdcat.js');
+      final List<List<Object?>> rows =
+          await compute(parseSiteCat, <String>[js, 'HDCAT_B85']);
+      if (rows.isEmpty || _serverFullSeated) return;
+      final ShowCatalogue? current = loaded;
+      if (current == null) return;
+      if (current.sources.any((ShowSource s) => s.site == 'hdplay4u')) {
+        return;
+      }
+      final List<ShowSource> hd = <ShowSource>[
+        for (final List<Object?> r in rows) _sourceFromRow(r),
+      ];
+      final ShowCatalogue merged = ShowCatalogue(
+        <ShowSource>[
+          ...current.sources,
+          ...current.adultSources,
+          ...hd,
+        ],
+        <String, int>{...current.counts, 'hdcat-local': hd.length},
+      );
+      loaded = merged;
+      unawaited(merged._warmKeyIndex());
+      tick.value++;
+    } catch (e) {
+      if (kDebugMode) debugPrint('hdcat local merge failed: $e');
+    }
+  }
+
+  /// Server/hot/cache payload -> catalogue. Shards: {"rows": [...]}
+  /// sitecat shape, {"cols": [...]} mlcat shape; a hot payload may
+  /// carry both. Parsed in isolates, chunked row conversion.
+  static Future<ShowCatalogue?> _fromPayload(DataPayload p) async {
+    if (p.rawShards.isEmpty) return null;
+    // Decode + parse each shard in an isolate, 4 at a time:
+    // JSON of ~87k rows never touches the UI isolate.
+    final List<List<List<Object?>>> parsed =
+        <List<List<Object?>>>[];
+    for (var at = 0; at < p.rawShards.length; at += 4) {
+      final int end = at + 4 > p.rawShards.length
+          ? p.rawShards.length
+          : at + 4;
+      parsed.addAll(await Future.wait(<Future<List<List<Object?>>>>[
+        for (var i = at; i < end; i++)
+          compute(_parseShowShard, (
+            i < p.shardNames.length ? p.shardNames[i] : '',
+            p.rawShards[i],
+          )),
+      ]));
+    }
+    final Map<String, int> counts = <String, int>{
+      'server-${p.origin.name}': 0,
+    };
+    final List<ShowSource> sources = <ShowSource>[];
+    for (final List<List<Object?>> rows in parsed) {
+      counts['server-${p.origin.name}'] =
+          counts['server-${p.origin.name}']! + rows.length;
+      for (var at = 0; at < rows.length; at += 8000) {
+        final end = at + 8000 > rows.length ? rows.length : at + 8000;
+        for (var r = at; r < end; r++) {
+          sources.add(_sourceFromRow(rows[r]));
+        }
+        if (end < rows.length) {
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
+    }
+    final deepto = deeptoSources();
+    counts['deeptoplay'] = deepto.length;
+    sources.addAll(deepto);
+    if (kDebugMode) {
+      debugPrint('Show catalogue ${p.origin.name}: $counts '
+          'total=${sources.length}');
+    }
+    return ShowCatalogue(sources, counts);
+  }
+
+  static Future<ShowCatalogue> _loadLegacyAssets() async {
     Future<String> asset(String name) => rootBundle.loadString(name);
     Future<String> assetParts(String name, int parts) async {
       final chunks = await Future.wait(<Future<String>>[
@@ -2174,16 +2483,22 @@ class ShowCatalogue {
       ]);
       return chunks.join();
     }
+    // Each legacy asset is optional: the big catalogues moved to
+    // the server (removed from pubspec), keep-local hdcat.js
+    // stays bundled and must seat even when the others are gone.
+    Future<List<List<Object?>>> opt(
+            Future<List<List<Object?>>> job) =>
+        job.catchError((Object _) => <List<Object?>>[]);
     final jobs = await Future.wait([
-      asset('mlcat.js').then((js) => compute(parseMlcat, js)),
-      asset('sitecat.js')
-          .then((js) => compute(parseSiteCat, [js, 'SITECAT_B85'])),
-      assetParts('newcat.js', 2)
-          .then((js) => compute(parseSiteCat, [js, 'NEWCAT_B85'])),
-      asset('newcat2.js')
-          .then((js) => compute(parseSiteCat, [js, 'NEWCAT2_B85'])),
-      asset('hdcat.js')
-          .then((js) => compute(parseSiteCat, [js, 'HDCAT_B85'])),
+      opt(asset('mlcat.js').then((js) => compute(parseMlcat, js))),
+      opt(asset('sitecat.js')
+          .then((js) => compute(parseSiteCat, [js, 'SITECAT_B85']))),
+      opt(assetParts('newcat.js', 2)
+          .then((js) => compute(parseSiteCat, [js, 'NEWCAT_B85']))),
+      opt(asset('newcat2.js')
+          .then((js) => compute(parseSiteCat, [js, 'NEWCAT2_B85']))),
+      opt(asset('hdcat.js')
+          .then((js) => compute(parseSiteCat, [js, 'HDCAT_B85']))),
     ]);
     const names = ['mlcat', 'sitecat', 'newcat', 'newcat2', 'hdcat'];
     final counts = <String, int>{};
@@ -3052,9 +3367,14 @@ Future<List<StreamOption>> _rtallySeatHighest(List<StreamOption> list,
         if (!o.isReadyStream) return o;
         final lower = o.url.toLowerCase();
         final isHls = lower.contains('.m3u8') ||
-            // HDPlay4u extensionless /range/<token> master playlist.
-            RegExp(r'/range/[a-z0-9_-]{40,}$')
+            // HDPlay4u /range/<token>[.js] master, MLBD
+            // mlbd-hls /m/<token> master (live 2026-12-27).
+            RegExp(r'/range/[a-z0-9_-]{40,}(\.[a-z0-9]{2,5})?$')
                 .hasMatch(Uri.tryParse(lower)?.path ?? '') ||
+            (RegExp(r'^mlbd-hls(-[a-z0-9]+)?\.[a-z0-9-]+\.workers\.dev$')
+                    .hasMatch(Uri.tryParse(lower)?.host ?? '') &&
+                RegExp(r'^/(m|hly)/[a-z0-9_-]{40,}$')
+                    .hasMatch(Uri.tryParse(lower)?.path ?? '')) ||
             (lower.contains('.txt') &&
                 RegExp(r'hls|playlist|index|stream').hasMatch(lower));
         if (!isHls) {
@@ -3102,6 +3422,31 @@ Future<List<StreamOption>> _rtallySeatHighest(List<StreamOption> list,
           final m = RegExp(r'(2160|1440|1080|720|480|360)p\b')
               .firstMatch('${o.label} ${o.url}'.toLowerCase());
           return m == null ? o : seat(o, o.url, int.parse(m.group(1)!));
+        }
+        // Master carrying separate AUDIO/SUBTITLES renditions
+        // (HDPlay4u Hindi 5.1 + subs, MLBD Hindi/English +
+        // subs, live 2026-12-27): seating the bare variant
+        // playlist loses every audio/sub track (silent video).
+        // Keep the master, labelled with its best proven rung.
+        if (RegExp(r'#EXT-X-MEDIA:TYPE=(AUDIO|SUBTITLES)')
+            .hasMatch(text)) {
+          var bestQ = 0;
+          for (final v in variants) {
+            final q = v.$1;
+            if (q == 1080) {
+              bestQ = 1080;
+              break;
+            }
+            if (q > 0 && q < 1080 && q > bestQ) bestQ = q;
+          }
+          if (bestQ == 0) {
+            for (final v in variants) {
+              if (v.$1 > 0 && (bestQ == 0 || v.$1 < bestQ)) {
+                bestQ = v.$1;
+              }
+            }
+          }
+          return seat(o, o.url, bestQ > 0 ? bestQ : o.quality);
         }
         // 1080 best, then 720, then highest below 1080; only if
         // nothing <=1080 exists take the smallest above it.
@@ -4189,7 +4534,7 @@ String? extractDirectStream(String html, String pageUrl) {
   // unproven extension-less candidate falls to the hop/hidden
   // page instead of the player.
   for (final m in RegExp(
-          r'''["']?(?:file|src|url|source|stream)["']?\s*:\s*["']([^"']+)["']''',
+          r'''["']?(?:file|src|url|source|stream|master|hls|playlist)["']?\s*:\s*["']([^"']+)["']''',
           caseSensitive: false)
       .allMatches(text)) {
     var u = m.group(1)!.trim();
@@ -5876,7 +6221,17 @@ Future<int> _verifyDirectFile(String url, String referer) async {
       .timeout(const Duration(seconds: 5), onTimeout: () => null);
   if (head == null) return 1;
   if (head.$1 == 404 || head.$1 == 410) return 0;
-  if (head.$1 != 200 && head.$1 != 206) return 1;
+  if (head.$1 != 200 && head.$1 != 206) {
+    // Words-proven dead (MLBD FSL 403 "FILE DELETED!") never
+    // seats yellow; challenge/block stays unknown (1).
+    final bodyText =
+        String.fromCharCodes(head.$3.take(4096)).toLowerCase();
+    return RegExp(r'file deleted|file not found|link expired|'
+                r'this file (was|has been) (deleted|removed)')
+            .hasMatch(bodyText)
+        ? 0
+        : 1;
+  }
   if (isAdStreamUrl(head.$4)) return 0;
   if (_htmlOrArchiveBytes(head.$2, head.$3)) return 0;
   final text = String.fromCharCodes(head.$3.take(64));
@@ -6158,6 +6513,52 @@ Future<_DlHit?> _katArchiveHit(String url, String referer, int episode,
   return null;
 }
 
+/// Download-host Cloudflare wall (GDFlix, live 2026-12-27:
+/// every KatDrama quality chain ends at gdflix, plain fetch
+/// gets "Just a moment" and the site read failed/red). One
+/// hidden-browser render at a time (native cap is shared with
+/// embed/HDPlay renders); a host whose render still walls is
+/// cooled down 10 min so the other qualities fail fast and
+/// auto-next advances instead of queueing four renders.
+final Map<String, DateTime> _dlWallUntil = {};
+Future<void> _dlHiddenTurn = Future<void>.value();
+
+Future<String?> _hiddenDownloadPage(String url) {
+  final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+  final until = _dlWallUntil[host];
+  if (until != null && DateTime.now().isBefore(until)) {
+    return Future<String?>.value(null);
+  }
+  final mine = Completer<String?>();
+  _dlHiddenTurn = _dlHiddenTurn.then((_) async {
+    try {
+      final again = _dlWallUntil[host];
+      if (again != null && DateTime.now().isBefore(again)) {
+        mine.complete(null);
+        return;
+      }
+      final html = await nativeHiddenPage(url,
+              waitFor: 'ownload', timeoutSec: 10)
+          .timeout(const Duration(seconds: 14),
+              onTimeout: () => null)
+          .catchError((Object _) => null);
+      if (html == null ||
+          html.isEmpty ||
+          _challengeRe.hasMatch(
+              html.length > 65536 ? html.substring(0, 65536) : html)) {
+        _dlWallUntil[host] =
+            DateTime.now().add(const Duration(minutes: 10));
+        mine.complete(null);
+        return;
+      }
+      mine.complete(html);
+    } catch (_) {
+      if (!mine.isCompleted) mine.complete(null);
+    }
+  });
+  return mine.future;
+}
+
 Future<_DlHit?> _resolveDownloadUrl(String rawUrl, String referer,
     {int depth = 0, Set<String>? seen, int episode = 0}) async {
   var url = rtallyMirrorRewrite(rawUrl.trim());
@@ -6304,7 +6705,16 @@ Future<_DlHit?> _resolveDownloadUrl(String rawUrl, String referer,
     final out = await fetchTextDetailed(url, referer: referer, attempts: 1)
         .timeout(const Duration(seconds: 11),
             onTimeout: () => const FetchOutcome(null, 'timeout', 0));
-    if (out.ok) result = await fromHtml(out.text!, url);
+    if (out.ok) {
+      result = await fromHtml(out.text!, url);
+    } else if ((out.error == 'challenge' || out.error == 'blocked') &&
+        _dlHostUrlRe.hasMatch(Uri.tryParse(url)?.host ?? '')) {
+      // Cloudflare-walled download host (GDFlix): the rendered
+      // page in the hidden browser is the same route the
+      // website itself serves; extract its file anchors.
+      final rendered = await _hiddenDownloadPage(url);
+      if (rendered != null) result = await fromHtml(rendered, url);
+    }
   }
   if (result != null && _dlDirectUrl(result.url) != null) {
     // Signed URLs never cache/store.
@@ -6532,7 +6942,11 @@ Future<List<StreamOption>> resolveDownloadOptions(
       // and the low file won (phone FAIL 2026-12-26).
       if (s.site == 'rtally' ||
           s.site == 'movibd' ||
-          s.site == 'movielinkbd') {
+          s.site == 'movielinkbd' ||
+          // KatDrama: pack-rank-first raced kdlinks 720/480
+          // before the gdflix 1080 and the batch break could
+          // seat low quality only (1080-first rule).
+          s.site == 'katdrama') {
         // MoviBD: 1080p cards first, then 720p (Ruposh rule:
         // always 1080/720, 1080 best). Pack-rank-first raced
         // the 480p card too and contention starved 1080p.
@@ -8370,7 +8784,8 @@ Future<ResolveOutcome?> _resolveHdplay(
   if (!parsed) {
     // Player DOM may carry the unsealed /range/ URL directly even
     // when the marker div did not survive serialization.
-    for (final m in RegExp(r'https://[A-Za-z0-9.-]+/range/[A-Za-z0-9_-]{40,}')
+    for (final m in RegExp(
+        r'https://[A-Za-z0-9.-]+/range/[A-Za-z0-9_-]{40,}(\.[a-z0-9]{2,5})?')
         .allMatches(html)) {
       seat(m.group(0)!, 'HDPlay4u', 0, options.isNotEmpty);
       if (options.length >= 4) break;
@@ -9560,12 +9975,85 @@ Future<dynamic> tmdbViaWorker(String path,
 /// w780 for the hero. Empty result is NOT cached, so a Worker
 /// outage retries on the next visit instead of sticking empty.
 final Map<String, List<ShowItem>> _tmdbRowCache = {};
+final Map<String, int> _tmdbRowCacheAt = {};
+Future<void>? _tmdbRowCacheLoad;
+final Set<String> _tmdbRowRefreshing = {};
+
+/// Persistent row cache (stale-while-revalidate): rows used to
+/// live only in memory, so every cold start re-fetched Trending/
+/// hero through the Worker and Show painted skeletons until both
+/// the catalogue decode AND the row fetch landed. Now last
+/// session's rows paint instantly; a row older than 6h refreshes
+/// silently in the background for the next entry.
+Future<void> _loadTmdbRowCache() {
+  return _tmdbRowCacheLoad ??= () async {
+    try {
+      final raw = await getPref('showRowCacheV1');
+      if (raw == null) return;
+      final j = jsonDecode(raw);
+      if (j is! Map) return;
+      for (final e in j.entries) {
+        final v = e.value;
+        if (v is! Map || v['items'] is! List) continue;
+        final items = <ShowItem>[
+          for (final r in v['items'] as List)
+            if (r is List && r.length >= 5)
+              ShowItem(
+                title: '${r[0]}',
+                year: '${r[1]}',
+                type: '${r[2]}',
+                poster: '${r[3]}',
+                season: 0,
+                sources: const [],
+                backdrop: '${r[4]}',
+              ),
+        ];
+        if (items.isEmpty) continue;
+        _tmdbRowCache['${e.key}'] = items;
+        _tmdbRowCacheAt['${e.key}'] =
+            v['at'] is num ? (v['at'] as num).toInt() : 0;
+      }
+    } catch (_) {}
+  }();
+}
+
+Future<void> _persistTmdbRowCache() async {
+  try {
+    await setPref(
+        'showRowCacheV1',
+        jsonEncode({
+          for (final e in _tmdbRowCache.entries)
+            e.key: {
+              'at': _tmdbRowCacheAt[e.key] ?? 0,
+              'items': [
+                for (final m in e.value)
+                  [m.title, m.year, m.type, m.poster, m.backdrop]
+              ],
+            }
+        }));
+  } catch (_) {}
+}
 
 Future<List<ShowItem>> tmdbRowItems(String oldPath, String type,
     {bool adult = false}) async {
   final cacheKey = '$oldPath|$type|$adult';
+  await _loadTmdbRowCache();
   final hit = _tmdbRowCache[cacheKey];
-  if (hit != null) return hit;
+  if (hit != null) {
+    final age = DateTime.now().millisecondsSinceEpoch -
+        (_tmdbRowCacheAt[cacheKey] ?? 0);
+    if (age > const Duration(hours: 6).inMilliseconds &&
+        _tmdbRowRefreshing.add(cacheKey)) {
+      unawaited(_fetchTmdbRow(oldPath, type, adult, cacheKey)
+          .whenComplete(() => _tmdbRowRefreshing.remove(cacheKey)));
+    }
+    return hit;
+  }
+  return _fetchTmdbRow(oldPath, type, adult, cacheKey);
+}
+
+Future<List<ShowItem>> _fetchTmdbRow(
+    String oldPath, String type, bool adult, String cacheKey) async {
   final uri = Uri.parse(oldPath);
   final path = uri.path.replaceFirst(RegExp(r'^/'), '');
   final params = <String, String>{
@@ -9613,12 +10101,38 @@ Future<List<ShowItem>> tmdbRowItems(String oldPath, String type,
     ));
   }
   if (out.isNotEmpty) {
-    if (_tmdbRowCache.length >= 80) {
-      _tmdbRowCache.remove(_tmdbRowCache.keys.first);
+    if (_tmdbRowCache.length >= 80 &&
+        !_tmdbRowCache.containsKey(cacheKey)) {
+      final old = _tmdbRowCache.keys.first;
+      _tmdbRowCache.remove(old);
+      _tmdbRowCacheAt.remove(old);
     }
     _tmdbRowCache[cacheKey] = out;
+    _tmdbRowCacheAt[cacheKey] =
+        DateTime.now().millisecondsSinceEpoch;
+    unawaited(_persistTmdbRowCache());
   }
   return out;
+}
+
+/// Warm Show before first entry (called idle after app start):
+/// catalogue decode, platform logos and the first Trending rows
+/// overlap Home instead of all starting on the Show tap, which
+/// was the every-time skeleton. Errors are swallowed: Show's own
+/// load retries honestly on entry.
+Future<void> warmShowHome({bool adult = false}) async {
+  unawaited(loadPlatformLogos());
+  unawaited(ShowCatalogue.load()
+      .then<void>((_) {}, onError: (Object _) {}));
+  for (final (path, type) in const [
+    ('/trending/all/day', ''),
+    ('/movie/now_playing', 'movie'),
+    ('/tv/on_the_air', 'tv'),
+    ('/movie/upcoming', 'movie'),
+  ]) {
+    unawaited(tmdbRowItems(path, type, adult: adult)
+        .catchError((Object _) => const <ShowItem>[]));
+  }
 }
 
 final Map<String, Map<String, String>?> _tmdbCache = {};
