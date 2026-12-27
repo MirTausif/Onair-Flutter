@@ -52,7 +52,7 @@ import 'dart:io';
 import 'dart:typed_data' show BytesBuilder, Uint8List;
 
 import 'package:flutter/foundation.dart'
-    show ValueNotifier, compute, kDebugMode;
+    show ValueNotifier, compute, debugPrint, kDebugMode;
 import 'package:flutter/services.dart' show rootBundle;
 
 const String kDataServerBase =
