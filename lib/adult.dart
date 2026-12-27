@@ -10598,7 +10598,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                       url: t.streamUrl,
                       label: tr('Trailer'),
                       siteName: t.siteName,
-                      referer: t.pageUrl,
+                      referer: t.referer.isNotEmpty ? t.referer : t.pageUrl,
                       status: 1,
                     ),
                   ],
@@ -10611,7 +10611,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                         url: use.streamUrl,
                         label: tr('Trailer'),
                         siteName: use.siteName,
-                        referer: use.pageUrl,
+                        referer: use.referer.isNotEmpty ? use.referer : use.pageUrl,
                         status: 1,
                       ),
                     ];
@@ -19114,10 +19114,13 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
 
   Map<String, dynamic> _greeting() {
     final List<String> lines = _taglines;
+    final String name = profileName.value.trim();
+    final String hi = name.isEmpty || name == 'Guest'
+        ? _uiText('Hi!', 'হাই!', 'やあ!')
+        : _uiText('Hi $name!', 'হাই $name!', 'やあ $name!');
     return <String, dynamic>{
       'r': 'm',
-      't': '${_uiText('Hi Ruposh!', 'হাই Ruposh!', 'やあ Ruposh!')} '
-          '${lines[DateTime.now().minute % lines.length]}',
+      't': '$hi ${lines[DateTime.now().minute % lines.length]}',
       'cards': <JavItem>[],
     };
   }
@@ -19168,9 +19171,12 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
             // Saved history includes the greeting; skip it or every
             // restart stacks another greeting into the 40-message cap.
             if (e['r'] == 'm' &&
-                (text.startsWith('হাই Ruposh!') ||
-                    text.startsWith('Hi Ruposh!') ||
-                    text.startsWith('やあ Ruposh!'))) {
+                (text.startsWith('হাই ') ||
+                    text.startsWith('হাই!') ||
+                    text.startsWith('Hi ') ||
+                    text.startsWith('Hi!') ||
+                    text.startsWith('やあ ') ||
+                    text.startsWith('やあ!'))) {
               continue;
             }
             restored.add(<String, dynamic>{
@@ -19948,7 +19954,8 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
         .toList();
     String reply = greeting
         ? ''
-        : await javAiReply(q, history, evidence: evidenceText);
+        : await javAiReply(q, history,
+            evidence: evidenceText, userName: profileName.value);
     if (!mounted || gen != _gen) return; // new chat meanwhile
     // Cards: codes named in the reply that exist in the catalogue,
     // max 6. If the Worker named none, fall back to the evidence list
@@ -26856,10 +26863,14 @@ String _exBotGenderOf(String name) {
 _ExBot _exBotOf(String key) {
   final int h = _exHash('$key|who');
   final int roll = h % 100;
-  // 40% Bangladeshi, 30% Japanese, 30% global.
+  // Bot pool: 21% Bangladeshi, 40% Japanese, 39% global
+  // (Ruposh 2026-12-27: Bangla comments কমাও). With the
+  // ~30% catalogue-model share in comment threads, the
+  // visible crowd is ~15% BD / ~28% JP / ~27% global /
+  // ~30% catalogue.
   final List<(String, String)> pool =
-      roll < 40 ? _exBotBd : roll < 70 ? _exBotJp : _exBotGlobal;
-  final String lang = roll < 40 ? 'bn' : roll < 70 ? 'ja' : 'en';
+      roll < 21 ? _exBotBd : roll < 61 ? _exBotJp : _exBotGlobal;
+  final String lang = roll < 21 ? 'bn' : roll < 61 ? 'ja' : 'en';
   final (String, String) who =
       pool[_exHash('$key|name') % pool.length];
   final int suffixRoll = _exHash('$key|suffix') % 100;

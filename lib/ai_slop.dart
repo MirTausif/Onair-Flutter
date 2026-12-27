@@ -407,16 +407,19 @@ try{if(window.__slopCap)return;window.__slopCap=1;
 function setOut(v){try{if(v&&v.indexOf('slopError:')!==0)v='slopDone:'+v;var d=document.getElementById('slopOut');if(!d){d=document.createElement('div');d.id='slopOut';d.style.display='none';document.body.appendChild(d);}if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}
 function adCode(cb){if(window.__adCode){cb(window.__adCode);return;}try{fetch('https://perchance.org/api/getAccessCodeForAdPoweredStuff?__cacheBust='+Math.random(),{credentials:'include'}).then(function(r){return r.text();}).then(function(t){t=(t||'').trim();cb(/^[0-9a-f]{64}$/i.test(t)?t:'');}).catch(function(){cb('');});}catch(e){cb('');}}
 var fid='';try{fid=JSON.parse(decodeURIComponent(location.hash.slice(1))).iframeId||'';}catch(e){}
-var seen={},lastReq='';
+var seen={},lastReq='',teSeq=0,progSeq=0,seq=0,doneF=0,tk2=0;
 window.addEventListener('message',function(e){try{var d=e.data||{};
-seen[d.type||typeof d]=(seen[d.type||typeof d]||0)+1;
+seq++;seen[d.type||typeof d]=(seen[d.type||typeof d]||0)+1;
 if(d.type==='textEncoderRequest')lastReq=JSON.stringify(d).slice(0,300);
 if(!/^https:\/\/([a-z0-9-]+\.)*perchance\.org$/.test(e.origin||''))return;
+if(d.type==='finished')doneF=1;
+else if(d.type==='textEncoderRequest'){if(!teSeq){teSeq=seq;setTimeout(function(){try{if(doneF||progSeq>teSeq)return;var tx=(document.body?document.body.innerText:'')||'';if(/generating|queue|waiting|%/.test(tx))return;setOut('slopError:textEncoder');}catch(e){}},4000);}}
+else if(d.type&&d.type!=='readyForData')progSeq=seq;
 if(d.type==='readyForData'&&fid)window.postMessage({type:'originNotify',frameId:fid},location.origin);
 if(d.type==='finished'&&typeof d.dataUrl==='string'&&d.dataUrl.indexOf('data:image/')===0)setOut(d.dataUrl);
 if(d.type==='plsGibAccessCodeForAdPoweredStuff')adCode(function(c){if(c)window.postMessage({type:'okayYouMayHaveCodeForAdPoweredStuff\u2661',code:c},location.origin);});
 }catch(err){}});
-setInterval(function(){try{
+setInterval(function(){try{tk2++;
 var best=null,area=0,imgs=document.images;
 for(var i=0;i<imgs.length;i++){var im=imgs[i],src=im.src||'';
 var ok=src.indexOf('data:image/')===0||src.indexOf('blob:')===0||((im.alt||'').indexOf('seed=')>=0&&src.indexOf('https://')===0);
@@ -425,6 +428,7 @@ if(best){var bs=best.src;
 if(bs.indexOf('data:image/')===0||bs.indexOf('https://')===0){setOut(bs);return;}
 fetch(bs).then(function(r){return r.blob();}).then(function(b){var fr=new FileReader();fr.onload=function(){setOut(fr.result);};fr.readAsDataURL(b);}).catch(function(){});
 return;}
+if(tk2%2)return;
 var t=(document.body?document.body.innerText:'')||'';
 if(t.indexOf('safety settings have blocked')>=0){setOut('slopError:blocked');return;}
 var links=document.links||[];
@@ -441,23 +445,25 @@ const _apiInitJsTpl = r'''
 try{localStorage.okayToShowNsfwUntil='9999999999999';}catch(e){}
 try{if(!document.getElementById('slopReady'))document.body.insertAdjacentHTML('beforeend','<div id=slopReady style=display:none>slopReady</div>');}catch(e){}
 (function(){try{if(window.__sa)return;window.__sa=1;
-var ID="__ID__",EX='c31bbf6118cf25d3577330b0b363b889',seen={},last='',ini={},tk=0,DG=/DIAG\[[\s\S]*?\]DIAG/g;
-function out(v){try{if(v&&v.indexOf('slopError:')!==0)v='slopDone:'+v;var d=document.getElementById('slopOut');if(!d){d=document.createElement('div');d.id='slopOut';d.style.display='none';document.body.appendChild(d);}if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}
-function seat(u){if(typeof u==='string'&&u&&u.indexOf(EX)<0&&(u.indexOf('https://')===0||u.indexOf('data:image/')===0))out(u);}
+var ID="__ID__",EX='c31bbf6118cf25d3577330b0b363b889',seen={},last='',ini={},tk=0,DG=/DIAG\[[\s\S]*?\]DIAG/g,AD="__AD__",NP=__NP__,progAt=0,t0=Date.now(),doneF=0;
+function out(v){doneF=1;try{if(v&&v.indexOf('slopError:')!==0)v='slopDone:'+v;var d=document.getElementById('slopOut');if(!d){d=document.createElement('div');d.id='slopOut';d.style.display='none';document.body.appendChild(d);}if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}
+function seat(u){if(typeof u==='string'&&u&&u.indexOf(EX)<0&&/^(https:\/\/|data:image\/)/.test(u))out(u);}
 function pick(x,n){var r={ok:undefined,id:'',url:''};try{
 if(typeof x==='string'){x=x.trim();var c=x.charAt(0);if(c==='{'||c==='[')try{return pick(JSON.parse(x),n+1);}catch(e){}
 if(x.indexOf('https://')===0||x.indexOf('data:image/')===0)r.url=x;return r;}
 if(!x||typeof x!=='object'||n>5)return r;
-if(typeof x.ok==='boolean')r.ok=x.ok;if(typeof x.id==='string')r.id=x.id;
-var K=['url','imageUrl','src','image','dataUrl','imageDataUrl','link','href'];
+r.ok=x.ok;r.id=x.id;
+var K=['url','imageUrl','src','image','dataUrl'];
 for(var i=0;i<K.length;i++){var v=x[K[i]];if(typeof v==='string'&&(v.indexOf('https://')===0||v.indexOf('data:image/')===0)){r.url=v;break;}}
 for(var k in x){var q=x[k];if((q&&typeof q==='object')||(typeof q==='string'&&/^\s*[\[{]/.test(q))){var m=pick(q,n+1);if(r.ok===undefined&&m.ok!==undefined)r.ok=m.ok;if(!r.id&&m.id)r.id=m.id;if(!r.url&&m.url)r.url=m.url;}}
 }catch(e){}return r;}
 window.addEventListener('message',function(e){try{var d=e.data,t=(d&&(d.type||d.api))||typeof d;seen[t]=(seen[t]||0)+1;
 if(!/^https:\/\/([a-z0-9-]+\.)*perchance\.org$/.test(e.origin||''))return;
+if(d&&d.type&&d.type!=='outputIframeBooted')progAt=Date.now();
+if(d&&d.type==='plsGibAccessCodeForAdPoweredStuff'&&AD&&e.source)e.source.postMessage({type:'okayYouMayHaveCodeForAdPoweredStuff♡',code:AD},e.origin);
 var o=d;if(typeof d==='string'){try{o=JSON.parse(d);}catch(x){o=null;}}
 if(o&&typeof o==='object'){var g=pick(o,0);if((o.api==='perchance-image-api'||g.id===ID)&&(!g.id||g.id===ID)){if(g.ok===false)out('slopError:api');else seat(g.url);}}
-if(d&&d.api)last=(JSON.stringify(d)||'').slice(0,420);else if(!last)last=(JSON.stringify(d)||'').slice(0,100);
+last=(JSON.stringify(d)||'').slice(0,200);
 }catch(err){}});
 function scanText(tx){try{
 if(tx.indexOf('safety settings have blocked')>=0){out('slopError:blocked');return 1;}
@@ -473,12 +479,15 @@ if(tk<=3){ini[s]=1;continue;}
 if(!im[i].complete||im[i].naturalWidth<400)continue;
 if(s.indexOf('data:image/')===0||((im[i].alt||'').indexOf('seed=')>=0&&s.indexOf('https://')===0)||(s.indexOf('uploads.dev/')>=0&&!ini[s])){out(s);return 1;}}
 }catch(e){}return 0;}
-setInterval(function(){try{tk++;var tx=((document.body?document.body.innerText:'')||'').replace(DG,' '),al=tx;
-if(tk%4===0){try{al=(tx+' '+document.body.textContent).replace(DG,' ');}catch(e){}
-var dg=document.getElementById('slopDiag');if(!dg){document.body.insertAdjacentHTML('beforeend','<div id=slopDiag></div>');dg=document.getElementById('slopDiag');}
-dg.style.cssText='display:block;font:10px monospace';
-dg.textContent='DIAG[api href='+location.href.slice(0,50)+' t='+(document.title||'')+' msgs='+JSON.stringify(seen)+' last='+last+' text='+tx.split('\n').join(' ').slice(0,120)+']DIAG';}
-if(scanText(al))return;scanDoc(document);
+setInterval(function(){try{tk++;
+if(NP&&!doneF&&!progAt&&Date.now()-t0>NP*1000){out('slopError:noprogress');return;}
+if(scanDoc(document))return;
+if(tk%2)return;
+var tx=((document.body?document.body.innerText:'')||'').replace(DG,' '),al=tx;
+if(tk%8===0){try{al=(tx+' '+document.body.textContent).replace(DG,' ');}catch(e){}
+var dg=document.getElementById('slopDiag');if(!dg){document.body.insertAdjacentHTML('beforeend','<div id=slopDiag style=display:none></div>');dg=document.getElementById('slopDiag');}
+dg.textContent='DIAG[msgs='+JSON.stringify(seen)+' last='+last.slice(0,200)+']DIAG';}
+scanText(al);
 }catch(e){}},350);}catch(e){}})()
 ''';
 
@@ -499,6 +508,7 @@ d.textContent='DIAG[msgs='+JSON.stringify(seen)+' req='+lastReq+' | '+s+']DIAG';
 class _SlopDiag {
   String acc = '';
   String fetch = '';
+  bool apiTooLong = false;
 }
 
 class _SlopTile {
@@ -577,29 +587,75 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     if (_adCode.isNotEmpty && now - _adCodeAt < 8 * 60 * 1000) {
       return Future.value(_adCode);
     }
-    // Parallel tiles reaching the fallback lane together
-    // share one access-code fetch instead of stampeding it.
-    return _adFuture ??= _fetchAdCode(now).whenComplete(() {
+    // Parallel tiles share one access-code fetch instead
+    // of stampeding it. Prefetched on prompt tap / warm /
+    // Generate so it never queues behind generation tiles.
+    return _adFuture ??= _fetchAdCode().whenComplete(() {
       _adFuture = null;
     });
   }
 
-  Future<String> _fetchAdCode(int now) async {
+  Future<String> _fetchAdCode() async {
+    final bust = DateTime.now().millisecondsSinceEpoch;
     final html = await nativeHiddenPage(
         'https://perchance.org/api/getAccessCodeForAdPoweredStuff'
-        '?__cacheBust=${(now / 600000).round()}',
+        '?__cacheBust=$bust',
         waitFor: 'slopReady',
-        timeoutSec: 20,
-        initJs: _embedInitJs);
+        timeoutSec: 15,
+        // Priority marker: native queue runs this ahead of
+        // queued generation/warm jobs when a slot frees;
+        // queueSec keeps it alive while slots are busy.
+        queueSec: 60,
+        initJs: '/*slopPrio*/$_embedInitJs');
     final m = html == null
         ? null
         : RegExp(r'(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])')
             .firstMatch(html);
     if (m != null) {
       _adCode = m.group(0)!;
-      _adCodeAt = now;
+      // Stamp at completion, not fetch start: the 8-min
+      // cache window is measured from when the code
+      // actually arrived (valid ~10 min).
+      _adCodeAt = DateTime.now().millisecondsSinceEpoch;
+      return _adCode;
     }
-    return _adCode;
+    // Never hand out an expired code on fetch failure:
+    // a stale code only stalls the embed handshake.
+    return '';
+  }
+
+  /// Fresh cached ad code for a lane starting right now,
+  /// or '' (lane proceeds unblocked; its own fetch /
+  /// Perchance runtime may still answer). Kicks a
+  /// prefetch for the next attempt/tile. Never blocks
+  /// generation on the ad fetch.
+  String _cachedAdCode() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (_adCode.isNotEmpty && now - _adCodeAt < 8 * 60 * 1000) {
+      return _adCode;
+    }
+    _kickAd();
+    return '';
+  }
+
+  void _kickAd() {
+    _getAdCode().then((_) {}, onError: (Object _) {});
+  }
+
+  void _kickWarm() {
+    _warmEmbed().then((_) {}, onError: (Object _) {});
+  }
+
+  /// _generating clears only when every tile settled, so
+  /// a Retry running past the batch end keeps the header
+  /// honest and the last tile (batch or retry) unlocks it.
+  void _settleGenerating(int seq) {
+    if (!mounted || seq != _genSeq) return;
+    if (_generating &&
+        _tiles.every((t) => t.bytes != null || t.failed)) {
+      setState(() => _generating = false);
+    }
+    _syncWave();
   }
   List<_SlopHistory> _history = const [];
   bool _savingAll = false;
@@ -672,6 +728,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       _shape = h.shape;
       _count = h.count;
     });
+    _kickWarm();
+    _kickAd();
   }
 
   @override
@@ -685,7 +743,10 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   }
 
   void _generate() {
-    if (_generating) return;
+    // Not locked while a batch runs: a stuck tile must
+    // never freeze Generate for minutes. A new tap bumps
+    // _genSeq, discarding the old batch's results (its
+    // native jobs end at their caps / queue expiry).
     if (_prompt.text.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
           content: Text('Describe what you want to see first')));
@@ -723,6 +784,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       _tiles = [for (var i = 0; i < _count; i++) _SlopTile()];
     });
     _syncWave();
+    _kickWarm();
+    _kickAd();
     _runGenerate(seq, styled, negative, resolution);
   }
 
@@ -745,11 +808,10 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     await Future.wait([
       for (var i = 0; i < _tiles.length; i++)
         _genOne(seq, i, prompt, negative, resolution,
-            queueSec: (i ~/ 4) * 90 + 30),
+            queueSec: (i ~/ 4) * 50 + 15),
     ]);
     if (!mounted || seq != _genSeq) return;
-    setState(() => _generating = false);
-    _syncWave();
+    _settleGenerating(seq);
     final ok = _tiles.where((t) => t.bytes != null).length;
     if (ok == 0) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
@@ -775,20 +837,33 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   }
 
   Future<void> _doWarm() async {
-    // Both loads in parallel (native queue runs 3 pages):
-    // sequential warm-up put two page loads in front of
-    // tile 1. The embed load seats the safety setting on
-    // the embed's OWN origin (image-generation.perchance.org);
-    // the perchance.org load seats the Cloudflare clearance
-    // cookie so the API lane's first job generates instead
-    // of spending itself on a check.
+    // Both loads in parallel. The embed load seats the
+    // safety setting on the embed's OWN origin
+    // (image-generation.perchance.org); the second load
+    // warms the ACTUAL A1 lane page (perchance-ai-api:
+    // Cloudflare clearance + runtime assets), not the
+    // homepage. slopWarm marker = lowest native queue
+    // priority, so warm jobs never take a slot ahead of
+    // queued generation; images are blocked natively for
+    // waitFor slopReady jobs. Ad code prefetches here too.
+    _kickAd();
     final results = await Future.wait([
       nativeHiddenPage('https://image-generation.perchance.org/embed',
-          waitFor: 'slopReady', timeoutSec: 15, initJs: _embedInitJs),
-      nativeHiddenPage('https://perchance.org/',
-          waitFor: 'slopReady', timeoutSec: 15, initJs: _embedInitJs),
+          waitFor: 'slopReady',
+          timeoutSec: 12,
+          queueSec: 45,
+          initJs: '/*slopWarm*/$_embedInitJs'),
+      nativeHiddenPage('https://perchance.org/perchance-ai-api',
+          waitFor: 'slopReady',
+          timeoutSec: 12,
+          queueSec: 45,
+          initJs: '/*slopWarm*/${_apiInitJs('warm0', '', 0)}'),
     ]);
-    if (results[0] != null) _embedWarmed = true;
+    // Honest warm: native returns page text at timeout
+    // even when slopReady never appeared.
+    if (results[0]?.contains('slopReady') ?? false) {
+      _embedWarmed = true;
+    }
   }
 
   Future<void> _genOne(int seq, int index, String prompt,
@@ -814,21 +889,50 @@ class _AiSlopScreenState extends State<AiSlopScreen>
       setState(() => _tiles[index].active = true);
       _syncWave();
     }
-    for (var attempt = 0; attempt < 2; attempt++) {
+    // Speed3 failure path: A1 (proven lane) retries with a
+    // fresh id/seed instead of one 80s hang + 70s dead A2.
+    // A1 cap 45s/attempt, JS no-progress abort 28s (42s on
+    // the last A1, for a slow-but-working queue), A2 only
+    // as last resort capped 20s with 4s textEncoder
+    // fail-fast. Overall tile deadline (wave-aware: later
+    // waves legitimately queue for a native slot first) —
+    // a tile can never spin forever; Retry stays usable.
+    final wave = queueSec <= 0
+        ? 0
+        : ((queueSec - 15) ~/ 50).clamp(0, 3);
+    final deadline =
+        DateTime.now().add(Duration(seconds: 100 + wave * 55));
+    final maxA1 = wave == 0 ? 3 : 2;
+    for (var attempt = 0; attempt <= maxA1; attempt++) {
+      final remaining =
+          deadline.difference(DateTime.now()).inSeconds;
+      if (remaining < 12) break;
+      final isA2 = attempt == maxA1;
+      var cap = isA2 ? 20 : 45;
+      if (cap > remaining) cap = remaining;
+      final noProg = attempt < maxA1 - 1 ? 28 : 42;
       final seed = _fixedSeed != null
           ? (_fixedSeed! + index).abs() % 2000000000
           : math.Random().nextInt(1000000000);
       Uint8List? bytes;
       try {
-        bytes = attempt == 0
-            ? await _perchanceApiImage(
-                prompt, negative, resolution, seed, diag, queueSec)
-            : await _perchanceImage(
-                prompt, negative, resolution, seed, diag, queueSec);
+        final lane = isA2
+            ? _perchanceImage(prompt, negative, resolution,
+                seed, diag, queueSec, cap)
+            : _perchanceApiImage(prompt, negative, resolution,
+                seed, diag, queueSec, cap, noProg);
+        bytes = await lane.timeout(Duration(seconds: remaining),
+            onTimeout: () => null);
       } catch (e) {
         // One tile throwing must not wedge the parallel
         // batch or leave _generating stuck on.
         diag.acc += 'lane error: $e\n';
+      }
+      // Prompt too long for the A1 URL: retrying A1 would
+      // fail instantly every time — go straight to A2.
+      if (bytes == null && diag.apiTooLong && !isA2) {
+        attempt = maxA1 - 1;
+        continue;
       }
       if (!mounted || seq != _genSeq) return;
       if (bytes != null) {
@@ -843,7 +947,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
               .length
               .clamp(0, _tiles.length - 1);
         });
-        _syncWave();
+        _settleGenerating(seq);
         return;
       }
     }
@@ -857,7 +961,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
           .length
           .clamp(0, _tiles.length - 1);
     });
-    _syncWave();
+    _settleGenerating(seq);
   }
 
   /// Official Image API lane: perchance.org/perchance-ai-api
@@ -867,8 +971,15 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   /// textEncoderRequest / ad-code / Turnstile steps that our
   /// fake parent cannot, and shows the result as JSON with a
   /// permanent uploads.dev URL.
-  Future<Uint8List?> _perchanceApiImage(String prompt, String negative,
-      String resolution, int seed, _SlopDiag diag, int queueSec) async {
+  Future<Uint8List?> _perchanceApiImage(
+      String prompt,
+      String negative,
+      String resolution,
+      int seed,
+      _SlopDiag diag,
+      int queueSec,
+      int timeoutSec,
+      int noProgSec) async {
     final id = 'slop${math.Random().nextInt(1 << 30)}';
     final guidance = _lastGuidance == _lastGuidance.roundToDouble()
         ? '${_lastGuidance.toInt()}'
@@ -884,6 +995,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     }).toString();
     if (url.length > 7500) {
       diag.acc += 'A1(api): prompt too long for API lane\n';
+      diag.apiTooLong = true;
       return null;
     }
     // Top-level, NOT iframed in a fake parent (fix4, phone
@@ -900,9 +1012,12 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     // spoofed origin, no parent handshake to fake.
     final html = await nativeHiddenPage(url,
         waitFor: 'slopDone:',
-        timeoutSec: 80,
+        timeoutSec: timeoutSec,
         queueSec: queueSec,
-        initJs: _apiInitJs(id));
+        // Prefetched ad code injected so the ad-powered
+        // gate can be answered even when no ad renders in
+        // the hidden page (empty = runtime's own flow).
+        initJs: _apiInitJs(id, _cachedAdCode(), noProgSec));
     if (html == null) {
       diag.acc += 'A1(api): no page returned\n';
       return null;
@@ -945,13 +1060,26 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   /// types seen) so a failed tile shows why, not silence.
   /// The diag text is stripped before scanning, so a rejected
   /// message copied into the diag can never seat via channel 2.
-  String _apiInitJs(String id) {
+  String _apiInitJs(String id, String ad, int noProgSec) {
     final idJson = jsonEncode(id).replaceAll('<', r'\u003c');
-    return _apiInitJsTpl.replaceFirst('"__ID__"', idJson);
+    // Ad code is validated 64-hex before caching; anything
+    // else injects empty rather than breaking the script.
+    final safeAd =
+        RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(ad) ? ad : '';
+    return _apiInitJsTpl
+        .replaceFirst('"__ID__"', idJson)
+        .replaceFirst('__AD__', safeAd)
+        .replaceFirst('__NP__', '$noProgSec');
   }
 
-  Future<Uint8List?> _perchanceImage(String prompt, String negative,
-      String resolution, int seed, _SlopDiag diag, int queueSec) async {
+  Future<Uint8List?> _perchanceImage(
+      String prompt,
+      String negative,
+      String resolution,
+      int seed,
+      _SlopDiag diag,
+      int queueSec,
+      int timeoutSec) async {
     final rnd = math.Random();
     final iframeId = 'slop${rnd.nextInt(1 << 30)}';
     final payload = <String, Object?>{
@@ -975,15 +1103,19 @@ class _AiSlopScreenState extends State<AiSlopScreen>
     // bare 'data:image' string the embed's own script text can
     // contain. An https result now ends the job at once instead
     // of waiting out the whole timeout.
-    // 70s: verify + embed queue + generation on a slow line can
-    // pass the old 40s cap even when everything is working.
-    final ad = await _getAdCode();
+    // Last resort only, capped by the tile deadline
+    // (<=20s) with a 4s textEncoder fail-fast in the
+    // parent/embed JS: the old 70s burn on a structurally
+    // dead lane is gone. Ad code from the prefetch cache;
+    // never block this lane queueing behind an ad fetch
+    // (parent/embed fetch fallback remains).
+    final ad = _cachedAdCode();
     final initJs = ad.isEmpty
         ? _embedInitJs
         : 'window.__adCode=${jsonEncode(ad)};$_embedInitJs';
     final html = await nativeHiddenPage(url,
         waitFor: 'slopDone:',
-        timeoutSec: 70,
+        timeoutSec: timeoutSec,
         queueSec: queueSec,
         initJs: initJs,
         html: _parentHtml(payload, ad),
@@ -1029,7 +1161,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         'if(!d){d=document.createElement("div");d.id="slopOut";'
         'd.style.display="none";document.body.appendChild(d);}'
         'if(v&&v.length>d.textContent.length)d.textContent=v;}catch(e){}}'
-        'var AD=$adJson;'
+        'var AD=$adJson;var teSeq=0,progSeq=0,seq=0,doneF=0;'
         'function adCode(cb){if(AD){cb(AD);return;}try{fetch("https://perchance.org/api/getAccessCodeForAdPoweredStuff?__cacheBust="+Math.random(),'
         '{credentials:"include"}).then(function(r){return r.text();}).then(function(t){t=(t||"").trim();'
         'cb(/^[0-9a-f]{64}\$/i.test(t)?t:"");}).catch(function(){cb("");});}catch(e){cb("");}}'
@@ -1038,7 +1170,14 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         'iframe.setAttribute("allow","cross-origin-isolated; autoplay; encrypted-media");'
         'window.addEventListener("message",function(e){try{'
         'if(e.origin!=="https://image-generation.perchance.org")return;'
-        'var d=e.data||{};'
+        'var d=e.data||{};seq++;'
+        'if(d.type==="finished")doneF=1;'
+        'else if(d.type==="textEncoderRequest"){if(!teSeq){teSeq=seq;'
+        'setTimeout(function(){try{if(doneF||progSeq>teSeq)return;'
+        'var tx="";try{tx=iframe.contentWindow.document.body.innerText||"";}catch(e){}'
+        'if(/generating|queue|waiting|%/.test(tx))return;'
+        'setOut("slopError:textEncoder");}catch(e){}},4000);}}'
+        'else if(d.type&&d.type!=="readyForData")progSeq=seq;'
         'if(d.type==="readyForData"&&iframe.contentWindow)'
         'iframe.contentWindow.postMessage({type:"originNotify",frameId:fid},e.origin);'
         'if(d.type==="finished"&&e.source===iframe.contentWindow'
@@ -1060,7 +1199,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         '}catch(x){}}}'
         'if(d.type==="plsGibAccessCodeForAdPoweredStuff")adCode(function(c){'
         'if(c&&iframe.contentWindow)iframe.contentWindow.postMessage('
-        '{type:"okayYouMayHaveCodeForAdPoweredStuff\\u2661",code:c},e.origin);});'
+        '{type:"okayYouMayHaveCodeForAdPoweredStuff♡",code:c},e.origin);});'
         '}catch(err){}});'
         'iframe.src="https://image-generation.perchance.org/embed#"'
         '+encodeURIComponent(JSON.stringify(payload));'
@@ -1207,34 +1346,41 @@ class _AiSlopScreenState extends State<AiSlopScreen>
   /// UA + Perchance referer, redirects followed, 12 MB cap),
   /// native as fallback. Magic bytes are checked by the
   /// caller, so an HTML error page never seats as an image.
-  Future<Uint8List?> _fetchImageBytes(String url, _SlopDiag diag) async {
+  Future<Uint8List?> _fetchImageBytes(
+      String url, _SlopDiag diag, DateTime deadline) async {
+    int left() => deadline.difference(DateTime.now()).inSeconds;
     final uri = Uri.tryParse(url);
-    if (uri != null && uri.scheme == 'https') {
+    if (uri != null && uri.scheme == 'https' && left() > 0) {
       // Shared client: parallel tiles reuse warm connections
       // to the image CDN instead of a fresh TLS handshake
       // per tile. Never force-closed per fetch.
       final client = _imgClient;
       try {
-        final req = await client
-            .getUrl(uri)
-            .timeout(const Duration(seconds: 20));
+        final req = await client.getUrl(uri).timeout(
+            Duration(seconds: left().clamp(1, 20)));
         req.headers.set('User-Agent',
             'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
             '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36');
         req.headers.set('Referer', 'https://perchance.org/');
         req.headers.set('Accept',
             'image/webp,image/png,image/jpeg,image/*,*/*;q=0.8');
-        final res = await req.close().timeout(
-            const Duration(seconds: 30));
+        final res = await req
+            .close()
+            .timeout(Duration(seconds: left().clamp(1, 30)));
         if (res.statusCode >= 200 && res.statusCode < 300) {
           final chunks = <int>[];
-          await for (final chunk
-              in res.timeout(const Duration(seconds: 30))) {
+          var cut = false;
+          await for (final chunk in res
+              .timeout(Duration(seconds: left().clamp(1, 30)))) {
             chunks.addAll(chunk);
             if (chunks.length > 12 * 1024 * 1024) break;
+            if (left() <= 0) {
+              cut = true;
+              break;
+            }
           }
           final bytes = Uint8List.fromList(chunks);
-          if (_looksImage(bytes)) return bytes;
+          if (!cut && _looksImage(bytes)) return bytes;
           diag.fetch =
               'image URL captured but bytes not an image (${bytes.length}B)';
         } else {
@@ -1246,12 +1392,31 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         diag.fetch = 'image URL captured but fetch failed: $e';
       }
     }
-    final native = await nativeHttpBytes(url, timeoutSec: 30);
-    if (native != null && _looksImage(native)) return native;
+    // Native fallback is Mitaku-gated and returns null
+    // for every other host: only spend time on it there.
+    if (uri != null &&
+        uri.host.toLowerCase().contains('mitaku.net') &&
+        left() > 0) {
+      final native =
+          await nativeHttpBytes(url, timeoutSec: left().clamp(1, 30));
+      if (native != null && _looksImage(native)) return native;
+    }
     return null;
   }
 
   Future<Uint8List?> _imageFromPayload(String html, _SlopDiag diag) async {
+    // One overall download deadline: candidate URLs used
+    // to fetch sequentially with no budget (minutes of
+    // spinner after the image already existed), and the
+    // same URL could be fetched again as cdn/bare/lone.
+    final deadline =
+        DateTime.now().add(const Duration(seconds: 15));
+    final seenUrls = <String>{};
+    Future<Uint8List?> fetchOnce(String u) async {
+      if (!seenUrls.add(u)) return null;
+      if (DateTime.now().isAfter(deadline)) return null;
+      return _fetchImageBytes(u, diag, deadline);
+    }
     String? best;
     for (final m in RegExp(
             r'data:image/(?:jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)')
@@ -1275,8 +1440,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         .allMatches(html)) {
       if (dl.group(0)!.contains(_exampleUploadHash)) continue;
       if (++tries > 2) break;
-      final bytes = await _fetchImageBytes(
-          dl.group(0)!.replaceAll('&amp;', '&'), diag);
+      final bytes =
+          await fetchOnce(dl.group(0)!.replaceAll('&amp;', '&'));
       // An expired temporary link answers an HTML error page;
       // seating that as the image would show a broken tile that
       // still counts as ready and saves as a fake .jpg.
@@ -1288,7 +1453,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         .allMatches(html)) {
       if (cdn.group(0)!.contains(_exampleUploadHash)) continue;
       if (++tries > 4) break;
-      final bytes = await _fetchImageBytes(cdn.group(0)!, diag);
+      final bytes = await fetchOnce(cdn.group(0)!);
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
     // Capture may seat a finished https image URL alone in
@@ -1299,8 +1464,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         .allMatches(html)) {
       if (bare.group(0)!.contains(_exampleUploadHash)) continue;
       if (++tries > 4) break;
-      final bytes = await _fetchImageBytes(
-          bare.group(0)!.replaceAll('&amp;', '&'), diag);
+      final bytes =
+          await fetchOnce(bare.group(0)!.replaceAll('&amp;', '&'));
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
     // Result URL of any shape (no known host / no extension),
@@ -1311,7 +1476,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         !RegExp(r'\s').hasMatch(lone) &&
         !lone.contains(_exampleUploadHash)) {
       final bytes =
-          await _fetchImageBytes(lone.replaceAll('&amp;', '&'), diag);
+          await fetchOnce(lone.replaceAll('&amp;', '&'));
       if (bytes != null && _looksImage(bytes)) return bytes;
     }
     return null;
@@ -1609,7 +1774,7 @@ class _AiSlopScreenState extends State<AiSlopScreen>
             borderRadius: BorderRadius.circular(999),
             child: InkWell(
               borderRadius: BorderRadius.circular(999),
-              onTap: _generating ? null : _generate,
+              onTap: _generate,
               child: const Padding(
                 padding: EdgeInsets.symmetric(vertical: 16),
                 child: Row(
@@ -1779,13 +1944,15 @@ class _AiSlopScreenState extends State<AiSlopScreen>
         child: InkWell(
           borderRadius: BorderRadius.circular(20),
           onTap: () {
-            if (_generating) return;
+            // Retry works even while other tiles still
+            // run: one stuck tile locks nothing.
             setState(() {
               t.failed = false;
               _current = i;
             });
             _genOne(_genSeq, i, _lastPrompt, _lastNegative,
-                _lastResolution);
+                _lastResolution,
+                queueSec: 30);
           },
           child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
@@ -1795,15 +1962,8 @@ class _AiSlopScreenState extends State<AiSlopScreen>
                 const SizedBox(height: 6),
                 const Text('Retry',
                     style: TextStyle(color: Colors.white54, fontSize: 14)),
-                if (t.diag.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
-                    child: Text(t.diag,
-                        maxLines: 12,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            color: Colors.white38, fontSize: 10)),
-                  ),
+                // Diag stays internal (t.diag) — never
+                // user-facing debug text under Retry.
               ]),
         ),
       );

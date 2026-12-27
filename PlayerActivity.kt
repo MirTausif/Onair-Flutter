@@ -256,6 +256,17 @@ class PlayerActivity : Activity() {
         val host = uri.host?.lowercase() ?: return false
         val path = (uri.path ?: "").lowercase()
         if (Regex("""\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts)$""").containsMatchIn(path) ||
+            // HDPlay4u /range/<token>[.js|.html] and MLBD
+            // mlbd-hls*.workers.dev/(m|hly)/<token> are HLS
+            // playlists, not landing pages: the .html 1080
+            // variant was dropped here as HTML. Same narrow
+            // shapes as Dart isDirectStreamUrl/isSlowHlsShape.
+            Regex("""^/range/[a-z0-9_-]{40,}(\.[a-z0-9]{2,5})?$""")
+                .containsMatchIn(path) ||
+            (Regex("""^mlbd-hls(-[a-z0-9]+)?\.[a-z0-9-]+\.workers\.dev$""")
+                    .containsMatchIn(host) &&
+                Regex("""^/(m|hly)/[a-z0-9_-]{40,}$""")
+                    .containsMatchIn(path)) ||
             // JAV GIGA proven stream: HLS playlist named
             // master.txt on javplayers.com/cdn/hls/…; JavMost
             // only server: extensionless CDN MP4 on
@@ -3700,8 +3711,23 @@ internal class ScopedHttpDataSourceFactory(
             val uri = try { Uri.parse(url.trim()) }
                 catch (e: Exception) { return null }
             val path = (uri.path ?: "").lowercase()
+            val host = uri.host?.lowercase() ?: ""
             if (Regex("""\.(mp4|mkv|webm|m4v|mov|ts|mp3|aac)$""")
                     .containsMatchIn(path)) return null
+            // HDPlay4u /range/<token>.js master (+ .html
+            // variant) and MLBD mlbd-hls*.workers.dev
+            // /(m|hly)/<token> master are HLS playlists with
+            // disguised/no extension: without forcing M3U8
+            // the progressive extractor parse-failed every
+            // such row (Wednesday/Vincenzo found-but-no-play).
+            if (Regex("""^/range/[a-z0-9_-]{40,}(\.[a-z0-9]{2,5})?$""")
+                    .containsMatchIn(path) ||
+                (Regex("""^mlbd-hls(-[a-z0-9]+)?\.[a-z0-9-]+\.workers\.dev$""")
+                        .containsMatchIn(host) &&
+                    Regex("""^/(m|hly)/[a-z0-9_-]{40,}$""")
+                        .containsMatchIn(path))) {
+                return androidx.media3.common.MimeTypes.APPLICATION_M3U8
+            }
             if (path.endsWith(".m3u8") || path.contains("/hls") ||
                 path.contains("hls_") || path.contains("/manifest") ||
                 (path.endsWith(".txt") &&

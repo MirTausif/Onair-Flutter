@@ -25,7 +25,6 @@ import 'adult_fetch.dart'
         westernSearch;
 import 'ai.dart';
 import 'cast.dart';
-import 'drama_rush.dart' show DramaRushSection;
 import 'bridge.dart';
 import 'mini_player.dart';
 import 'show_fetch.dart';
@@ -84,13 +83,14 @@ const Map<String, (String, String)> _adultPlatformPordax =
   'PrimeShots': ('webseries', 'prime-shorts'),
 };
 
-/// Old Show chip rail, in old order (phone videos 2026-12-23):
-/// Trending / Movies / Series / Anime / Asian / Drama Rush / Deshi /
-/// Genres. Each chip swaps the rows below it. (18+ Adult and Cast
-/// are bottom-nav tabs, so they are not repeated as chips here.)
+/// Show chip rail, in old order minus Anime and Drama Rush
+/// (both are bottom-nav tabs since 2026-12-28, Ruposh; 18+ Adult
+/// and Cast likewise). Each chip swaps the rows below it. The
+/// 'Anime' rows stay in _oldRows for the standalone Anime tab;
+/// Show search still finds anime titles (catalogue search is
+/// unchanged) — only the section chips left.
 const _chips = [
-  'Trending', 'Movies', 'Series', 'Anime', 'Asian', 'Drama Rush',
-  'Deshi', 'Genres',
+  'Trending', 'Movies', 'Series', 'Asian', 'Deshi', 'Genres',
 ];
 
 /// One old Show row (build-91 NF_SEC division + NF_ROWS content
@@ -819,7 +819,13 @@ class _FadeMarqueeState extends State<_FadeMarquee>
 }
 
 class ShowScreen extends StatefulWidget {
-  const ShowScreen({super.key});
+  const ShowScreen({super.key, this.animeOnly = false});
+  // Standalone Anime tab (2026-12-28): chip fixed to 'Anime',
+  // header 'Anime', search scoped to Anime, and no Show hero /
+  // Continue / Platforms / AI card / chip rail duplication.
+  // Rows (incl. the 18+ Hentai tile at the end), search, detail
+  // and playback are the exact same code as the Show tab.
+  final bool animeOnly;
   @override
   State<ShowScreen> createState() => _ShowScreenState();
 }
@@ -830,9 +836,10 @@ class _ShowScreenState extends State<ShowScreen> {
   // skeleton for a catalogue that is already in memory.
   ShowCatalogue? cat = ShowCatalogue.loaded;
   String? error;
-  String chip = 'Trending';
+  late String chip = widget.animeOnly ? 'Anime' : 'Trending';
   bool searchOpen = false;
-  String searchKind = 'Movie / Series';
+  late String searchKind =
+      widget.animeOnly ? 'Anime' : 'Movie / Series';
   String query = '';
   List<ContinueEntry> cont = [];
   final searchBox = TextEditingController();
@@ -1319,7 +1326,9 @@ class _ShowScreenState extends State<ShowScreen> {
       searchOpen = false;
       query = '';
       searchBox.clear();
-      if (_adultKind) searchKind = 'Movie / Series';
+      if (_adultKind) {
+        searchKind = widget.animeOnly ? 'Anime' : 'Movie / Series';
+      }
     });
   }
 
@@ -1335,6 +1344,26 @@ class _ShowScreenState extends State<ShowScreen> {
     return true;
   }
 
+  // Two instances live side by side since the Anime tab split
+  // (2026-12-28): the single global handler/armed flag must
+  // speak for whichever instance is visible, not whichever
+  // happened to init/build last.
+  static final Set<_ShowScreenState> _live = <_ShowScreenState>{};
+
+  static bool _dispatchLayerBack() {
+    for (final state in _live) {
+      if (state._layerBack()) return true;
+    }
+    return false;
+  }
+
+  static void _syncLayerArmed() {
+    final bool armed = _live.any((state) =>
+        state._tabVisible &&
+        (state.searchOpen || state.query.trim().isNotEmpty));
+    if (layerBackArmed.value != armed) layerBackArmed.value = armed;
+  }
+
   void _gateChanged() {
     // Gate closed/locked under an adult scope: drop it at once,
     // query text included, instead of hiding results while the
@@ -1347,10 +1376,13 @@ class _ShowScreenState extends State<ShowScreen> {
   @override
   void initState() {
     super.initState();
-    layerBackHandler = _layerBack;
+    _live.add(this);
+    layerBackHandler = _dispatchLayerBack;
     AdultGate.enabled.addListener(_gateChanged);
     AdultGate.unlockTick.addListener(_gateChanged);
-    loadPlatformLogos().then((_) { if (mounted) setState(() {}); });
+    if (!widget.animeOnly) {
+      loadPlatformLogos().then((_) { if (mounted) setState(() {}); });
+    }
     // Fuller server catalogue landed behind the hot paint:
     // re-seat and rebuild rows from it (Source stays
     // catalogue-only; only the transport changed).
@@ -1358,7 +1390,9 @@ class _ShowScreenState extends State<ShowScreen> {
     platformLogosTick.addListener(_logosUpgraded);
     _adultFilter.load().then((_) { if (mounted) setState(() {}); });
     javSaved.load();
-    _heroTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+    if (!widget.animeOnly) {
+      _heroTimer =
+          Timer.periodic(const Duration(seconds: 4), (_) {
       if (!mounted ||
           !_tabVisible ||
           _heroCount < 2 ||
@@ -1371,16 +1405,19 @@ class _ShowScreenState extends State<ShowScreen> {
       if (verticalScrollingNow) return;
       if (DateTime.now().difference(_heroTouched).inSeconds < 5) return;
       final next = (_heroIndex + 1) % _heroCount;
-      _heroPage.animateToPage(next,
-          duration: const Duration(milliseconds: 650),
-          curve: Curves.easeInOutCubic);
-    });
+        _heroPage.animateToPage(next,
+            duration: const Duration(milliseconds: 650),
+            curve: Curves.easeInOutCubic);
+      });
+    }
     // Overlap the first Trending TMDB rows with the catalogue
     // decode (see _rowFetch). Errors are handled again by
     // _loadRows when it attaches to the same future.
-    for (final row in _oldRows['Trending']!.take(3)) {
-      unawaited(_fetchRow(row, AdultGate.open)
-          .catchError((Object _) => const <ShowItem>[]));
+    if (!widget.animeOnly) {
+      for (final row in _oldRows['Trending']!.take(3)) {
+        unawaited(_fetchRow(row, AdultGate.open)
+            .catchError((Object _) => const <ShowItem>[]));
+      }
     }
     _load();
   }
@@ -1400,14 +1437,17 @@ class _ShowScreenState extends State<ShowScreen> {
       _contCache.clear();
     });
     _loadRows(chip);
-    if (chip != 'Trending') _loadRows('Trending');
+    if (!widget.animeOnly && chip != 'Trending') _loadRows('Trending');
   }
 
   @override
   void dispose() {
     ShowCatalogue.tick.removeListener(_catalogueUpgraded);
     platformLogosTick.removeListener(_logosUpgraded);
-    if (layerBackHandler == _layerBack) layerBackHandler = null;
+    _live.remove(this);
+    if (_live.isEmpty && layerBackHandler == _dispatchLayerBack) {
+      layerBackHandler = null;
+    }
     AdultGate.enabled.removeListener(_gateChanged);
     AdultGate.unlockTick.removeListener(_gateChanged);
     _searchDebounce?.cancel();
@@ -1474,13 +1514,13 @@ class _ShowScreenState extends State<ShowScreen> {
           }
         });
         _loadRows(chip);
-        if (chip != 'Trending') _loadRows('Trending');
-        // Anime rows are catalogue-only: compute them now in
-        // frame-budget slices (see _loadRows) so the Anime tap
-        // shows Trending/This Season/Popular at once instead of
-        // blank skeletons (problem 5). No network, no rebuild of
-        // the chip on screen while they land.
-        if (chip != 'Anime') _loadRows('Anime');
+        if (!widget.animeOnly && chip != 'Trending') {
+          _loadRows('Trending');
+        }
+        // Anime rows are catalogue-only and load with the Anime
+        // tab's own chip above (frame-budget slices, _loadRows);
+        // the Show tab no longer prewarms a chip it does not
+        // have (2026-12-28 split).
       }
     } catch (e) {
       if (kDebugMode) debugPrint('Show catalogue failed: $e');
@@ -1593,6 +1633,13 @@ class _ShowScreenState extends State<ShowScreen> {
           exclude.add(item.id);
           exclude.add(
               '${showCleanKey(item.title)}|${item.type}|${item.season}');
+          // Family format of the unified group key
+          // (key|series|season|yEra): browseAnime matches
+          // this prefix, so MLBD 'anime' and Anix 'tv' cards
+          // of one season dedupe across Anime rows.
+          exclude.add('${showCleanKey(item.title)}|'
+              '${item.type == 'movie' ? 'movie' : 'series'}'
+              '|${item.season}');
         }
       }
 
@@ -1719,6 +1766,11 @@ class _ShowScreenState extends State<ShowScreen> {
         continue;
       }
       final first = hits.first;
+      final animeHits = hits.any((s) => s.isAnime);
+      final workSeasons = animeHits && first.type != 'movie'
+          ? c.seasonNumbers(first.title,
+              type: first.type, year: first.year, season: first.season)
+          : const <int>[];
       add(ShowItem(
         title: first.title,
         year: first.year.isNotEmpty ? first.year :
@@ -1727,9 +1779,12 @@ class _ShowScreenState extends State<ShowScreen> {
         // TMDB-first poster; card fallbacks carry every website
         // poster, so a dead/slow TMDB image never blanks the card.
         poster: t.poster,
-        season: first.season,
+        // Anime title card opens on the work's first season;
+        // every season is in the mini selector from there.
+        season: workSeasons.isEmpty ? first.season : workSeasons.first,
         sources: hits,
         backdrop: t.backdrop,
+        seasons: workSeasons,
       ));
     }
     if (out.length < 24) {
@@ -1763,16 +1818,24 @@ class _ShowScreenState extends State<ShowScreen> {
       final c = cat;
       ShowItem? match;
       if (c != null) {
-        for (final f in c.search(item.title, limit: 12)) {
-          if (showCleanKey(f.title) != showCleanKey(item.title)) continue;
+        for (final f in c.search(item.title, limit: 24)) {
+          if (showTitleKey(f.title) != showTitleKey(item.title)) {
+            continue;
+          }
           final typeOk =
               item.type == 'movie' ? f.type == 'movie' : f.type != 'movie';
           final a = int.tryParse(item.year) ?? 0;
           final b = int.tryParse(f.year) ?? 0;
-          if (typeOk && (a == 0 || b == 0 || (a - b).abs() <= 1)) {
+          if (!typeOk || !(a == 0 || b == 0 || (a - b).abs() <= 1)) {
+            continue;
+          }
+          // Prefer the card's own season card; any season card
+          // still opens the full all-seasons view.
+          if (item.season > 0 && f.entrySeason == item.season) {
             match = f;
             break;
           }
+          match ??= f;
         }
       }
       if (match == null) {
@@ -1785,9 +1848,10 @@ class _ShowScreenState extends State<ShowScreen> {
           year: match.year.isNotEmpty ? match.year : item.year,
           type: match.type,
           poster: item.poster,
-          season: match.season,
+          season: item.season > 0 ? item.season : match.entrySeason,
           sources: match.sources,
-          backdrop: item.backdrop);
+          backdrop: item.backdrop,
+          seasons: match.seasons);
     }
     // Deepto exception however opened: a Deepto source in the card means
     // Deepto-first + MLBD/MLSBD backup only (part 14).
@@ -1847,7 +1911,8 @@ class _ShowScreenState extends State<ShowScreen> {
     return PosterSemantics(
       label: '${item.title}'
           '${item.year.isEmpty ? '' : ', ${item.year}'}'
-          '${item.season > 0 ? ', Season ${item.season}' : ''}',
+          '${item.season > 0 ? ', Season ${item.season}' : ''}'
+          '${item.seasons.length > 1 ? ', ${item.seasons.length} Seasons' : ''}',
       onTap: tap,
       child: GestureDetector(
       onTap: tap,
@@ -1919,7 +1984,10 @@ class _ShowScreenState extends State<ShowScreen> {
           Text(
               // TMDB row card has no catalogue sources yet:
               // never print a fake '0 sources'.
-              '${item.year}${item.season > 0 ? ' · Season ${item.season}' : ''}'
+              // Multi-season anime card: the count says every
+              // season is inside whichever card is tapped;
+              // entry season still opens first in detail.
+              '${item.year}${item.seasons.length > 1 ? ' · ${item.seasons.length} ${tr('Seasons')}' : item.season > 0 ? ' · Season ${item.season}' : ''}'
               '${item.sources.isEmpty ? '' : ' · ${_sourceCountLabel(item.sources.length)}'}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -2474,9 +2542,7 @@ class _ShowScreenState extends State<ShowScreen> {
       'Trending' => (Icons.local_fire_department, Colors.deepOrange),
       'Movies' => (Icons.movie_outlined, Colors.amber),
       'Series' => (Icons.tv_outlined, Colors.deepPurple),
-      'Anime' => (Icons.animation, Colors.pink),
       'Asian' => (Icons.language, Colors.orange),
-      'Drama Rush' => (Icons.bolt, Colors.deepOrange),
       'Deshi' => (Icons.flag_outlined, Colors.green),
       _ => (Icons.grid_view_outlined, Colors.blue),
     };
@@ -2533,16 +2599,26 @@ class _ShowScreenState extends State<ShowScreen> {
       if (_contCache.containsKey(cKey)) {
         match = _contCache[cKey];
       } else {
-        final found = c.search(entry.title, limit: 12);
+        final found = c.search(entry.title, limit: 24);
         // Resume the saved title/season/episode/site, not
         // whatever search ranks first at Ep 1: the entry
         // stored all four and none of them were used.
         for (final f in found) {
-          if (showCleanKey(f.title) != showCleanKey(entry.title)) {
+          if (showTitleKey(f.title) != showTitleKey(entry.title)) {
             continue;
           }
-          if (f.type == entry.type &&
-              (entry.season == 0 || f.season == entry.season)) {
+          // Family agreement required: the old any-type
+          // fallback resumed a poisoned Series-1976 entry
+          // onto the film (and vice versa) forever.
+          if (!showFamilyMatches(entry.type, f.type)) continue;
+          // Saved season first (any site/type filing of that
+          // season), then exact type; any card still opens
+          // every season, initial = saved season below.
+          if (entry.season > 0 && f.entrySeason == entry.season) {
+            match = f;
+            break;
+          }
+          if (f.type == entry.type && entry.season == 0) {
             match = f;
             break;
           }
@@ -2553,14 +2629,45 @@ class _ShowScreenState extends State<ShowScreen> {
     }
     final String poster =
         !badPoster(entry.poster) ? entry.poster : (match?.poster ?? '');
+    // Poisoned stored year (Series 1976): when the entry
+    // year disagrees with the same-family catalogue match
+    // by >1 and is not a season continuation, trust the
+    // catalogue year, not the entry.
+    final entryYear = showYearOf(entry.year);
+    final matchYear = showYearOf(match?.year ?? '');
+    final trustMatchYear = match != null &&
+        entryYear > 0 &&
+        matchYear > 0 &&
+        (entryYear - matchYear).abs() > 1;
+    final namedEntry = animeNamedSeason(entry.title) != null ||
+        animeAliasSeason(entry.title) > 0;
     final item = ShowItem(
-      title: entry.title.isNotEmpty ? entry.title : (match?.title ?? ''),
-      year: entry.year.isNotEmpty ? entry.year : (match?.year ?? ''),
+      title: namedEntry && match != null
+          ? match.title
+          : entry.title.isNotEmpty
+              ? entry.title
+              : (match?.title ?? ''),
+      year: trustMatchYear
+          ? match.year
+          : entry.year.isNotEmpty
+              ? entry.year
+              : (match?.year ?? ''),
       type: entry.type.isNotEmpty ? entry.type : (match?.type ?? 'movie'),
       poster: poster,
-      season: entry.season != 0 ? entry.season : (match?.season ?? 0),
+      // Alias/named-season entry ("Gintama: Enchousen" or
+      // "Overlord II", stored season 1) is really that season
+      // everywhere, not only inside sourcesFor: detail total/
+      // mini/saveContinue all read item.season and re-saved
+      // the wrong season forever (playback lane guard).
+      season: animeAliasSeason(entry.title) > 0
+          ? animeAliasSeason(entry.title)
+          : (animeNamedSeason(entry.title)?.$1 ??
+              (entry.season != 0
+                  ? entry.season
+                  : (match?.entrySeason ?? 0))),
       sources: match?.sources ?? const [],
       backdrop: match?.backdrop ?? '',
+      seasons: match?.seasons ?? const <int>[],
     );
     return _posterCard(item,
         extraFallbacks: [
@@ -2608,9 +2715,10 @@ class _ShowScreenState extends State<ShowScreen> {
       padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, pad.bottom + 16),
       children: [
         Row(children: [
-          const Expanded(
-            child: Text('Show',
-                style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
+          Expanded(
+            child: Text(widget.animeOnly ? 'Anime' : 'Show',
+                style: const TextStyle(
+                    fontSize: 30, fontWeight: FontWeight.w800)),
           ),
           bar(40, 40, 999),
           const SizedBox(width: 8),
@@ -2619,6 +2727,7 @@ class _ShowScreenState extends State<ShowScreen> {
         const SizedBox(height: 10),
         const LinearProgressIndicator(minHeight: 2),
         const SizedBox(height: 12),
+        if (!widget.animeOnly) ...[
         Container(
           height: heroH,
           alignment: Alignment.center,
@@ -2675,11 +2784,8 @@ class _ShowScreenState extends State<ShowScreen> {
               ),
           ]),
         ),
-        if (chip == 'Drama Rush') ...[
-          _heading('Drama Rush'),
-          _rowSkeleton(),
-        ] else
-          for (final row in rows.take(3)) ...[
+        ],
+        for (final row in rows.take(3)) ...[
             _heading(row.name),
             _rowSkeleton(),
           ],
@@ -2692,13 +2798,11 @@ class _ShowScreenState extends State<ShowScreen> {
     _tabVisible = TickerMode.valuesOf(context).enabled;
     // Mirror the open search layer to the shell PopScope (post-frame:
     // notifying during build would rebuild the shell mid-build).
-    final bool armed =
-        _tabVisible && (searchOpen || query.trim().isNotEmpty);
-    if (layerBackArmed.value != armed) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) layerBackArmed.value = armed;
-      });
-    }
+    // Synced from the live-instance registry: with Show + Anime
+    // both built under IndexedStack, the hidden instance must
+    // not overwrite the visible one's armed state.
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _syncLayerArmed());
     final pad = MediaQuery.paddingOf(context);
     // Problem 67/69: results must clear the keyboard while
     // typing and the floating nav after it closes — bottom
@@ -2777,9 +2881,10 @@ class _ShowScreenState extends State<ShowScreen> {
           padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, 0),
           sliver: SliverList.list(children: [
         Row(children: [
-          const Expanded(
-            child: Text('Show',
-                style: TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
+          Expanded(
+            child: Text(widget.animeOnly ? 'Anime' : 'Show',
+                style: const TextStyle(
+                    fontSize: 30, fontWeight: FontWeight.w800)),
           ),
           IconButton(
             tooltip: 'Downloads',
@@ -2868,8 +2973,10 @@ class _ShowScreenState extends State<ShowScreen> {
                 ),
               ),
             ),
+            if (!widget.animeOnly) ...[
             const SizedBox(width: 8),
-            // Old kind dropdown next to the search box.
+            // Old kind dropdown next to the search box. Hidden on
+            // the Anime tab: its search scope is fixed to Anime.
             PopupMenuButton<String>(
               // Menu drops under the chip, never over the box
               // (problem 67).
@@ -2918,6 +3025,7 @@ class _ShowScreenState extends State<ShowScreen> {
                 avatar: const Icon(Icons.arrow_drop_down, size: 18),
               ),
             ),
+            ],
           ]),
         ],
           ]),
@@ -3185,13 +3293,16 @@ class _ShowScreenState extends State<ShowScreen> {
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(14, 24, 14, 0),
             sliver: SliverToBoxAdapter(
-                child: Text(tr('Search movies, series…'))),
+                child: Text(tr(widget.animeOnly
+                    ? 'Search anime…'
+                    : 'Search movies, series…'))),
           ),
         ] else ...[
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(14, 0, 14, 0),
             sliver: SliverList.list(children: [
           const SizedBox(height: 12),
+          if (!widget.animeOnly) ...[
           _hero(),
           if (visibleCont.isNotEmpty) ...[
             _heading('Continue watching'),
@@ -3297,14 +3408,9 @@ class _ShowScreenState extends State<ShowScreen> {
                 ),
             ]),
           ),
+          ],
             ]),
           ),
-          if (chip == 'Drama Rush')
-            SliverPadding(
-              padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 16),
-              sliver: const SliverToBoxAdapter(child: DramaRushSection()),
-            )
-          else
             // Gate listener: Hentai tile (Anime end) and the
             // include_adult row keys follow 'I am above 18'
             // live, hidden completely while OFF/PIN-locked.
@@ -3730,10 +3836,10 @@ class _PlatformPageState extends State<_PlatformPage> {
       bool seasonOk(ShowItem f) =>
           item.season == 0 || f.season == 0 || f.season == item.season;
       bool exactSeason(ShowItem f) =>
-          item.season == 0 || f.season == item.season;
+          item.season == 0 || f.entrySeason == item.season;
 
       for (final f in found) {
-        if (showCleanKey(f.title) == showCleanKey(item.title) &&
+        if (showTitleKey(f.title) == showTitleKey(item.title) &&
             typeOk(f) &&
             yearOk(f) &&
             exactSeason(f)) {
@@ -3743,7 +3849,7 @@ class _PlatformPageState extends State<_PlatformPage> {
       }
       if (match == null) {
         for (final f in found) {
-          if (showCleanKey(f.title) == showCleanKey(item.title) &&
+          if (showTitleKey(f.title) == showTitleKey(item.title) &&
               typeOk(f) &&
               yearOk(f) &&
               seasonOk(f)) {
@@ -3754,15 +3860,15 @@ class _PlatformPageState extends State<_PlatformPage> {
       }
       if (match == null) {
         for (final f in found) {
-          if (showCleanKey(f.title) == showCleanKey(item.title) &&
+          if (showTitleKey(f.title) == showTitleKey(item.title) &&
               typeOk(f) &&
               seasonOk(f)) {
             // Year disagrees but type/season agree: only accept
             // when no same-type/season alternative exists at all.
             if (found
                     .where((x) =>
-                        showCleanKey(x.title) ==
-                            showCleanKey(item.title) &&
+                        showTitleKey(x.title) ==
+                            showTitleKey(item.title) &&
                         typeOk(x) &&
                         seasonOk(x))
                     .length ==
@@ -3789,8 +3895,9 @@ class _PlatformPageState extends State<_PlatformPage> {
           year: match.year.isNotEmpty ? match.year : item.year,
           type: match.type,
           poster: item.poster,
-          season: match.season,
-          sources: match.sources);
+          season: item.season > 0 ? item.season : match.entrySeason,
+          sources: match.sources,
+          seasons: match.seasons);
     }
     pushOnce(context, opaqueRoute<void>((_) => ShowDetail(open,
             deeptoPlay: !adultPlatforms.contains(widget.name) &&
@@ -3994,7 +4101,10 @@ List<ShowSource> _dedupeShowSources(List<ShowSource> list) {
 /// phone-PASS anime queue is unchanged among anime rows.
 int _qualityBucket((ShowSource, StreamOption) v) {
   final o = v.$2;
-  if (o.status == 0 || o.quality < 720) return 0;
+  // Unprobed (checking) gated rows must not beat a verified
+  // green row merely by quality label; yellow after a real
+  // probe attempt keeps the 1080-first rule.
+  if (o.status == 0 || o.status == -1 || o.quality < 720) return 0;
   final gated = v.$1.site == 'rtally' ||
       v.$1.site == 'movibd' ||
       v.$1.site == 'movielinkbd';
@@ -4016,18 +4126,45 @@ int _queueCompare((ShowSource, StreamOption) a,
 }
 
 List<StreamOption> _dedupeOptions(List<StreamOption> list) {
-  final Set<String> seen = <String>{};
-  return <StreamOption>[
-    for (final StreamOption o in list)
-      // Ad/preview/guide rows never reach the server list (hard ads
-      // always; playable preview rows too, download packs stay).
-      if (o.url.startsWith('http') &&
-          !o.label.trim().startsWith('http') &&
-          !isHardAdStreamUrl(o.url) &&
-          (o.isDownload && !o.isDirect || !isAdStreamUrl(o.url)) &&
-          seen.add(_showRowKey(o.url)))
-        o,
-  ];
+  // Family dedupe: HDPlay4u reserve hosts / MLBD pool hosts /
+  // re-signed twins are ONE server row. Best probe status
+  // wins the seat (green > yellow > checking > red); the
+  // other hosts stay as internal reserves, emitted only if
+  // the seated row probes proven-dead.
+  final Map<String, StreamOption> byFamily = <String, StreamOption>{};
+  final List<String> order = <String>[];
+  int rank(int st) => st == 2
+      ? 0
+      : st == 1
+          ? 1
+          : st == -1
+              ? 2
+              : 3;
+  for (final StreamOption o in list) {
+    if (!o.url.startsWith('http') ||
+        o.label.trim().startsWith('http') ||
+        isHardAdStreamUrl(o.url) ||
+        !(o.isDownload && !o.isDirect || !isAdStreamUrl(o.url))) {
+      continue;
+    }
+    final String key = streamFamilyKey(o.server, o);
+    final StreamOption? prev = byFamily[key];
+    if (prev == null) {
+      byFamily[key] = o;
+      order.add(key);
+      continue;
+    }
+    final StreamOption best =
+        rank(o.status) < rank(prev.status) ? o : prev;
+    final StreamOption other = identical(best, o) ? prev : o;
+    best.reserves = <String>{
+      ...best.reserves,
+      ...other.reserves,
+      if (other.url != best.url) other.url,
+    }.toList();
+    byFamily[key] = best;
+  }
+  return <StreamOption>[for (final String k in order) byFamily[k]!];
 }
 
 /// Detail: Where to watch (website title pages) + Source (every catalogue
@@ -4096,13 +4233,152 @@ class _ShowDetailState extends State<ShowDetail> {
   final Map<String, List<StreamOption>> _optsCache = {};
   // Live per-website resolve state for the mini player's
   // Finding list (Part 11 problem 12): _optKey ->
-  // 'checking' | 'found' | 'failed'. Absent = not tried yet.
-  // 'found' means a ready stream resolved; it is NOT green
-  // (green stays probe-proven only, StreamOption.status).
+  // 'checking' | 'found' | 'ready' | 'failed'. Absent = not
+  // tried yet. 'found' is VERIFIED only (a ready row probed
+  // green: playlist+segment / media magic); 'ready' is a
+  // terminal yellow (ready stream, probe unknown/gated, may
+  // play); 'failed' is terminal no-stream / all-red /
+  // budget timeout. Every 'checking' arms a per-source
+  // timer (queue wait counts) so no row can display
+  // checking past its budget, ever.
   final Map<String, String> _sourceState = {};
+  final Map<String, Timer> _sourceTimers = {};
 
-  void _markSource(ShowSource src, String state) {
-    _sourceState[_optKey(src)] = state;
+  Duration _sourceBudget(ShowSource src) {
+    if (src.site == 'anix' || src.site == 'animesuge') {
+      return const Duration(seconds: 82);
+    }
+    if (animeSites.contains(src.site)) {
+      return const Duration(seconds: 72);
+    }
+    return const Duration(seconds: 26);
+  }
+
+  void _markSource(ShowSource src, String state,
+      {String? key, Duration? budget}) {
+    final String k = key ?? _optKey(src);
+    _sourceState[k] = state;
+    _sourceTimers.remove(k)?.cancel();
+    if (state == 'checking') {
+      _sourceTimers[k] = Timer(budget ?? _sourceBudget(src), () {
+        _sourceTimers.remove(k);
+        if (_sourceState[k] != 'checking') return;
+        // Terminal transition on timeout: settle from
+        // whatever seated, else failed. A late real
+        // completion may still flip failed -> found/ready
+        // on evidence; checking-forever cannot.
+        _settleSourceKey(k, _optsCache[k] ?? const <StreamOption>[]);
+      });
+    }
+    _scheduleStatePaint();
+  }
+
+  void _scheduleStatePaint() {
+    if (!mounted) return;
+    _probePaint ??= Timer(const Duration(milliseconds: 250), () {
+      _probePaint = null;
+      if (mounted) setState(() {});
+    });
+  }
+
+  /// Terminal settle from seated options (no probing here):
+  /// green ready = found, yellow/checking ready = ready
+  /// (unknown, may play), no ready or all-red = failed.
+  void _settleSourceKey(String key, List<StreamOption> options) {
+    final ready = options.where((o) => o.isReadyStream).toList();
+    final String state;
+    if (ready.any((o) => o.status == 2)) {
+      state = 'found';
+    } else if (ready.any((o) => o.status != 0)) {
+      state = 'ready';
+    } else {
+      state = 'failed';
+    }
+    _sourceState[key] = state;
+    _sourceTimers.remove(key)?.cancel();
+    _scheduleStatePaint();
+    _emitQueueSnapshot();
+  }
+
+  /// Probe seated ready rows (family-deduped, bounded) then
+  /// settle. While a stream is playing, probing competes
+  /// with playback: settle yellow-ready without new probe
+  /// traffic (green only from evidence already held).
+  Future<void> _probeAndSettle(
+      ShowSource src, String key, List<StreamOption> options) async {
+    final ready = <StreamOption>[];
+    final seenFamily = <String>{};
+    for (final o in options) {
+      if (!o.isReadyStream || o.status == 0) continue;
+      if (!seenFamily.add(streamFamilyKey(src.site, o))) continue;
+      ready.add(o);
+      if (ready.length >= 8) break;
+    }
+    if (ready.isEmpty || miniPlaybackActive) {
+      _settleSourceKey(key, options);
+      return;
+    }
+    await Future.wait([
+      for (final o in ready)
+        if (o.status == -1 || (o.status == 1 && o.probeAttempts < 2))
+          () async {
+            o.probeAttempts++;
+            o.status = await probeStreamUrl(o.url,
+                referer: o.referer.isNotEmpty ? o.referer : src.pageUrl);
+          }(),
+    ]);
+    _settleSourceKey(key, options);
+  }
+
+  /// Identity/season guard for playback candidates: family
+  /// and era must match the card, and another season's row
+  /// must never auto-play as this season's Ep 1. Manual
+  /// Source taps are exempt at their call sites.
+  // Sources list is already work-era seated by sourcesFor
+  // (or identity-filtered card fallback at init); rechecking
+  // the entry card's year here dropped real sources when
+  // that year was junk or belonged to another season (MLBD
+  // S8 2026 card vs ToonWorld S8 2018). Family + season
+  // guards stay: a film row / other season never auto-plays.
+  bool _candidateOk(ShowSource s) =>
+      showFamilyMatchesRow(
+          widget.item.type, widget.item.entrySeason, s,
+          cardTitle: widget.item.title) &&
+      showSeasonMatches(widget.item.entrySeason, widget.item.type, s);
+
+  /// Emit the current ready queue to the mini player on a
+  /// state transition: this is the repaint/rescue clock the
+  /// frozen mini player lacks (late servers join Source,
+  /// probe colours update, without re-enter). Empty queues
+  /// never emit (they would clear a playing queue).
+  void _emitQueueSnapshot() {
+    if (!mounted || _variantFeed.isClosed || sources.isEmpty) return;
+    final pairs = <(ShowSource, StreamOption)>[];
+    final seenFamily = <String>{};
+    void addPair(ShowSource src, StreamOption o) {
+      if (!o.isReadyStream || isAdStreamUrl(o.url)) return;
+      if (!seenFamily.add(streamFamilyKey(src.site, o))) return;
+      pairs.add((src, o));
+    }
+
+    for (final src in sources) {
+      if (!_candidateOk(src)) continue;
+      for (final o
+          in _optsCache[_optKey(src)] ?? const <StreamOption>[]) {
+        addPair(src, o);
+      }
+    }
+    if (selected != null) {
+      for (final o in options) {
+        addPair(selected!, o);
+      }
+    }
+    if (pairs.isEmpty) return;
+    final order = <(ShowSource, StreamOption), int>{
+      for (var i = 0; i < pairs.length; i++) pairs[i]: i
+    };
+    pairs.sort((a, b) => _queueCompare(a, b, order));
+    _variantFeed.add(_toMiniVariants(pairs.take(60).toList()));
   }
 
   bool get _isAnimeTitle =>
@@ -4200,6 +4476,10 @@ class _ShowDetailState extends State<ShowDetail> {
   @override
   void dispose() {
     _probePaint?.cancel();
+    for (final t in _sourceTimers.values) {
+      t.cancel();
+    }
+    _sourceTimers.clear();
     _variantFeed.close();
     _scroll.removeListener(_pinTop);
     _scroll.dispose();
@@ -4224,10 +4504,26 @@ class _ShowDetailState extends State<ShowDetail> {
         : cat.sourcesFor(widget.item.title,
         year: widget.item.year,
         type: widget.item.type,
-        season: widget.item.season,
+        season: widget.item.entrySeason,
             preferredSite: widget.preferredSite,
             deeptoPlay: widget.deeptoPlay);
-    if (list.isEmpty) list = widget.item.sources;
+    if (list.isEmpty) {
+      // Card fallback is identity-guarded too: a polluted
+      // card (film row on a series card) must not re-seat
+      // the other work when sourcesFor honestly empties.
+      list = [
+        for (final s in widget.item.sources)
+          if (showIdentityMatches(
+              cardType: widget.item.type,
+              cardYear: widget.item.year,
+              cardSeason: widget.item.entrySeason,
+              s: s,
+              cardTitle: widget.item.title))
+            s,
+      ];
+      // No polluted fallback: an all-rival card stays
+      // honestly empty rather than seating the other work.
+    }
     // Defence in depth: however this detail was opened (search, My
     // Shows, a stale route), adult-flagged sources never show or play
     // while the gate is OFF or PIN-locked.
@@ -4286,7 +4582,7 @@ class _ShowDetailState extends State<ShowDetail> {
                 'https://www.deeptoplay.com/search?q=${Uri.encodeQueryComponent(widget.item.title)}',
             poster: widget.item.poster,
             dub: false,
-            season: widget.item.season,
+            season: widget.item.entrySeason,
             spec: '',
             meta: '',
             langs: ''),
@@ -4310,6 +4606,17 @@ class _ShowDetailState extends State<ShowDetail> {
         for (final ShowSource x in widget.item.sources)
           if (!x.adult &&
               x.site != 'deeptoplay' &&
+              // Identity guard: merge-back must not re-inject
+              // rows sourcesFor removed (film on a series
+              // card, rival era, wrong season).
+              showIdentityMatches(
+                  cardType: widget.item.type,
+                  cardYear: widget.item.year,
+                  cardSeason: widget.item.entrySeason,
+                  s: x,
+                  cardTitle: widget.item.title) &&
+              showSeasonMatches(
+                  widget.item.entrySeason, widget.item.type, x) &&
               have.add('${x.site}|${x.pageUrl}'))
             x,
       ];
@@ -4541,7 +4848,8 @@ class _ShowDetailState extends State<ShowDetail> {
         final date = '${r['release_date'] ?? r['first_air_date'] ?? ''}';
         final y = date.length >= 4 ? date.substring(0, 4) : '';
         for (final hit in cat.search(t, limit: 10)) {
-          if (showCleanKey(hit.title) != showCleanKey(t)) continue;
+          if (showTitleKey(hit.title) != showTitleKey(t)) continue;
+          if (!showFamilyMatches(widget.item.type, hit.type)) continue;
           if (y.isNotEmpty && hit.year.isNotEmpty && hit.year != y) continue;
           similar.add(hit);
           break;
@@ -4593,6 +4901,9 @@ class _ShowDetailState extends State<ShowDetail> {
     final jobs = <Future<void> Function()>[];
     final perSite = <String, int>{};
     for (final src in sources) {
+      // Identity/season guard: a wrong-family/era/season row
+      // must never pre-resolve into this card's queue.
+      if (!_candidateOk(src)) continue;
       // The selected source is the main resolve's job; resolving it
       // here too doubled the same website fetches and raced itself.
       if (identical(src, selected)) continue;
@@ -4606,10 +4917,8 @@ class _ShowDetailState extends State<ShowDetail> {
       }
       perSite[src.site] = (perSite[src.site] ?? 0) + 1;
       if (_optsCache.containsKey(_optKey(src))) {
-        if ((_optsCache[_optKey(src)] ?? const <StreamOption>[])
-            .any((o) => o.isReadyStream)) {
-          _markSource(src, 'found');
-        }
+        _settleSourceKey(
+            _optKey(src), _optsCache[_optKey(src)] ?? const []);
         continue;
       }
       _markSource(src, 'checking');
@@ -4620,7 +4929,7 @@ class _ShowDetailState extends State<ShowDetail> {
       final key = '${src.site}|${src.pageUrl}|$ep';
       jobs.add(() => resolveSourceDetailed(src,
               episode: ep,
-              season: widget.item.season,
+              season: widget.item.entrySeason,
               allowSearchFallback: false)
           // Anime chain alone is ~13 s VM (4 AJAX hops, live
           // 2026-12-26 .hack/Bungaku/One Piece) + embed fetch +
@@ -4643,12 +4952,14 @@ class _ShowDetailState extends State<ShowDetail> {
         if (o.options.isNotEmpty) {
           _optsCache[key] = o.options;
         }
-        // Only a ready stream is 'found'; a landing-only or
-        // empty outcome is a failed try, said out loud in the
-        // Finding list instead of a silent missing fallback.
-        _sourceState[key] = o.hasStream ? 'found' : 'failed';
+        // Gen guard: a superseded pre-resolve (Refresh /
+        // episode switch) must not write state over the
+        // fresh round; its cache seat is episode-keyed and
+        // harmless. Probe-then-settle: found = green only.
+        if (gen != _preGen) return;
+        _probeAndSettle(src, key, o.options);
       }).catchError((Object e) {
-        _sourceState[key] = 'failed';
+        if (gen == _preGen) _settleSourceKey(key, const []);
         if (kDebugMode) debugPrint('Pre-resolve ${src.site} failed: $e');
       }));
     }
@@ -4668,12 +4979,12 @@ class _ShowDetailState extends State<ShowDetail> {
               'https://mlsbd.co/?s=${Uri.encodeQueryComponent(widget.item.title)}',
           poster: widget.item.poster,
           dub: widget.item.dub,
-          season: widget.item.season,
+          season: widget.item.entrySeason,
           spec: '',
           meta: '',
           langs: '');
       jobs.add(() => resolveSourceDetailed(mlsbd,
-              episode: ep, season: widget.item.season)
+              episode: ep, season: widget.item.entrySeason)
           .timeout(const Duration(seconds: 26),
               onTimeout: () => const ResolveOutcome([]))
           .then((o) {
@@ -4688,7 +4999,7 @@ class _ShowDetailState extends State<ShowDetail> {
             pageUrl: mlsbd.pageUrl,
             poster: widget.item.poster,
             dub: widget.item.dub,
-            season: widget.item.season,
+            season: widget.item.entrySeason,
             spec: '',
             meta: '',
             langs: '');
@@ -4734,13 +5045,14 @@ class _ShowDetailState extends State<ShowDetail> {
     // the older fetch overwrite the newer episode's servers (part 20).
     final gen = ++_resolveGen;
     final ep = episode;
-    _markSource(s, 'checking');
+    _markSource(s, 'checking',
+        budget: Duration(seconds: _isAnimeTitle ? 40 : 26));
     _preResolveOthers();
     setState(() {
       resolving = true;
       resolveNote = '';
       options =
-          _dedupeOptions(specOptions(s, episode: ep, season: widget.item.season));
+          _dedupeOptions(specOptions(s, episode: ep, season: widget.item.entrySeason));
     });
     ResolveOutcome outcome;
     // Anime primary finishing after the 40s UI cap below: the
@@ -4750,12 +5062,12 @@ class _ShowDetailState extends State<ShowDetail> {
     // 2026-12-26). Cache on completion under the captured
     // episode key; the tail emit merges it behind playback.
     final primaryFut = resolveSourceDetailed(s,
-        episode: ep, season: widget.item.season);
+        episode: ep, season: widget.item.entrySeason);
     if (_isAnimeTitle) {
       final key = '${s.site}|${s.pageUrl}|$ep';
       primaryFut.then((o) {
         if (o.options.isNotEmpty) _optsCache[key] = o.options;
-        if (o.hasStream) _sourceState[key] = 'found';
+        if (o.hasStream) _probeAndSettle(s, key, o.options);
       }, onError: (Object _) {});
     }
     try {
@@ -4776,7 +5088,7 @@ class _ShowDetailState extends State<ShowDetail> {
           // stream about to seat.
           .timeout(Duration(seconds: _isAnimeTitle ? 40 : 16),
               onTimeout: () => ResolveOutcome(
-                  specOptions(s, episode: ep, season: widget.item.season),
+                  specOptions(s, episode: ep, season: widget.item.entrySeason),
                   note: tr('{name} is not responding (timeout).')
                       .replaceAll('{name}', s.siteName)));
     } catch (e) {
@@ -4790,7 +5102,9 @@ class _ShowDetailState extends State<ShowDetail> {
       return;
     }
     if (!mounted || gen != _resolveGen || selected != s) return;
-    _markSource(s, outcome.hasStream ? 'found' : 'failed');
+    if (!outcome.hasStream) {
+      _settleSourceKey(_optKey(s), outcome.options);
+    }
     var chosen = s;
     // Deepto episode past Deepto's own total (stale continue entry
     // numbered by a backup site, Ep 1221 vs Deepto 114): reset to
@@ -4814,17 +5128,25 @@ class _ShowDetailState extends State<ShowDetail> {
     if (!outcome.hasStream && !_manualSource) {
       // A background pre-resolve may already hold a working backup:
       // use it instantly instead of re-fetching every website.
-      for (final candidate in sources) {
-        if (identical(candidate, s)) continue;
-        final cached = _optsCache[_optKey(candidate)] ?? const [];
-        if (cached.any((o) => o.isReadyStream)) {
-          outcome = ResolveOutcome(cached,
-              note: tr('No direct stream on {a}, will play from {b}.')
-                  .replaceAll('{a}', s.siteName)
-                  .replaceAll('{b}', candidate.siteName));
-          chosen = candidate;
-          _markSource(candidate, 'found');
-          break;
+      // Verified (green) backup first, then yellow-ready,
+      // then checking-ready; identity/season guard always.
+      for (final wantStatus in const [2, 1, -1]) {
+        if (outcome.hasStream) break;
+        for (final candidate in sources) {
+          if (identical(candidate, s) || !_candidateOk(candidate)) {
+            continue;
+          }
+          final cached = _optsCache[_optKey(candidate)] ?? const [];
+          if (cached.any(
+              (o) => o.isReadyStream && o.status == wantStatus)) {
+            outcome = ResolveOutcome(cached,
+                note: tr('No direct stream on {a}, will play from {b}.')
+                    .replaceAll('{a}', s.siteName)
+                    .replaceAll('{b}', candidate.siteName));
+            chosen = candidate;
+            _settleSourceKey(_optKey(candidate), cached);
+            break;
+          }
         }
       }
     }
@@ -4839,6 +5161,7 @@ class _ShowDetailState extends State<ShowDetail> {
       final next = <ShowSource>[];
       final triedSites = {s.site};
       for (final candidate in sources) {
+        if (!_candidateOk(candidate)) continue;
         if (_sourceState[_optKey(candidate)] == 'failed') continue;
         if (triedSites.add(candidate.site)) next.add(candidate);
         if (next.length >= 3) break;
@@ -4867,20 +5190,26 @@ class _ShowDetailState extends State<ShowDetail> {
 
         for (var i = 0; i < next.length; i++) {
           final idx = i;
-          _markSource(next[idx], 'checking');
+          _markSource(next[idx], 'checking',
+              budget: Duration(seconds: _isAnimeTitle ? 32 : 12));
           final key = '${next[idx].site}|${next[idx].pageUrl}|$ep';
           resolveSourceDetailed(next[idx],
                   episode: ep,
-                  season: widget.item.season,
+                  season: widget.item.entrySeason,
                   allowSearchFallback: false)
+              // Per-job timeout: the race cap alone left jobs
+              // (and their checking state) running to the
+              // 35-80s backstop.
+              .timeout(Duration(seconds: _isAnimeTitle ? 32 : 12),
+                  onTimeout: () => const ResolveOutcome([]))
               .catchError((Object e) => const ResolveOutcome([], note: ''))
               .then((o) {
             tries[idx] = o;
             finished++;
-            _sourceState[key] = o.hasStream ? 'found' : 'failed';
             if (o.options.isNotEmpty) {
               _optsCache[key] = o.options;
             }
+            _probeAndSettle(next[idx], key, o.options);
             checkRace();
           });
         }
@@ -4933,39 +5262,54 @@ class _ShowDetailState extends State<ShowDetail> {
   /// yellow until _readyVariants resolves them to a file.
   void _probeOptions(List<StreamOption> opts, ShowSource src) {
     // No probe traffic competing with a playing stream (problem
-    // 46 stall): unprobed rows stay honestly yellow/checking and
+    // 46 stall): unprobed rows stay honestly checking and
     // probe on the next detail resolve. Adult probes already
     // throttle on the same flag; Show ignored it.
-    if (miniPlaybackActive) return;
+    if (miniPlaybackActive) {
+      _settleSourceKey(_optKey(src), opts);
+      return;
+    }
+    final int ep = episode;
+    final String key = _optKey(src);
+    final seenFamily = <String>{};
+    var pending = 0;
+    void done() {
+      if (--pending > 0) return;
+      // Repaint guard is generation/episode based: the old
+      // identical(options, opts) was always false (caller
+      // seated a deduped copy), so probe dots never repainted.
+      if (mounted && episode == ep) _scheduleStatePaint();
+      _settleSourceKey(key, opts);
+    }
+
     for (final o in opts.take(16)) {
       if (isAdStreamUrl(o.url)) {
         o.status = 0; // ad/preview: red, never green
         continue;
       }
-      if ((o.isDownload && !o.isDirect) || o.status != -1) continue;
-      if (o.isLanding) {
-        o.status = 1;
+      if ((o.isDownload && !o.isDirect) || o.status == 0 || o.status == 2) {
         continue;
       }
+      // Yellow may be re-probed once; landing rows stay
+      // checking (-1), never preset yellow.
+      if (o.status == 1 && o.probeAttempts >= 2) continue;
+      if (o.isLanding) continue;
+      if (!seenFamily.add(streamFamilyKey(src.site, o))) continue;
+      pending++;
+      o.probeAttempts++;
       probeStreamUrl(o.url,
               referer: o.referer.isNotEmpty ? o.referer : src.pageUrl)
           .then((int st) {
         o.status = st;
-        // Up to 16 probes landing one by one each rebuilt the
-        // whole detail (hero/cast/Where/similar) — frame drops
-        // while scrolling. Coalesce dot repaints to ~4/s; the
-        // dots themselves are unchanged.
-        if (mounted && identical(options, opts)) {
-          _probePaint ??= Timer(const Duration(milliseconds: 250), () {
-            _probePaint = null;
-            if (mounted) setState(() {});
-          });
-        }
+        done();
       }).catchError((Object _) {
-        o.status = 1;
+        o.status = 1; // probe attempted, unknown: yellow
+        done();
       });
     }
+    if (pending == 0) _settleSourceKey(key, opts);
   }
+
 
   // Cached: build() reads this every frame, and episodeCount
   // re-parses each source's spec (regexes + episode set) per read.
@@ -4989,7 +5333,7 @@ class _ShowDetailState extends State<ShowDetail> {
     for (final s in sources) {
       if (s.type == 'movie') continue; // movie rows carry no episodes
       if (deeptoTitle && s.site != 'deeptoplay') continue;
-      final n = episodeCount(s, season: widget.item.season);
+      final n = episodeCount(s, season: widget.item.entrySeason);
       if (n > best) best = n;
     }
     _epTotalSrc = sources;
@@ -5005,10 +5349,10 @@ class _ShowDetailState extends State<ShowDetail> {
   void _playNow() => _openMini();
 
   String _miniMeta(int season, int ep, int websiteCount) => <String>[
-        tr(widget.item.type == 'movie' ? 'Movie' : 'Series'),
+        tr(widget.item.isMovieFamily ? 'Movie' : 'Series'),
         if (widget.item.year.isNotEmpty) widget.item.year,
         if (season > 0) tr('Season {n}').replaceAll('{n}', '$season'),
-        if (widget.item.type != 'movie')
+        if (!widget.item.isMovieFamily)
           tr('Ep {n}').replaceAll('{n}', '$ep'),
         if (websiteCount > 0) _websiteCountLabel(websiteCount),
       ].join(' · ');
@@ -5036,13 +5380,14 @@ class _ShowDetailState extends State<ShowDetail> {
   Future<bool> _removeEpisodeAdmin(int season, int ep) async {
     if (!adminVerified.value || ep < 1) return false;
     List<ShowSource> list = sources;
-    if (season != widget.item.season) {
+    if (season != widget.item.entrySeason) {
       final ShowCatalogue cat =
           ShowCatalogue.loaded ?? await ShowCatalogue.load();
       list = cat.sourcesFor(widget.item.title,
           year: widget.item.year,
           type: widget.item.type,
           season: season,
+          cardSeason: widget.item.entrySeason,
           preferredSite: widget.preferredSite,
           deeptoPlay: widget.deeptoPlay);
       if (!AdultGate.open) {
@@ -5069,14 +5414,29 @@ class _ShowDetailState extends State<ShowDetail> {
     _playing = true;
     // Season/episode selector lives inside the mini player,
     // never on this card (Ruposh 2026-12-24).
+    // Every card opens the full all-seasons view (Ruposh
+    // 2026-12-27): union of the card's own work season list,
+    // the entry season, and the catalogue season cards for
+    // this work era — whichever duplicate/site/season card
+    // was tapped. Initial season stays the entry season.
     final seasonNos = <int>{
-      if (widget.item.season > 0) widget.item.season,
-      for (final sn in ShowCatalogue.loaded
-              ?.seasonCards(widget.item.title, type: widget.item.type) ??
+      if (widget.item.entrySeason > 0) widget.item.entrySeason,
+      ...widget.item.seasons,
+      for (final sn in ShowCatalogue.loaded?.seasonCards(
+              widget.item.title,
+              type: widget.item.type,
+              year: widget.item.year,
+              season: widget.item.entrySeason) ??
           const <ShowItem>[])
         if (sn.season > 0) sn.season,
     }.toList()
       ..sort();
+    // Season-0 pack/unknown card opens on its first real
+    // season chip, not season 0 (playback lane guard; entry
+    // season already does this when the card knows its work).
+    final openSeason = widget.item.entrySeason > 0
+        ? widget.item.entrySeason
+        : (seasonNos.isEmpty ? 0 : seasonNos.first);
     // pushOnce drops a double-tap; the guard clears when the
     // watch page pops so back-then-Play works again.
     pushOnce(
@@ -5103,15 +5463,15 @@ class _ShowDetailState extends State<ShowDetail> {
                   title: widget.item.title,
                   poster: poster.isNotEmpty ? poster : widget.item.poster,
                   about: overview,
-                  meta: _miniMeta(widget.item.season, episode,
+                  meta: _miniMeta(openSeason, episode,
                       sources.map((x) => x.site).toSet().length),
-                  seasons: widget.item.type == 'movie'
+                  seasons: widget.item.isMovieFamily
                       ? const <int>[]
                       : seasonNos,
-                  season: widget.item.season,
+                  season: openSeason,
                   episode: episode,
                   episodeTotal: _episodeTotal,
-                  loadEpisode: widget.item.type == 'movie'
+                  loadEpisode: widget.item.isMovieFamily
                       ? null
                       : (sn, ep) => _miniEpisode(sn, ep),
                   loadVariants: () =>
@@ -5138,6 +5498,19 @@ class _ShowDetailState extends State<ShowDetail> {
                     // the refresh (anime tail, recheck
                     // 2026-12-26).
                     ++_queueGen;
+                    // Retry must retry: evict shared in-flight
+                    // resolves + embed cache so fresh signed
+                    // URLs resolve instead of joining a corpse.
+                    for (final src in sources) {
+                      evictResolveInFlight(src,
+                          episode: episode,
+                          season: widget.item.entrySeason);
+                    }
+                    clearEmbedResolveCache();
+                    for (final t in _sourceTimers.values) {
+                      t.cancel();
+                    }
+                    _sourceTimers.clear();
                     _optsCache.clear();
                     _sourceState.clear();
                     await _resolve()
@@ -5197,8 +5570,32 @@ class _ShowDetailState extends State<ShowDetail> {
     // in another season included (recheck 2026-12-26). The
     // same-season path bumps again in _miniVariants.
     ++_queueGen;
-    if (season == widget.item.season || season <= 0) {
-      if (ep != episode) {
+    // ep <= 0 = last episode of that season (mini Prev across
+    // a season boundary; the previous season's total is only
+    // known here, from its merged sources).
+    if (season == widget.item.entrySeason || season <= 0) {
+      if (ep <= 0) ep = _episodeTotal > 0 ? _episodeTotal : 1;
+      if (ep == episode) {
+        // Same-season + same-episode is only reachable via
+        // Retry / current-episode chip: refresh intent.
+        // Re-resolve fresh instead of replaying the same
+        // dead signed URLs from cache.
+        for (final src in sources) {
+          evictResolveInFlight(src,
+              episode: episode, season: widget.item.entrySeason);
+        }
+        clearEmbedResolveCache();
+        for (final t in _sourceTimers.values) {
+          t.cancel();
+        }
+        _sourceTimers.clear();
+        _optsCache.clear();
+        _sourceState.clear();
+        options = const [];
+        await _resolve()
+            .timeout(Duration(seconds: _isAnimeTitle ? 40 : 18),
+                onTimeout: () {});
+      } else {
         episode = ep;
         options = const [];
         await _resolve()
@@ -5208,8 +5605,9 @@ class _ShowDetailState extends State<ShowDetail> {
       final variants = await _miniVariants();
       return MiniEpisodeData(
         variants: variants,
+        episode: ep,
         episodeTotal: _episodeTotal,
-        meta: _miniMeta(widget.item.season, ep,
+        meta: _miniMeta(widget.item.entrySeason, ep,
             sources.map((x) => x.site).toSet().length),
       );
     }
@@ -5218,6 +5616,7 @@ class _ShowDetailState extends State<ShowDetail> {
         year: widget.item.year,
         type: widget.item.type,
         season: season,
+        cardSeason: widget.item.entrySeason,
         preferredSite: widget.preferredSite,
         deeptoPlay: widget.deeptoPlay);
     if (!AdultGate.open) {
@@ -5232,9 +5631,13 @@ class _ShowDetailState extends State<ShowDetail> {
       final n = episodeCount(s, season: season);
       if (n > total) total = n;
     }
+    // Prev across a season boundary asks for ep 0 = that
+    // season's LAST episode (mini cannot know its total).
+    if (ep <= 0) ep = total > 0 ? total : 1;
     if (_episodeHidden(list, season, ep)) {
       return MiniEpisodeData(
         variants: const <MiniVariant>[],
+        episode: ep,
         episodeTotal: total,
         meta: _miniMeta(season, ep, list.map((x) => x.site).toSet().length),
       );
@@ -5256,51 +5659,112 @@ class _ShowDetailState extends State<ShowDetail> {
       ));
       if (jobs.length >= (_isAnimeTitle ? 8 : 6)) break;
     }
-    final outcomes = await Future.wait([for (final j in jobs) j.$2]);
+    // First-seat race with overall deadline: the old three
+    // serial wait-alls (sites -> landings -> probes) could
+    // stack to ~96s past the mini episode cap, which then
+    // discarded the landed queue. First ready stream plays;
+    // late sites enrich via the next pick/refresh.
+    final overall = Stopwatch()..start();
+    final overallCap = Duration(seconds: _isAnimeTitle ? 45 : 20);
+    final outcomes =
+        List<ResolveOutcome?>.filled(jobs.length, null);
+    var sitesDone = 0;
+    final sitesReady = Completer<void>();
+    for (var i = 0; i < jobs.length; i++) {
+      final idx = i;
+      jobs[idx].$2.then((o) {
+        outcomes[idx] = o;
+        sitesDone++;
+        final anyReady = outcomes.any(
+            (x) => x != null && x.options.any((y) => y.isReadyStream));
+        if ((anyReady || sitesDone >= jobs.length) &&
+            !sitesReady.isCompleted) {
+          // Short grace for a higher-priority site still
+          // resolving when a backup seats first.
+          Timer(const Duration(milliseconds: 1500), () {
+            if (!sitesReady.isCompleted) sitesReady.complete();
+          });
+          if (sitesDone >= jobs.length) sitesReady.complete();
+        }
+      });
+    }
+    if (jobs.isNotEmpty) {
+      await sitesReady.future.timeout(overallCap, onTimeout: () {});
+    }
     for (var i = 0; i < jobs.length; i++) {
       if (deeptoTitle && jobs[i].$1.site != 'deeptoplay') continue;
-      if (outcomes[i].episodeTotal > total) {
-        total = outcomes[i].episodeTotal;
-      }
+      final o = outcomes[i];
+      if (o != null && o.episodeTotal > total) total = o.episodeTotal;
     }
     var pairs = <(ShowSource, StreamOption)>[
       for (var i = 0; i < jobs.length; i++)
-        for (final o in outcomes[i].options)
-          if (o.isPlayable && !isAdStreamUrl(o.url)) (jobs[i].$1, o),
+        if (outcomes[i] != null)
+          for (final o in outcomes[i]!.options)
+            if (o.isPlayable && !isAdStreamUrl(o.url)) (jobs[i].$1, o),
     ];
-    // Landing embeds resolve to their file or drop out.
+    // Landing embeds resolve to their file or drop out,
+    // partial at the remaining overall budget.
     final capped = pairs.take(24).toList();
-    final readyLists = await Future.wait([
-      for (final v in capped)
-        if (v.$2.isLanding)
-          resolveLandingOptions([v.$2])
-              .timeout(
-                  Duration(seconds: v.$1.isAnime ? 20 : 14),
-                  onTimeout: () => const <StreamOption>[])
-        else
-          Future<List<StreamOption>>.value([v.$2]),
-    ]);
+    final readyLists =
+        List<List<StreamOption>>.filled(capped.length, const []);
+    final landingTracked = <Future<void>>[
+      for (var i = 0; i < capped.length; i++)
+        (capped[i].$2.isLanding
+                ? resolveLandingOptions([capped[i].$2], episode: ep)
+                    .timeout(
+                        Duration(
+                            seconds: capped[i].$1.isAnime ? 20 : 14),
+                        onTimeout: () => const <StreamOption>[])
+                : Future<List<StreamOption>>.value([capped[i].$2]))
+            .then((v) {
+          readyLists[i] = v;
+        }, onError: (_) {}),
+    ];
+    final landingLeft = overallCap - overall.elapsed;
+    if (landingLeft > Duration.zero) {
+      await Future.wait(landingTracked).timeout(landingLeft,
+          onTimeout: () => const <void>[]);
+    }
     pairs = <(ShowSource, StreamOption)>[];
-    final readyUrls = <String>{};
+    final readyFamily = <String>{};
     for (var i = 0; i < readyLists.length; i++) {
       for (final x in readyLists[i]) {
-        if (!isAdStreamUrl(x.url) && readyUrls.add(x.url)) {
+        if (!isAdStreamUrl(x.url) &&
+            readyFamily.add(streamFamilyKey(capped[i].$1.site, x))) {
           pairs.add((capped[i].$1, x));
         }
       }
     }
-    // Proven-playable first, same dot language as Play Now.
-    await Future.wait([
-      for (final v in pairs.take(12))
-        if (v.$2.status == -1)
-          probeStreamUrl(v.$2.url,
-                  referer:
-                      v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl)
-              .then((int st) => v.$2.status = st)
-              .catchError((Object _) => v.$2.status = 1),
-    ]).timeout(const Duration(seconds: 4), onTimeout: () => const []);
-    for (final v in pairs) {
-      if (v.$2.status == -1) v.$2.status = 1;
+    // Probe race: first green returns at once, probe cap
+    // bounds the wait, unprobed rows stay checking (-1) —
+    // never forced yellow.
+    final probeDone = Completer<void>();
+    var probesLeft = 0;
+    for (final v in pairs.take(12)) {
+      if (v.$2.status != -1 &&
+          !(v.$2.status == 1 && v.$2.probeAttempts < 2)) {
+        continue;
+      }
+      probesLeft++;
+      v.$2.probeAttempts++;
+      probeStreamUrl(v.$2.url,
+              referer:
+                  v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl)
+          .then((int st) {
+        v.$2.status = st;
+        if ((st == 2 || --probesLeft <= 0) && !probeDone.isCompleted) {
+          probeDone.complete();
+        }
+      }).catchError((Object _) {
+        v.$2.status = 1;
+        if (--probesLeft <= 0 && !probeDone.isCompleted) {
+          probeDone.complete();
+        }
+      });
+    }
+    if (probesLeft > 0) {
+      await probeDone.future.timeout(const Duration(seconds: 4),
+          onTimeout: () {});
     }
     final order = <(ShowSource, StreamOption), int>{
       for (var i = 0; i < pairs.length; i++) pairs[i]: i
@@ -5319,6 +5783,7 @@ class _ShowDetailState extends State<ShowDetail> {
           updated: DateTime.now().millisecondsSinceEpoch));
     }
     return MiniEpisodeData(
+      episode: ep,
       variants: <MiniVariant>[
         for (final v in pairs)
           MiniVariant(
@@ -5345,21 +5810,28 @@ class _ShowDetailState extends State<ShowDetail> {
   Future<(ShowSource, StreamOption)?> _tryOtherSources(
       ShowSource? exclude,
       {Duration budget = const Duration(seconds: 14)}) async {
-    for (final candidate in sources) {
-      if (identical(candidate, exclude)) continue;
-      // Ready only: a landing-only cache row must not block the
-      // auto-next race to a website with an actual file.
-      final hit = (_optsCache[_optKey(candidate)] ?? const <StreamOption>[])
-          .where((o) => o.isReadyStream)
-          .firstOrNull;
-      if (hit != null) return (candidate, hit);
+    for (final wantStatus in const [2, 1, -1]) {
+      for (final candidate in sources) {
+        if (identical(candidate, exclude) || !_candidateOk(candidate)) {
+          continue;
+        }
+        // Ready only: a landing-only cache row must not block the
+        // auto-next race to a website with an actual file.
+        final hit = (_optsCache[_optKey(candidate)] ??
+                const <StreamOption>[])
+            .where((o) => o.isReadyStream && o.status == wantStatus)
+            .firstOrNull;
+        if (hit != null) return (candidate, hit);
+      }
     }
     final next = <ShowSource>[];
     // Distinct sites, plus one same-site sibling row (another
     // MLBD pack/quality row may hold the playable file).
     final triedSites = <String>{};
     for (final candidate in sources) {
-      if (identical(candidate, exclude)) continue;
+      if (identical(candidate, exclude) || !_candidateOk(candidate)) {
+        continue;
+      }
       if (candidate.site == exclude?.site && next.isNotEmpty) continue;
       if (triedSites.add(candidate.site)) next.add(candidate);
       if (next.length >= 4) break;
@@ -5397,34 +5869,40 @@ class _ShowDetailState extends State<ShowDetail> {
 
     for (var i = 0; i < next.length; i++) {
       final idx = i;
-      _markSource(next[idx], 'checking');
+      _markSource(next[idx], 'checking', budget: budget);
       final key = '${next[idx].site}|${next[idx].pageUrl}|$ep';
       resolveSourceDetailed(next[idx],
               episode: ep,
-              season: widget.item.season,
+              season: widget.item.entrySeason,
               allowSearchFallback: false)
+          .timeout(budget, onTimeout: () => const ResolveOutcome([]))
           .catchError((Object e) => const ResolveOutcome([]))
           .then((o) {
         tries[idx] = o;
         finished++;
-        _sourceState[key] = o.hasStream ? 'found' : 'failed';
         if (o.options.isNotEmpty) _optsCache[key] = o.options;
+        _probeAndSettle(next[idx], key, o.options);
         check();
       });
     }
     await done.future.timeout(budget, onTimeout: () {});
     grace?.cancel();
-    for (var i = 0; i < next.length; i++) {
-      final hit =
-          tries[i]?.options.where((o) => o.isReadyStream).firstOrNull;
-      if (hit != null) return (next[i], hit);
-    }
-    // Late finishers may have landed in cache during the timeout.
-    for (final candidate in next) {
-      final hit = (_optsCache[_optKey(candidate)] ?? const <StreamOption>[])
-          .where((o) => o.isReadyStream)
-          .firstOrNull;
-      if (hit != null) return (candidate, hit);
+    for (final wantStatus in const [2, 1, -1]) {
+      for (var i = 0; i < next.length; i++) {
+        final hit = tries[i]
+            ?.options
+            .where((o) => o.isReadyStream && o.status == wantStatus)
+            .firstOrNull;
+        if (hit != null) return (next[i], hit);
+      }
+      // Late finishers may have landed in cache during the timeout.
+      for (final candidate in next) {
+        final hit = (_optsCache[_optKey(candidate)] ??
+                const <StreamOption>[])
+            .where((o) => o.isReadyStream && o.status == wantStatus)
+            .firstOrNull;
+        if (hit != null) return (candidate, hit);
+      }
     }
     return null;
   }
@@ -5444,6 +5922,11 @@ class _ShowDetailState extends State<ShowDetail> {
     // (recheck 2026-12-26). Allocating here, before any
     // await, also stops the previous tail at once.
     final int queueGen = ++_queueGen;
+    // Overall Play deadline: 'No direct stream' may only
+    // appear after every source is terminal or this cap
+    // expires — never while rows are still checking inside
+    // their budget.
+    final overallWatch = Stopwatch()..start();
     // Detail opened before the catalogue finished loading: wait
     // for its sources instead of declaring no stream.
     for (var i = 0; i < 40 && sources.isEmpty && mounted; i++) {
@@ -5465,6 +5948,7 @@ class _ShowDetailState extends State<ShowDetail> {
     final haveReady = (first != null && readyRow(first)) ||
         options.any(readyRow) ||
         sources.any((src) =>
+            _candidateOk(src) &&
             (_optsCache[_optKey(src)] ?? const <StreamOption>[])
                 .any(readyRow));
     if (!haveReady && resolving) {
@@ -5481,7 +5965,7 @@ class _ShowDetailState extends State<ShowDetail> {
     final s = selected;
     if (s == null) return const <MiniVariant>[];
     if (widget.item.type != 'movie' &&
-        _episodeHidden(sources, widget.item.season, episode)) {
+        _episodeHidden(sources, widget.item.entrySeason, episode)) {
       return const <MiniVariant>[];
     }
     // Chosen, best first: manual tap, then a ready stream on
@@ -5494,12 +5978,19 @@ class _ShowDetailState extends State<ShowDetail> {
       chosen = first;
       chosenSource = firstSource ?? s;
     } else {
-      chosen = options.where(readyRow).firstOrNull;
-      if (chosen == null) {
+      // Verified first, then yellow, then checking; inside
+      // one status the selected site / source priority
+      // order (KatDrama > MovieLinkBD > HDPlay4u) decides.
+      for (final wantStatus in const [2, 1, -1]) {
+        chosen = options
+            .where((o) => readyRow(o) && o.status == wantStatus)
+            .firstOrNull;
+        if (chosen != null) break;
         for (final candidate in sources) {
+          if (!_candidateOk(candidate)) continue;
           final hit = (_optsCache[_optKey(candidate)] ??
                   const <StreamOption>[])
-              .where(readyRow)
+              .where((o) => readyRow(o) && o.status == wantStatus)
               .firstOrNull;
           if (hit != null) {
             chosen = hit;
@@ -5507,6 +5998,7 @@ class _ShowDetailState extends State<ShowDetail> {
             break;
           }
         }
+        if (chosen != null) break;
       }
       chosen ??= options.where((o) => o.isPlayable).firstOrNull;
     }
@@ -5572,10 +6064,34 @@ class _ShowDetailState extends State<ShowDetail> {
       await raceDone.future.timeout(
           Duration(seconds: anime ? 36 : 16),
           onTimeout: () {});
+      // Overall deadline: while any source is still
+      // checking inside its budget and the overall cap has
+      // not expired, keep awaiting first-seat instead of
+      // returning empty under a 'No direct stream' error.
+      final overallCap = Duration(seconds: anime ? 45 : 20);
+      while (ready.isEmpty &&
+          mounted &&
+          overallWatch.elapsed < overallCap &&
+          sources.any(
+              (src) => _sourceState[_optKey(src)] == 'checking')) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        for (final candidate in sources) {
+          if (!_candidateOk(candidate)) continue;
+          final hit = (_optsCache[_optKey(candidate)] ??
+                  const <StreamOption>[])
+              .where(readyRow)
+              .firstOrNull;
+          if (hit != null) {
+            ready = [(candidate, hit)];
+            break;
+          }
+        }
+      }
       // A job that landed in cache just past the race cap still
       // counts: never declare no-stream over a ready row.
       if (ready.isEmpty && mounted) {
         for (final candidate in sources) {
+          if (!_candidateOk(candidate)) continue;
           final hit = (_optsCache[_optKey(candidate)] ??
                   const <StreamOption>[])
               .where(readyRow)
@@ -5587,8 +6103,21 @@ class _ShowDetailState extends State<ShowDetail> {
         }
       }
     }
-    if (ready.isEmpty) return const <MiniVariant>[];
-    _markSource(ready.first.$1, 'found');
+    if (ready.isEmpty) {
+      // Terminal settle every checking row before the
+      // error can show: error never coexists with checking.
+      for (final src in sources) {
+        final key = _optKey(src);
+        if (_sourceState[key] == 'checking') {
+          _settleSourceKey(key, _optsCache[key] ?? const []);
+        }
+      }
+      return const <MiniVariant>[];
+    }
+    _settleSourceKey(
+        _optKey(ready.first.$1),
+        _optsCache[_optKey(ready.first.$1)] ??
+            [ready.first.$2]);
     await saveContinue(ContinueEntry(
         title: widget.item.title,
         year: widget.item.year,
@@ -5597,7 +6126,7 @@ class _ShowDetailState extends State<ShowDetail> {
         site: ready.first.$1.site,
         pageUrl: ready.first.$1.pageUrl,
         episode: episode,
-        season: widget.item.season,
+        season: widget.item.entrySeason,
         updated: DateTime.now().millisecondsSinceEpoch));
     return _toMiniVariants(ready,
         withLoading: _animeFinalClearGen != queueGen);
@@ -5728,17 +6257,44 @@ class _ShowDetailState extends State<ShowDetail> {
     // catalogue website's resolved servers in priority order.
     List<(ShowSource, StreamOption)> buildVariants() {
       final variants = <(ShowSource, StreamOption)>[];
-      final seenUrl = <String>{};
-      void addVariant(ShowSource src, StreamOption x) {
+      final seenFamily = <String>{};
+      void addVariant(ShowSource src, StreamOption x,
+          {bool manual = false}) {
         if ((x.isDownload && !x.isDirect) || variants.length >= 60) {
           return;
         }
         if (isAdStreamUrl(x.url)) return; // ad/preview never queued
-        if (!seenUrl.add(x.url)) return;
+        // Identity/season guard (manual tap exempt): a
+        // wrong-family/era/season row never queues.
+        if (!manual && !_candidateOk(src)) return;
+        if (!seenFamily.add(streamFamilyKey(src.site, x))) return;
         variants.add((src, x));
+        // Reserve hosts: emitted only as last-resort tail
+        // (status 0, hidden in Source) when the seated row
+        // is not verified green, or as checking rows when
+        // the seated row is proven dead. One visible row
+        // per family, never HDPlay4u x4.
+        if (x.reserves.isNotEmpty && x.status != 2) {
+          for (final reserveUrl in x.reserves) {
+            if (variants.length >= 60) break;
+            final reserve = StreamOption(
+                label: x.label,
+                url: reserveUrl,
+                quality: x.quality,
+                server: x.server,
+                referer: x.referer,
+                episode: x.episode,
+                season: x.season);
+            reserve.status = x.status == 0 ? -1 : 0;
+            if (seenFamily
+                .add('${streamFamilyKey(src.site, x)}|reserve|$reserveUrl')) {
+              variants.add((src, reserve));
+            }
+          }
+        }
       }
 
-      addVariant(s, o);
+      addVariant(s, o, manual: keepFirst);
       // options belong to the currently selected source, which an
       // auto-next may have changed since the tapped server's row.
       for (final x in options) {
@@ -5833,7 +6389,8 @@ class _ShowDetailState extends State<ShowDetail> {
                         ? Future<void>.delayed(Duration(
                             seconds: ((rtallyRank[vi] ?? 0) ~/ 4) * 3))
                         : Future<void>.value())
-                .then((_) => resolveLandingOptions([variants[vi].$2])
+                .then((_) => resolveLandingOptions([variants[vi].$2],
+                    episode: ep)
                     .timeout(
                         rtallyRank.containsKey(vi)
                             ? const Duration(seconds: 22)
@@ -5858,38 +6415,71 @@ class _ShowDetailState extends State<ShowDetail> {
             readyLists[vi] = v;
           }, onError: (_) {}),
       ];
-      if (rtallyRank.isNotEmpty) {
-        await Future.wait(trackedJobs)
-            .timeout(const Duration(seconds: 16),
-                onTimeout: () => const <void>[]);
-      } else {
-        await Future.wait(trackedJobs);
+      // First-seat partial completion for every queue (the
+      // rtally pattern generalised): once a ready stream
+      // has seated and a short grace for higher-priority
+      // siblings passed, return what resolved; the tail
+      // re-runs complete() and enriches behind playback.
+      // Await-all held first frame behind the slowest embed.
+      final landingWatch = Stopwatch()..start();
+      final landingSlice = rtallyRank.isNotEmpty
+          ? const Duration(seconds: 16)
+          : landingCap;
+      var landingDone = false;
+      Future.wait(trackedJobs).then((_) => landingDone = true);
+      while (!landingDone && landingWatch.elapsed < landingSlice) {
+        final anyReady = readyLists.any(
+            (list) => list.any((x) => x.isReadyStream));
+        if (anyReady &&
+            landingWatch.elapsed >=
+                const Duration(milliseconds: 2500)) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 200));
       }
       final ready = <(ShowSource, StreamOption)>[];
-      final readyUrls = <String>{};
+      final readyFamily = <String>{};
       for (var i = 0; i < variants.length; i++) {
         for (final x in readyLists[i]) {
-          if (!isAdStreamUrl(x.url) && readyUrls.add(x.url)) {
+          if (!isAdStreamUrl(x.url) &&
+              readyFamily.add(x.status == 0
+                  ? '${streamFamilyKey(variants[i].$1.site, x)}|tail|${x.url}'
+                  : streamFamilyKey(variants[i].$1.site, x))) {
             ready.add((variants[i].$1, x));
           }
         }
       }
-      // Probe the queue head in parallel, then best first —
-      // proven green, then yellow, proven-dead last. A manual
-      // server tap (keepFirst) still plays that server first
-      // unless it is proven dead and a usable one exists.
-      await Future.wait([
-        for (final v in ready.take(12))
-          if (v.$2.status == -1 && (!v.$2.isDownload || v.$2.isDirect))
-            probeStreamUrl(v.$2.url,
-                    referer: v.$2.referer.isNotEmpty
-                        ? v.$2.referer
-                        : v.$1.pageUrl)
-                .then((int st) => v.$2.status = st)
-                .catchError((Object _) => v.$2.status = 1),
-      ]).timeout(probeCap, onTimeout: () => const []);
-      for (final v in ready) {
-        if (v.$2.status == -1) v.$2.status = 1;
+      // Probe race: first green returns at once (not
+      // await-all to probeCap), yellow rows re-probe once,
+      // unprobed rows stay checking — never forced yellow.
+      final probeDone = Completer<void>();
+      var probesLeft = 0;
+      for (final v in ready.take(12)) {
+        if ((!v.$2.isDownload || v.$2.isDirect) &&
+            (v.$2.status == -1 ||
+                (v.$2.status == 1 && v.$2.probeAttempts < 2))) {
+          probesLeft++;
+          v.$2.probeAttempts++;
+          probeStreamUrl(v.$2.url,
+                  referer: v.$2.referer.isNotEmpty
+                      ? v.$2.referer
+                      : v.$1.pageUrl)
+              .then((int st) {
+            v.$2.status = st;
+            if ((st == 2 || --probesLeft <= 0) &&
+                !probeDone.isCompleted) {
+              probeDone.complete();
+            }
+          }).catchError((Object _) {
+            v.$2.status = 1;
+            if (--probesLeft <= 0 && !probeDone.isCompleted) {
+              probeDone.complete();
+            }
+          });
+        }
+      }
+      if (probesLeft > 0) {
+        await probeDone.future.timeout(probeCap, onTimeout: () {});
       }
       final order = <(ShowSource, StreamOption), int>{
         for (var i = 0; i < ready.length; i++) ready[i]: i
@@ -5989,6 +6579,7 @@ class _ShowDetailState extends State<ShowDetail> {
             final jobs = <Future<void>>[];
             final perSite = <String, int>{};
             for (final src in sources) {
+              if (!_candidateOk(src)) continue;
               if ((perSite[src.site] ?? 0) >= 2) continue;
               if (perSite.length >= 8 &&
                   !perSite.containsKey(src.site)) {
@@ -6009,7 +6600,7 @@ class _ShowDetailState extends State<ShowDetail> {
               final key = '${src.site}|${src.pageUrl}|$ep';
               jobs.add(resolveSourceDetailed(src,
                       episode: ep,
-                      season: widget.item.season,
+                      season: widget.item.entrySeason,
                       allowSearchFallback: false)
                   .timeout(
                       Duration(
@@ -6025,10 +6616,9 @@ class _ShowDetailState extends State<ShowDetail> {
                 if (o.options.isNotEmpty) {
                   _optsCache[key] = o.options;
                 }
-                _sourceState[key] =
-                    o.hasStream ? 'found' : 'failed';
+                _probeAndSettle(src, key, o.options);
               }).catchError((Object _) {
-                _sourceState[key] = 'failed';
+                _settleSourceKey(key, const []);
               }));
             }
             if (jobs.isEmpty) {
@@ -6124,6 +6714,14 @@ class _ShowDetailState extends State<ShowDetail> {
         }
         if (stale()) return;
         emit(await complete(buildVariants()));
+        // Tail end is terminal: no source stays checking
+        // after the enrichment window closes.
+        for (final src in sources) {
+          final key = _optKey(src);
+          if (_sourceState[key] == 'checking') {
+            _settleSourceKey(key, _optsCache[key] ?? const []);
+          }
+        }
       }();
     }
 
@@ -6134,6 +6732,42 @@ class _ShowDetailState extends State<ShowDetail> {
           if (!v.$2.isLanding) v,
       ];
       if (readyNow.isNotEmpty) {
+        // First verified plays immediately: when every ready
+        // row is still checking, race probes for a short
+        // grace and play the first green; a yellow row
+        // (probe attempted, unknown) plays at once after
+        // that grace, never await-all. Manual tap exempt.
+        if (!keepFirst &&
+            !readyNow.any((v) => v.$2.status == 2 || v.$2.status == 1)) {
+          final probeDone = Completer<void>();
+          var probesLeft = 0;
+          for (final v in readyNow.take(8)) {
+            if (v.$2.status != -1) continue;
+            probesLeft++;
+            v.$2.probeAttempts++;
+            probeStreamUrl(v.$2.url,
+                    referer: v.$2.referer.isNotEmpty
+                        ? v.$2.referer
+                        : v.$1.pageUrl)
+                .then((int st) {
+              v.$2.status = st;
+              if ((st == 2 || --probesLeft <= 0) &&
+                  !probeDone.isCompleted) {
+                probeDone.complete();
+              }
+            }).catchError((Object _) {
+              v.$2.status = 1;
+              if (--probesLeft <= 0 && !probeDone.isCompleted) {
+                probeDone.complete();
+              }
+            });
+          }
+          if (probesLeft > 0) {
+            await probeDone.future.timeout(
+                const Duration(milliseconds: 2500),
+                onTimeout: () {});
+          }
+        }
         // Chosen head unless proven dead with a usable backup;
         // proven-dead tail rows stay for Source honesty/auto-next
         // last resort, never ahead of a usable server.
@@ -6142,6 +6776,21 @@ class _ShowDetailState extends State<ShowDetail> {
         };
         var headAt = 0;
         var head = readyNow.first;
+        // First green head (source priority order preserved
+        // in readyNow: KatDrama > MovieLinkBD > HDPlay4u);
+        // manual/Deepto/anime heads never overridden.
+        if (!keepFirst &&
+            head.$1.site != 'deeptoplay' &&
+            !head.$1.isAnime &&
+            head.$2.status != 2) {
+          for (var i = 1; i < readyNow.length; i++) {
+            if (readyNow[i].$2.status == 2) {
+              head = readyNow[i];
+              headAt = i;
+              break;
+            }
+          }
+        }
         // Highest proven quality plays first: a seated gated
         // 1080P/720P row (yellow = slow verify, not dead) must
         // not sit behind a lower-quality green head just
@@ -6192,14 +6841,11 @@ class _ShowDetailState extends State<ShowDetail> {
       if (!mounted) return const <(ShowSource, StreamOption)>[];
     }
     final done = await complete(buildVariants());
-    // Rtally SR servers resolving past the partial slice seat
-    // through the same background tail as anime.
-    if (_isAnimeTitle ||
-        buildVariants().any((v) =>
-            (v.$1.site == 'rtally' || v.$1.site == 'movibd') &&
-            v.$2.isLanding)) {
-      scheduleTail();
-    }
+    // Background tail always: complete() now returns
+    // first-seat partial, so late landing/pre-resolve
+    // servers must enrich Source behind playback for every
+    // site, not only anime/Rtally.
+    scheduleTail();
     return done;
   }
 
@@ -6341,7 +6987,7 @@ class _ShowDetailState extends State<ShowDetail> {
           if (o.quality > 0) o.quality,
         for (final src in sources)
           for (final o in specOptions(src,
-              episode: episode, season: item.season))
+              episode: episode, season: item.entrySeason))
             if (o.quality > 0) o.quality,
       }.toList()
         ..sort((a, b) => b.compareTo(a));
@@ -6376,8 +7022,10 @@ class _ShowDetailState extends State<ShowDetail> {
       if (_rating > 0) '★ ${_rating.toStringAsFixed(1)}',
       if (qualities.isNotEmpty)
         qualities.map((q) => '${q}p').join(' | '),
-      if (item.season > 0)
-        tr('Season {n}').replaceAll('{n}', '${item.season}'),
+      if (item.entrySeason > 0)
+        tr('Season {n}').replaceAll('{n}', '${item.entrySeason}'),
+      if (item.seasons.length > 1)
+        '${item.seasons.length} ${tr('Seasons')}',
       if (dateLabel.isNotEmpty) dateLabel,
     ].join(' · ');
     return Scaffold(

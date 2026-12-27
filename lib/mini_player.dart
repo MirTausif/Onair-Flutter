@@ -65,10 +65,16 @@ class MiniVariant {
 class MiniEpisodeData {
   const MiniEpisodeData({
     required this.variants,
+    this.episode = 0,
     this.episodeTotal = 0,
     this.meta = '',
   });
   final List<MiniVariant> variants;
+
+  /// Actual episode seated (Prev across a season boundary
+  /// asks for ep 0 = last episode; the loader resolves which
+  /// number that is). 0 = keep the picked episode.
+  final int episode;
   final int episodeTotal;
   final String meta;
 }
@@ -316,6 +322,24 @@ class _MiniWatchState extends State<MiniWatchScreen>
   final Set<String> _verifyGone = <String>{};
   int _season = 0;
   int _episode = 1;
+
+  /// Neighbour seasons for Prev/Next across a season boundary
+  /// (widget.seasons is the detail's sorted chip list).
+  int? get _prevSeason {
+    int? best;
+    for (final sn in widget.seasons) {
+      if (sn < _season && (best == null || sn > best)) best = sn;
+    }
+    return best;
+  }
+
+  int? get _nextSeason {
+    int? best;
+    for (final sn in widget.seasons) {
+      if (sn > _season && (best == null || sn < best)) best = sn;
+    }
+    return best;
+  }
   int _epTotal = 0;
   int _epRangeStart = 1;
   String _meta = '';
@@ -547,6 +571,15 @@ class _MiniWatchState extends State<MiniWatchScreen>
     if (uri == null || uri.host.isEmpty) return true;
     final path = uri.path.toLowerCase();
     if (RegExp(r'\.(m3u8|mp4|mkv|webm|mpd|m4v|mov|ts)$').hasMatch(path) ||
+        // HDPlay4u /range/<token>[.js|.html] + MLBD
+        // mlbd-hls*.workers.dev/(m|hly)/<token>: HLS
+        // playlists, not landing (same shapes as
+        // show_fetch isSlowHlsShape).
+        RegExp(r'^/range/[a-z0-9_-]{40,}(\.[a-z0-9]{2,5})?$')
+            .hasMatch(path) ||
+        (RegExp(r'^mlbd-hls(-[a-z0-9]+)?\.[a-z0-9-]+\.workers\.dev$')
+                .hasMatch(uri.host.toLowerCase()) &&
+            RegExp(r'^/(m|hly)/[a-z0-9_-]{40,}$').hasMatch(path)) ||
         // JAV GIGA (phone HOMA-147, Where Verified but no
         // Source row): getVideo's proven stream is an HLS
         // playlist named master.txt on javplayers.com/cdn/
@@ -1191,6 +1224,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
       bool reportWanted = false;
       setState(() {
         _loading = false;
+        if (data.episode > 0) {
+          _episode = data.episode;
+          _epRangeStart = ((_episode - 1) ~/ 100) * 100 + 1;
+        }
         if (data.episodeTotal > 0) {
           _epTotal = data.episodeTotal.clamp(0, 2000);
         }
@@ -1534,8 +1571,22 @@ class _MiniWatchState extends State<MiniWatchScreen>
           _posMs <= 0 &&
           _current != null;
       final int? curStatus = _current?.status;
-      final int stallBudget =
-          (!_everPlayed || (curStatus != null && curStatus != 2))
+      // Slow-HLS shapes (MLBD mlbd-hls master, HDPlay4u
+      // /range/ master, plain .m3u8): master alone measured
+      // 3.6-20s live, then variant+segment are further
+      // sequential requests with bufferedMs at 0, so the
+      // 13-poll (~5s) stall budget auto-nexted before first
+      // frame. HLS-shaped rows get 45 polls (~18s) before
+      // first frame, matching the no-frame budget below.
+      final String curUrlLower = (_current?.url ?? '').toLowerCase();
+      final bool hlsShaped = curUrlLower.contains('.m3u8') ||
+          RegExp(r'/range/[a-z0-9_-]{40,}').hasMatch(curUrlLower) ||
+          (curUrlLower.contains('mlbd-hls') &&
+              RegExp(r'/(m|hly)/[a-z0-9_-]{40,}')
+                  .hasMatch(curUrlLower));
+      final int stallBudget = hlsShaped && !_everPlayed
+          ? 45
+          : (!_everPlayed || (curStatus != null && curStatus != 2))
               ? 13
               : 25;
       if (err.isEmpty &&
@@ -3346,20 +3397,36 @@ class _MiniWatchState extends State<MiniWatchScreen>
                   disabledReason:
                       tr('Download needs a playing stream first.'))),
           // Old pp-pv / pp-nx sit in this same action row.
-          if (widget.loadEpisode != null && _epTotal > 1) ...[
+          // Prev/Next cross season boundaries (one-card
+          // completeness): Prev at S2E1 goes to S1's last
+          // episode (ep 0 = loader resolves the total), Next
+          // at a season's last episode goes to next season E1.
+          if (widget.loadEpisode != null &&
+              (_epTotal > 1 || widget.seasons.length > 1)) ...[
             Expanded(
                 child: _actBtn(
                     Icons.skip_previous,
                     tr('Prev'),
-                    _episode > 1 && !_loading
-                        ? () => _pickEpisode(_season, _episode - 1)
+                    !_loading && (_episode > 1 || _prevSeason != null)
+                        ? () => _episode > 1
+                            ? _pickEpisode(_season, _episode - 1)
+                            // Ep 1 Prev = previous season's
+                            // last episode (ep 0 sentinel;
+                            // detail resolves its total).
+                            : _pickEpisode(_prevSeason!, 0)
                         : null)),
             Expanded(
                 child: _actBtn(
                     Icons.skip_next,
                     tr('Next'),
-                    _episode < _epTotal && !_loading
-                        ? () => _pickEpisode(_season, _episode + 1)
+                    !_loading &&
+                            ((_epTotal > 0 && _episode < _epTotal) ||
+                                _nextSeason != null)
+                        ? () => _epTotal > 0 && _episode < _epTotal
+                            ? _pickEpisode(_season, _episode + 1)
+                            // Last-ep Next = next season Ep 1,
+                            // incl. a 1-episode season.
+                            : _pickEpisode(_nextSeason!, 1)
                         : null)),
           ],
         ]),

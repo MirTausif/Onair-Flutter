@@ -32,6 +32,10 @@ flutter:
   # newcat2.js, excat.js.part1-5, indian-logos.js.part1-3,
   # stars-seed.js.part1-3 (code tolerates their absence).
   assets:
+    # Nav/header logos (anime-nav-logo.png, dramarush-logo.png,
+    # manga-wordmark.png) are NOT assets: push_files is UTF-8
+    # only, so they are base64-embedded in lib/nav_logos.dart
+    # and the PNG files are excluded from the push.
     - jav-hot.js
     - show-hot.js
     - excat-hot.js

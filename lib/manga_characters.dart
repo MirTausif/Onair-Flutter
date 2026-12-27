@@ -1,0 +1,734 @@
+// Manga Characters section for Onair (Ruposh 2026-12-28, NO PUSH).
+// Cast/stars-style character profiles inside Manga: popular rail on
+// the Dark Editorial home, browse + search page, full profile page
+// (image, bio + Bangla translate, age/gender/blood/DOB, favourites,
+// appearances with role, voice actors, related characters, source
+// label). Data: anime_characters.dart AniList -> Jikan -> Kitsu,
+// keyless, cached, adult appearances fail-closed unless the caller
+// passes the open 18+ gate state. No fake characters, ever: an
+// empty answer hides the rail and the browse page says so plainly.
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import 'adult.dart' show AdultGate;
+import 'adult_fetch.dart' show workerTranslateBangla;
+import 'anime_characters.dart';
+import 'theme.dart' show gridCols, pushOnce;
+
+const Color _cBg = Color(0xFF0A0A0B);
+const Color _cCard = Color(0xFF161618);
+const Color _cRed = Color(0xFFE5484D);
+const Color _cMuted = Color(0xFF9A9AA3);
+
+TextStyle _cHead(double size) => TextStyle(
+      color: Colors.white,
+      fontSize: size,
+      fontWeight: FontWeight.w900,
+      letterSpacing: 0.4,
+      height: 1.05,
+    );
+
+bool _gateOpen(bool adultOnly) => !adultOnly || AdultGate.open;
+
+Widget _charImage(AnimeCharacter c, double w, double h) {
+  final Widget fallback = Container(
+    width: w,
+    height: h,
+    color: _cCard,
+    child: const Icon(Icons.person, color: _cMuted, size: 34),
+  );
+  if (c.image == null || c.image!.isEmpty) return fallback;
+  return Image.network(c.image!,
+      width: w,
+      height: h,
+      fit: BoxFit.cover,
+      errorBuilder: (_, __, ___) => fallback);
+}
+
+String _favLabel(int n) {
+  if (n >= 100000) return '♥ ${(n / 1000).round()}k';
+  if (n >= 1000) return '♥ ${(n / 1000).toStringAsFixed(1)}k';
+  return '♥ $n';
+}
+
+void openCharacterProfile(BuildContext context, AnimeCharacter c,
+    {bool adultOnly = false}) {
+  if (!_gateOpen(adultOnly)) return;
+  pushOnce(
+      context,
+      MaterialPageRoute<void>(
+          builder: (_) =>
+              MangaCharacterProfileScreen(character: c, adultOnly: adultOnly)));
+}
+
+Widget _charCard(BuildContext context, AnimeCharacter c,
+    {required bool adultOnly, double width = 104}) {
+  return GestureDetector(
+    onTap: () => openCharacterProfile(context, c, adultOnly: adultOnly),
+    child: SizedBox(
+      width: width,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: _charImage(c, width, width * 1.32),
+        ),
+        const SizedBox(height: 6),
+        Text(c.name.toUpperCase(),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+                color: Colors.white,
+                fontSize: 12,
+                fontWeight: FontWeight.w800,
+                height: 1.15)),
+        if (c.favourites != null)
+          Text(_favLabel(c.favourites!),
+              style: const TextStyle(color: _cRed, fontSize: 11)),
+        if (c.role != null && c.role!.isNotEmpty)
+          Text(c.role!,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: _cMuted, fontSize: 10.5)),
+      ]),
+    ),
+  );
+}
+
+/// Home section: CHARACTERS rail (popular) + SEE ALL browse page.
+class MangaCharactersSection extends StatefulWidget {
+  const MangaCharactersSection({super.key, this.adultOnly = false});
+  final bool adultOnly;
+  @override
+  State<MangaCharactersSection> createState() =>
+      _MangaCharactersSectionState();
+}
+
+class _MangaCharactersSectionState extends State<MangaCharactersSection> {
+  List<AnimeCharacter>? _chars;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(MangaCharactersSection old) {
+    super.didUpdateWidget(old);
+    if (old.adultOnly != widget.adultOnly) {
+      _chars = null;
+      _load();
+    }
+  }
+
+  Future<void> _load() async {
+    final bool adult = widget.adultOnly && AdultGate.open;
+    final List<AnimeCharacter> rows =
+        await AnimeCharacterService(allowAdult: adult)
+            .popularCharacters(limit: 18);
+    if (!mounted) return;
+    if (widget.adultOnly && !AdultGate.open) {
+      setState(() => _chars = const <AnimeCharacter>[]);
+      return;
+    }
+    setState(() => _chars = rows);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final List<AnimeCharacter>? chars = _chars;
+    if (chars != null && chars.isEmpty) return const SizedBox.shrink();
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 22, 16, 4),
+        child: Row(children: [
+          Expanded(
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('CHARACTERS // CAST', style: _cHead(19)),
+                  const Text('সব character-এর profile, এক জায়গায়',
+                      style: TextStyle(color: _cMuted, fontSize: 12)),
+                ]),
+          ),
+          TextButton(
+            onPressed: () {
+              if (!_gateOpen(widget.adultOnly)) return;
+              pushOnce(
+                  context,
+                  MaterialPageRoute<void>(
+                      builder: (_) => MangaCharactersScreen(
+                          adultOnly: widget.adultOnly)));
+            },
+            child: const Text('SEE ALL',
+                style: TextStyle(
+                    color: _cRed, fontWeight: FontWeight.w900)),
+          ),
+        ]),
+      ),
+      SizedBox(
+        height: 196,
+        child: chars == null
+            ? ListView.builder(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                itemCount: 5,
+                itemBuilder: (_, __) => Container(
+                    width: 104,
+                    margin: const EdgeInsets.only(right: 12),
+                    decoration: BoxDecoration(
+                        color: _cCard,
+                        borderRadius: BorderRadius.circular(12))))
+            : ListView.builder(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                itemCount: chars.length,
+                itemBuilder: (_, int i) => Padding(
+                    padding: const EdgeInsets.only(right: 12),
+                    child: _charCard(context, chars[i],
+                        adultOnly: widget.adultOnly)),
+              ),
+      ),
+    ]);
+  }
+}
+
+/// Browse + search all characters. Popular grid by default,
+/// debounced live search, load-more pages the popular list.
+class MangaCharactersScreen extends StatefulWidget {
+  const MangaCharactersScreen({super.key, this.adultOnly = false});
+  final bool adultOnly;
+  @override
+  State<MangaCharactersScreen> createState() => _MangaCharactersState();
+}
+
+class _MangaCharactersState extends State<MangaCharactersScreen> {
+  final TextEditingController _box = TextEditingController();
+  Timer? _debounce;
+  List<AnimeCharacter>? _rows;
+  String _query = '';
+  int _page = 1;
+  bool _moreBusy = false;
+  bool _noMore = false;
+
+  bool get _adult => widget.adultOnly && AdultGate.open;
+  AnimeCharacterService get _svc =>
+      AnimeCharacterService(allowAdult: _adult);
+
+  @override
+  void initState() {
+    super.initState();
+    AdultGate.enabled.addListener(_gateChanged);
+    _loadPopular();
+  }
+
+  @override
+  void dispose() {
+    AdultGate.enabled.removeListener(_gateChanged);
+    _debounce?.cancel();
+    _box.dispose();
+    super.dispose();
+  }
+
+  void _gateChanged() {
+    if (widget.adultOnly && !AdultGate.open && mounted) {
+      Navigator.of(context).maybePop();
+    }
+  }
+
+  Future<void> _loadPopular() async {
+    final List<AnimeCharacter> rows =
+        await _svc.popularCharacters(page: 1, limit: 24);
+    if (!mounted || !_gateOpen(widget.adultOnly)) return;
+    setState(() {
+      _rows = rows;
+      _page = 1;
+      _noMore = rows.length < 24;
+    });
+  }
+
+  void _onQuery(String q) {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 450), () async {
+      final String query = q.trim();
+      if (!mounted) return;
+      setState(() {
+        _query = query;
+        _rows = null;
+      });
+      final List<AnimeCharacter> rows = query.isEmpty
+          ? await _svc.popularCharacters(page: 1, limit: 24)
+          : await _svc.searchCharacters(query, limit: 24);
+      if (!mounted || _query != query || !_gateOpen(widget.adultOnly)) {
+        return;
+      }
+      setState(() {
+        _rows = rows;
+        _page = 1;
+        _noMore = query.isNotEmpty || rows.length < 24;
+      });
+    });
+  }
+
+  Future<void> _loadMore() async {
+    if (_moreBusy || _noMore || _query.isNotEmpty) return;
+    setState(() => _moreBusy = true);
+    final List<AnimeCharacter> next =
+        await _svc.popularCharacters(page: _page + 1, limit: 24);
+    if (!mounted || !_gateOpen(widget.adultOnly)) return;
+    setState(() {
+      _moreBusy = false;
+      if (next.isEmpty) {
+        _noMore = true;
+      } else {
+        _page++;
+        final Set<String> seen = <String>{
+          for (final AnimeCharacter c in _rows ?? const <AnimeCharacter>[])
+            '${c.source}:${c.id}',
+        };
+        _rows = <AnimeCharacter>[
+          ...?_rows,
+          ...next.where(
+              (AnimeCharacter c) => seen.add('${c.source}:${c.id}')),
+        ];
+        _noMore = next.length < 24;
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_gateOpen(widget.adultOnly)) {
+      return const Scaffold(
+          backgroundColor: _cBg,
+          body: Center(
+              child: Text('18+ is OFF',
+                  style: TextStyle(color: Colors.white))));
+    }
+    final List<AnimeCharacter>? rows = _rows;
+    return Scaffold(
+      backgroundColor: _cBg,
+      appBar: AppBar(
+        backgroundColor: _cBg,
+        foregroundColor: Colors.white,
+        title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('CHARACTERS', style: _cHead(19)),
+          Text(
+              _adult
+                  ? 'MANGA // 18+ // CAST & STARS'
+                  : 'CAST & STARS // সব character',
+              style: const TextStyle(
+                  color: _cMuted, fontSize: 10, letterSpacing: 1)),
+        ]),
+      ),
+      body: SafeArea(
+        child: Column(children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+            child: TextField(
+              controller: _box,
+              onChanged: _onQuery,
+              style: const TextStyle(color: Colors.white),
+              textInputAction: TextInputAction.search,
+              decoration: InputDecoration(
+                hintText: 'Character খোঁজো — Luffy, Gojo, Mikasa…',
+                hintStyle: const TextStyle(color: _cMuted),
+                prefixIcon: const Icon(Icons.search, color: _cMuted),
+                filled: true,
+                fillColor: _cCard,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(24),
+                  borderSide: const BorderSide(color: Colors.white24),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(24),
+                  borderSide: const BorderSide(color: Colors.white24),
+                ),
+                isDense: true,
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                  _query.isEmpty
+                      ? 'POPULAR // MOST FAVOURITED'
+                      : 'RESULTS // "${_query.toUpperCase()}"',
+                  style: const TextStyle(
+                      color: _cMuted, fontSize: 11, letterSpacing: 1)),
+            ),
+          ),
+          Expanded(
+            child: rows == null
+                ? GridView.builder(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: gridCols(context, target: 118),
+                      crossAxisSpacing: 12,
+                      mainAxisSpacing: 16,
+                      childAspectRatio: 0.58,
+                    ),
+                    itemCount: 12,
+                    itemBuilder: (_, __) => Container(
+                        decoration: BoxDecoration(
+                            color: _cCard,
+                            borderRadius: BorderRadius.circular(12))),
+                  )
+                : rows.isEmpty
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text(
+                              'Character পাওয়া গেল না। অন্য নামে খোঁজো।',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: _cMuted)),
+                        ),
+                      )
+                    : ListView(children: [
+                        GridView.builder(
+                          shrinkWrap: true,
+                          physics: const NeverScrollableScrollPhysics(),
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                          gridDelegate:
+                              SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: gridCols(context, target: 118),
+                            crossAxisSpacing: 12,
+                            mainAxisSpacing: 16,
+                            childAspectRatio: 0.58,
+                          ),
+                          itemCount: rows.length,
+                          itemBuilder: (_, int i) => _charCard(
+                              context, rows[i],
+                              adultOnly: widget.adultOnly,
+                              width: double.infinity),
+                        ),
+                        if (!_noMore)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 28),
+                            child: Center(
+                              child: OutlinedButton(
+                                onPressed: _moreBusy ? null : _loadMore,
+                                child: const Text('Load more'),
+                              ),
+                            ),
+                          )
+                        else
+                          const SizedBox(height: 28),
+                      ]),
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
+/// Full character profile, cast/stars style.
+class MangaCharacterProfileScreen extends StatefulWidget {
+  const MangaCharacterProfileScreen(
+      {super.key, required this.character, this.adultOnly = false});
+  final AnimeCharacter character;
+  final bool adultOnly;
+  @override
+  State<MangaCharacterProfileScreen> createState() =>
+      _MangaCharacterProfileState();
+}
+
+class _MangaCharacterProfileState
+    extends State<MangaCharacterProfileScreen> {
+  late AnimeCharacter _c;
+  List<AnimeCharacter> _related = const <AnimeCharacter>[];
+  String _bangla = '';
+  bool _translating = false;
+
+  bool get _adult => widget.adultOnly && AdultGate.open;
+
+  @override
+  void initState() {
+    super.initState();
+    _c = widget.character;
+    AdultGate.enabled.addListener(_gateChanged);
+    _enrich();
+  }
+
+  @override
+  void dispose() {
+    AdultGate.enabled.removeListener(_gateChanged);
+    super.dispose();
+  }
+
+  void _gateChanged() {
+    if (widget.adultOnly && !AdultGate.open && mounted) {
+      Navigator.of(context).maybePop();
+    }
+  }
+
+  Future<void> _enrich() async {
+    final AnimeCharacterService svc =
+        AnimeCharacterService(allowAdult: _adult);
+    final AnimeCharacter full = await svc.fullCharacter(_c);
+    if (!mounted || !_gateOpen(widget.adultOnly)) return;
+    setState(() => _c = full);
+    final List<AnimeCharacter> rel = await svc.relatedCharacters(full);
+    if (!mounted || !_gateOpen(widget.adultOnly)) return;
+    setState(() => _related = rel);
+  }
+
+  Future<void> _translateBio() async {
+    final String bio = (_c.description ?? '').trim();
+    if (bio.isEmpty || _translating) return;
+    setState(() => _translating = true);
+    try {
+      final List<String> out = await workerTranslateBangla(<String>[
+        String.fromCharCodes(bio.runes.take(3600)),
+      ]);
+      if (!mounted || !_gateOpen(widget.adultOnly)) return;
+      final String clean =
+          out.where((String l) => l.trim().isNotEmpty).join('\n\n');
+      setState(() => _bangla =
+          clean.isEmpty ? 'Translation আসেনি, আবার চেষ্টা করো।' : clean);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _bangla = 'Translation আসেনি, আবার চেষ্টা করো।');
+      }
+    } finally {
+      if (mounted) setState(() => _translating = false);
+    }
+  }
+
+  Widget _chip(String text, {bool red = false}) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+        decoration: BoxDecoration(
+          color: red ? _cRed : Colors.white.withOpacity(0.12),
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Text(text,
+            style: const TextStyle(
+                color: Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.w800)),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_gateOpen(widget.adultOnly)) {
+      return const Scaffold(
+          backgroundColor: _cBg,
+          body: Center(
+              child: Text('18+ is OFF',
+                  style: TextStyle(color: Colors.white))));
+    }
+    final AnimeCharacter c = _c;
+    final String bio = (c.description ?? '').trim();
+    final List<Widget> chips = <Widget>[
+      if (c.role != null && c.role!.isNotEmpty) _chip(c.role!, red: true),
+      if (c.gender != null && c.gender!.isNotEmpty) _chip(c.gender!),
+      if (c.age != null && c.age!.isNotEmpty) _chip('Age ${c.age}'),
+      if (c.bloodType != null && c.bloodType!.isNotEmpty)
+        _chip('Blood ${c.bloodType}'),
+      if (c.dateOfBirth != null && c.dateOfBirth!.isNotEmpty)
+        _chip('DOB ${c.dateOfBirth}'),
+      if (c.favourites != null) _chip(_favLabel(c.favourites!)),
+    ];
+    return Scaffold(
+      backgroundColor: _cBg,
+      appBar: AppBar(
+        backgroundColor: _cBg,
+        foregroundColor: Colors.white,
+        title: Text('CHARACTER // PROFILE', style: _cHead(15)),
+      ),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 40),
+          children: [
+            Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: _charImage(c, 128, 172),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(c.name.toUpperCase(), style: _cHead(25)),
+                      if (c.nativeName != null && c.nativeName!.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Text(c.nativeName!,
+                              style: const TextStyle(
+                                  color: _cMuted, fontSize: 14)),
+                        ),
+                      if (c.aliases.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Text(c.aliases.take(4).join(' · '),
+                              style: const TextStyle(
+                                  color: _cMuted, fontSize: 12)),
+                        ),
+                      const SizedBox(height: 10),
+                      Wrap(spacing: 6, runSpacing: 6, children: chips),
+                    ]),
+              ),
+            ]),
+            const SizedBox(height: 22),
+            Text('BIO', style: _cHead(18)),
+            const SizedBox(height: 8),
+            Text(bio.isEmpty ? 'Bio এখনো আসেনি এই source থেকে।' : bio,
+                style: const TextStyle(
+                    color: Colors.white70, height: 1.5, fontSize: 14.5)),
+            if (bio.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: _translating ? null : _translateBio,
+                icon: const Icon(Icons.translate, size: 17),
+                label: const Text('Translate to Bangla'),
+              ),
+              if (_bangla.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: SelectableText(_bangla,
+                      style: const TextStyle(
+                          color: Colors.white70, height: 1.5)),
+                ),
+            ],
+            if (c.voiceActors.isNotEmpty) ...[
+              const SizedBox(height: 24),
+              Text('VOICE ACTORS', style: _cHead(18)),
+              const SizedBox(height: 6),
+              for (final AnimeVoiceActor v in c.voiceActors)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: v.image == null || v.image!.isEmpty
+                      ? const CircleAvatar(
+                          backgroundColor: _cCard,
+                          child: Icon(Icons.mic, color: _cMuted))
+                      : CircleAvatar(
+                          backgroundImage: NetworkImage(v.image!)),
+                  title: Text(v.name,
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w800)),
+                  subtitle: Text(
+                      <String?>[v.nativeName, v.language]
+                          .whereType<String>()
+                          .where((String s) => s.isNotEmpty)
+                          .join(' · '),
+                      style: const TextStyle(color: _cMuted)),
+                ),
+            ],
+            if (c.appearances.isNotEmpty) ...[
+              const SizedBox(height: 24),
+              Text('APPEARS IN', style: _cHead(18)),
+              const SizedBox(height: 6),
+              for (final AnimeAppearance a in c.appearances)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: a.cover == null || a.cover!.isEmpty
+                      ? Container(width: 42, height: 58, color: _cCard)
+                      : Image.network(a.cover!,
+                          width: 42,
+                          height: 58,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) =>
+                              Container(width: 42, height: 58, color: _cCard)),
+                  title: Text(a.title,
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w800)),
+                  subtitle: Text(
+                      <String?>[a.type, a.role]
+                          .whereType<String>()
+                          .where((String s) => s.isNotEmpty)
+                          .join(' · '),
+                      style: const TextStyle(color: _cMuted)),
+                ),
+            ],
+            if (_related.isNotEmpty) ...[
+              const SizedBox(height: 24),
+              Text('RELATED CHARACTERS', style: _cHead(18)),
+              const SizedBox(height: 10),
+              SizedBox(
+                height: 196,
+                child: ListView.builder(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: _related.length,
+                  itemBuilder: (_, int i) => Padding(
+                      padding: const EdgeInsets.only(right: 12),
+                      child: _charCard(context, _related[i],
+                          adultOnly: widget.adultOnly)),
+                ),
+              ),
+            ],
+            const SizedBox(height: 20),
+            Text('Source: ${c.source} · AniList → Jikan → Kitsu',
+                style: const TextStyle(color: _cMuted, fontSize: 11)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Cast rail for one manga/anime title (detail page). Tap opens
+/// the full profile. Empty answer hides the section, no fake cast.
+class MangaTitleCastRail extends StatefulWidget {
+  const MangaTitleCastRail(
+      {super.key,
+      required this.title,
+      this.manga = true,
+      this.adultOnly = false});
+  final String title;
+  final bool manga;
+  final bool adultOnly;
+  @override
+  State<MangaTitleCastRail> createState() => _MangaTitleCastRailState();
+}
+
+class _MangaTitleCastRailState extends State<MangaTitleCastRail> {
+  List<AnimeCharacter>? _chars;
+
+  @override
+  void initState() {
+    super.initState();
+    AnimeCharacterService(allowAdult: widget.adultOnly && AdultGate.open)
+        .charactersForTitle(widget.title, manga: widget.manga)
+        .then((List<AnimeCharacter> v) {
+      if (mounted) setState(() => _chars = v);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final List<AnimeCharacter>? chars = _chars;
+    if (chars != null && chars.isEmpty) return const SizedBox.shrink();
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const SizedBox(height: 22),
+      Text('CHARACTERS // CAST', style: _cHead(18)),
+      const SizedBox(height: 10),
+      SizedBox(
+        height: 196,
+        child: chars == null
+            ? ListView.builder(
+                scrollDirection: Axis.horizontal,
+                itemCount: 5,
+                itemBuilder: (_, __) => Container(
+                    width: 104,
+                    margin: const EdgeInsets.only(right: 12),
+                    decoration: BoxDecoration(
+                        color: _cCard,
+                        borderRadius: BorderRadius.circular(12))))
+            : ListView.builder(
+                scrollDirection: Axis.horizontal,
+                itemCount: chars.length,
+                itemBuilder: (_, int i) => Padding(
+                    padding: const EdgeInsets.only(right: 12),
+                    child: _charCard(context, chars[i],
+                        adultOnly: widget.adultOnly)),
+              ),
+      ),
+    ]);
+  }
+}

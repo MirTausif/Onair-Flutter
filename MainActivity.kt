@@ -46,6 +46,10 @@ class MainActivity : FlutterActivity() {
     private var fileResult: MethodChannel.Result? = null
     private val saveRequest = 7301
     private var openResult: MethodChannel.Result? = null
+    // MANGAi image upload + voice (Ruposh 2026-12-28)
+    private var pickResult: MethodChannel.Result? = null
+    private var pickCameraUri: android.net.Uri? = null
+    private var speechResult: MethodChannel.Result? = null
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -88,6 +92,36 @@ class MainActivity : FlutterActivity() {
                 runOnUiThread { try { done?.success(path) } catch (e: Exception) { } }
             }.start()
         }
+        if (requestCode == 7313 || requestCode == 7314) {
+            // MANGAi gallery (7313) / camera (7314): decode,
+            // downscale max 1568px, JPEG bytes back to Dart.
+            val done = pickResult; pickResult = null
+            val camUri = pickCameraUri; pickCameraUri = null
+            val uri = if (requestCode == 7314) camUri else data?.data
+            if (resultCode != RESULT_OK || uri == null) {
+                if (camUri != null) try {
+                    contentResolver.delete(camUri, null, null)
+                } catch (e: Exception) { }
+                try { done?.success(null) } catch (e: Exception) { }
+            } else Thread {
+                val out = try { mangAiImageBytes(uri) }
+                    catch (e: Exception) { null }
+                if (requestCode == 7314) try {
+                    contentResolver.delete(uri, null, null)
+                } catch (e: Exception) { }
+                runOnUiThread {
+                    try { done?.success(out) } catch (e: Exception) { }
+                }
+            }.start()
+        }
+        if (requestCode == 7315) {
+            val done = speechResult; speechResult = null
+            val said = if (resultCode == RESULT_OK) data
+                ?.getStringArrayListExtra(
+                    android.speech.RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull() else null
+            try { done?.success(said) } catch (e: Exception) { }
+        }
         if (requestCode == saveRequest) {
             val uri = data?.data
             // Capture + clear first: writing a large merged playlist
@@ -106,6 +140,62 @@ class MainActivity : FlutterActivity() {
                 runOnUiThread { try { done?.success(saved) } catch (e: Exception) { } }
             }.start()
         }
+    }
+
+    // MANGAi: read picked/captured image, honour EXIF rotation,
+    // downscale to max 1568px, return {bytes: JPEG, name}.
+    private fun mangAiImageBytes(uri: android.net.Uri): Map<String, Any>? {
+        val name = try {
+            var n: String? = null
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val i = c.getColumnIndex(
+                    android.provider.OpenableColumns.DISPLAY_NAME)
+                if (i >= 0 && c.moveToFirst()) n = c.getString(i)
+            }
+            n
+        } catch (e: Exception) { null } ?: "manga_image.jpg"
+        val bounds = android.graphics.BitmapFactory.Options()
+            .apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use {
+            android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+        } ?: return null
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= 1568 ||
+            bounds.outHeight / (sample * 2) >= 1568) sample *= 2
+        var bmp = contentResolver.openInputStream(uri)?.use {
+            android.graphics.BitmapFactory.decodeStream(it, null,
+                android.graphics.BitmapFactory.Options()
+                    .apply { inSampleSize = sample })
+        } ?: return null
+        try {
+            val exif = contentResolver.openInputStream(uri)?.use {
+                android.media.ExifInterface(it)
+            }
+            val rot = when (exif?.getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION,
+                android.media.ExifInterface.ORIENTATION_NORMAL)) {
+                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+            if (rot != 0f) {
+                val m = Matrix(); m.postRotate(rot)
+                bmp = android.graphics.Bitmap.createBitmap(
+                    bmp, 0, 0, bmp.width, bmp.height, m, true)
+            }
+        } catch (e: Exception) { }
+        val scale = minOf(1f, 1568f / maxOf(bmp.width, bmp.height))
+        if (scale < 1f) bmp = android.graphics.Bitmap.createScaledBitmap(
+            bmp, (bmp.width * scale).toInt().coerceAtLeast(1),
+            (bmp.height * scale).toInt().coerceAtLeast(1), true)
+        val out = java.io.ByteArrayOutputStream()
+        if (!bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG,
+                87, out)) return null
+        val bytes = out.toByteArray()
+        if (bytes.isEmpty() || bytes.size > 4 * 1024 * 1024) return null
+        return mapOf("bytes" to bytes, "name" to name)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -383,6 +473,68 @@ class MainActivity : FlutterActivity() {
                         } catch (e: Exception) { 0L }
                         runOnUiThread { try { result.success(total) } catch (e: Exception) { } }
                     }.start()
+                    "pickImage" -> {
+                        // MANGAi upload: gallery document picker or
+                        // camera capture into a MediaStore row (no
+                        // permission, no FileProvider needed).
+                        if (pickResult != null) result.success(null)
+                        else try {
+                            if (call.argument<Boolean>("camera") == true) {
+                                val values = android.content.ContentValues()
+                                values.put(
+                                    android.provider.MediaStore.Images.Media.DISPLAY_NAME,
+                                    "mangai_${System.currentTimeMillis()}.jpg")
+                                values.put(
+                                    android.provider.MediaStore.Images.Media.MIME_TYPE,
+                                    "image/jpeg")
+                                val uri = contentResolver.insert(
+                                    android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                                    values)
+                                if (uri == null) result.success(null)
+                                else {
+                                    pickCameraUri = uri
+                                    pickResult = result
+                                    startActivityForResult(
+                                        Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                                            .putExtra(
+                                                android.provider.MediaStore.EXTRA_OUTPUT,
+                                                uri), 7314)
+                                }
+                            } else {
+                                pickResult = result
+                                startActivityForResult(
+                                    Intent(Intent.ACTION_OPEN_DOCUMENT)
+                                        .addCategory(Intent.CATEGORY_OPENABLE)
+                                        .setType("image/*"), 7313)
+                            }
+                        } catch (e: Exception) {
+                            pickResult = null
+                            pickCameraUri = null
+                            result.success(null)
+                        }
+                    }
+                    "speechText" -> {
+                        // MANGAi voice: system recognizer UI, the
+                        // app itself needs no mic permission.
+                        if (speechResult != null) result.success(null)
+                        else try {
+                            speechResult = result
+                            startActivityForResult(
+                                Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                                    .putExtra(
+                                        android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                        android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                    .putExtra(
+                                        android.speech.RecognizerIntent.EXTRA_LANGUAGE,
+                                        "bn-BD")
+                                    .putExtra(
+                                        android.speech.RecognizerIntent.EXTRA_PROMPT,
+                                        "MANGAi-কে বলো"), 7315)
+                        } catch (e: Exception) {
+                            speechResult = null
+                            result.success(null)
+                        }
+                    }
                     "openFile" -> {
                         if (openResult != null) result.success(null)
                         else {
@@ -1330,6 +1482,7 @@ class MainActivity : FlutterActivity() {
 
     private val hpQueue = java.util.ArrayDeque<HpJob>()
     private var hpActive = 0
+    private var hpSweep = false
     private val hpUi = android.os.Handler(android.os.Looper.getMainLooper())
 
     private fun hiddenPage(call: io.flutter.plugin.common.MethodCall,
@@ -1404,10 +1557,19 @@ class MainActivity : FlutterActivity() {
             try { job.cb(null) } catch (e: Exception) { }
         }
         while (true) {
-            val job = hpQueue.firstOrNull {
+            // Priority: ad-code prefetch (slopPrio) first,
+            // then normal jobs, Ai Slop warm-up (slopWarm)
+            // last — warm never takes a slot ahead of
+            // queued generation. FIFO inside each class.
+            val eligible = hpQueue.filter {
                 hpActive < 3 ||
                     (hpActive < 4 && it.initJs.contains("slopOut"))
-            } ?: return
+            }
+            val job = eligible.firstOrNull {
+                it.initJs.contains("slopPrio")
+            } ?: eligible.firstOrNull {
+                !it.initJs.contains("slopWarm")
+            } ?: eligible.firstOrNull() ?: break
             hpQueue.remove(job)
             hpActive++
             hpRun(job) { t ->
@@ -1415,6 +1577,16 @@ class MainActivity : FlutterActivity() {
                 try { job.cb(t) } catch (e: Exception) { }
                 hpPump()
             }
+        }
+        // Periodic queue-expiry sweep: expired jobs used
+        // to sit until the next enqueue/finish, so with
+        // every slot busy nothing ever dropped them.
+        if (hpQueue.isNotEmpty() && !hpSweep) {
+            hpSweep = true
+            hpUi.postDelayed({
+                hpSweep = false
+                hpPump()
+            }, 5000L)
         }
     }
 
@@ -1441,6 +1613,14 @@ class MainActivity : FlutterActivity() {
             w = null
             fin(t)
         }
+        // Watchdog independent of the poll chain: poll()
+        // reschedules only inside the evaluateJavascript
+        // callback, so a hung renderer used to leak this
+        // slot for the whole app session (capacity 4->0,
+        // generation never works until restart). The slot
+        // is now always released by limit + 5s; end() is
+        // done-guarded, success path unchanged.
+        hpUi.postDelayed({ end(lastHtml) }, job.limitMs + 5000L)
         try {
             val v = android.webkit.WebView(this)
             w = v
@@ -1465,10 +1645,15 @@ class MainActivity : FlutterActivity() {
             v.settings.javaScriptEnabled = true
             v.settings.domStorageEnabled = true
             v.settings.userAgentString = ua
-            // Ai Slop (initJs job): the generated image itself must
-            // load in the embed so it can be read back; every other
-            // hidden page keeps images blocked as before.
-            v.settings.blockNetworkImage = !job.initJs.contains("slopOut")
+            // Ai Slop generation: the generated image itself
+            // must load in the embed so it can be read back.
+            // Warm-up / ad-code jobs (waitFor slopReady)
+            // need no images — blocking them saves the
+            // bandwidth/CPU they used to steal from tiles.
+            // Every other hidden page blocked as before.
+            v.settings.blockNetworkImage =
+                !job.initJs.contains("slopOut") ||
+                    job.waitFor == "slopReady"
             v.settings.mediaPlaybackRequiresUserGesture = true
             if (job.initJs.isNotEmpty()) {
                 // Ai Slop: the Perchance embed runs Turnstile and
@@ -1616,6 +1801,21 @@ class MainActivity : FlutterActivity() {
                 "document.documentElement.outerHTML:'';" +
                 "return JSON.stringify({r:r,t:t,n:h.length,h:h})}" +
                 "catch(e){return ''}})()"
+            // Lite probe for most Ai Slop polls: #slopOut +
+            // ready marker + title only. The full probe's
+            // body innerText slice forces layout of a
+            // 1080x1920 page every 350ms x4 WebViews,
+            // competing with the embed/Turnstile JS that
+            // must finish. Full probe every 4th poll and
+            // after 25s (diag/challenge body), seat
+            // detection unchanged on lite polls.
+            val probeLite = "(function(){try{" +
+                "var out=document.getElementById('slopOut');" +
+                "var h=out?out.textContent:'';" +
+                "if(document.getElementById('slopReady'))h+=' slopReady';" +
+                "return JSON.stringify({r:document.readyState," +
+                "t:document.title||'',n:h.length,h:h})}" +
+                "catch(e){return ''}})()"
             fun poll() {
                 if (done) return
                 if (System.currentTimeMillis() - born > job.limitMs) {
@@ -1638,7 +1838,11 @@ class MainActivity : FlutterActivity() {
                     injectInitJs()
                 }
                 try {
-                    v.evaluateJavascript(probe) { raw ->
+                    val useProbe = if (job.initJs.contains("slopOut") &&
+                        pollCount % 4 != 0 &&
+                        System.currentTimeMillis() - born <= 25000L)
+                        probeLite else probe
+                    v.evaluateJavascript(useProbe) { raw ->
                         try {
                             val str = org.json.JSONTokener(raw ?: "null")
                                 .nextValue() as? String
@@ -1685,7 +1889,17 @@ class MainActivity : FlutterActivity() {
                                         job.waitFor.isNotEmpty()) &&
                                     (n > 3000 ||
                                         (job.initJs.isNotEmpty() && n > 0))) {
-                                    lastHtml = html
+                                    // Keep the diag-carrying
+                                    // full-probe text for the
+                                    // timeout/watchdog return;
+                                    // a lite poll must not
+                                    // overwrite it.
+                                    val keepDiag =
+                                        job.initJs.contains("slopOut") &&
+                                            !html.contains("DIAG[") &&
+                                            (lastHtml?.contains("DIAG[")
+                                                == true)
+                                    if (!keepDiag) lastHtml = html
                                     if (n == lastLen) stable++
                                     else { stable = 0; lastLen = n }
                                     val ready = job.waitFor.isEmpty() ||

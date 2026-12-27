@@ -33,6 +33,39 @@ Future<void> keepScreenOn(bool on) async {
   }
 }
 
+/// MANGAi image upload (Ruposh 2026-12-28): gallery/camera via
+/// native intents (no new dependency). Native downscales to
+/// max 1568px JPEG so the Worker/Gemini payload stays small.
+/// Returns null on cancel/failure — caller shows an honest note.
+Future<({Uint8List bytes, String name})?> pickImageBytes(
+    {required bool camera}) async {
+  try {
+    final Map<dynamic, dynamic>? r =
+        await _ch.invokeMethod<Map<dynamic, dynamic>>(
+            'pickImage', {'camera': camera});
+    final Object? b = r?['bytes'];
+    if (b is Uint8List && b.isNotEmpty) {
+      return (
+        bytes: b,
+        name: (r?['name'] as String?)?.trim().isNotEmpty == true
+            ? r!['name'] as String
+            : 'manga_image.jpg'
+      );
+    }
+  } catch (_) {}
+  return null;
+}
+
+/// MANGAi voice input: system speech recognizer UI (no mic
+/// permission in app). Null = unavailable/cancelled.
+Future<String?> speechText() async {
+  try {
+    return await _ch.invokeMethod<String>('speechText');
+  } catch (_) {
+    return null;
+  }
+}
+
 /// Photo viewer auto-rotate (Ruposh 2026-12-25): native
 /// FULL_SENSOR, so the photo turns with the phone even when
 /// the system rotation lock is on — SystemChrome alone maps
@@ -1216,6 +1249,15 @@ bool _isLandingEmbedUrl(String url) {
   final String path = uri.path.toLowerCase();
   final String host = uri.host.toLowerCase();
   if (_landingMediaRe.hasMatch(path) ||
+      // HDPlay4u /range/<token>[.js|.html] + MLBD
+      // mlbd-hls*.workers.dev/(m|hly)/<token>: HLS
+      // playlists, not landing (same shapes as
+      // show_fetch isSlowHlsShape).
+      RegExp(r'^/range/[a-z0-9_-]{40,}(\.[a-z0-9]{2,5})?$')
+          .hasMatch(path) ||
+      (RegExp(r'^mlbd-hls(-[a-z0-9]+)?\.[a-z0-9-]+\.workers\.dev$')
+              .hasMatch(host) &&
+          RegExp(r'^/(m|hly)/[a-z0-9_-]{40,}$').hasMatch(path)) ||
       // JAV GIGA proven stream is an HLS playlist named
       // master.txt on javplayers.com/cdn/hls/… and JavMost's
       // only server answers an extensionless CDN MP4 on

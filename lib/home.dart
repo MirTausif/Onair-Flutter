@@ -1,12 +1,14 @@
 import 'i18n.dart';
 import 'youtube.dart';
 import 'dart:convert';
+import 'dart:typed_data' show Uint8List;
 import 'package:flutter/material.dart';
 import 'adult.dart' show AdultGate;
 import 'bridge.dart';
 import 'channel.dart' show ChannelLogo;
 import 'data.dart';
 import 'icons.dart';
+import 'nav_logos.dart' show animeNavLogoPng, dramaRushLogoPng;
 import 'net_image.dart' show DiskImage;
 import 'shows.dart';
 import 'wrapped.dart';
@@ -531,19 +533,25 @@ class HomeScreen extends StatelessWidget {
 
 // Built once: the tile list and its icon Paths were recreated on
 // every Categories rebuild (theme/language/graphics toggle).
-// Tab indices match shell.dart (no Categories in the bottom nav:
-// 7 Cast, 8 Adult, 9 Manga — all still reachable by scrolling).
-final _categoryTiles = <(String, String, Path, int)>[
-  ('Live TV', 'Live channels', liveIcon(), 1),
-  ('Show', 'Movies & series', showIcon(), 2),
-  ('Sports', 'Live sports', sportIcon(), 3),
-  ('Gaming Arena', 'Streams & clips', gameIcon(), 4),
-  ('YouTube', 'YouTube Enhanced', youtubeIcon(), -1),
-  ('Community', 'Onair community', chatIcon(), 6),
-  ('Cast', 'Actors & people', castIcon(), 7),
-  ('Adult', '18+ only', adultIcon(), 8),
-  ('Manga', '18+ only', mangaIcon(), 9),
-  ('Settings', 'App settings', settingsIcon(), 5),
+// Tab indices match shell.dart (no Categories in the bottom nav;
+// Anime 3 and DramaRush 4 are their own tabs since 2026-12-28,
+// shifting Sports..Ai Slop up by two). Exactly one of the Path /
+// logo-bytes fields is set per tile, same as the nav buttons.
+// Logo PNGs are base64-embedded (nav_logos.dart; push is UTF-8
+// only, PNG files excluded from the push).
+final _categoryTiles = <(String, String, Path?, Uint8List?, int)>[
+  ('Live TV', 'Live channels', liveIcon(), null, 1),
+  ('Show', 'Movies & series', showIcon(), null, 2),
+  ('Anime', 'Anime series', null, animeNavLogoPng, 3),
+  ('DramaRush', 'Micro dramas', null, dramaRushLogoPng, 4),
+  ('Sports', 'Live sports', sportIcon(), null, 5),
+  ('Gaming Arena', 'Streams & clips', gameIcon(), null, 6),
+  ('YouTube', 'YouTube Enhanced', youtubeIcon(), null, -1),
+  ('Community', 'Onair community', chatIcon(), null, 8),
+  ('Cast', 'Actors & people', castIcon(), null, 9),
+  ('Adult', '18+ only', adultIcon(), null, 10),
+  ('Manga', 'Read manga', mangaIcon(), null, 11),
+  ('Settings', 'App settings', settingsIcon(), null, 7),
 ];
 
 /// Categories grid (not a bottom-nav tab any more — every section
@@ -598,7 +606,7 @@ class CategoriesScreen extends StatelessWidget {
           ),
           itemCount: tiles.length,
           itemBuilder: (_, i) {
-            final (name, sub, icon, tab) = tiles[i];
+            final (name, sub, icon, logoBytes, tab) = tiles[i];
             return RepaintBoundary(
               child: Glass(
                 onTap: () => tab < 0
@@ -610,7 +618,17 @@ class CategoriesScreen extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    NavIcon(icon, color: c.onSurface),
+                    if (logoBytes != null)
+                      // White-on-transparent logo, tinted like
+                      // the nav button (see shell.dart).
+                      Image.memory(logoBytes,
+                          width: 23,
+                          height: 23,
+                          fit: BoxFit.contain,
+                          color: c.onSurface,
+                          colorBlendMode: BlendMode.srcIn)
+                    else
+                      NavIcon(icon!, color: c.onSurface),
                     const Spacer(),
                     Text(tr(name),
                         maxLines: 1,

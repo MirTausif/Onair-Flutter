@@ -9,10 +9,13 @@ import 'ai_slop.dart';
 import 'bridge.dart';
 import 'cast.dart';
 import 'community.dart';
+import 'drama_rush.dart' show DramaRushSection;
 import 'gaming.dart';
 import 'home.dart';
 import 'icons.dart';
 import 'live.dart';
+import 'manga.dart' show MangaScreen;
+import 'nav_logos.dart' show animeNavLogoPng, dramaRushLogoPng;
 import 'playlists.dart' show chooseGuest, onairAccentGradient, onairAccentInk;
 import 'settings.dart';
 import 'show.dart';
@@ -250,8 +253,10 @@ class Shell extends StatefulWidget {
 /// the bottom nav (its sections are already reachable from the
 /// other buttons); YouTube was never in the nav either (opens
 /// from Home). 5 visible, then scroll: 0 Home, 1 Live TV, 2 Show,
-/// 3 Sports, 4 Gaming Arena, then 5 Settings, 6 Community,
-/// 7 Cast, 8 Adult, 9 Manga, 10 Ai Slop (last, Ruposh 2026-12-26).
+/// 3 Anime, 4 DramaRush, 5 Sports, 6 Gaming Arena, then
+/// 7 Settings, 8 Community, 9 Cast, 10 Adult, 11 Manga,
+/// 12 Ai Slop (last). Anime + DramaRush left the Show chips for
+/// their own tabs (Ruposh 2026-12-28); layout pass comes later.
 
 /// Floating nav footprint above the system bottom inset:
 /// 62 bar + 12 bottom margin (see _NavBar). extendBody lets
@@ -291,24 +296,44 @@ class _ShellState extends State<Shell> {
         onMode: widget.onMode,
         onAccent: widget.onAccent);
     // Process-death restore: reopen on the tab the user left. A tap
-    // before the pref lands wins over the restore. Adult/Manga (8/9)
-    // are never restored: with the gate ON and no PIN, _GatedPage
-    // would open straight into Adult on a cold start — those tabs
-    // are entered by tap only, gate/PIN asked as usual.
-    // Saved format '2:<tab>' is current. A bare number is from
-    // before Categories left the nav (7 Categories, 8 Cast,
-    // 9 Adult, 10 Manga): map Cast 8->7, drop Categories 7 to
-    // Home, never restore the gated 9/10 — a stale 8 must not
-    // land on Adult now that 8 means Adult.
+    // before the pref lands wins over the restore. Adult/Manga
+    // (10/11) and Ai Slop (12) are never restored: with the gate ON
+    // and no PIN, _GatedPage would open straight into Adult on a
+    // cold start — those tabs are entered by tap only, gate/PIN
+    // asked as usual (Ai Slop keeps its old never-restore rule).
+    // Saved format '3:<tab>' is current (Anime/DramaRush tabs,
+    // 2026-12-28). '2:<tab>' is the previous numbering (3 Sports,
+    // 4 Gaming, 5 Settings, 6 Community, 7 Cast, 8 Adult, 9 Manga,
+    // 10 Ai Slop): shift 3..7 up by two, drop gated 8/9 and
+    // Ai Slop 10. A bare number is older still (7 Categories,
+    // 8 Cast, 9 Adult, 10 Manga): first apply that era's mapping
+    // (Cast 8->7, Categories 7 dropped, gated 9/10 dropped), then
+    // the same shift — a stale value must never land on a gated
+    // tab under its new meaning.
     getPref('shellTab').then((v) {
       final String raw = v ?? '';
-      final bool current = raw.startsWith('2:');
-      int? saved = int.tryParse(current ? raw.substring(2) : raw);
-      if (!current && saved != null) {
-        saved = saved <= 6 ? saved : (saved == 8 ? 7 : null);
+      final bool current = raw.startsWith('3:');
+      final bool prev = raw.startsWith('2:');
+      int? saved;
+      if (current) {
+        saved = int.tryParse(raw.substring(2));
+      } else {
+        int? old = int.tryParse(prev ? raw.substring(2) : raw);
+        if (!prev && old != null) {
+          old = old <= 6 ? old : (old == 8 ? 7 : null);
+        }
+        saved = switch (old) {
+          0 || 1 || 2 => old,
+          3 => 5,
+          4 => 6,
+          5 => 7,
+          6 => 8,
+          7 => 9,
+          _ => null, // gated / Ai Slop / unknown: never restored
+        };
       }
       if (!mounted || _userMoved || saved == null) return;
-      if (saved < 0 || saved > 7 || saved == tab) return; // 8/9 gated, never restored
+      if (saved < 0 || saved > 9 || saved == tab) return; // 10/11 gated, 12 Ai Slop
       final int target = saved;
       setState(() {
         tab = target;
@@ -333,7 +358,7 @@ class _ShellState extends State<Shell> {
   }
 
   void _go(int i, {bool record = true}) {
-    if (i < 0 || i > 10) return; // stale index from a removed tab
+    if (i < 0 || i > 12) return; // stale index from a removed tab
     _userMoved = true;
     // Tapping the current tab rebuilt the whole shell (IndexedStack
     // + nav) and rewrote the pref for no change.
@@ -342,7 +367,7 @@ class _ShellState extends State<Shell> {
       _tabHistory.add(tab);
       if (_tabHistory.length > 20) _tabHistory.removeAt(0);
     }
-    setPref('shellTab', '2:$i');
+    setPref('shellTab', '3:$i');
     setState(() {
       tab = i;
       visited.add(i);
@@ -383,11 +408,15 @@ class _ShellState extends State<Shell> {
     0: HomeScreen(onOpenTab: _go),
     1: const LiveScreen(),
     2: const ShowScreen(),
-    3: const SportsScreen(),
-    4: const GamingScreen(),
-    6: const CommunityScreen(),
-    7: const CastScreen(),
-    10: const AiSlopScreen(),
+    // Anime standalone: same rows/search/detail/playback as the
+    // old Show Anime chip, no Show hero/platforms/chip rail.
+    3: const ShowScreen(animeOnly: true),
+    4: const _DramaRushPage(),
+    5: const SportsScreen(),
+    6: const GamingScreen(),
+    8: const CommunityScreen(),
+    9: const CastScreen(),
+    12: const AiSlopScreen(),
   };
 
   // Settings was the only page rebuilt as a NEW widget on every
@@ -403,7 +432,7 @@ class _ShellState extends State<Shell> {
         (i, active),
         () => _GatedPage(
             title: title,
-            icon: i == 8 ? adultIcon() : mangaIcon(),
+            icon: i == 10 ? adultIcon() : mangaIcon(),
             page: page,
             active: active));
   }
@@ -438,13 +467,13 @@ class _ShellState extends State<Shell> {
     final c = Theme.of(context).colorScheme;
     final dark = c.brightness == Brightness.dark;
     final pages = <Widget>[
-      for (var i = 0; i < 5; i++) _fixedPages[i]!,
+      for (var i = 0; i < 7; i++) _fixedPages[i]!,
       _settings(),
-      for (var i = 6; i <= 7; i++) _fixedPages[i]!,
+      for (var i = 8; i <= 9; i++) _fixedPages[i]!,
       // Gated page is rebuilt with the active flag (state is kept):
       // opening Adult while PIN-locked asks for the PIN at once
       // instead of costing an extra 'Enter PIN' tap (problem 50).
-      _gated(8, 'Adult', widget.adultPage),
+      _gated(10, 'Adult', widget.adultPage),
       // Manga: no Adult PIN / 18+ gate to enter (Ruposh
       // 2026-12-26: 'Manga te dhukte adult pin lagche eta
       // remove korbe'). This tab is the normal MangaScreen
@@ -452,9 +481,9 @@ class _ShellState extends State<Shell> {
       // mangaAdultAllowed() == AdultGate.open at the data
       // layer in manga.dart, so removing the entry gate does
       // not open adult manga.
-      widget.mangaPage?.call(context) ?? const SizedBox(),
+      widget.mangaPage?.call(context) ?? const MangaScreen(),
       // Ai Slop: no 18+ gate, always unblocked (Ruposh 2026-12-26).
-      _fixedPages[10]!,
+      _fixedPages[12]!,
     ];
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
@@ -523,6 +552,8 @@ const _labels = [
   'Home',
   'Live TV',
   'Show',
+  'Anime',
+  'DramaRush',
   'Sports',
   'Gaming Arena',
   'Settings',
@@ -532,10 +563,17 @@ const _labels = [
   'Manga',
   'Ai Slop',
 ];
-final _paths = [
+// Path icons per tab; null where the tab uses a logo image
+// instead (_logoBytes, same index). Anime = white torii logo,
+// DramaRush = old-app logo; both are white glyphs on a
+// transparent background, so _NavButton tints them with the
+// nav colour (srcIn) — as-is they would vanish on light themes.
+final _paths = <Path?>[
   homeIcon(),
   liveIcon(),
   showIcon(),
+  null,
+  null,
   sportIcon(),
   gameIcon(),
   settingsIcon(),
@@ -545,6 +583,47 @@ final _paths = [
   mangaIcon(),
   aiSlopIcon(),
 ];
+// Logo PNG bytes embedded base64 in nav_logos.dart (push path is
+// UTF-8 only; the PNG files are excluded from the push).
+final _logoBytes = <Uint8List?>[
+  null,
+  null,
+  null,
+  animeNavLogoPng,
+  dramaRushLogoPng,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+];
+
+/// DramaRush tab: the section that used to sit under the Show
+/// 'Drama Rush' chip, in its own scroll page (Ruposh 2026-12-28).
+/// Layout pass comes later; header + section exactly as before.
+class _DramaRushPage extends StatelessWidget {
+  const _DramaRushPage();
+  @override
+  Widget build(BuildContext context) {
+    final pad = MediaQuery.paddingOf(context);
+    return SingleChildScrollView(
+      physics: const BouncingScrollPhysics(),
+      padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, pad.bottom + 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(tr('DramaRush'),
+              style:
+                  const TextStyle(fontSize: 30, fontWeight: FontWeight.w800)),
+          const DramaRushSection(),
+        ],
+      ),
+    );
+  }
+}
 
 /// 18+ gate for Adult. Listens to AdultGate.enabled live, so
 /// toggling "I am above 18" in Settings re-gates (or unlocks) this
@@ -712,7 +791,7 @@ class _NavBarState extends State<_NavBar> {
   bool _revealQueued = false;
 
   // Button widgets cached per tab: every shell rebuild (each tab
-  // tap) recreated all 10 buttons, so the ListView rebuilt every
+  // tap) recreated all 13 buttons, so the ListView rebuilt every
   // icon/label/capsule even though only two buttons change their
   // active state. Returning the identical widget lets the element
   // skip the rebuild. The cache key carries everything the button
@@ -734,7 +813,8 @@ class _NavBarState extends State<_NavBar> {
     final w = _NavButton(
       label: tr(_labels[i]),
       path: _paths[i],
-      filled: i == 4 || i == 10,
+      imageBytes: _logoBytes[i],
+      filled: i == 6 || i == 12,
       active: active,
       dark: dark,
       onTap: () => widget.onTap(i),
@@ -758,8 +838,8 @@ class _NavBarState extends State<_NavBar> {
   void _reveal() {
     if (!_scroll.hasClients || _itemW <= 0) return;
     // Already fully visible: leave the bar where it is. Centring
-    // on every tap made tapping the visible edge tab (Gaming
-    // Arena, 5th of 5) scroll Home/Live TV away for no reason.
+    // on every tap made tapping the visible edge tab (5th of 5)
+    // scroll Home/Live TV away for no reason.
     final offset = _scroll.offset;
     final start = widget.index * _itemW;
     if (start >= offset - 0.5 && start + _itemW <= offset + _itemW * 5 + 0.5) {
@@ -809,7 +889,7 @@ class _NavBarState extends State<_NavBar> {
         physics: _NavSnapPhysics(w, parent: const ClampingScrollPhysics()),
         itemCount: _labels.length,
         itemExtent: w,
-        // All 10 buttons built once: the default 250px cacheExtent
+        // All 13 buttons built once: the default 250px cacheExtent
         // rebuilt nav buttons mid-scroll as they entered it.
         cacheExtent: w * _labels.length,
         addAutomaticKeepAlives: false,
@@ -953,7 +1033,7 @@ class _NavBarState extends State<_NavBar> {
 /// used to rest mid-item with edge labels half-cut by the bar
 /// radius (problem 49). Clamping parent keeps the no-overscroll
 /// edge behaviour; snap only picks the resting offset, which
-/// is always a multiple of itemW (max extent = 5 x itemW), so
+/// is always a multiple of itemW (max extent = 8 x itemW), so
 /// exactly 5 full labels show and the capsule stays centred
 /// in its item.
 ///
@@ -1088,13 +1168,17 @@ class _NavButton extends StatefulWidget {
   const _NavButton({
     required this.label,
     required this.path,
+    this.imageBytes,
     required this.filled,
     required this.active,
     required this.dark,
     required this.onTap,
   });
   final String label;
-  final Path path;
+  // Exactly one of [path] / [imageBytes] is set (Anime and
+  // DramaRush use their logo images, the rest Path icons).
+  final Path? path;
+  final Uint8List? imageBytes;
   final bool filled;
   final bool active;
   final bool dark;
@@ -1154,7 +1238,19 @@ class _NavButtonState extends State<_NavButton> {
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                NavIcon(widget.path, color: color, filled: widget.filled),
+                if (widget.imageBytes != null)
+                  // Same 23dp box as NavIcon. White-on-transparent
+                  // logo tinted to the nav colour so it follows
+                  // active/inactive and light/dark like the
+                  // Path icons around it.
+                  Image.memory(widget.imageBytes!,
+                      width: 23,
+                      height: 23,
+                      fit: BoxFit.contain,
+                      color: color,
+                      colorBlendMode: BlendMode.srcIn)
+                else
+                  NavIcon(widget.path!, color: color, filled: widget.filled),
                 const SizedBox(height: 2),
                 // No horizontal padding: it stole 4dp from the
                 // label, so 'Gaming Arena'/'Community' scaled

@@ -129,6 +129,7 @@ class ShowItem {
     required this.season,
     required this.sources,
     this.backdrop = '',
+    this.seasons = const <int>[],
   });
   final String title;
   final String year;
@@ -142,6 +143,30 @@ class ShowItem {
   /// backdrop_path w780, poster_path w500 fallback).
   final String backdrop;
 
+  /// Every season of this work (anime one-card completeness,
+  /// Ruposh 2026-12-27): duplicate/site/season cards may remain
+  /// in search/browse, but EVERY card for the anime opens the
+  /// full all-seasons view. [season] stays the entry/initial
+  /// season of this card; [seasons] is the whole work's season
+  /// list for the mini selector + 'N Seasons' card label.
+  /// Empty = unknown / movie / single-season not yet resolved.
+  final List<int> seasons;
+
+  /// Season detail/mini opens on: the card's own season, else
+  /// (season-0 pack/unknown card) the work's first season, so a
+  /// pack card never opens season-less with no chip selected.
+  int get entrySeason =>
+      season > 0 ? season : (seasons.isEmpty ? 0 : seasons.first);
+
+  /// Movie-family card incl. MLBD anime films (type 'anime',
+  /// season 0, Movie/Film in the title): no season selector,
+  /// the film itself plays. Series seasons stay on series cards.
+  bool get isMovieFamily =>
+      type == 'movie' ||
+      (type == 'anime' &&
+          season == 0 &&
+          RegExp(r'\b(movie|film)\b').hasMatch(showNorm(title)));
+
   // DUB badge = what Play Now (the primary source) actually is:
   // an actual dub flag on that source, or proven multiple audio
   // (2+ language codes). Any-source made almost every card DUB
@@ -152,7 +177,13 @@ class ShowItem {
       (sources.first.dub || _multiAudioLangs(sources.first.langs));
   String get primarySite =>
       sources.isEmpty ? '' : sources.first.siteName;
-  String get id => '${showCleanKey(title)}|$type|s$season';
+  // Family (movie vs series) + era year, not raw type: an
+  // anime title filed 'anime' on MLBD and 'tv' on Anix is ONE
+  // card, while a same-title remake/film from another era
+  // (King Kong 1933/2005, Taxi Driver 1976/2021) is not.
+  String get id =>
+      '${showCleanKey(title)}|${type == 'movie' ? 'movie' : 'series'}'
+      '|s$season|y$year';
 }
 
 /// Proven multiple audio from catalogue language codes only
@@ -165,6 +196,135 @@ bool _multiAudioLangs(String langs) =>
         .toSet()
         .length >=
     2;
+
+/// Symmetric type-family guard (merge lane root fix): a movie
+/// card keeps only movie rows; a tv/anime card keeps only
+/// non-movie rows. The old sourcesFor guard was one-way, so a
+/// series card absorbed the same-title film (Taxi Driver 1976
+/// seated as Series Ep 1). Untyped callers keep everything.
+bool showFamilyMatches(String cardType, String sourceType) {
+  if (cardType == 'movie') return sourceType == 'movie';
+  if (cardType == 'tv' || cardType == 'anime') {
+    return sourceType != 'movie';
+  }
+  return true;
+}
+
+/// Row-aware family guard (anime merge): MLBD anime films are
+/// type 'anime', season 0, Movie/Film in the title
+/// ([showIsMovieRow]) — the type-only guard seated them on a
+/// series card and dropped them from the film card. A movie
+/// card keeps movie rows only (anime films included); a tv or
+/// season-known anime card keeps series rows only; an anime
+/// season-0 card is a film only when its title says so, else
+/// it is a pack/series card and film rows stay out (the
+/// Taxi Driver leak must not return through season 0).
+bool showFamilyMatchesRow(String cardType, int cardSeason, ShowSource s,
+    {String cardTitle = ''}) {
+  if (cardType == 'movie') return showIsMovieRow(s);
+  if (cardType == 'tv') return !showIsMovieRow(s);
+  if (cardType == 'anime') {
+    if (cardSeason == 0 &&
+        RegExp(r'\b(movie|film)\b').hasMatch(showNorm(cardTitle))) {
+      return showIsMovieRow(s);
+    }
+    return !showIsMovieRow(s);
+  }
+  return true;
+}
+
+/// Plausible catalogue year, else 0 (undated/junk).
+int showYearOf(String year) {
+  final v = int.tryParse(year.trim()) ?? 0;
+  return (v >= 1900 && v <= DateTime.now().year + 5) ? v : 0;
+}
+
+/// Later season of the same series legitimately carries a later
+/// year (Wednesday S1 2022 -> S2 2025, Taxi Driver S1 2021 ->
+/// S3 2025): a season-continuation row is the same work, not a
+/// rival era. Bounded by season distance so a remake's S2 a
+/// decade later stays a rival.
+bool showSeasonContinuation(
+    {required int cardYear, required int cardSeason, required ShowSource s}) {
+  final sy = showYearOf(s.year);
+  if (cardYear <= 0 || sy == cardYear || s.type == 'movie') return false;
+  final fromSeason = cardSeason > 0 ? cardSeason : 1;
+  if (sy > cardYear) {
+    // Forward: later season, later year (Wednesday S1 -> S2).
+    if (s.season <= fromSeason) return false;
+    return sy - cardYear <= 3 * (s.season - fromSeason) + 2;
+  }
+  // Backward (audit 2026-12-27: 71/452 multi-season titles lost
+  // early seasons from a late-season card): earlier season,
+  // earlier year within the same season-distance bound
+  // (Gintama S5 2017 -> S2, Fairy Tail S8 -> S2-7). A remake's
+  // early season a decade before the card season stays out:
+  // the bound is per season of distance, not open-ended.
+  if (s.season < 1 || s.season >= fromSeason) return false;
+  return cardYear - sy <= 3 * (fromSeason - s.season) + 2;
+}
+
+/// Full identity check for merge-back / auto-next candidates:
+/// family must match, and a dated row must be near the card
+/// year or a season continuation. Undated rows pass here (they
+/// are the card's own shape); sourcesFor applies the stricter
+/// rival-era exclusion when re-expanding from the catalogue.
+bool showIdentityMatches(
+    {required String cardType,
+    required String cardYear,
+    required int cardSeason,
+    required ShowSource s,
+    String cardTitle = ''}) {
+  if (!showFamilyMatchesRow(cardType, cardSeason, s,
+      cardTitle: cardTitle)) {
+    return false;
+  }
+  final y = showYearOf(cardYear);
+  final sy = showYearOf(s.year);
+  if (y == 0 || sy == 0) return true;
+  final tol = (cardType == 'anime' || s.isAnime) ? 3 : 1;
+  if ((sy - y).abs() <= tol ||
+      showSeasonContinuation(cardYear: y, cardSeason: cardSeason, s: s)) {
+    return true;
+  }
+  // Card year may belong to an EARLIER season than the card
+  // season (continue entry saved S5 with the S1 card year, a
+  // title card labelled by its first year opening S5): a later
+  // row year within season-distance reach is this work's row,
+  // not a rival era. Bounded by card season so a remake's
+  // same-season row a decade on still stays out.
+  if (sy > y &&
+      cardSeason > 1 &&
+      s.type != 'movie' &&
+      sy - y <= tol + 3 * (cardSeason - 1) + 2) {
+    return true;
+  }
+  // Same-season row, card year junk/other-season (MLBD Fairy
+  // Tail S8 filed 2026 vs ToonWorld S8 2018; MHA S7 filed
+  // 2016 vs S7 2024): bounded by card season so a remake's
+  // same-season row a decade on still stays out at S1/S2.
+  return s.season == cardSeason &&
+      cardSeason > 1 &&
+      s.type != 'movie' &&
+      (sy - y).abs() <= tol + 3 * cardSeason + 2;
+}
+
+/// Season guard for playback candidates: a season-known card
+/// (or a season-0 series card, which plays Season 1 by
+/// default) must never auto-play another season's row as Ep 1
+/// (Wednesday S2 row on an undated card). Season-0 all-season
+/// pack rows stay legal; anime keeps its exact-episode gate.
+bool showSeasonMatches(int cardSeason, String cardType, ShowSource s) {
+  if (cardType == 'movie') return showIsMovieRow(s);
+  // Anime season-0 pack rows stay legal on every season, but a
+  // season-KNOWN row of another season is that season's page,
+  // never this season's Ep 1 (merge-back/auto-next guard).
+  if (cardType == 'anime' || s.isAnime) {
+    return s.season == 0 || cardSeason <= 0 || s.season == cardSeason;
+  }
+  final eff = cardSeason > 0 ? cardSeason : 1;
+  return s.season == 0 || s.season == eff;
+}
 
 /// WWE/wrestling event title (problem 40): catalogue rows type
 /// these 'movie', so they landed in movie rows/grids. Title
@@ -208,7 +368,10 @@ class StreamOption {
     this.episode = 0,
     this.season = 0,
   });
-  final String label;
+  // Mutable: HDPlay4u family collapse strips ' · Reserve' from
+  // the proven winner's label in place (status/reserves below
+  // are likewise mutated after construction).
+  String label;
   final String url;
   final int quality;
   final String server;
@@ -220,6 +383,18 @@ class StreamOption {
   // dead, 1 unverified (may play), 2 stream-proven. Green is
   // ONLY set from probeStreamUrl evidence.
   int status = -1;
+  // Reserve-host URLs of the same stream family (HDPlay4u
+  // rv[] hosts): kept internal, emitted only if this row
+  // probes proven-dead, instead of seating 4 duplicate rows
+  // the player must fail one by one.
+  List<String> reserves = const <String>[];
+  // Master+variant playlist answered (seatHighest evidence):
+  // quality may be labelled, but green still needs the
+  // segment probe — this flag never paints green by itself.
+  bool playlistProven = false;
+  // Probe attempts so far: a yellow (unknown) row may be
+  // re-probed once by the tail, never forced yellow forever.
+  int probeAttempts = 0;
   bool get isDirect => isDirectStreamUrl(url);
 
   /// Playable in the mini/fullscreen player: a watch stream, or a
@@ -249,6 +424,44 @@ class StreamOption {
   /// resolve timeout) used to count as hasStream, so auto-next
   /// never tried the next website while Play Now held HTML.
   bool get isReadyStream => isPlayable && !isLanding;
+}
+
+/// Duplicate-family identity for one stream: HDPlay4u reserve
+/// hosts share the /range/<token> path, MLBD pool hosts share
+/// the /(m|hly)/<token> path, re-signed twins share host+path.
+/// Host is ignored for the token shapes so reserves collapse
+/// to one queue row; quality+label keep real variants apart.
+String streamFamilyKey(String site, StreamOption o) {
+  final uri = Uri.tryParse(o.url.trim());
+  final path = uri?.path.toLowerCase() ?? '';
+  final label = o.label.toLowerCase().replaceAll('· reserve', '').trim();
+  String token;
+  if (RegExp(r'^/range/[a-z0-9_-]{40,}').hasMatch(path)) {
+    token = path.split('.').first;
+  } else if (RegExp(r'^/(m|hly)/[a-z0-9_-]{40,}$').hasMatch(path)) {
+    token = path;
+  } else {
+    token = '${uri?.host.toLowerCase() ?? ''}$path';
+  }
+  return '$site|$token|${o.quality}|$label';
+}
+
+/// Slow-HLS shapes (MLBD mlbd-hls master, HDPlay4u /range/
+/// master): each playlist hop measured 3.6-4.2s live, so
+/// probe/seat budgets sized for ordinary CDNs can never
+/// prove them. Shared shape test for probe caps + native
+/// MIME/landing gates (keep in sync).
+bool isSlowHlsShape(String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null) return false;
+  final path = uri.path.toLowerCase();
+  if (RegExp(r'^/range/[a-z0-9_-]{40,}(\.[a-z0-9]{2,5})?$')
+      .hasMatch(path)) {
+    return true;
+  }
+  return RegExp(r'^mlbd-hls(-[a-z0-9]+)?\.[a-z0-9-]+\.workers\.dev$')
+          .hasMatch(uri.host.toLowerCase()) &&
+      RegExp(r'^/(m|hly)/[a-z0-9_-]{40,}$').hasMatch(path);
 }
 
 /// A URL ExoPlayer can open as media: media extension in the PATH
@@ -464,7 +677,33 @@ double? _hlsVodSeconds(String text) {
   return seen ? total : null;
 }
 
+/// Verified probe with a hard overall deadline: green (2)
+/// only on playlist+segment / media-magic evidence, yellow
+/// (1) unknown/gated/timeout, red (0) proven dead. The old
+/// probe had no deadline (3 sequential heads, ~51s worst),
+/// so dots sat checking forever. Slow-HLS shapes get a
+/// longer deadline (master+variant+segment hops measured
+/// 3.6-4.2s each live); callers race first-green and never
+/// wait the whole deadline before playing.
 Future<int> probeStreamUrl(String url,
+    {String referer = '',
+    bool allowPreview = false,
+    Map<String, String> headers = const <String, String>{},
+    Duration? deadline}) async {
+  final cap = deadline ??
+      Duration(seconds: isSlowHlsShape(url) ? 14 : 6);
+  try {
+    return await _probeStreamUrlInner(url,
+            referer: referer,
+            allowPreview: allowPreview,
+            headers: headers)
+        .timeout(cap, onTimeout: () => 1);
+  } catch (_) {
+    return 1;
+  }
+}
+
+Future<int> _probeStreamUrlInner(String url,
     {String referer = '',
     bool allowPreview = false,
     Map<String, String> headers = const <String, String>{}}) async {
@@ -489,7 +728,14 @@ Future<int> probeStreamUrl(String url,
   // the full video: red, so it never paints green or wins Play Now.
   // Shorts pass allowPreview (the short IS the clip).
   if (isAdStreamUrl(url, allowPreview: allowPreview)) return 0;
-  final head = await _probeHead(url, referer, 65536, headers: headers);
+  // No Range on playlist-shaped URLs: some hosts 403 a ranged
+  // playlist fetch although the player (no Range on
+  // playlists) plays it; segments keep Range below.
+  final playlistShaped = isSlowHlsShape(url) ||
+      url.toLowerCase().contains('.m3u8') ||
+      url.toLowerCase().contains('.txt');
+  final head = await _probeHead(url, referer, 65536,
+      headers: headers, range: !playlistShaped);
   if (head == null) return 1; // timeout/transport != dead
   if (head.$1 == 404 || head.$1 == 410) return 0;
   if (head.$1 != 200 && head.$1 != 206) {
@@ -501,7 +747,10 @@ Future<int> probeStreamUrl(String url,
     final bodyText =
         String.fromCharCodes(head.$3.take(4096)).toLowerCase();
     if (RegExp(r'file deleted|file not found|link expired|'
-            r'this file (was|has been) (deleted|removed)')
+            r'this file (was|has been) (deleted|removed)|'
+            r'download quota|quota for this file|'
+            r'file is no longer available|'
+            r'expired or has been deleted')
         .hasMatch(bodyText)) {
       return 0;
     }
@@ -620,12 +869,23 @@ bool _mediaEvidence(String type, List<int> bytes) {
     return true;
   }
   if (bytes.isNotEmpty && bytes.first == 0x47) return true; // TS sync
-  final headText =
-      String.fromCharCodes(bytes.take(64)).trimLeft().toLowerCase();
-  if (headText.startsWith('<')) return false; // HTML error page
-  return type.contains('video') ||
-      type.contains('mpegurl') ||
-      type.contains('mp2t');
+  if (bytes.length > 4 &&
+      String.fromCharCodes(bytes.take(4)) == 'OggS') {
+    return true;
+  }
+  if (bytes.length > 3 &&
+      String.fromCharCodes(bytes.take(3)) == 'FLV') {
+    return true;
+  }
+  if (bytes.length > 12 &&
+      String.fromCharCodes(bytes.take(4)) == 'RIFF') {
+    return true; // AVI/WAV container
+  }
+  // A bare video/* content type is NOT evidence: disguised
+  // landing/error bodies ship with video types, and green
+  // must mean playlist+segment or media magic only. Unknown
+  // bytes stay yellow (may still play), never fake green.
+  return false;
 }
 
 String? _absProbe(String base, String rel) {
@@ -737,27 +997,116 @@ String showNorm(String s) {
 final RegExp _cleanTail = RegExp(
     r'\s+(19|20)\d{2}$|\s+(hindi|bangla|bengali|english|tamil|telugu|malayalam|kannada|korean|chinese|japanese|thai|turkish|dual audio|multi audio|dubbed|dubb|dub|org|original|download|with english subtitles|english subtitles|full episodes online with english subtitles|full episodes|kissasian|dramacool|watch online|online|hq|4k|2160p|1080p|720p|480p|web dl|bluray|hdrip|complete|completed|ongoing)$');
 
+/// Anime season/title aliases proven from catalogue + MAL/AniList
+/// synonyms (2026-12-27 Gintama audit): a season sold under its
+/// own name (Enchousen = Gintama Season 3, MAL synonym, AniList/
+/// MAL 15417) must key with the main series or Season 3 simply
+/// vanishes between Season 2 and 4; same-film alternate titles
+/// (The Very Final = The Final, 114129) must key together or
+/// search shows the same film twice. Norm title -> (key, season);
+/// season 0 = keep the row's own season.
+const Map<String, (String, int)> _animeTitleAliases = {
+  'gintama enchousen': ('gintama', 3),
+  'gintama the final chapter':
+      ('gintama movie 2 the final chapter be forever yorozuya', 0),
+  'gintama the very final': ('gintama the final', 0),
+  'yorinuke gintama': ('gintama yorinuki gintama san on theater 2d', 0),
+  'gintama mr ginpachi s zany class': ('gintama 3 z ginpachi sensei', 0),
+  // 'Final Season' carries no season number in the title, so
+  // only titles proven against the catalogue base seasons are
+  // aliased (audit 2026-12-27 §4: 12 keys; MF Ghost / Oshi no
+  // Ko / Jade Dynasty final numbering unproven, left apart).
+  'attack on titan final season': ('attack on titan', 4),
+  'attack on titan the final season': ('attack on titan', 4),
+  'attack on titan final season part 1': ('attack on titan', 4),
+  'attack on titan final season part 2': ('attack on titan', 4),
+  'attack on titan the final season part 3': ('attack on titan', 4),
+  'attack on titan final season final chapters':
+      ('attack on titan', 4),
+  'beastars final season': ('beastars', 3),
+  'beastars final season part 2': ('beastars', 3),
+  'fruits basket the final': ('fruits basket', 3),
+  'fruits basket the final season': ('fruits basket', 3),
+  'golden kamuy final season': ('golden kamuy', 5),
+  'my hero academia final season': ('my hero academia', 8),
+  'magia record puella magi madoka magica side story final season': (
+    'magia record puella magi madoka magica side story',
+    3
+  ),
+};
+
+/// Season an alias title really is (0 = not a season alias).
+int animeAliasSeason(String title) =>
+    _animeTitleAliases[showNorm(title)]?.$2 ?? 0;
+
+final RegExp _seasonTail = RegExp(
+    r'\s+(?:\d{1,2}(?:st|nd|rd|th)\s+season|season\s*(?:\d{1,2}|ii|iii|iv|v|vi|vii|viii|ix|x)|s\d{1,2}(?:e\d{1,4}(?:-e?\d{1,4})?)?)$');
+
+/// Named-season sequel suffix (audit 2026-12-27 §4: roman 56
+/// keys, bare-number 224 keys beside their base title):
+/// 'Overlord II' / 'Bungo Stray Dogs 4' is Season 2/4 of the
+/// base work, sold under its own name with meta season 1, so
+/// it keyed apart and the season vanished from the base
+/// title's selector. Returns (season, baseKey) or null.
+/// ANIME-SCOPED by the callers (row parsers / catalogue title
+/// resolution): globally stripping would merge film sequels
+/// ('Rocky II'). 'Part/Cour 2' is deliberately NOT a rule:
+/// it is usually a cour of the same season (Spy x Family
+/// Part 2 = S1 cour 2, real S2 exists separately), so seating
+/// it as a season collides with the real next season.
+(int, String)? animeNamedSeason(String title) {
+  final norm = showNorm(title);
+  // Real titles whose roman tail is a name, not a season:
+  // Lupin III is the character (S1 1971), Duel Masters
+  // Victory V is a named follow-up, not Season 5.
+  const exceptions = {'lupin iii', 'duel masters victory v'};
+  if (exceptions.contains(norm)) return null;
+  if (RegExp(r'\b(movie|film)\b').hasMatch(norm)) return null;
+  final m = RegExp(r'^(.+?)\s+(ii|iii|iv|v|vi|[2-9])$').firstMatch(norm);
+  if (m == null) return null;
+  final base = m.group(1)!;
+  final tail = m.group(2)!;
+  // Guards: a real base title (letters, not a bare number like
+  // '86 2'), and the tail must not complete a non-season
+  // phrase ('Episode II', 'Part 2' handled above by shape,
+  // 'Chapter 2', 'Volume 2', 'Act II').
+  if (base.length < 3 || !RegExp(r'[a-z]').hasMatch(base)) return null;
+  final lastWord = base.split(' ').last;
+  const blocked = {
+    'episode', 'part', 'cour', 'chapter', 'volume', 'act',
+    'book', 'movie', 'film', 'ova', 'special', 'season',
+  };
+  if (blocked.contains(lastWord)) return null;
+  const roman = {'ii': 2, 'iii': 3, 'iv': 4, 'v': 5, 'vi': 6};
+  final season = roman[tail] ?? int.parse(tail);
+  // Base key through the normal cleaner (season tails, double
+  // letters) so it matches the base title's own key exactly.
+  return (season, showCleanKey(base));
+}
+
+/// Title -> catalogue key with named-season/alias resolution:
+/// 'Overlord II' resolves to the 'overlord' work key. Movie
+/// callers must not use this for film sequels; catalogue
+/// methods guard by type before resolving.
+String showTitleKey(String title) =>
+    animeNamedSeason(title)?.$2 ?? showCleanKey(title);
+
 String showCleanKey(String title) {
+  final alias = _animeTitleAliases[showNorm(title)];
+  if (alias != null) return alias.$1;
   var t = showNorm(title).replaceAllMapped(
       RegExp(r'([aeo])\1+'), (m) => m.group(1)!);
   // Season is a card dimension, not part of the title key (part 19):
   // "X Season 2" / "X S02" must key with "X" so seasonCards() and
   // sourcesFor(season:) see every season. "Part 2" stays distinct.
-  t = t
-      .replaceAll(
-          RegExp(r'\s+(season\s*\d{1,2}|s\d{1,2}(e\d{1,4}(-e?\d{1,4})?)?)$'),
-          '')
-      .trim();
+  // Ordinal/roman seasons too: 740 anime rows are titled
+  // "X 2nd Season" and keyed apart from "X" (and from the same
+  // season on sites that write "X Season 2").
+  t = t.replaceAll(_seasonTail, '').trim();
   var prev = '';
   while (t.isNotEmpty && t != prev) {
     prev = t;
-    t = t
-        .replaceAll(_cleanTail, '')
-        .replaceAll(
-            RegExp(
-                r'\s+(season\s*\d{1,2}|s\d{1,2}(e\d{1,4}(-e?\d{1,4})?)?)$'),
-            '')
-        .trim();
+    t = t.replaceAll(_cleanTail, '').replaceAll(_seasonTail, '').trim();
   }
   return t;
 }
@@ -816,14 +1165,39 @@ bool badPoster(String url) {
 int seasonOfTitle(String title) {
   // SxxExx included: 169 movibd rows are titled "... S01E65" and
   // the bare sN pattern needs a word boundary after the digits, so
-  // those rows landed season 0 and merged every season.
+  // those rows landed season 0 and merged every season. Ordinal
+  // ("X 2nd Season", 740 anime rows whose meta season is 1
+  // because the site lists it as its own entry) and roman
+  // ("Season II") seasons count too, before any meta fallback.
   final m = RegExp(
-          r'\bs(\d{1,2})e\d{1,4}\b|\bseason\s*(\d{1,2})\b|\bs(\d{1,2})\b',
+          r'\bs(\d{1,2})e\d{1,4}\b|\b(\d{1,2})(?:st|nd|rd|th)\s+season\b|\bseason\s*(\d{1,2})\b|\bseason\s+(ii|iii|iv|v|vi|vii|viii|ix|x)\b|\bs(\d{1,2})\b',
           caseSensitive: false)
       .firstMatch(title);
   if (m == null) return 0;
-  return int.tryParse(m.group(1) ?? m.group(2) ?? m.group(3) ?? '') ?? 0;
+  const roman = {
+    'ii': 2, 'iii': 3, 'iv': 4, 'v': 5, 'vi': 6, 'vii': 7,
+    'viii': 8, 'ix': 9, 'x': 10,
+  };
+  final g = m.group(1) ?? m.group(2) ?? m.group(3) ?? m.group(5);
+  if (g != null) return int.tryParse(g) ?? 0;
+  return roman[m.group(4)?.toLowerCase()] ?? 0;
 }
+
+/// Card family of a row: movie vs series. Raw type splits one
+/// anime title into duplicate cards (MLBD files it 'anime',
+/// Anix/AnimeSuge 'tv', AnimeDekho a season-0 pack), while a
+/// same-title film must never merge into the series card
+/// (Taxi Driver lesson). MLBD anime films carry no season and
+/// say Movie/Film in the title; MLBD anime packs stay series.
+bool showIsMovieRow(ShowSource s) =>
+    s.type == 'movie' ||
+    (s.type == 'anime' &&
+        s.season == 0 &&
+        RegExp(r'\b(movie|film)\b').hasMatch(s.normTitle));
+
+String showGroupKey(ShowSource s, {int? season}) =>
+    '${s.key}|${showIsMovieRow(s) ? 'movie' : 'series'}'
+    '|${season ?? s.season}';
 
 // ---------------------------------------------------------------------------
 // B85 + gzip catalogue decoding (port of mlCatB85 in old index.html)
@@ -942,9 +1316,21 @@ String _posterFor(String site, String raw) {
   return badPoster(p) ? '' : p;
 }
 
-bool _dubFrom(String title, String meta, dynamic flag) {
+bool _dubFrom(String title, String meta, dynamic flag, [String spec = '']) {
   if (_i(flag) == 1) return true;
-  final hay = '$title ${meta.split('|').first}';
+  // AnimeLok proven multi-audio rows (465) carry the proof only
+  // in spec/meta ("a=hi+ja", "a~Multi-1") with dub flag 0 and no
+  // langs, so the DUB badge never showed for a real Hindi dub.
+  if (meta.contains('a~Multi')) return true;
+  final audio = RegExp(r'a=([a-z]{2}(?:\+[a-z]{2})+)').firstMatch(spec);
+  if (audio != null && audio.group(1)!.contains('+')) return true;
+  final metaHead = meta.split('|').first;
+  // "Hindi Dub + Japanese (verified)" is dub proof even when a
+  // collection run lost the flag; plain "English Sub" is not.
+  if (RegExp(r'\bdub\b', caseSensitive: false).hasMatch(metaHead)) {
+    return true;
+  }
+  final hay = '$title $metaHead';
   return RegExp(r'\b(dubbed|dual[- ]?audio|multi[- ]?audio|dual-aud)\b',
           caseSensitive: false)
       .hasMatch(hay);
@@ -975,7 +1361,15 @@ List<List<Object?>> parseMlcatData(dynamic rawData) {
     final title = cleanMlTitle(rawTitle);
     if (title.isEmpty) continue;
     final ty = _s(at(2, r)).trim().toLowerCase();
-    final season = _seasonOf(_i(at(3, r)));
+    var season = _seasonOf(_i(at(3, r)));
+    final aliasSeason = animeAliasSeason(title);
+    if (aliasSeason > 0) season = aliasSeason;
+    // Named-season anime sequel ('Overlord II' filed season 1):
+    // seat as its real season under the base key. Anime rows
+    // only — a film sequel ('Rocky II') keeps its own key.
+    final named =
+        ty == 'anime' && aliasSeason == 0 ? animeNamedSeason(title) : null;
+    if (named != null && season <= 1) season = named.$1;
     out.add([
       'movielinkbd',
       title,
@@ -1001,7 +1395,7 @@ List<List<Object?>> parseMlcatData(dynamic rawData) {
       // Cols 13/14: norm/key here in the isolate, not 87k regex
       // runs on the UI thread in _sourceFromRow after load.
       showNorm(title),
-      showCleanKey(title),
+      named?.$2 ?? showCleanKey(title),
     ]);
   }
   return out;
@@ -1059,6 +1453,8 @@ List<List<Object?>> parseSiteCatData(dynamic data) {
         normMeta.contains(' kooku ') ||
         RegExp(r'\b18\+').hasMatch(title);
     var season = seasonOfTitle(title);
+    final aliasSeason = animeAliasSeason(title);
+    if (aliasSeason > 0) season = aliasSeason;
     if (season == 0 && metaParts.length > 4) {
       season = _seasonOf(int.tryParse(metaParts[4]) ?? 0);
     }
@@ -1072,10 +1468,14 @@ List<List<Object?>> parseSiteCatData(dynamic data) {
     // source holds every season in the range, so it is an
     // all-season (0) source. Seating it as Season 1 dropped it
     // from the Season 2+ cards' Source lists entirely.
+    var isPack = false;
     if (metaParts.length > 5) {
       final from = int.tryParse(metaParts[4]) ?? 0;
       final to = int.tryParse(metaParts[5]) ?? 0;
-      if (from > 0 && to > from) season = 0;
+      if (from > 0 && to > from) {
+        season = 0;
+        isPack = true;
+      }
     }
     if (site == 'katdrama' && metaParts.length > 2) {
       // meta[2] 0/junk means "unknown", not Season 0: it must not
@@ -1088,11 +1488,64 @@ List<List<Object?>> parseSiteCatData(dynamic data) {
     // Type kept as collected (anime rows used to flatten to tv);
     // unknown/empty type (346 real rows) falls back by season/site.
     final rawType = _s(row[3]).trim().toLowerCase();
-    final type = rawType == 'movie'
+    var type = rawType == 'movie'
         ? 'movie'
         : rawType == 'anime' || animeSites.contains(site)
             ? (rawType == 'tv' || rawType == 'series' ? 'tv' : 'anime')
             : 'tv';
+    // AnimeLok rows are keyed by AniList id in the page path;
+    // a few Gintama rows carry the OTHER numbering scheme's
+    // season (97889 = 2017 12-ep = Season 5 here, not 4;
+    // 101925 = Silver Soul second half, not Season 4) or a
+    // bare series title for the 2010 film (7472, 95 min), and
+    // slug titles glue the season on (gintama3 = 15417
+    // Enchousen/Season 3, gintama4 = 20996/Season 4). Correct
+    // identity here so every site merges into one season card;
+    // display titles of the other sites are untouched.
+    if (site == 'animelok') {
+      final idm = RegExp(r'/anime/(\d+)').firstMatch(_s(row[5]));
+      switch (idm?.group(1)) {
+        case '15417':
+          title = 'Gintama Season 3';
+          season = 3;
+        case '20996':
+          title = 'Gintama Season 4';
+          season = 4;
+        case '97889':
+          title = 'Gintama Season 5';
+          season = 5;
+        case '101925':
+          title = 'Gintama.: Silver Soul Arc - Second Half War';
+          season = 1;
+        case '7472':
+          title = 'Gintama: The Movie 1 - Crimson Sakura Chapter';
+          type = 'movie';
+          season = 0;
+        default:
+          // Lowercase slug + glued season, no year/genre meta:
+          // ajin2, jewelpet2..7, major2..4. Titlecase real
+          // titles (Sacred7, DNA2, Tsugumomo2) never match.
+          final glued = RegExp(r'^([a-z]{2,})(\d{1,2})$').firstMatch(title);
+          if (glued != null &&
+              type != 'movie' &&
+              _yearOf(row[2]).isEmpty &&
+              (metaParts.length < 2 || metaParts[1].isEmpty)) {
+            season = int.parse(glued.group(2)!);
+            title = '${glued.group(1)} Season $season';
+          }
+      }
+    }
+    // Named-season anime sequel ('Overlord II' / 'Bungo Stray
+    // Dogs 4', meta season 1): real season + base key, so the
+    // base title's selector lists it. Anime series rows only;
+    // a multi-season pack keeps season 0 (all-season source)
+    // under the base key.
+    final named = type != 'movie' &&
+            aliasSeason == 0 &&
+            (animeSites.contains(site) || rawType == 'anime')
+        ? animeNamedSeason(title)
+        : null;
+    if (named != null && !isPack && season <= 1) season = named.$1;
     out.add([
       site,
       title,
@@ -1101,14 +1554,14 @@ List<List<Object?>> parseSiteCatData(dynamic data) {
       _i(row[4]),
       _pageUrl(origin, row[5]),
       _posterFor(site, _s(row[6])),
-      _dubFrom(title, meta, row[7]) ? 1 : 0,
+      _dubFrom(title, meta, row[7], row.length > 8 ? _s(row[8]) : '') ? 1 : 0,
       season,
       row.length > 8 ? _s(row[8]) : '',
       meta,
       metaParts.length > 8 ? metaParts[8] : '',
       adultFlag ? 1 : 0,
       showNorm(title), // col 13, see parseMlcat
-      showCleanKey(title), // col 14
+      named?.$2 ?? showCleanKey(title), // col 14
     ]);
   }
   return out;
@@ -1996,7 +2449,23 @@ List<ShowSource> sortSources(List<ShowSource> list,
     if (r != 0) return r;
     // Proven video and a poster first inside the same site.
     if (a.hasVideo != b.hasVideo) return a.hasVideo ? -1 : 1;
-    return a.title.compareTo(b.title);
+    final t = a.title.compareTo(b.title);
+    if (t != 0) return t;
+    // Deterministic identity tie-break (Dart sort is not
+    // stable): equal-rank rows must not shuffle card
+    // year/season between builds.
+    final y = showYearOf(a.year).compareTo(showYearOf(b.year));
+    if (y != 0) return y;
+    // Season-exact row before a season-0 pack/unknown row of
+    // the same site: the pack sorted first (season 0 < 3) and
+    // _miniEpisode's one-job-per-site pick then resolved the
+    // unknown-season page instead of this season's own page.
+    if ((a.season == 0) != (b.season == 0)) {
+      return a.season == 0 ? 1 : -1;
+    }
+    final sn = a.season.compareTo(b.season);
+    if (sn != 0) return sn;
+    return a.pageUrl.compareTo(b.pageUrl);
   });
   return out;
 }
@@ -2252,6 +2721,7 @@ class ShowCatalogue {
   final Map<String, int> counts;
   // Null = shed under memory pressure; rebuilt lazily from sources.
   Map<String, List<ShowSource>>? _byKey;
+  final Map<String, String> _groupKeyCache = {};
 
   Map<String, List<ShowSource>> get _keyIndex {
     var m = _byKey;
@@ -2289,6 +2759,7 @@ class ShowCatalogue {
   /// next sourcesFor/seasonCards lazily rebuilds the index.
   void shedMemory() {
     _byKey = null;
+    _groupKeyCache.clear();
     // Browse/platform caches hold up to 1500-item lists referencing
     // sources; keeping them through memory pressure defeated the shed.
     _browseCache.clear();
@@ -2527,15 +2998,412 @@ class ShowCatalogue {
   }
 
   /// Every catalogue source for a title, priority ordered (parts 11-16).
+  /// Card group identity = key|family|effective-season|era
+  /// (merge + anime lanes): family is movie vs series
+  /// ([showIsMovieRow]), so MLBD 'anime' merges with Anix 'tv'
+  /// into one card per title+season and an anime season-0
+  /// pack seats as Season 1 ([_effectiveSeason]), while the
+  /// same-title film stays its own card. Era is the
+  /// dated-year cluster (chain gap <=3) of same-family,
+  /// same-effective-season rows: King Kong 1933/1976/2005,
+  /// Hunter x Hunter 1999/2011 and Psycho eras become
+  /// separate cards instead of one mixed card. Undated rows
+  /// join the single dated cluster when exactly one exists,
+  /// else their own era-0 card (ambiguous rows never merge
+  /// into every era). Cached: browse scans call this per row
+  /// over ~87k sources.
+  String _groupKey(ShowSource s) {
+    final ck = '${s.site}|${s.pageUrl}|${s.key}|${s.type}|'
+        '${s.season}|${s.year}|${s.normTitle}';
+    final cached = _groupKeyCache[ck];
+    if (cached != null) return cached;
+    final effSeason = _effectiveSeason(s);
+    final pool = _keyIndex[s.key] ?? <ShowSource>[s];
+    final years = <int>{
+      for (final x in pool)
+        if (showIsMovieRow(x) == showIsMovieRow(s) &&
+            _effectiveSeason(x) == effSeason &&
+            showYearOf(x.year) > 0)
+          showYearOf(x.year),
+    }.toList()
+      ..sort();
+    final clusters = <List<int>>[];
+    for (final y in years) {
+      if (clusters.isEmpty || y - clusters.last.last > 3) {
+        clusters.add([y]);
+      } else {
+        clusters.last.add(y);
+      }
+    }
+    final sy = showYearOf(s.year);
+    var era = 0;
+    if (sy > 0) {
+      for (final c in clusters) {
+        if (c.contains(sy)) {
+          era = c.first;
+          break;
+        }
+      }
+    } else if (clusters.length == 1) {
+      era = clusters.first.first;
+    }
+    return _groupKeyCache[ck] =
+        '${showGroupKey(s, season: effSeason)}|y$era';
+  }
+
+  /// Rival eras under one key+family: same season bucket
+  /// (0/1 together) dated >3 years apart = different works
+  /// (remakes), while a long series' later seasons are not
+  /// rivals of its Season 1.
+  bool _hasRivalEra(List<ShowSource> hits) {
+    final byBucket = <int, List<int>>{};
+    for (final x in hits) {
+      final sy = showYearOf(x.year);
+      if (sy == 0) continue;
+      (byBucket[x.season <= 1 ? 1 : x.season] ??= []).add(sy);
+    }
+    for (final ys in byBucket.values) {
+      ys.sort();
+      if (ys.last - ys.first > 3) return true;
+    }
+    return false;
+  }
+
+
+  /// Work-era season rows (anime one-card completeness, Ruposh
+  /// 2026-12-27 + audit §5): every card of a work — S1, late
+  /// season, season-0 pack, MLBD-only, alias/named-season —
+  /// must reach EVERY season, so identity is the work's era
+  /// cluster, not the entry card's year ±tol. The old guard
+  /// was forward-only: Gintama S4/S5 cards lost S2, Fairy Tail
+  /// S8 lost S2-7, MHA S7 (card year 2016) lost S8.
+  ///
+  /// Returns season -> rows for the work anchored by
+  /// ([anchorYear], [anchorSeason]), plus season 0 = the
+  /// work's pack/unknown rows; null when rival eras exist and
+  /// the anchor matches none (caller keeps the old guards).
+  /// A single-work title always resolves, whatever junk year
+  /// the entry card carries — there is no rival to confuse.
+  ///
+  /// Rival eras (remakes) anchor at Season 1 only: a remake
+  /// starts at S1 (Hunter x Hunter 1999/2011, Doraemon
+  /// 1979/2005), while a late-season year split is junk year
+  /// evidence (MLBD Fairy Tail S8 2026, Tokyo Ghoul S2 2026,
+  /// MHA S7 filed 2016) and must not split the work. Each
+  /// later season's era clusters (chain gap >3) are assigned
+  /// to works order-matched when counts agree, else by
+  /// closest year progression — so the 2011 work's seasons
+  /// never seat on the 1999 work and vice versa. A thin
+  /// single-site S1 cluster with no later seasons is a junk
+  /// year on the real work, not a remake, and merges back.
+  Map<int, List<ShowSource>>? _workSeasonRows(
+      String key, String type, int anchorSeason, int anchorYear) {
+    if (type == 'movie' || key.isEmpty) return null;
+    final pool = <ShowSource>[
+      for (final s in _keyIndex[key] ?? const <ShowSource>[])
+        if (!showIsMovieRow(s)) s,
+    ];
+    if (pool.isEmpty) return null;
+    final dated = <int, List<ShowSource>>{};
+    final undated = <int, List<ShowSource>>{};
+    final packs = <ShowSource>[];
+    for (final s in pool) {
+      if (s.season <= 0) {
+        packs.add(s);
+      } else if (showYearOf(s.year) > 0) {
+        (dated[s.season] ??= []).add(s);
+      } else {
+        (undated[s.season] ??= []).add(s);
+      }
+    }
+    final seasons = <int>{...dated.keys, ...undated.keys}.toList()
+      ..sort();
+    if (seasons.isEmpty) {
+      // Pack/unknown only: the pack is the whole work.
+      return {0: packs};
+    }
+    // Era clusters per season: chain gap <=3 (same rule as
+    // _groupKey), each cluster = (loYear, hiYear, years).
+    final clusters = <int, List<(int, int, Set<int>)>>{};
+    for (final sn in seasons) {
+      final years = <int>{
+        for (final s in dated[sn] ?? const <ShowSource>[])
+          showYearOf(s.year),
+      }.toList()
+        ..sort();
+      final list = <(int, int, Set<int>)>[];
+      for (final y in years) {
+        if (list.isEmpty || y - list.last.$2 > 3) {
+          list.add((y, y, {y}));
+        } else {
+          final last = list.removeLast();
+          list.add((last.$1, y, {...last.$3, y}));
+        }
+      }
+      clusters[sn] = list;
+    }
+    // Works: season -> assigned cluster indices, plus the last
+    // assigned (season, hiYear) for progression scoring.
+    final works = <Map<int, Set<int>>>[];
+    final lastAt = <(int, int)>[]; // (season, hiYear)
+    final s1Clusters = clusters[1] ?? const <(int, int, Set<int>)>[];
+    // Era groups of S1 clusters: only a >=10-year gap splits
+    // works (remake: HxH 2001->2011, Berserk 1997->2016).
+    // A closer S1 cluster is a sequel/special filed as S1
+    // (Dog Days'' 2015 = S3, Devil Part-Timer!! 2022 = S2,
+    // Re:Zero S1 rows 2020/2026) — same work, all seasons.
+    final eraGroups = <List<int>>[];
+    for (var i = 0; i < s1Clusters.length; i++) {
+      if (eraGroups.isEmpty ||
+          s1Clusters[i].$1 - s1Clusters[eraGroups.last.last].$2 >=
+              10) {
+        eraGroups.add([i]);
+      } else {
+        eraGroups.last.add(i);
+      }
+    }
+    if (eraGroups.length <= 1) {
+      // Single work: every cluster of every season is its own
+      // (late-season junk years included as sources).
+      works.add({
+        for (final sn in seasons)
+          if ((clusters[sn]?.isNotEmpty ?? false))
+            sn: {for (var i = 0; i < clusters[sn]!.length; i++) i},
+      });
+      lastAt.add((seasons.last, 0));
+    } else {
+      for (final group in eraGroups) {
+        works.add({1: {...group}});
+        lastAt.add((1, s1Clusters[group.last].$2));
+      }
+      for (final sn in seasons.where((x) => x > 1)) {
+        final list = clusters[sn]!;
+        if (list.isEmpty) continue;
+        if (list.length == works.length) {
+          // Order match: k-th era cluster -> k-th work
+          // (remake eras stay in year order every season).
+          for (var i = 0; i < list.length; i++) {
+            works[i][sn] = {i};
+            lastAt[i] = (sn, list[i].$2);
+          }
+          continue;
+        }
+        for (var ci = 0; ci < list.length; ci++) {
+          final c = list[ci];
+          var bestGap = 1 << 30;
+          final gaps = <int>[];
+          for (var wi = 0; wi < works.length; wi++) {
+            final anchorC = s1Clusters[
+                works[wi][1]!.reduce((a, b) => a < b ? a : b)];
+            // Cluster much earlier than the work's anchor era
+            // cannot be that work's later season.
+            if (anchorC.$1 > c.$2 + 3) {
+              gaps.add(1 << 30);
+              continue;
+            }
+            final gap = c.$1 - lastAt[wi].$2;
+            gaps.add(gap < -3 ? 1 << 30 : gap);
+            if (gaps.last < bestGap) bestGap = gaps.last;
+          }
+          if (bestGap >= (1 << 30)) {
+            // Before every anchor: earliest work only.
+            (works.first[sn] ??= {}).add(ci);
+            continue;
+          }
+          // Closest progression wins; near-ties seat on both
+          // (ambiguous year evidence — completeness over a
+          // guessed era, same-season rival clusters still
+          // never merge into one Source list).
+          for (var wi = 0; wi < works.length; wi++) {
+            if (gaps[wi] <= bestGap + 2) {
+              (works[wi][sn] ??= {}).add(ci);
+              if (sn > lastAt[wi].$1) lastAt[wi] = (sn, c.$2);
+            }
+          }
+        }
+      }
+      // Thin junk-year S1 work: only S1, single site, while
+      // another work carries the seasons — a misdated row of
+      // the real work (MLBD year = latest season year), not a
+      // remake. Merge its cluster into the fullest work so
+      // that card opens every season too.
+      for (var wi = works.length - 1; wi >= 0; wi--) {
+        if (works.length <= 1 || works[wi].length > 1) continue;
+        final years = <int>{
+          for (final ci in works[wi][1]!) ...s1Clusters[ci].$3,
+        };
+        final sites = <String>{
+          for (final s in dated[1] ?? const <ShowSource>[])
+            if (years.contains(showYearOf(s.year))) s.site,
+        };
+        if (sites.length >= 2) continue;
+        var fullest = -1;
+        for (var oi = 0; oi < works.length; oi++) {
+          if (oi != wi &&
+              (fullest < 0 ||
+                  works[oi].length > works[fullest].length)) {
+            fullest = oi;
+          }
+        }
+        if (fullest < 0 || works[fullest].length <= 1) continue;
+        (works[fullest][1] ??= {}).addAll(works[wi][1]!);
+        works.removeAt(wi);
+        lastAt.removeAt(wi);
+      }
+    }
+    // Choose the anchored work.
+    var chosen = -1;
+    if (works.length == 1) {
+      chosen = 0;
+    } else if (anchorYear > 0) {
+      final anime = pool.any((s) => s.isAnime);
+      final tol = anime ? 3 : 1;
+      var bestScore = 1 << 30;
+      for (var wi = 0; wi < works.length; wi++) {
+        for (final e in works[wi].entries) {
+          for (final ci in e.value) {
+            for (final y in clusters[e.key]![ci].$3) {
+              final dy = (y - anchorYear).abs();
+              if (dy > tol) continue;
+              // Prefer the work whose matching season sits
+              // closest to the anchor season (entry S5 2011
+              // of the remake vs original S4 2011).
+              final score = dy * 10 +
+                  (anchorSeason > 0
+                      ? (e.key - anchorSeason).abs()
+                      : 0);
+              if (score < bestScore) {
+                bestScore = score;
+                chosen = wi;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (chosen < 0) return null;
+    final work = works[chosen];
+    final out = <int, List<ShowSource>>{};
+    var workLo = 1 << 30;
+    var workHi = 0;
+    for (final sn in seasons) {
+      final cis = work[sn];
+      final rows = <ShowSource>[];
+      if (cis != null && cis.isNotEmpty) {
+        final years = <int>{
+          for (final ci in cis) ...clusters[sn]![ci].$3,
+        };
+        for (final ci in cis) {
+          if (clusters[sn]![ci].$1 < workLo) {
+            workLo = clusters[sn]![ci].$1;
+          }
+          if (clusters[sn]![ci].$2 > workHi) {
+            workHi = clusters[sn]![ci].$2;
+          }
+        }
+        rows.addAll([
+          for (final s in dated[sn] ?? const <ShowSource>[])
+            if (years.contains(showYearOf(s.year))) s,
+        ]);
+      }
+      // Undated rows seat only when unambiguous: no rival
+      // cluster that season, or no dated cluster at all (the
+      // undated row is the season's only evidence). House
+      // rule: ambiguous undated rows never guess an era when
+      // dated rival rows exist.
+      if ((clusters[sn]?.isEmpty ?? true) ||
+          (cis != null &&
+              cis.isNotEmpty &&
+              (clusters[sn]?.length ?? 0) <= 1)) {
+        rows.addAll(undated[sn] ?? const <ShowSource>[]);
+      }
+      if (rows.isNotEmpty) out[sn] = rows;
+    }
+    // Pack/unknown rows: undated always; dated only inside
+    // the work's year span (+tol) when rival works exist, so
+    // a remake pack never seats on the original. Single work:
+    // every pack is this work's.
+    final packRows = <ShowSource>[
+      for (final s in packs)
+        if (works.length == 1 ||
+            showYearOf(s.year) == 0 ||
+            (showYearOf(s.year) >= workLo - 3 &&
+                showYearOf(s.year) <= workHi + 3))
+          s,
+    ];
+    if (packRows.isNotEmpty) out[0] = packRows;
+    return out;
+  }
+
+  /// Seasons proven only by a season-0 pack spec
+  /// (AnimeDekho/HDPlay4u "1:1-26;3:1-13"); other sites'
+  /// specs are not season maps, so they prove nothing here.
+  List<int> _packSpecSeasons(ShowSource s) {
+    if (s.season != 0 ||
+        (s.site != 'animedekho' && s.site != 'hdplay4u')) {
+      return const [];
+    }
+    final out = <int>[];
+    for (final part in s.spec.split(';')) {
+      final sn = int.tryParse(part.split(':').first.trim()) ?? 0;
+      if (sn > 0 && sn <= 99 && !out.contains(sn)) out.add(sn);
+    }
+    return out;
+  }
+
+  /// Every season number of the work anchored by
+  /// ([year], [season]) — for the card 'N Seasons' label and
+  /// the mini selector union. Falls back to the union of
+  /// catalogued seasons when rival eras make the anchor
+  /// ambiguous (season numbers only, never merged sources).
+  List<int> seasonNumbers(String title,
+      {String type = 'tv', String year = '', int season = 0}) {
+    final key = type == 'movie' ? showCleanKey(title) : showTitleKey(title);
+    if (key.isEmpty) return const [];
+    final work =
+        _workSeasonRows(key, type, season, showYearOf(year));
+    if (work != null) {
+      return <int>{
+        for (final sn in work.keys)
+          if (sn > 0) sn,
+        for (final p in work[0] ?? const <ShowSource>[])
+          ..._packSpecSeasons(p),
+      }.toList()
+        ..sort();
+    }
+    final out = <int>{
+      for (final s in _keyIndex[key] ?? const <ShowSource>[])
+        if (!showIsMovieRow(s) && s.season > 0) s.season,
+      for (final s in _keyIndex[key] ?? const <ShowSource>[])
+        if (!showIsMovieRow(s)) ..._packSpecSeasons(s),
+    }.toList()
+      ..sort();
+    return out;
+  }
+
   /// DeeptoPlay exception: a Deepto Play title plays from Deepto Play,
   /// backup only MovieLinkBD + MLSBD.
   List<ShowSource> sourcesFor(String title,
       {String year = '',
       String type = '',
       int season = 0,
+      int cardSeason = 0,
       String preferredSite = '',
       bool deeptoPlay = false}) {
-    final key = showCleanKey(title);
+    // (season reassigned for alias titles below)
+    final key = type == 'movie' ? showCleanKey(title) : showTitleKey(title);
+    // An alias title opened from old history/continue ("Gintama:
+    // Enchousen", stored season 1) is really Season 3: its own
+    // season wins or the season filter below seats Season 1
+    // sources on the Season 3 detail. Same for a named-season
+    // title ('Overlord II' stored season 1); an explicit
+    // selector target season (>1) always wins over the name.
+    final aliasSeason = animeAliasSeason(title);
+    if (aliasSeason > 0 && season <= 1) season = aliasSeason;
+    if (aliasSeason == 0 && season <= 1) {
+      final named = animeNamedSeason(title);
+      if (named != null) season = named.$1;
+    }
     // Non-Latin titles clean to an empty key; matching '' would merge
     // every empty-key row into one wrong card. Caller falls back to
     // the card's own sources.
@@ -2578,14 +3446,18 @@ class ShowCatalogue {
             hits.where((s) => s.season == 0 || s.season == season).toList();
         if (m.any((s) => s.site == 'deeptoplay')) hits = m;
       }
-      // Type guard inside the exception: a Deepto film must not merge
-      // a same-name series backup (or vice versa) when a same-type
-      // backup exists. The Deepto row itself is never dropped here.
-      if (type == 'movie' || type == 'tv') {
-        final m = hits
-            .where((s) => s.site == 'deeptoplay' || s.type == type)
+      // Symmetric type guard inside the exception: a Deepto
+      // film must not merge a same-name series backup, and a
+      // Deepto series must not merge the same-name film, even
+      // when no same-type backup exists (the old anti-empty
+      // condition re-seated the other work). The Deepto row
+      // itself is never dropped here.
+      if (type == 'movie' || type == 'tv' || type == 'anime') {
+        hits = hits
+            .where((s) =>
+                s.site == 'deeptoplay' ||
+                showFamilyMatchesRow(type, season, s, cardTitle: title))
             .toList();
-        if (m.any((s) => s.site != 'deeptoplay')) hits = m;
       }
       // MLSBD has zero rows in mlcat/sitecat/newcat/newcat2
       // (harness-counted), so the part-14 backup "MLBD + MLSBD"
@@ -2620,7 +3492,41 @@ class ShowCatalogue {
           [for (final s in hits) if (!isHiddenUrl(s.pageUrl)) s],
           preferredSite: 'deeptoplay');
     }
-    final y = int.tryParse(year) ?? 0;
+    final y = showYearOf(year);
+    // Symmetric family guard FIRST, no anti-empty fallback
+    // when the caller stated a type: a series card must
+    // never seat the same-title film (Taxi Driver 1976 as
+    // Series Ep 1), a movie card never the series. An empty
+    // result is honest; detail falls back to the card's own
+    // identity-guarded sources.
+    if (type == 'movie' || type == 'tv' || type == 'anime') {
+      hits = hits
+          .where((s) =>
+              showFamilyMatchesRow(type, season, s, cardTitle: title))
+          .toList();
+    }
+    // Work-era seating (one-card completeness): when the work
+    // resolves, this season's sources are exactly its era
+    // cluster rows + its pack rows, whichever card/season/year
+    // the user entered from. The year guard below is only the
+    // fallback for rival eras with an unmatched anchor (and
+    // movie/untyped non-anime calls).
+    var workSeated = false;
+    if (season > 0 &&
+        (type == 'tv' ||
+            type == 'anime' ||
+            (type.isEmpty && hits.any((s) => s.isAnime)))) {
+      final work = _workSeasonRows(
+          key, type.isEmpty ? 'tv' : type, season, y);
+      if (work != null) {
+        final allowed = <ShowSource>{
+          ...?work[season],
+          ...?work[0],
+        };
+        hits = [for (final s in hits) if (allowed.contains(s)) s];
+        workSeated = true;
+      }
+    }
     // Anime sites year a title by its season/airing year, not the
     // series year (Demon Slayer S1: Anix/AnimeSuge 2019, ToonWorld
     // Season 1 row 2021), so the ±1 guard dropped real anime-site
@@ -2629,24 +3535,85 @@ class ShowCatalogue {
     // every other row keeps ±1 (remake safety: same-title anime
     // remakes are a decade apart, e.g. Hunter x Hunter 1999/2011).
     final animeTitle = type == 'anime' || hits.any((s) => s.isAnime);
-    // Junk year (0 / far future from a static/TMDB row) must not
-    // filter the real sources out; only a plausible year narrows.
-    if (y >= 1900 && y <= DateTime.now().year + 5) {
-      final near = hits.where((s) {
-        final sy = int.tryParse(s.year) ?? 0;
-        final tol = animeTitle && animeSites.contains(s.site) ? 3 : 1;
-        return sy == 0 || (sy - y).abs() <= tol;
+    if (!workSeated && y > 0) {
+      bool nearRow(ShowSource s) {
+        final sy = showYearOf(s.year);
+        if (sy == 0) return false;
+        var tol = animeTitle && animeSites.contains(s.site) ? 3 : 1;
+        // Cross-season pick from a season card: [year] is the
+        // ENTRY season's year (Gintama S3 card = 2012) while
+        // [season] is the target (S1 = 2006). The flat ±3/±1
+        // guard dropped every dated target-season source, so
+        // chips showed but nothing played. Allow the same
+        // 3-years-per-season drift showSeasonContinuation
+        // already trusts, in both directions; same-season
+        // remake eras (cardSeason == season) keep the flat tol.
+        if (cardSeason > 0 && season > 0 && cardSeason != season) {
+          final drift = 3 * (season - cardSeason).abs() + 2;
+          if (drift > tol) tol = drift;
+        }
+        return (sy - y).abs() <= tol ||
+            showSeasonContinuation(
+                cardYear: y, cardSeason: season, s: s);
+      }
+
+      final hasNear = hits.any(nearRow);
+      // Rival = dated row of another era, not an earlier
+      // season of this same series (Wednesday S1 2022 rows
+      // must not make the undated HDPlay4u pack ambiguous
+      // on the S2 2025 card).
+      bool rivalRow(ShowSource s) {
+        final sy = showYearOf(s.year);
+        if (sy == 0 || nearRow(s)) return false;
+        // Another season's dated row is not a rival ERA of the
+        // target season (the season filter removes it below);
+        // counting it as rival dropped the undated pack /
+        // AnimeLok rows from cross-season Source lists.
+        if (season > 0 && s.season > 0 && s.season != season) {
+          return false;
+        }
+        final effSeason = s.season == 0 ? 1 : s.season;
+        if (s.type != 'movie' &&
+            season > 1 &&
+            effSeason < season &&
+            sy < y &&
+            y - sy <= 3 * (season - effSeason) + 2) {
+          return false;
+        }
+        return true;
+      }
+
+      final hasRival = hits.any(rivalRow);
+      // Dated rival-era rows always leave. Undated rows are
+      // ambiguous only when a rival era exists AND near dated
+      // rows remain to carry the detail; otherwise they are
+      // this work's own rows (KatDrama/KissAsian Taxi Driver,
+      // HDPlay4u Wednesday pack) and stay.
+      hits = hits.where((s) {
+        if (showYearOf(s.year) > 0) return nearRow(s);
+        return !(hasRival && hasNear);
       }).toList();
-      if (near.isNotEmpty) hits = near;
+    } else if (!workSeated &&
+        (type == 'movie' || type == 'tv' || type == 'anime')) {
+      // Undated card over rival eras: dated rows of every era
+      // would merge into one detail. Keep the undated rows
+      // (the card's own shape) when they exist; a purely
+      // dated pool keeps the old behaviour rather than
+      // emptying Where. (Type identity both ways — film card
+      // film rows only incl. MLBD anime films, series card
+      // series rows only — is the row-aware family guard
+      // above, applied before the year guard with no
+      // anti-empty fallback.)
+      if (_hasRivalEra(hits) &&
+          hits.any((s) => showYearOf(s.year) == 0)) {
+        hits = hits.where((s) => showYearOf(s.year) == 0).toList();
+      }
     }
-    if (type == 'movie') {
-      final m = hits.where((s) => s.type != 'tv').toList();
-      if (m.isNotEmpty) hits = m;
-    }
-    if (season > 0) {
-      final m =
+    if (!workSeated && season > 0) {
+      // No anti-empty fallback: another season's rows are
+      // not this season's sources (Wednesday S2 as Ep 1).
+      hits =
           hits.where((s) => s.season == 0 || s.season == season).toList();
-      if (m.isNotEmpty) hits = m;
     }
     final anime = type == 'anime' || hits.any((s) => s.isAnime);
     // KatDrama primary (part 16): a browse-row preferredSite (usually
@@ -2705,7 +3672,11 @@ class ShowCatalogue {
     }
     if (poster.isEmpty) {
       for (final s in sorted) {
-        if (!badPoster(s.poster)) {
+        // Poster only from the same family: the film's poster
+        // on a series card is the same identity leak as its
+        // year (Taxi Driver).
+        if (!badPoster(s.poster) &&
+            showIsMovieRow(s) == showIsMovieRow(first)) {
           poster = s.poster;
           break;
         }
@@ -2713,16 +3684,42 @@ class ShowCatalogue {
     }
     var year = first.year;
     if (year.isEmpty) {
+      // Borrow only within identity: same family, preferring
+      // this season's rows (S2 card = S2 year), else the
+      // season-<=1 start year (undated Taxi Driver series
+      // card = 2021, never the film's 1976), else the
+      // earliest same-family year. Rank order alone borrowed
+      // whichever MLBD row the unstable sort left first.
+      ShowSource? best;
+      var bestYear = 0;
       for (final s in sorted) {
-        if (s.year.isEmpty) continue;
+        if (showIsMovieRow(s) != showIsMovieRow(first)) continue;
+        final sy = showYearOf(s.year);
+        if (sy == 0) continue;
         // A future year borrowed from a backup with no video
         // proof labelled an old/undated card as an unreleased
         // title (problem 39); proven future rows keep theirs.
-        final sy = int.tryParse(s.year) ?? 0;
         if (sy > DateTime.now().year && !s.hasVideo) continue;
-        year = s.year;
-        break;
+        final seasonFit = first.type == 'movie'
+            ? 0
+            : first.season > 1
+                ? (s.season == first.season ? 0 : 1)
+                : (s.season <= 1 ? 0 : 1);
+        final bestFit = best == null
+            ? 9
+            : first.type == 'movie'
+                ? 0
+                : first.season > 1
+                    ? (best.season == first.season ? 0 : 1)
+                    : (best.season <= 1 ? 0 : 1);
+        if (best == null ||
+            seasonFit < bestFit ||
+            (seasonFit == bestFit && sy < bestYear)) {
+          best = s;
+          bestYear = sy;
+        }
       }
+      if (best != null) year = best.year;
     }
     // Card shows "Season N" separately; don't repeat it in the title.
     // A title that IS only "Season 2" must not strip to an empty card.
@@ -2735,15 +3732,84 @@ class ShowCatalogue {
               '')
           .trim();
       if (stripped.isNotEmpty) cardTitle = stripped;
+      // Named-season title ('Overlord II', 'Bungo Stray Dogs
+      // 4') / proven Final Season alias: card title is the
+      // base work, season shows separately like 'Season N'.
+      if (animeNamedSeason(cardTitle) != null) {
+        final base = cardTitle
+            .replaceAll(
+                RegExp(r'\s*[-–:]?\s*(ii|iii|iv|v|vi|[2-9])\s*$',
+                    caseSensitive: false),
+                '')
+            .trim();
+        if (base.isNotEmpty) cardTitle = base;
+      } else if (animeAliasSeason(first.title) > 0) {
+        final base = cardTitle
+            .replaceAll(
+                RegExp(
+                    r'\s*[-–:,]?\s*(the\s+)?final(\s+season)?'
+                    r'(\s*,?\s*part\s*\d)?\s*$',
+                    caseSensitive: false),
+                '')
+            .trim();
+        if (base.isNotEmpty) cardTitle = base;
+      }
     }
+    // A merged group can seat a season-0 pack source first
+    // (AnimeDekho ahead of MLBD): the card is still Season 1.
+    var cardSeason = first.season;
+    if (cardSeason == 0) {
+      for (final s in sorted) {
+        if (s.season > 0) {
+          cardSeason = s.season;
+          break;
+        }
+      }
+    }
+    // Pack seated first carries the pack/latest year; the
+    // card is this season, so its year is this season's
+    // earliest dated row year when one exists.
+    if (first.season == 0 && cardSeason > 0) {
+      var seasonYear = 0;
+      for (final s in sorted) {
+        if (s.season != cardSeason) continue;
+        final sy = showYearOf(s.year);
+        if (sy > 0 && (seasonYear == 0 || sy < seasonYear)) {
+          seasonYear = sy;
+        }
+      }
+      if (seasonYear > 0) year = '$seasonYear';
+    }
+    // Whole-work season list for anime cards (label + mini
+    // selector): every duplicate/site/season card carries it,
+    // entry season stays this card's season.
+    final seasons = first.type != 'movie' &&
+            sorted.any((s) => s.isAnime) &&
+            !showIsMovieRow(first)
+        ? seasonNumbers(cardTitle,
+            type: first.type, year: year, season: cardSeason)
+        : const <int>[];
     return ShowItem(
       title: cardTitle,
       year: year,
       type: first.type,
       poster: poster,
-      season: first.season,
+      season: cardSeason,
       sources: sorted,
+      seasons: seasons,
     );
+  }
+
+  /// Season a card seats as: an anime season-0 pack/unknown row
+  /// (AnimeDekho multi-season pack, AnimeLok undated row) joins
+  /// the Season 1 card when one exists instead of showing as a
+  /// duplicate season-less card beside it. Its sources still
+  /// reach later seasons through sourcesFor (season 0 matches
+  /// every season there).
+  int _effectiveSeason(ShowSource s) {
+    if (s.season != 0 || showIsMovieRow(s) || !s.isAnime) return s.season;
+    final sib = _keyIndex[s.key] ?? const <ShowSource>[];
+    return sib.any((x) => x.season == 1 && !showIsMovieRow(x)) ? 1 : 0;
   }
 
   /// Repeat-query cache (24-entry LRU): search() scans all ~87k
@@ -2848,18 +3914,36 @@ class ShowCatalogue {
       }
     }
     final titleQ = words.join(' ');
-    final cleanQ = showCleanKey(capped);
+    final cleanQ = showTitleKey(capped);
+    // Alias/named-season query ("gintama enchousen",
+    // "overlord ii") ranks its real season first, same as an
+    // explicit "season 3" query; the card still opens with
+    // every season in the selector.
+    if (querySeason == 0) querySeason = animeAliasSeason(capped);
+    if (querySeason == 0) {
+      querySeason = animeNamedSeason(capped)?.$1 ?? 0;
+    }
     final groups = <String, List<ShowSource>>{};
     final score = <String, int>{};
     final yearHit = <String, bool>{};
+    // Year clusters ride in the group key era (see _groupKey):
+    // same title+family+season from a far-apart year is a
+    // remake/reboot, not the same card (Hunter x Hunter
+    // 1999 vs 2011, Dune 1984 vs 2021). Known years within 3
+    // merge (anime sites year by season/airing); an undated
+    // row joins the single dated cluster, else its own
+    // era-0 card rather than guessing an era.
     for (final s in sources) {
       final norm = s.normTitle;
       if (!words.every(norm.contains)) continue;
-      final gk = '${s.key}|${s.type}|${s.season}';
+      // One card per title+season for anime (duplicate
+      // exception): the family+era group key merges MLBD
+      // 'anime' with Anix 'tv' and seats the season-0 pack
+      // as Season 1, without merging a remake era or film.
+      final sy = int.tryParse(s.year) ?? 0;
+      final gk = _groupKey(s);
       (groups[gk] ??= []).add(s);
-      if (queryYear > 0 && int.tryParse(s.year) == queryYear) {
-        yearHit[gk] = true;
-      }
+      if (queryYear > 0 && sy == queryYear) yearHit[gk] = true;
       final sc = norm == titleQ
           ? 0
           : norm.startsWith(titleQ)
@@ -2869,19 +3953,94 @@ class ShowCatalogue {
                   : 3;
       if (sc < (score[gk] ?? 9)) score[gk] = sc;
     }
-    int seasonOfKey(String k) =>
-        int.tryParse(k.substring(k.lastIndexOf('|') + 1)) ?? 0;
+    // Anime season-0 pack/unknown groups join Season 1 (see
+    // _effectiveSeason; _groupKey already seats anime packs
+    // there, this catches a mixed group it could not); only
+    // when a Season 1 card exists, so a lone pack keeps its
+    // own honest season-less card. The Season 1 target is
+    // era-suffixed, so match its key|series|1 prefix.
+    for (final gk in groups.keys.toList()) {
+      final parts = gk.split('|');
+      if (parts.length < 3 || parts[1] != 'series' || parts[2] != '0') {
+        continue;
+      }
+      final prefix = '${parts[0]}|series|1|';
+      final targets =
+          groups.keys.where((k) => k.startsWith(prefix)).toList();
+      final group = groups[gk]!;
+      if (targets.isEmpty || !group.any((s) => s.isAnime)) {
+        continue;
+      }
+      final target = targets.first;
+      groups[target]!.addAll(group);
+      groups.remove(gk);
+      final sc = score.remove(gk) ?? 9;
+      if (sc < (score[target] ?? 9)) score[target] = sc;
+      if (yearHit.remove(gk) ?? false) yearHit[target] = true;
+    }
+    int seasonOfKey(String k) {
+      final parts = k.split('|');
+      return parts.length >= 3 ? int.tryParse(parts[2]) ?? 0 : 0;
+    }
+    // Franchise order (Gintama screenshots 2026-12-27): when the
+    // query is the exact title of an anime series, its seasons
+    // come first ascending, then the exact-title film, then
+    // spin-offs/movies chronologically — not এলোমেলো by group
+    // size with spin-offs mixed between seasons. Other searches
+    // keep the old exact/starts-with ranking.
+    final franchise = cleanQ.isNotEmpty &&
+        groups.entries.any((e) =>
+            e.key.split('|').first == cleanQ &&
+            e.value.any((s) => s.isAnime));
+    (int, int, int) tierOf(String k) {
+      if (!franchise) return (9, 0, 0);
+      final parts = k.split('|');
+      final key = parts.first;
+      final fam = parts.length > 1 ? parts[1] : '';
+      final yrs = [
+        for (final s in groups[k]!)
+          if ((int.tryParse(s.year) ?? 0) > 0) int.parse(s.year),
+      ];
+      final yr = yrs.isEmpty ? 9999 : yrs.reduce((a, b) => a < b ? a : b);
+      if (key == cleanQ && fam == 'series' && seasonOfKey(k) > 0) {
+        return (0, seasonOfKey(k), yr);
+      }
+      if (key == cleanQ && fam == 'series') return (1, 0, yr);
+      if (key == cleanQ && fam == 'movie') return (2, 0, yr);
+      if (key.startsWith('$cleanQ ')) {
+        return (3, yr, fam == 'series' ? 0 : 1);
+      }
+      return (4, yr, 0);
+    }
+
+    final tiers = {for (final k in groups.keys) k: tierOf(k)};
     final keys = groups.keys.toList()
       ..sort((a, b) {
         if (querySeason > 0) {
-          final sa = seasonOfKey(a) == querySeason;
-          final sb = seasonOfKey(b) == querySeason;
+          final sa = seasonOfKey(a) == querySeason &&
+              a.split('|').first == cleanQ;
+          final sb = seasonOfKey(b) == querySeason &&
+              b.split('|').first == cleanQ;
           if (sa != sb) return sa ? -1 : 1;
         }
         if (queryYear > 0) {
           final ya = yearHit[a] ?? false;
           final yb = yearHit[b] ?? false;
           if (ya != yb) return ya ? -1 : 1;
+        }
+        if (franchise) {
+          final ta = tiers[a]!;
+          final tb = tiers[b]!;
+          var c = ta.$1.compareTo(tb.$1);
+          if (c != 0) return c;
+          c = ta.$2.compareTo(tb.$2);
+          if (c != 0) return c;
+          c = ta.$3.compareTo(tb.$3);
+          if (c != 0) return c;
+          // Same year spin-offs alphabetical (Silver Soul Arc
+          // before its Second Half War), then bigger group.
+          c = a.compareTo(b);
+          if (c != 0 && ta.$1 == 3) return c;
         }
         final c = (score[a] ?? 9).compareTo(score[b] ?? 9);
         if (c != 0) return c;
@@ -2954,7 +4113,8 @@ class ShowCatalogue {
           continue;
         }
       }
-      final gk = '${s.key}|${s.type}|${s.season}';
+      final effSeason = _effectiveSeason(s);
+      final gk = _groupKey(s);
       if (!seen.add(gk)) continue;
       if (skipped < skip) {
         skipped++;
@@ -2963,7 +4123,7 @@ class ShowCatalogue {
       final group = sourcesFor(s.title,
           year: s.year,
           type: s.type,
-          season: s.season,
+          season: effSeason,
           preferredSite: s.site);
       // Empty clean-key (non-Latin title): sourcesFor is [], and
       // _item([]) crashed on sorted.first. The row itself is the card.
@@ -3050,7 +4210,8 @@ class ShowCatalogue {
               continue;
             }
           }
-          final gk = '${s.key}|${s.type}|${s.season}';
+          final effSeason = _effectiveSeason(s);
+          final gk = _groupKey(s);
           if (!seen.add(gk)) continue;
           if (skipped < skip) {
             skipped++;
@@ -3059,11 +4220,17 @@ class ShowCatalogue {
           // Already seated in an earlier row: keep scanning this
           // site for the replacement instead of ending its
           // round-robin turn short (problem 8 fill).
-          if (exclude.contains(gk)) continue;
+          final gkParts = gk.split('|');
+          if (exclude.contains(gk) ||
+              (gkParts.length >= 3 &&
+                  exclude.contains(
+                      '${gkParts[0]}|${gkParts[1]}|${gkParts[2]}'))) {
+            continue;
+          }
           final group = sourcesFor(s.title,
               year: s.year,
               type: s.type,
-              season: s.season,
+              season: effSeason,
               preferredSite: s.site);
           final item = _item(group.isEmpty ? [s] : group, anime: true);
           // Card type/season come from the sorted group, which can
@@ -3111,7 +4278,7 @@ class ShowCatalogue {
       // rows then surface on their own platform too (17 Hoichoi, 17
       // Netflix, 20 Prime rows were unreachable on every page).
       // With the gate off the pool already excludes adultSources.
-      final gk = '${s.key}|${s.type}|${s.season}';
+      final gk = _groupKey(s);
       if (!groups.containsKey(gk)) {
         // Tagged source itself first (adult-lane rows are not in _byKey,
         // so sourcesFor alone would lose the Ullu source), then every
@@ -3168,7 +4335,7 @@ class ShowCatalogue {
           if (parts.length < 3 || parts[0] != clean) return false;
           final typeOk = type == 'movie'
               ? parts[1] == 'movie'
-              : parts[1] != 'movie';
+              : parts[1] == 'series';
           final seasonOk =
               season == 0 || parts[2] == '$season' || parts[2] == '0';
           return typeOk && seasonOk;
@@ -3231,6 +4398,7 @@ class ShowCatalogue {
               type: item.type,
               poster: item.poster,
               season: item.season,
+              seasons: item.seasons,
               sources: [
                 ...front,
                 for (final s in item.sources)
@@ -3246,19 +4414,75 @@ class ShowCatalogue {
   }
 
   /// Separate season cards for a multi-season title (part 19).
-  List<ShowItem> seasonCards(String title, {String type = 'tv'}) {
-    final key = showCleanKey(title);
+  /// Work-era identity (one-card completeness): whichever card
+  /// opened the detail — late season, pack, MLBD-only, alias/
+  /// named-season title — the selector lists EVERY season of
+  /// that work, each card carrying that season's merged
+  /// sources (+ pack rows). [season] is the entry card's
+  /// season, anchoring rival-era choice with [year].
+  List<ShowItem> seasonCards(String title,
+      {String type = 'tv', String year = '', int season = 0}) {
+    if (type == 'movie') return const [];
+    final key = showTitleKey(title);
     if (key.isEmpty) return const [];
+    final entrySeason = season > 0
+        ? season
+        : (animeAliasSeason(title) > 0
+            ? animeAliasSeason(title)
+            : (animeNamedSeason(title)?.$1 ?? 0));
+    final work =
+        _workSeasonRows(key, type, entrySeason, showYearOf(year));
     final bySeason = <int, List<ShowSource>>{};
-    for (final s in _keyIndex[key] ?? const <ShowSource>[]) {
-      // [type] was ignored: a film detail showed the same-name
-      // series' season chips (and a series showed film rows).
-      // tv/anime are the same card family; movie stays separate.
-      final typeOk = type == 'movie'
-          ? s.type == 'movie'
-          : s.type != 'movie';
-      if (!typeOk) continue;
-      (bySeason[s.season] ??= []).add(s);
+    if (work != null) {
+      final packs = work[0] ?? const <ShowSource>[];
+      for (final e in work.entries) {
+        if (e.key <= 0) continue;
+        bySeason[e.key] = [...e.value, ...packs];
+      }
+    } else {
+      // Rival eras + unmatched anchor: old identity guard,
+      // now both directions (cardSeason = entry season, not
+      // the row's own — that made continuation unreachable).
+      for (final s in _keyIndex[key] ?? const <ShowSource>[]) {
+        if (!showFamilyMatchesRow(type, s.season, s,
+            cardTitle: title)) {
+          continue;
+        }
+        if (showYearOf(year) > 0 &&
+            !showIdentityMatches(
+                cardType: type,
+                cardYear: year,
+                cardSeason: entrySeason > 0 ? entrySeason : s.season,
+                s: s,
+                cardTitle: title)) {
+          continue;
+        }
+        (bySeason[s.season] ??= []).add(s);
+      }
+      if (bySeason.containsKey(1) && bySeason.containsKey(0)) {
+        bySeason[1] = [...bySeason[1]!, ...bySeason[0]!];
+      }
+    }
+    // Pack-spec season chips (playback lane): a season that
+    // exists ONLY inside a season-0 pack spec (AnimeDekho/
+    // HDPlay4u "1:1-26;3:1-13") still gets its chip, in the
+    // work branch and the rival-era fallback alike; the pack
+    // row already passed the era/family guards above.
+    final packRows = <ShowSource>{
+      ...(bySeason[0] ?? const <ShowSource>[]),
+      if (work != null) ...(work[0] ?? const <ShowSource>[]),
+    };
+    for (final p in packRows) {
+      for (final sn in _packSpecSeasons(p)) {
+        final rows = bySeason[sn] ??= <ShowSource>[];
+        if (!rows.contains(p)) rows.add(p);
+      }
+    }
+    if (bySeason.keys.every((sn) => sn <= 0) && packRows.isNotEmpty) {
+      // Pack-only work with no spec seasons: one season-less
+      // card, honestly.
+      final packs = packRows.toList();
+      return [_item(packs, anime: packs.any((s) => s.isAnime))];
     }
     final seasons = bySeason.keys.where((s) => s > 0).toList()..sort();
     return [
@@ -3346,7 +4570,8 @@ Future<List<StreamOption>> _rtallySeatHighest(List<StreamOption> list,
                       : w >= 640 || h >= 340
                           ? 360
                           : 0;
-  StreamOption seat(StreamOption o, String url, int q) {
+  StreamOption seat(StreamOption o, String url, int q,
+      {bool playlistProven = false}) {
     final seated = StreamOption(
         label: o.label,
         url: url,
@@ -3357,6 +4582,8 @@ Future<List<StreamOption>> _rtallySeatHighest(List<StreamOption> list,
         episode: o.episode,
         season: o.season);
     seated.status = o.status;
+    seated.reserves = o.reserves;
+    seated.playlistProven = playlistProven || o.playlistProven;
     return seated;
   }
 
@@ -3386,9 +4613,13 @@ Future<List<StreamOption>> _rtallySeatHighest(List<StreamOption> list,
         }
         if (probeSec <= 0 || probed >= maxProbe) return o;
         probed++;
+        // MLBD/HDPlay playlist hops measured 3.6-4.2s each:
+        // a 2s seat probe can never label their quality.
+        final slow = isSlowHlsShape(o.url);
         final head = await _probeHead(o.url, o.referer, 65536,
                 range: false)
-            .timeout(Duration(seconds: probeSec), onTimeout: () => null);
+            .timeout(Duration(seconds: slow && probeSec < 6 ? 6 : probeSec),
+                onTimeout: () => null);
         if (head == null || (head.$1 != 200 && head.$1 != 206)) return o;
         final text = String.fromCharCodes(head.$3);
         if (!text.contains('#EXTM3U')) return o;
@@ -3446,7 +4677,8 @@ Future<List<StreamOption>> _rtallySeatHighest(List<StreamOption> list,
               }
             }
           }
-          return seat(o, o.url, bestQ > 0 ? bestQ : o.quality);
+          return seat(o, o.url, bestQ > 0 ? bestQ : o.quality,
+              playlistProven: true);
         }
         // 1080 best, then 720, then highest below 1080; only if
         // nothing <=1080 exists take the smallest above it.
@@ -3470,7 +4702,9 @@ Future<List<StreamOption>> _rtallySeatHighest(List<StreamOption> list,
         // keeps the master (adaptive) instead of seating a corpse.
         final vHead = await _probeHead(target, o.referer, 65536,
                 range: false)
-            .timeout(Duration(seconds: variantSec),
+            .timeout(
+                Duration(
+                    seconds: slow && variantSec < 5 ? 5 : variantSec),
                 onTimeout: () => null);
         if (vHead == null ||
             (vHead.$1 != 200 && vHead.$1 != 206) ||
@@ -3479,7 +4713,8 @@ Future<List<StreamOption>> _rtallySeatHighest(List<StreamOption> list,
           // a quality it was not proven to play.
           return o;
         }
-        return seat(o, target, best.$1 > 0 ? best.$1 : o.quality);
+        return seat(o, target, best.$1 > 0 ? best.$1 : o.quality,
+            playlistProven: true);
       }(),
   ];
   final out = await Future.wait(jobs);
@@ -4483,9 +5718,52 @@ String _b64Norm(String s) {
   return t;
 }
 
-String? extractDirectStream(String html, String pageUrl) {
+String? extractDirectStream(String html, String pageUrl,
+    {int episode = 0}) {
   if (html.isEmpty) return null;
   final text = _unescapeEmbed(html);
+  // MovieLinkBD Watch embed (__PD2): top-level master is
+  // always Ep1; episodes[] carries each episode's master.
+  // Seating the top master for Ep2+ played Ep1 labelled
+  // Ep N. Seat episodes[episode-1] (or the entry whose own
+  // episode number matches); absent episode = no Watch row,
+  // never the Ep1 master.
+  if (episode >= 1 && text.contains('__PD2')) {
+    final at = text.indexOf(RegExp(r'"episodes"\s*:\s*\['));
+    if (at >= 0) {
+      final tail = text.substring(at);
+      final masters = <(int, String)>[]; // (episodeNo or 0, url)
+      var prevEnd = 0;
+      for (final m in RegExp(r'"master"\s*:\s*"([^"]+)"')
+          .allMatches(tail)) {
+        final chunk = tail.substring(prevEnd, m.start);
+        final noM = RegExp(
+                r'"(?:episode|episode_number|episodeNumber|ep|number)"\s*:\s*(\d+)')
+            .allMatches(chunk)
+            .lastOrNull;
+        masters.add(
+            (noM == null ? 0 : int.tryParse(noM.group(1)!) ?? 0,
+                m.group(1)!));
+        prevEnd = m.end;
+        if (masters.length >= 200) break;
+      }
+      if (masters.isNotEmpty) {
+        String? pick;
+        for (final e in masters) {
+          if (e.$1 == episode) pick = e.$2;
+        }
+        if (pick == null &&
+            masters.every((e) => e.$1 == 0) &&
+            episode <= masters.length) {
+          pick = masters[episode - 1].$2;
+        }
+        if (pick == null) return null;
+        var u = pick.replaceAll(r'\/', '/');
+        if (u.startsWith('//')) u = 'https:$u';
+        return isDirectStreamUrl(u) && !isAdStreamUrl(u) ? u : null;
+      }
+    }
+  }
   String? hit;
   final hlsTxt = RegExp(
           r'''hls3["']?\s*[:=]\s*["']((?:https?:)?//[^"'\s]+?\.txt(?:\?[^"'\s]*)?)["']''',
@@ -5271,15 +6549,19 @@ Future<(String, int)?> _megaplayApiStream(
 }
 
 Future<(String, String, int)?> _resolveEmbedUrl(String url, String referer,
-    {int depth = 0, Set<String>? seen}) async {
+    {int depth = 0, Set<String>? seen, int episode = 0}) async {
   if (isAdStreamUrl(url)) return null;
   final unwrapped = _playerPhpUnwrap(url);
   if (unwrapped != null) {
     final origin = Uri.tryParse(url)?.origin ?? '';
     return _resolveEmbedUrl(unwrapped, origin.isEmpty ? referer : '$origin/',
-        depth: depth, seen: seen);
+        depth: depth, seen: seen, episode: episode);
   }
-  final hit = _embedCache[url];
+  // Episode in the cache key: an MLBD __PD2 embed resolves
+  // to a different master per episode; the URL-only cache
+  // replayed Ep1's master for every episode.
+  final cacheKey = episode > 0 ? '$url|ep$episode' : url;
+  final hit = _embedCache[cacheKey];
   if (hit != null &&
       DateTime.now().difference(hit.$1) < const Duration(minutes: 10)) {
     return isAdStreamUrl(hit.$2) ? null : (hit.$2, hit.$3, hit.$4);
@@ -5291,7 +6573,7 @@ Future<(String, String, int)?> _resolveEmbedUrl(String url, String referer,
   var embedUrl = url;
   var directQuality = 0;
   if (direct == null && page.html.isNotEmpty) {
-    direct = extractDirectStream(page.html, url);
+    direct = extractDirectStream(page.html, url, episode: episode);
     // Vidara (Rtally SR 9): stream only exists after POST
     // /api/stream {filecode} (live-proven 2026-12-25, returns
     // streaming_url master m3u8); the static page has none and
@@ -5316,7 +6598,7 @@ Future<(String, String, int)?> _resolveEmbedUrl(String url, String referer,
         final tries = await Future.wait([
           for (final hop in hops)
             _resolveEmbedUrl(hop, origin.isEmpty ? url : '$origin/',
-                depth: depth + 1, seen: {...visited})
+                depth: depth + 1, seen: {...visited}, episode: episode)
         ]);
         for (final t in tries) {
           if (t != null) {
@@ -5347,14 +6629,14 @@ Future<(String, String, int)?> _resolveEmbedUrl(String url, String referer,
         waitFor: _isAnimeLandingUrl(url) ? '.m3u8' : 'video',
         timeoutSec: 12);
     if (rendered != null && rendered.isNotEmpty) {
-      direct = extractDirectStream(rendered, url);
+      direct = extractDirectStream(rendered, url, episode: episode);
       direct ??= await resolveDoodPassMd5(rendered, url);
       if (direct == null && depth < 2) {
         // Rendered page may only reveal the nested embed iframe
         // (1anime shell -> megaplay): hop once from the render.
         for (final hop in _embedHopCandidates(rendered, url)) {
           final t = await _resolveEmbedUrl(hop, url,
-              depth: depth + 1, seen: {...visited});
+              depth: depth + 1, seen: {...visited}, episode: episode);
           if (t != null) {
             direct = t.$1;
             embedUrl = t.$2;
@@ -5369,7 +6651,8 @@ Future<(String, String, int)?> _resolveEmbedUrl(String url, String referer,
     if (_embedCache.length >= 60) {
       _embedCache.remove(_embedCache.keys.first);
     }
-    _embedCache[url] = (DateTime.now(), direct, embedUrl, directQuality);
+    _embedCache[cacheKey] =
+        (DateTime.now(), direct, embedUrl, directQuality);
     return (direct, embedUrl, directQuality);
   }
   return null;
@@ -5384,7 +6667,9 @@ Future<(String, String, int)?> _resolveEmbedUrl(String url, String referer,
 /// cgResolveLanding).
 Future<List<StreamOption>> resolveLandingOptions(
     List<StreamOption> options,
-    {int deadlineSec = 0, bool keepLanding = false}) async {
+    {int deadlineSec = 0,
+    bool keepLanding = false,
+    int episode = 0}) async {
   if (!options.any((o) => o.isLanding)) return options;
   var landingSeen = 0;
   final jobs = <Future<(String, String, int)?>>[
@@ -5395,7 +6680,9 @@ Future<List<StreamOption>> resolveLandingOptions(
         // live Demon Slayer hops measured ~2.5-3.7s each, so
         // fetch+hop+render fits 20s; the old 28s cap alone
         // exceeded the whole filmed Finding. Others 16s.
-        _resolveEmbedUrl(o.url, o.referer).timeout(
+        _resolveEmbedUrl(o.url, o.referer,
+                episode: o.episode > 0 ? o.episode : episode)
+            .timeout(
             Duration(seconds: _isAnimeLandingUrl(o.url) ? 20 : 16),
             onTimeout: () => null)
       else
@@ -5419,12 +6706,18 @@ Future<List<StreamOption>> resolveLandingOptions(
         resolved[i] = v;
       }, onError: (_) {}),
   ];
-  if (deadlineSec > 0) {
-    await Future.wait(tracked).timeout(Duration(seconds: deadlineSec),
-        onTimeout: () => const <void>[]);
-  } else {
-    await Future.wait(tracked);
-  }
+  // Mandatory deadline (state lane): await-all let the
+  // slowest embed hold every seated server. Default bound
+  // matches the per-embed cap; resolved-so-far rows seat,
+  // unresolved stay landing rows only when keepLanding.
+  final effectiveDeadline = deadlineSec > 0
+      ? deadlineSec
+      : (options.any((o) => o.isLanding && _isAnimeLandingUrl(o.url))
+          ? 20
+          : 16);
+  await Future.wait(tracked)
+      .timeout(Duration(seconds: effectiveDeadline),
+          onTimeout: () => const <void>[]);
   final out = <StreamOption>[];
   final seenUrls = <String>{};
   for (var i = 0; i < options.length; i++) {
@@ -5453,14 +6746,16 @@ Future<List<StreamOption>> resolveLandingOptions(
     // Embed origin, not episode origin: MegaPlay's master m3u8
     // answers 403 without Referer https://megaplay.buzz/.
     final origin = Uri.tryParse(hit.$2)?.origin ?? '';
-    out.add(StreamOption(
+    final seated = StreamOption(
         label: o.label,
         url: direct,
         quality: hit.$3 > 0 ? hit.$3 : (o.quality > 0 ? o.quality : _qualityIn(direct)),
         server: o.server,
         referer: origin.isEmpty ? o.referer : '$origin/',
         episode: o.episode,
-        season: o.season));
+        season: o.season);
+    seated.reserves = o.reserves;
+    out.add(seated);
   }
   // Order preserved: a manually chosen server stays first in the
   // player queue; resolveSourceDetailed sorts its merged list itself.
@@ -6014,17 +7309,87 @@ List<StreamOption> extractOptions(String html, ShowSource s,
         .replaceAll(RegExp(r'<[^>]+>'), ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
+    // MLBD download-card episode guard: the episode lives
+    // in the card container (data-episode-number /
+    // data-range-start/end or the Episode N heading), not in
+    // the anchor label/URL, so every episode's cards + the
+    // season pack passed for any episode and the download
+    // race could seat Ep1/pack for Ep2. Read the nearest
+    // marker before the anchor; wrong-episode cards drop,
+    // pack cards are labelled pack (excluded from stream
+    // racing), unmarked cards keep the old behaviour.
+    var mlbdEpLabel = '';
+    var mlbdDrop = false;
+    if (s.site == 'movielinkbd' && s.type != 'movie') {
+      int? cardEp;
+      (int, int)? cardRange;
+      final epAttr = int.tryParse(_attrOf(attrs, 'data-episode-number'));
+      final rangeStart =
+          int.tryParse(_attrOf(attrs, 'data-range-start'));
+      final rangeEnd = int.tryParse(_attrOf(attrs, 'data-range-end'));
+      if (epAttr != null && epAttr > 0) cardEp = epAttr;
+      if (rangeStart != null &&
+          rangeEnd != null &&
+          rangeEnd >= rangeStart) {
+        cardRange = (rangeStart, rangeEnd);
+      }
+      if (cardEp == null && cardRange == null) {
+        final from = m.start > 900 ? m.start - 900 : 0;
+        final ctx = text.substring(from, m.start);
+        var bestAt = -1;
+        for (final cm in RegExp(
+                r'data-episode-number=["' "'" r'](\d+)["' "'" r']')
+            .allMatches(ctx)) {
+          if (cm.start >= bestAt) {
+            bestAt = cm.start;
+            cardEp = int.tryParse(cm.group(1)!);
+            cardRange = null;
+          }
+        }
+        for (final cm in RegExp(
+                r'data-range-start=["' "'" r'](\d+)["' "'" r'][^>]{0,120}?data-range-end=["' "'" r'](\d+)["' "'" r']')
+            .allMatches(ctx)) {
+          if (cm.start >= bestAt) {
+            bestAt = cm.start;
+            cardRange = (
+              int.tryParse(cm.group(1)!) ?? 0,
+              int.tryParse(cm.group(2)!) ?? 0
+            );
+            cardEp = null;
+          }
+        }
+        if (bestAt < 0) {
+          final plain = ctx
+              .replaceAll(RegExp(r'<[^>]+>'), ' ')
+              .replaceAll(RegExp(r'\s+'), ' ');
+          for (final hm in RegExp(
+                  r'(?:S\d{1,2}\s*[•·-]\s*)?Episode\s*(\d{1,4})\b',
+                  caseSensitive: false)
+              .allMatches(plain)) {
+            cardEp = int.tryParse(hm.group(1)!);
+          }
+        }
+      }
+      if (cardRange != null && cardRange.$2 > cardRange.$1) {
+        mlbdEpLabel = ' Ep ${cardRange.$1}-${cardRange.$2} pack';
+        if (episode < cardRange.$1 || episode > cardRange.$2) {
+          mlbdDrop = true;
+        }
+      } else if (cardEp != null && cardEp > 0) {
+        mlbdEpLabel = ' Ep $cardEp';
+        if (cardEp != episode) mlbdDrop = true;
+      }
+    }
     // MovieLinkBD encoded download anchor: decode to /file/<id>.
     final dataDl = _attrOf(attrs, 'data-dl');
     if (dataDl.isNotEmpty && s.site == 'movielinkbd') {
+      if (mlbdDrop) continue;
       final file =
           mlDec(dataDl, _attrOf(attrs, 'data-ds'), _attrOf(attrs, 'data-dr'));
       if (file.startsWith('/file/')) {
         final q = _qualityIn(label);
         add(
-            label.isNotEmpty
-                ? label
-                : '${q > 0 ? '${q}p ' : ''}Download · ${s.siteName}',
+            '${label.isNotEmpty ? label : '${q > 0 ? '${q}p ' : ''}Download · ${s.siteName}'}$mlbdEpLabel',
             '${s.origin}$file',
             download: true);
         continue;
@@ -6052,11 +7417,10 @@ List<StreamOption> extractOptions(String html, ShowSource s,
             caseSensitive: false)
         .firstMatch(href);
     if (filePath != null && s.site == 'movielinkbd') {
+      if (mlbdDrop) continue;
       final q = _qualityIn(label);
       add(
-          label.isNotEmpty && _qualityIn(label) > 0
-              ? label
-              : '${q > 0 ? '${q}p ' : ''}Download · ${s.siteName}',
+          '${label.isNotEmpty && _qualityIn(label) > 0 ? label : '${q > 0 ? '${q}p ' : ''}Download · ${s.siteName}'}$mlbdEpLabel',
           '${s.origin}${filePath.group(1)}',
           download: true);
       continue;
@@ -6215,30 +7579,12 @@ typedef _DlHit = ({String url, int quality, bool verified});
 /// the WebView-cookie player).
 Future<int> _verifyDirectFile(String url, String referer) async {
   if (isAdStreamUrl(url) || _archiveRe.hasMatch(url)) return 0;
-  // Bounded: a slow R2/CDN answer is unknown (yellow), it must
-  // not hold the whole mirror race hostage.
-  final head = await _probeHead(url, referer, 1024)
-      .timeout(const Duration(seconds: 5), onTimeout: () => null);
-  if (head == null) return 1;
-  if (head.$1 == 404 || head.$1 == 410) return 0;
-  if (head.$1 != 200 && head.$1 != 206) {
-    // Words-proven dead (MLBD FSL 403 "FILE DELETED!") never
-    // seats yellow; challenge/block stays unknown (1).
-    final bodyText =
-        String.fromCharCodes(head.$3.take(4096)).toLowerCase();
-    return RegExp(r'file deleted|file not found|link expired|'
-                r'this file (was|has been) (deleted|removed)')
-            .hasMatch(bodyText)
-        ? 0
-        : 1;
-  }
-  if (isAdStreamUrl(head.$4)) return 0;
-  if (_htmlOrArchiveBytes(head.$2, head.$3)) return 0;
-  final text = String.fromCharCodes(head.$3.take(64));
-  if (text.contains('#EXTM3U') || _mediaEvidence(head.$2, head.$3)) {
-    return 2;
-  }
-  return 1;
+  // Delegate to the verified probe: green needs playlist +
+  // segment (HLS) or media magic (file), never a bare
+  // #EXTM3U head. Quota/deleted words are proven-dead red
+  // there (KatDrama Drive-quota 403 seated yellow before).
+  return probeStreamUrl(url,
+      referer: referer, deadline: const Duration(seconds: 6));
 }
 
 /// Signed/expiring file URLs are never cached or stored: the next
@@ -8275,6 +9621,22 @@ Future<ResolveOutcome> _animeGatedResolve(ShowSource s,
   }
 }
 
+/// Retry must retry: evict the shared in-flight resolve for
+/// this source/episode/season so a fresh resolve starts
+/// instead of joining a still-running (or corpse) future.
+/// The old future may finish into the void; generation
+/// guards in detail keep it from writing state.
+void evictResolveInFlight(ShowSource s,
+    {int episode = 1, int season = 0}) {
+  _resolveInFlight.remove('${s.site}|${s.pageUrl}|$episode|$season|true');
+  _resolveInFlight
+      .remove('${s.site}|${s.pageUrl}|$episode|$season|false');
+}
+
+/// Drop cached embed resolutions (signed URLs may be dead);
+/// Refresh calls this so Retry re-resolves fresh.
+void clearEmbedResolveCache() => _embedCache.clear();
+
 Future<ResolveOutcome> resolveSourceDetailed(ShowSource s,
     {int episode = 1, int season = 0, bool allowSearchFallback = true}) {
   final String flightKey =
@@ -8761,7 +10123,9 @@ Future<ResolveOutcome?> _resolveHdplay(
             final candidates = <String>[
               url,
               for (final h in rvHosts)
-                if (h != uri.host) 'https://$h${uri.path}',
+                if (h != uri.host)
+                  'https://$h${uri.path}'
+                      '${uri.hasQuery ? '?${uri.query}' : ''}',
             ];
             // Non-blocked hosts first (primary order kept), the
             // known-403 primaries last as honest backups.
@@ -8792,11 +10156,62 @@ Future<ResolveOutcome?> _resolveHdplay(
     }
   }
   if (options.isEmpty) return null;
+  // Collapse reserve hosts to ONE row per stream family:
+  // primary + rv[] hosts share the /range/<token> path, and
+  // seating all 4 made Source show HDPlay4u x4 and the
+  // player fail each corpse separately (~72s of black).
+  // Probe the family in parallel (bounded), seat the best
+  // (green > yellow > checking > red, non-blocked order
+  // kept), keep the rest as internal reserves emitted only
+  // if the seated row later probes proven-dead.
+  final families = <String, List<StreamOption>>{};
+  for (final o in options) {
+    (families[streamFamilyKey('hdplay4u', o)] ??= []).add(o);
+  }
+  final collapsed = <StreamOption>[];
+  await Future.wait([
+    for (final family in families.values)
+      () async {
+        if (family.length == 1) {
+          collapsed.add(family.first);
+          return;
+        }
+        final statuses = await Future.wait([
+          for (final o in family)
+            probeStreamUrl(o.url,
+                referer: o.referer,
+                deadline: const Duration(seconds: 6)),
+        ]);
+        var bestAt = 0;
+        for (var i = 0; i < family.length; i++) {
+          family[i].status = statuses[i];
+          family[i].probeAttempts++;
+          int rank(int st) => st == 2
+              ? 0
+              : st == 1
+                  ? 1
+                  : st == -1
+                      ? 2
+                      : 3;
+          if (rank(statuses[i]) < rank(statuses[bestAt])) bestAt = i;
+        }
+        final best = family[bestAt];
+        best.label = best.label.replaceAll(' · Reserve', '');
+        best.reserves = [
+          for (var i = 0; i < family.length; i++)
+            if (i != bestAt) family[i].url,
+        ];
+        collapsed.add(best);
+      }(),
+  ]);
+  options
+    ..clear()
+    ..addAll(collapsed);
   // Seat the proven 1080/720 variant playlist, not the adaptive
   // master that starts/stays low on the phone line (same seating
   // as Rtally/MoviBD/MovieLinkBD; /range/ masters included).
   final seated = await _rtallySeatHighest(options,
-      probeSec: 2, variantSec: 2, maxProbe: 4);
+      probeSec: 2, variantSec: 2, maxProbe: 6);
   return ResolveOutcome(seated,
       episodeTotal: episodeCount(s, season: sn));
 }
@@ -9250,8 +10665,14 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
     // (keepLanding, like Rtally) for background/on-tap resolve
     // instead of vanishing. MLBD keeps the old numbers exactly.
     final isMovibd = s.site == 'movibd';
-    final dlBudget = (isMovibd ? 15 : 13) - watch.elapsed.inSeconds;
-    final dlFloor = isMovibd ? 9 : 2;
+    // MLBD chain measured title 7.6-10.4s + /file/ 3.1s +
+    // FSL 3.0s + verify 3-4s: a 13s-elapsed budget after a
+    // slow title page left 3-5s and the healthy FSL file
+    // never seated. MLBD gets the MoviBD-style floor and a
+    // 20s-elapsed bound (pre-resolve cap 26s seats it via
+    // the shared resolve + tail even past the primary cap).
+    final dlBudget = (isMovibd ? 15 : 20) - watch.elapsed.inSeconds;
+    final dlFloor = 9;
     var dlSec = dlBudget < dlFloor ? dlFloor : dlBudget;
     // MoviBD all-links budget (phone FAIL 2026-12-26): dlSec was
     // capped at 15s elapsed, so batch 1 (8s chains) ate the
@@ -9285,8 +10706,9 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
     final both = await Future.wait([
       isMovibd
           ? resolveLandingOptions(found,
-              deadlineSec: watchSec, keepLanding: true)
-          : resolveLandingOptions(found).timeout(const Duration(seconds: 8),
+              deadlineSec: watchSec, keepLanding: true, episode: episode)
+          : resolveLandingOptions(found, episode: episode)
+              .timeout(const Duration(seconds: 8),
               onTimeout: () =>
                   found.where((o) => o.isDownload || o.isDirect).toList()),
       resolveDownloadOptions(found, s, budgetSec: dlSec)
@@ -9304,9 +10726,10 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
     foundResolved = s.site == 'rtally'
         ? await resolveLandingOptions(found,
             deadlineSec: rtallyLeft < 2 ? 2 : rtallyLeft,
-            keepLanding: true)
+            keepLanding: true,
+            episode: episode)
         : within(animeSites.contains(s.site) ? 40 : 20)
-            ? await resolveLandingOptions(found)
+            ? await resolveLandingOptions(found, episode: episode)
             : found.where((o) => o.isDownload || o.isDirect).toList();
   }
   if (foundResolved.length < found.length) droppedLanding = true;
@@ -9344,7 +10767,7 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
     final remaining = (s.site == 'movibd'
             ? 22
             : s.site == 'movielinkbd'
-                ? 15
+                ? 22
                 : 22) -
         watch.elapsed.inSeconds;
     final hostSec = s.site == 'movibd'
