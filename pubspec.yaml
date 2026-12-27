@@ -18,24 +18,24 @@ dependencies:
 
 flutter:
   uses-material-design: true
+  # Server catalogues (2026-12-27 final merge, staged NOT pushed):
+  # full JAV/Show/Stars/xMovies/indian+adult logos/Exclusive-local
+  # datasets come from the onair-data Worker shards + disk cache
+  # (lib/data_server.dart). Bundled at repo root, paint-first:
+  #   hot fallbacks  jav-hot.js / show-hot.js / excat-hot.js
+  #   keep-local     playlist.gz / hdcat.js / platform-logos.js /
+  #                  jav-studios.js (decode in ms; any network RTT
+  #                  is slower even cached — data-lane verdict)
+  # DO NOT push until the 3 hot files are seated at repo root AND
+  # the data server is live-verified (/v1/version counts match).
+  # Removed vs 889a76c: mlcat.js, sitecat.js, newcat.js.part1/2,
+  # newcat2.js, excat.js.part1-5, indian-logos.js.part1-3,
+  # stars-seed.js.part1-3 (code tolerates their absence).
   assets:
+    - jav-hot.js
+    - show-hot.js
+    - excat-hot.js
     - playlist.gz
-    - mlcat.js
-    - sitecat.js
-    - newcat.js.part1
-    - newcat.js.part2
-    - newcat2.js
     - hdcat.js
-    - excat.js.part1
-    - excat.js.part2
-    - excat.js.part3
-    - excat.js.part4
-    - excat.js.part5
-    - indian-logos.js.part1
-    - indian-logos.js.part2
-    - indian-logos.js.part3
     - platform-logos.js
     - jav-studios.js
-    - stars-seed.js.part1
-    - stars-seed.js.part2
-    - stars-seed.js.part3

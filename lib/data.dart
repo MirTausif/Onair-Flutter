@@ -1,10 +1,12 @@
+import 'dart:async' show unawaited;
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data' show BytesBuilder;
+import 'dart:typed_data' show BytesBuilder, Uint8List;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'bridge.dart';
+import 'data_server.dart';
 import 'epg.dart' show nowTitleFor, nextTitleFor;
 import 'show_fetch.dart';
 
@@ -277,10 +279,77 @@ Future<bool> playChannel(List<Channel> list, int i) async {
 
 const builtInPlaylist = 'builtin';
 
-Future<List<Channel>> _builtInChannels() async {
-  final data = await rootBundle.load('playlist.gz');
-  final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-  return compute(_decode, bytes);
+/// Paint-first built-in channels (2026-12-27): bundled
+/// playlist.gz seats first (keep-local verdict), the full
+/// server playlist swaps in behind via [onFull] (only when it
+/// is not smaller). Returns the first paintable list.
+Future<List<Channel>> _builtInChannels(
+    {void Function(List<Channel> full)? onFull}) async {
+  // Keep-local paint-first (final merge 2026-12-27): bundled
+  // playlist.gz (16,515 channels, decodes in ~17 ms) seats
+  // first — first Live-TV open never waits on the network.
+  // The server playlist then swaps in behind via [onFull]
+  // only when it is not smaller (idle update-without-build).
+  List<Channel> painted = <Channel>[];
+  try {
+    final data = await rootBundle.load('playlist.gz');
+    final bytes =
+        data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+    painted = await compute(_decode, bytes);
+  } catch (e) {
+    if (kDebugMode) debugPrint('playlist local failed: $e');
+  }
+  final Future<void> server = DataServer.instance.loadDataset(
+    DataSets.channels,
+    onPayload: (DataPayload p) async {
+      if (p.rawShards.isEmpty) return false;
+      final List<Channel> next =
+          await compute(_decodeChannelShards, p.rawShards);
+      if (next.isEmpty || next.length < painted.length) {
+        return false;
+      }
+      final bool first = painted.isEmpty;
+      painted = next;
+      if (!first && onFull != null) onFull(next);
+      return true;
+    },
+  ).catchError((Object e) {
+    if (kDebugMode) debugPrint('channels server load failed: $e');
+  });
+  if (painted.isNotEmpty) {
+    unawaited(server);
+    return painted;
+  }
+  // No bundled playlist (transition build): server/cache is
+  // the only source, wait for its first paintable delivery.
+  await server;
+  return painted;
+}
+
+List<Channel> _decodeChannelShards(List<Uint8List> shards) {
+  // Data-lane packs: {group: [[name, logo, url, tvgId, extinf]]}.
+  // Rebuild the playlist text and run parseM3u unchanged, so
+  // blocked/category/logo-fill rules are identical to legacy.
+  final StringBuffer m3u = StringBuffer();
+  for (final Uint8List bytes in shards) {
+    final dynamic shard = dataDecodeJsonBytes(bytes);
+    if (shard is Map && shard['m3u'] is String) {
+      m3u.writeln(shard['m3u']);
+      continue;
+    }
+    if (shard is! Map) continue;
+    shard.forEach((dynamic group, dynamic rows) {
+      if (rows is! List) return;
+      for (final dynamic r in rows) {
+        if (r is! List || r.length < 3) continue;
+        final String extinf =
+            r.length > 4 ? '${r[4]}' : '#EXTINF:-1,${r[0]}';
+        m3u.writeln(extinf);
+        m3u.writeln('${r[2]}');
+      }
+    });
+  }
+  return parseM3u(m3u.toString());
 }
 
 int _libraryGen = 0;
@@ -312,7 +381,22 @@ Future<void> loadLibrary() async {
     final lists = await Future.wait<List<Channel>>([
       for (final link in active)
         if (link == builtInPlaylist)
-          _builtInChannels()
+          _builtInChannels(onFull: (List<Channel> full) async {
+            // Server playlist landed behind the hot paint: swap
+            // only a builtin-only library of this same load gen,
+            // never over the user's imported playlists.
+            if (gen != _libraryGen) return;
+            if (active.length != 1 ||
+                active.first != builtInPlaylist) {
+              return;
+            }
+            final List<Channel> kept = List<Channel>.of(full);
+            final gone = await removedChannels();
+            kept.removeWhere((c) => gone.contains(c.url));
+            if (gen != _libraryGen) return;
+            library.value = Library(kept);
+            _enrichRecentFromLibrary();
+          })
         else
           fetchPlaylist(link).catchError((Object e) {
             if (kDebugMode) debugPrint('Imported playlist failed: $e');
@@ -323,7 +407,17 @@ Future<void> loadLibrary() async {
       add(list);
     }
     // Nothing ticked, or nothing could be loaded: use the built-in list.
-    if (merged.isEmpty) add(await _builtInChannels());
+    if (merged.isEmpty) {
+      add(await _builtInChannels(onFull: (List<Channel> full) async {
+        if (gen != _libraryGen) return;
+        final List<Channel> kept = List<Channel>.of(full);
+        final gone = await removedChannels();
+        kept.removeWhere((c) => gone.contains(c.url));
+        if (gen != _libraryGen) return;
+        library.value = Library(kept);
+        _enrichRecentFromLibrary();
+      }));
+    }
     final gone = await removedChannels();
     merged.removeWhere((c) => gone.contains(c.url));
     if (gen == _libraryGen) {

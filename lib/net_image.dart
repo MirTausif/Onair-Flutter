@@ -196,14 +196,17 @@ class DiskImage extends ImageProvider<DiskImage> {
   /// The stock image cache (1000 images / 100MB) evicted hub
   /// posters after a few screens of scrolling, so scrolling back
   /// re-decoded (or re-downloaded) and flickered. Raise it once;
-  /// never lower a larger setting made elsewhere.
+  /// never lower a larger setting made elsewhere. 160MB decoded
+  /// (was 256MB): on the 8GB phone the larger resident set fed
+  /// GC pauses on detail/player pages (lag 2026-12-27); the disk
+  /// cache still holds every poster, only re-decode is paid.
   static void _configureImageCache() {
     if (_cacheConfigured) return;
     _cacheConfigured = true;
     final ImageCache cache = PaintingBinding.instance.imageCache;
-    if (cache.maximumSize < 2500) cache.maximumSize = 2500;
-    if (cache.maximumSizeBytes < (256 << 20)) {
-      cache.maximumSizeBytes = 256 << 20;
+    if (cache.maximumSize < 1500) cache.maximumSize = 1500;
+    if (cache.maximumSizeBytes < (160 << 20)) {
+      cache.maximumSizeBytes = 160 << 20;
     }
   }
 

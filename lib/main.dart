@@ -8,6 +8,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'adult_fetch.dart';
 import 'bridge.dart';
 import 'data.dart';
+import 'data_server.dart';
 import 'fps_meter.dart';
 import 'scanner.dart';
 import 'shell.dart';
@@ -75,6 +76,25 @@ Future<void> main() async {
   WidgetsBinding.instance.addPostFrameCallback((_) {
     loadLibrary();
     loadScan();
+    // Warm Show (catalogue + logos + Trending rows) idle behind
+    // Home so first Show entry paints instead of skeletonising.
+    Future<void>.delayed(const Duration(milliseconds: 800),
+        () => warmShowHome(adult: AdultGate.open));
+    // Idle data-server prefetch (2026-12-27): shards land in the
+    // disk cache behind Home, bounded concurrency, so first
+    // Show/JAV/Stars entry paints from cache. Adult datasets
+    // prefetch only with the 18+ gate open.
+    unawaited(DataServer.instance.prefetchIdle(<String>[
+      DataSets.show,
+      DataSets.channels,
+      DataSets.platformLogos,
+      if (AdultGate.open) ...<String>[
+        DataSets.jav,
+        DataSets.javLogos,
+        DataSets.stars,
+        DataSets.xmovies,
+      ],
+    ]));
     startShared();
     appStatsPing();
   });

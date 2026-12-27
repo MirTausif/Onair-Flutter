@@ -334,6 +334,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
   // Quality menu ticked the claimed 1080P, problem 44).
   String _videoForUrl = '';
   String _durReportedFor = ''; // duration callback once per stream
+  // _below() HTML-decode cache: regex decode of title/about/meta
+  // ran on every poll rebuild over the playing video.
+  String _aboutSrc = '';
+  String _aboutDecoded = '';
+  String _metaSrc = '';
+  String _metaDecoded = '';
 
   /// Decoded height of the CURRENT stream only (0 = unproven).
   int get _effVideoH =>
@@ -1451,14 +1457,18 @@ class _MiniWatchState extends State<MiniWatchScreen>
       final bool newBuffering = st['buffering'] == true;
       // Whole-page setState every 400 ms poll rebuilt the title/
       // description/episode tree over the playing video (frame
-      // freeze on the 778G). With controls hidden, only a visible
-      // change (playing/buffering/duration) repaints; position
-      // still updates for the watchdog/slider when shown.
-      final bool visibleChange = _controls ||
-          _menu ||
+      // freeze on the 778G, Ruposh lag 2026-12-27). Controls
+      // shown used to repaint at poll rate too: the clock/progress
+      // only change visibly once a second, so gate on the second
+      // (dragging still setStates per move; subtitles keep poll
+      // rate for cue timing). Position still updates every poll
+      // for the watchdog.
+      final bool visibleChange = _menu ||
           newPlaying != _playing ||
           newBuffering != _buffering ||
-          newDur != _durMs;
+          newDur != _durMs ||
+          (_controls && newPos ~/ 1000 != _posMs ~/ 1000) ||
+          (_cues.isNotEmpty && _sub != 'Off');
       void applyState() {
         _posMs = newPos;
         _durMs = newDur;
@@ -1549,15 +1559,27 @@ class _MiniWatchState extends State<MiniWatchScreen>
       // bufferedMs growing, reset the stall watchdog every poll,
       // and sat black/buffering forever with no auto-next (Pordax
       // Ullu/Chill). Buffer growth is not a picture.
+      // HLS masters can be generated on first fetch (MLBD
+      // mlbd-hls master measured 15.3 s live 2026-12-27, then
+      // warm): 12 s abandoned it just before the first frame.
+      // HLS-shaped rows get ~18 s, everything else keeps 12 s.
+      final String curLower = _current?.url.toLowerCase() ?? '';
+      final int noFrameBudget =
+          (curLower.contains('.m3u8') ||
+                  curLower.contains('/range/') ||
+                  curLower.contains('mlbd-hls'))
+              ? 45
+              : 30;
       if (err.isEmpty &&
           neverStarted &&
           _wantPlay &&
           !_lifecyclePaused &&
           !_covered &&
           _error.isEmpty) {
-        if (++_noFrameTicks >= 30) {
+        if (++_noFrameTicks >= noFrameBudget) {
           _noFrameTicks = 0;
-          _onStreamError('PLAYER STUCK no first frame for 12s on '
+          _onStreamError('PLAYER STUCK no first frame for '
+              '${(noFrameBudget * 0.4).round()}s on '
               '${_current?.siteName ?? ''}');
         }
       } else {
@@ -3165,7 +3187,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
               ]),
             ),
           ),
-          Expanded(child: _below(cur, c)),
+          // Own layer: poll/overlay repaints must not repaint
+          // the title/description/episode list under the video.
+          Expanded(child: RepaintBoundary(child: _below(cur, c))),
         ])),
       ),
     ),
@@ -3268,8 +3292,16 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // Quality / Source / Audio rows below the player for either
     // the Show or the Adult/JAV path (same widget); switching
     // stays inside the player gear menu only.
-    final about = _decodeHtml(widget.about).trim();
-    String meta = _decodeHtml(_meta).trim();
+    if (_aboutSrc != widget.about) {
+      _aboutSrc = widget.about;
+      _aboutDecoded = _decodeHtml(widget.about).trim();
+    }
+    if (_metaSrc != _meta) {
+      _metaSrc = _meta;
+      _metaDecoded = _decodeHtml(_meta).trim();
+    }
+    final about = _aboutDecoded;
+    String meta = _metaDecoded;
     // Actual file length when it materially differs from the
     // detail claim (problem 43), so the two pages agree.
     if (_durMs > 0 && widget.claimedRuntimeMin > 0) {
