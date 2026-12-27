@@ -23581,6 +23581,33 @@ _ExMedia _exFeedMedia(_ExProfile p) {
 /// media url + post page + thumb, so two posts of one profile
 /// (or two profiles sharing a post page) never share a comment
 /// set, while the same post is stable on reopen.
+/// Repeat appearance of a followed profile in the boosted
+/// feed: a different one of her media each round (never the
+/// identical card twice while she has more), type alternating
+/// photo/video when she has both.
+_ExMedia _exFeedMediaAt(_ExProfile p, int occurrence) {
+  if (occurrence <= 0 || p.media.length < 2) return _exFeedMedia(p);
+  final List<_ExMedia> photos = <_ExMedia>[
+    for (final _ExMedia m in p.media)
+      if (!m.isVideo) m,
+  ];
+  final List<_ExMedia> videos = <_ExMedia>[
+    for (final _ExMedia m in p.media)
+      if (m.isVideo) m,
+  ];
+  final List<_ExMedia> pool = occurrence.isOdd
+      ? (videos.isNotEmpty ? videos : photos)
+      : (photos.isNotEmpty ? photos : videos);
+  final _ExMedia first = _exFeedMedia(p);
+  _ExMedia pick =
+      pool[_exHash('${p.handle}|occ|$occurrence|${_exDaySeed()}') %
+          pool.length];
+  if (identical(pick, first) && pool.length > 1) {
+    pick = pool[(pool.indexOf(pick) + 1) % pool.length];
+  }
+  return pick;
+}
+
 String _exPostIdentity(_ExProfile p, _ExMedia m) =>
     '${p.handle}|${m.url}|${m.post}|${m.thumb}';
 
@@ -23692,6 +23719,17 @@ int _exRepostCount(String identity, bool reposted) {
   final int base = likes * permille ~/ 1000;
   return (base < 1 ? 1 : base) + (reposted ? 1 : 0);
 }
+
+/// One seeded count set per post identity, shared by feed,
+/// reels rail and the Instagram post view so the same post
+/// never shows different numbers on different surfaces.
+/// User like/save/repost toggles ride on top as +1/-1.
+int _exLikeCount(String identity, bool liked) =>
+    120 + _exHash(identity) % 48000 + (liked ? 1 : 0);
+int _exCommentCount(String identity) =>
+    3 + _exHash(identity) % 900;
+int _exShareCount(String identity) =>
+    1 + _exHash(identity) % 400;
 
 Map<String, dynamic> _exRepostMeta = <String, dynamic>{};
 bool _exRepostMetaLoaded = false;
@@ -23910,11 +23948,16 @@ class _ExMedia {
 
 class _ExProfile {
   const _ExProfile(this.handle, this.name, this.avatar, this.followers,
-      this.posts, this.sources, this.bio, this.media);
+      this.posts, this.sources, this.bio, this.media,
+      {this.followersKnown = true});
   final String handle;
   final String name;
   final String avatar;
   final int followers;
+  // Server records may carry followers=null (unknown): kept
+  // distinct from a real 0 so the UI shows no fake count and
+  // the blue tick (real >=10k only) never fires on unknown.
+  final bool followersKnown;
   final int posts;
   final String sources;
   final String bio;
@@ -24014,6 +24057,221 @@ Widget _exNameTick(String text, int followers,
       ],
     );
 
+
+// ---- Exclusive server catalogue (2026-12-27, staged) ----
+// Local excat (48,354) always loads/paints first exactly as
+// before; the server catalogue (589k) only merges in behind
+// it, page by page (60/page), deduped by handle against the
+// local catalogue + already-shown. Any failure (offline,
+// timeout, bad JSON) is silent: this open stays purely local
+// and the next Exclusive open retries. No fake counts: a
+// server followers=null stays unknown (no tick, no number).
+const String _exServerBase =
+    'https://onair-exclusive.tausif01729.workers.dev';
+const Duration _exServerTimeout = Duration(seconds: 6);
+// In-memory caps: stored server profiles across surfaces stay
+// under 600 (feed/explore/reels 130 each + search 60 +
+// commenters 60 + related 30+30 = 570); registry evicts FIFO.
+const int _exServerRegistryCap = 600;
+const int _exServerSurfaceCap = 130;
+const int _exServerSearchCap = 60;
+const int _exServerCommenterCap = 60;
+const int _exServerCacheMaxChars = 262144;
+
+String _exServerVersion = '';
+bool _exServerOk = false;
+final Map<String, _ExProfile> _exServerByHandle =
+    <String, _ExProfile>{};
+List<_ExProfile> _exServerCommenters = <_ExProfile>[];
+
+Set<String> _exLocalHandleSet = <String>{};
+int _exLocalHandleSetFor = -1;
+Set<String> _exLocalHandles() {
+  if (_exLocalHandleSetFor != _exCatalogue.length) {
+    _exLocalHandleSet = <String>{
+      for (final _ExProfile p in _exCatalogue) p.handle,
+    };
+    _exLocalHandleSetFor = _exCatalogue.length;
+  }
+  return _exLocalHandleSet;
+}
+
+String _exFollowersLabel(_ExProfile p) => p.followersKnown
+    ? '${_exCount(p.followers)} followers'
+    : 'followers unknown';
+
+void _exRegisterServer(_ExProfile p) {
+  if (p.handle.isEmpty || _exLocalHandles().contains(p.handle)) {
+    return;
+  }
+  _exServerByHandle[p.handle] = p;
+  while (_exServerByHandle.length > _exServerRegistryCap) {
+    _exServerByHandle.remove(_exServerByHandle.keys.first);
+  }
+}
+
+/// One server record {h,n,a,f,p,s,b,m:[[type,thumb,url,post]]}
+/// -> _ExProfile, same thumb fallback as _parseExcat.
+_ExProfile? _exServerProfile(Object? raw) {
+  if (raw is! Map) return null;
+  final String handle = '${raw['h'] ?? ''}'.trim();
+  if (handle.isEmpty) return null;
+  final String avatar = '${raw['a'] ?? ''}';
+  final Object? f = raw['f'];
+  final Object? sites = raw['s'];
+  final List<_ExMedia> media = <_ExMedia>[];
+  final Object? m = raw['m'];
+  if (m is List) {
+    for (final Object? e in m) {
+      if (e is List && e.length >= 4) {
+        final String type = '${e[0]}';
+        media.add(_ExMedia(
+          type == 'p' ? 'p' : (type == 'g' ? 'g' : 'v'),
+          _exThumbUsable('${e[1]}')
+              ? '${e[1]}'
+              : (_exThumbUsable(avatar) ? avatar : ''),
+          '${e[2]}',
+          '${e[3]}',
+        ));
+      }
+    }
+  }
+  final _ExProfile p = _ExProfile(
+    handle,
+    '${raw['n'] ?? ''}',
+    avatar,
+    f is num ? f.toInt() : 0,
+    (raw['p'] as num?)?.toInt() ?? 0,
+    sites is List
+        ? sites.map((Object? e) => '$e'.trim().toLowerCase()).join(',')
+        : '${sites ?? ''}',
+    '${raw['b'] ?? ''}',
+    media,
+    followersKnown: f is num,
+  );
+  _exRegisterServer(p);
+  return p;
+}
+
+class _ExServerList {
+  const _ExServerList(this.items, this.nextPage, this.fromCache);
+  final List<_ExProfile> items;
+  final int? nextPage;
+  final bool fromCache;
+}
+
+_ExServerList _exParseServerList(Object? v, bool fromCache) {
+  final List<dynamic> raw = v is Map
+      ? (v['items'] as List<dynamic>? ?? <dynamic>[])
+      : v is List
+          ? v
+          : <dynamic>[];
+  final Set<String> seen = <String>{};
+  final List<_ExProfile> items = <_ExProfile>[];
+  for (final dynamic e in raw) {
+    final _ExProfile? p = _exServerProfile(e);
+    if (p != null && seen.add(p.handle)) items.add(p);
+  }
+  return _ExServerList(
+      items,
+      v is Map ? (v['nextPage'] as num?)?.toInt() : null,
+      fromCache);
+}
+
+/// GET JSON with a hard 6s cap; null on any failure. Returns
+/// (decoded, rawBody) so callers can cache the exact page.
+Future<(Object?, String)?> _exServerGet(String path) async {
+  final HttpClient client = HttpClient();
+  client.connectionTimeout = _exServerTimeout;
+  try {
+    final HttpClientRequest req = await client
+        .getUrl(Uri.parse('$_exServerBase$path'))
+        .timeout(_exServerTimeout);
+    req.headers.set('accept', 'application/json');
+    final HttpClientResponse resp =
+        await req.close().timeout(_exServerTimeout);
+    if (resp.statusCode != 200) return null;
+    final String body = await resp
+        .transform(utf8.decoder)
+        .join()
+        .timeout(_exServerTimeout);
+    if (body.length > 2097152) return null;
+    return (jsonDecode(body), body);
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Version check on Exclusive open. Failure = silent local
+/// fallback for this open (retry next open); success caches
+/// the version so cached pages from another version are
+/// ignored.
+Future<bool> _exServerVersionCheck() async {
+  final (Object?, String)? r = await _exServerGet('/v1/version');
+  if (r == null || r.$1 is! Map) {
+    _exServerOk = false;
+    return false;
+  }
+  final Map<dynamic, dynamic> v = r.$1 as Map<dynamic, dynamic>;
+  final String next = '${v['version'] ?? v['v'] ?? ''}';
+  if (_exServerVersion.isNotEmpty && next != _exServerVersion) {
+    _exServerCommenters = <_ExProfile>[];
+    _exServerByHandle.clear();
+  }
+  _exServerVersion = next;
+  _exServerOk = true;
+  setPref('exclusiveServerVersion', _exServerVersion);
+  return true;
+}
+
+/// Fetch one list endpoint; on success cache the raw page
+/// phone-side (last page per cacheKey, size-capped), on
+/// failure fall back to that cached page only when its
+/// version matches the live version check.
+Future<_ExServerList?> _exServerFetchList(String path, String cacheKey,
+    {String cacheTag = ''}) async {
+  final (Object?, String)? r = await _exServerGet(path);
+  if (r != null) {
+    if (cacheKey.isNotEmpty &&
+        r.$2.length <= _exServerCacheMaxChars) {
+      setPref(
+          cacheKey,
+          jsonEncode(<String, dynamic>{
+            'v': _exServerVersion,
+            'tag': cacheTag,
+            'body': r.$2,
+          }));
+    }
+    return _exParseServerList(r.$1, false);
+  }
+  if (cacheKey.isEmpty) return null;
+  try {
+    final String? raw = await getPref(cacheKey);
+    if (raw == null || raw.isEmpty) return null;
+    final Object? v = jsonDecode(raw);
+    if (v is Map &&
+        '${v['v'] ?? ''}' == _exServerVersion &&
+        '${v['tag'] ?? ''}' == cacheTag) {
+      return _exParseServerList(jsonDecode('${v['body'] ?? ''}'), true);
+    }
+  } catch (_) {}
+  return null;
+}
+
+Future<void> _exServerFetchCommenters() async {
+  if (!_exServerOk || _exServerCommenters.isNotEmpty) return;
+  final _ExServerList? r = await _exServerFetchList(
+      '/v1/commenters?seed=${_exDaySeed()}&count=60',
+      'exclusiveServerCommenters');
+  if (r == null) return;
+  _exServerCommenters = r.items
+      .where((_ExProfile p) => _exThumbUsable(p.avatar))
+      .take(_exServerCommenterCap)
+      .toList();
+}
+
 class ExclusiveScreen extends StatefulWidget {
   const ExclusiveScreen({super.key});
   @override
@@ -24033,11 +24291,12 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
   final TextEditingController _searchCtl = TextEditingController();
   // Explore shuffle is per-open (new seed each Exclusive entry),
   // cached so rebuilds/typing never reshuffle under the user.
-  final int _exploreSeed = Random().nextInt(1 << 30);
+  int _exploreSeed = Random().nextInt(1 << 30);
   // Reels shuffle is per-open too (new seed each Exclusive
   // entry), cached so tab switches/rebuilds never reshuffle
   // under the user; re-entering Exclusive re-randomizes.
-  final int _reelsSeed = Random().nextInt(1 << 30);
+  int _reelsSeed = Random().nextInt(1 << 30);
+  int _refreshSeed = 0;
   List<_ExProfile>? _feedCache;
   String _feedCacheKey = '';
   bool _exUserWaitWired = false;
@@ -24045,6 +24304,32 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
   int _exploreCacheFor = -1;
   List<(_ExProfile, _ExMedia)>? _reelsCache;
   List<_ExProfile>? _reelsCacheFeed;
+  // Server catalogue merge state (staged 2026-12-27): local
+  // lists above stay exactly as before; server pages append/
+  // interleave behind them, deduped by handle, capped.
+  List<_ExProfile> _mergedFeed = <_ExProfile>[];
+  final List<_ExProfile> _srvFeed = <_ExProfile>[];
+  int _srvFeedMerged = 0;
+  int _srvFeedEnd = 0;
+  int? _srvFeedNext = 0;
+  bool _srvFeedBusy = false;
+  final List<(_ExProfile, _ExMedia)> _srvExplore =
+      <(_ExProfile, _ExMedia)>[];
+  int? _srvExploreNext = 0;
+  bool _srvExploreBusy = false;
+  final List<(_ExProfile, _ExMedia)> _srvReels =
+      <(_ExProfile, _ExMedia)>[];
+  int? _srvReelsNext = 0;
+  bool _srvReelsBusy = false;
+  List<_ExProfile> _srvSearch = <_ExProfile>[];
+  String _srvSearchFor = '';
+  Timer? _srvSearchTimer;
+  int _srvSearchGen = 0;
+  DateTime? _srvLastFail;
+  bool get _srvCoolingDown =>
+      _srvLastFail != null &&
+      DateTime.now().difference(_srvLastFail!) <
+          const Duration(seconds: 30);
   int _feedLen = 0;
   double _cardExtent = 600;
   double _mediaH = 450;
@@ -24064,6 +24349,9 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
     _exLoadBotFollows();
     exclusiveSeenStories.load();
     _exLoadUser().then((_) => _exLoadNotifSeen());
+    // Server catalogue: version check + first pages merge in
+    // behind the local catalogue; failure stays purely local.
+    _exServerBoot();
     // Legacy handle like/save -> per-post ids once both the
     // email sync and the catalogue have landed (either
     // order; migration is idempotent).
@@ -24091,6 +24379,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
 
   @override
   void dispose() {
+    _srvSearchTimer?.cancel();
     _feedScroll.removeListener(_onFeedScroll);
     _feedScroll.dispose();
     _searchCtl.dispose();
@@ -24110,6 +24399,11 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
             .round()
             .clamp(0, _feedLen - 1);
     if (idx != _activeFeed.value) _activeFeed.value = idx;
+    // Prefetch the next server feed page before the merged
+    // server cards run out (or near the merged list end).
+    if (idx > _srvFeedEnd - 15 || idx > _feedLen - 30) {
+      _fetchSrvFeed();
+    }
   }
 
   void _selectTab(int i) {
@@ -24131,59 +24425,131 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
   /// typing in Search / switching tabs must not reshuffle or
   /// re-sort 48k profiles on every rebuild.
   List<_ExProfile> get _feedProfiles {
-    // Frozen per Exclusive open (recheck C8): follow/unfollow
-    // or auto-update landing must not re-sort the feed
-    // mid-scroll (_activeFeed would point at another card).
-    // Followed/new-first applies on the next entry, when a
-    // fresh state recomputes. Empty (catalogue not loaded
-    // yet) never caches.
+    // Frozen per Exclusive open / pull-refresh (recheck C8):
+    // follow/unfollow or auto-update landing must not re-sort
+    // the feed mid-scroll. Pull-to-refresh bumps _refreshSeed
+    // and recomputes with the followed boost reapplied.
     final List<_ExProfile>? cached = _feedCache;
     if (cached != null && cached.isNotEmpty) return cached;
-    final String key = '${_all.length}|${_exDaySeed()}';
+    final String key = '${_all.length}|${_exDaySeed()}|$_refreshSeed';
     final List<_ExProfile> withMedia =
         _all.where((_ExProfile p) => p.media.isNotEmpty).toList();
-    withMedia.shuffle(Random(_exDaySeed()));
-    // Followed profiles first (Instagram-like), then random rest.
-    withMedia.sort((_ExProfile a, _ExProfile b) {
-      final int na = _exNewHandles.contains(a.handle) ? 0 : 1;
-      final int nb = _exNewHandles.contains(b.handle) ? 0 : 1;
-      if (na != nb) return na.compareTo(nb);
-      final int fa = exclusiveFollowed.has(a.handle) ? 0 : 1;
-      final int fb = exclusiveFollowed.has(b.handle) ? 0 : 1;
-      return fa.compareTo(fb);
-    });
-    // Pic+video both in feed (Ruposh): only ~312/2,428 media
-    // profiles carry a photo, so plain shuffle reads ~93%
-    // video. Interleave photo-bearing and video-only profiles
-    // 1:1 inside each priority bucket (new > followed > rest),
-    // photo first; photo profiles force a photo post below.
-    int bucket(_ExProfile p) => _exNewHandles.contains(p.handle)
-        ? 0
-        : exclusiveFollowed.has(p.handle)
-            ? 1
-            : 2;
-    final List<_ExProfile> mixed = <_ExProfile>[];
-    for (int b = 0; b < 3; b++) {
-      final List<_ExProfile> inBucket =
-          withMedia.where((_ExProfile p) => bucket(p) == b).toList();
-      final List<_ExProfile> withPhoto = inBucket
+    withMedia.shuffle(Random(_exDaySeed() ^ _refreshSeed));
+    // Pic+video 1:1 inside a bucket (photo-bearing first in
+    // each pair), as before.
+    List<_ExProfile> interleave(List<_ExProfile> bucket) {
+      final List<_ExProfile> withPhoto = bucket
           .where((_ExProfile p) =>
               p.media.any((_ExMedia m) => !m.isVideo))
           .toList();
-      final List<_ExProfile> videoOnly = inBucket
+      final List<_ExProfile> videoOnly = bucket
           .where((_ExProfile p) =>
               !p.media.any((_ExMedia m) => !m.isVideo))
           .toList();
+      final List<_ExProfile> out = <_ExProfile>[];
       int pi = 0;
       int vi = 0;
       while (pi < withPhoto.length || vi < videoOnly.length) {
-        if (pi < withPhoto.length) mixed.add(withPhoto[pi++]);
-        if (vi < videoOnly.length) mixed.add(videoOnly[vi++]);
+        if (pi < withPhoto.length) out.add(withPhoto[pi++]);
+        if (vi < videoOnly.length) out.add(videoOnly[vi++]);
+      }
+      return out;
+    }
+
+    final List<_ExProfile> fresh = interleave(withMedia
+        .where((_ExProfile p) => _exNewHandles.contains(p.handle))
+        .toList());
+    final List<_ExProfile> followed = interleave(withMedia
+        .where((_ExProfile p) =>
+            !_exNewHandles.contains(p.handle) &&
+            exclusiveFollowed.has(p.handle))
+        .toList());
+    final List<_ExProfile> rest = interleave(withMedia
+        .where((_ExProfile p) =>
+            !_exNewHandles.contains(p.handle) &&
+            !exclusiveFollowed.has(p.handle))
+        .toList());
+    // Followed-first, stronger (Ruposh 2026-12-27): new posts
+    // first, then followed woven 1-in-2 through the head of
+    // the feed, and each followed model returns for a 2nd and
+    // 3rd appearance (different media, _exFeedMediaAt) spaced
+    // through the rest — followed posts read much more often,
+    // still mixed with random, never same user twice in a row.
+    final List<_ExProfile> mixed = <_ExProfile>[...fresh];
+    int fi = 0;
+    int ri = 0;
+    while (fi < followed.length && ri < rest.length) {
+      mixed.add(followed[fi++]);
+      mixed.add(rest[ri++]);
+      if (ri < rest.length && fi < followed.length) {
+        mixed.add(rest[ri++]);
       }
     }
+    while (fi < followed.length) {
+      mixed.add(followed[fi++]);
+    }
+    final List<_ExProfile> tail = rest.sublist(ri);
+    if (followed.isNotEmpty && tail.isNotEmpty) {
+      // Repeat rounds: one extra appearance per followed
+      // model per round, dropped in every ~6 tail cards.
+      final List<_ExProfile> repeats = <_ExProfile>[
+        for (int round = 0; round < 2; round++)
+          for (final _ExProfile p in followed)
+            if (p.media.length > 1) p,
+      ];
+      int at = 5;
+      for (final _ExProfile p in repeats) {
+        if (at >= tail.length) break;
+        if (tail[at - 1].handle != p.handle &&
+            (at >= tail.length || tail[at].handle != p.handle)) {
+          tail.insert(at, p);
+        }
+        at += 6;
+      }
+    }
+    mixed.addAll(tail);
     _feedCache = mixed;
     _feedCacheKey = key;
     return mixed;
+  }
+
+  /// Pull-to-refresh (Ruposh 2026-12-27): new shuffle seed,
+  /// followed boost reapplied, server pages restart from a
+  /// fresh seed, stories rebuild from the new feed head.
+  /// Local catalogue paints throughout; server failure stays
+  /// silent local, exactly as on open.
+  Future<void> _refreshExclusive() async {
+    setState(() {
+      _refreshSeed = Random().nextInt(1 << 30);
+      _exploreSeed = Random().nextInt(1 << 30);
+      _reelsSeed = Random().nextInt(1 << 30);
+      _feedCache = null;
+      _exploreCache = null;
+      _exploreCacheFor = -1;
+      _reelsCache = null;
+      _reelsCacheFeed = null;
+      _mergedFeed = <_ExProfile>[];
+      _srvFeed.clear();
+      _srvFeedMerged = 0;
+      _srvFeedEnd = 0;
+      _srvFeedNext = 0;
+      _srvExplore.clear();
+      _srvExploreNext = 0;
+      _srvReels.clear();
+      _srvReelsNext = 0;
+      _activeFeed.value = 0;
+    });
+    if (_feedScroll.hasClients) {
+      _feedScroll.jumpTo(0);
+    }
+    if (_exServerOk) {
+      _fetchSrvFeed();
+      _fetchSrvExplore();
+      _fetchSrvReels();
+    }
+    // Brief spinner even when purely local, so the pull
+    // reads as a refresh, not a no-op.
+    await Future<void>.delayed(const Duration(milliseconds: 450));
   }
 
   @override
@@ -24584,9 +24950,13 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                                             profiles: rows)));
                               }),
                               stat(
-                                  '${_exAct('comments') + _exAct('likes') + _exAct('saves') + _exAct('follows')}',
-                                  'activity',
-                                  null),
+                                  '${_exAct('reposts')}',
+                                  'posts',
+                                  () => pushOnce(
+                                      context,
+                                      opaqueRoute<void>((_) =>
+                                          _ExRepostsScreen(
+                                              all: _all)))),
                             ],
                           ),
                         ),
@@ -24606,7 +24976,11 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                     Row(
                       children: <Widget>[
                         Expanded(
+                          flex: 3,
                           child: FilledButton(
+                            style: FilledButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6)),
                             onPressed: () => pushOnce(
                                 context,
                                 opaqueRoute<void>((_) => Scaffold(
@@ -24616,33 +24990,42 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                                       body: _ExProfileSetup(
                                           all: _all, initial: u),
                                     ))),
-                            child: const Text('Edit profile'),
+                            child: const FittedBox(fit: BoxFit.scaleDown, child: Text('Edit profile', maxLines: 1, softWrap: false)),
                           ),
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6)),
                             onPressed: () =>
                                 _openMarks(context, liked: true),
-                            child: const Text('Liked'),
+                            child: const FittedBox(fit: BoxFit.scaleDown, child: Text('Liked', maxLines: 1, softWrap: false)),
                           ),
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6)),
                             onPressed: () =>
                                 _openMarks(context, liked: false),
-                            child: const Text('Saved'),
+                            child: const FittedBox(fit: BoxFit.scaleDown, child: Text('Saved', maxLines: 1, softWrap: false)),
                           ),
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6)),
                             onPressed: () => pushOnce(
                                 context,
                                 opaqueRoute<void>((_) =>
                                     _ExRepostsScreen(all: _all))),
-                            child: const Text('Reposts'),
+                            child: const FittedBox(fit: BoxFit.scaleDown, child: Text('Reposts', maxLines: 1, softWrap: false)),
                           ),
                         ),
                       ],
@@ -24685,7 +25068,9 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                         leading: _exAvatar(p.avatar, p.handle, 20),
                         title: _exNameTick(p.handle, p.followers),
                         subtitle: Text(
-                            '${_exCount(p.followers)} followers · ${p.sources}'),
+                            '${_exFollowersLabel(p)} · ${p.sources.replaceAll(',', ' · ')}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis),
                         trailing: _ExFollowButton(handle: p.handle),
                         onTap: () => _openProfile(context, p),
                       ),
@@ -24723,8 +25108,252 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
             iconColor: liked ? Colors.red : Colors.white)));
   }
 
+
+  Future<void> _exServerBoot() async {
+    if (!await _exServerVersionCheck() || !mounted) return;
+    _fetchSrvFeed();
+    _fetchSrvExplore();
+    _fetchSrvReels();
+    _exServerFetchCommenters();
+  }
+
+  /// Fresh server profiles for a surface: media required,
+  /// handle not in the local catalogue and not already shown
+  /// on that surface.
+  List<_ExProfile> _srvFresh(
+      List<_ExProfile> items, Set<String> shown) {
+    final Set<String> local = _exLocalHandles();
+    return items
+        .where((_ExProfile p) =>
+            p.media.isNotEmpty &&
+            !local.contains(p.handle) &&
+            shown.add(p.handle))
+        .toList();
+  }
+
+  /// Pic/video 1:1 interleave of one server page (same rule
+  /// as the local feed buckets).
+  List<_ExProfile> _srvInterleaved(List<_ExProfile> fresh) {
+    final List<_ExProfile> withPhoto = fresh
+        .where((_ExProfile p) =>
+            p.media.any((_ExMedia m) => !m.isVideo))
+        .toList();
+    final List<_ExProfile> videoOnly = fresh
+        .where((_ExProfile p) =>
+            !p.media.any((_ExMedia m) => !m.isVideo))
+        .toList();
+    final List<_ExProfile> out = <_ExProfile>[];
+    int pi = 0, vi = 0;
+    while (pi < withPhoto.length || vi < videoOnly.length) {
+      if (pi < withPhoto.length) out.add(withPhoto[pi++]);
+      if (vi < videoOnly.length) out.add(videoOnly[vi++]);
+    }
+    return out;
+  }
+
+  /// Insert server cards into the merged feed only below the
+  /// frozen first screen (first 40 local cards, followed-first
+  /// untouched) and below the current scroll position, one
+  /// server card per 4, so nothing visible ever jumps and the
+  /// active-card index keeps pointing at the same card.
+  void _insertSrvFeed(List<_ExProfile> fresh) {
+    if (_mergedFeed.isEmpty || fresh.isEmpty) return;
+    int cursor = _activeFeed.value + 20;
+    if (cursor < 40) cursor = 40;
+    for (final _ExProfile p in _srvInterleaved(fresh)) {
+      if (cursor >= _mergedFeed.length) {
+        _mergedFeed.add(p);
+        cursor = _mergedFeed.length;
+      } else {
+        _mergedFeed.insert(cursor, p);
+      }
+      if (cursor > _srvFeedEnd) _srvFeedEnd = cursor;
+      cursor += 4;
+    }
+  }
+
+  Future<void> _fetchSrvFeed() async {
+    if (!_exServerOk ||
+        _srvCoolingDown ||
+        _srvFeedBusy ||
+        _srvFeedNext == null ||
+        _srvFeed.length >= _exServerSurfaceCap) {
+      return;
+    }
+    _srvFeedBusy = true;
+    final int page = _srvFeedNext!;
+    final _ExServerList? r = await _exServerFetchList(
+        '/v1/feed?seed=${_exDaySeed()}&page=$_srvFeedNext',
+        'exclusiveServerPage:feed');
+    _srvFeedBusy = false;
+    if (r == null) _srvLastFail = DateTime.now();
+    if (r == null || !mounted) return;
+    _srvFeedNext = r.fromCache ||
+            r.nextPage == null ||
+            r.nextPage! <= page
+        ? null
+        : r.nextPage;
+    final List<_ExProfile> fresh = _srvFresh(
+        r.items, _srvFeed.map((_ExProfile p) => p.handle).toSet());
+    final List<_ExProfile> capped =
+        fresh.take(_exServerSurfaceCap - _srvFeed.length).toList();
+    if (capped.isEmpty) return;
+    _srvFeed.addAll(capped);
+    if (_mergedFeed.isNotEmpty) {
+      setState(() => _insertSrvFeed(capped));
+      _srvFeedMerged = _srvFeed.length;
+    }
+  }
+
+  Future<void> _fetchSrvExplore() async {
+    if (!_exServerOk ||
+        _srvCoolingDown ||
+        _srvExploreBusy ||
+        _srvExploreNext == null ||
+        _srvExplore.length >= _exServerSurfaceCap) {
+      return;
+    }
+    _srvExploreBusy = true;
+    final int page = _srvExploreNext!;
+    final _ExServerList? r = await _exServerFetchList(
+        '/v1/explore?seed=$_exploreSeed&page=$_srvExploreNext',
+        'exclusiveServerPage:explore');
+    _srvExploreBusy = false;
+    if (r == null) _srvLastFail = DateTime.now();
+    if (r == null || !mounted) return;
+    _srvExploreNext = r.fromCache ||
+            r.nextPage == null ||
+            r.nextPage! <= page
+        ? null
+        : r.nextPage;
+    final List<_ExProfile> fresh = _srvFresh(
+        r.items,
+        _srvExplore
+            .map(((_ExProfile, _ExMedia) e) => e.$1.handle)
+            .toSet());
+    // One item per profile, photo/video alternating, never
+    // the same user twice in a row at the seam.
+    final List<(_ExProfile, _ExMedia)> picks =
+        <(_ExProfile, _ExMedia)>[];
+    bool wantPhoto = _srvExplore.isEmpty ||
+        _srvExplore.last.$2.isVideo;
+    for (final _ExProfile p in fresh) {
+      if (_srvExplore.length + picks.length >=
+          _exServerSurfaceCap) {
+        break;
+      }
+      final List<_ExMedia> photos = p.media
+          .where((_ExMedia m) => !m.isVideo && m.thumb.isNotEmpty)
+          .toList();
+      final List<_ExMedia> videos = p.media
+          .where((_ExMedia m) => m.isVideo && m.thumb.isNotEmpty)
+          .toList();
+      final List<_ExMedia> pool =
+          wantPhoto && photos.isNotEmpty ? photos : videos;
+      final List<_ExMedia> use = pool.isNotEmpty ? pool : photos;
+      if (use.isEmpty) continue;
+      final _ExMedia m =
+          use[_exHash('${p.handle}|explore') % use.length];
+      picks.add((p, m));
+      wantPhoto = m.isVideo;
+    }
+    if (picks.isEmpty) return;
+    if (_srvExplore.isNotEmpty &&
+        picks.length > 1 &&
+        picks.first.$1.handle == _srvExplore.last.$1.handle) {
+      picks.add(picks.removeAt(0));
+    }
+    setState(() => _srvExplore.addAll(picks));
+  }
+
+  Future<void> _fetchSrvReels() async {
+    if (!_exServerOk ||
+        _srvCoolingDown ||
+        _srvReelsBusy ||
+        _srvReelsNext == null ||
+        _srvReels.length >= _exServerSurfaceCap) {
+      return;
+    }
+    _srvReelsBusy = true;
+    final int page = _srvReelsNext!;
+    final _ExServerList? r = await _exServerFetchList(
+        '/v1/reels?seed=$_reelsSeed&page=$_srvReelsNext',
+        'exclusiveServerPage:reels');
+    _srvReelsBusy = false;
+    if (r == null) _srvLastFail = DateTime.now();
+    if (r == null || !mounted) return;
+    _srvReelsNext = r.fromCache ||
+            r.nextPage == null ||
+            r.nextPage! <= page
+        ? null
+        : r.nextPage;
+    final List<_ExProfile> fresh = _srvFresh(
+        r.items,
+        _srvReels
+            .map(((_ExProfile, _ExMedia) e) => e.$1.handle)
+            .toSet());
+    // One random video per user; unique handles keep the
+    // no-same-user-adjacent rule, seam rotated if needed.
+    final List<(_ExProfile, _ExMedia)> picks =
+        <(_ExProfile, _ExMedia)>[];
+    for (final _ExProfile p in fresh) {
+      if (_srvReels.length + picks.length >=
+          _exServerSurfaceCap) {
+        break;
+      }
+      final List<_ExMedia> vids =
+          p.media.where((_ExMedia m) => m.isVideo).toList();
+      if (vids.isEmpty) continue;
+      picks.add((
+        p,
+        vids[_exHash('${p.handle}|reels|$_reelsSeed') % vids.length]
+      ));
+    }
+    if (picks.isEmpty) return;
+    if (_srvReels.isNotEmpty &&
+        picks.length > 1 &&
+        picks.first.$1.handle == _srvReels.last.$1.handle) {
+      picks.add(picks.removeAt(0));
+    }
+    setState(() => _srvReels.addAll(picks));
+  }
+
+  /// Debounced server search merging behind instant local
+  /// results; typing is never blocked, failure = local only.
+  void _queueSrvSearch(String v) {
+    _srvSearchTimer?.cancel();
+    final String q = v.trim().toLowerCase();
+    if (q.isEmpty || !_exServerOk) return;
+    final int gen = ++_srvSearchGen;
+    _srvSearchTimer =
+        Timer(const Duration(milliseconds: 350), () async {
+      final _ExServerList? r = await _exServerFetchList(
+          '/v1/search?q=${Uri.encodeComponent(q)}'
+          '&limit=$_exServerSearchCap',
+          'exclusiveServerSearch',
+          cacheTag: q);
+      if (r == null || !mounted || gen != _srvSearchGen) return;
+      if (_q.trim().toLowerCase() != q) return;
+      final Set<String> local = _exLocalHandles();
+      setState(() {
+        _srvSearchFor = q;
+        _srvSearch = r.items
+            .where((_ExProfile p) => !local.contains(p.handle))
+            .take(_exServerSearchCap)
+            .toList();
+      });
+    });
+  }
+
   Widget _homeTab(BuildContext context) {
-    final List<_ExProfile> feed = _feedProfiles;
+    final List<_ExProfile> localFeed = _feedProfiles;
+    if (_mergedFeed.isEmpty && localFeed.isNotEmpty) {
+      _mergedFeed = List<_ExProfile>.of(localFeed);
+      _insertSrvFeed(_srvFeed.sublist(_srvFeedMerged));
+      _srvFeedMerged = _srvFeed.length;
+    }
+    final List<_ExProfile> feed =
+        _mergedFeed.isEmpty ? localFeed : _mergedFeed;
     if (feed.isEmpty) {
       return Center(child: Text(tr('No posts yet')));
     }
@@ -24734,18 +25363,26 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
     // Fixed card extent: header + media + actions + likes line.
     // Exact extent is what makes most-visible autoplay exact.
     _cardExtent = _headerH + _mediaH + 44 + 30;
-    return CustomScrollView(
+    return RefreshIndicator(
+      onRefresh: _refreshExclusive,
+      child: CustomScrollView(
       controller: _feedScroll,
+      physics: const AlwaysScrollableScrollPhysics(),
       cacheExtent: _cardExtent,
       slivers: <Widget>[
-        SliverToBoxAdapter(child: _storiesRow(context, feed)),
+        SliverToBoxAdapter(child: _storiesRow(context, localFeed)),
         SliverFixedExtentList(
           itemExtent: _cardExtent,
           delegate: SliverChildBuilderDelegate(
             (BuildContext context, int i) {
               final _ExProfile p = feed[i];
-              // Daily photo/video rotation, never media.first only.
-              final _ExMedia m = _exFeedMedia(p);
+              // Daily photo/video rotation; a followed model's
+              // repeat appearance shows a different media.
+              int occurrence = 0;
+              for (int j = 0; j < i; j++) {
+                if (feed[j].handle == p.handle) occurrence++;
+              }
+              final _ExMedia m = _exFeedMediaAt(p, occurrence);
               return _ExPostCard(
                 key: ValueKey<String>(_exPostIdentity(p, m)),
                 profile: p,
@@ -24760,12 +25397,15 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
         // Last card clears the floating glass pill.
         const SliverToBoxAdapter(child: SizedBox(height: 112)),
       ],
+      ),
     );
   }
 
   Widget _storiesRow(BuildContext context, List<_ExProfile> feed) {
+    final Set<String> storySeen = <String>{};
     final List<_ExProfile> stories = feed
-        .where((_ExProfile p) => p.avatar.isNotEmpty)
+        .where((_ExProfile p) =>
+            p.avatar.isNotEmpty && storySeen.add(p.handle))
         .take(30)
         .toList();
     return SizedBox(
@@ -24831,7 +25471,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
   Widget _searchTab(BuildContext context) {
     final String q = _q.trim().toLowerCase();
     final bool searching = q.isNotEmpty;
-    final List<_ExProfile> rows = searching
+    final List<_ExProfile> localRows = searching
         ? _all
             .where((_ExProfile p) =>
                 p.handle.toLowerCase().contains(q) ||
@@ -24839,10 +25479,37 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
             .take(300)
             .toList()
         : const <_ExProfile>[];
-    final List<(_ExProfile, _ExMedia)> explore =
-        searching ? const <(_ExProfile, _ExMedia)>[] : _exploreItems();
+    // Local instant results first; server results for this
+    // exact query merge behind them, deduped by handle.
+    final List<_ExProfile> rows = searching
+        ? <_ExProfile>[
+            ...localRows,
+            if (_srvSearchFor == q)
+              for (final _ExProfile p in _srvSearch)
+                if (!localRows
+                    .any((_ExProfile e) => e.handle == p.handle))
+                  p,
+          ]
+        : const <_ExProfile>[];
+    final List<(_ExProfile, _ExMedia)> explore = searching
+        ? const <(_ExProfile, _ExMedia)>[]
+        : <(_ExProfile, _ExMedia)>[
+            ..._exploreItems(),
+            ..._srvExplore,
+          ];
     final int count = searching ? rows.length : explore.length;
-    return CustomScrollView(
+    return NotificationListener<ScrollNotification>(
+      onNotification: (ScrollNotification n) {
+        if (!searching &&
+            n.metrics.pixels > n.metrics.maxScrollExtent - 900) {
+          _fetchSrvExplore();
+        }
+        return false;
+      },
+      child: RefreshIndicator(
+      onRefresh: _refreshExclusive,
+      child: CustomScrollView(
+      physics: const AlwaysScrollableScrollPhysics(),
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       slivers: <Widget>[
         SliverToBoxAdapter(
@@ -24857,7 +25524,10 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                     borderRadius: BorderRadius.circular(24)),
                 isDense: true,
               ),
-              onChanged: (String v) => setState(() => _q = v),
+              onChanged: (String v) {
+                setState(() => _q = v);
+                _queueSrvSearch(v);
+              },
             ),
           ),
         ),
@@ -24888,6 +25558,8 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
             ),
           ),
       ],
+      ),
+      ),
     );
   }
 
@@ -25059,14 +25731,32 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
     // 2026-12-27). Tap opens the vertical swipe player in the
     // same random order. Cached against the feed list identity
     // + per-open seed, so scrolling/tab switches never jump.
-    final List<_ExProfile> feed = _feedProfiles;
-    if (_reelsCache == null || !identical(_reelsCacheFeed, feed)) {
+    // Feed may repeat followed profiles (boost rounds);
+    // reels keep one entry per user for the random mix.
+    final Set<String> reelSeen = <String>{};
+    final List<_ExProfile> feed = _feedProfiles
+        .where((_ExProfile p) => reelSeen.add(p.handle))
+        .toList();
+    if (_reelsCache == null ||
+        _reelsCacheFeed == null ||
+        _reelsCacheFeed!.length != feed.length) {
       _reelsCache = _exRandomReels(feed, _reelsSeed);
       _reelsCacheFeed = feed;
     }
-    final List<(_ExProfile, _ExMedia)> reels = _reelsCache!;
+    final List<(_ExProfile, _ExMedia)> reels =
+        <(_ExProfile, _ExMedia)>[..._reelsCache!, ..._srvReels];
     if (reels.isEmpty) return Center(child: Text(tr('No reels yet')));
-    return GridView.builder(
+    return NotificationListener<ScrollNotification>(
+      onNotification: (ScrollNotification n) {
+        if (n.metrics.pixels > n.metrics.maxScrollExtent - 900) {
+          _fetchSrvReels();
+        }
+        return false;
+      },
+      child: RefreshIndicator(
+      onRefresh: _refreshExclusive,
+      child: GridView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
       // Bottom clears the floating glass pill.
       padding: const EdgeInsets.fromLTRB(2, 2, 2, 112),
       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
@@ -25099,6 +25789,8 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
           ),
         );
       },
+      ),
+      ),
     );
   }
 }
@@ -25109,45 +25801,417 @@ void _openProfile(BuildContext context, _ExProfile p) {
       opaqueRoute<void>((_) => _ExProfileScreen(profile: p)));
 }
 
+/// Photo tap opens the Instagram Posts page (Ruposh
+/// 2026-12-27), never the gallery directly; gallery/roll/
+/// zoom stay one expand tap inside the post view. Video tap
+/// opens the vertical reels player — never the main player.
 Future<void> _exPlayMedia(BuildContext context, _ExProfile p, _ExMedia m,
     {List<_ExMedia>? gallery}) async {
   if (!AdultGate.open) return;
   if (!m.isVideo) {
+    _exOpenPost(context, p, m, batch: gallery);
+    return;
+  }
+  _openReels(context, <(_ExProfile, _ExMedia)>[(p, m)], 0);
+}
+
+void _exOpenPost(BuildContext context, _ExProfile p, _ExMedia m,
+    {List<_ExMedia>? batch}) {
+  if (!AdultGate.open || m.isVideo) return;
+  final List<_ExMedia> photos = <_ExMedia>[
+    for (final _ExMedia e in batch ?? p.media)
+      if (!e.isVideo && e.thumb.startsWith('http')) e,
+  ];
+  if (!photos.contains(m)) photos.insert(0, m);
+  final int at = photos.indexOf(m);
+  pushOnce(
+      context,
+      opaqueRoute<void>((_) => _ExPostScreen(
+          profile: p, photos: photos, start: at < 0 ? 0 : at)));
+}
+
+/// Instagram Posts page (Ruposh 2026-12-27, his Instagram
+/// video): header avatar+handle+source, photo carousel with
+/// 1/N pill + dots at actual ratio (contain, black bars,
+/// never cropped), like/comment/repost/share/save row WITH
+/// counts (same seeded numbers as feed + reel rail, toggle
+/// +-1 live), caption + date line, comments sheet, double-
+/// tap like with heart burst. Expand icon opens the full
+/// gallery (roll/zoom/edge) — that feature is untouched.
+/// Back returns to the grid at its scroll position (route
+/// push, grid state stays alive underneath).
+class _ExPostScreen extends StatefulWidget {
+  const _ExPostScreen(
+      {required this.profile,
+      required this.photos,
+      required this.start,
+      this.autoComments = false,
+      this.highlightKey = ''});
+  final _ExProfile profile;
+  final List<_ExMedia> photos;
+  final int start;
+  final bool autoComments;
+  final String highlightKey;
+  @override
+  State<_ExPostScreen> createState() => _ExPostState();
+}
+
+class _ExPostState extends State<_ExPostScreen> {
+  late final PageController _pc = PageController(
+      initialPage:
+          widget.start.clamp(0, widget.photos.length - 1));
+  late int _page = widget.start.clamp(0, widget.photos.length - 1);
+  bool _burst = false;
+  Timer? _burstTimer;
+
+  _ExProfile get p => widget.profile;
+  _ExMedia get m => widget.photos[_page];
+  String get _identity => _exPostIdentity(p, m);
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.autoComments) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _exComments(context, _exHash(_identity), _identity,
+              owner: p, highlightKey: widget.highlightKey);
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _burstTimer?.cancel();
+    _pc.dispose();
+    super.dispose();
+  }
+
+  void _doubleTapLike() {
+    _exLikePostOn(p, m);
+    _burstTimer?.cancel();
+    setState(() => _burst = true);
+    _burstTimer = Timer(const Duration(milliseconds: 650), () {
+      if (mounted) setState(() => _burst = false);
+    });
+  }
+
+  void _openGallery() {
     final List<String> urls = <String>[
-      for (final _ExMedia e in gallery ?? p.media)
-        if (!e.isVideo && e.thumb.startsWith('http')) e.thumb,
+      for (final _ExMedia e in widget.photos)
+        if (e.thumb.startsWith('http')) e.thumb,
     ];
     final int at = urls.indexOf(m.thumb);
-    if (at < 0) return;
     pushOnce(
         context,
         opaqueRoute<void>((_) => _PhotoViewer(
-            photos: urls, start: at, title: p.name, source: p.sources)));
-    return;
+            photos: urls,
+            start: at < 0 ? 0 : at,
+            title: p.name.isEmpty ? p.handle : p.name,
+            source: p.sources)));
   }
-  if (m.url.startsWith('http') &&
-      (m.url.contains('.mp4') || m.url.contains('.m3u8'))) {
-    await play(<String>[m.url], <String>[p.name], 0);
-    return;
-  }
-  if (m.post.startsWith('http')) {
-    final List<AdultServer> servers =
-        await raceResolve(<JavSource>[JavSource(p.sources, m.post, 0)]);
-    if (!context.mounted || !AdultGate.open) return;
-    final List<AdultServer> usable = servers
-        .where((AdultServer s) =>
-            s.status != 0 && s.playUrl.isNotEmpty && !isAdStreamUrl(s.playUrl))
-        .toList()
-      ..sort((AdultServer a, AdultServer b) => b.quality.compareTo(a.quality));
-    if (usable.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(tr('Video stream not found — try again'))));
-      return;
-    }
-    await play(usable.map((AdultServer s) => s.playUrl).toList(),
-        usable.map((AdultServer s) => p.name).toList(), 0,
-        referers: usable.map((AdultServer s) => s.pageUrl).toList());
-  }
+
+  Widget _action(IconData icon, String count, Color? color,
+          VoidCallback onTap) =>
+      InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(10),
+        child: Padding(
+          padding:
+              const EdgeInsets.symmetric(horizontal: 7, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(icon, size: 25, color: color),
+              const SizedBox(width: 4),
+              Text(count,
+                  style: const TextStyle(
+                      fontSize: 13, fontWeight: FontWeight.w700)),
+            ],
+          ),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) => _gateGuard(() {
+        final String identity = _identity;
+        final int seed = _exHash(identity);
+        final double width = MediaQuery.sizeOf(context).width;
+        final int daysAgo = seed % 45;
+        return Scaffold(
+          appBar: AppBar(
+            toolbarHeight: 48,
+            titleSpacing: 0,
+            title: const Text('Posts',
+                style:
+                    TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+          ),
+          body: ListView(
+            children: <Widget>[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                child: Row(
+                  children: <Widget>[
+                    InkWell(
+                      onTap: () => _openProfile(context, p),
+                      child: _exAvatar(p.avatar, p.handle, 18),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: InkWell(
+                        onTap: () => _openProfile(context, p),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            _exNameTick(p.handle, p.followers,
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 14)),
+                            if (p.sources.isNotEmpty)
+                              Text(
+                                  p.sources.replaceAll(',', ' · '),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontSize: 11.5,
+                                      color: Colors.grey)),
+                          ],
+                        ),
+                      ),
+                    ),
+                    _ExFollowButton(handle: p.handle),
+                  ],
+                ),
+              ),
+              Stack(
+                children: <Widget>[
+                  Container(
+                    color: Colors.black,
+                    height: width * 5 / 4,
+                    child: PageView.builder(
+                      controller: _pc,
+                      itemCount: widget.photos.length,
+                      onPageChanged: (int i) =>
+                          setState(() => _page = i),
+                      itemBuilder: (BuildContext context, int i) =>
+                          GestureDetector(
+                        onDoubleTap: _doubleTapLike,
+                        child: _ChainImage(
+                          candidates: _photoCandidates(
+                              widget.photos[i].thumb),
+                          cacheWidth: 1080,
+                          fit: BoxFit.contain,
+                          placeholder:
+                              (BuildContext c, bool loading) =>
+                                  const Center(
+                                      child: Icon(Icons.photo,
+                                          color: Colors.white54)),
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (widget.photos.length > 1)
+                    Positioned(
+                      right: 10,
+                      top: 10,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: Colors.black54,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                            '${_page + 1}/${widget.photos.length}',
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700)),
+                      ),
+                    ),
+                  Positioned(
+                    right: 6,
+                    bottom: 6,
+                    child: IconButton(
+                      tooltip: 'Gallery',
+                      icon: const Icon(Icons.fullscreen,
+                          color: Colors.white),
+                      onPressed: _openGallery,
+                    ),
+                  ),
+                  if (_burst)
+                    const Positioned.fill(
+                      child: IgnorePointer(
+                        child: Center(
+                          child: Icon(Icons.favorite,
+                              color: Colors.white, size: 96),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              if (widget.photos.length > 1)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      for (int i = 0;
+                          i < widget.photos.length && i < 12;
+                          i++)
+                        Container(
+                          width: 6,
+                          height: 6,
+                          margin:
+                              const EdgeInsets.symmetric(horizontal: 2),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: i == _page
+                                ? const Color(0xFF0095F6)
+                                : Colors.grey,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(6, 4, 6, 0),
+                child: Row(
+                  children: <Widget>[
+                    ValueListenableBuilder<Set<String>>(
+                      valueListenable: exclusiveLiked.ids,
+                      builder: (BuildContext c, Set<String> ids,
+                          Widget? _) {
+                        final bool liked = _exIdsMarked(ids, p, m);
+                        return _action(
+                            liked
+                                ? Icons.favorite
+                                : Icons.favorite_border,
+                            _exCount(_exLikeCount(identity, liked)),
+                            liked ? Colors.red : null, () async {
+                          final bool on = await _exTogglePostMark(
+                              exclusiveLiked, p, m);
+                          if (on) _exBump('likes');
+                        });
+                      },
+                    ),
+                    _action(
+                        Icons.chat_bubble_outline,
+                        _exCount(_exCommentCount(identity)),
+                        null,
+                        () => _exComments(context, seed, identity,
+                            owner: p)),
+                    ValueListenableBuilder<Set<String>>(
+                      valueListenable: exclusiveReposted.ids,
+                      builder: (BuildContext c, Set<String> ids,
+                          Widget? _) {
+                        final bool on =
+                            ids.contains(_exRepostId(p, m));
+                        return _action(
+                            Icons.repeat,
+                            _exCount(_exRepostCount(identity, on)),
+                            on ? const Color(0xFF00C853) : null,
+                            () async {
+                          final bool turnedOn =
+                              await _exToggleRepost(p, m);
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context)
+                                .showSnackBar(SnackBar(
+                                    content: Text(turnedOn
+                                        ? 'Reposted to your profile'
+                                        : 'Repost removed')));
+                          }
+                        });
+                      },
+                    ),
+                    _action(Icons.send_outlined,
+                        _exCount(_exShareCount(identity)), null,
+                        () async {
+                      final String link = m.post.isNotEmpty
+                          ? m.post
+                          : (m.url.isNotEmpty ? m.url : m.thumb);
+                      if (link.isEmpty) {
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                  content: Text('No link to copy')));
+                        }
+                        return;
+                      }
+                      _exBump('shares');
+                      await Clipboard.setData(
+                          ClipboardData(text: link));
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                                content: Text('Link copied')));
+                      }
+                    }),
+                    const Spacer(),
+                    ValueListenableBuilder<Set<String>>(
+                      valueListenable: exclusiveSaved.ids,
+                      builder: (BuildContext c, Set<String> ids,
+                          Widget? _) {
+                        final bool saved = _exIdsMarked(ids, p, m);
+                        return _action(
+                            saved
+                                ? Icons.bookmark
+                                : Icons.bookmark_border,
+                            _exCount(_exSaveCount(identity, saved)),
+                            null, () async {
+                          final bool on = await _exTogglePostMark(
+                              exclusiveSaved, p, m);
+                          if (on) _exBump('saves');
+                        });
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 2, 14, 4),
+                child: RichText(
+                  text: TextSpan(
+                    style: DefaultTextStyle.of(context).style,
+                    children: <TextSpan>[
+                      TextSpan(
+                          text: '${p.handle}  ',
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w800)),
+                      TextSpan(
+                          text: p.bio.isNotEmpty
+                              ? p.bio
+                              : (p.name.isNotEmpty ? p.name : '')),
+                    ],
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+                child: Text(
+                    daysAgo == 0
+                        ? 'Today'
+                        : daysAgo == 1
+                            ? '1 day ago'
+                            : '$daysAgo days ago',
+                    style: const TextStyle(
+                        fontSize: 12, color: Colors.grey)),
+              ),
+              InkWell(
+                onTap: () =>
+                    _exComments(context, seed, identity, owner: p),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 4, 14, 28),
+                  child: Text(
+                      'View all ${_exCount(_exCommentCount(identity))} comments',
+                      style: const TextStyle(color: Colors.grey)),
+                ),
+              ),
+            ],
+          ),
+        );
+      });
 }
 
 class _ExFollowButton extends StatelessWidget {
@@ -25458,7 +26522,8 @@ class _ExPostCardState extends State<_ExPostCard> {
               IconButton(
                 icon: const Icon(Icons.chat_bubble_outline),
                 visualDensity: VisualDensity.compact,
-                onPressed: () => _exComments(context, seed, identity),
+                onPressed: () =>
+                    _exComments(context, seed, identity, owner: profile),
               ),
               ValueListenableBuilder<Set<String>>(
                 valueListenable: exclusiveReposted.ids,
@@ -25653,8 +26718,10 @@ String _exBotBio(String handle, String lang) {
 
 class _ExBot {
   const _ExBot(this.name, this.handle, this.lang, this.followers,
-      this.following, this.posts, this.bio);
-  factory _ExBot.fromHandle(String name, String handle, String lang) =>
+      this.following, this.posts, this.bio,
+      [this.gender = 'n']);
+  factory _ExBot.fromHandle(String name, String handle, String lang,
+          [String gender = '']) =>
       _ExBot(
           name,
           handle,
@@ -25662,10 +26729,14 @@ class _ExBot {
           _exBotFollowers(handle),
           _exBotFollowing(handle),
           _exBotPosts(handle),
-          _exBotBio(handle, lang));
+          _exBotBio(handle, lang),
+          gender.isEmpty ? _exBotGenderOf(name) : gender);
   final String name; // real display name
   final String handle; // @username under it
   final String lang; // 'bn' | 'ja' | 'en'
+  // 'm' | 'f' | 'n' — name/DP/bio stay consistent (Ruposh
+  // 2026-12-27: male name must never carry a female DP).
+  final String gender;
   final int followers;
   final int following;
   final int posts;
@@ -25729,6 +26800,22 @@ const List<(String, String)> _exBotGlobal = <(String, String)>[
   ('Ryan Cooper', 'ryan.cooper'), ('Chloe Adams', 'chloe.adams'),
   ('Adam Scott', 'adam.scott'), ('Lily Evans', 'lily.evans'),
 ];
+
+/// Gender by pool position: BD list is 20 male, 10 female,
+/// 10 male; JP list alternates female/male; global alternates
+/// male/female. Unknown name (persisted/foreign) = neutral.
+String _exBotGenderOf(String name) {
+  for (int i = 0; i < _exBotBd.length; i++) {
+    if (_exBotBd[i].$1 == name) return i >= 20 && i < 30 ? 'f' : 'm';
+  }
+  for (int i = 0; i < _exBotJp.length; i++) {
+    if (_exBotJp[i].$1 == name) return i.isEven ? 'f' : 'm';
+  }
+  for (int i = 0; i < _exBotGlobal.length; i++) {
+    if (_exBotGlobal[i].$1 == name) return i.isEven ? 'm' : 'f';
+  }
+  return 'n';
+}
 
 _ExBot _exBotOf(String key) {
   final int h = _exHash('$key|who');
@@ -25795,15 +26882,18 @@ List<String> _exBotDps() {
 }
 
 String _exBotDpUrl(_ExBot bot) {
+  // Catalogue avatars are female models: only female bots
+  // get a photo DP. Male/neutral bots get a coloured
+  // initial disc — never an obvious name/DP mismatch in
+  // comments, notifications or profile lists.
+  if (bot.gender != 'f') return '';
   final List<String> pool = _exBotDps();
   if (pool.isEmpty) return '';
   return pool[_exHash('${bot.handle}|dp') % pool.length];
 }
 
-/// Bot DP: real photo when the catalogue is loaded (decoded
-/// small via ResizeImage so a long comment list stays
-/// lag-free), coloured initial only as the empty fallback —
-/// never a letter/icon over a loaded photo.
+/// Bot DP: female bot = real photo (decoded small, lazy list
+/// stays lag-free); male/neutral = coloured initial disc.
 Widget _exBotAvatar(_ExBot bot, double radius) {
   return _exAvatar(_exBotDpUrl(bot), bot.name, radius,
       bg: Color.fromARGB(
@@ -25823,6 +26913,21 @@ Widget _exBotAvatar(_ExBot bot, double radius) {
 /// their own post; a handle never repeats in one thread.
 _ExProfile? _exCatalogueCommenter(
     String key, String owner, Set<String> seen) {
+  // Server commenter sample joins the pool (about 1 in 3
+  // catalogue-commenter slots); same owner/seen/DP rules.
+  if (_exServerCommenters.isNotEmpty && _exHash(key) % 3 == 0) {
+    for (int t = 0; t < 24; t++) {
+      final _ExProfile p = _exServerCommenters[
+          _exHash('$key|srv|$t') % _exServerCommenters.length];
+      if (p.handle.isEmpty ||
+          p.handle == owner ||
+          seen.contains(p.handle) ||
+          !_exThumbUsable(p.avatar)) {
+        continue;
+      }
+      return p;
+    }
+  }
   if (_exCatalogue.isEmpty) return null;
   for (int t = 0; t < 24; t++) {
     final _ExProfile p =
@@ -25851,7 +26956,7 @@ _ExProfile? _exCatalogueByHandle(String handle) {
     };
     _exCatByHandleFor = _exCatalogue.length;
   }
-  return _exCatByHandle[handle];
+  return _exCatByHandle[handle] ?? _exServerByHandle[handle];
 }
 
 /// Catalogue model DP in a comment tile: her real avatar,
@@ -26094,7 +27199,9 @@ class _ExMixedFollowingScreen extends StatelessWidget {
                     leading: _exAvatar(p.avatar, p.handle, 20),
                     title: _exNameTick(p.handle, p.followers),
                     subtitle: Text(
-                        '${_exCount(p.followers)} followers · ${p.sources}'),
+                        '${_exFollowersLabel(p)} · ${p.sources.replaceAll(',', ' · ')}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
                     trailing: _ExFollowButton(handle: p.handle),
                     onTap: () => _openProfile(context, p),
                   );
@@ -26344,6 +27451,79 @@ const List<(String, String, String)> _exBotEnd3 =
   ('instant save', 'সেভ করে ফেললাম', '即保存した'),
   ('do not stop', 'থামিস না', '止まらないで'),
 ];
+/// Hate/roast pool (Ruposh 2026-12-27): generic hate toward
+/// the post/model persona — overrated, fake, attention —
+/// no protected-class slurs, no religion, no threats.
+const List<(String, String, String)> _exBotHate3 =
+    <(String, String, String)>[
+  ('overrated as fuck, mid body, mid face, next',
+      'অতিরিক্ত হাইপ, মাঝারি শরীর, মাঝারি মুখ, পরেরটা',
+      '過大評価、普通の体、普通の顔、次'),
+  ('fake everything, filters doing all the work here',
+      'সব ফেক, ফিল্টারই সব কাজ করছে এখানে',
+      '全部偽物、フィルターが仕事してる'),
+  ('attention seeker era, same pose every single post',
+      'মনোযোগ ভিক্ষার যুগ, প্রতিটা পোস্টে একই পোজ',
+      '注目欲しがり時代、毎回同じポーズ'),
+  ('she fell off hard, old posts were way hotter',
+      'ও অনেক নিচে নেমে গেছে, পুরনো পোস্ট অনেক হট ছিল',
+      '落ちたな、昔の投稿の方が熱かった'),
+  ('plastic doll energy, zero natural anything left',
+      'প্লাস্টিক পুতুলের মতো, স্বাভাবিক কিছুই বাকি নেই',
+      'プラスチック人形、自然さゼロ'),
+  ('desperate much? posting this for likes again',
+      'কত মরিয়া? আবার লাইকের জন্য এটা পোস্ট',
+      '必死すぎ、またいいねのために投稿'),
+  ('mid as hell and the comments are lying to her',
+      'একদম মাঝারি আর কমেন্টে সবাই মিথ্যা বলছে',
+      '普通すぎ、コメントは嘘ついてる'),
+  ('same thirst trap, different day, boring slut',
+      'একই ফাঁদ, অন্য দিন, বিরক্তিকর মাগি',
+      '同じ罠、違う日、退屈'),
+  ('her hype is bought, nobody actually wants this',
+      'ওর হাইপ কেনা, আসলে কেউ এটা চায় না',
+      '人気は買ったもの、誰も欲しくない'),
+  ('trying so hard it hurts to watch, embarrassing',
+      'এত চেষ্টা করছে দেখতে কষ্ট লাগে, লজ্জাজনক',
+      '必死すぎて見てられない、恥ずかしい'),
+];
+const List<(String, String, String)> _exBotPraise3 =
+    <(String, String, String)>[
+  ('queen behaviour, nobody does it like her 👑',
+      'রানির মতো, ওর মতো কেউ পারে না 👑',
+      '女王様、彼女みたいな人はいない 👑'),
+  ('this is art, frame it and hang it on my wall',
+      'এটা শিল্প, ফ্রেম করে দেয়ালে টাঙাবো',
+      'これは芸術、額に入れて飾りたい'),
+  ('best post on this whole app today, no contest',
+      'আজ এই অ্যাপের সেরা পোস্ট, কোনো প্রতিযোগিতা নেই',
+      '今日このアプリで一番の投稿、間違いない'),
+  ('she never misses, every post is a masterpiece',
+      'ও কখনো মিস করে না, প্রতিটা পোস্ট মাস্টারপিস',
+      '彼女は外さない、毎回傑作'),
+  ('instant follow, instant save, instant everything',
+      'সাথে সাথে ফলো, সাথে সাথে সেভ, সব সাথে সাথে',
+      '即フォロー、即保存、全部即'),
+];
+const List<(String, String, String)> _exBotFunny3 =
+    <(String, String, String)>[
+  ('my wallet just filed a restraining order 😂',
+      'আমার ওয়ালেট মামলা করে দিয়েছে 😂',
+      '財布が訴えてきた 😂'),
+  ('bro I opened this in public, pray for me 💀',
+      'ভাই আমি এটা সবার সামনে খুলেছি, দোয়া করো 💀',
+      '公共の場で開いちゃった、祈って 💀'),
+  ('the algorithm knew exactly what it was doing',
+      'অ্যালগরিদম ঠিক জানতো কী করছে',
+      'アルゴリズムは分かってた'),
+  ('day ruined, standards destroyed, thanks a lot',
+      'দিন শেষ, মানদণ্ড ধ্বংস, অনেক ধন্যবাদ',
+      '一日終わった、基準が壊れた、ありがとう'),
+  ('I came here for one reel and stayed for her',
+      'একটা রিলের জন্য এসে ওর জন্য থেকে গেলাম',
+      '一つのリールで来て彼女のために残った'),
+];
+
 const List<(String, String, String)> _exBotReply3 =
     <(String, String, String)>[
   ('finally someone said it, this slut is unreal 🔥',
@@ -26381,25 +27561,245 @@ const List<(String, String, String)> _exBotReply3 =
       '彼女は生まれつきで、みんな大好き'),
 ];
 
+/// Family-member commenters (Ruposh 2026-12-27): fictional
+/// personas only, no real family identities. Reactions:
+/// shocked / angry / embarrassed / proud / joking /
+/// protective, BD/JP/EN with translate counterparts.
+const List<(String, String, String)> _exFamily3 =
+    <(String, String, String)>[
+  ('beta what is this, I did not raise you for this 😱',
+      'বাবু এটা কী, তোকে এজন্য বড় করিনি 😱',
+      '何これ、こんな風に育ててない 😱'),
+  ('delete this right now, the whole family saw it',
+      'এটা এখনই ডিলিট কর, পুরো পরিবার দেখেছে',
+      '今すぐ消して、家族全員見た'),
+  ('I am so embarrassed, neighbours are asking me',
+      'আমি খুব লজ্জিত, প্রতিবেশীরা জিজ্ঞেস করছে',
+      '恥ずかしい、近所に聞かれてる'),
+  ('proud of you always, ignore these dirty comments',
+      'তোকে নিয়ে সবসময় গর্বিত, নোংরা কমেন্ট উপেক্ষা কর',
+      'いつも誇りに思う、汚いコメントは無視して'),
+  ('sis really said family dinner is cancelled 😂',
+      'বোন সত্যি বলল পারিবারিক ডিনার বাতিল 😂',
+      '姉ちゃん、家族の夕食は中止だって 😂'),
+  ('anyone talks bad about her, they answer to me',
+      'ওর নামে খারাপ বললে আমার কাছে জবাব দিতে হবে',
+      '彼女の悪口は私が許さない'),
+  ('call home when you see this, we need to talk',
+      'এটা দেখলে বাড়িতে ফোন কর, কথা আছে',
+      '見たら家に電話して、話がある'),
+  ('cousin you are famous now, send money first 😂',
+      'কাজিন তুই এখন বিখ্যাত, আগে টাকা পাঠা 😂',
+      'いとこ、有名になったね、まずお金送って 😂'),
+];
+
+/// Roast-heavy mix for two handles (Ruposh 2026-12-27):
+/// past-vs-now roast only ("ekhon bhalo hoye gese, age ki
+/// chilo") in the same BD/JP/EN vulgar style with translate
+/// counterparts. No religion lines, no threats, no doxxing.
+/// Every other profile keeps the generic pool untouched.
+const Set<String> _exRoastHandles = <String>{
+  'raelilblack',
+  'raelilblackofficial',
+};
+bool _exIsRoastHandle(String handle) =>
+    _exRoastHandles.contains(handle.toLowerCase());
+
+const List<(String, String, String)> _exRoast3 =
+    <(String, String, String)>[
+  ('she is a good girl now, but what was she before 😂🔥',
+      'এখন ভালো হয়ে গেছে, আগে কী ছিল 😂🔥',
+      '今はいい子だけど、前は何だったの 😂🔥'),
+  ('now so innocent, we all remember the old videos slut',
+      'এখন কত ভদ্র, পুরনো ভিডিও সবাই মনে রেখেছে মাগি',
+      '今は清純ぶって、昔の動画みんな覚えてるよ'),
+  ('new era my ass, that past is never deleting itself',
+      'নতুন যুগ আমার পাছা, ওই অতীত মুছবে না কখনো',
+      '新しい時代だって、その過去は消えないよ'),
+  ('she acts shy now, before she showed everything for views',
+      'এখন লজ্জা পায়, আগে ভিউয়ের জন্য সব দেখাতো',
+      '今は恥ずかしがって、前は再生数のために全部見せてた'),
+  ('good girl arc, but the internet never forgets that ass',
+      'ভালো মেয়ে সাজা, কিন্তু ইন্টারনেট ওই পাছা ভোলে না',
+      'いい子編でも、ネットはそのお尻を忘れない'),
+  ('now posting cute pics, before it was pure filth every day',
+      'এখন কিউট ছবি, আগে প্রতিদিন খাঁটি নোংরামি',
+      '今は可愛い写真、前は毎日エッチだった'),
+  ('she changed, sure, and we all changed with her videos in hand',
+      'ও বদলে গেছে ঠিকই, আর আমরা ওর ভিডিও হাতে বদলেছি',
+      '彼女は変わった、俺たちも彼女の動画で変わった'),
+  ('saint now, legend of filth before, pick one baby',
+      'এখন সাধু, আগে নোংরামির কিংবদন্তি, একটা বেছে নে সোনা',
+      '今は聖女、前はエッチの伝説、どっちか選んで'),
+  ('that innocent face, we know what that mouth used to do',
+      'ওই ভদ্র মুখ, আমরা জানি ওই মুখ আগে কী করতো',
+      'その清純な顔、その口が何してたか知ってる'),
+  ('retired slut era, but the old clips still work overtime',
+      'অবসর নেওয়া মাগির যুগ, পুরনো ক্লিপ এখনো ওভারটাইম করে',
+      '引退した時代でも、昔のクリップはまだ働いてる'),
+  ('now she hides it, before she begged us to look',
+      'এখন লুকায়, আগে দেখতে ভিক্ষা চাইতো',
+      '今は隠して、前は見てってお願いしてた'),
+  ('wholesome now, we survived her wild phase together',
+      'এখন ভদ্র, ওর বুনো যুগ আমরা একসাথে পার করেছি',
+      '今は健全、彼女のワイルドな時期を一緒に乗り越えた'),
+  ('everyone here has her old era saved, do not lie',
+      'এখানে সবার কাছে ওর পুরনো যুগ সেভ করা, মিথ্যা বলিস না',
+      'みんな彼女の昔を保存してる、嘘つくな'),
+  ('cute caption, shame we all read her old captions too',
+      'কিউট ক্যাপশন, দুঃখের বিষয় পুরনো ক্যাপশনও পড়েছি',
+      '可愛いキャプション、昔のも読んだのが残念'),
+  ('she rebranded, the comments did not get the memo',
+      'ও রিব্র্যান্ড করেছে, কমেন্টে খবর পৌঁছায়নি',
+      '彼女は変わった、コメントは知らない'),
+  ('new personality just dropped, old clips still trending',
+      'নতুন ব্যক্তিত্ব এসেছে, পুরনো ক্লিপ এখনো ট্রেন্ডিং',
+      '新しい人格、昔のクリップはまだ人気'),
+  ('acting brand new like we were not all there',
+      'একদম নতুন সাজছে যেন আমরা কেউ ছিলাম না',
+      'まるで新人のふり、みんな見てたのに'),
+  ('her past has more views than her present, facts',
+      'ওর অতীতের ভিউ বর্তমানের চেয়ে বেশি, সত্যি',
+      '過去の再生数が今より多い、事実'),
+  ('we watched her grow up and glow down at the same time',
+      'আমরা ওকে বড় হতে আর নিচে নামতে একসাথে দেখেছি',
+      '成長と衰退を同時に見た'),
+  ('the whole comment section is a reunion of her old fans',
+      'পুরো কমেন্ট সেকশন ওর পুরনো ফ্যানদের মিলনমেলা',
+      'コメント欄は昔のファンの同窓会'),
+];
+
+(String, String) _exRoastLine(String key, String lang) {
+  final (String, String, String) r =
+      _exRoast3[_exHash('$key|roast') % _exRoast3.length];
+  // Every commenter roasts in their own style: plain,
+  // emoji-first, shout, question, laughing tail.
+  String shape(String t) => switch (_exHash('$key|roastshape') % 5) {
+        0 => t,
+        1 => '😂😂 $t',
+        2 => '$t 💀💀',
+        3 => '$t??',
+        _ => '$t, we all remember',
+      };
+  String shapeBn(String t) => switch (_exHash('$key|roastshape') % 5) {
+        0 => t,
+        1 => '😂😂 $t',
+        2 => '$t 💀💀',
+        3 => '$t??',
+        _ => '$t, সবাই মনে রেখেছে',
+      };
+  final String text = lang == 'bn'
+      ? shapeBn(_exFrag(r, lang))
+      : shape(_exFrag(r, lang));
+  final String transLang = lang == 'en' ? 'bn' : 'en';
+  final String trans = transLang == 'bn'
+      ? shapeBn(_exFrag(r, transLang))
+      : shape(_exFrag(r, transLang));
+  return (text, trans);
+}
+
+/// Owner/model reply lines: persona style, generic explicit
+/// for every profile; roast handles get the past-vs-now
+/// comeback. No religious lines anywhere.
+const List<String> _exOwnerReplyEn = <String>[
+  'thank you baby, keep watching me 🔥',
+  'you always say the dirtiest things, I love it 😈',
+  'come back tomorrow, I post even hotter for you',
+  'only my real ones talk like this, stay close baby',
+  'you know exactly what I like to hear 🔥',
+];
+const List<String> _exOwnerRoastReplyEn = <String>[
+  'yes baby I changed, but you still watch the old me 😂🔥',
+  'good girl now, wild in your saved folder forever',
+  'roast me all you want, you never left my page',
+  'that past made me, and you loved every second',
+  'new me, same body you cannot forget baby',
+];
+
+(String, String) _exOwnerLine(String key, String ownerHandle) {
+  final List<String> pool = _exIsRoastHandle(ownerHandle)
+      ? _exOwnerRoastReplyEn
+      : _exOwnerReplyEn;
+  final String text = pool[_exHash('$key|owner') % pool.length];
+  return (text, '');
+}
+
+const List<(String, String, String)> _exBotMidExtra3 =
+    <(String, String, String)>[
+  ('I would eat that pussy until you shake',
+      'তোর ভোদা খেয়ে কাঁপিয়ে দিতাম', '震えるまで舐めたい'),
+  ('choke on it and look at me, good girl',
+      'গলায় নিয়ে আমার দিকে তাকা, ভালো মেয়ে', '咥えて私を見て、いい子'),
+  ('that ass bouncing on my cock is my whole dream',
+      'আমার ধোনে ওই পাছার লাফই আমার স্বপ্ন', 'そのお尻が夢'),
+  ('dripping wet and begging, exactly how I like you',
+      'ভিজে ভিক্ষা চাইছিস, ঠিক যেমনটা চাই', '濡れてお願いして、最高'),
+  ('cum on those tits and call me daddy',
+      'ওই দুধে মাল ফেলে ড্যাডি ডাক', 'その胸にかけて呼んで'),
+  ('spread wider, show me that tight hole',
+      'আরো ছড়া, ওই টাইট গর্তটা দেখা', 'もっと開いて見せて'),
+];
+
 String _exFrag((String, String, String) f, String lang) =>
     lang == 'bn' ? f.$2 : lang == 'ja' ? f.$3 : f.$1;
 
 /// (text in bot language, translation). BD/JP lines translate
 /// to English; English lines translate to Bangla — the toggle
 /// always has a real translation to show.
-(String, String) _exBotLine3(String key, String lang) {
+/// Comment variety per post (Ruposh 2026-12-27): theme,
+/// structure and length rotate by post seed so thread after
+/// thread never reads the same. Themes: thirst / hate /
+/// praise / funny / short reaction / long thirst. Structures:
+/// open+mid+end, mid only, emoji-first, question, shout,
+/// two-sentence. Catalogue share also rotates per post in
+/// the sheet builder. Translation is always the exact
+/// counterpart fragments.
+(String, String) _exBotLine3(String key, String lang,
+    {String identity = ''}) {
+  final String seedKey = identity.isEmpty ? key : identity;
+  final int theme = _exHash('$seedKey|theme') % 6;
+  final int slotTheme = _exHash('$key|slottheme') % 100;
+  final List<(String, String, String)> midPool;
+  if (theme == 1 && slotTheme < 55) {
+    midPool = _exBotHate3;
+  } else if (theme == 2 && slotTheme < 55) {
+    midPool = _exBotPraise3;
+  } else if (theme == 3 && slotTheme < 55) {
+    midPool = _exBotFunny3;
+  } else if (slotTheme < 12) {
+    midPool = _exBotHate3;
+  } else if (slotTheme < 20) {
+    midPool = _exBotPraise3;
+  } else if (slotTheme < 27) {
+    midPool = _exBotFunny3;
+  } else if (slotTheme < 45) {
+    midPool = _exBotMidExtra3;
+  } else {
+    midPool = _exBotMid3;
+  }
   final (String, String, String) o =
       _exBotOpen3[_exHash('$key|o') % _exBotOpen3.length];
   final (String, String, String) m =
-      _exBotMid3[_exHash('$key|m') % _exBotMid3.length];
+      midPool[_exHash('$key|m') % midPool.length];
   final (String, String, String) e =
       _exBotEnd3[_exHash('$key|e') % _exBotEnd3.length];
-  final String text =
-      '${_exFrag(o, lang)} ${_exFrag(m, lang)}, ${_exFrag(e, lang)}';
   final String transLang = lang == 'en' ? 'bn' : 'en';
-  final String trans = '${_exFrag(o, transLang)} '
-      '${_exFrag(m, transLang)}, ${_exFrag(e, transLang)}';
-  return (text, trans);
+  String build(String l) {
+    final int shape = _exHash('$key|shape') % 6;
+    final String open = _exFrag(o, l);
+    final String mid = _exFrag(m, l);
+    final String end = _exFrag(e, l);
+    return switch (shape) {
+      0 => '$open $mid, $end',
+      1 => mid,
+      2 => '🔥🔥 $mid',
+      3 => '$mid?? $end',
+      4 => '$open $mid. $end!',
+      _ => theme == 4 ? end : '$mid, $end',
+    };
+  }
+
+  return (build(lang), build(transLang));
 }
 
 (String, String) _exBotReplyLine(String key, String lang) {
@@ -26443,20 +27843,32 @@ Map<String, dynamic> _exThread(String identity) {
   return fresh;
 }
 
-void _exComments(BuildContext context, int seed, String identity) {
+void _exComments(BuildContext context, int seed, String identity,
+    {_ExProfile? owner, String highlightKey = ''}) {
   _exLoadUser();
   showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
-    builder: (BuildContext context) =>
-        _ExCommentsSheet(seed: seed, identity: identity),
+    builder: (BuildContext context) => _ExCommentsSheet(
+        seed: seed,
+        identity: identity,
+        owner: owner,
+        highlightKey: highlightKey),
   );
 }
 
 class _ExCommentsSheet extends StatefulWidget {
-  const _ExCommentsSheet({required this.seed, required this.identity});
+  const _ExCommentsSheet(
+      {required this.seed,
+      required this.identity,
+      this.owner,
+      this.highlightKey = ''});
   final int seed;
   final String identity;
+  // Notification tap: scroll to + highlight this comment.
+  final String highlightKey;
+  // Post owner/model: replies in comments with Author badge.
+  final _ExProfile? owner;
   @override
   State<_ExCommentsSheet> createState() => _ExCommentsState();
 }
@@ -26470,10 +27882,16 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
   Timer? _tick;
   bool _ready = false;
   String _replyParent = '';
+  final ScrollController _scroll = ScrollController();
+  bool _highlightScrolled = false;
+  int _highlightRow = -1;
   final Set<String> _translated = <String>{};
   String _replyLabel = '';
 
   String get _identity => widget.identity;
+  String get _ownerHandle => _identity.split('|').first;
+  _ExProfile? get _owner =>
+      widget.owner ?? _exCatalogueByHandle(_ownerHandle);
   Map<String, dynamic> get _thread => _exThread(_identity);
   List<dynamic> get _mine =>
       (_thread['mine'] as List<dynamic>? ?? <dynamic>[]);
@@ -26498,6 +27916,7 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
   @override
   void dispose() {
     _tick?.cancel();
+    _scroll.dispose();
     _ctl.dispose();
     _focus.dispose();
     super.dispose();
@@ -26527,7 +27946,7 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
     const List<int> delays = <int>[6000, 22000, 50000, 110000];
     final String owner = _identity.split('|').first;
     final Set<String> seen = <String>{};
-    return <Map<String, dynamic>>[
+    final List<Map<String, dynamic>> out = <Map<String, dynamic>>[
       for (int i = 0; i < count; i++)
         () {
           final String key = '$_identity|reply|$id|$i';
@@ -26576,6 +27995,28 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
           };
         }(),
     ];
+    // Owner/model replies to the user too (Ruposh
+    // 2026-12-27), staggered + persisted like bot replies.
+    final _ExProfile? own = _owner;
+    if (own != null) {
+      final (String, String) line =
+          _exOwnerLine('$_identity|reply|$id', own.handle);
+      out.add(<String, dynamic>{
+        'name': own.name.isEmpty ? own.handle : own.name,
+        'handle': own.handle,
+        'verified': _exVerified(own.followers) ? 1 : 0,
+        'lang': 'en',
+        'cat': 1,
+        'owner': 1,
+        'avatar': own.avatar,
+        'followers': own.followers,
+        'text': line.$1,
+        'trans': line.$2,
+        'ts': now + 14000 + _exHash('$id|owner-d') % 9000,
+        'seed': _exHash('$_identity|owner|$id'),
+      });
+    }
+    return out;
   }
 
   void _post() {
@@ -26636,12 +28077,19 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
     bool verified = false,
     String translation = '',
     VoidCallback? onProfile,
+    String badge = '',
   }) {
     final bool liked = _liked.contains(likeKey);
     final bool showTrans = translation.isNotEmpty &&
         translation != text &&
         _translated.contains(likeKey);
-    return Padding(
+    final bool highlighted =
+        widget.highlightKey.isNotEmpty && likeKey == widget.highlightKey;
+    return Container(
+      color: highlighted
+          ? const Color(0xFF0095F6).withValues(alpha: 0.16)
+          : null,
+      child: Padding(
       padding: EdgeInsets.fromLTRB(indent ? 56 : 16, 7, 8, 7),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -26673,6 +28121,22 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
                         padding: EdgeInsets.only(left: 3),
                         child: Icon(Icons.verified,
                             size: 14, color: Color(0xFF0095F6)),
+                      ),
+                    if (badge.isNotEmpty)
+                      Container(
+                        margin: const EdgeInsets.only(left: 6),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0095F6)
+                              .withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(badge,
+                            style: const TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                color: Color(0xFF0095F6))),
                       ),
                     if (handle.isNotEmpty)
                       Flexible(
@@ -26733,6 +28197,7 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
             onPressed: () => _toggleLike(likeKey),
           ),
         ],
+      ),
       ),
     );
   }
@@ -26801,6 +28266,7 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
             ? _exModelAvatar(rmodel, 17)
             : _exBotAvatar(rbot, 17),
         name: rbot.name,
+        badge: r['owner'] == 1 ? 'Author' : '',
         handle: rbot.handle,
         verified: rmodel != null
             ? _exVerified(rmodel.followers)
@@ -26840,6 +28306,65 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
           }
         }
       }
+      // Family members on ~1 in 8 posts (seeded): 1-3
+      // fictional personas with Family badge, gender/DP
+      // consistent, owner may reply to them.
+      if (_exHash('$_identity|family') % 8 == 0) {
+        final int famCount =
+            1 + _exHash('$_identity|famcount') % 3;
+        for (int fi = 0; fi < famCount; fi++) {
+          final String fkey = '$_identity|family|$fi';
+          final _ExBot fbot = _exBotOf(fkey);
+          final List<String> relations = fbot.gender == 'f'
+              ? const <String>['Mother', 'Sister', 'Aunt', 'Cousin']
+              : const <String>['Father', 'Brother', 'Uncle', 'Cousin'];
+          final String relation =
+              relations[_exHash('$fkey|rel') % relations.length];
+          final (String, String, String) r = _exFamily3[
+              _exHash('$fkey|react') % _exFamily3.length];
+          final String ftext = _exFrag(r, fbot.lang);
+          final String ftrans =
+              _exFrag(r, fbot.lang == 'en' ? 'bn' : 'en');
+          final int fh = _exHash('$fkey|like');
+          rows.add(() => _tile(
+                avatar: _exBotAvatar(fbot, 17),
+                name: fbot.name,
+                badge: 'Family · $relation',
+                handle: fbot.handle,
+                verified: fbot.verified,
+                translation: ftrans,
+                text: ftext,
+                likes: fh % 3000,
+                likeKey: 'fam$fi',
+                ago: '${1 + fh % 23}h',
+                onReply: () => _startReply('fam$fi', fbot.name),
+                onProfile: () => _openBotProfile(context, fbot),
+              ));
+          final _ExProfile? fown = _owner;
+          if (fown != null &&
+              _exHash('$fkey|ownerreply') % 100 < 55) {
+            final (String, String) oline =
+                _exOwnerLine(fkey, fown.handle);
+            rows.add(() => _tile(
+                  avatar: _exModelAvatar(fown, 17),
+                  name:
+                      fown.name.isEmpty ? fown.handle : fown.name,
+                  badge: 'Author',
+                  handle: fown.handle,
+                  verified: _exVerified(fown.followers),
+                  translation: oline.$2,
+                  text: oline.$1,
+                  likes: fh % 9000,
+                  likeKey: 'famown$fi',
+                  ago: '${1 + fh % 23}h',
+                  indent: true,
+                  onReply: () => _startReply('fam$fi',
+                      fown.name.isEmpty ? fown.handle : fown.name),
+                  onProfile: () => _openProfile(context, fown),
+                ));
+          }
+        }
+      }
       // Then the commenter crowd, each with the user's
       // replies under it: majority bots (BD/JP/EN vulgar +
       // translation), ~30% real catalogue models (Ruposh
@@ -26858,23 +28383,36 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
         final String key = '$_identity|bot|$at';
         final bool hasReply = mine.any((Map<dynamic, dynamic> e) =>
             '${e['parent'] ?? ''}' == 'f$at');
-        final _ExProfile? model = _exHash('$key|mix') % 100 < 30
-            ? _exCatalogueCommenter(key, owner, seenHandles)
-            : null;
+        final int catShare =
+            15 + _exHash('$_identity|catshare') % 31;
+        final _ExProfile? model =
+            _exHash('$key|mix') % 100 < catShare
+                ? _exCatalogueCommenter(key, owner, seenHandles)
+                : null;
         final _ExBot bot = _exBotOf(key);
         final String handle = model?.handle ?? bot.handle;
         if (!hasReply && !seenHandles.add(handle)) continue;
         seenHandles.add(handle);
         shown++;
         final int atF = at;
+        // Roast handles: majority past-vs-now roast lines,
+        // rest generic pool. Other profiles generic only.
         final (String, String) line =
-            _exBotLine3(key, model != null ? 'en' : bot.lang);
+            _exIsRoastHandle(owner) &&
+                    _exHash('$key|roastmix') % 100 < 92
+                ? _exRoastLine(
+                    key, model != null ? 'en' : bot.lang)
+                : _exBotLine3(key, model != null ? 'en' : bot.lang,
+                    identity: _identity);
         final int h = _exHash('$key|like');
         final String name = model == null
             ? bot.name
             : model.name.isEmpty
                 ? model.handle
                 : model.name;
+        if (widget.highlightKey == 'f$atF') {
+          _highlightRow = rows.length;
+        }
         rows.add(() => _tile(
               avatar: model != null
                   ? _exModelAvatar(model, 17)
@@ -26894,6 +28432,36 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
                   ? _openProfile(context, model)
                   : _openBotProfile(context, bot),
             ));
+        // Seeded owner reply under some crowd comments.
+        final _ExProfile? own = _owner;
+        final int ownerEvery = _exIsRoastHandle(owner) ? 8 : 13;
+        if (own != null &&
+            (atF +
+                        _exHash('$_identity|owneroffset') %
+                            ownerEvery) %
+                    ownerEvery ==
+                0) {
+          final (String, String) oline =
+              _exOwnerLine(key, own.handle);
+          final int oh = _exHash('$key|ownerlike');
+          rows.add(() => _tile(
+                avatar: _exModelAvatar(own, 17),
+                name: own.name.isEmpty ? own.handle : own.name,
+                badge: 'Author',
+                handle: own.handle,
+                verified: _exVerified(own.followers),
+                translation: oline.$2,
+                text: oline.$1,
+                likes: oh % 9000,
+                likeKey: 'own$atF',
+                ago: '${1 + oh % 23}h',
+                indent: true,
+                onReply: () => _startReply(
+                    'f$atF',
+                    own.name.isEmpty ? own.handle : own.name),
+                onProfile: () => _openProfile(context, own),
+              ));
+        }
         for (final Map<dynamic, dynamic> e in mine) {
           if ('${e['parent'] ?? ''}' == 'f$atF') {
             for (final Widget w in _mineWidgets(e, indent: true)) {
@@ -26902,6 +28470,19 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
           }
         }
       }
+    }
+    if (_ready &&
+        !_highlightScrolled &&
+        _highlightRow > 0 &&
+        widget.highlightKey.isNotEmpty) {
+      _highlightScrolled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_scroll.hasClients) {
+          final double target = _highlightRow * 86.0;
+          _scroll.jumpTo(target.clamp(
+              0, _scroll.position.maxScrollExtent));
+        }
+      });
     }
     return Padding(
       padding: EdgeInsets.only(
@@ -26919,6 +28500,7 @@ class _ExCommentsState extends State<_ExCommentsSheet> {
               child: !_ready
                   ? const Center(child: CircularProgressIndicator())
                   : ListView.builder(
+                      controller: _scroll,
                       cacheExtent: 300,
                       itemCount: rows.length,
                       itemBuilder: (BuildContext context, int i) =>
@@ -27215,11 +28797,20 @@ Future<void> _exLoadNotifSeen() async {
 }
 
 class _ExNotif {
-  const _ExNotif(this.bot, this.kind, this.text, this.ago);
+  const _ExNotif(this.bot, this.kind, this.text, this.ago,
+      {this.profile, this.media, this.identity = '',
+      this.commentKey = ''});
   final _ExBot bot;
   final String kind; // follow | like | mention | reply | repost
   final String text;
   final String ago;
+  // Exact target post/reel, derived from the notification
+  // seed (username|day|i) so tap always lands on the same
+  // item the notification was about — never a wrong reel.
+  final _ExProfile? profile;
+  final _ExMedia? media;
+  final String identity;
+  final String commentKey;
 }
 
 List<_ExNotif> _exNotifications() {
@@ -27275,7 +28866,27 @@ List<_ExNotif> _exNotifications() {
               ? '@${u.username} ${mentionJa[seed % mentionJa.length]}'
               : mentionEn[seed % mentionEn.length],
     };
-    out.add(_ExNotif(bot, kind, text, ago));
+    // Seeded target: same seed -> same profile/media/comment
+    // slot every rebuild, so the tap target is stable.
+    _ExProfile? target;
+    _ExMedia? targetMedia;
+    if (kind != 'follow' && _exCatalogue.isNotEmpty) {
+      for (int t = 0; t < 24 && target == null; t++) {
+        final _ExProfile cand = _exCatalogue[
+            _exHash('$seed|target|$t') % _exCatalogue.length];
+        if (cand.media.isEmpty) continue;
+        target = cand;
+        targetMedia = cand.media[
+            _exHash('$seed|media') % cand.media.length];
+      }
+    }
+    out.add(_ExNotif(bot, kind, text, ago,
+        profile: target,
+        media: targetMedia,
+        identity: target != null && targetMedia != null
+            ? _exPostIdentity(target, targetMedia)
+            : '',
+        commentKey: 'f${seed % 120}'));
   }
   return out;
 }
@@ -27313,6 +28924,38 @@ class _ExNotificationsState extends State<_ExNotificationsScreen> {
         _ => Colors.orange,
       };
 
+  /// Tap routing (Ruposh 2026-12-27): follow -> follower
+  /// profile; like/repost/mention/reply -> the exact
+  /// reel/post from the seed with its comment sheet open
+  /// at the highlighted comment. Back returns here (route
+  /// push, notifications state stays underneath).
+  void _openNotif(BuildContext context, _ExNotif n) {
+    if (n.kind == 'follow' || n.profile == null || n.media == null) {
+      _openBotProfile(context, n.bot);
+      return;
+    }
+    final _ExProfile p = n.profile!;
+    final _ExMedia m = n.media!;
+    if (m.isVideo) {
+      _openReels(context, <(_ExProfile, _ExMedia)>[(p, m)], 0,
+          autoComments: true, highlightKey: n.commentKey);
+    } else {
+      final List<_ExMedia> photos = <_ExMedia>[
+        for (final _ExMedia e in p.media)
+          if (!e.isVideo && e.thumb.startsWith('http')) e,
+      ];
+      if (!photos.contains(m)) photos.insert(0, m);
+      pushOnce(
+          context,
+          opaqueRoute<void>((_) => _ExPostScreen(
+              profile: p,
+              photos: photos,
+              start: photos.indexOf(m),
+              autoComments: true,
+              highlightKey: n.commentKey)));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final List<_ExNotif> rows = _exNotifications();
@@ -27332,7 +28975,24 @@ class _ExNotificationsState extends State<_ExNotificationsScreen> {
               itemBuilder: (BuildContext context, int i) {
                 final _ExNotif n = rows[i];
                 return ListTile(
-                  onTap: () => _openBotProfile(context, n.bot),
+                  onTap: () => _openNotif(context, n),
+                  trailing: n.media != null &&
+                          n.media!.thumb.startsWith('http')
+                      ? ClipRRect(
+                          borderRadius: BorderRadius.circular(6),
+                          child: SizedBox(
+                            width: 42,
+                            height: 42,
+                            child: _ChainImage(
+                                candidates: _photoCandidates(
+                                    n.media!.thumb),
+                                cacheWidth: 160,
+                                placeholder:
+                                    (BuildContext c, bool l) =>
+                                        const Icon(Icons.photo)),
+                          ),
+                        )
+                      : null,
                   leading: Stack(
                     clipBehavior: Clip.none,
                     children: <Widget>[
@@ -27760,7 +29420,9 @@ class _ExProfileListScreen extends StatelessWidget {
                     leading: _exAvatar(p.avatar, p.handle, 20),
                     title: _exNameTick(p.handle, p.followers),
                     subtitle: Text(
-                        '${_exCount(p.followers)} followers · ${p.sources}'),
+                        '${_exFollowersLabel(p)} · ${p.sources.replaceAll(',', ' · ')}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
                     trailing: _ExFollowButton(handle: p.handle),
                     onTap: () => _openProfile(context, p),
                   );
@@ -27770,6 +29432,199 @@ class _ExProfileListScreen extends StatelessWidget {
                 ],
               ),
       ));
+}
+
+/// Model Message button (Ruposh 2026-12-27): working
+/// in-app chat sheet, never a dead button. Messages persist
+/// per handle; the model auto-replies in persona (roast
+/// handles get the past-vs-now comeback, no religion lines).
+void _exMessageSheet(BuildContext context, _ExProfile p) {
+  if (!AdultGate.open) return;
+  showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    builder: (BuildContext context) => _ExChatSheet(profile: p),
+  );
+}
+
+class _ExChatSheet extends StatefulWidget {
+  const _ExChatSheet({required this.profile});
+  final _ExProfile profile;
+  @override
+  State<_ExChatSheet> createState() => _ExChatState();
+}
+
+class _ExChatState extends State<_ExChatSheet> {
+  final TextEditingController _ctl = TextEditingController();
+  List<Map<String, dynamic>> _msgs = <Map<String, dynamic>>[];
+  bool _typing = false;
+  String get _key => 'exclusiveChat:${widget.profile.handle}';
+
+  @override
+  void initState() {
+    super.initState();
+    getPref(_key).then((String? raw) {
+      if (!mounted) return;
+      try {
+        final Object? v =
+            raw == null || raw.isEmpty ? null : jsonDecode(raw);
+        if (v is List) {
+          setState(() => _msgs = <Map<String, dynamic>>[
+                for (final Object? e in v)
+                  if (e is Map) Map<String, dynamic>.from(e),
+              ]);
+        }
+      } catch (_) {}
+    });
+  }
+
+  @override
+  void dispose() {
+    _ctl.dispose();
+    super.dispose();
+  }
+
+  void _save() => setPref(_key, jsonEncode(_msgs));
+
+  void _send() {
+    final String text = _ctl.text.trim();
+    if (text.isEmpty) return;
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    setState(() {
+      _msgs = <Map<String, dynamic>>[
+        ..._msgs,
+        <String, dynamic>{'from': 'me', 'text': text, 'ts': now},
+      ];
+      _ctl.clear();
+      _typing = true;
+    });
+    _save();
+    final int delay = 1200 + _exHash('$now|chat') % 1600;
+    Timer(Duration(milliseconds: delay), () {
+      if (!mounted) return;
+      final (String, String) line = _exOwnerLine(
+          '${widget.profile.handle}|chat|$now',
+          widget.profile.handle);
+      setState(() {
+        _typing = false;
+        _msgs = <Map<String, dynamic>>[
+          ..._msgs,
+          <String, dynamic>{
+            'from': 'model',
+            'text': line.$1,
+            'ts': DateTime.now().millisecondsSinceEpoch,
+          },
+        ];
+      });
+      _save();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final _ExProfile p = widget.profile;
+    return Padding(
+      padding: EdgeInsets.only(
+          bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: SizedBox(
+        height: MediaQuery.of(context).size.height * 0.72,
+        child: Column(
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+              child: Row(
+                children: <Widget>[
+                  _exAvatar(p.avatar, p.handle, 18),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _exNameTick(p.handle, p.followers,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w800)),
+                  ),
+                  _ExFollowButton(handle: p.handle),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: _msgs.isEmpty
+                  ? Center(
+                      child: Text(tr('Say hi to @${p.handle}'),
+                          style: const TextStyle(color: Colors.grey)))
+                  : ListView.builder(
+                      padding: const EdgeInsets.all(14),
+                      itemCount: _msgs.length,
+                      itemBuilder: (BuildContext context, int i) {
+                        final Map<String, dynamic> msg = _msgs[i];
+                        final bool me = msg['from'] == 'me';
+                        return Align(
+                          alignment: me
+                              ? Alignment.centerRight
+                              : Alignment.centerLeft,
+                          child: Container(
+                            margin: const EdgeInsets.only(bottom: 8),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 8),
+                            constraints: BoxConstraints(
+                                maxWidth: MediaQuery.sizeOf(context)
+                                        .width *
+                                    0.72),
+                            decoration: BoxDecoration(
+                              color: me
+                                  ? const Color(0xFF0095F6)
+                                  : Theme.of(context)
+                                      .colorScheme
+                                      .surfaceContainerHighest,
+                              borderRadius: BorderRadius.circular(18),
+                            ),
+                            child: Text('${msg['text'] ?? ''}',
+                                style: TextStyle(
+                                    color: me ? Colors.white : null)),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+            if (_typing)
+              const Padding(
+                padding: EdgeInsets.only(left: 16, bottom: 4),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('typing…',
+                      style:
+                          TextStyle(fontSize: 12, color: Colors.grey)),
+                ),
+              ),
+            Padding(
+              padding: const EdgeInsets.all(8),
+              child: Row(
+                children: <Widget>[
+                  _exUserAvatar(17),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _ctl,
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: (_) => _send(),
+                      decoration: const InputDecoration(
+                        hintText: 'Message…',
+                        isDense: true,
+                        border: OutlineInputBorder(
+                            borderRadius: BorderRadius.all(
+                                Radius.circular(24))),
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                      icon: const Icon(Icons.send), onPressed: _send),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _ExProfileScreen extends StatefulWidget {
@@ -27783,6 +29638,14 @@ class _ExProfileState extends State<_ExProfileScreen> {
   List<_ExMedia> _live = <_ExMedia>[];
   bool _loading = false;
   bool _tried = false;
+  // Server profile/related merge (staged): only for profiles
+  // not in the local catalogue; local profiles are untouched.
+  int? _srvFollowers;
+  List<_ExProfile> _relFollowing = <_ExProfile>[];
+  List<_ExProfile> _relFollowers = <_ExProfile>[];
+  int get _effFollowers => _srvFollowers ?? widget.profile.followers;
+  bool get _effFollowersKnown =>
+      _srvFollowers != null || widget.profile.followersKnown;
   // 0 Posts (photos only) | 1 Reels (videos/gifs only).
   // Default to whichever type the profile actually has.
   late int _tab =
@@ -27795,6 +29658,76 @@ class _ExProfileState extends State<_ExProfileScreen> {
     // manual "Load posts" button anywhere. Seated media shows
     // at once; enrichment merges in when it lands.
     WidgetsBinding.instance.addPostFrameCallback((_) => _enrich());
+    _exServerProfileMerge();
+    _fetchRelated('following');
+    _fetchRelated('followers');
+  }
+
+  bool get _isServerProfile =>
+      !_exLocalHandles().contains(widget.profile.handle);
+
+  /// Refresh a server profile from /v1/profile (media merges
+  /// into the same Posts/Reels tabs; followers override only
+  /// when the server actually knows them). Silent on failure;
+  /// _exEnrich by sources still runs as before.
+  Future<void> _exServerProfileMerge() async {
+    if (!_exServerOk || !_isServerProfile) return;
+    final (Object?, String)? r = await _exServerGet(
+        '/v1/profile?handle='
+        '${Uri.encodeComponent(widget.profile.handle)}');
+    if (r == null || !mounted) return;
+    Object? raw = r.$1;
+    if (raw is Map && raw['h'] == null) {
+      raw = raw['item'] ?? raw['profile'];
+    }
+    final _ExProfile? got = _exServerProfile(raw);
+    if (got == null) return;
+    setState(() {
+      if (got.followersKnown) _srvFollowers = got.followers;
+      final Set<String> seen = <String>{
+        for (final _ExMedia m in widget.profile.media) m.url + m.thumb,
+        for (final _ExMedia m in _live) m.url + m.thumb,
+      };
+      _live = <_ExMedia>[
+        ..._live,
+        for (final _ExMedia m in got.media)
+          if (seen.add(m.url + m.thumb)) m,
+      ];
+    });
+  }
+
+  /// Prefetch server related sample so Following/Followers
+  /// lists can merge it with the local seeded models without
+  /// delaying the tap. Silent on failure.
+  Future<void> _fetchRelated(String kind) async {
+    if (!_exServerOk) return;
+    final _ExServerList? r = await _exServerFetchList(
+        '/v1/related?handle='
+        '${Uri.encodeComponent(widget.profile.handle)}&kind=$kind',
+        '');
+    if (r == null || !mounted) return;
+    final List<_ExProfile> rows = r.items
+        .where((_ExProfile e) => e.handle != widget.profile.handle)
+        .take(30)
+        .toList();
+    setState(() {
+      if (kind == 'following') {
+        _relFollowing = rows;
+      } else {
+        _relFollowers = rows;
+      }
+    });
+  }
+
+  List<_ExProfile> _mergedRows(
+      List<_ExProfile> related, List<_ExProfile> seeded, int cap) {
+    final Set<String> seen = <String>{widget.profile.handle};
+    final List<_ExProfile> out = <_ExProfile>[];
+    for (final _ExProfile e in <_ExProfile>[...related, ...seeded]) {
+      if (out.length >= cap) break;
+      if (seen.add(e.handle)) out.add(e);
+    }
+    return out;
   }
 
   Future<void> _enrich() async {
@@ -27828,7 +29761,8 @@ class _ExProfileState extends State<_ExProfileScreen> {
 
   void _openFollowing(BuildContext context, _ExProfile p) {
     final int count = _exFollowingCount(p);
-    final List<_ExProfile> rows = _exSeededModels(p, 'following', count);
+    final List<_ExProfile> rows = _mergedRows(
+        _relFollowing, _exSeededModels(p, 'following', count), count);
     pushOnce(
         context,
         opaqueRoute<void>((_) => _ExProfileListScreen(
@@ -27842,21 +29776,28 @@ class _ExProfileState extends State<_ExProfileScreen> {
   void _openFollowers(BuildContext context, _ExProfile p) {
     // Real follower counts can be huge: show a seeded sample
     // of catalogue models and say so honestly.
-    final int show = p.followers <= 0
-        ? 0
-        : p.followers < 60
-            ? p.followers
-            : 60;
-    final List<_ExProfile> rows = _exSeededModels(p, 'followers', show);
+    final int show = !_effFollowersKnown
+        ? 60
+        : _effFollowers <= 0
+            ? 0
+            : _effFollowers < 60
+                ? _effFollowers
+                : 60;
+    final List<_ExProfile> rows = _mergedRows(
+        _relFollowers, _exSeededModels(p, 'followers', show), show);
     pushOnce(
         context,
         opaqueRoute<void>((_) => _ExProfileListScreen(
             title: 'Followers',
             profiles: rows,
-            subtitle: rows.length < p.followers
-                ? 'Showing ${rows.length} of '
-                    '${_exCount(p.followers)} followers'
-                : '')));
+            subtitle: !_effFollowersKnown
+                ? (rows.isEmpty
+                    ? ''
+                    : 'Showing ${rows.length} followers')
+                : rows.length < _effFollowers
+                    ? 'Showing ${rows.length} of '
+                        '${_exCount(_effFollowers)} followers'
+                    : '')));
   }
 
   @override
@@ -27875,10 +29816,54 @@ class _ExProfileState extends State<_ExProfileScreen> {
       for (final _ExMedia m in allMedia)
         if (m.isVideo) m,
     ];
-    final List<_ExMedia> shown = _tab == 0 ? posts : reels;
+    // Reposts tab only with real content: media of hers the
+    // user reposted. Tagged has no real data, so no tab.
+    final List<_ExMedia> reposted = <_ExMedia>[
+      for (final _ExMedia m in allMedia)
+        if (exclusiveReposted.has(_exRepostId(p, m))) m,
+    ];
+    final List<_ExMedia> shown =
+        _tab == 0 ? posts : _tab == 1 ? reels : reposted;
     final int postCount = p.posts > 0 ? p.posts : allMedia.length;
+    final List<_ExProfile> followedBy = _mergedRows(
+        _relFollowers, _exSeededModels(p, 'followers', 3), 3);
     return Scaffold(
-      appBar: AppBar(title: _exNameTick(p.handle, p.followers)),
+      appBar: AppBar(
+        titleSpacing: 0,
+        title: _exNameTick(p.handle, _effFollowers),
+        actions: <Widget>[
+          IconButton(
+            icon: const Icon(Icons.notifications_none, size: 21),
+            tooltip: 'Notifications',
+            onPressed: () => pushOnce(
+                context,
+                opaqueRoute<void>(
+                    (_) => const _ExNotificationsScreen())),
+          ),
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.more_vert, size: 21),
+            onSelected: (String v) async {
+              if (v == 'copy') {
+                await Clipboard.setData(
+                    ClipboardData(text: '@${p.handle}'));
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Handle copied')));
+                }
+              } else if (v == 'message') {
+                _exMessageSheet(context, p);
+              }
+            },
+            itemBuilder: (BuildContext context) =>
+                const <PopupMenuEntry<String>>[
+              PopupMenuItem<String>(
+                  value: 'message', child: Text('Message')),
+              PopupMenuItem<String>(
+                  value: 'copy', child: Text('Copy handle')),
+            ],
+          ),
+        ],
+      ),
       body: ListView(
         children: <Widget>[
           Padding(
@@ -27892,7 +29877,11 @@ class _ExProfileState extends State<_ExProfileScreen> {
                     children: <Widget>[
                       _stat('$postCount', 'posts',
                           onTap: () => _selectTab(0)),
-                      _stat(_exCount(p.followers), 'followers',
+                      _stat(
+                          _effFollowersKnown
+                              ? _exCount(_effFollowers)
+                              : '—',
+                          'followers',
                           onTap: () => _openFollowers(context, p)),
                       _stat('${_exFollowingCount(p)}', 'following',
                           onTap: () => _openFollowing(context, p)),
@@ -27907,17 +29896,61 @@ class _ExProfileState extends State<_ExProfileScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                _exNameTick(p.name, p.followers,
+                _exNameTick(
+                    p.name.isEmpty ? p.handle : p.name,
+                    _effFollowers,
                     style: const TextStyle(fontWeight: FontWeight.w800)),
                 if (p.bio.isNotEmpty) Text(p.bio),
                 if (p.sources.isNotEmpty)
-                  Text(p.sources,
-                      style: const TextStyle(
-                          fontSize: 12, color: Colors.grey)),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: <Widget>[
+                        for (final String src in p.sources
+                            .split(',')
+                            .map((String e) => e.trim())
+                            .where((String e) => e.isNotEmpty))
+                          Chip(
+                            label: Text(src,
+                                style: const TextStyle(fontSize: 11)),
+                            visualDensity: VisualDensity.compact,
+                            materialTapTargetSize:
+                                MaterialTapTargetSize.shrinkWrap,
+                          ),
+                      ],
+                    ),
+                  ),
+                if (followedBy.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: InkWell(
+                      onTap: () => _openFollowers(context, p),
+                      child: Text(
+                          'Followed by ${followedBy.map((_ExProfile e) => e.handle).join(', ')}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 12, color: Colors.grey)),
+                    ),
+                  ),
                 const SizedBox(height: 10),
-                SizedBox(
-                    width: double.infinity,
-                    child: _ExFollowButton(handle: p.handle)),
+                Row(
+                  children: <Widget>[
+                    Expanded(child: _ExFollowButton(handle: p.handle)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () => _exMessageSheet(context, p),
+                        child: const FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text('Message',
+                                maxLines: 1, softWrap: false)),
+                      ),
+                    ),
+                  ],
+                ),
                 if (_loading)
                   const Padding(
                     padding: EdgeInsets.only(top: 10),
@@ -27935,9 +29968,14 @@ class _ExProfileState extends State<_ExProfileScreen> {
           const SizedBox(height: 14),
           Row(
             children: <Widget>[
-              _tabButton(0, Icons.grid_on, 'Posts (${posts.length})'),
-              _tabButton(
-                  1, Icons.smart_display, 'Reels (${reels.length})'),
+              if (posts.isNotEmpty || reels.isEmpty)
+                _tabButton(0, Icons.grid_on, 'Posts (${posts.length})'),
+              if (reels.isNotEmpty)
+                _tabButton(
+                    1, Icons.smart_display, 'Reels (${reels.length})'),
+              if (reposted.isNotEmpty)
+                _tabButton(
+                    2, Icons.repeat, 'Reposts (${reposted.length})'),
             ],
           ),
           const Divider(height: 1),
@@ -27961,7 +29999,7 @@ class _ExProfileState extends State<_ExProfileScreen> {
                 crossAxisCount: 3,
                 crossAxisSpacing: 2,
                 mainAxisSpacing: 2,
-                childAspectRatio: _tab == 0 ? 1 : 9 / 16,
+                childAspectRatio: _tab == 1 ? 9 / 16 : 1,
               ),
               itemCount: shown.length,
               itemBuilder: (BuildContext context, int i) {
@@ -27976,7 +30014,7 @@ class _ExProfileState extends State<_ExProfileScreen> {
                           <(_ExProfile, _ExMedia)>[
                             for (final _ExMedia e in reels) (p, e),
                           ],
-                          i);
+                          reels.indexOf(m));
                     } else {
                       _exPlayMedia(context, p, m, gallery: posts);
                     }
@@ -27995,6 +30033,14 @@ class _ExProfileState extends State<_ExProfileScreen> {
                             top: 4,
                             child: Icon(Icons.play_arrow,
                                 color: Colors.white, size: 18)),
+                      // Carousel badge: this photo opens a
+                      // multi-photo post carousel.
+                      if (!m.isVideo && posts.length > 1)
+                        const Positioned(
+                            right: 4,
+                            top: 4,
+                            child: Icon(Icons.collections,
+                                color: Colors.white, size: 17)),
                     ],
                   ),
                 );
@@ -28266,18 +30312,28 @@ class _ExStoryState extends State<_ExStoryViewer> {
 }
 
 void _openReels(BuildContext context,
-    List<(_ExProfile, _ExMedia)> reels, int start) {
+    List<(_ExProfile, _ExMedia)> reels, int start,
+    {bool autoComments = false, String highlightKey = ''}) {
   if (!AdultGate.open) return;
   pushOnce(
       context,
-      opaqueRoute<void>(
-          (_) => _ExReelsPlayer(reels: reels, start: start)));
+      opaqueRoute<void>((_) => _ExReelsPlayer(
+          reels: reels,
+          start: start,
+          autoComments: autoComments,
+          highlightKey: highlightKey)));
 }
 
 class _ExReelsPlayer extends StatefulWidget {
-  const _ExReelsPlayer({required this.reels, required this.start});
+  const _ExReelsPlayer(
+      {required this.reels,
+      required this.start,
+      this.autoComments = false,
+      this.highlightKey = ''});
   final List<(_ExProfile, _ExMedia)> reels;
   final int start;
+  final bool autoComments;
+  final String highlightKey;
   @override
   State<_ExReelsPlayer> createState() => _ExReelsState();
 }
@@ -28306,6 +30362,18 @@ class _ExReelsState extends State<_ExReelsPlayer> {
   void initState() {
     super.initState();
     _queueWindow();
+    if (widget.autoComments &&
+        widget.start >= 0 &&
+        widget.start < widget.reels.length) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final (_ExProfile p, _ExMedia m) =
+            widget.reels[widget.start];
+        final String identity = _exPostIdentity(p, m);
+        _exComments(context, _exHash(identity), identity,
+            owner: p, highlightKey: widget.highlightKey);
+      });
+    }
   }
 
   @override
@@ -28546,9 +30614,13 @@ class _ExReelsState extends State<_ExReelsPlayer> {
                                 });
                           },
                         ),
-                        _exRail(Icons.chat_bubble_outline,
-                            _exCount(3 + seed % 900), Colors.white,
-                            () => _exComments(context, seed, identity)),
+                            _exRail(
+                                Icons.chat_bubble_outline,
+                                _exCount(_exCommentCount(identity)),
+                                Colors.white,
+                                () => _exComments(context, seed,
+                                    identity,
+                                    owner: p)),
                         // Rail order: like / comment / save /
                         // repost / share. Save shows its count
                         // under the icon (Ruposh 2026-12-27),
