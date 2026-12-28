@@ -833,13 +833,14 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
 /// empty when every one of those clients is LOGIN_REQUIRED /
 /// age-gated / bot-walled for that video (long Hindi-dubbed
 /// uploads are a known case) and the proxy families are down.
-/// Dead-ending there is wrong while YouTube itself is up, so:
-///   1. extra InnerTube clients the main extractor does not try
-///      (embedded-player clients, which pass many age/login gates,
-///      plus MWEB/TV/testsuite/older app versions), raced parallel;
-///   2. alternate-upload search: the same drama re-uploaded under
-///      the same title/channel/duration, extracted the same way;
-///   3. one plain retry of the main extractor (transient wall).
+/// Dead-ending there is wrong while YouTube itself is up, and so
+/// is spinning ~35 s through alt-upload search + retry before
+/// admitting it (phone FAIL 2026-12-28). Now: extra InnerTube
+/// clients the main extractor does not try (embedded-player
+/// clients, MWEB/TV/testsuite/older app versions) race the main
+/// extractor, first non-empty wins, and the player page gives
+/// native extraction 6 s before opening the YouTube page in the
+/// in-app browser (see _embedFallback for why not the embed URL).
 /// No key in the app; plain-URL formats only, ciphered rows skipped,
 /// adaptive video-only rows never returned (silent picture).
 /// ------------------------------------------------------------------
@@ -926,7 +927,7 @@ Future<List<YtStream>> _dramaExtraStreams(String id) async {
     ),
   ];
 
-  Future<Map?> player(
+  Future<(Map, String)?> player(
       (String, String, String, String, Map<String, dynamic>, bool) c) async {
     final http = HttpClient()..connectionTimeout = const Duration(seconds: 8);
     try {
@@ -975,7 +976,7 @@ Future<List<YtStream>> _dramaExtraStreams(String id) async {
       if (j is! Map) return null;
       final ps = j['playabilityStatus'];
       if (ps is Map && '${ps['status'] ?? ''}' != 'OK') return null;
-      return j;
+      return (j, c.$4);
     } catch (_) {
       return null;
     } finally {
@@ -983,16 +984,37 @@ Future<List<YtStream>> _dramaExtraStreams(String id) async {
     }
   }
 
-  final replies = await Future.wait([
-    for (final c in clients)
-      player(c).timeout(const Duration(seconds: 12), onTimeout: () => null),
-  ]);
+  // First usable reply wins: Future.wait took the slowest of the
+  // seven clients (12 s cap), so a bot-walled title burned the
+  // whole cap even when one client answered in 2 s.
+  final firstReply = Completer<(Map, String)?>();
+  var left = clients.length;
+  for (final c in clients) {
+    player(c)
+        .timeout(const Duration(seconds: 12), onTimeout: () => null)
+        .then((m) {
+      if (m != null && m.$1['streamingData'] is Map) {
+        if (!firstReply.isCompleted) firstReply.complete(m);
+      } else if (--left == 0 && !firstReply.isCompleted) {
+        firstReply.complete(null);
+      }
+    }, onError: (Object _) {
+      if (--left == 0 && !firstReply.isCompleted) {
+        firstReply.complete(null);
+      }
+    });
+  }
+  final replies = <(Map, String)?>[await firstReply.future];
   final hlsOut = <YtStream>[];
   final muxed = <(int, YtStream)>[];
   final seen = <String>{};
-  for (final reply in replies) {
-    final sd = reply?['streamingData'];
+  for (final r in replies) {
+    final sd = r?.$1['streamingData'];
     if (sd is! Map) continue;
+    // Segment fetch must carry the extracting client's UA or
+    // googlevideo 403s in the inline/fullscreen player (same bug
+    // as youtube.dart InnerTube rows, phone FAIL 597eec6).
+    final uaHeaders = <String, String>{'User-Agent': r!.$2};
     final hls = '${sd['hlsManifestUrl'] ?? ''}';
     if (_dramaCleanUrl(hls) && seen.add(hls)) {
       var maxH = 0;
@@ -1006,7 +1028,8 @@ Future<List<YtStream>> _dramaExtraStreams(String id) async {
         }
       }
       hlsOut.add(YtStream(
-          hls, maxH > 0 ? '${maxH > 1080 ? 1080 : maxH}p' : 'Auto'));
+          hls, maxH > 0 ? '${maxH > 1080 ? 1080 : maxH}p' : 'Auto',
+          uaHeaders));
     }
     final formats = sd['formats'];
     if (formats is List) {
@@ -1015,7 +1038,7 @@ Future<List<YtStream>> _dramaExtraStreams(String id) async {
         final url = '${f['url'] ?? ''}';
         if (!_dramaCleanUrl(url) || !seen.add(url)) continue;
         final h = f['height'] is num ? (f['height'] as num).toInt() : 0;
-        muxed.add((h, YtStream(url, h > 0 ? '${h}p' : 'Auto')));
+        muxed.add((h, YtStream(url, h > 0 ? '${h}p' : 'Auto', uaHeaders)));
       }
     }
   }
@@ -1042,164 +1065,43 @@ Future<List<YtStream>> _dramaStreamsFor(String id,
       onTimeout: () => const <YtStream>[]);
 }
 
-Future<List<YtStream>> _dramaStreamsForInner(String id) async {
-  // Main extractor and extra InnerTube clients race in parallel:
-  // sequential tries stacked 20 s + 12 s before the alt-upload
-  // search even started, so a bot-walled title spun ~a minute
-  // then dead-ended. Main wins when it answers (HLS ladder);
-  // extra clients are already done by then when it does not.
-  final extra = _dramaExtraStreams(id)
-      .timeout(const Duration(seconds: 16),
-          onTimeout: () => const <YtStream>[])
-      .catchError((Object _) => const <YtStream>[]);
-  // Old-app engine first: play at once when it answers.
-  final main = await extractYouTubeStreams(id)
-      .timeout(const Duration(seconds: 32),
-          onTimeout: () => const <YtStream>[])
-      .catchError((Object _) => const <YtStream>[]);
-  return main.isNotEmpty ? main : await extra;
+/// First non-empty stream list wins; empty only when every lane
+/// came back empty. Awaiting the main extractor (32 s cap) before
+/// even looking at the extra clients meant a fast extra-client
+/// answer still waited for the slowest lane.
+Future<List<YtStream>> _firstNonEmptyStreams(
+    List<Future<List<YtStream>>> tries) {
+  final done = Completer<List<YtStream>>();
+  var left = tries.length;
+  if (left == 0) return Future.value(const <YtStream>[]);
+  for (final t in tries) {
+    t.then((list) {
+      if (list.isNotEmpty) {
+        if (!done.isCompleted) done.complete(list);
+      } else if (--left == 0 && !done.isCompleted) {
+        done.complete(const <YtStream>[]);
+      }
+    }, onError: (Object _) {
+      if (--left == 0 && !done.isCompleted) {
+        done.complete(const <YtStream>[]);
+      }
+    });
+  }
+  return done.future;
 }
 
-Set<String> _dramaTokens(String text) => text
-    .toLowerCase()
-    .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
-    .split(' ')
-    .where((t) => t.length > 2)
-    .toSet();
-
-int _dramaClockSec(String text) {
-  final parts = text.trim().split(':');
-  if (parts.length < 2 || parts.length > 3) return 0;
-  var sec = 0;
-  for (final part in parts) {
-    final n = int.tryParse(part);
-    if (n == null) return 0;
-    sec = sec * 60 + n;
-  }
-  return sec;
-}
-
-/// Alternate uploads of the same drama on YouTube (same title,
-/// close duration, channel when visible). Strict matching: a
-/// wrong video is worse than an honest error, so title-token
-/// overlap plus duration agreement are both required unless the
-/// Chinese/aka title matches verbatim.
-Future<List<String>> _dramaAltIds(DramaItem item) async {
-  final queries = <String>{
-    '${item.title} ${item.channel} hindi dubbed',
-    if (item.alsoKnownAs.isNotEmpty) '${item.alsoKnownAs.first} hindi dubbed',
-    if (item.zh.isNotEmpty && item.zh != item.title) item.zh,
-  }.where((q) => q.trim().length > 3).take(3).toList();
-  if (queries.isEmpty) return const [];
-
-  Future<String> fetchResults(String query) async {
-    final http = HttpClient()..connectionTimeout = const Duration(seconds: 8);
-    try {
-      final uri = Uri.parse('https://www.youtube.com/results'
-          '?search_query=${Uri.encodeQueryComponent(query)}');
-      final req =
-          await http.getUrl(uri).timeout(const Duration(seconds: 8));
-      req.headers.set('user-agent',
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36');
-      req.headers.set('accept-language', 'en-US,en;q=0.9');
-      req.headers.set('cookie', 'CONSENT=YES+cb');
-      final res = await req.close().timeout(const Duration(seconds: 10));
-      if (res.statusCode != 200) {
-        await res.drain<void>().timeout(const Duration(seconds: 3),
-            onTimeout: () {});
-        return '';
-      }
-      final buf = StringBuffer();
-      var bytes = 0;
-      await for (final chunk in res
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .timeout(const Duration(seconds: 10))) {
-        bytes += chunk.length;
-        if (bytes > 4 * 1024 * 1024) break;
-        buf.write(chunk);
-      }
-      return buf.toString();
-    } catch (_) {
-      return '';
-    } finally {
-      http.close(force: true);
-    }
-  }
-
-  final pages = await Future.wait([
-    for (final q in queries)
-      fetchResults(q).timeout(const Duration(seconds: 14),
-          onTimeout: () => ''),
+Future<List<YtStream>> _dramaStreamsForInner(String id) {
+  return _firstNonEmptyStreams([
+    extractYouTubeStreams(id)
+        .timeout(const Duration(seconds: 16),
+            onTimeout: () => const <YtStream>[])
+        .catchError((Object _) => const <YtStream>[]),
+    _dramaExtraStreams(id)
+        .timeout(const Duration(seconds: 13),
+            onTimeout: () => const <YtStream>[])
+        .catchError((Object _) => const <YtStream>[]),
   ]);
-  final wantTokens = _dramaTokens(item.title);
-  final handle = item.channel.replaceAll('@', '').toLowerCase().trim();
-  final scored = <(double, String)>[];
-  final seenIds = <String>{item.id};
-  String jsonText(String raw) {
-    try {
-      final v = jsonDecode('"$raw"');
-      return v is String ? v : raw;
-    } catch (_) {
-      return raw;
-    }
-  }
-
-  for (final page in pages) {
-    if (page.isEmpty) continue;
-    for (final m
-        in RegExp(r'"videoId":"([A-Za-z0-9_-]{11})"').allMatches(page)) {
-      final vid = m.group(1)!;
-      if (!seenIds.add(vid)) continue;
-      final end =
-          m.end + 1600 < page.length ? m.end + 1600 : page.length;
-      final window = page.substring(m.end, end);
-      final titleMatch = RegExp(
-              r'"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"')
-          .firstMatch(window);
-      if (titleMatch == null) continue;
-      final candTitle = jsonText(titleMatch.group(1)!);
-      final candTokens = _dramaTokens(candTitle);
-      final overlap = wantTokens.isEmpty
-          ? 0.0
-          : wantTokens.intersection(candTokens).length / wantTokens.length;
-      final akaHit = [item.zh, ...item.alsoKnownAs].any((aka) =>
-          aka.trim().length >= 4 &&
-          candTitle.toLowerCase().contains(aka.trim().toLowerCase()));
-      if (!akaHit && overlap < 0.6) continue;
-      // lengthText nests accessibilityData{...} before simpleText,
-      // so a [^}]* span never reaches it.
-      final lenMatch =
-          RegExp(r'"lengthText":\{.{0,300}?"simpleText":"([0-9:]+)"')
-              .firstMatch(window);
-      final candSec =
-          lenMatch == null ? 0 : _dramaClockSec(lenMatch.group(1)!);
-      final ownerMatch = RegExp(
-              r'"(?:ownerText|longBylineText)":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"')
-          .firstMatch(window);
-      final owner =
-          ownerMatch == null ? '' : jsonText(ownerMatch.group(1)!).toLowerCase();
-      final channelHit = handle.isNotEmpty &&
-          (owner.replaceAll(RegExp(r'[^a-z0-9]'), '').contains(
-                  handle.replaceAll(RegExp(r'[^a-z0-9]'), '')) ||
-              window.toLowerCase().contains('@$handle'));
-      if (item.durationSec > 0 && candSec > 0) {
-        final diff = (candSec - item.durationSec).abs();
-        final allowed =
-            item.durationSec * 0.15 > 240 ? item.durationSec * 0.15 : 240;
-        if (diff > allowed) continue;
-      } else if (!akaHit && !channelHit && overlap < 0.85) {
-        continue;
-      }
-      scored.add((
-        overlap + (akaHit ? 1 : 0) + (channelHit ? 0.5 : 0),
-        vid,
-      ));
-    }
-  }
-  scored.sort((a, b) => b.$1.compareTo(a.$1));
-  return [for (final e in scored.take(3)) e.$2];
 }
-
 
 /// Portrait player (old dr-pl overlay over the native YouTube
 /// player). Streams come from the existing YouTube extractor
@@ -1258,6 +1160,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
   // qualities sat unused.
   final Set<String> _failedUrls = <String>{};
   int _loadGen = 0; // Retry while a chain runs must not double-load
+  bool _embedOpened = false; // browser already opened for this load
   int _stallTicks = 0;
   int _lastPosMs = -1;
   bool _wantPlay = true;
@@ -1282,74 +1185,94 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
     _failedUrls.clear();
     _stallTicks = 0;
     _lastPosMs = -1;
+    _embedOpened = false;
     setState(() {
       _loading = true;
       _error = '';
     });
-    // Fallback chain, never a dead end while YouTube is up:
-    // main extractor + extra InnerTube clients for this id, then
-    // alternate uploads of the same drama, then one plain retry.
-    // Bounded overall so the spinner still ends honestly.
-    final watch = Stopwatch()..start();
-    var list = const <YtStream>[];
-    // Alt-upload search runs beside the first extraction, not
-    // after it fails: its 14 s page fetches were pure dead time
-    // in the failure path.
-    final altIdsFuture = _dramaAltIds(widget.item)
-        .catchError((Object _) => const <String>[]);
-    try {
-      list = await _dramaStreamsFor(widget.item.id, budgetSec: 18);
-      if (list.isEmpty && watch.elapsed < const Duration(seconds: 25)) {
-        for (final altId in await altIdsFuture) {
-          if (gen != _loadGen || !mounted) return;
-          final remaining = 35 - watch.elapsed.inSeconds;
-          if (remaining < 8) break;
-          list = await _dramaStreamsFor(altId, budgetSec: remaining);
-          if (list.isNotEmpty) break;
-          if (watch.elapsed >= const Duration(seconds: 32)) break;
-        }
-      }
-      if (list.isEmpty && watch.elapsed < const Duration(seconds: 30)) {
-        list = await extractYouTubeStreams(widget.item.id)
-            .timeout(const Duration(seconds: 8),
-                onTimeout: () => const <YtStream>[]);
-      }
-    } catch (_) {
-      list = const <YtStream>[];
-    }
+    // Native player first, but only a 6 s grace: the old chain
+    // (18 s extraction + alt-upload extractions to a 35 s cap +
+    // retry) left a spinner for ~35 s on bot-walled titles, then
+    // opened a dead embed URL — the section read as broken.
+    // Extraction keeps running behind the browser (its result is
+    // cached in youtube.dart), so back -> Retry can still land
+    // in the native player; it must never auto-start under the
+    // browser (audio behind the page) or re-open the browser.
+    final extraction = _dramaStreamsFor(widget.item.id, budgetSec: 20)
+        .catchError((Object _) => const <YtStream>[]);
+    final list = await extraction
+        .then<List<YtStream>?>((v) => v)
+        .timeout(const Duration(seconds: 6), onTimeout: () => null);
     if (!mounted || gen != _loadGen) return;
-    if (list.isEmpty) {
-      // Every extractor family is bot-walled right now (InnerTube
-      // LOGIN_REQUIRED/UNPLAYABLE, Piped/Invidious dead — live
-      // checked 2026-12-28). Dead-ending on an error made the
-      // whole section look broken; the official embed player
-      // still plays these uploads, so fall through to it in the
-      // in-app browser (fullscreen, no URL bar) instead.
-      setState(() {
-        _loading = false;
-        _error = tr('Direct stream not found');
-      });
-      _embedFallback();
+    if (list != null && list.isNotEmpty && !_embedOpened) {
+      _playStreams(list);
       return;
     }
+    if (list == null) {
+      // Still extracting: keep a late native result for Retry.
+      extraction.then((late) {
+        if (mounted && gen == _loadGen && late.isNotEmpty) {
+          setState(() => _streams = late);
+        }
+      });
+    } else if (list.isNotEmpty) {
+      _streams = list;
+    }
+    setState(() {
+      _loading = false;
+      _error = tr('Direct stream not found');
+    });
+    _openEmbedOnce();
+  }
+
+  void _playStreams(List<YtStream> list) {
     setState(() {
       _streams = list;
       _stream = _pick(_quality);
       _loading = false;
+      _error = '';
       _buffering = true;
       _nonce++;
     });
     _armHide();
   }
 
-  /// Official YouTube embed in the fullscreen in-app browser.
-  /// Autoplay on; back returns to this player page (Retry /
-  /// Play buttons stay under it).
+  void _openEmbedOnce() {
+    if (_embedOpened) return;
+    _embedOpened = true;
+    _embedFallback();
+  }
+
+  /// Retry: a late/cached native result plays at once in our
+  /// player; only a truly empty extraction re-runs the race.
+  void _retry() {
+    if (_streams.isNotEmpty) {
+      _failedUrls.clear();
+      _playStreams(_streams);
+    } else {
+      _load();
+    }
+  }
+
+  /// YouTube page in the fullscreen in-app browser; back returns
+  /// to this player page (Play / Retry stay under it).
+  ///
+  /// NOT youtube-nocookie.com/embed/<id>: live-checked
+  /// 2026-12-28, a top-level embed navigation (no embedding page,
+  /// no Referer — browse() cannot send one) answers Error 153
+  /// "Video player configuration error" for every DramaRush id
+  /// tested and for a known-embeddable control; ?origin= does not
+  /// help. That dead page was the phone FAIL. m.youtube.com/watch
+  /// answers playability OK for the same ids, and BrowserOverlay
+  /// only allows autoplay (mediaPlaybackRequiresUserGesture off)
+  /// and injects its ad-clean YT_JS for m/www.youtube.com hosts —
+  /// youtube-nocookie got neither. A true iframe embed needs a
+  /// native loadDataWithBaseURL wrapper + nocookie in that yt
+  /// check; until then this is the working fast fallback.
   void _embedFallback() {
     browse(
-      'https://www.youtube-nocookie.com/embed/'
-      '${Uri.encodeComponent(widget.item.id)}'
-      '?autoplay=1&rel=0&playsinline=1',
+      'https://m.youtube.com/watch?v='
+      '${Uri.encodeQueryComponent(widget.item.id)}&autoplay=1',
       hideBar: true,
       returnToCaller: true,
     );
@@ -1462,6 +1385,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
         _buffering = false;
         _error = tr('Could not start stream, try again');
       });
+      _openEmbedOnce();
       return;
     }
     setState(() {
@@ -1558,7 +1482,17 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
             child: const SizedBox.expand(),
           ),
         ),
-        if (_loading || (_buffering && _error.isEmpty && stream != null))
+        if (_loading)
+          Center(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const CircularProgressIndicator(color: Colors.white),
+              const SizedBox(height: 18),
+              // Never make the user wait out even the 6 s grace.
+              FilledButton(
+                  onPressed: _openEmbedOnce, child: Text(tr('Play'))),
+            ]),
+          )
+        else if (_buffering && _error.isEmpty && stream != null)
           const Center(child: CircularProgressIndicator(color: Colors.white)),
         if (_error.isNotEmpty)
           Center(
@@ -1572,7 +1506,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
                 Wrap(spacing: 10, children: [
                   FilledButton(
                       onPressed: _embedFallback, child: Text(tr('Play'))),
-                  OutlinedButton(onPressed: _load, child: Text(tr('Retry'))),
+                  OutlinedButton(onPressed: _retry, child: Text(tr('Retry'))),
                 ]),
               ]),
             ),

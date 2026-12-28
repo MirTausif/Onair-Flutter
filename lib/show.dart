@@ -24,6 +24,7 @@ import 'adult_fetch.dart'
         webSeriesSearch,
         westernSearch;
 import 'ai.dart';
+import 'api_sources.dart';
 import 'cast.dart';
 import 'bridge.dart';
 import 'mini_player.dart';
@@ -1006,6 +1007,32 @@ class _ShowScreenState extends State<ShowScreen> {
   // used to push the JAV hub / Western page the moment a kind
   // was picked, even with an empty query).
   List<JavItem> _adultResults = const [];
+  // API sources search lane (2026-12-28): catalogue paints
+  // first, Worker API results merge in beside it. Generation
+  // guarded like the adult lane; a dead/blocked provider is an
+  // empty lane, never a fake card or a blocked catalogue.
+  List<ShowItem> _apiResults = const [];
+  String _apiKey = '';
+  int _apiGen = 0;
+  bool _apiBusy = false;
+  void _runApiSearch(String kind, String q) {
+    final key = '$kind|${q.trim().toLowerCase()}';
+    if (_apiKey == key) return;
+    _apiKey = key;
+    final gen = ++_apiGen;
+    _apiResults = const [];
+    _apiBusy = true;
+    apiSearchItems(q, anime: kind == 'Anime').then((items) {
+      if (!mounted || gen != _apiGen) return;
+      setState(() {
+        _apiResults = items;
+        _apiBusy = false;
+      });
+    }).catchError((Object _) {
+      if (!mounted || gen != _apiGen) return;
+      setState(() => _apiBusy = false);
+    });
+  }
   // 'Adult Web Series' kind: Pordax live search results (the old
   // catalogue adult-lane surfacing for Indian OTT is removed).
   List<PordaxPost> _pordaxResults = const [];
@@ -2851,7 +2878,18 @@ class _ShowScreenState extends State<ShowScreen> {
         _ => found,
       };
     }
-    final results = _searchCache;
+    // Kick the API lane once per kind+query (post-frame, like
+    // the adult lane); catalogue results above paint first and
+    // never wait on the Worker.
+    final String apiKey = '$searchKind|${query.trim().toLowerCase()}';
+    if ((searchKind == 'Movie / Series' || searchKind == 'Anime') &&
+        query.trim().length >= 2 &&
+        _apiKey != apiKey) {
+      WidgetsBinding.instance.addPostFrameCallback(
+          (_) => _runApiSearch(searchKind, query.trim()));
+    }
+    final results = mergeApiSearchResults(
+        _searchCache, _apiKey == apiKey ? _apiResults : const <ShowItem>[]);
     final List<JavItem> adultShown = _adultShown;
     // CustomScrollView + SliverGrid: the search GridView was
     // shrinkWrap inside a ListView, building all 60 poster cards
@@ -3071,7 +3109,7 @@ class _ShowScreenState extends State<ShowScreen> {
               Expanded(
                   child: _heading(
                       'Results: ${_searchPending ? _pendingQuery.trim() : query.trim()}')),
-              if (_searchPending || _adultBusy || _adultMoreBusy)
+              if (_searchPending || _adultBusy || _adultMoreBusy || _apiBusy)
                 const SizedBox(
                     width: 16,
                     height: 16,
@@ -4621,6 +4659,26 @@ class _ShowDetailState extends State<ShowDetail> {
             x,
       ];
     }
+    // API Source rows (Worker-only, selectable): proven anime
+    // lanes / VidLink seat beside the catalogue; Deepto and
+    // adult titles are never widened. Search-merged API rows
+    // already in the list are repositioned by seatApiSources.
+    if (!widget.deeptoPlay &&
+        !list.any((s) => s.adult || s.site == 'deeptoplay')) {
+      final animeTitle = widget.item.type == 'anime' ||
+          list.any((s) => animeSites.contains(s.site) && s.type == 'anime');
+      list = seatApiSources(
+          list,
+          apiDetailSources(
+            title: widget.item.title,
+            year: widget.item.year,
+            type: widget.item.type,
+            season: widget.item.entrySeason,
+            poster: widget.item.poster,
+            anime: animeTitle,
+            existingSites: list.map((s) => s.site).toSet(),
+          ));
+    }
     list = _dedupeShowSources(list);
     setState(() {
       sources = list;
@@ -4907,6 +4965,12 @@ class _ShowDetailState extends State<ShowDetail> {
       // The selected source is the main resolve's job; resolving it
       // here too doubled the same website fetches and raced itself.
       if (identical(src, selected)) continue;
+      // VidLink direct resolve is unproven (encrypted-id relay
+      // timed out live): its row is selectable and auto-next
+      // may try it, but pre-resolve must not burn a pool worker
+      // on it for every movie detail. Proven API anime lanes
+      // pre-resolve like any website.
+      if (src.site == 'apividlink') continue;
       if ((perSite[src.site] ?? 0) >= 2) continue;
       // Anime titles span 7 websites (5 anime + ToonWorld +
       // MLBD); the 6-site cap silently dropped the last one
@@ -5622,6 +5686,24 @@ class _ShowDetailState extends State<ShowDetail> {
     if (!AdultGate.open) {
       list = [for (final s in list) if (!s.adult) s];
     }
+    // API rows seat on cross-season picks too, or they would
+    // vanish from Source the moment another season is chosen.
+    if (!widget.deeptoPlay &&
+        !list.any((s) => s.adult || s.site == 'deeptoplay')) {
+      final animeTitle = widget.item.type == 'anime' ||
+          list.any((s) => animeSites.contains(s.site) && s.type == 'anime');
+      list = seatApiSources(
+          list,
+          apiDetailSources(
+            title: widget.item.title,
+            year: widget.item.year,
+            type: widget.item.type,
+            season: season,
+            poster: widget.item.poster,
+            anime: animeTitle,
+            existingSites: list.map((s) => s.site).toSet(),
+          ));
+    }
     list = _dedupeShowSources(list);
     var total = 0;
     final deeptoTitle = widget.deeptoPlay ||
@@ -6223,6 +6305,13 @@ class _ShowDetailState extends State<ShowDetail> {
             referer:
                 v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl,
             status: v.$2.status,
+            // Proven subtitle tracks (API Worker VTT proxy):
+            // gear menu + overlay read MiniVariant.subs.
+            subs: <MiniSub>[
+              for (final sub in v.$2.subs)
+                if (sub.contains('\t'))
+                  MiniSub(sub.split('\t').first, sub.split('\t').last),
+            ],
           ),
         if (withLoading) ..._animeLoadingRows(pairs),
       ];
@@ -6871,8 +6960,9 @@ class _ShowDetailState extends State<ShowDetail> {
                 ? Icons.radio_button_checked
                 : Icons.radio_button_unchecked),
             title: Text(sources[i].title),
-            subtitle: Text(
-                '${sources[i].dub ? 'DUB · ' : ''}${i == 0 ? tr('Best match') : tr('Found')}${sources[i].hasVideo ? '' : ' · ${tr('no video proof')}'}'),
+            subtitle: Text(isApiSite(sources[i].site)
+                ? '${sources[i].dub ? 'DUB · ' : ''}${tr('API source')}'
+                : '${sources[i].dub ? 'DUB · ' : ''}${i == 0 ? tr('Best match') : tr('Found')}${sources[i].hasVideo ? '' : ' · ${tr('no video proof')}'}'),
             trailing: sources[i] == selected
                 ? const Icon(Icons.check)
                 : null,
@@ -6918,6 +7008,23 @@ class _ShowDetailState extends State<ShowDetail> {
   }
 
   Widget _siteIcon(ShowSource s) {
+    // API lanes have no website to icon: letter tile only, so
+    // no provider (or Worker) favicon is ever fetched/shown.
+    if (isApiSite(s.site)) {
+      return Container(
+        width: 38,
+        height: 38,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+            color: Theme.of(context)
+                .colorScheme
+                .onSurface
+                .withValues(alpha: .08),
+            borderRadius: BorderRadius.circular(10)),
+        child: Text(s.siteName.isEmpty ? '?' : s.siteName[0].toUpperCase(),
+            style: const TextStyle(fontWeight: FontWeight.w800)),
+      );
+    }
     final host = Uri.tryParse(s.origin.isNotEmpty ? s.origin : s.pageUrl)
             ?.host ??
         '';
@@ -7336,18 +7443,28 @@ class _ShowDetailState extends State<ShowDetail> {
                                     sources[sj].site == sources[si].site;
                                 sj++)
                               InkWell(
-                                onTap: sources[sj].pageUrl.isEmpty
-                                    ? null
-                                    : () => browse(sources[sj].pageUrl,
-                                        returnToCaller: true),
+                                onTap: isApiSite(sources[sj].site)
+                                    ? () {
+                                        setState(() {
+                                          selected = sources[sj];
+                                          _manualSource = true;
+                                        });
+                                        _resolve();
+                                      }
+                                    : sources[sj].pageUrl.isEmpty
+                                        ? null
+                                        : () => browse(sources[sj].pageUrl,
+                                            returnToCaller: true),
                                 child: Padding(
                                   padding: const EdgeInsets.only(
                                       left: 50, top: 8, bottom: 2),
                                   child: Row(children: [
                                     Expanded(
                                       child: Text(
-                                          sources[sj].site ==
-                                                  'deeptoplay'
+                                          isApiSite(sources[sj].site)
+                                              ? '${sources[sj].title} · ${tr('API source')}'
+                                              : sources[sj].site ==
+                                                      'deeptoplay'
                                               ? (sources[sj].hasVideo
                                                   ? tr('{t} · will play on Deepto Play itself (incl. VIP)')
                                                       .replaceAll('{t}',
@@ -7388,7 +7505,10 @@ class _ShowDetailState extends State<ShowDetail> {
                                           size: 18, color: c.primary),
                                     ],
                                     const SizedBox(width: 4),
-                                    const Icon(Icons.open_in_browser,
+                                    Icon(
+                                        isApiSite(sources[sj].site)
+                                            ? Icons.play_circle_outline
+                                            : Icons.open_in_browser,
                                         size: 18),
                                   ]),
                                 ),
