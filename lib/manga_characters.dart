@@ -3,7 +3,7 @@
 // the Dark Editorial home, browse + search page, full profile page
 // (image, bio + Bangla translate, age/gender/blood/DOB, favourites,
 // appearances with role, voice actors, related characters, source
-// label). Data: anime_characters.dart AniList -> Jikan -> Kitsu,
+// label). Data: anime_characters.dart AniList -> Tenrai -> Kitsu,
 // keyless, cached, adult appearances fail-closed unless the caller
 // passes the open 18+ gate state. No fake characters, ever: an
 // empty answer hides the rail and the browse page says so plainly.
@@ -697,7 +697,7 @@ class _MangaCharacterProfileState
               ),
             ],
             const SizedBox(height: 20),
-            Text('Source: ${c.source} · AniList → Jikan → Kitsu',
+            Text('Source: ${c.source} · AniList → Tenrai → Kitsu',
                 style: const TextStyle(color: _cMuted, fontSize: 11)),
           ],
         ),

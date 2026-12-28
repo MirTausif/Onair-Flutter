@@ -5,8 +5,9 @@
 //      appearances with role, voice actors per language on the
 //      media edge). Rate limit: docs 90/min, currently degraded
 //      30/min — this client self-throttles and caches.
-//   2. Jikan v4 (unofficial MyAnimeList) — free, no key,
-//      3 req/s + 60/min. /characters/{id}/full gives bio, kanji,
+//   2. Tenrai (Tenrai-v4 schema, unofficial MyAnimeList)
+//      via the Onair Worker /tenrai proxy — no key in app,
+//      app never calls Tenrai directly. /characters/{id}/full gives bio, kanji,
 //      nicknames, favourites, animeography, mangaography and
 //      multi-language voices in one call. Fallback when AniList
 //      is blocked/429 (VM egress was 403; phone route unproven).
@@ -49,7 +50,7 @@ class AnimeAppearance {
 
 class AnimeCharacter {
   const AnimeCharacter({
-    required this.source, // anilist | jikan | kitsu
+    required this.source, // anilist | tenrai | kitsu
     required this.id,
     required this.name,
     this.nativeName,
@@ -122,6 +123,10 @@ String _cleanBio(String? raw) {
   return s;
 }
 
+/// Tenrai through the Onair Worker only (API not direct in app).
+const String _tenraiBase =
+    'https://onair-ai.tausif01729.workers.dev/tenrai';
+
 class AnimeCharacterService {
   AnimeCharacterService({this.allowAdult = false});
   final bool allowAdult;
@@ -129,17 +134,17 @@ class AnimeCharacterService {
   static final Map<String, Future<List<AnimeCharacter>>> _inflight =
       <String, Future<List<AnimeCharacter>>>{};
   static DateTime _lastAniList = DateTime.fromMillisecondsSinceEpoch(0);
-  static DateTime _lastJikan = DateTime.fromMillisecondsSinceEpoch(0);
+  static DateTime _lastTenrai = DateTime.fromMillisecondsSinceEpoch(0);
 
   Future<void> _throttle(bool anilist) async {
-    final last = anilist ? _lastAniList : _lastJikan;
+    final last = anilist ? _lastAniList : _lastTenrai;
     final gap = DateTime.now().difference(last);
     final minGap = Duration(milliseconds: anilist ? 2100 : 1100);
     if (gap < minGap) await Future<void>.delayed(minGap - gap);
     if (anilist) {
       _lastAniList = DateTime.now();
     } else {
-      _lastJikan = DateTime.now();
+      _lastTenrai = DateTime.now();
     }
   }
 
@@ -276,8 +281,8 @@ class AnimeCharacterService {
     }).toList();
   }
 
-  // ---- Jikan (MyAnimeList) ---------------------------------------
-  AnimeCharacter _fromJikan(Map<String, dynamic> c) {
+  // ---- Tenrai (MyAnimeList) ---------------------------------------
+  AnimeCharacter _fromTenrai(Map<String, dynamic> c) {
     AnimeAppearance app(Map e, String type) {
       final m = (e[type.toLowerCase()] as Map?) ?? const {};
       return AnimeAppearance(
@@ -291,7 +296,7 @@ class AnimeCharacterService {
     }
 
     return AnimeCharacter(
-      source: 'jikan',
+      source: 'tenrai',
       id: '${c['mal_id']}',
       name: (c['name'] ?? '').toString(),
       nativeName: c['name_kanji']?.toString(),
@@ -325,27 +330,28 @@ class AnimeCharacterService {
     );
   }
 
-  Future<List<AnimeCharacter>> _jikanSearch(String q, int limit,
+  Future<List<AnimeCharacter>> _tenraiSearch(String q, int limit,
       {int page = 1}) async {
     await _throttle(false);
     final data = await _json(
-        'https://api.jikan.moe/v4/characters?q=${Uri.encodeQueryComponent(q)}'
-        '&limit=$limit&page=$page&order_by=favorites&sort=desc');
+        '$_tenraiBase/characters?q=${Uri.encodeQueryComponent(q)}'
+        '&limit=$limit&page=$page&order_by=favorites&sort=desc'
+        '${allowAdult ? '' : '&sfw=true'}');
     final list = (data as Map?)?['data'];
     if (list is! List) return const [];
     return list
         .whereType<Map>()
-        .map((c) => _fromJikan(c.cast<String, dynamic>()))
+        .map((c) => _fromTenrai(c.cast<String, dynamic>()))
         .toList();
   }
 
-  /// Full Jikan record (bio + animeography + mangaography + voices).
-  Future<AnimeCharacter?> jikanFull(int malId) async {
+  /// Full Tenrai record (bio + animeography + mangaography + voices).
+  Future<AnimeCharacter?> tenraiFull(int malId) async {
     await _throttle(false);
     final data =
-        await _json('https://api.jikan.moe/v4/characters/$malId/full');
+        await _json('$_tenraiBase/characters/$malId/full${allowAdult ? '' : '?sfw=true'}');
     final c = (data as Map?)?['data'];
-    return c is Map ? _fromJikan(c.cast<String, dynamic>()) : null;
+    return c is Map ? _fromTenrai(c.cast<String, dynamic>()) : null;
   }
 
   // ---- Kitsu ------------------------------------------------------
@@ -385,8 +391,8 @@ class AnimeCharacterService {
     }).where((c) => c.name.trim().length > 1).toList();
   }
 
-  // ---- Public API: AniList -> Jikan -> Kitsu, cached -------------
-  /// AniList/Jikan/Kitsu raced in parallel (sequential chain took
+  // ---- Public API: AniList -> Tenrai -> Kitsu, cached -------------
+  /// AniList/Tenrai/Kitsu raced in parallel (sequential chain took
   /// 3 throttles + 3 timeouts = blank page on phone); priority
   /// order decides among whoever answered with rows.
   Future<List<AnimeCharacter>> _race(
@@ -409,7 +415,7 @@ class AnimeCharacterService {
       try {
         final out = await _race(<Future<List<AnimeCharacter>>>[
           _aniListSearch(query, limit, page: page),
-          _jikanSearch(query, limit, page: page),
+          _tenraiSearch(query, limit, page: page),
           _kitsuSearch(query, limit, page: page),
         ]);
         if (out.isNotEmpty) _cache[key] = out;
@@ -427,10 +433,10 @@ class AnimeCharacterService {
     if (hit is List<AnimeCharacter>) return hit;
     var out = await _aniListForTitle(title, manga: manga, limit: limit);
     if (out.isEmpty) {
-      // Jikan needs a MAL id: search the title, then /characters.
+      // Tenrai needs a MAL id: search the title, then /characters.
       await _throttle(false);
       final kind = manga ? 'manga' : 'anime';
-      final found = await _json('https://api.jikan.moe/v4/$kind'
+      final found = await _json('$_tenraiBase/$kind'
           '?q=${Uri.encodeQueryComponent(title)}&limit=1${allowAdult ? '' : '&sfw=true'}');
       final rows = (found as Map?)?['data'];
       final malId =
@@ -438,12 +444,13 @@ class AnimeCharacterService {
       if (malId is int) {
         await _throttle(false);
         final data =
-            await _json('https://api.jikan.moe/v4/$kind/$malId/characters');
+            await _json('$_tenraiBase/$kind/$malId/characters'
+              '${allowAdult ? '' : '?sfw=true'}');
         final list = (data as Map?)?['data'];
         if (list is List) {
           out = list.whereType<Map>().map((e) {
             final base =
-                _fromJikan((e['character'] as Map).cast<String, dynamic>());
+                _fromTenrai((e['character'] as Map).cast<String, dynamic>());
             return AnimeCharacter(
               source: base.source,
               id: base.id,
@@ -474,7 +481,7 @@ class AnimeCharacterService {
 
   // ---- Popular / browse (Characters section) ----------------------
   /// Most-favourited characters, paged. AniList FAVOURITES_DESC ->
-  /// Jikan /top/characters -> Kitsu favourites sort. Adult
+  /// Tenrai /top/characters -> Kitsu favourites sort. Adult
   /// appearances are dropped unless allowAdult; a character whose
   /// every appearance was adult-dropped does not seat (fail-closed).
   Future<List<AnimeCharacter>> popularCharacters(
@@ -507,22 +514,23 @@ class AnimeCharacterService {
               .toList();
         }
 
-        Future<List<AnimeCharacter>> jikan() async {
+        Future<List<AnimeCharacter>> tenrai() async {
           await _throttle(false);
           final top = await _json(
-              'https://api.jikan.moe/v4/top/characters?page=$page&limit=$limit');
+              '$_tenraiBase/top/characters?page=$page&limit=$limit'
+              '${allowAdult ? '' : '&sfw=true'}');
           final rows = (top as Map?)?['data'];
           if (rows is! List) return const <AnimeCharacter>[];
           return rows
               .whereType<Map>()
-              .map((c) => _fromJikan(c.cast<String, dynamic>()))
+              .map((c) => _fromTenrai(c.cast<String, dynamic>()))
               .where((c) => c.name.trim().length > 1)
               .toList();
         }
 
         var out = await _race(<Future<List<AnimeCharacter>>>[
           anilist(),
-          jikan(),
+          tenrai(),
           // Kitsu has no favourites sort; broad browse, offset-paged
           // so load-more keeps going. Real rows only.
           _kitsuSearch('a', limit, page: page),
@@ -543,7 +551,7 @@ class AnimeCharacterService {
   }
 
   /// Enrich one character for the profile page: AniList by id
-  /// (media + Japanese VA per appearance), else Jikan /full by
+  /// (media + Japanese VA per appearance), else Tenrai /full by
   /// MAL id, else the row as-is. Never invents fields.
   Future<AnimeCharacter> fullCharacter(AnimeCharacter c) async {
     final key = 'full:${c.source}:${c.id}:$allowAdult';
@@ -587,7 +595,7 @@ class AnimeCharacterService {
     if (out.appearances.isEmpty || (out.description ?? '').isEmpty) {
       final malId = out.malId ?? c.malId;
       if (malId != null) {
-        final full = await jikanFull(malId);
+        final full = await tenraiFull(malId);
         if (full != null) {
           out = AnimeCharacter(
             source: out.source,

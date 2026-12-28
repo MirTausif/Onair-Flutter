@@ -18,7 +18,7 @@ import 'i18n.dart' show tr;
 /// ads, no web player bar. Browsing the watch page is only the
 /// last fallback when every extractor fails. 2026-12-23 live
 /// check: Worker /yt/* 502, all six Invidious instances below
-/// 403/dead, pipedapi.ducks.party alive — a single-family
+/// 403/dead, Piped alive — a single-family
 /// extractor is exactly how YouTube broke everywhere at once.
 ///
 /// Worker contract (Invidious /api/v1 shape):
@@ -42,18 +42,17 @@ const _instances = [
   'https://yt.artemislena.eu',
   'https://invidious.flokinet.to',
 ];
-/// Piped API instances (different extractor family + proxied
-/// streams, so they survive Invidious-wide outages and their URLs
-/// are not bound to the extracting IP). Dead ones just lose the
-/// race; order is verified-alive first (2026-12-23).
-const _pipedInstances = [
-  'https://pipedapi.ducks.party',
-  'https://pipedapi.kavin.rocks',
-  'https://api.piped.yt',
-  'https://pipedapi.adminforge.de',
-  'https://pipedapi.reallyaweso.me',
-  'https://pipedapi.leptons.xyz',
-];
+/// Piped only via Onair Worker (instances raced server-side;
+/// provider instances not in app, Ruposh rule).
+const _pipedWorker = 'https://onair-ai.tausif01729.workers.dev/piped';
+
+Future<dynamic> _pipedRace(String pipedPath,
+    {bool Function(dynamic)? accept}) async {
+  final j = await _getJson('$_pipedWorker$pipedPath',
+      limit: const Duration(seconds: 12));
+  if (accept != null && !accept(j)) throw StateError('piped empty');
+  return j;
+}
 
 Future<dynamic> _getJson(String url,
     {Duration limit = const Duration(seconds: 14)}) async {
@@ -219,15 +218,8 @@ Future<dynamic> _pipedData(String path) async {
   final uri = Uri.parse(path);
   final seg = uri.pathSegments;
   Future<dynamic> race(String pipedPath,
-      {bool Function(dynamic)? accept}) {
-    return _firstOk(
-      [
-        for (final b in _pipedInstances)
-          _getJson('$b$pipedPath', limit: const Duration(seconds: 10))
-      ],
-      accept: accept,
-    );
-  }
+      {bool Function(dynamic)? accept}) =>
+      _pipedRace(pipedPath, accept: accept);
 
   if (uri.path == '/trending') {
     final region = uri.queryParameters['region'] ?? 'BD';
@@ -536,29 +528,29 @@ Future<List<YtStream>> extractYouTubeStreams(String id) async {
 /// UNPLAYABLE and fall through to Piped/Worker/Invidious below,
 /// never a guessed stream. Ciphered formats (signatureCipher,
 /// no plain url) are skipped, never deciphered.
-/// First non-null reply with a streamingData map; null only when
-/// every client failed/was bot-walled (age/login gate included,
-/// which then falls through to Piped/Worker/Invidious).
-Future<Map?> _firstUsableReply(List<Future<Map?>> tries) {
-  final done = Completer<Map?>();
-  var left = tries.length;
-  if (left == 0) return Future.value(null);
-  for (final t in tries) {
-    t.then((m) {
-      if (m != null && m['streamingData'] is Map && !done.isCompleted) {
-        done.complete(m);
-      } else if (--left == 0 && !done.isCompleted) {
-        done.complete(null);
+/// A reply is usable only with a plain playable URL (HLS manifest
+/// or a format/adaptive row carrying `url`). SABR-only replies
+/// (IOS, live Dec 2026: streamingData + serverAbrStreamingUrl,
+/// every format url-less) counted as usable before, won the race,
+/// and produced an empty/dead list while a working client was
+/// still in flight.
+bool _usableReply(Map? reply) {
+  final sd = reply?['streamingData'];
+  if (sd is! Map) return false;
+  if (_cleanStreamUrl(_s(sd['hlsManifestUrl']))) return true;
+  for (final key in const ['formats', 'adaptiveFormats']) {
+    final rows = sd[key];
+    if (rows is List) {
+      for (final f in rows) {
+        if (f is Map && _cleanStreamUrl(_s(f['url']))) return true;
       }
-    }, onError: (_) {
-      if (--left == 0 && !done.isCompleted) done.complete(null);
-    });
+    }
   }
-  return done.future;
+  return false;
 }
 
 Future<List<YtStream>> _innerTubeStreams(String id) async {
-  Future<Map?> player(Map<String, dynamic> client, String ua,
+  Future<(Map, String)?> player(Map<String, dynamic> client, String ua,
       String clientNameId, String clientVersion) async {
     final http = HttpClient()..connectionTimeout = const Duration(seconds: 8);
     try {
@@ -597,7 +589,7 @@ Future<List<YtStream>> _innerTubeStreams(String id) async {
       // only OK is a promise the URL plays.
       final ps = j['playabilityStatus'];
       if (ps is Map && _s(ps['status']) != 'OK') return null;
-      return j;
+      return (j, ua);
     } catch (_) {
       return null;
     } finally {
@@ -614,13 +606,18 @@ Future<List<YtStream>> _innerTubeStreams(String id) async {
         'gl': 'US',
         ...extra,
       };
-  // First usable reply wins: Future.wait took the slowest of the
-  // four clients (live 2026-12-28 each client 4.4-6 s from VM,
-  // phone slower), so Watch waited for the worst lane even when
-  // a full HLS/adaptive ladder had already landed. Every client
-  // reply carries adaptive rows + audio, so first-usable loses
-  // nothing the player needs.
-  final replies = <Map?>[await _firstUsableReply(<Future<Map?>>[
+  // Priority order, all started at once, awaited in order:
+  // VISIONOS first (live Dec 2026: direct adaptive URLs download
+  // 200, no PO token), then ANDROID_VR / ANDROID (plain URLs but
+  // segment fetch can 403 without a PO token), IOS last (SABR-only
+  // now, no direct URLs). The old first-usable race let a fast
+  // ANDROID_VR/IOS reply win over VISIONOS: extraction "succeeded",
+  // the player 403'd on every queue entry, and Piped was never
+  // consulted because the primary list was non-empty (phone FAIL
+  // 597eec6). Parallel start keeps the wait at the winner's own
+  // latency; a hung VISIONOS is capped so the already-running
+  // backups still land.
+  final tries = <Future<(Map, String)?>>[
     // VISIONOS: the old app's proven fallback client, HLS ladder.
     player(
         client('VISIONOS', '1.04', {
@@ -634,18 +631,6 @@ Future<List<YtStream>> _innerTubeStreams(String id) async {
         'com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)',
         '101',
         '1.04'),
-    // IOS: same HLS ladder, different bot-wall surface.
-    player(
-        client('IOS', '20.10.4', {
-          'deviceMake': 'Apple',
-          'deviceModel': 'iPhone16,2',
-          'osName': 'iPhone',
-          'osVersion': '18.3.2.22D82',
-          'platform': 'MOBILE',
-        }),
-        'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
-        '5',
-        '20.10.4'),
     // ANDROID_VR + ANDROID: muxed progressive backup (itag 18)
     // when HLS is absent or the manifest host refuses the player.
     player(
@@ -670,8 +655,37 @@ Future<List<YtStream>> _innerTubeStreams(String id) async {
         'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
         '3',
         '20.10.38'),
-  ].map((f) => f.timeout(const Duration(seconds: 12),
-      onTimeout: () => null)).toList())];
+    // IOS: same HLS ladder shape, different bot-wall surface;
+    // SABR-only replies are rejected by _usableReply.
+    player(
+        client('IOS', '20.10.4', {
+          'deviceMake': 'Apple',
+          'deviceModel': 'iPhone16,2',
+          'osName': 'iPhone',
+          'osVersion': '18.3.2.22D82',
+          'platform': 'MOBILE',
+        }),
+        'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+        '5',
+        '20.10.4'),
+  ];
+  (Map, String)? winner;
+  for (var i = 0; i < tries.length; i++) {
+    final r = await tries[i].timeout(
+        Duration(seconds: i == 0 ? 10 : 12),
+        onTimeout: () => null);
+    if (r != null && _usableReply(r.$1)) {
+      winner = r;
+      break;
+    }
+  }
+  if (winner == null) return const [];
+  final replies = <Map?>[winner.$1];
+  // Segment fetch must carry the extracting client's UA: googlevideo
+  // rejects UA-mismatched requests (CDN 403), and the player was
+  // sending its default Chrome UA because InnerTube streams carried
+  // no headers at all.
+  final uaHeaders = <String, String>{'User-Agent': winner.$2};
 
   final hlsOut = <YtStream>[];
   final muxed = <YtStream>[];
@@ -737,7 +751,8 @@ Future<List<YtStream>> _innerTubeStreams(String id) async {
       // for a 720p target. The player's track menu still offers
       // every HLS variant.
       hlsOut.add(YtStream(
-          hls, maxH > 0 ? '${maxH > 1080 ? 1080 : maxH}p' : 'Auto'));
+          hls, maxH > 0 ? '${maxH > 1080 ? 1080 : maxH}p' : 'Auto',
+          uaHeaders));
     }
     final formats = sd['formats'];
     if (formats is List) {
@@ -748,7 +763,7 @@ Future<List<YtStream>> _innerTubeStreams(String id) async {
         // plain url and is skipped, adaptive rows never read.
         if (!_cleanStreamUrl(url) || !seen.add(url)) continue;
         final h = _n(f['height']);
-        muxed.add(YtStream(url, h > 0 ? '${h}p' : 'Auto'));
+        muxed.add(YtStream(url, h > 0 ? '${h}p' : 'Auto', uaHeaders));
       }
     }
   }
@@ -766,7 +781,7 @@ Future<List<YtStream>> _innerTubeStreams(String id) async {
     if (bestAudio.isNotEmpty)
       for (final h in heights)
         if (seen.add(adaptiveByHeight[h]!.$2))
-          YtStream(adaptiveByHeight[h]!.$2, '${h}p', null, bestAudio),
+          YtStream(adaptiveByHeight[h]!.$2, '${h}p', uaHeaders, bestAudio),
   ];
   // HLS first (adaptive quality in-player, live included), then
   // adaptive pairs (the only route for most videos now), then the
@@ -818,23 +833,27 @@ List<YtStream> _sortedYtStreams(List<YtStream> list, List<int> heights,
   return [list[head], for (final i in rest) list[i]];
 }
 
-/// Piped /streams race: proxied muxed files (videoOnly == false)
-/// plus the HLS field for live. Adaptive video-only rows are
-/// never returned — silent picture is worse than a fallback.
+/// Piped /streams race: proxied muxed files (videoOnly == false),
+/// adaptive video-only rows paired with the best audioStreams row
+/// (never silent), plus the HLS field for live. Live 2026-12-28
+/// Piped return only proxied itag-18 360p +
+/// LBRY rows with audioStreams empty, so pairing is for instances/
+/// videos that still carry the full ladder.
 Future<List<YtStream>> _pipedStreams(String id) async {
   try {
-    final j = await _firstOk(
-      [
-        for (final b in _pipedInstances)
-          _getJson('$b/streams/$id', limit: const Duration(seconds: 10))
-      ],
+    final j = await _pipedRace(
+      '/streams/$id',
       accept: (v) =>
           v is Map &&
           ((v['videoStreams'] is List &&
                   (v['videoStreams'] as List).any((s) =>
                       s is Map &&
-                      s['videoOnly'] != true &&
-                      _cleanStreamUrl(_s(s['url'])))) ||
+                      _cleanStreamUrl(_s(s['url'])) &&
+                      (s['videoOnly'] != true ||
+                          (v['audioStreams'] is List &&
+                              (v['audioStreams'] as List).any((a) =>
+                                  a is Map &&
+                                  _cleanStreamUrl(_s(a['url']))))))) ||
               _cleanStreamUrl(_s(v['hls']))),
     );
     if (j is! Map) return const [];
@@ -842,10 +861,28 @@ Future<List<YtStream>> _pipedStreams(String id) async {
     final heights = <int>[];
     final bitrates = <int>[];
     final seenUrls = <String>{};
+    // Best proxied audio row (mp4a first, then bitrate) for
+    // pairing adaptive video-only rows.
+    var bestAudio = '';
+    var bestAudioRank = -1;
+    final audioRows = j['audioStreams'];
+    if (audioRows is List) {
+      for (final a in audioRows) {
+        if (a is! Map || !_cleanStreamUrl(_s(a['url']))) continue;
+        final rank = (_s(a['mimeType']).contains('mp4a') ? 1000000 : 0) +
+            _n(a['bitrate']);
+        if (rank > bestAudioRank) {
+          bestAudioRank = rank;
+          bestAudio = _s(a['url']);
+        }
+      }
+    }
     final rows = j['videoStreams'];
     if (rows is List) {
       for (final s in rows) {
-        if (s is! Map || s['videoOnly'] == true) continue;
+        if (s is! Map) continue;
+        // Video-only without an audio pair is silent picture.
+        if (s['videoOnly'] == true && bestAudio.isEmpty) continue;
         if (!_cleanStreamUrl(_s(s['url'])) ||
             !seenUrls.add(_s(s['url']))) {
           continue;
@@ -855,7 +892,8 @@ Future<List<YtStream>> _pipedStreams(String id) async {
             int.tryParse(RegExp(r'(\d{3,4})p').firstMatch(label)?.group(1) ??
                     '') ??
                 0;
-        streams.add(YtStream(_s(s['url']), label.isEmpty ? 'Auto' : label));
+        streams.add(YtStream(_s(s['url']), label.isEmpty ? 'Auto' : label,
+            null, s['videoOnly'] == true ? bestAudio : null));
         heights.add(height);
         bitrates.add(_n(s['bitrate']));
       }
@@ -1081,14 +1119,55 @@ Future<List<Map>> _nativeYt(String method, String id) async {
   }
 }
 
+/// Segment probe: extraction success is not playability (ANDROID_VR
+/// plain URLs 403 on segment fetch without a PO token; a UA-mismatch
+/// 403s too). One ranged GET with the stream's own headers, exactly
+/// what the player will send. True = alive (200/206), false = dead
+/// (401/403/404/410, fall through to the next family instead of
+/// seating a queue that fails in the player), null = unknown
+/// (timeout/network/other status: keep the list, slow net must not
+/// discard a working extraction).
+Future<bool?> _probeStream(YtStream stream) async {
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+  try {
+    final req = await client
+        .getUrl(Uri.parse(stream.url))
+        .timeout(const Duration(seconds: 4));
+    stream.headers?.forEach((k, v) => req.headers.set(k, v));
+    req.headers.set('range', 'bytes=0-65535');
+    final res = await req.close().timeout(const Duration(seconds: 4));
+    await res.drain<void>().timeout(const Duration(seconds: 2),
+        onTimeout: () {});
+    if (res.statusCode == 200 || res.statusCode == 206) return true;
+    if (const {401, 403, 404, 410}.contains(res.statusCode)) return false;
+    return null;
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Probe the head a tap would play: first non-HLS row (an HLS
+/// manifest 200 does not prove its segments), else the first row.
+Future<bool?> _probeHead(List<YtStream> list) {
+  if (list.isEmpty) return Future.value(false);
+  final head = list.firstWhere(
+      (s) => !s.url.toLowerCase().contains('.m3u8'),
+      orElse: () => list.first);
+  return _probeStream(head);
+}
+
 Future<List<YtStream>> _extractYouTubeStreams(String id) async {
-  // Every family starts at once and the first non-empty reply
-  // wins. The old chain awaited native NewPipe first with a 30 s
-  // timeout before InnerTube even started: with NewPipe broken/
-  // slow (Ruposh 2026-12-28: videos do not play) Watch sat on a
-  // spinner for up to 30 s, then InnerTube added its own wait.
-  // Native rows are validated like every other family: an
-  // unchecked 'null'/dead URL used to win and block fallback.
+  // Every family starts at once. InnerTube is awaited first (on-
+  // device, IP-correct, VISIONOS-priority inside), native NewPipe
+  // and Piped/Worker/Invidious race behind it from the same start.
+  // The old first-non-empty race seated whichever family answered
+  // first even when its segment URLs were dead in the player
+  // (ANDROID_VR 403 / SABR IOS / unchecked native rows), and the
+  // non-empty list blocked every fallback (phone FAIL 597eec6).
+  // Now a family must also pass the segment probe; a dead head
+  // falls through to the next family, which is already running.
   Future<List<YtStream>> nativeStreams() async {
     final native = await _nativeYt('ytExtract', id);
     return [
@@ -1103,22 +1182,35 @@ Future<List<YtStream>> _extractYouTubeStreams(String id) async {
     ];
   }
 
-  // Primary lanes (on-device, IP-correct): native + InnerTube.
-  // Piped/Worker/Invidious race behind them from the same start,
-  // so an age/login-gated InnerTube reply (LOGIN_REQUIRED) still
-  // lands on the proxied Piped route without a second wait.
-  final others = [
-    _pipedStreams(id),
-    _workerStreams(id),
-    _invidiousStreams(id),
-  ];
-  final primary = await _firstStreams([
-    nativeStreams(),
-    _innerTubeStreams(id),
-  ]).timeout(const Duration(seconds: 14),
+  final native = nativeStreams();
+  final piped = _pipedStreams(id);
+  final worker = _workerStreams(id);
+  final invidious = _invidiousStreams(id);
+
+  final inner = await _innerTubeStreams(id).timeout(
+      const Duration(seconds: 14),
       onTimeout: () => const <YtStream>[]);
-  if (primary.isNotEmpty) return primary;
-  return _firstStreams(others);
+  if (inner.isNotEmpty && await _probeHead(inner) != false) return inner;
+
+  // Age/login-gated or segment-dead InnerTube: proxied Piped next
+  // (live 2026-12-28 Piped, 360p itag-18).
+  final pipedList = await piped.timeout(const Duration(seconds: 12),
+      onTimeout: () => const <YtStream>[]);
+  if (pipedList.isNotEmpty && await _probeHead(pipedList) != false) {
+    return pipedList;
+  }
+
+  final nativeList = await native.timeout(const Duration(seconds: 14),
+      onTimeout: () => const <YtStream>[]);
+  if (nativeList.isNotEmpty && await _probeHead(nativeList) != false) {
+    return nativeList;
+  }
+
+  final rest = await _firstStreams([worker, invidious]);
+  if (rest.isNotEmpty && await _probeHead(rest) != false) return rest;
+  // Every family dead/empty: honest not-found, never a dead queue.
+  // A probe-dead list is not returned, so it is never cached.
+  return const [];
 }
 
 /// Playlist videos (Invidious /playlists/{id} shape, Worker
@@ -1203,6 +1295,12 @@ Future<int> playYouTubePool(
   }
   if (urls.isEmpty) return 0;
   await play(urls, names, 0,
+      // InnerTube segment fetch needs the extracting client's UA;
+      // the pool dropped headers entirely and played bare (403).
+      headers: results
+          .where((r) => r.isNotEmpty)
+          .map((r) => r.first.headers)
+          .firstOrNull,
       referers: referers,
       audioUrls: audioUrls,
       overlay: overlay,

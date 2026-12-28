@@ -418,6 +418,12 @@ Future<void> loadLibrary() async {
         _enrichRecentFromLibrary();
       }));
     }
+    // Backup of last resort: bundled + server both empty ->
+    // iptv-org index via the Worker /iptv-org route (app never
+    // calls iptv-org directly). Adult rows stay excluded here.
+    if (merged.isEmpty) {
+      add(await _iptvOrgFallback());
+    }
     final gone = await removedChannels();
     merged.removeWhere((c) => gone.contains(c.url));
     if (gen == _libraryGen) {
@@ -430,6 +436,46 @@ Future<void> loadLibrary() async {
   } catch (e) {
     if (kDebugMode) debugPrint('Playlist load failed: $e');
     if (gen == _libraryGen) libraryError.value = true;
+  }
+}
+
+/// iptv-org Live-TV backup (Worker route, compact JSON).
+/// Failure is an empty list, never a thrown library load.
+Future<List<Channel>> _iptvOrgFallback() async {
+  try {
+    final res = await (await _client.getUrl(Uri.parse(
+            'https://onair-ai.tausif01729.workers.dev'
+            '/iptv-org?limit=20000&adult=0')))
+        .close()
+        .timeout(const Duration(seconds: 25));
+    if (res.statusCode != 200) return const <Channel>[];
+    final body = BytesBuilder(copy: false);
+    await for (final chunk in res.timeout(const Duration(seconds: 25))) {
+      body.add(chunk);
+      if (body.length > _maxPlaylistBytes) return const <Channel>[];
+    }
+    final j = jsonDecode(utf8.decode(body.takeBytes()));
+    final rows = j is Map ? j['channels'] : null;
+    if (rows is! List) return const <Channel>[];
+    return <Channel>[
+      for (final r in rows)
+        if (r is Map &&
+            '${r['name'] ?? ''}'.trim().isNotEmpty &&
+            '${r['url'] ?? ''}'.startsWith('http') &&
+            !_blocked.hasMatch('${r['name']} ${r['group'] ?? ''}'))
+          Channel(
+            '${r['name']}',
+            '${r['url']}',
+            '${r['group'] ?? 'General'}',
+            '${r['group'] ?? 'General'}',
+            '${r['logo'] ?? ''}',
+            '${r['country'] ?? ''}',
+            '${r['tvgId'] ?? ''}',
+          ),
+    ];
+  } catch (e) {
+    if (kDebugMode) debugPrint('iptv-org fallback failed: $e');
+    return const <Channel>[];
   }
 }
 

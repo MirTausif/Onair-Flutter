@@ -1,41 +1,52 @@
-import 'dart:convert';
-import 'net_image.dart';
+import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'bridge.dart';
-import 'show.dart' show getJson;
-import 'theme.dart';
+
+import 'bridge.dart' show browse, play;
 import 'i18n.dart' show tr;
+import 'show.dart' show getJson;
 
-/// Sports. Screenshot 25: "Onair Live Sports", LIVE Football hero card
-/// with Watch Live, chips All TV / Football, filters All/Live/Today/Saved,
-/// Live Now cards.
-///
-/// Matches come from the Onair Sport Worker (`/sport/joined?d=YYYY-MM-DD`:
-/// ESPN + TheSportsDB events joined to StreamEast page links), falling
-/// back to ESPN scoreboards directly. A link that is already a stream
-/// (.m3u8/.mp4) plays in the native player; a match page link opens in
-/// the in-app browser resolver. 24/7 channels: Worker `/sport/channels`.
-const _worker = 'https://onair-sport-live.tausif01729.workers.dev';
-
-const _leagues = {
-  'eng.1': 'Premier League',
-  'esp.1': 'La Liga',
-  'ita.1': 'Serie A',
-  'ger.1': 'Bundesliga',
-  'fra.1': 'Ligue 1',
-  'uefa.champions': 'Champions League',
-};
+/// Sports, rebuilt from scratch (Ruposh 2026-12-28): the old
+/// "Onair Live Sports" UI is gone. Everything comes live from the
+/// DAMITV API via Onair Worker /sports (provider not in app):
+/// categories, Trending Today, Live Now, Upcoming Matches,
+/// Upcoming Fights, Browse by League, 24/7 Streams. No catalogue.
+/// Tapping a live card opens its embed fullscreen in the in-app
+/// browser (ad blocker on, back returns here); multiple sources
+/// get a source picker. Upcoming cards show the start time.
+const _api = 'https://onair-ai.tausif01729.workers.dev/sports'; // Worker proxy, API not in app
 
 String _s(dynamic v) => v == null ? '' : '$v';
+int _n(dynamic v) => v is num ? v.toInt() : int.tryParse(_s(v)) ?? 0;
 
-class _Match {
-  _Match(this.id, this.home, this.away, this.league, this.kickoff,
-      this.status, this.scoreText, this.links);
-  final String id, home, away, league, status, scoreText;
-  final int kickoff; // ms epoch, 0 = unknown
-  final List<Map> links; // {n, u, q, site}
-  bool get live => status == 'in' || status == 'live';
+class _Ev {
+  _Ev(this.raw, this.category);
+  final Map raw;
+  final String category;
+  String get name => _s(raw['name']);
+  String get poster => _s(raw['poster']);
+  String get league => _s(raw['league']);
+  String get status => _s(raw['status']);
+  int get starts => _n(raw['starts_at']);
+  int get viewers => _n(raw['viewers']);
+  bool get live => status == 'live';
+  bool get always => _n(raw['always_live']) == 1;
+  List<Map> get sources => [
+        for (final x in (raw['sources'] as List? ?? const []))
+          if (x is Map && _s(x['embed']).startsWith('http')) x
+      ];
 }
+
+const _catLabel = {
+  'football': 'Football',
+  'cricket': 'Cricket',
+  'basketball': 'Basketball',
+  'american-football': 'American Football',
+  'rugby': 'Rugby',
+  'hockey': 'Ice Hockey',
+  'fight': 'Combat Sports',
+  '24/7-streams': '24/7 Streams',
+};
 
 class SportsScreen extends StatefulWidget {
   const SportsScreen({super.key});
@@ -44,464 +55,645 @@ class SportsScreen extends StatefulWidget {
 }
 
 class _SportsScreenState extends State<SportsScreen> {
-  String mode = 'Football'; // Football | All TV
-  String filter = 'All'; // All | Live | Today | Saved
-  int day = 0; // -1 yesterday, 0 today, 1 tomorrow
-  List<_Match> matches = [];
-  List<Map> tvChannels = [];
-  Set<String> saved = {};
-  bool loading = true, failed = false, tvFailed = false;
-  String source = '';
+  List<_Ev> _all = const [];
+  String _cat = '';
+  String _q = '';
+  bool _loading = true;
+  bool _error = false;
+  Timer? _poll;
 
   @override
   void initState() {
     super.initState();
-    _start();
+    _load();
+    // API docs: poll every 1-2 minutes.
+    _poll = Timer.periodic(const Duration(seconds: 90), (_) => _load(quiet: true));
   }
 
-  Future<void> _start() async {
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _load({bool quiet = false}) async {
+    if (!quiet && mounted) setState(() => _loading = true);
     try {
-      saved = Set<String>.from(
-          jsonDecode(await getPref('sportSaved') ?? '[]'));
-    } catch (_) {}
-    await _load();
-  }
-
-  String _ymd(DateTime d, {bool dash = false}) {
-    final m = '${d.month}'.padLeft(2, '0');
-    final dd = '${d.day}'.padLeft(2, '0');
-    return dash ? '${d.year}-$m-$dd' : '${d.year}$m$dd';
-  }
-
-  int _loadGen = 0;
-
-  Future<void> _load() async {
-    if (!mounted) return;
-    // Day/filter taps race: only the newest load may publish, or a
-    // slow Yesterday response overwrites Tomorrow's matches.
-    final gen = ++_loadGen;
-    setState(() {
-      loading = true;
-      failed = false;
-    });
-    final date = DateTime.now().add(Duration(days: day));
-    var list = <_Match>[];
-    var src = '';
-    // 1) Worker joined feed (matches + watch links).
-    try {
-      final j = await getJson(
-          Uri.parse('$_worker/sport/joined?d=${_ymd(date, dash: true)}'));
-      final ms = j is Map ? j['matches'] : null;
-      if (ms is List) {
-        list = [
-          for (final m in ms)
-            if (m is Map)
-              _Match(
-                _s(m['id']).isEmpty
-                    ? '${m['home']}-${m['away']}-${m['kickoff']}'
-                    : _s(m['id']),
-                _s(m['home']),
-                _s(m['away']),
-                _s(m['league_name']).isEmpty
-                    ? _s(m['league'])
-                    : _s(m['league_name']),
-                m['kickoff'] is num ? (m['kickoff'] as num).toInt() : 0,
-                _s(m['status']),
-                _s(m['score_text']),
-                [
-                  for (final l in (m['links'] is List ? m['links'] : []))
-                    if (l is Map) l
-                ],
-              )
-        ];
-        src = 'Onair Sport Worker';
-      }
-    } catch (_) {}
-    // 2) ESPN fallback (scores/fixtures, no watch links).
-    if (list.isEmpty) {
-      var errors = 0;
-      final all = await Future.wait(_leagues.entries.map((l) async {
-        try {
-          final j = await getJson(Uri.https('site.api.espn.com',
-              '/apis/site/v2/sports/soccer/${l.key}/scoreboard',
-              {'dates': _ymd(date)}));
-          return (l.value, j['events'] as List);
-        } catch (_) {
-          errors++;
-          return (l.value, const []);
-        }
-      }));
-      for (final (league, events) in all) {
-        for (final e in events) {
-          if (e is! Map) continue;
-          try {
-            final comp = (e['competitions'] as List).first as Map;
-            Map side(String s) => (comp['competitors'] as List)
-                .firstWhere((c) => c['homeAway'] == s) as Map;
-            final home = side('home'), away = side('away');
-            final state = _s(e['status']?['type']?['state']);
-            list.add(_Match(
-              _s(e['id']),
-              _s(home['team']?['displayName']),
-              _s(away['team']?['displayName']),
-              league,
-              DateTime.tryParse(_s(e['date']))
-                      ?.millisecondsSinceEpoch ??
-                  0,
-              state,
-              state == 'pre'
-                  ? ''
-                  : '${home['score']} - ${away['score']} · ${_s(e['status']?['type']?['shortDetail'])}',
-              const [],
-            ));
-          } catch (_) {}
+      final j = await getJson(Uri.parse(_api));
+      final cats = j is Map ? j['streams'] : null;
+      final out = <_Ev>[];
+      if (cats is List) {
+        for (final c in cats) {
+          if (c is! Map) continue;
+          final cat = _s(c['category']);
+          for (final x in (c['streams'] as List? ?? const [])) {
+            if (x is Map) out.add(_Ev(x, cat));
+          }
         }
       }
-      if (list.isNotEmpty) src = 'ESPN';
-      if (errors == _leagues.length && list.isEmpty) {
-        if (mounted && gen == _loadGen) {
-          setState(() {
-            loading = false;
-            failed = true;
-          });
-        }
-        return;
-      }
-    }
-    list.sort((a, b) {
-      if (a.live != b.live) return a.live ? -1 : 1;
-      return a.kickoff.compareTo(b.kickoff);
-    });
-    if (!mounted || gen != _loadGen) return;
-    setState(() {
-      matches = list;
-      source = src;
-      loading = false;
-    });
-    _loadTv();
-  }
-
-  Future<void> _loadTv() async {
-    if (tvChannels.isNotEmpty) return;
-    try {
-      final j = await getJson(Uri.parse('$_worker/sport/channels'));
-      final list = j is Map ? j['channels'] : null;
-      if (list is List && mounted) {
-        setState(() {
-          tvChannels = [for (final c in list) if (c is Map) c];
-          tvFailed = false;
-        });
-      }
+      if (!mounted) return;
+      setState(() {
+        _all = out;
+        _loading = false;
+        _error = out.isEmpty;
+      });
     } catch (_) {
-      if (mounted) setState(() => tvFailed = true);
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = _all.isEmpty;
+      });
     }
   }
 
-  Future<void> _toggleSaved(_Match m) async {
-    setState(() {
-      if (!saved.remove(m.id)) saved.add(m.id);
-    });
-    await setPref('sportSaved', jsonEncode(saved.toList()));
+  List<_Ev> get _pool {
+    var pool = _cat.isEmpty ? _all : _all.where((e) => e.category == _cat).toList();
+    if (_q.trim().isNotEmpty) {
+      final q = _q.toLowerCase();
+      pool = pool.where((e) => e.name.toLowerCase().contains(q) || e.league.toLowerCase().contains(q)).toList();
+    }
+    return pool;
   }
 
-  bool _isStream(String url) =>
-      url.contains('.m3u8') || url.contains('.mp4') || url.contains('.ts?');
+  String _m3u8(Map s) {
+    final u = Uri.tryParse(_s(s['embed']));
+    final raw = u?.queryParameters['url'] ?? '';
+    if (raw.contains('.m3u8')) {
+      return raw.startsWith('http') ? raw : 'https://messi.damitv.st$raw';
+    }
+    return '';
+  }
 
-  /// Play resolver: direct stream -> native player; match page -> browser.
-  Future<void> _watch(_Match m) async {
-    if (m.links.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(tr('No watch link for this match yet'))));
+  void _open(_Ev e, Map s) {
+    final m = _m3u8(s);
+    if (m.isNotEmpty) {
+      // Our player only (Ruposh): native Onair player, DAMITV embed
+      // is fallback only when no direct HLS in source.
+      play([m], ['${e.name} · ${_s(s['name'])}'], 0,
+          referer: 'https://ondemand.st/');
+    } else {
+      browse(_s(s['embed']), hideBar: true, returnToCaller: true);
+    }
+  }
+
+  void _play(_Ev e) {
+    final src = e.sources;
+    if (src.isEmpty) return;
+    if (src.length == 1) {
+      _open(e, src.first);
       return;
     }
-    if (m.links.length == 1) {
-      await _openLink(m, m.links.first);
-      return;
-    }
-    final picked = await showModalBottomSheet<Map>(
+    showModalBottomSheet<void>(
       context: context,
-      builder: (sheet) => ListView(
-        shrinkWrap: true,
-        padding: const EdgeInsets.all(14),
-        children: [
-          Text(tr('Watch Live — choose a source'),
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
-          for (final l in m.links)
+      backgroundColor: const Color(0xFF141414),
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: Text(e.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    color: Colors.white, fontWeight: FontWeight.w700)),
+          ),
+          for (final s in src)
             ListTile(
-              leading: Icon(_isStream(_s(l['u']))
-                  ? Icons.play_circle_fill
-                  : Icons.open_in_browser),
-              title: Text(_s(l['n']).isEmpty ? _s(l['site']) : _s(l['n'])),
-              subtitle: Text(_s(l['q'])),
-              onTap: () => Navigator.pop(sheet, l),
+              leading: const Icon(Icons.play_circle_fill,
+                  color: Color(0xFFFF5A1F)),
+              title: Text(
+                  '${_s(s['name'])}${_n(s['hd']) == 1 ? '  HD' : ''}',
+                  style: const TextStyle(color: Colors.white)),
+              onTap: () {
+                Navigator.pop(ctx);
+                _open(e, s);
+              },
             ),
-        ],
+          const SizedBox(height: 8),
+        ]),
       ),
     );
-    // The sheet row already shows a browser icon for non-streams:
-    // picking it is the explicit browser choice.
-    if (picked != null && mounted) {
-      await _openLink(m, picked, explicitBrowser: true);
-    }
   }
 
-  Future<void> _openLink(_Match m, Map l,
-      {bool explicitBrowser = false}) async {
-    final url = _s(l['u']);
-    if (!url.startsWith('http')) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text(tr('No watch link for this match yet'))));
-      }
-      return;
+  String _when(_Ev e) {
+    if (e.live) return tr('LIVE');
+    final t = DateTime.fromMillisecondsSinceEpoch(e.starts * 1000);
+    final now = DateTime.now();
+    final diff = t.difference(now);
+    final hh = t.hour % 12 == 0 ? 12 : t.hour % 12;
+    final mm = t.minute.toString().padLeft(2, '0');
+    final ap = t.hour < 12 ? 'AM' : 'PM';
+    if (diff.inHours < 24 && t.day == now.day) {
+      return '${diff.inHours}H ${diff.inMinutes % 60}M · $hh:$mm $ap';
     }
-    if (_isStream(url)) {
-      await play([url], ['${m.home} vs ${m.away}'], 0);
-    } else if (explicitBrowser) {
-      await browse(url);
-    } else if (mounted) {
-      // Match tap must not silently land in the browser.
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(tr('No direct stream, only a watch page')),
-        action: SnackBarAction(
-          label: tr('Open in browser'),
-          onPressed: () => browse(url),
-        ),
-      ));
-    }
+    const mon = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
+    return '${mon[t.month - 1]} ${t.day} · $hh:$mm $ap';
   }
 
-  String _timeText(_Match m) {
-    if (m.live) return 'LIVE';
-    if (m.status == 'post' || m.status == 'ft') return 'Full time';
-    if (m.kickoff <= 0) return '';
-    final t = DateTime.fromMillisecondsSinceEpoch(m.kickoff).toLocal();
-    return TimeOfDay.fromDateTime(t).format(context);
-  }
-
-  Widget _matchCard(_Match m, {bool hero = false}) => Padding(
-        padding: const EdgeInsets.only(bottom: 12),
-        child: Glass(
-          radius: 22,
-          padding: const EdgeInsets.all(14),
-          onTap: () => _watch(m),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              if (m.live)
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                  decoration: BoxDecoration(
-                      color: Colors.red,
-                      borderRadius: BorderRadius.circular(6)),
-                  child: const Text('LIVE',
-                      style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w800)),
+  Widget _card(_Ev e, double w) {
+    return GestureDetector(
+      onTap: () => _play(e),
+      child: SizedBox(
+        width: w,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(14),
+            child: AspectRatio(
+              aspectRatio: 16 / 10,
+              child: Stack(fit: StackFit.expand, children: [
+                if (e.poster.isNotEmpty)
+                  Image.network(e.poster,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) =>
+                          Container(color: const Color(0xFF1E1E1E)))
+                else
+                  Container(color: const Color(0xFF1E1E1E)),
+                Positioned(
+                  left: 8,
+                  top: 8,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                        color: e.live
+                            ? const Color(0xFFE50914)
+                            : Colors.black54,
+                        borderRadius: BorderRadius.circular(6)),
+                    child: Text(e.live ? '● LIVE' : _when(e),
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800)),
+                  ),
                 ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                    'Football${m.league.isEmpty ? '' : ' · ${m.league}'}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12)),
-              ),
-              IconButton(
-                tooltip: 'Save',
-                icon: Icon(saved.contains(m.id)
-                    ? Icons.bookmark
-                    : Icons.bookmark_border),
-                onPressed: () => _toggleSaved(m),
-              ),
-            ]),
-            Text('${m.home}  ${m.scoreText.isEmpty ? 'vs' : m.scoreText}  ${m.away}',
-                style: TextStyle(
-                    fontSize: hero ? 20 : 16, fontWeight: FontWeight.w800)),
-            const SizedBox(height: 4),
-            Text(
-                '${_timeText(m)}'
-                '${m.links.isEmpty ? '' : ' · ${m.links.length} watch link'}',
-                style: const TextStyle(fontSize: 12)),
-            if (hero || m.live) ...[
-              const SizedBox(height: 10),
-              FilledButton.icon(
-                onPressed: () => _watch(m),
-                icon: const Icon(Icons.play_arrow),
-                label: const Text('Watch Live'),
-              ),
-            ],
-          ]),
+                if (e.viewers > 0)
+                  Positioned(
+                    right: 8,
+                    top: 8,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                          color: const Color(0xFFFF5A1F),
+                          borderRadius: BorderRadius.circular(6)),
+                      child: Text('👁 ${e.viewers}',
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w800)),
+                    ),
+                  ),
+                if (e.league.isNotEmpty)
+                  Positioned(
+                    left: 8,
+                    right: 8,
+                    bottom: 8,
+                    child: Text(e.league.toUpperCase(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w900,
+                            shadows: [Shadow(blurRadius: 6)])),
+                  ),
+              ]),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(e.name,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  color: Color(0xFFBDBDBD),
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600)),
+        ]),
+      ),
+    );
+  }
+
+  Widget _rail(String title, List<_Ev> items, {String accent = ''}) {
+    final ctl = ScrollController();
+    if (items.isEmpty) return const SizedBox.shrink();
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 22, 16, 12),
+        child: Row(children: [
+          if (accent.isNotEmpty) ...[
+            Text(accent,
+                style: const TextStyle(
+                    color: Color(0xFFFF5A1F),
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800)),
+            const SizedBox(width: 10),
+            Container(width: 3, height: 22, color: const Color(0xFFFF5A1F)),
+            const SizedBox(width: 10),
+          ] else ...[
+            Container(width: 4, height: 24, color: const Color(0xFFFF5A1F)),
+            const SizedBox(width: 10),
+          ],
+          Expanded(
+            child: Text(tr(title),
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 22,
+                    fontWeight: FontWeight.w800)),
+          ),
+          _arrow(Icons.chevron_left, () => ctl.animateTo((ctl.offset - 280).clamp(0, ctl.position.maxScrollExtent), duration: const Duration(milliseconds: 300), curve: Curves.easeOut)),
+          const SizedBox(width: 8),
+          _arrow(Icons.chevron_right, () => ctl.animateTo((ctl.offset + 280).clamp(0, ctl.position.maxScrollExtent), duration: const Duration(milliseconds: 300), curve: Curves.easeOut)),
+        ]),
+      ),
+      SizedBox(
+        height: 196,
+        child: ListView.separated(
+          controller: ctl,
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          itemCount: items.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 14),
+          itemBuilder: (_, i) => _card(items[i], 250),
+        ),
+      ),
+    ]);
+  }
+
+  Widget _arrow(IconData icon, VoidCallback tap) => GestureDetector(
+        onTap: tap,
+        child: Container(
+          width: 44, height: 44,
+          decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: const Color(0xFF444444))),
+          child: Icon(icon, color: Colors.white),
         ),
       );
 
-  List<_Match> get _shown {
-    switch (filter) {
-      case 'Live':
-        return [for (final m in matches) if (m.live) m];
-      case 'Saved':
-        return [for (final m in matches) if (saved.contains(m.id)) m];
-      default:
-        return matches;
+  Widget _leagues(List<_Ev> pool) {
+    final byLeague = <String, List<_Ev>>{};
+    for (final e in pool) {
+      if (e.league.isNotEmpty) byLeague.putIfAbsent(e.league, () => []).add(e);
     }
-  }
-
-  Widget _footballBody() {
-    if (loading) return const Center(child: CircularProgressIndicator());
-    if (failed) {
-      return Center(
-          child: TextButton(
-              onPressed: _load,
-              child: Text(tr('Could not load. Try again'))));
-    }
-    final shown = _shown;
-    final live = [for (final m in shown) if (m.live) m];
-    final rest = [for (final m in shown) if (!m.live) m];
-    // Item 0 = hero (first live match) / empty note, then lazy cards.
-    final items = <Widget Function()>[
-      () => live.isNotEmpty
-          ? _matchCard(live.first, hero: true)
-          : Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: Text(shown.isEmpty
-                  ? tr('No matches on this day.')
-                  : tr('No live match right now — today matches are below')),
-            ),
-      if (live.length > 1)
-        () => const Padding(
-              padding: EdgeInsets.only(bottom: 8),
-              child: Text('Live Now',
-                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
-            ),
-      for (final m in live.skip(1)) () => _matchCard(m),
-      if (rest.isNotEmpty)
-        () => Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Text(
-                  filter == 'Saved' ? 'Saved' : 'Matches',
-                  style: const TextStyle(
-                      fontSize: 17, fontWeight: FontWeight.w800)),
-            ),
-      for (final m in rest) () => _matchCard(m),
-    ];
-    return ListView.builder(
-      addAutomaticKeepAlives: false,
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
-      itemCount: items.length,
-      itemBuilder: (_, i) => items[i](),
-    );
-  }
-
-  Widget _tvBody() {
-    if (tvFailed && tvChannels.isEmpty) {
-      return Center(
-          child: TextButton(
-              onPressed: () {
-                tvChannels = [];
-                _loadTv();
-              },
-              child: Text(tr('Could not load Sports TV. Try again'))));
-    }
-    if (tvChannels.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    return ListView.builder(
-      addAutomaticKeepAlives: false,
-      padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
-      itemCount: tvChannels.length,
-      itemBuilder: (_, i) {
-        final c = tvChannels[i];
-        final url = _s(c['u']).isEmpty ? _s(c['url']) : _s(c['u']);
-        final name = _s(c['n']).isEmpty ? _s(c['name']) : _s(c['n']);
-        final logo = _s(c['l']).isEmpty ? _s(c['logo']) : _s(c['l']);
-        return ListTile(
-          leading: logo.startsWith('http')
-              ? CachedImage(logo,
-                  width: 44,
-                  height: 44,
-                  cacheWidth: 140,
-                  errorBuilder: (_, __, ___) => const Icon(Icons.live_tv))
-              : const Icon(Icons.live_tv),
-          title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
-          subtitle: Text(_s(c['g']).isEmpty ? 'Sports TV' : _s(c['g'])),
-          trailing: const Icon(Icons.play_arrow),
-          onTap: () async {
-            if (!url.startsWith('http')) return;
-            if (_isStream(url)) {
-              await play([url], [name], 0);
-            } else if (mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                content: Text(tr('No direct stream, only a watch page')),
-                action: SnackBarAction(
-                  label: tr('Open in browser'),
-                  onPressed: () => browse(url),
+    final leagues = byLeague.entries.toList()
+      ..sort((a, b) => b.value.length.compareTo(a.value.length));
+    if (leagues.isEmpty) return const SizedBox.shrink();
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 22, 16, 12),
+        child: Row(children: [
+          Container(width: 4, height: 24, color: const Color(0xFFFF5A1F)),
+          const SizedBox(width: 10),
+          Text(tr('Browse by League'),
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 22,
+                  fontWeight: FontWeight.w800)),
+        ]),
+      ),
+      SizedBox(
+        height: 300,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          itemCount: leagues.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 14),
+          itemBuilder: (_, i) {
+            final l = leagues[i];
+            final poster = l.value.first.poster;
+            return GestureDetector(
+              onTap: () => Navigator.of(context).push(MaterialPageRoute(
+                  builder: (_) => _LeaguePage(
+                      league: l.key, items: l.value, play: _play, when: _when))),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(16),
+                child: SizedBox(
+                  width: 200,
+                  child: Stack(fit: StackFit.expand, children: [
+                    if (poster.isNotEmpty)
+                      Image.network(poster,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) =>
+                              Container(color: const Color(0xFF1E1E1E)))
+                    else
+                      Container(color: const Color(0xFF1E1E1E)),
+                    const DecoratedBox(
+                        decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [Colors.transparent, Colors.black87]))),
+                    Positioned(
+                      left: 12,
+                      right: 12,
+                      bottom: 14,
+                      child: Text(l.key.toUpperCase(),
+                          maxLines: 2,
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 19,
+                              fontWeight: FontWeight.w900)),
+                    ),
+                  ]),
                 ),
-              ));
-            }
+              ),
+            );
           },
-        );
-      },
-    );
+        ),
+      ),
+    ]);
   }
 
   @override
   Widget build(BuildContext context) {
-    final pad = MediaQuery.paddingOf(context);
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Padding(
-        padding: EdgeInsets.fromLTRB(14, pad.top + 12, 14, 0),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text('Onair Live Sports',
-              style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800)),
-          if (source.isNotEmpty)
-            Text(source, style: const TextStyle(fontSize: 11)),
-          const SizedBox(height: 8),
-          Wrap(spacing: 8, children: [
-            for (final t in const ['All TV', 'Football'])
-              ChoiceChip(
-                label: Text(t),
-                selected: mode == t,
-                onSelected: (_) {
-                  setState(() => mode = t);
-                  if (t == 'All TV') _loadTv();
-                },
+    final pool = _pool;
+    final live = pool.where((e) => e.live && !e.always).toList()
+      ..sort((a, b) => b.viewers.compareTo(a.viewers));
+    final trending = [...pool]
+      ..sort((a, b) => b.viewers.compareTo(a.viewers));
+    final upcoming = pool.where((e) => !e.live).toList()
+      ..sort((a, b) => a.starts.compareTo(b.starts));
+    final fights = _all.where((e) => e.category == 'fight').toList()
+      ..sort((a, b) => a.starts.compareTo(b.starts));
+    final always = _all.where((e) => e.always).toList();
+    final cats = _catLabel.keys
+        .where((c) => _all.any((e) => e.category == c))
+        .toList();
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: RefreshIndicator(
+        onRefresh: _load,
+        child: ListView(children: [
+          // DAMITV top bar: menu, logo, search (Sign In/Discord not in Onair).
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+            child: Row(children: [
+              const Icon(Icons.menu, color: Colors.white, size: 28),
+              const SizedBox(width: 14),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(color: const Color(0xFFFF5A1F), borderRadius: BorderRadius.circular(8)),
+                child: const Text('DM', style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w900, fontStyle: FontStyle.italic)),
               ),
-          ]),
-          const SizedBox(height: 6),
-          Wrap(spacing: 8, children: [
-            for (final f in const ['All', 'Live', 'Today', 'Saved'])
-              ChoiceChip(
-                label: Text(f),
-                selected: filter == f,
-                onSelected: (_) => setState(() {
-                  filter = f;
-                  if (f == 'Today' && day != 0) {
-                    day = 0;
-                    _load();
-                  }
-                }),
+              const Spacer(),
+              SizedBox(
+                width: 170, height: 40,
+                child: TextField(
+                  onChanged: (v) => setState(() => _q = v),
+                  style: const TextStyle(color: Colors.white, fontSize: 14),
+                  decoration: InputDecoration(
+                    hintText: tr('Search'),
+                    hintStyle: const TextStyle(color: Colors.white54),
+                    prefixIcon: const Icon(Icons.search, color: Colors.white70, size: 20),
+                    filled: true, fillColor: const Color(0xFF161616),
+                    contentPadding: EdgeInsets.zero,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(20), borderSide: const BorderSide(color: Color(0xFF333333))),
+                  ),
+                ),
               ),
-            for (final d in const {-1: 'Yesterday', 1: 'Tomorrow'}.entries)
-              ChoiceChip(
-                label: Text(d.value),
-                selected: day == d.key,
-                onSelected: (_) {
-                  setState(() => day = d.key);
-                  _load();
-                },
+            ]),
+          ),
+          // Hero, like DAMITV: every sport, one tap to live.
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(20),
+              child: Container(
+                padding: const EdgeInsets.all(20),
+                decoration: const BoxDecoration(
+                    gradient: LinearGradient(colors: [
+                  Color(0xFF2A1206),
+                  Color(0xFF12060A),
+                ])),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(child: Container(
+                        width: 92, height: 92,
+                        decoration: BoxDecoration(color: const Color(0xFFFF5A1F), borderRadius: BorderRadius.circular(22)),
+                        alignment: Alignment.center,
+                        child: const Text('DM', style: TextStyle(color: Colors.white, fontSize: 44, fontWeight: FontWeight.w900, fontStyle: FontStyle.italic)),
+                      )),
+                      const SizedBox(height: 14),
+                      RichText(
+                          text: const TextSpan(children: [
+                        TextSpan(
+                            text: 'DAMITV ',
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 15,
+                                fontWeight: FontWeight.w900,
+                                letterSpacing: 2)),
+                        TextSpan(
+                            text: 'ONDEMAND',
+                            style: TextStyle(
+                                color: Color(0xFFFF5A1F),
+                                fontSize: 15,
+                                fontWeight: FontWeight.w900,
+                                letterSpacing: 2)),
+                      ])),
+                      const SizedBox(height: 10),
+                      Text(tr('Every Sport. On Every Screen.'),
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 30,
+                              height: 1.1,
+                              fontWeight: FontWeight.w900)),
+                      const SizedBox(height: 8),
+                      Text(
+                          tr('Live football, cricket, basketball, F1, UFC and more.'),
+                          style: const TextStyle(
+                              color: Color(0xFFCCCCCC), fontSize: 14)),
+                      const SizedBox(height: 16),
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                            backgroundColor: const Color(0xFFFF5A1F),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 22, vertical: 14),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12))),
+                        onPressed: live.isEmpty ? null : () => _play(live.first),
+                        icon: const Icon(Icons.play_arrow, color: Colors.white),
+                        label: Text(tr('Start Watching'),
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w800)),
+                      ),
+                    ]),
               ),
-          ]),
-          const SizedBox(height: 10),
+            ),
+          ),
+          const SizedBox(height: 16),
+          SizedBox(
+            height: 44,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              children: [
+                _chip(tr('All'), _cat.isEmpty, () => setState(() => _cat = '')),
+                for (final c in cats)
+                  _chip(tr(_catLabel[c]!), _cat == c,
+                      () => setState(() => _cat = c)),
+              ],
+            ),
+          ),
+          if (_loading)
+            const Padding(
+              padding: EdgeInsets.only(top: 80),
+              child: Center(
+                  child: CircularProgressIndicator(color: Color(0xFFFF5A1F))),
+            )
+          else if (_error)
+            Padding(
+              padding: const EdgeInsets.only(top: 80),
+              child: Center(
+                child: Column(children: [
+                  Text(tr('Sports could not load. Check internet.'),
+                      style: const TextStyle(color: Colors.white70)),
+                  const SizedBox(height: 12),
+                  FilledButton(
+                      onPressed: _load, child: Text(tr('Retry'))),
+                ]),
+              ),
+            )
+          else ...[
+            // League chip row like DAMITV hero chips.
+            SizedBox(height: 44, child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [
+              for (final l in const ['Premier League','La Liga','NFL','UFC / MMA','NBA','Motorsports','HIGHLIGHTS'])
+                _chip(l, _q == l, () => setState(() => _q = _q == l ? '' : l)),
+            ])),
+            _rail('Trending Today', trending.take(20).toList(),
+                accent: tr('Popular')),
+            _rail('Live Now', live, accent: 'LIVE'),
+            _rail('Upcoming Matches', upcoming.take(30).toList()),
+            if (_cat.isEmpty || _cat == 'fight')
+              _rail('Upcoming Fights', fights),
+            _leagues(pool),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 22, 16, 0),
+              child: GestureDetector(
+                onTap: live.isEmpty ? null : () => _play(live.first),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: Container(
+                    padding: const EdgeInsets.all(18),
+                    decoration: const BoxDecoration(gradient: LinearGradient(colors: [Color(0xFF0B4F6C), Color(0xFF123)])),
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(color: const Color(0xFFFF5A1F), borderRadius: BorderRadius.circular(6)),
+                        child: Text(tr('HIGHLIGHTS'), style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w900, letterSpacing: 1)),
+                      ),
+                      const SizedBox(height: 10),
+                      Text(tr('Catch Up on the Action'), style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.w900)),
+                      const SizedBox(height: 4),
+                      Text(tr('Watch the best moments from recent matches across all leagues.'), style: const TextStyle(color: Colors.white70, fontSize: 13)),
+                    ]),
+                  ),
+                ),
+              ),
+            ),
+            if (_cat.isEmpty || _cat == '24/7-streams')
+              _rail('24/7 Streams', always),
+            _rail('Popular Channels', always),
+            // Schedule: today + tomorrow kick-off order.
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 22, 16, 12),
+              child: Row(children: [
+                Container(width: 4, height: 24, color: const Color(0xFFFF5A1F)),
+                const SizedBox(width: 10),
+                Text(tr("Today's Live Sports Schedule"), style: const TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w800)),
+              ]),
+            ),
+            for (final e in upcoming.take(30))
+              ListTile(
+                leading: e.poster.isEmpty ? const Icon(Icons.sports, color: Colors.white54) : ClipRRect(borderRadius: BorderRadius.circular(8), child: Image.network(e.poster, width: 64, height: 44, fit: BoxFit.cover, errorBuilder: (_, __, ___) => const SizedBox(width: 64, child: Icon(Icons.sports, color: Colors.white54)))),
+                title: Text(e.name, style: const TextStyle(color: Colors.white)),
+                subtitle: Text('${e.league} · ${_when(e)}', style: const TextStyle(color: Colors.white54)),
+                trailing: const Icon(Icons.play_circle_fill, color: Color(0xFFFF5A1F)),
+                onTap: () => _play(e),
+              ),
+          ],
+          const SizedBox(height: 110),
         ]),
       ),
-      Expanded(
-        child: RefreshIndicator(
-          onRefresh: _load,
-          child: mode == 'All TV' ? _tvBody() : _footballBody(),
+    );
+  }
+
+  Widget _chip(String label, bool sel, VoidCallback tap) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 10),
+      child: GestureDetector(
+        onTap: tap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
+          decoration: BoxDecoration(
+              color: sel ? const Color(0xFFFF5A1F) : const Color(0xFF161616),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                  color: sel ? const Color(0xFFFF5A1F) : const Color(0xFF333333))),
+          child: Text(label.toUpperCase(),
+              style: TextStyle(
+                  color: sel ? Colors.white : const Color(0xFFDDDDDD),
+                  fontSize: 13,
+                  fontWeight: FontWeight.w800)),
         ),
       ),
-    ]);
+    );
+  }
+}
+
+class _LeaguePage extends StatelessWidget {
+  const _LeaguePage(
+      {required this.league,
+      required this.items,
+      required this.play,
+      required this.when});
+  final String league;
+  final List<_Ev> items;
+  final void Function(_Ev) play;
+  final String Function(_Ev) when;
+
+  @override
+  Widget build(BuildContext context) {
+    final sorted = [...items]..sort((a, b) => a.starts.compareTo(b.starts));
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+          backgroundColor: Colors.black,
+          foregroundColor: Colors.white,
+          title: Text(league)),
+      body: ListView.builder(
+        padding: const EdgeInsets.all(16),
+        itemCount: sorted.length,
+        itemBuilder: (_, i) {
+          final e = sorted[i];
+          return Card(
+            color: const Color(0xFF161616),
+            child: ListTile(
+              leading: e.poster.isEmpty
+                  ? const Icon(Icons.sports, color: Colors.white54)
+                  : ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: Image.network(e.poster,
+                          width: 64,
+                          height: 44,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) => const SizedBox(
+                              width: 64,
+                              child: Icon(Icons.sports,
+                                  color: Colors.white54)))),
+              title: Text(e.name, style: const TextStyle(color: Colors.white)),
+              subtitle: Text(e.live ? '● LIVE' : when(e),
+                  style: TextStyle(
+                      color: e.live
+                          ? const Color(0xFFE50914)
+                          : Colors.white54)),
+              trailing: const Icon(Icons.play_circle_fill,
+                  color: Color(0xFFFF5A1F)),
+              onTap: () => play(e),
+            ),
+          );
+        },
+      ),
+    );
   }
 }

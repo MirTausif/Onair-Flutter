@@ -13,6 +13,15 @@ import 'package:flutter/widgets.dart';
 final _tmdbSize =
     RegExp(r'(image\.tmdb\.org/t/p/)(?:original|w780|w500|w342)');
 
+/// wsrv.nl resize/WebP behind the Onair Worker (/wsrv route):
+/// the app only ever builds Worker URLs, never wsrv directly.
+const String kWorkerImageBase =
+    'https://onair-ai.tausif01729.workers.dev';
+
+String workerWsrvUrl(String url, {int width = 720}) =>
+    '$kWorkerImageBase/wsrv?u=${Uri.encodeComponent(url)}'
+    '&w=$width&q=80';
+
 String _sized(String url, double? width) {
   if (width == null || !width.isFinite || width > 220) return url;
   final String want = width <= 130 ? 'w342' : 'w500';
@@ -389,6 +398,7 @@ class DiskImage extends ImageProvider<DiskImage> {
       // failover to the proxy is not delayed by these retries.
       int transientRetries = 0;
       bool deadRetried = false;
+      bool wsrvTried = false;
       while (true) {
         try {
           final Uint8List bytes = await _bytes(chunks);
@@ -419,6 +429,21 @@ class DiskImage extends ImageProvider<DiskImage> {
             if (wait > const Duration(seconds: 40)) rethrow;
             await Future<void>.delayed(wait);
             continue;
+          }
+          // Last resort: Worker /wsrv copy (resized WebP). Only
+          // after direct + retries failed, never for Worker/data
+          // URLs, and a wsrv failure rethrows the original error
+          // so chain/placeholder behaviour is unchanged.
+          if (!wsrvTried &&
+              url.startsWith('http') &&
+              !url.startsWith(kWorkerImageBase)) {
+            wsrvTried = true;
+            try {
+              final Uint8List bytes =
+                  await DiskImage(workerWsrvUrl(url))._bytes(chunks);
+              return await decode(
+                  await ui.ImmutableBuffer.fromUint8List(bytes));
+            } catch (_) {}
           }
           rethrow;
         }

@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:convert' show utf8;
+import 'dart:convert' show jsonDecode, utf8;
 import 'dart:io' show HttpClient, Platform;
 
 import 'net_image.dart';
@@ -2258,7 +2258,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
   /// Old app subtitle search (sbd dialog, exact copy): glass
   /// sheet, back + search box + Search/Auto/Download, language
   /// chips, checkbox results, multi-select then Download.
-  /// Sources: OpenSubtitles + Subdl + SubtitleCat (native).
+  /// Sources: OpenSubtitles + Subdl + SubtitleCat (native),
+  /// then subtitle DB via Worker /subs when native is empty.
   Future<void> _searchSubs() async {
     _closeMenu();
     final String _javTitle = _decodeHtml(widget.title);
@@ -2300,6 +2301,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
     var lang = 'en';
     var busy = false;
     var results = <String>[];
+    // Worker /subs result urls, parallel to [results] when the
+    // native search found nothing (empty = native results).
+    var workerSubUrls = <String>[];
     final sel = <int>{};
     var msg = '';
 
@@ -2341,7 +2345,44 @@ class _MiniWatchState extends State<MiniWatchScreen>
               busy = true;
               msg = 'Downloading 1 of ${idx.length}…';
             });
-            await _send('subPickList', {'indices': idx});
+            if (workerSubUrls.isNotEmpty) {
+              // Worker subtitle DB row: fetch the SRT the Worker
+              // proxied (gunzipped server-side) and seat its cues
+              // in the same overlay external tracks use.
+              final String subUrl = workerSubUrls[idx.first];
+              final HttpClient subClient = HttpClient()
+                ..connectionTimeout = const Duration(seconds: 8);
+              try {
+                final req = await subClient
+                    .getUrl(Uri.parse(subUrl))
+                    .timeout(const Duration(seconds: 12));
+                final res =
+                    await req.close().timeout(const Duration(seconds: 12));
+                if (res.statusCode == 200) {
+                  final List<int> bytes = <int>[];
+                  await for (final List<int> chunk
+                      in res.timeout(const Duration(seconds: 12))) {
+                    bytes.addAll(chunk);
+                    if (bytes.length > 2 * 1024 * 1024) break;
+                  }
+                  final cues = _parseCues(
+                      utf8.decode(bytes, allowMalformed: true));
+                  if (mounted && cues.isNotEmpty) {
+                    setState(() {
+                      _cues = cues;
+                      _cueUrl = subUrl;
+                      _sub = 'On';
+                    });
+                  }
+                }
+              } catch (_) {
+                // Download failed: honest Off, playback untouched.
+              } finally {
+                subClient.close(force: true);
+              }
+            } else {
+              await _send('subPickList', {'indices': idx});
+            }
             if (!mounted) return;
             setState(() => _sub = 'On');
             set(() {
@@ -2372,6 +2413,50 @@ class _MiniWatchState extends State<MiniWatchScreen>
               list = await _viewCh?.invokeListMethod<String>(
                   'subSearch', {'query': q, 'lang': lang});
             } catch (_) {}
+            if (list == null || list.isEmpty) {
+              // Subtitle DB backup: Worker /subs (OpenSubtitles
+              // by name; keyless DBs server-side, no key in app).
+              try {
+                final HttpClient subClient = HttpClient()
+                  ..connectionTimeout = const Duration(seconds: 8);
+                try {
+                  final req = await subClient
+                      .getUrl(Uri.parse(
+                          'https://onair-ai.tausif01729.workers.dev'
+                          '/subs?q=${Uri.encodeQueryComponent(q)}'
+                          '&lang=$lang'))
+                      .timeout(const Duration(seconds: 12));
+                  final res = await req
+                      .close()
+                      .timeout(const Duration(seconds: 12));
+                  if (res.statusCode == 200) {
+                    final body = await res
+                        .transform(utf8.decoder)
+                        .join()
+                        .timeout(const Duration(seconds: 12));
+                    final j = jsonDecode(body);
+                    final rows = j is Map ? j['results'] : null;
+                    if (rows is List && rows.isNotEmpty) {
+                      final titles = <String>[];
+                      final urls = <String>[];
+                      for (final r in rows) {
+                        if (r is Map &&
+                            '${r['url'] ?? ''}'.startsWith('http')) {
+                          titles.add('${r['title'] ?? 'Subtitle'}');
+                          urls.add('${r['url']}');
+                        }
+                      }
+                      if (titles.isNotEmpty) {
+                        list = titles;
+                        workerSubUrls = urls;
+                      }
+                    }
+                  }
+                } finally {
+                  subClient.close(force: true);
+                }
+              } catch (_) {}
+            }
             if ((list == null || list.isEmpty) && lang != 'en') {
               try {
                 final en = await _viewCh?.invokeListMethod<String>(
