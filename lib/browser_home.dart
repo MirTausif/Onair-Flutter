@@ -646,7 +646,7 @@ class _BrowserHomeState extends State<BrowserHome>
   /// + site storage are wiped by BrowserActivity before its next
   /// page load (Dart cannot reach them) — said plainly, not faked.
   Future<void> _clearData() async {
-    final ok = await showDialog<bool>(
+    final ok = await showGlassDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
         title: const Text('Clear history and cookies?'),
@@ -674,7 +674,7 @@ class _BrowserHomeState extends State<BrowserHome>
   Future<void> _findInPage() async {
     var text = findQuery;
     final ctl = TextEditingController(text: text);
-    final q = await showDialog<String>(
+    final q = await showGlassDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
         title: const Text('Find in page'),
@@ -885,7 +885,7 @@ class _BrowserHomeState extends State<BrowserHome>
   Future<void> _add(BuildContext context) async {
     var text = '';
     var name = '';
-    final ok = await showDialog<bool>(
+    final ok = await showGlassDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
         title: const Text('Add shortcut'),

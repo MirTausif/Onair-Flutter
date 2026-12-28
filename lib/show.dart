@@ -668,8 +668,8 @@ class _FadeMarquee extends StatefulWidget {
 
 class _FadeMarqueeState extends State<_FadeMarquee>
     with SingleTickerProviderStateMixin {
-  static const double _itemWidth = 88;
-  static const double _height = 122;
+  static const double _itemWidth = 74;
+  static const double _height = 106;
   final ScrollController _ctl = ScrollController();
   late final AnimationController _anim;
   Duration _last = Duration.zero;
@@ -695,7 +695,7 @@ class _FadeMarqueeState extends State<_FadeMarquee>
     // Covered by another page, or the user is scrolling the Show
     // page vertically: stand still (it kept scrolling and
     // repainting under every opened page / under the scroll).
-    if (_covered || verticalScrollingNow) {
+    if (_covered) {
       _last = _anim.lastElapsedDuration ?? _last;
       return;
     }
@@ -2486,12 +2486,12 @@ class _ShowScreenState extends State<ShowScreen> {
           addAutomaticKeepAlives: false,
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.all(12),
           gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 3,
-            mainAxisSpacing: 14,
-            crossAxisSpacing: 14,
-            childAspectRatio: 0.74,
+            crossAxisCount: 4,
+            mainAxisSpacing: 8,
+            crossAxisSpacing: 8,
+            childAspectRatio: 0.66,
           ),
           itemCount: names.length,
           itemBuilder: (_, i) => Align(child: _platformChip(names[i])),
@@ -2527,8 +2527,10 @@ class _ShowScreenState extends State<ShowScreen> {
                         // 18+ only.
                         if (AdultGate.open)
                           Padding(
-                            padding: const EdgeInsets.fromLTRB(14, 8, 14, 24),
+                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 20),
                             child: Glass(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 14, vertical: 10),
                               onTap: () => pushOnce(
                                   pageContext,
                                   opaqueRoute<void>((_) =>
@@ -3377,45 +3379,13 @@ class _ShowScreenState extends State<ShowScreen> {
                             _platformChip(names[row == 0 ? i : half + i]),
                       ),
                     ),
-                  // Indian Platforms at the bottom of the Show
-                  // Platforms strip, ONLY with 'I am above 18'
-                  // truly open; hidden completely when OFF.
-                  if (AdultGate.open) ...[
-                    const SizedBox(height: 10),
-                    Glass(
-                      onTap: () => pushOnce(
-                          context,
-                          opaqueRoute<void>((_) =>
-                                  const IndianPlatformsScreen())),
-                      child: Row(children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 7, vertical: 3),
-                          decoration: BoxDecoration(
-                              color: const Color(0xFFFF2E63),
-                              borderRadius: BorderRadius.circular(7)),
-                          child: const Text('18+',
-                              style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w800)),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(tr('Indian Platforms'),
-                              style: const TextStyle(
-                                  fontWeight: FontWeight.w700)),
-                        ),
-                        const Icon(Icons.chevron_right),
-                      ]),
-                    ),
-                  ],
                 ]);
               },
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 10),
           Glass(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             onTap: () => pushOnce(context, 
                 opaqueRoute<void>((_) => const AiScreen())),
             child: const Row(children: [
@@ -4313,7 +4283,9 @@ class _ShowDetailState extends State<ShowDetail> {
 
   void _scheduleStatePaint() {
     if (!mounted) return;
-    _probePaint ??= Timer(const Duration(milliseconds: 250), () {
+    // Covered by the player page: repaint far less often.
+    final bool covered = ModalRoute.of(context)?.isCurrent == false;
+    _probePaint ??= Timer(Duration(milliseconds: covered ? 1500 : 250), () {
       _probePaint = null;
       if (mounted) setState(() {});
     });
@@ -4325,7 +4297,9 @@ class _ShowDetailState extends State<ShowDetail> {
   void _settleSourceKey(String key, List<StreamOption> options) {
     final ready = options.where((o) => o.isReadyStream).toList();
     final String state;
-    if (ready.any((o) => o.status == 2)) {
+    if (options.any(isApiEmbedOption)) {
+      state = 'ready'; // embed player opens in-app, yellow honest
+    } else if (ready.any((o) => o.status == 2)) {
       state = 'found';
     } else if (ready.any((o) => o.status != 0)) {
       state = 'ready';
@@ -5166,6 +5140,25 @@ class _ShowDetailState extends State<ShowDetail> {
       return;
     }
     if (!mounted || gen != _resolveGen || selected != s) return;
+    // API embed fallback (VidLink relay down / AnimeSalt segment
+    // 403 from server egress): a manual Source/Where
+    // pick opens the Worker embed page in the in-app browser;
+    // back returns here. Auto/detail-open never jumps to browser,
+    // and the embed row never enters ExoPlayer/auto-next.
+    final embed = outcome.options.where(isApiEmbedOption).firstOrNull;
+    if (_manualSource &&
+        (s.site == 'apividlink' || s.site == 'apisalt') &&
+        embed != null &&
+        !outcome.hasStream) {
+      setState(() {
+        options = _dedupeOptions(outcome.options);
+        resolveNote = outcome.note;
+        resolving = false;
+      });
+      _settleSourceKey(_optKey(s), outcome.options);
+      await browse(embed.url, returnToCaller: true);
+      return;
+    }
     if (!outcome.hasStream) {
       _settleSourceKey(_optKey(s), outcome.options);
     }
@@ -5410,7 +5403,16 @@ class _ShowDetailState extends State<ShowDetail> {
   /// page shows its loading state and starts when a server is
   /// ready. The detail button is never disabled on "Finding…"
   /// (Avengers screenshot: a slow resolve stranded it grey).
-  void _playNow() => _openMini();
+  void _playNow() {
+    final embed = options.where(isApiEmbedOption).firstOrNull;
+    if ((selected?.site == 'apividlink' || selected?.site == 'apisalt') &&
+        embed != null &&
+        !options.any((o) => o.isReadyStream)) {
+      browse(embed.url, returnToCaller: true);
+      return;
+    }
+    _openMini();
+  }
 
   String _miniMeta(int season, int ep, int websiteCount) => <String>[
         tr(widget.item.isMovieFamily ? 'Movie' : 'Series'),
@@ -7967,7 +7969,7 @@ class _DownloadsState extends State<DownloadsScreen> {
             tooltip: tr('Delete finished + saved links'),
             icon: const Icon(Icons.delete_sweep_outlined),
             onPressed: () async {
-              final yes = await showDialog<bool>(
+              final yes = await showGlassDialog<bool>(
                 context: context,
                 builder: (d) => AlertDialog(
                   title: Text(tr('Delete finished + saved links?')),

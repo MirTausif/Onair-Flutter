@@ -46,7 +46,7 @@ class _LoginScreenState extends State<LoginScreen> {
     if (!mounted) return;
     setState(() => _signingIn = false);
     if (code == 'ok' || code == 'cancelled') return;
-    await showDialog<void>(
+    await showGlassDialog<void>(
       context: context,
       builder: (d) => GlassSheet(
           child: AlertDialog(
@@ -992,7 +992,7 @@ class _NavBarState extends State<_NavBar> {
                     // (problem 37). Blur sigma stays 12 (perf);
                     // opacity does the readability work, glass
                     // look kept.
-                    color: c.surface.withValues(alpha: dark ? .74 : .80),
+                    color: c.surface.withValues(alpha: dark ? .46 : .62),
                     gradient: LinearGradient(
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,

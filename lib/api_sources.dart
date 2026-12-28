@@ -21,9 +21,11 @@ import 'show_fetch.dart'
 /// Worker minted (AES-GCM encrypted server-side), and every
 /// poster / subtitle / stream URL it receives back is a Worker
 /// `/v1/...` proxy URL. Providers, in the Worker:
-///   KickAssAnime (PASS), AnimeSalt (resolve PASS, multi-audio),
-///   VidLink (Worker resolve attempt, honest fail when the
-///   encrypted-id relay is unavailable), AnimeParadise (origin
+///   KickAssAnime (PASS), AnimeSalt (multi-audio; direct segment
+///   403 from server egress -> opaque Worker embed page),
+///   VidLink (Worker direct resolve first; encrypted-id relay
+///   down -> opaque Worker embed page, opened in-app),
+///   AnimeParadise (origin
 ///   down, fail-closed), DesiDubAnime (Cloudflare-blocked,
 ///   fail-closed; search route seated if Worker egress opens).
 /// Search merges beside the catalogue (catalogue paints first,
@@ -259,10 +261,10 @@ List<ShowSource> apiDetailSources({
 /// match / selected primary from the catalogue. Proven anime
 /// lanes (KickAssAnime/AnimeSalt, incl. rows merged back from
 /// API search) go after the first distinct-site group, inside
-/// pre-resolve/auto-next reach. VidLink's direct resolve is
-/// still unproven, so its row seats after the third site group:
-/// manually selectable in Source, but a slow encrypted-id relay
-/// can never block the proven backups' auto-next race.
+/// pre-resolve/auto-next reach. VidLink seats after the third
+/// site group: manually selectable in Source (direct stream or
+/// embed fallback), but it can never block the proven backups'
+/// auto-next race.
 List<ShowSource> seatApiSources(List<ShowSource> list, List<ShowSource> api) {
   final existing = <ShowSource>[
     for (final s in list)
@@ -350,6 +352,7 @@ Future<ResolveOutcome> apiResolveSource(ShowSource s,
   for (final raw in json['options'] as List) {
     if (raw is! Map) continue;
     final url = '${raw['url'] ?? ''}';
+    final kind = '${raw['kind'] ?? 'stream'}';
     // Defence in depth: only Worker proxy URLs may seat. A
     // provider URL in an answer (Worker bug/compromise) is
     // dropped, never handed to the player or shown in Source.
@@ -362,6 +365,10 @@ Future<ResolveOutcome> apiResolveSource(ShowSource s,
     ];
     options.add(StreamOption(
       label: '${raw['label'] ?? s.siteName}',
+      // Embed fallback rows are landing pages by shape; the
+      // detail opens them in the in-app browser on manual pick
+      // (show.dart), never feeds them to ExoPlayer/auto-next.
+      isDownload: kind == 'embed',
       url: url,
       quality: (raw['quality'] as num?)?.toInt() ?? 0,
       server: '${raw['server'] ?? s.siteName}',
@@ -375,7 +382,16 @@ Future<ResolveOutcome> apiResolveSource(ShowSource s,
   // Worker order is language/server preference (dub row, sub
   // row, multi-audio rows); sortOptions would bury it under
   // label order, so keep it exactly.
+  final embedOnly = options.isNotEmpty &&
+      options.every((o) => o.url.contains('/v1/embed/'));
   return ResolveOutcome(options,
-      note: options.isEmpty ? '${s.siteName}: no verified stream' : '',
+      note: options.isEmpty
+          ? '${s.siteName}: no verified stream'
+          : embedOnly
+              ? '${s.siteName}: opening embed player.'
+              : '',
       episodeTotal: (json['episodeTotal'] as num?)?.toInt() ?? 0);
 }
+
+/// True for an API embed-fallback option (Worker page).
+bool isApiEmbedOption(StreamOption o) => o.url.contains('/v1/embed/');

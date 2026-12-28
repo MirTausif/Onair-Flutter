@@ -57,12 +57,13 @@ import 'i18n.dart' show language;
 import 'anime_characters.dart' show AnimeCharacter, AnimeCharacterService;
 import 'manga_categories.dart';
 import 'manga_characters.dart';
+import 'manga_font.dart';
+import 'nav_logos.dart' show mangaWordmarkPng;
 import 'manga_modes.dart';
 import 'manga_prefetch.dart' as pf;
 import 'manga_registry.dart' as reg;
 import 'manga_sources.dart' as src;
 import 'manga_translate.dart';
-import 'nav_logos.dart' show mangaWordmarkPng;
 import 'theme.dart' show LiquidGlass, gridCols, pushOnce;
 
 /// UI-language string (Ruposh 2026-12-28): English selected =
@@ -2861,24 +2862,67 @@ const Color _edRed = Color(0xFFE5484D);
 const Color _edMuted = Color(0xFF9A9AA3);
 
 TextStyle _edHead(double size) => TextStyle(
+    fontFamily: mangaFont,
     color: Colors.white,
     fontSize: size,
     fontWeight: FontWeight.w900,
-    letterSpacing: 0.4,
-    height: 1.05);
+    letterSpacing: 0.3,
+    height: 1.08);
 
 Widget _edTitle(String text, double size,
-    {int maxLines = 2, Color color = Colors.white}) {
-  return Transform.scale(
-    scaleX: 0.84,
-    alignment: Alignment.centerLeft,
-    child: Text(text,
+        {int maxLines = 2, Color color = Colors.white}) =>
+    Text(text,
         maxLines: maxLines,
         overflow: TextOverflow.ellipsis,
-        style: _edHead(size).copyWith(color: color)),
-  );
-}
+        style: _edHead(size).copyWith(color: color));
 
+/// Editorial poster: cover fills the frame, title sits on the art.
+Widget _edPoster(MangaItem m, {double title = 15}) => Container(
+      foregroundDecoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: Colors.white24)),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Stack(fit: StackFit.expand, children: <Widget>[
+          _edCover(m),
+          const DecoratedBox(
+              decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                      begin: Alignment.center,
+                      end: Alignment.bottomCenter,
+                      colors: <Color>[Colors.transparent, Color(0xF2000000)]))),
+          Positioned(
+            left: 8,
+            right: 8,
+            bottom: 6,
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  _edTitle(m.title.toUpperCase(), title),
+                  Row(children: <Widget>[
+                    Expanded(
+                        child: Text(_edChapterLine(m),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: Colors.white70, fontSize: 9))),
+                    _edScore(m),
+                  ]),
+                ]),
+          ),
+        ]),
+      ),
+    );
+
+/// Off-white paper sheet peeking out behind a poster.
+Widget _edPaper(double angle, Widget child) => Stack(children: <Widget>[
+      Positioned.fill(
+          child: Transform.rotate(
+              angle: angle,
+              child: const ColoredBox(color: Color(0xFFBDBAB2)))),
+      Positioned.fill(
+          child: Padding(padding: const EdgeInsets.all(3), child: child)),
+    ]);
 
 Widget _edCover(MangaItem m, {double? width, double? height}) {
   if (m.cover.isEmpty) {
@@ -3173,6 +3217,166 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
           if (m.text.isNotEmpty)
             <String, String>{'r': m.role, 't': m.text},
       ];
+
+  // ---- New chat + history + copy (Ruposh 2026-12-29) ----
+  String get _archKey => '${_prefKey}Archive';
+
+  List<Map<String, dynamic>> _snapshot() => <Map<String, dynamic>>[
+        for (final _MangaAiMsg m in _msgs)
+          if (m.text.isNotEmpty)
+            <String, dynamic>{
+              'r': m.role,
+              't': m.text,
+              if (m.analysis) 'a': 1,
+              if (m.time.isNotEmpty) 'tm': m.time,
+            },
+      ];
+
+  Future<List<Map<String, dynamic>>> _loadArchive() async {
+    try {
+      final String? raw = await getPref(_archKey);
+      if (raw != null && raw.isNotEmpty) {
+        final dynamic j = jsonDecode(raw);
+        if (j is List) {
+          return <Map<String, dynamic>>[
+            for (final dynamic e in j)
+              if (e is Map) Map<String, dynamic>.from(e),
+          ];
+        }
+      }
+    } catch (_) {}
+    return <Map<String, dynamic>>[];
+  }
+
+  /// Saves the current chat into history (only if the user wrote something).
+  Future<void> _archiveCurrent() async {
+    final Iterable<_MangaAiMsg> mine =
+        _msgs.where((_MangaAiMsg m) => m.role == 'u');
+    if (mine.isEmpty) return;
+    final String first = mine.first.text.trim();
+    final List<Map<String, dynamic>> arch = await _loadArchive();
+    arch.insert(0, <String, dynamic>{
+      'id': DateTime.now().millisecondsSinceEpoch,
+      'title': first.length > 40 ? '${first.substring(0, 40)}…' : first,
+      'msgs': _snapshot(),
+    });
+    if (arch.length > 30) arch.removeRange(30, arch.length);
+    setPref(_archKey, jsonEncode(arch));
+  }
+
+  Future<void> _newChat() async {
+    if (_busy) return;
+    await _archiveCurrent();
+    if (!mounted) return;
+    setState(() {
+      _msgs.clear();
+      _pendingImage = null;
+      _pendingName = '';
+      _lastImage = null;
+      _greet();
+    });
+    setPref(_prefKey, '');
+  }
+
+  Future<void> _openArchived(Map<String, dynamic> e) async {
+    if (_busy) return;
+    final dynamic saved = e['msgs'];
+    if (saved is! List) return;
+    await _archiveCurrent();
+    final List<Map<String, dynamic>> arch = await _loadArchive();
+    arch.removeWhere((Map<String, dynamic> x) => x['id'] == e['id']);
+    setPref(_archKey, jsonEncode(arch));
+    if (!mounted) return;
+    setState(() {
+      _msgs.clear();
+      _pendingImage = null;
+      _pendingName = '';
+      _lastImage = null;
+      for (final dynamic x in saved) {
+        if (x is Map && x['t'] is String) {
+          _msgs.add(_MangaAiMsg(
+              x['r'] == 'u' ? 'u' : 'm', x['t'] as String,
+              analysis: x['a'] == 1,
+              time: x['tm'] is String ? x['tm'] as String : ''));
+        }
+      }
+      if (_msgs.isEmpty) _greet();
+    });
+    _save();
+    _toEnd();
+  }
+
+  Future<void> _historySheet() async {
+    final List<Map<String, dynamic>> arch = await _loadArchive();
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: _edBg,
+      isScrollControlled: true,
+      builder: (BuildContext ctx) => StatefulBuilder(
+        builder: (BuildContext ctx, StateSetter setS) => SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(ctx).height * 0.7),
+            child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Text(
+                        _mt('Chat history', 'Chat history', 'チャット履歴'),
+                        style: _edHead(16)),
+                  ),
+                  if (arch.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text(
+                          _mt('No saved chats yet.',
+                              'এখনো কোনো সেভ করা chat নেই।',
+                              '保存されたチャットはまだありません。'),
+                          style: const TextStyle(color: _edMuted)),
+                    )
+                  else
+                    Flexible(
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: arch.length,
+                        itemBuilder: (BuildContext c, int i) {
+                          final Map<String, dynamic> e = arch[i];
+                          return ListTile(
+                            title: Text('${e['title'] ?? ''}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    color: Colors.white)),
+                            trailing: IconButton(
+                              icon: const Icon(Icons.delete_outline,
+                                  color: _edMuted),
+                              onPressed: () {
+                                arch.removeAt(i);
+                                setPref(_archKey, jsonEncode(arch));
+                                setS(() {});
+                              },
+                            ),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              _openArchived(e);
+                            },
+                          );
+                        },
+                      ),
+                    ),
+                ]),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _copyMsg(String t) {
+    Clipboard.setData(ClipboardData(text: t));
+    _note(_mt('Copied', 'কপি হয়েছে', 'コピーしました'));
+  }
 
   void _note(String text) {
     if (!mounted) return;
@@ -3602,7 +3806,9 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
   Widget _msgBubble(_MangaAiMsg m) {
     final bool mine = m.role == 'u';
     final double maxW = MediaQuery.sizeOf(context).width * 0.8;
-    final Widget bubble = Container(
+    final Widget bubble = GestureDetector(
+      onLongPress: m.text.isEmpty ? null : () => _copyMsg(m.text),
+      child: Container(
       constraints: BoxConstraints(maxWidth: maxW),
       padding: const EdgeInsets.symmetric(
           horizontal: 14, vertical: 11),
@@ -3656,7 +3862,7 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
               const SizedBox(height: 8),
             ],
             if (m.text.isNotEmpty)
-              SelectableText(m.text,
+              Text(m.text,
                   style: const TextStyle(
                       color: Colors.white,
                       fontSize: 14.5,
@@ -3665,7 +3871,7 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
             for (final AnimeCharacter c in m.chars) _viewCharRow(c),
             if (m.analysis) _analysisChips(),
           ]),
-    );
+    ));
     return Padding(
       padding: const EdgeInsets.only(bottom: 14),
       child: Column(
@@ -3828,17 +4034,14 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
             onPressed: _busy ? null : () => _pick(false),
           ),
           IconButton(
-            icon: const Icon(Icons.delete_outline),
-            tooltip: _mt('Delete chat', 'Chat মুছো', 'チャットを削除'),
-            onPressed: () {
-              setState(() {
-                _msgs.clear();
-                _pendingImage = null;
-                _lastImage = null;
-                _greet();
-              });
-              setPref(_prefKey, '');
-            },
+            icon: const Icon(Icons.history),
+            tooltip: _mt('Chat history', 'Chat history', 'チャット履歴'),
+            onPressed: _historySheet,
+          ),
+          IconButton(
+            icon: const Icon(Icons.add),
+            tooltip: _mt('New chat', 'নতুন chat', '新しいチャット'),
+            onPressed: _busy ? null : _newChat,
           ),
         ],
       ),
@@ -3847,6 +4050,8 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
           Expanded(
             child: ListView.builder(
               controller: _scroll,
+              keyboardDismissBehavior:
+                  ScrollViewKeyboardDismissBehavior.onDrag,
               padding:
                   const EdgeInsets.fromLTRB(16, 12, 16, 8),
               itemCount: _msgs.length + (_busy ? 1 : 0),
@@ -4511,7 +4716,7 @@ class _CategoryRailState extends State<_CategoryRail> {
         ]),
       ),
       SizedBox(
-        height: 196,
+        height: 158,
         child: ListView.builder(
           scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -4812,6 +5017,9 @@ class _MangaState extends State<MangaScreen> {
     // Install the gate-close hook + metered caps before any
     // warm/prefetch work can start from detail/reader.
     mangaPrefetcher;
+    mangaFontReady.then((_) {
+      if (mounted) setState(() {});
+    });
     mangaRefreshMetered();
     loadMangaMode(getPref).then((MangaMode m) {
       if (mounted && m != _mode) setState(() => _mode = m);
@@ -5101,171 +5309,59 @@ class _MangaState extends State<MangaScreen> {
   }
 
   Widget _card(MangaItem m, {double width = 128}) {
-    // Grid passes width=infinity: cover height must stay
-    // finite (infinity cover blanked All Titles on phone).
-    final bool grid = !width.isFinite;
-    final double w = grid ? 128 : width;
     return GestureDetector(
       onTap: () => _openDetail(m),
-      child: SizedBox(
-        width: w,
-        child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: _edCover(m, width: w, height: w * 1.32),
-              ),
-              const SizedBox(height: 6),
-              Text(m.title.toUpperCase(),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w900,
-                      height: 1.1)),
-              const SizedBox(height: 2),
-              Row(children: <Widget>[
-                Expanded(
-                  child: Text(_edChapterLine(m),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          color: _edMuted, fontSize: 10)),
-                ),
-                _edScore(m),
-              ]),
-              if (m.sourceCount > 1)
-                Text('${m.sourceCount} websites',
-                    style: const TextStyle(
-                        color: _edMuted, fontSize: 10)),
-            ]),
-      ),
+      child: width.isFinite
+          ? SizedBox(width: width, height: width * 1.45, child: _edPoster(m))
+          : SizedBox.expand(child: _edPoster(m)),
     );
   }
 
   Widget _wideCard(MangaItem m, {String badge = '', int tilt = 0}) {
     return GestureDetector(
       onTap: () => _openDetail(m),
-      child: Transform.rotate(
-        angle: tilt.isEven ? -0.012 : 0.012,
-        child: Container(
-          width: 238,
-          height: 158,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: Colors.white12),
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: Stack(fit: StackFit.expand, children: <Widget>[
-              _edCover(m, width: 238, height: 158),
-              const DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: <Color>[
-                      Colors.transparent,
-                      Colors.black87
-                    ],
-                  ),
-                ),
+      child: SizedBox(
+        width: 176,
+        child: Stack(fit: StackFit.expand, children: <Widget>[
+          _edPaper(tilt.isEven ? -0.035 : 0.03, _edPoster(m, title: 16)),
+          if (badge.isNotEmpty)
+            Positioned(
+              right: 0,
+              top: 0,
+              child: CircleAvatar(
+                radius: 23,
+                backgroundColor: _edRed,
+                child: Text(badge,
+                    textAlign: TextAlign.center,
+                    style: _edHead(9)),
               ),
-              if (badge.isNotEmpty)
-                Positioned(
-                  right: 8,
-                  top: 8,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 7, vertical: 4),
-                    decoration: const BoxDecoration(
-                      color: _edRed,
-                      shape: BoxShape.circle,
-                    ),
-                    child: Text(badge,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 7.5,
-                            fontWeight: FontWeight.w900,
-                            height: 1.05)),
-                  ),
-                ),
-              Positioned(
-                left: 10,
-                right: 10,
-                bottom: 9,
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      _edTitle(m.title.toUpperCase(), 15),
-                      Row(children: <Widget>[
-                        Expanded(
-                          child: Text(_edChapterLine(m),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                  color: Colors.white70,
-                                  fontSize: 10)),
-                        ),
-                        _edScore(m),
-                      ]),
-                    ]),
-              ),
-            ]),
-          ),
-        ),
+            ),
+        ]),
       ),
     );
   }
 
-  /// Reference tape card (Genre Archives / Hidden Gems):
-  /// masking-tape strip on top, slight tilt, title below.
+  /// Tape card: paper sheet + masking-tape strip in the corner.
   Widget _tapeCard(MangaItem m, {int tilt = 0}) {
     return GestureDetector(
       onTap: () => _openDetail(m),
-      child: Transform.rotate(
-        angle: tilt.isEven ? -0.02 : 0.018,
-        child: SizedBox(
-          width: 142,
-          child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Stack(children: <Widget>[
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(4),
-                    child: _edCover(m, width: 142, height: 104),
-                  ),
-                  Positioned(
-                    left: 42,
-                    top: -2,
-                    child: Transform.rotate(
-                      angle: -0.06,
-                      child: Container(
-                        width: 58,
-                        height: 16,
-                        color: const Color(0xFFD8C9A3)
-                            .withOpacity(0.85),
-                      ),
-                    ),
-                  ),
-                ]),
-                const SizedBox(height: 7),
-                _edTitle(m.title.toUpperCase(), 13),
-                Row(children: <Widget>[
-                  Expanded(
-                    child: Text(_edChapterLine(m),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            color: _edMuted, fontSize: 10)),
-                  ),
-                  _edScore(m),
-                ]),
-              ]),
-        ),
+      child: SizedBox(
+        width: 142,
+        height: 150,
+        child: Stack(children: <Widget>[
+          Positioned.fill(
+              child: _edPaper(
+                  tilt.isEven ? -0.03 : 0.025, _edPoster(m, title: 14))),
+          Positioned(
+            left: -6,
+            top: 4,
+            child: Transform.rotate(
+              angle: -0.7,
+              child: Container(
+                  width: 42, height: 13, color: const Color(0xCCD8D2C0)),
+            ),
+          ),
+        ]),
       ),
     );
   }
@@ -5328,7 +5424,9 @@ class _MangaState extends State<MangaScreen> {
       child: Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
-            color: _edCard, borderRadius: BorderRadius.circular(12)),
+            color: _edCard,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: Colors.white24)),
         child: Row(children: <Widget>[
           CircleAvatar(
             radius: 22,
@@ -5366,7 +5464,10 @@ class _MangaState extends State<MangaScreen> {
               child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    _edTitle(title, 20),
+                    FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: _edTitle(title, 21, maxLines: 1)),
                     if (sub.isNotEmpty)
                       Text(sub,
                           style: const TextStyle(
@@ -5389,14 +5490,14 @@ class _MangaState extends State<MangaScreen> {
   Widget _rail(List<MangaItem> items,
       {bool numbered = false, String kind = 'card'}) {
     final double h = kind == 'wide'
-        ? 166
+        ? 138
         : kind == 'tape'
-            ? 158
+            ? 150
             : kind == 'vinyl'
                 ? 152
                 : numbered
-                    ? 204
-                    : 218;
+                    ? 160
+                    : 186;
     return SizedBox(
       height: h,
       child: ListView.builder(
@@ -5411,20 +5512,10 @@ class _MangaState extends State<MangaScreen> {
                   children: <Widget>[
                       // Huge outlined rank number overlapping
                       // the cover, reference Weekly Pulse style.
-                      Transform.translate(
-                        offset: const Offset(10, 18),
-                        child: Text(
-                            (i + 1).toString().padLeft(2, '0'),
-                            style: TextStyle(
-                              fontSize: 62,
-                              fontWeight: FontWeight.w900,
-                              height: 0.95,
-                              foreground: Paint()
-                                ..style = PaintingStyle.stroke
-                                ..strokeWidth = 1.6
-                                ..color = Colors.white38,
-                            )),
-                      ),
+                      Text((i + 1).toString().padLeft(2, '0'),
+                          style: _edHead(64).copyWith(
+                              color: i == 0 ? Colors.white : Colors.white38)),
+                      const SizedBox(width: 6),
                       _card(items[i], width: 108),
                     ])
               : kind == 'wide'
@@ -5639,15 +5730,15 @@ class _MangaState extends State<MangaScreen> {
           padding: const EdgeInsets.fromLTRB(15, 13, 15, 13),
           decoration: BoxDecoration(
             color: _edCard,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: Colors.white12),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: Colors.white24),
           ),
           child: Row(children: <Widget>[
             Container(
               padding: const EdgeInsets.all(9),
               decoration: BoxDecoration(
                 color: _edRed,
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(6),
               ),
               child: const Icon(Icons.auto_awesome,
                   color: Colors.white, size: 20),
@@ -6252,9 +6343,9 @@ class _MangaState extends State<MangaScreen> {
                       child: GestureDetector(
                         onTap: () => _openDetail(hero),
                         child: ClipRRect(
-                          borderRadius: BorderRadius.circular(14),
+                          borderRadius: BorderRadius.circular(10),
                           child: SizedBox(
-                            height: 232,
+                            height: 250,
                             child: Stack(
                                 fit: StackFit.expand,
                                 children: <Widget>[
@@ -6290,7 +6381,7 @@ class _MangaState extends State<MangaScreen> {
                                               maxLines: 2,
                                               overflow:
                                                   TextOverflow.ellipsis,
-                                              style: _edHead(25)),
+                                              style: _edHead(29)),
                                           const SizedBox(height: 5),
                                           Row(children: <Widget>[
                                             _edScore(hero),
@@ -6312,6 +6403,9 @@ class _MangaState extends State<MangaScreen> {
                                                     Colors.white,
                                                 foregroundColor:
                                                     Colors.black,
+                                                shape: RoundedRectangleBorder(
+                                                    borderRadius:
+                                                        BorderRadius.circular(6)),
                                                 padding:
                                                     const EdgeInsets
                                                         .symmetric(
@@ -6378,7 +6472,8 @@ class _MangaState extends State<MangaScreen> {
                                 decoration: BoxDecoration(
                                   color: _edCard,
                                   borderRadius:
-                                      BorderRadius.circular(12),
+                                      BorderRadius.circular(8),
+                                  border: Border.all(color: Colors.white24),
                                 ),
                                 child: Row(children: <Widget>[
                                   ClipRRect(
@@ -6470,6 +6565,12 @@ class _MangaState extends State<MangaScreen> {
                               child: ChoiceChip(
                                 label: Text(g),
                                 selected: _genre == g,
+                                backgroundColor: _edCard,
+                                selectedColor: _edRed,
+                                labelStyle: _edHead(13),
+                                shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(6),
+                                    side: const BorderSide(color: Colors.white24)),
                                 onSelected: (_) => _loadCategory(g),
                               ),
                             ),
@@ -7827,7 +7928,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
     // Decoded-page cache cap: Flutter's default 100MB of tall
     // bitmaps pressures GC on the phone (scroll jank). 64MB /
     // 48 entries keeps neighbours, evicts the far past.
-    PaintingBinding.instance.imageCache.maximumSizeBytes = 64 << 20;
+    PaintingBinding.instance.imageCache.maximumSizeBytes = 128 << 20;
     PaintingBinding.instance.imageCache.maximumSize = 48;
     mangaRefreshMetered();
     _load();
@@ -7909,6 +8010,9 @@ class _MangaReaderState extends State<MangaReaderScreen>
     _loadSub?.cancel();
     _pageTick.dispose();
     _loadTick.dispose();
+    _preview.dispose();
+    // Free reader bitmaps before video playback needs memory.
+    PaintingBinding.instance.imageCache.maximumSizeBytes = 64 << 20;
     _zoomAnim.dispose();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
         overlays: SystemUiOverlay.values);
@@ -8294,6 +8398,41 @@ class _MangaReaderState extends State<MangaReaderScreen>
   final Map<String, pf.MangaPageLoadProgress> _loadProg =
       <String, pf.MangaPageLoadProgress>{};
   double _rollScale = 1.0;
+  // Zoom preview: while fingers move only this GPU transform
+  // changes; the strip is re-laid-out once, when zoom ends.
+  final ValueNotifier<Matrix4?> _preview = ValueNotifier<Matrix4?>(null);
+  double? _nextScale;
+  double _nextPanX = 0;
+  double _nextOffset = 0;
+
+  void _previewZoom(
+      double scale, double panX, Offset from, Offset to) {
+    final double r = scale / _rollScale;
+    _nextScale = scale;
+    _nextPanX = panX;
+    final double off =
+        _scrollController.hasClients ? _scrollController.offset : 0;
+    _nextOffset = (off + from.dy) * r - to.dy;
+    _preview.value = Matrix4.identity()
+      ..translate(panX - _rollPanX, to.dy - r * from.dy)
+      ..scale(r, r);
+  }
+
+  void _commitZoom() {
+    final double? next = _nextScale;
+    if (next == null || !mounted) return;
+    _nextScale = null;
+    _preview.value = null;
+    setState(() {
+      _rollScale = (next - 1).abs() < 0.03 ? 1.0 : next;
+      _rollPanX = _rollScale == 1.0 ? 0 : _nextPanX;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      _scrollController.jumpTo(_nextOffset.clamp(
+          0, _scrollController.position.maxScrollExtent));
+    });
+  }
   double _rollPanX = 0;
   final Map<int, Offset> _pointers = <int, Offset>{};
   Offset _downPos = Offset.zero;
@@ -8306,12 +8445,8 @@ class _MangaReaderState extends State<MangaReaderScreen>
   Size _readerSize = Size.zero;
   bool _rollPanLock = false;
   Offset _panLockStart = Offset.zero;
-  bool _pinchFrameQueued = false;
   bool _panFrameQueued = false;
   double? _pendingPanX;
-  double? _pendingRollScale;
-  double? _pendingRollPanX;
-  double? _pendingRollOffset;
   DateTime? _lastScrollReportAt;
   Offset _lastMiddleTapPos = Offset.zero;
   late final AnimationController _zoomAnim;
@@ -8461,25 +8596,16 @@ class _MangaReaderState extends State<MangaReaderScreen>
           ? 0
           : _clampRollPan(
               at.dx - (at.dx - fromX) * (toS / fromS), toS, size.width);
-      final double fromOff =
-          _scrollController.hasClients ? _scrollController.offset : 0;
+      final Offset focal = Offset(at.dx, at.dy);
       _animateZoom((double t) {
         if (!mounted) return;
-        setState(() {
-          _rollScale = fromS + (toS - fromS) * t;
-          _rollPanX = _clampRollPan(
-              fromX + (toX - fromX) * t, _rollScale, size.width);
-          if (t >= 1 && ( _rollScale - 1).abs() < 0.02) {
-            _rollScale = 1.0;
-            _rollPanX = 0;
-          }
-        });
-        if (_scrollController.hasClients) {
-          final double target =
-              fromOff * (_rollScale / fromS);
-          _scrollController.jumpTo(target.clamp(
-              0, _scrollController.position.maxScrollExtent));
-        }
+        final double sc = fromS + (toS - fromS) * t;
+        _previewZoom(
+            sc,
+            _clampRollPan(fromX + (toX - fromX) * t, sc, size.width),
+            focal,
+            focal);
+        if (t >= 1) _commitZoom();
       });
       return;
     }
@@ -8549,6 +8675,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
       _pinchStartDist = (pts[0] - pts[1]).distance;
       _pinchStartScale = _rollScale;
       _pinchFocal = (pts[0] + pts[1]) / 2;
+      setState(() {}); // lock scroll/swipe before fingers move
     }
   }
 
@@ -8595,42 +8722,16 @@ class _MangaReaderState extends State<MangaReaderScreen>
     final List<Offset> pts = _pointers.values.toList();
     final double dist = (pts[0] - pts[1]).distance;
     final Offset focal = (pts[0] + pts[1]) / 2;
-    final double old = _rollScale;
     double next =
         (_pinchStartScale * dist / _pinchStartDist).clamp(0.35, 2.5);
     if ((next - 1).abs() < 0.03) next = 1.0; // snap exact full width
-    final double ratio = next / old;
-    // Coalesce to one rebuild per frame: pointer moves fire
-    // far faster than vsync and each setState rebuilt every
-    // visible full-res page (the roll lag).
-    _pendingRollScale = next.toDouble();
-    _pendingRollPanX = _clampRollPan(
-        focal.dx - (_pinchFocal.dx - _rollPanX) * ratio,
-        next.toDouble(),
+    // Always measured from the pinch start, so no drift builds up.
+    final double panX = _clampRollPan(
+        focal.dx -
+            (_pinchFocal.dx - _rollPanX) * (next / _rollScale),
+        next,
         size.width);
-    if (_scrollController.hasClients && ratio != 1) {
-      final double off = _scrollController.offset;
-      _pendingRollOffset = (off + focal.dy) * ratio - focal.dy;
-    }
-    _pinchFocal = focal;
-    if (!_pinchFrameQueued) {
-      _pinchFrameQueued = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _pinchFrameQueued = false;
-        if (!mounted || _pendingRollScale == null) return;
-        setState(() {
-          _rollScale = _pendingRollScale!;
-          _rollPanX = _pendingRollPanX ?? _rollPanX;
-        });
-        _pendingRollScale = null;
-        _pendingRollPanX = null;
-        if (_pendingRollOffset != null && _scrollController.hasClients) {
-          _scrollController.jumpTo(_pendingRollOffset!.clamp(
-              0, _scrollController.position.maxScrollExtent));
-        }
-        _pendingRollOffset = null;
-      });
-    }
+    _previewZoom(next, panX, _pinchFocal, focal);
   }
 
   void _onPointerUp(PointerUpEvent e, Size size) {
@@ -8639,7 +8740,8 @@ class _MangaReaderState extends State<MangaReaderScreen>
     }
     final bool wasPinching = _pinching;
     _pointers.remove(e.pointer);
-    if (_pointers.isEmpty) _pinching = false;
+    if (wasPinching && _vertical && _pointers.length < 2) _commitZoom();
+    if (_pointers.isEmpty && _pinching) setState(() => _pinching = false);
     if (wasPinching || _pointers.isNotEmpty) return;
     final DateTime? downAt = _downAt;
     if (downAt == null) return;
@@ -8680,7 +8782,8 @@ class _MangaReaderState extends State<MangaReaderScreen>
   void _onPointerCancel(PointerCancelEvent e) {
     if (_rollPanLock) setState(() => _rollPanLock = false);
     _pointers.remove(e.pointer);
-    if (_pointers.isEmpty) _pinching = false;
+    if (_vertical && _pointers.length < 2) _commitZoom();
+    if (_pointers.isEmpty && _pinching) setState(() => _pinching = false);
   }
 
   Widget _tapLayer(Widget child) {
@@ -9494,7 +9597,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
     int decodeW = _decodeWidth;
     if (slotAspect != null && slotAspect > 0) {
       final int byPixels =
-          _sqrtInt((5000000 * slotAspect).round());
+          _sqrtInt((4000000 * slotAspect).round());
       if (byPixels < decodeW) decodeW = byPixels.clamp(640, 1920);
     }
     Widget pageImage = Image.memory(
@@ -9599,7 +9702,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
       return PageView.builder(
       controller: _controller,
       allowImplicitScrolling: true,
-      physics: _zoomed
+      physics: (_zoomed || _pinching)
           ? const NeverScrollableScrollPhysics()
           : const PageScrollPhysics(),
       itemCount: _pageImages.length,
@@ -9625,7 +9728,6 @@ class _MangaReaderState extends State<MangaReaderScreen>
             }
           },
           onInteractionUpdate: (_) {
-            _zoomController.value = _clampZoom(_zoomController.value);
             if (!_zoomed &&
                 _zoomController.value.getMaxScaleOnAxis() > 1.01) {
               setState(() => _zoomed = true);
@@ -9671,7 +9773,12 @@ class _MangaReaderState extends State<MangaReaderScreen>
             maxWidth: w * _rollScale,
             minHeight: box.maxHeight,
             maxHeight: box.maxHeight,
-            child: SizedBox(
+            child: ValueListenableBuilder<Matrix4?>(
+              valueListenable: _preview,
+              builder: (BuildContext c, Matrix4? m, Widget? child) =>
+                  Transform(
+                      transform: m ?? Matrix4.identity(), child: child),
+              child: SizedBox(
               width: w * _rollScale,
               height: box.maxHeight,
               child: NotificationListener<UserScrollNotification>(
@@ -9692,6 +9799,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
                           child: _pageSlot(i, vertical: true)),
                 ),
               ),
+            ),
             ),
           ),
         ),

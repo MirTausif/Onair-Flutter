@@ -1,3 +1,4 @@
+import 'theme.dart' show showGlassDialog, LiquidGlass;
 import 'dart:async';
 import 'dart:convert' show jsonDecode, utf8;
 import 'dart:io' show HttpClient, Platform;
@@ -1385,7 +1386,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
         !adminVerified.value) {
       return;
     }
-    final ok = await showDialog<bool>(
+    final ok = await showGlassDialog<bool>(
       context: context,
       builder: (dialog) => AlertDialog(
         title: Text(tr(episodeOnly
@@ -1950,7 +1951,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
     String body = '${_reportText()}\n\n${_siteReports.join()}';
     final String txt = '${Platform.operatingSystemVersion}\n\n$body';
     _reportOpen = true;
-    showDialog<void>(
+    showGlassDialog<void>(
       context: context,
       builder: (BuildContext ctx) => StatefulBuilder(
         builder: (BuildContext ctx, StateSetter setDlg) {
@@ -2334,7 +2335,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
           ),
         );
 
-    await showDialog<void>(
+    await showGlassDialog<void>(
       context: context,
       builder: (d) => StatefulBuilder(
         builder: (d, set) {
@@ -3038,8 +3039,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
             }),
         ]);
     }
-    return Material(
-      color: const Color(0xEB1F1B16),
+    return LiquidGlass(
+      radius: 18,
+      sigma: 16,
+      child: Material(
+      color: const Color(0x8C16161A),
       shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
           side: const BorderSide(color: Colors.white12)),
@@ -3069,6 +3073,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
             ...rows,
           ]),
         ),
+      ),
       ),
     );
   }

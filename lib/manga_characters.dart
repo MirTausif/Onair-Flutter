@@ -47,6 +47,9 @@ Widget _charImage(AnimeCharacter c, double w, double h) {
       width: w,
       height: h,
       fit: BoxFit.cover,
+      // Decode near display size only (grid cell ~118dp): full-res
+      // portraits for hundreds of scrolled cards = lag/OOM on phone.
+      cacheWidth: w.isFinite ? (w * 2).round() : 320,
       errorBuilder: (_, __, ___) => fallback);
 }
 
@@ -177,6 +180,7 @@ class _MangaCharactersSectionState extends State<MangaCharactersSection> {
         height: 196,
         child: ListView.builder(
                 scrollDirection: Axis.horizontal,
+                cacheExtent: 600,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 itemCount: chars.length,
                 itemBuilder: (_, int i) => Padding(
@@ -217,9 +221,11 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
     super.initState();
     AdultGate.enabled.addListener(_gateChanged);
     _scroll.addListener(() {
+      // Infinite scroll: start the next page ~2 screens before the
+      // end so it is already there when the user arrives.
       if (_scroll.hasClients &&
           _scroll.position.pixels >
-              _scroll.position.maxScrollExtent - 600) {
+              _scroll.position.maxScrollExtent - 1400) {
         _loadMore();
       }
     });
@@ -250,6 +256,7 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
       _page = 1;
       _noMore = rows.length < 24;
     });
+    _maybeFill();
   }
 
   void _onQuery(String q) {
@@ -272,16 +279,37 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
         _page = 1;
         _noMore = rows.length < 24;
       });
+      _maybeFill();
+    });
+  }
+
+  // First page shorter than the screen = nothing to scroll, so the
+  // scroll listener never fires; keep filling until scrollable.
+  void _maybeFill() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _noMore || _rows == null || _rows!.isEmpty) return;
+      if (_scroll.hasClients &&
+          _scroll.position.maxScrollExtent < 1400) {
+        _loadMore();
+      }
     });
   }
 
   Future<void> _loadMore() async {
     if (_moreBusy || _noMore || _rows == null) return;
+    final String q = _query;
+    final int wantPage = _page + 1;
     setState(() => _moreBusy = true);
-    final List<AnimeCharacter> next = _query.isEmpty
-        ? await _svc.popularCharacters(page: _page + 1, limit: 24)
-        : await _svc.searchCharacters(_query, limit: 24, page: _page + 1);
+    final List<AnimeCharacter> next = q.isEmpty
+        ? await _svc.popularCharacters(page: wantPage, limit: 24)
+        : await _svc.searchCharacters(q, limit: 24, page: wantPage);
     if (!mounted || !_gateOpen(widget.adultOnly)) return;
+    if (_query != q) {
+      // Search changed while this page was loading: stale page must
+      // not append into the new result list.
+      setState(() => _moreBusy = false);
+      return;
+    }
     setState(() {
       _moreBusy = false;
       if (next.isEmpty) {
@@ -300,6 +328,7 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
         _noMore = next.length < 24;
       }
     });
+    _maybeFill();
   }
 
   void _retry() {
@@ -421,37 +450,55 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
                           ]),
                         ),
                       )
-                    : ListView(controller: _scroll, children: [
-                        GridView.builder(
-                          shrinkWrap: true,
-                          physics: const NeverScrollableScrollPhysics(),
-                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                          gridDelegate:
-                              SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: gridCols(context, target: 118),
-                            crossAxisSpacing: 12,
-                            mainAxisSpacing: 16,
-                            childAspectRatio: 0.58,
+                    // Lazy infinite grid: SliverGrid.builder builds
+                    // only on-screen (+cacheExtent) cards. The old
+                    // shrinkWrap GridView inside ListView built
+                    // EVERY loaded card + image at once, so long
+                    // scrolling got heavier page after page.
+                    : CustomScrollView(
+                        controller: _scroll,
+                        cacheExtent: 900,
+                        slivers: [
+                          SliverPadding(
+                            padding:
+                                const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                            sliver: SliverGrid.builder(
+                              gridDelegate:
+                                  SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount:
+                                    gridCols(context, target: 118),
+                                crossAxisSpacing: 12,
+                                mainAxisSpacing: 16,
+                                childAspectRatio: 0.58,
+                              ),
+                              itemCount: rows.length,
+                              itemBuilder: (_, int i) => _charCard(
+                                  context, rows[i],
+                                  adultOnly: widget.adultOnly,
+                                  width: double.infinity),
+                            ),
                           ),
-                          itemCount: rows.length,
-                          itemBuilder: (_, int i) => _charCard(
-                              context, rows[i],
-                              adultOnly: widget.adultOnly,
-                              width: double.infinity),
-                        ),
-                        if (!_noMore)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 28),
-                            child: Center(
-                              child: OutlinedButton(
-                                onPressed: _moreBusy ? null : _loadMore,
-                                child: Text(_moreBusy ? _ct('Loading…', 'Load হচ্ছে…', '読み込み中…') : _ct('Load more', 'আরো দেখাও', 'もっと見る')),
+                          SliverToBoxAdapter(
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.only(bottom: 28, top: 8),
+                              child: Center(
+                                child: _noMore
+                                    ? Text(
+                                        _ct('— End —', '— শেষ —', '— 終わり —'),
+                                        style: const TextStyle(
+                                            color: _cMuted, fontSize: 12))
+                                    : const SizedBox(
+                                        width: 22,
+                                        height: 22,
+                                        child: CircularProgressIndicator(
+                                            strokeWidth: 2.4,
+                                            color: _cRed)),
                               ),
                             ),
-                          )
-                        else
-                          const SizedBox(height: 28),
-                      ]),
+                          ),
+                        ],
+                      ),
           ),
         ]),
       ),
@@ -748,6 +795,7 @@ class _MangaTitleCastRailState extends State<MangaTitleCastRail> {
         height: 196,
         child: ListView.builder(
                 scrollDirection: Axis.horizontal,
+                cacheExtent: 600,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 itemCount: chars.length,
                 itemBuilder: (_, int i) => Padding(

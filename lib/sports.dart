@@ -41,6 +41,13 @@ class _Ev {
         for (final x in (raw['sources'] as List? ?? const []))
           if (x is Map && _s(x['embed']).startsWith('http')) x
       ];
+  // Team crests (Worker-proxied like posters): ~50 basketball
+  // events ship no poster, site draws a crest card instead.
+  String badge(String side) {
+    final t = raw['teams'];
+    final m = t is Map ? t[side] : null;
+    return m is Map ? _s(m['badge']) : '';
+  }
 }
 
 const _catLabel = {
@@ -73,7 +80,7 @@ class _SportsScreenState extends State<SportsScreen> {
     super.initState();
     _load();
     // API docs: poll every 1-2 minutes.
-    _poll = Timer.periodic(const Duration(seconds: 90), (_) => _load(quiet: true));
+    _poll = Timer.periodic(const Duration(seconds: 60), (_) => _load(quiet: true));
   }
 
   @override
@@ -104,6 +111,9 @@ class _SportsScreenState extends State<SportsScreen> {
         out = <_Ev>[];
       }
       if (!mounted) return;
+      // Auto-sync: a failed/empty poll keeps the last good data
+      // (site cache 45s); only first load may show the error.
+      if (out.isEmpty && _all.isNotEmpty) return;
       setState(() {
         _all = out;
         _loading = false;
@@ -127,20 +137,12 @@ class _SportsScreenState extends State<SportsScreen> {
     return pool;
   }
 
-  String _m3u8(Map s) {
-    final u = Uri.tryParse(_s(s['embed']));
-    final raw = u?.queryParameters['url'] ?? '';
-    if (raw.contains('.m3u8')) {
-      return raw.startsWith('http') ? raw : 'https://messi.damitv.st$raw';
-    }
-    return '';
-  }
-
   void _open(_Ev e, Map s) {
-    final m = _m3u8(s);
+    // Native only when the Worker verified this playlist just
+    // now (play:"native"): unverified DAMITV m3u8 403s in our
+    // player (phone-proven), embed page itself loads.
+    final m = _s(s['play']) == 'native' ? _s(s['m3u8']) : '';
     if (m.isNotEmpty) {
-      // Our player only (Ruposh): native Onair player, DAMITV embed
-      // is fallback only when no direct HLS in source.
       play([m], ['${e.name} · ${_s(s['name'])}'], 0,
           referer: 'https://ondemand.st/');
     } else {
@@ -203,6 +205,39 @@ class _SportsScreenState extends State<SportsScreen> {
     return '${mon[t.month - 1]} ${t.day} · $hh:$mm $ap';
   }
 
+  // Exact site poster (Worker-proxied; bare ondemand.st/img
+  // 403s the app). No poster / load fail -> site-style crest
+  // card: teal gradient, both badges, league name.
+  Widget _poster(_Ev e) {
+    Widget crest() => Container(
+          decoration: const BoxDecoration(
+              gradient: LinearGradient(colors: [
+            Color(0xFF0B3B4F),
+            Color(0xFF0E5A4A),
+          ])),
+          child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                for (final side in const ['home', 'away'])
+                  if (e.badge(side).isNotEmpty)
+                    Image.network(e.badge(side),
+                        width: 64,
+                        height: 64,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, __, ___) =>
+                            const Icon(Icons.shield,
+                                color: Colors.white38, size: 48))
+                  else
+                    const Icon(Icons.shield,
+                        color: Colors.white38, size: 48),
+              ]),
+        );
+    if (e.poster.isEmpty) return crest();
+    return Image.network(e.poster,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => crest());
+  }
+
   Widget _card(_Ev e, double w) {
     return GestureDetector(
       onTap: () => _play(e),
@@ -214,13 +249,7 @@ class _SportsScreenState extends State<SportsScreen> {
             child: AspectRatio(
               aspectRatio: 16 / 10,
               child: Stack(fit: StackFit.expand, children: [
-                if (e.poster.isNotEmpty)
-                  Image.network(e.poster,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) =>
-                          Container(color: const Color(0xFF1E1E1E)))
-                else
-                  Container(color: const Color(0xFF1E1E1E)),
+                _poster(e),
                 Positioned(
                   left: 8,
                   top: 8,
@@ -371,7 +400,8 @@ class _SportsScreenState extends State<SportsScreen> {
           separatorBuilder: (_, __) => const SizedBox(width: 14),
           itemBuilder: (_, i) {
             final l = leagues[i];
-            final poster = l.value.first.poster;
+            final first = l.value.firstWhere((e) => e.poster.isNotEmpty,
+                orElse: () => l.value.first);
             return GestureDetector(
               onTap: () => Navigator.of(context).push(MaterialPageRoute(
                   builder: (_) => _LeaguePage(
@@ -381,13 +411,7 @@ class _SportsScreenState extends State<SportsScreen> {
                 child: SizedBox(
                   width: 200,
                   child: Stack(fit: StackFit.expand, children: [
-                    if (poster.isNotEmpty)
-                      Image.network(poster,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, __, ___) =>
-                              Container(color: const Color(0xFF1E1E1E)))
-                    else
-                      Container(color: const Color(0xFF1E1E1E)),
+                    _poster(first),
                     const DecoratedBox(
                         decoration: BoxDecoration(
                             gradient: LinearGradient(
@@ -427,9 +451,12 @@ class _SportsScreenState extends State<SportsScreen> {
     final fights = _all.where((e) => e.category == 'fight').toList()
       ..sort((a, b) => a.starts.compareTo(b.starts));
     final always = _all.where((e) => e.always).toList();
-    final cats = _catLabel.keys
-        .where((c) => _all.any((e) => e.category == c))
-        .toList();
+    // Categories exactly as the site lists them right now
+    // (baseball/tennis/motor appear and vanish upstream).
+    final cats = <String>{
+      for (final e in _all)
+        if (e.category.isNotEmpty) e.category
+    }.toList();
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -544,7 +571,15 @@ class _SportsScreenState extends State<SportsScreen> {
               children: [
                 _chip(tr('All'), _cat.isEmpty, () => setState(() => _cat = '')),
                 for (final c in cats)
-                  _chip(tr(_catLabel[c]!), _cat == c,
+                  _chip(
+                      tr(_catLabel[c] ??
+                          c
+                              .split('-')
+                              .map((w) => w.isEmpty
+                                  ? w
+                                  : '${w[0].toUpperCase()}${w.substring(1)}')
+                              .join(' ')),
+                      _cat == c,
                       () => setState(() => _cat = c)),
               ],
             ),
@@ -619,7 +654,7 @@ class _SportsScreenState extends State<SportsScreen> {
             ),
             for (final e in upcoming.take(30))
               ListTile(
-                leading: e.poster.isEmpty ? const Icon(Icons.sports, color: Colors.white54) : ClipRRect(borderRadius: BorderRadius.circular(8), child: Image.network(e.poster, width: 64, height: 44, fit: BoxFit.cover, errorBuilder: (_, __, ___) => const SizedBox(width: 64, child: Icon(Icons.sports, color: Colors.white54)))),
+                leading: (e.poster.isEmpty && e.badge('home').isEmpty) ? const Icon(Icons.sports, color: Colors.white54) : ClipRRect(borderRadius: BorderRadius.circular(8), child: Image.network(e.poster.isEmpty ? e.badge('home') : e.poster, width: 64, height: 44, fit: BoxFit.cover, errorBuilder: (_, __, ___) => const SizedBox(width: 64, child: Icon(Icons.sports, color: Colors.white54)))),
                 title: Text(e.name, style: const TextStyle(color: Colors.white)),
                 subtitle: Text('${e.league} · ${_when(e)}', style: const TextStyle(color: Colors.white54)),
                 trailing: const Icon(Icons.play_circle_fill, color: Color(0xFFFF5A1F)),
@@ -683,11 +718,12 @@ class _LeaguePage extends StatelessWidget {
           return Card(
             color: const Color(0xFF161616),
             child: ListTile(
-              leading: e.poster.isEmpty
+              leading: (e.poster.isEmpty && e.badge('home').isEmpty)
                   ? const Icon(Icons.sports, color: Colors.white54)
                   : ClipRRect(
                       borderRadius: BorderRadius.circular(8),
-                      child: Image.network(e.poster,
+                      child: Image.network(
+                          e.poster.isEmpty ? e.badge('home') : e.poster,
                           width: 64,
                           height: 44,
                           fit: BoxFit.cover,

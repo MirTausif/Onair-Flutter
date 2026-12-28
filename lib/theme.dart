@@ -830,6 +830,30 @@ class _LiquidGlassState extends State<LiquidGlass> {
   final _key = GlobalKey();
   FragmentShader? _shader;
   Rect? _rect; // global logical rect of the glass body
+  Animation<double>? _route; // sheet/dialog slide-in
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final a = ModalRoute.of(context)?.animation;
+    if (a != _route) {
+      _route?.removeListener(_follow);
+      _route = a?..addListener(_follow);
+    }
+  }
+
+  // The glass moves with the route: re-read its position per tick.
+  void _follow() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _measure();
+    });
+  }
+
+  @override
+  void dispose() {
+    _route?.removeListener(_follow);
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -926,6 +950,9 @@ class GlassSheet extends StatelessWidget {
     if (styleOf(context) != 'liquid' || gfxOf(context) != 'high') {
       return child;
     }
+    // A Dialog fills the screen: clipping/rim on it drew lines at the
+    // screen edges. showGlassDialog blurs the background instead.
+    if (child is Dialog || child is AlertDialog) return child;
     final r = topOnly
         ? BorderRadius.vertical(top: Radius.circular(radius))
         : BorderRadius.circular(radius);
@@ -943,6 +970,21 @@ class GlassSheet extends StatelessWidget {
     );
   }
 }
+
+/// showDialog with a glass-blurred background (no rim, no clip).
+Future<T?> showGlassDialog<T>(
+        {required BuildContext context, required WidgetBuilder builder}) =>
+    showDialog<T>(
+      context: context,
+      barrierColor: Colors.black38,
+      builder: (d) {
+        if (styleOf(d) != 'liquid' || gfxOf(d) != 'high') return builder(d);
+        return BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: Builder(builder: builder),
+        );
+      },
+    );
 
 /// Pill button that opens a menu from the bottom, like the old app.
 class Pick<T> extends StatefulWidget {
@@ -1477,7 +1519,7 @@ class _MarqueeRowState extends State<MarqueeRow>
 
   void _tick() {
     if (!_ctl.hasClients || widget.itemCount == 0) return;
-    if (_covered || verticalScrollingNow) {
+    if (_covered) {
       // Covered, or the user is scrolling a vertical list: stand
       // still instead of jumpTo-ing under their scroll.
       _last = _anim.lastElapsedDuration ?? _last;

@@ -2474,10 +2474,15 @@ class InlineVideoView(
                         // time thresholds over byte thresholds.
                         .setBufferDurationsMs(
                             if (reelCache) 10000 else 15000,
-                            if (reelCache) 30000 else 60000,
+                            30000,
                             if (reelCache) 500 else 800,
                             if (reelCache) 1500 else 2500)
-                        .setPrioritizeTimeOverSizeThresholds(true)
+                        // Mini player: hard 48 MB cap. With time
+                        // over size, 1080p buffers grew until the
+                        // app was killed (crash).
+                        .setTargetBufferBytes(
+                            if (reelCache) C.LENGTH_UNSET else 48 shl 20)
+                        .setPrioritizeTimeOverSizeThresholds(reelCache)
                         .setBackBuffer(0, false)
                         .build())
                 .setMediaSourceFactory(
