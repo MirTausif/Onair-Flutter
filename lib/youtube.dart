@@ -2157,17 +2157,16 @@ class _VideoPageState extends State<_VideoPage> {
           // along per queue item or the picture plays silent.
           audioUrls: [for (final s in list) s.audioUrl ?? '']);
       } else {
-        // Tap must stay native: never auto-open the browser. The
-        // browser opens only if the user taps this explicit action
-        // (same as the AppBar 'Open in browser' button).
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(tr('Direct stream not found')),
-          action: SnackBarAction(
-            label: tr('Open in browser'),
-            onPressed: () => browse(
-                'https://m.youtube.com/watch?v=${Uri.encodeQueryComponent(_id)}'),
-          ),
-        ));
+        // No dead end (phone d03a826): extraction empty used to
+        // strand the tap on a "Direct stream not found" snackbar.
+        // Auto-open the YouTube page in the in-app browser (proven
+        // returnToCaller path, no hideBar) so the video plays;
+        // back returns to this page.
+        browse(
+          'https://m.youtube.com/watch?v='
+          '${Uri.encodeQueryComponent(_id)}&autoplay=1',
+          returnToCaller: true,
+        );
       }
     } catch (_) {
       if (mounted) {

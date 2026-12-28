@@ -24,6 +24,7 @@ import 'bridge.dart'
         savePhotoBytes,
         setPref;
 import 'icons.dart';
+import 'theme.dart' show LiquidGlass;
 
 /// Ai Slop — Perchance photo generator in Onair's own interface
 /// (Ruposh layout 2026-12-26: dark purple glass, prompt card,
@@ -2688,8 +2689,7 @@ class _SlopViewerState extends State<_SlopViewer>
                     padding: const EdgeInsets.symmetric(horizontal: 26),
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(24),
-                      child: BackdropFilter(
-                        filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
+                      child: LiquidGlass(radius: 24, sigma: 8,
                         child: Container(
                           padding: const EdgeInsets.symmetric(
                               horizontal: 12, vertical: 2),

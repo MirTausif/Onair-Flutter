@@ -1250,7 +1250,11 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
       _failedUrls.clear();
       _playStreams(_streams);
     } else {
+      // Re-extract behind the browser page, opened at once:
+      // Retry must never be another spinner -> dead-end round.
       _load();
+      _embedOpened = true; // this load's browser is already open
+      _embedFallback();
     }
   }
 
@@ -1270,10 +1274,16 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
   /// native loadDataWithBaseURL wrapper + nocookie in that yt
   /// check; until then this is the working fast fallback.
   void _embedFallback() {
+    // Phone d03a826: hideBar+returnToCaller landed straight back
+    // on the "Direct stream not found" page (Mystery Love: Twin
+    // Souls) — the fullscreen configure path never stayed open.
+    // The proven Verify path is returnToCaller WITHOUT hideBar;
+    // the browser bar shows, but the video page actually opens
+    // and plays, and back returns here. No dead end beats pretty.
+    _embedOpened = true; // manual Play also blocks auto double-open
     browse(
       'https://m.youtube.com/watch?v='
       '${Uri.encodeQueryComponent(widget.item.id)}&autoplay=1',
-      hideBar: true,
       returnToCaller: true,
     );
   }
@@ -1489,7 +1499,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
               const SizedBox(height: 18),
               // Never make the user wait out even the 6 s grace.
               FilledButton(
-                  onPressed: _openEmbedOnce, child: Text(tr('Play'))),
+                  onPressed: _embedFallback, child: Text(tr('Play'))),
             ]),
           )
         else if (_buffering && _error.isEmpty && stream != null)

@@ -76,7 +76,7 @@ class MangaPrefetchConfig {
     this.diskCacheBytes = 256 << 20,
     this.diskTtl = const Duration(days: 30),
     this.maxConcurrent = 4,
-    this.maxPrefetchConcurrent = 2,
+    this.maxPrefetchConcurrent = 1,
     this.prefetchBytesPerSecond = 2 << 20,
     this.prefetchBytesPerSecondMetered = 512 << 10,
     this.prefetchByteBudgetPerSession = 64 << 20,
@@ -691,6 +691,21 @@ class MangaPrefetcher {
   bool isPageCached(MangaPageImage page, {bool adult = false}) {
     if (adult && !adultAllowed()) return false;
     return _mem.containsKey(mangaPageCacheKey(page));
+  }
+
+  /// Build-path peek by precomputed key: no cache-key hashing
+  /// and NO LRU touch. pageBytesIfCached removes+reinserts on
+  /// every call, so every widget build mutated the LRU map and
+  /// cacheExtent neighbours looked most-recently-used (reader
+  /// lag + wrong eviction). Recency is updated by real fetches.
+  Uint8List? pageBytesPeekKey(String key, {bool adult = false}) {
+    if (adult && !adultAllowed()) return null;
+    return _mem[key];
+  }
+
+  bool isPageKeyCached(String key, {bool adult = false}) {
+    if (adult && !adultAllowed()) return false;
+    return _mem.containsKey(key);
   }
 
   /// Drop one page from memory + disk (UI decode failure, dead
@@ -1557,7 +1572,13 @@ class MangaPrefetcher {
     // in-flight and once-done per session in _prefetchNextChapter
     // (cache/job dedupe alone still re-walked every page on every
     // turn, re-reading disk and re-trying failed pages).
-    final MangaChapter? next = mangaNextChapter(chapters, chapter);
+    // Lag fix: next-chapter prefetch starts only near the end
+    // of this chapter (last 12 pages). From page 1 it competed
+    // with the visible/next-5 window for bandwidth and decode
+    // CPU while reading; near the end it still lands in time.
+    final MangaChapter? next = current >= pages.length - 12
+        ? mangaNextChapter(chapters, chapter)
+        : null;
     if (next != null) {
       unawaited(_prefetchNextChapter(
         session,
