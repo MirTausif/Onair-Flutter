@@ -10,8 +10,9 @@ import 'package:flutter/services.dart';
 import 'adult_fetch.dart' show imageHeadersFor, workerImgProxy;
 import 'bridge.dart' show adminVerified, browse;
 import 'i18n.dart' show tr;
-import 'theme.dart' show pushOnce;
-import 'youtube.dart' show YtStream, extractYouTubeStreams;
+import 'theme.dart' show LiquidGlass, pushOnce;
+import 'youtube.dart'
+    show YtStream, extractYouTubeStreams, nativeYtStreams, probeYtStream;
 
 /// Drama Rush (old app build-91 index.html, the `dr-` script):
 /// 144 Hindi-dubbed Chinese micro dramas on YouTube, exact old
@@ -1090,17 +1091,50 @@ Future<List<YtStream>> _firstNonEmptyStreams(
   return done.future;
 }
 
-Future<List<YtStream>> _dramaStreamsForInner(String id) {
-  return _firstNonEmptyStreams([
-    extractYouTubeStreams(id)
-        .timeout(const Duration(seconds: 16),
-            onTimeout: () => const <YtStream>[])
-        .catchError((Object _) => const <YtStream>[]),
-    _dramaExtraStreams(id)
-        .timeout(const Duration(seconds: 13),
-            onTimeout: () => const <YtStream>[])
-        .catchError((Object _) => const <YtStream>[]),
-  ]);
+/// A lane only wins when its head link really answers (200/206).
+/// The extra InnerTube clients used to win the race unchecked:
+/// TV/testsuite/embedded links often 403 on the first byte, so the
+/// player got a dead link, every quality failed and the page ended
+/// on "Could not start stream". Unknown (null = slow net) is kept.
+Future<List<YtStream>> _aliveOnly(Future<List<YtStream>> lane) async {
+  final list = await lane;
+  if (list.isEmpty) return const <YtStream>[];
+  final head = list.firstWhere((s) => !s.url.toLowerCase().contains('.m3u8'),
+      orElse: () => list.first);
+  final ok = await probeYtStream(head)
+      .timeout(const Duration(seconds: 9), onTimeout: () => null);
+  return ok == false ? const <YtStream>[] : list;
+}
+
+Future<List<YtStream>> _dramaStreamsForInner(String id) async {
+  Future<List<YtStream>> lane(Future<List<YtStream>> f, int sec) =>
+      _aliveOnly(f
+          .timeout(Duration(seconds: sec),
+              onTimeout: () => const <YtStream>[])
+          .catchError((Object _) => const <YtStream>[]));
+  final lanes = <Future<List<YtStream>>>[
+    lane(extractYouTubeStreams(id), 18),
+    lane(_dramaExtraStreams(id), 14),
+    // On-device NewPipe: the engine the YouTube section plays with.
+    lane(nativeYtStreams(id), 20),
+  ];
+  final done = <List<YtStream>>[];
+  for (final l in lanes) {
+    l.then(done.add, onError: (Object _) {});
+  }
+  final first = await _firstNonEmptyStreams(lanes);
+  if (first.isEmpty) return first;
+  // Short window for the other lanes to add backup links, so a
+  // stream that dies mid-way can auto-next to a different source.
+  await Future<void>.delayed(const Duration(milliseconds: 1200));
+  final out = <YtStream>[...first];
+  final seen = <String>{for (final s in first) s.url};
+  for (final extra in done) {
+    for (final s in extra) {
+      if (seen.add(s.url)) out.add(s);
+    }
+  }
+  return out;
 }
 
 /// Portrait player (old dr-pl overlay over the native YouTube
@@ -1164,6 +1198,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
   int _stallTicks = 0;
   int _lastPosMs = -1;
   bool _wantPlay = true;
+  String _lastErr = ''; // last native player error code, shown small
 
   @override
   void initState() {
@@ -1185,12 +1220,13 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
     _failedUrls.clear();
     _stallTicks = 0;
     _lastPosMs = -1;
+    _lastErr = '';
     _embedOpened = false;
     setState(() {
       _loading = true;
       _error = '';
     });
-    // Native player first, but only a 6 s grace: the old chain
+    // Native player first, but only a 12 s grace: the old chain
     // (18 s extraction + alt-upload extractions to a 35 s cap +
     // retry) left a spinner for ~35 s on bot-walled titles, then
     // opened a dead embed URL — the section read as broken.
@@ -1198,11 +1234,11 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
     // cached in youtube.dart), so back -> Retry can still land
     // in the native player; it must never auto-start under the
     // browser (audio behind the page) or re-open the browser.
-    final extraction = _dramaStreamsFor(widget.item.id, budgetSec: 20)
+    final extraction = _dramaStreamsFor(widget.item.id, budgetSec: 32)
         .catchError((Object _) => const <YtStream>[]);
     final list = await extraction
         .then<List<YtStream>?>((v) => v)
-        .timeout(const Duration(seconds: 6), onTimeout: () => null);
+        .timeout(const Duration(seconds: 12), onTimeout: () => null);
     if (!mounted || gen != _loadGen) return;
     if (list != null && list.isNotEmpty && !_embedOpened) {
       _playStreams(list);
@@ -1339,6 +1375,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
         _playing = st['playing'] == true;
         _buffering = st['buffering'] == true;
         final err = '${st['error'] ?? ''}';
+        if (err.isNotEmpty) _lastErr = err;
         if (err.isNotEmpty && _error.isEmpty) {
           // Deferred: _nextStream setStates, cannot run inside
           // this setState.
@@ -1492,33 +1529,17 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
             child: const SizedBox.expand(),
           ),
         ),
-        if (_loading)
-          Center(
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
-              const CircularProgressIndicator(color: Colors.white),
-              const SizedBox(height: 18),
-              // Never make the user wait out even the 6 s grace.
-              FilledButton(
-                  onPressed: _embedFallback, child: Text(tr('Play'))),
-            ]),
-          )
-        else if (_buffering && _error.isEmpty && stream != null)
-          const Center(child: CircularProgressIndicator(color: Colors.white)),
-        if (_error.isNotEmpty)
-          Center(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
-                Text(_error,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(color: Colors.white)),
-                const SizedBox(height: 14),
-                Wrap(spacing: 10, children: [
-                  FilledButton(
-                      onPressed: _embedFallback, child: Text(tr('Play'))),
-                  OutlinedButton(onPressed: _retry, child: Text(tr('Retry'))),
-                ]),
-              ]),
+        // Loading / buffering ring: only when the overlay is hidden;
+        // with the overlay it runs around the play button's edge.
+        if (!(_controls || _error.isNotEmpty) &&
+            _error.isEmpty &&
+            (_loading || (_buffering && stream != null)))
+          const Center(
+            child: SizedBox(
+              width: 68,
+              height: 68,
+              child: CircularProgressIndicator(
+                  color: Colors.white, strokeWidth: 3),
             ),
           ),
         if (_controls || _error.isNotEmpty) _overlay(item),
@@ -1594,17 +1615,55 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
             ),
           ),
         ),
-        const Spacer(),
-        // -10 / play-pause / +10 (old dp-mid).
-        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-          _roundBtn(Icons.replay_10, () => _seekBy(-10000)),
-          const SizedBox(width: 28),
-          _roundBtn(_playing ? Icons.pause : Icons.play_arrow, _togglePlay,
-              big: true),
-          const SizedBox(width: 28),
-          _roundBtn(Icons.forward_10, () => _seekBy(10000)),
-        ]),
-        const Spacer(),
+        // Middle area: either the transport row or the error block,
+        // never both, so nothing can overlap.
+        Expanded(
+          child: Center(
+            child: _error.isNotEmpty
+                ? Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      Text(_error,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600)),
+                      if (_lastErr.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(_lastErr,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                                color: Colors.white38, fontSize: 10.5)),
+                      ],
+                      const SizedBox(height: 18),
+                      Wrap(spacing: 10, runSpacing: 10, children: [
+                        FilledButton(
+                            onPressed: _embedFallback,
+                            child: Text(tr('Play'))),
+                        OutlinedButton(
+                            onPressed: _retry, child: Text(tr('Retry'))),
+                      ]),
+                    ]),
+                  )
+                : Column(mainAxisSize: MainAxisSize.min, children: [
+                    // -10 / play-pause / +10 (old dp-mid).
+                    Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                      _roundBtn(Icons.replay_10, () => _seekBy(-10000)),
+                      const SizedBox(width: 28),
+                      _playBtn(),
+                      const SizedBox(width: 28),
+                      _roundBtn(Icons.forward_10, () => _seekBy(10000)),
+                    ]),
+                    if (_loading) ...[
+                      const SizedBox(height: 22),
+                      FilledButton(
+                          onPressed: _embedFallback,
+                          child: Text(tr('Play'))),
+                    ],
+                  ]),
+          ),
+        ),
         Padding(
           padding: EdgeInsets.fromLTRB(14, 0, 14, pad.bottom + 14),
           child:
@@ -1745,18 +1804,45 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
     );
   }
 
+  /// Big play/pause button; while loading or buffering a white ring
+  /// runs around its edge (inside the button, not under it).
+  Widget _playBtn() {
+    final busy = _loading || (_buffering && _stream != null);
+    return SizedBox(
+      width: 76,
+      height: 76,
+      child: Stack(alignment: Alignment.center, children: [
+        _roundBtn(_playing ? Icons.pause : Icons.play_arrow, _togglePlay,
+            big: true),
+        if (busy)
+          const IgnorePointer(
+            child: SizedBox(
+              width: 76,
+              height: 76,
+              child: CircularProgressIndicator(
+                  color: Colors.white, strokeWidth: 3),
+            ),
+          ),
+      ]),
+    );
+  }
+
   Widget _roundBtn(IconData icon, VoidCallback onTap, {bool big = false}) =>
       GestureDetector(
         onTap: onTap,
-        child: Container(
-          width: big ? 68 : 54,
-          height: big ? 68 : 54,
-          decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: .35),
-            shape: BoxShape.circle,
-            border: Border.all(color: Colors.white24),
+        child: LiquidGlass(
+          radius: 999,
+          sigma: 10,
+          child: Container(
+            width: big ? 68 : 54,
+            height: big ? 68 : 54,
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: .18),
+              shape: BoxShape.circle,
+              border: Border.all(color: Colors.white24),
+            ),
+            child: Icon(icon, color: Colors.white, size: big ? 36 : 28),
           ),
-          child: Icon(icon, color: Colors.white, size: big ? 36 : 28),
         ),
       );
 
@@ -1779,12 +1865,12 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
           setState(() => _menu = _menu == menu ? null : menu);
           _showControls();
         },
-        child: Container(
+        child: LiquidGlass(radius: 999, sigma: 10, child: Container(
           height: 44,
           padding: const EdgeInsets.symmetric(horizontal: 6),
           decoration: BoxDecoration(
             gradient: active ? _playGrad : null,
-            color: active ? null : Colors.black.withValues(alpha: .45),
+            color: active ? null : Colors.black.withValues(alpha: .18),
             borderRadius: BorderRadius.circular(99),
             border: Border.all(color: Colors.white24),
           ),
@@ -1805,6 +1891,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
               ),
             ),
           ]),
+        ),
         ),
       );
 

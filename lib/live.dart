@@ -261,7 +261,7 @@ class _LiveScreenState extends State<LiveScreen> {
 
   Future<void> _renameCategory(String key) async {
     final text = TextEditingController(text: catName(key));
-    final name = await showDialog<String>(
+    final name = await showGlassDialog<String>(
       context: context,
       builder: (c) => AlertDialog(
         title: const Text('Rename category'),

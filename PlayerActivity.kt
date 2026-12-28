@@ -1725,11 +1725,11 @@ class PlayerActivity : Activity() {
 
     /** Translucent glass: circle or rounded rectangle; active = bright white (toggle on). */
     private fun glassBg(active: Boolean, oval: Boolean, radiusDp: Int = 22): GradientDrawable =
-        GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+        GradientDrawable(GradientDrawable.Orientation.TL_BR,
             if (active) intArrayOf(Color.argb(245, 255, 255, 255), Color.argb(228, 212, 212, 220))
-            else intArrayOf(Color.argb(28, 255, 255, 255), Color.argb(6, 255, 255, 255), Color.argb(30, 0, 0, 0))).apply {
+            else intArrayOf(Color.argb(64, 255, 255, 255), Color.argb(6, 255, 255, 255), Color.argb(34, 190, 215, 255))).apply {
             if (oval) shape = GradientDrawable.OVAL else cornerRadius = dp(radiusDp).toFloat()
-            setStroke(dp(1), Color.argb(if (active) 235 else 60, 255, 255, 255))
+            setStroke(dp(1), Color.argb(if (active) 235 else 95, 255, 255, 255))
         }
 
     /** Round glass icon button with a small press-scale (tactile feedback). */
@@ -2643,11 +2643,12 @@ class PlayerActivity : Activity() {
         sleeper.postDelayed(hideSwipe, 700L)
     }
 
-    private fun sheet() = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-        intArrayOf(Color.argb(165, 66, 58, 70), Color.argb(175, 22, 18, 26))).apply {
+    private fun sheet() = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+        intArrayOf(Color.argb(150, 120, 120, 135), Color.argb(150, 22, 20, 28),
+            Color.argb(150, 18, 18, 24), Color.argb(155, 60, 66, 86))).apply {
         cornerRadius = dp(26).toFloat()
         // Old menu frame is frosted/translucent, not near-solid.
-        setStroke(dp(1), Color.argb(100, 255, 255, 255))
+        setStroke(dp(1), Color.argb(135, 255, 255, 255))
     }
 
     private fun label(value: String, size: Float) = TextView(this).apply {

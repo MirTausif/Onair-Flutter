@@ -1531,7 +1531,7 @@ class _YouTubeState extends State<YouTubeScreen> {
 
   Future<void> _pasteLink() async {
     var text = '';
-    final ok = await showDialog<bool>(
+    final ok = await showGlassDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
         title: const Text('Play YouTube link'),
@@ -2391,4 +2391,23 @@ class _VideoPageState extends State<_VideoPage> {
       ),
     );
   }
+}
+
+/// Drama Rush hooks: the same segment probe and the on-device
+/// NewPipe engine the YouTube section already uses, exposed so the
+/// Drama player can reject dead links before ExoPlayer sees them.
+Future<bool?> probeYtStream(YtStream stream) => _probeStream(stream);
+
+Future<List<YtStream>> nativeYtStreams(String id) async {
+  final native = await _nativeYt('ytExtract', id);
+  return [
+    for (final m in native)
+      if (_cleanStreamUrl(_s(m['url'])))
+        YtStream(
+          _s(m['url']),
+          _s(m['label']).isNotEmpty ? _s(m['label']) : 'Auto',
+          null,
+          _cleanStreamUrl(_s(m['audioUrl'])) ? _s(m['audioUrl']) : null,
+        )
+  ];
 }

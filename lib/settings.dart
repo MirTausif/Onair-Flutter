@@ -96,7 +96,7 @@ class _SettingsState extends State<SettingsScreen> {
       if (r?['newer'] != true || link == null || link.isEmpty) {
         return _say(tr('No new update'));
       }
-      final yes = await showDialog<bool>(
+      final yes = await showGlassDialog<bool>(
         context: context,
         builder: (d) => AlertDialog(
           title: Text(tr('A new update is available')),
@@ -132,7 +132,7 @@ class _SettingsState extends State<SettingsScreen> {
   }
 
   Future<void> _clearInner() async {
-    final yes = await showDialog<bool>(
+    final yes = await showGlassDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
         title: Text(tr('Delete all data?')),
@@ -231,7 +231,7 @@ class _SettingsState extends State<SettingsScreen> {
   Future<void> _profileTap() async {
     if (_profileBusy) return;
     if (authMode.value == 'google') {
-      final String? action = await showDialog<String>(
+      final String? action = await showGlassDialog<String>(
         context: context,
         builder: (d) => AlertDialog(
           title: Text(profileName.value),
@@ -281,7 +281,7 @@ class _SettingsState extends State<SettingsScreen> {
       return;
     }
     if (code == 'cancelled') return;
-    await showDialog<void>(
+    await showGlassDialog<void>(
       context: context,
       builder: (d) => AlertDialog(
         title: Text(tr(code.startsWith('not_configured')
@@ -451,7 +451,7 @@ class _SettingsState extends State<SettingsScreen> {
     final repeat = TextEditingController();
     final answer = TextEditingController();
     final bool guest = authMode.value != 'google';
-    final ok = await showDialog<bool>(
+    final ok = await showGlassDialog<bool>(
       context: context,
       builder: (d) => StatefulBuilder(
         builder: (d, setD) => AlertDialog(
@@ -565,7 +565,7 @@ class _SettingsState extends State<SettingsScreen> {
       ctl.dispose();
       return;
     }
-    final link = await showDialog<String>(
+    final link = await showGlassDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
         title: Text(tr('Upload update link (admins only)')),
@@ -607,7 +607,7 @@ class _SettingsState extends State<SettingsScreen> {
 
   Future<void> _reportProblem() async {
     final ctl = TextEditingController();
-    final text = await showDialog<String>(
+    final text = await showGlassDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
         title: Text(tr('Report a problem')),
@@ -1234,7 +1234,7 @@ class _MyWebsitesState extends State<MyWebsitesScreen> {
 
   Future<void> _removeShared(Map e) async {
     if (!adminVerified.value) return;
-    final bool? yes = await showDialog<bool>(
+    final bool? yes = await showGlassDialog<bool>(
       context: context,
       builder: (BuildContext d) => AlertDialog(
         title: Text(tr('Remove this website for everyone?')),

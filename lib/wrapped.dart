@@ -133,7 +133,7 @@ class _WrappedState extends State<WrappedScreen> {
   }
 
   Future<void> _resetOnce() async {
-    final yes = await showDialog<bool>(
+    final yes = await showGlassDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
         title: Text(tr('Reset Wrapped data?')),

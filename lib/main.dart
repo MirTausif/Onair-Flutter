@@ -454,7 +454,7 @@ class _LoginScreenState extends State<_LoginScreen> {
     // dialog. Only not-configured / failed say so, honestly, with
     // already-translated copy (native error text is never shown).
     if (code == 'ok' || code == 'cancelled') return;
-    await showDialog<void>(
+    await showGlassDialog<void>(
       context: context,
       builder: (d) => AlertDialog(
         title: Text(tr(code.startsWith('not_configured')

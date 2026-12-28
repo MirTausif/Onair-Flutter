@@ -18,9 +18,10 @@ final _tmdbSize =
 const String kWorkerImageBase =
     'https://onair-ai.tausif01729.workers.dev';
 
-String workerWsrvUrl(String url, {int width = 720}) =>
+String workerWsrvUrl(String url, {int width = 720, String? referer}) =>
     '$kWorkerImageBase/wsrv?u=${Uri.encodeComponent(url)}'
-    '&w=$width&q=80';
+    '&w=$width&q=80'
+    '${referer == null || referer.isEmpty ? '' : '&r=${Uri.encodeComponent(referer)}'}';
 
 String _sized(String url, double? width) {
   if (width == null || !width.isFinite || width > 220) return url;
@@ -440,7 +441,7 @@ class DiskImage extends ImageProvider<DiskImage> {
             wsrvTried = true;
             try {
               final Uint8List bytes =
-                  await DiskImage(workerWsrvUrl(url))._bytes(chunks);
+                  await DiskImage(workerWsrvUrl(url, referer: headers?['Referer'] ?? headers?['referer']))._bytes(chunks);
               return await decode(
                   await ui.ImmutableBuffer.fromUint8List(bytes));
             } catch (_) {}
