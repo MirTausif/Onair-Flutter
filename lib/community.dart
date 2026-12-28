@@ -408,7 +408,7 @@ class _CommunityState extends State<CommunityScreen> {
   Future<void> _sendMedia(String kind) async {
     if (_blocked()) return;
     var text = '';
-    final url = await showDialog<String>(
+    final url = await showGlassDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
         title: Text(tr(kind == 'gif' ? 'Send a GIF link' : 'Send an image link')),
@@ -545,7 +545,7 @@ class _CommunityState extends State<CommunityScreen> {
       await drop(); // was the one exit that leaked the picked copy
       return;
     }
-    final bool? go = await showDialog<bool>(
+    final bool? go = await showGlassDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
         title: Text(tr('Send this image?')),
@@ -773,7 +773,7 @@ class _CommunityState extends State<CommunityScreen> {
     if (user == null) return;
     final name = TextEditingController(
         text: user!['name'] is String ? user!['name'] as String : '');
-    final action = await showDialog<String>(
+    final action = await showGlassDialog<String>(
       context: context,
       builder: (d) => AlertDialog(
         title: Text(tr('Profile')),
@@ -800,7 +800,7 @@ class _CommunityState extends State<CommunityScreen> {
   Future<void> _delete(Map m) async {
     if (m['del'] == true) return;
     if (m['uid'] != user?['uid'] && user?['admin'] != true) return;
-    final yes = await showDialog<bool>(
+    final yes = await showGlassDialog<bool>(
       context: context,
       builder: (d) => AlertDialog(
         title: Text(tr('Delete this message?')),
@@ -900,7 +900,7 @@ class _CommunityState extends State<CommunityScreen> {
     return (m.group(1)!, m.group(2)!);
   }
 
-  void _view(String url) => showDialog<void>(
+  void _view(String url) => showGlassDialog<void>(
         context: context,
         builder: (d) => GestureDetector(
           onTap: () => Navigator.pop(d),

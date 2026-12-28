@@ -30,8 +30,11 @@ void main() {
   vec2 centre = uRect.xy + uRect.zw * 0.5;
   vec2 halfSize = uRect.zw * 0.5;
   float radius = min(uParams.x, min(halfSize.x, halfSize.y));
-  float bezel = max(uParams.y, 1.0);
-  float disp = uParams.z;
+  // Short bars (nav): top and bottom bands must never meet in the
+  // middle, and the bend must stay below the fold-over limit, or
+  // the backdrop shows twice (split reflection).
+  float bezel = max(min(uParams.y, min(radius, min(halfSize.x, halfSize.y) * 0.65)), 1.0);
+  float disp = min(uParams.z, bezel * 0.40);
 
   vec2 p = px - centre;
   float sd = sdRoundRect(p, halfSize, radius);
@@ -55,9 +58,9 @@ void main() {
   // Dispersion: R/G/B bend by slightly different amounts, so
   // backdrop lines split into colour fringes at the rim.
   vec3 col;
-  col.r = sampleAt(px + offset * 1.18).r;
+  col.r = sampleAt(px + offset * 1.10).r;
   col.g = sampleAt(px + offset).g;
-  col.b = sampleAt(px + offset * 0.82).b;
+  col.b = sampleAt(px + offset * 0.90).b;
 
   // Saturation + slight lift so colour stays alive through glass.
   float lum = dot(col, vec3(0.299, 0.587, 0.114));
@@ -71,7 +74,12 @@ void main() {
   float spec = rimBand * (0.25 + 0.75 * facing * facing);
   float innerGlow = smoothstep(bezel, 0.0, -sd) * 0.10 *
       clamp(dot(normal, normalize(vec2(0.4, 0.9))), 0.0, 1.0);
-  col += vec3(spec * 0.85 + innerGlow);
+  // Second, softer glint on the opposite corner + thin colour
+  // edge (cool top-left, warm bottom-right) like real glass.
+  float back = clamp(dot(normal, normalize(vec2(0.55, 0.84))), 0.0, 1.0);
+  float edge = smoothstep(4.5 , 1.0, -sd) * step(sd, 0.0);
+  col += vec3(spec * 0.85 + innerGlow + rimBand * back * back * 0.45);
+  col += edge * (vec3(0.02, 0.06, 0.11) * facing + vec3(0.10, 0.04, 0.02) * back);
 
   fragColor = vec4(col, 1.0);
 }

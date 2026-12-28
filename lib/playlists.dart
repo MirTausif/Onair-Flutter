@@ -587,7 +587,7 @@ class _PlaylistState extends State<PlaylistSettings> {
 
   Future<String?> _askName(String title, String info, String start) async {
     final text = TextEditingController(text: start);
-    final result = await showDialog<String>(
+    final result = await showGlassDialog<String>(
       context: context,
       builder: (c) => AlertDialog(
         title: Text(title),

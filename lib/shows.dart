@@ -497,7 +497,7 @@ class _ShowsState extends State<ShowsScreen> {
         text: m?['p'] == true ? '10+' : '${m?['r'] ?? ''}');
     final poster = TextEditingController(text: '${m?['pp'] ?? ''}');
     var type = m?['ty'] == 'm' ? 'm' : 's';
-    final action = await showDialog<String>(
+    final action = await showGlassDialog<String>(
       context: context,
       builder: (c) => AlertDialog(
         title: Text(tr(m == null ? 'Add show' : 'Edit show')),
@@ -550,7 +550,7 @@ class _ShowsState extends State<ShowsScreen> {
     if (!mounted) return;
     if (action == 'delete') {
       // Destructive and synced: one stray tap must not delete.
-      final yes = await showDialog<bool>(
+      final yes = await showGlassDialog<bool>(
         context: context,
         builder: (c) => AlertDialog(
           title:
@@ -640,7 +640,7 @@ class _ShowsState extends State<ShowsScreen> {
         }
     ]);
     if (!mounted) return;
-    await showDialog<void>(
+    await showGlassDialog<void>(
       context: context,
       builder: (d) => AlertDialog(
         title: Text(tr('Export shows (JSON)')),
@@ -679,7 +679,7 @@ class _ShowsState extends State<ShowsScreen> {
     _importing = true;
     try {
       final ctrl = TextEditingController();
-      final ok = await showDialog<bool>(
+      final ok = await showGlassDialog<bool>(
         context: context,
         builder: (c) => AlertDialog(
           title: Text(tr('Import shows')),
