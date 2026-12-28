@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'api_sources.dart' show apiResolveSource, isApiSite;
 import 'bridge.dart';
 import 'data_server.dart';
 import 'i18n.dart' show tr;
@@ -57,10 +58,23 @@ const Map<String, ShowSite> showSites = {
   'animedekho': ShowSite('animedekho', 'AnimeDekho', 'https://animedekho.tv'),
   'animelok': ShowSite('animelok', 'AnimeLok', 'https://animelok.cc'),
   'hdplay4u': ShowSite('hdplay4u', 'HDPlay4u', 'https://hdplay4u.net'),
+  // API sources (2026-12-28): Worker-only lanes. Origin is the
+  // Worker origin, NEVER a provider origin (Ruposh rule:
+  // provider URL/key app theke ber kora jabe na). Display name
+  // only; resolve/search/play all go through api_sources.dart.
+  'apikaa': ShowSite('apikaa', 'KickAssAnime', kShowWorkerBase),
+  'apisalt': ShowSite('apisalt', 'AnimeSalt', kShowWorkerBase),
+  'apividlink': ShowSite('apividlink', 'VidLink', kShowWorkerBase),
+  'apiparadise': ShowSite('apiparadise', 'AnimeParadise', kShowWorkerBase),
+  'apidesidub': ShowSite('apidesidub', 'DesiDubAnime', kShowWorkerBase),
 };
 
 const Set<String> animeSites = {
   'anix', 'aniwatch', 'animesuge', 'animedekho', 'animelok', 'toonworld',
+  // Worker API anime lanes: isAnime/loading-row/pre-resolve
+  // behaviour follows the catalogue anime sites. VidLink is
+  // movie/series here, so it stays out.
+  'apikaa', 'apisalt', 'apiparadise', 'apidesidub',
 };
 
 /// One catalogue row: a title on one website.
@@ -367,6 +381,8 @@ class StreamOption {
     this.isDownload = false,
     this.episode = 0,
     this.season = 0,
+    this.audio = '',
+    this.subs = const <String>[],
   });
   // Mutable: HDPlay4u family collapse strips ' · Reserve' from
   // the proven winner's label in place (status/reserves below
@@ -379,6 +395,13 @@ class StreamOption {
   final bool isDownload;
   final int episode;
   final int season;
+  // Evidence-only audio label for THIS stream (API sources:
+  // every proven dub language, e.g. 'Hindi + Bangla + Tamil').
+  // Empty = derive from source/label as before, never invented.
+  final String audio;
+  // External subtitle tracks as 'label\turl' (Worker proxy URLs
+  // for API sources), threaded to MiniVariant.subs in show.dart.
+  final List<String> subs;
   // Probe dot, same language as adult: -1 checking, 0 proven
   // dead, 1 unverified (may play), 2 stream-proven. Green is
   // ONLY set from probeStreamUrl evidence.
@@ -2293,15 +2316,16 @@ int sourceRank(ShowSource s,
   }
   if (anime) {
     const order = [
-      'anix', 'aniwatch', 'animesuge', 'animedekho', 'animelok',
-      'toonworld', 'movielinkbd',
+      'anix', 'aniwatch', 'animesuge', 'apikaa', 'apisalt',
+      'animedekho', 'animelok', 'toonworld', 'movielinkbd',
+      'apiparadise', 'apidesidub',
     ];
     final i = order.indexOf(s.site);
     return i >= 0 ? i : 20;
   }
   const order = [
-    'katdrama', 'movielinkbd', 'hdplay4u', 'mlsbd', 'rtally', 'cinedoze',
-    'kaidrama',
+    'katdrama', 'movielinkbd', 'hdplay4u', 'mlsbd', 'rtally', 'apividlink',
+    'cinedoze', 'kaidrama',
     'kissasian', 'dramacool', 'koddo', 'movibd', 'moviekhhd',
     'anix', 'aniwatch', 'animesuge', 'animedekho', 'animelok', 'toonworld',
   ];
@@ -2356,6 +2380,10 @@ List<ShowSource> dedupeSources(List<ShowSource> list) {
 /// langs codes, meta, title, page slug or the server label itself.
 /// Unknown stays empty — a language is never invented for the menu.
 String showAudioLabel(ShowSource s, StreamOption o) {
+  // Per-stream proven audio wins (API multi-audio rows: one
+  // stream really carries Hindi + Bangla + Tamil + ..., and a
+  // KAA dub row must not inherit the sub row's Japanese).
+  if (o.audio.isNotEmpty) return o.audio;
   // HDPlay4u: each stream carries its OWN audio set (one title can
   // seat an English-only stream beside a Hindi+English one); the
   // resolver writes that stream's languages into its label after
@@ -10222,6 +10250,14 @@ Future<ResolveOutcome> _resolveSourceDetailedInner(ShowSource s,
   bool within(int sec) => watch.elapsed < Duration(seconds: sec);
   final effSeason = season > 0 ? season : s.season;
   var spec = specOptions(s, episode: episode, season: effSeason);
+  // API sources: one Worker call resolves + segment-verifies
+  // server-side and returns Worker proxy options only. No
+  // provider page is ever fetched by the app, no landing row
+  // can seat, and an honest empty outcome auto-nexts exactly
+  // like a failed website.
+  if (isApiSite(s.site)) {
+    return apiResolveSource(s, episode: episode, season: effSeason);
+  }
   // Anime sites first through their real route (AJAX/API/data-hash/
   // wp-json watch): specOptions only builds the episode-page URL
   // and the generic landing regex finds no stream on it. Exact-spec
@@ -12110,6 +12146,9 @@ _AiFilter _aiParseFilter(String norm, int yMax) {
     }
   }
   for (final site in showSites.values) {
+    // API lanes have no catalogue rows: naming one in Show AI
+    // must not filter the catalogue to an empty site.
+    if (isApiSite(site.key)) continue;
     if (has(showNorm(site.name)) || has(site.key)) {
       f.site = site.key;
       break;
@@ -12532,9 +12571,14 @@ Future<(String, List<ShowItem>)> askShowAiWithCards(
         String.fromCharCodes(t.runes.take(160))
   ];
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
-  try {
+  // Primary Worker AI lane, then Workers AI backup route
+  // (/ai-backup, env.AI binding server-side) when the primary
+  // lane errors/empties. Same body + same safe-answer filter.
+  Object? lastAiError;
+  for (final aiPath in const <String>[kShowAiPath, '/ai-backup']) {
+    try {
     final req =
-        await client.postUrl(Uri.parse('$kShowWorkerBase$kShowAiPath'));
+        await client.postUrl(Uri.parse('$kShowWorkerBase$aiPath'));
     req.headers.contentType = ContentType.json;
     req.add(utf8.encode(jsonEncode({
       'messages': tail,
@@ -12584,6 +12628,7 @@ Future<(String, List<ShowItem>)> askShowAiWithCards(
     if (data is Map) {
       final text = data['text'] ?? data['answer'] ?? data['reply'];
       if (text is String && text.trim().isNotEmpty) {
+        client.close(force: true);
         return (_showAiSafe(text.trim(), language),
             evidence?.cards ?? const <ShowItem>[]);
       }
@@ -12593,6 +12638,7 @@ Future<(String, List<ShowItem>)> askShowAiWithCards(
       if (choices is List && choices.isNotEmpty && choices.first is Map) {
         final msg = (choices.first as Map)['message'];
         if (msg is Map && msg['content'] is String) {
+          client.close(force: true);
           return (_showAiSafe(msg['content'] as String, language), evidence?.cards ?? const <ShowItem>[]);
         }
       }
@@ -12608,14 +12654,18 @@ Future<(String, List<ShowItem>)> askShowAiWithCards(
               if (p is Map && p['text'] is String) p['text'] as String,
           ].join();
           if (joined.trim().isNotEmpty) {
-            return (_showAiSafe(joined.trim(), language),
+            client.close(force: true);
+        return (_showAiSafe(joined.trim(), language),
                 evidence?.cards ?? const <ShowItem>[]);
           }
         }
       }
     }
     throw const FormatException('Empty AI answer');
-  } finally {
-    client.close(force: true);
+    } catch (e) {
+      lastAiError = e;
+    }
   }
+  client.close(force: true);
+  throw lastAiError ?? const FormatException('Empty AI answer');
 }
