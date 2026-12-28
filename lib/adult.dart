@@ -34,6 +34,7 @@ import 'theme.dart'
     show
         Glass,
         GlassSheet,
+        LiquidGlass,
         MarqueeRow,
         OnairBackground,
         OnairGlass,
@@ -8599,19 +8600,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
             ]),
             child: ClipRRect(
               borderRadius: r,
-              child: BackdropFilter(
-                // Pure liquid glass: saturate what is behind,
-                // then frost it — colours stay alive through
-                // the bar instead of going grey/black.
-                filter: ui.ImageFilter.compose(
-                  outer: const ui.ColorFilter.matrix(<double>[
-                    1.4722, -0.429, -0.0432, 0, 0, //
-                    -0.1278, 1.171, -0.0432, 0, 0, //
-                    -0.1278, -0.429, 1.5568, 0, 0, //
-                    0, 0, 0, 1, 0,
-                  ]),
-                  inner: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-                ),
+              child: LiquidGlass(radius: 999, sigma: 14, saturate: true,
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 260),
                   curve: Curves.easeOutCubic,
@@ -10771,8 +10760,7 @@ class _JavDetailState extends State<JavDetailScreen>
     }) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(999),
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+        child: LiquidGlass(radius: 999, sigma: 18,
           child: Material(
             color: Colors.transparent,
             child: InkWell(
@@ -11433,8 +11421,7 @@ class _JavDetailState extends State<JavDetailScreen>
                 left: 14,
                 top: MediaQuery.paddingOf(context).top + 10,
                 child: ClipOval(
-                  child: BackdropFilter(
-                    filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                  child: LiquidGlass(radius: 999, sigma: 14,
                     child: Material(
                       color: Colors.black.withValues(alpha: .38),
                       child: IconButton(
@@ -11453,8 +11440,7 @@ class _JavDetailState extends State<JavDetailScreen>
                   right: 14,
                   top: MediaQuery.paddingOf(context).top + 10,
                   child: ClipOval(
-                    child: BackdropFilter(
-                      filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                    child: LiquidGlass(radius: 999, sigma: 14,
                       child: Material(
                         color: Colors.black.withValues(alpha: .38),
                         child: PopupMenuButton<String>(
@@ -16356,8 +16342,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                     padding: const EdgeInsets.symmetric(horizontal: 26),
                     child: ClipRRect(
                 borderRadius: BorderRadius.circular(24),
-                child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(sigmaX: 8, sigmaY: 8),
+                child: LiquidGlass(radius: 24, sigma: 8,
                   child: Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
@@ -21534,8 +21519,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
       ),
       child: ClipRRect(
         borderRadius: radius,
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+        child: LiquidGlass(radius: 26, sigma: 18,
           child: Container(
             decoration: BoxDecoration(
               borderRadius: radius,
@@ -25610,16 +25594,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
           ]),
           child: ClipRRect(
             borderRadius: r,
-            child: BackdropFilter(
-              filter: ui.ImageFilter.compose(
-                outer: const ui.ColorFilter.matrix(<double>[
-                  1.4722, -0.429, -0.0432, 0, 0, //
-                  -0.1278, 1.171, -0.0432, 0, 0, //
-                  -0.1278, -0.429, 1.5568, 0, 0, //
-                  0, 0, 0, 1, 0,
-                ]),
-                inner: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-              ),
+            child: LiquidGlass(radius: 999, sigma: 14, saturate: true,
               child: Container(
                 height: h,
                 decoration: BoxDecoration(
