@@ -7191,8 +7191,7 @@ class _ShowDetailState extends State<ShowDetail> {
             left: 14,
             top: MediaQuery.paddingOf(context).top + 10,
             child: ClipOval(
-              child: BackdropFilter(
-                filter: ui.ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+              child: LiquidGlass(radius: 999, sigma: 14,
                 child: Material(
                   color: Colors.black.withValues(alpha: .38),
                   child: IconButton(

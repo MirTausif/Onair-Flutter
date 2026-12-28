@@ -43,7 +43,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data' show ByteData, BytesBuilder, Uint8List;
 import 'dart:ui' as ui
-    show ImageByteFormat, ImageFilter, instantiateImageCodec;
+    show ImageByteFormat, instantiateImageCodec;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
@@ -63,7 +63,7 @@ import 'manga_registry.dart' as reg;
 import 'manga_sources.dart' as src;
 import 'manga_translate.dart';
 import 'nav_logos.dart' show mangaWordmarkPng;
-import 'theme.dart' show gridCols, pushOnce;
+import 'theme.dart' show LiquidGlass, gridCols, pushOnce;
 
 /// UI-language string (Ruposh 2026-12-28): English selected =
 /// English only, Bangla/Japanese = whole string in that language.
@@ -5895,10 +5895,7 @@ class _MangaState extends State<MangaScreen> {
                                 child: ClipRRect(
                                   borderRadius:
                                       BorderRadius.circular(24),
-                                  child: BackdropFilter(
-                                    filter: ui.ImageFilter.blur(
-                                        sigmaX: _searchOpen ? 18 : 0,
-                                        sigmaY: _searchOpen ? 18 : 0),
+                                  child: LiquidGlass(radius: 24, sigma: _searchOpen ? 18 : 0,
                                     child: _searchOpen
                                     ? Row(children: <Widget>[
                                         const Padding(
@@ -7718,6 +7715,25 @@ class _MangaReaderState extends State<MangaReaderScreen>
     with SingleTickerProviderStateMixin {
   List<src.MangaPageImage> _pageImages = <src.MangaPageImage>[];
   Set<String> _pageKeys = <String>{};
+  // Lag fix: cache keys precomputed once per seat (hashing the
+  // URL+headers on every build/event was per-frame work), plus
+  // key->index for ready/progress events (was indexWhere over
+  // every page, hashing each key again).
+  List<String> _pageKeyList = <String>[];
+  Map<String, int> _keyIndex = <String, int>{};
+  // Chrome-only page label/slider tick: roll scrolling updates
+  // this instead of setState-ing the whole reader (which
+  // rebuilt every visible+cacheExtent page per page crossed).
+  final ValueNotifier<int> _pageTick = ValueNotifier<int>(0);
+  // Loading-% badge tick: byte progress repaints only the
+  // skeleton badge, never the whole reader (~7x/sec before).
+  final ValueNotifier<int> _loadTick = ValueNotifier<int>(0);
+  int _decodeWidth = 1080;
+  // Roll prefix heights cache for _onScroll binary search
+  // (was an O(pages) loop on every scroll tick).
+  List<double> _heightPrefix = <double>[];
+  double _heightPrefixWidth = -1;
+  int _heightPrefixAspectCount = -1;
   bool _busy = true;
   String _error = '';
   String _actualSourceId = '';
@@ -7792,9 +7808,10 @@ class _MangaReaderState extends State<MangaReaderScreen>
         (pf.MangaPageLoadProgress prog) {
       if (!mounted || !_pageKeys.contains(prog.key)) return;
       _loadProg[prog.key] = prog;
-      final int pi = _pageImages.indexWhere(
-          (src.MangaPageImage q) => pf.mangaPageCacheKey(q) == prog.key);
-      if (pi >= 0 && (pi - _page).abs() <= 1) setState(() {});
+      final int pi = _keyIndex[prog.key] ?? -1;
+      // Badge-only repaint; whole-reader setState here rebuilt
+      // every built page ~7x/sec while the next page loaded.
+      if (pi >= 0 && (pi - _page).abs() <= 1) _loadTick.value++;
     });
     _armChromeTimer();
     // Page bytes landing swap skeleton slots for pages; only
@@ -7802,13 +7819,16 @@ class _MangaReaderState extends State<MangaReaderScreen>
     _readySub = mangaPrefetcher.pageReady.listen(
         (pf.MangaPageReady ready) {
       if (!mounted || !_pageKeys.contains(ready.key)) return;
-      final int i = _pageImages.indexWhere(
-          (src.MangaPageImage p) =>
-              pf.mangaPageCacheKey(p) == ready.key);
+      final int i = _keyIndex[ready.key] ?? -1;
       _loadProg.remove(ready.key);
       if (i >= 0) _ensureAspect(i);
       if (i < 0 || (i - _page).abs() <= 2) setState(() {});
     });
+    // Decoded-page cache cap: Flutter's default 100MB of tall
+    // bitmaps pressures GC on the phone (scroll jank). 64MB /
+    // 48 entries keeps neighbours, evicts the far past.
+    PaintingBinding.instance.imageCache.maximumSizeBytes = 64 << 20;
+    PaintingBinding.instance.imageCache.maximumSize = 48;
     mangaRefreshMetered();
     _load();
   }
@@ -7830,6 +7850,8 @@ class _MangaReaderState extends State<MangaReaderScreen>
         _busy = false;
         _pageImages = <src.MangaPageImage>[];
         _pageKeys = <String>{};
+        _pageKeyList = <String>[];
+        _keyIndex = <String, int>{};
         _bubbles = const <MangaBubbleBox>[];
         _inpaintBg = const <Color?>[];
         _translatedPage = -1;
@@ -7885,6 +7907,8 @@ class _MangaReaderState extends State<MangaReaderScreen>
     _tapTimer?.cancel();
     _edgeTimer?.cancel();
     _loadSub?.cancel();
+    _pageTick.dispose();
+    _loadTick.dispose();
     _zoomAnim.dispose();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
         overlays: SystemUiOverlay.values);
@@ -7920,10 +7944,16 @@ class _MangaReaderState extends State<MangaReaderScreen>
             (MapEntry<int, src.MangaPageImage> e) =>
                 e.value.url == pages[e.key].url);
     _pageImages = pages;
-    _pageKeys = <String>{
+    _pageKeyList = <String>[
       for (final src.MangaPageImage p in pages)
         pf.mangaPageCacheKey(p),
+    ];
+    _pageKeys = _pageKeyList.toSet();
+    _keyIndex = <String, int>{
+      for (int i = 0; i < _pageKeyList.length; i++)
+        _pageKeyList[i]: i,
     };
+    _heightPrefixWidth = -1;
     _page = pages.isEmpty ? 0 : page.clamp(0, pages.length - 1);
     if (!samePages || _controller == null) {
       _controller?.dispose();
@@ -7959,6 +7989,8 @@ class _MangaReaderState extends State<MangaReaderScreen>
           _busy = false;
           _pageImages = <src.MangaPageImage>[];
           _pageKeys = <String>{};
+          _pageKeyList = <String>[];
+          _keyIndex = <String, int>{};
         });
       }
       return;
@@ -8049,6 +8081,8 @@ class _MangaReaderState extends State<MangaReaderScreen>
         _busy = false;
         _pageImages = <src.MangaPageImage>[];
         _pageKeys = <String>{};
+        _pageKeyList = <String>[];
+        _keyIndex = <String, int>{};
       });
       return;
     }
@@ -8115,7 +8149,9 @@ class _MangaReaderState extends State<MangaReaderScreen>
 
   void _onPageSettled(int i, {bool fromScroll = false}) {
     if (i == _page && fromScroll) return;
-    setState(() {
+    final bool hadOverlay =
+        _bubbles.isNotEmpty || _translateNote.isNotEmpty;
+    void apply() {
       _page = i;
       if (_translatedPage != i) {
         _bubbles = const <MangaBubbleBox>[];
@@ -8128,7 +8164,18 @@ class _MangaReaderState extends State<MangaReaderScreen>
         _zoomController.value = Matrix4.identity();
         _zoomed = false;
       }
-    });
+    }
+
+    if (fromScroll && _vertical && !hadOverlay) {
+      // Roll fling crosses pages constantly; a whole-reader
+      // setState rebuilt every visible+cache page each cross
+      // (the scroll lag). Chrome listens to _pageTick instead.
+      apply();
+      _pageTick.value = i;
+    } else {
+      setState(apply);
+      _pageTick.value = i;
+    }
     _ensureAspect(i);
     if (fromScroll) {
       // A fling crosses many pages; place writes debounce so
@@ -8149,12 +8196,24 @@ class _MangaReaderState extends State<MangaReaderScreen>
   double _pageHeight(int i, double width) =>
       width / (_pageAspect[i] ?? 0.66);
 
-  double _offsetForPage(int page, double width) {
-    double sum = 0;
-    for (int i = 0; i < page && i < _pageImages.length; i++) {
-      sum += _pageHeight(i, width);
+  List<double> _prefixHeights(double width) {
+    if (_heightPrefixWidth != width ||
+        _heightPrefixAspectCount != _pageAspect.length ||
+        _heightPrefix.length != _pageImages.length + 1) {
+      _heightPrefixWidth = width;
+      _heightPrefixAspectCount = _pageAspect.length;
+      _heightPrefix = List<double>.filled(_pageImages.length + 1, 0);
+      for (int i = 0; i < _pageImages.length; i++) {
+        _heightPrefix[i + 1] =
+            _heightPrefix[i] + _pageHeight(i, width);
+      }
     }
-    return sum;
+    return _heightPrefix;
+  }
+
+  double _offsetForPage(int page, double width) {
+    final List<double> pre = _prefixHeights(width);
+    return pre[page.clamp(0, _pageImages.length)];
   }
 
   void _restoreScroll() {
@@ -8188,24 +8247,37 @@ class _MangaReaderState extends State<MangaReaderScreen>
     if (_restoringScroll) return;
     final double width =
           MediaQuery.sizeOf(context).width * _rollScale;
-    double cum = 0;
-    int first = _pageImages.length - 1;
-    for (int i = 0; i < _pageImages.length; i++) {
-      final double h = _pageHeight(i, width);
-      if (offset < cum + h) {
-        first = i;
-        break;
+    // Binary search over cached prefix heights: this ran an
+    // O(pages) loop + a progress emit (string key + hash) on
+    // EVERY scroll tick.
+    final List<double> pre = _prefixHeights(width);
+    int lo = 0;
+    int hi = _pageImages.length - 1;
+    while (lo < hi) {
+      final int mid = (lo + hi) ~/ 2;
+      if (offset < pre[mid + 1]) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
       }
-      cum += h;
     }
-    if (first != _page) _onPageSettled(first, fromScroll: true);
+    final int first = lo;
+    final bool pageChanged = first != _page;
+    if (pageChanged) _onPageSettled(first, fromScroll: true);
     if (_srcTitle != null && _srcChapter != null) {
-      mangaPrefetcher.reportProgress(_session,
-          title: _srcTitle!,
-          chapter: _srcChapter!,
-          pageIndex: _page,
-          pageCount: _pageImages.length,
-          scrollOffset: offset);
+      final DateTime now = DateTime.now();
+      if (pageChanged ||
+          _lastScrollReportAt == null ||
+          now.difference(_lastScrollReportAt!).inMilliseconds >
+              500) {
+        _lastScrollReportAt = now;
+        mangaPrefetcher.reportProgress(_session,
+            title: _srcTitle!,
+            chapter: _srcChapter!,
+            pageIndex: _page,
+            pageCount: _pageImages.length,
+            scrollOffset: offset);
+      }
     }
   }
 
@@ -8235,6 +8307,8 @@ class _MangaReaderState extends State<MangaReaderScreen>
   bool _rollPanLock = false;
   Offset _panLockStart = Offset.zero;
   bool _pinchFrameQueued = false;
+  bool _panFrameQueued = false;
+  double? _pendingPanX;
   double? _pendingRollScale;
   double? _pendingRollPanX;
   double? _pendingRollOffset;
@@ -8276,8 +8350,8 @@ class _MangaReaderState extends State<MangaReaderScreen>
 
   int get _readyCount {
     int n = 0;
-    for (final src.MangaPageImage p in _pageImages) {
-      if (mangaPrefetcher.isPageCached(p, adult: _adultPages)) {
+    for (final String k in _pageKeyList) {
+      if (mangaPrefetcher.isPageKeyCached(k, adult: _adultPages)) {
         n++;
       }
     }
@@ -8289,7 +8363,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
   /// ready/total pages and the actual source name.
   Widget _loadBadge(int i) {
     final pf.MangaPageLoadProgress? prog =
-        _loadProg[pf.mangaPageCacheKey(_pageImages[i])];
+        i < _pageKeyList.length ? _loadProg[_pageKeyList[i]] : null;
     final double? frac = prog?.fraction;
     final String head = frac != null
         ? '${(frac * 100).round()}%'
@@ -8370,6 +8444,14 @@ class _MangaReaderState extends State<MangaReaderScreen>
     return out;
   }
 
+  /// Roll pan clamp: scaled strip covers viewport when zoomed
+  /// (pan in [w-w*scale, 0]), centred when smaller than viewport.
+  double _clampRollPan(double pan, double scale, double w) {
+    if (w <= 0) return 0;
+    if (scale <= 1) return w * (1 - scale) / 2;
+    return pan.clamp(w - w * scale, 0.0).toDouble();
+  }
+
   void _doubleTapZoomAt(Offset at, Size size) {
     if (_vertical) {
       final double fromS = _rollScale;
@@ -8377,16 +8459,16 @@ class _MangaReaderState extends State<MangaReaderScreen>
       final double toS = fromS > 1.05 ? 1.0 : 2.0;
       final double toX = toS == 1.0
           ? 0
-          : (at.dx - (at.dx - fromX) * (toS / fromS))
-              .clamp(size.width - size.width * toS, 0.0)
-              .toDouble();
+          : _clampRollPan(
+              at.dx - (at.dx - fromX) * (toS / fromS), toS, size.width);
       final double fromOff =
           _scrollController.hasClients ? _scrollController.offset : 0;
       _animateZoom((double t) {
         if (!mounted) return;
         setState(() {
           _rollScale = fromS + (toS - fromS) * t;
-          _rollPanX = fromX + (toX - fromX) * t;
+          _rollPanX = _clampRollPan(
+              fromX + (toX - fromX) * t, _rollScale, size.width);
           if (t >= 1 && ( _rollScale - 1).abs() < 0.02) {
             _rollScale = 1.0;
             _rollPanX = 0;
@@ -8485,10 +8567,25 @@ class _MangaReaderState extends State<MangaReaderScreen>
         setState(() => _rollPanLock = true);
       }
       if (_rollPanLock) {
-        final double nextX = (_rollPanX + e.localPosition.dx - prevPos.dx)
-            .clamp(size.width - size.width * _rollScale, 0.0)
-            .toDouble();
-        if (nextX != _rollPanX) setState(() => _rollPanX = nextX);
+        // Frame-coalesced like pinch: pointer moves outrun
+        // vsync and each setState rebuilt the strip.
+        final double base = _pendingPanX ?? _rollPanX;
+        _pendingPanX = _clampRollPan(
+            base + e.localPosition.dx - prevPos.dx,
+            _rollScale,
+            size.width);
+        if (!_panFrameQueued) {
+          _panFrameQueued = true;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _panFrameQueued = false;
+            if (!mounted || _pendingPanX == null) return;
+            final double nextX = _pendingPanX!;
+            _pendingPanX = null;
+            if (nextX != _rollPanX) {
+              setState(() => _rollPanX = nextX);
+            }
+          });
+        }
         return;
       }
     }
@@ -8507,11 +8604,10 @@ class _MangaReaderState extends State<MangaReaderScreen>
     // far faster than vsync and each setState rebuilt every
     // visible full-res page (the roll lag).
     _pendingRollScale = next.toDouble();
-    _pendingRollPanX = next <= 1
-        ? (size.width - size.width * next) / 2
-        : (focal.dx - (_pinchFocal.dx - _rollPanX) * ratio)
-            .clamp(size.width - size.width * next, 0.0)
-            .toDouble();
+    _pendingRollPanX = _clampRollPan(
+        focal.dx - (_pinchFocal.dx - _rollPanX) * ratio,
+        next.toDouble(),
+        size.width);
     if (_scrollController.hasClients && ratio != 1) {
       final double off = _scrollController.offset;
       _pendingRollOffset = (off + focal.dy) * ratio - focal.dy;
@@ -8634,38 +8730,139 @@ class _MangaReaderState extends State<MangaReaderScreen>
     }
   }
 
+  /// Aspect from the image HEADER bytes (PNG/JPEG/WebP/GIF/
+  /// BMP): no bitmap decode at all. The old path resolved
+  /// MemoryImage(bytes) with no size cap — a second FULL-RES
+  /// decode of every page beside the painted one, the single
+  /// biggest reader lag/OOM source. Returns null when the
+  /// header is unknown/truncated (caller falls back).
+  static int _sqrtInt(int v) {
+    if (v <= 0) return 0;
+    int lo = 1;
+    int hi = v < 46341 ? v : 46341;
+    while (lo < hi) {
+      final int mid = (lo + hi + 1) ~/ 2;
+      if (mid * mid <= v) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo;
+  }
+
+  static double? _headerAspect(Uint8List b) {
+    int be32(int o) =>
+        (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3];
+    int be16(int o) => (b[o] << 8) | b[o + 1];
+    int le16(int o) => b[o] | (b[o + 1] << 8);
+    int le24(int o) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16);
+    int le32(int o) =>
+        b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
+    double? ratio(int w, int h) =>
+        (w > 0 && h > 0 && w < 100000 && h < 100000) ? w / h : null;
+    try {
+      if (b.length >= 24 &&
+          b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E &&
+          b[3] == 0x47) {
+        return ratio(be32(16), be32(20)); // PNG IHDR
+      }
+      if (b.length >= 10 &&
+          b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46) {
+        return ratio(le16(6), le16(8)); // GIF
+      }
+      if (b.length >= 26 && b[0] == 0x42 && b[1] == 0x4D) {
+        return ratio(le32(18), le32(22).abs()); // BMP
+      }
+      if (b.length >= 21 &&
+          b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 &&
+          b[3] == 0x46 && b[8] == 0x57 && b[9] == 0x45 &&
+          b[10] == 0x42 && b[11] == 0x50) {
+        final String kind = String.fromCharCodes(b.sublist(12, 16));
+        if (kind == 'VP8X' && b.length >= 30) {
+          return ratio(le24(24) + 1, le24(27) + 1);
+        }
+        if (kind == 'VP8L' && b.length >= 25) {
+          final int v = le32(21);
+          return ratio((v & 0x3FFF) + 1, ((v >> 14) & 0x3FFF) + 1);
+        }
+        if (kind == 'VP8 ' && b.length >= 30) {
+          return ratio(le16(26) & 0x3FFF, le16(28) & 0x3FFF);
+        }
+        return null;
+      }
+      if (b.length >= 4 && b[0] == 0xFF && b[1] == 0xD8) {
+        int o = 2; // JPEG: walk segments to SOF0/1/2
+        while (o + 9 < b.length) {
+          if (b[o] != 0xFF) {
+            o++;
+            continue;
+          }
+          final int marker = b[o + 1];
+          if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+            return ratio(be16(o + 7), be16(o + 5));
+          }
+          if (marker == 0xD8 || marker == 0x01 ||
+              (marker >= 0xD0 && marker <= 0xD7)) {
+            o += 2;
+            continue;
+          }
+          final int len = be16(o + 2);
+          if (len < 2) return null;
+          o += 2 + len;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  void _seatAspect(int i, double aspect) {
+    if (_pageAspect[i] == aspect) return;
+    _pageAspect[i] = aspect;
+    _heightPrefixWidth = -1;
+    // Long-strip chapter opens in roll mode unless a mode was
+    // explicitly chosen (laneC). Only this switch rebuilds;
+    // plain aspect arrival no longer setStates the reader
+    // (slots read the header aspect synchronously in build).
+    if (!_vertical && !_modeExplicit && aspect < 0.4 && mounted) {
+      setState(() => _vertical = true);
+      _scrollRestored = false;
+      _restoreScroll();
+    }
+  }
+
   /// Aspect from the prefetched bytes themselves — never a
-  /// second download through DiskImage.
+  /// second download, and now never a full decode either.
   void _ensureAspect(int i) {
     if (i < 0 || i >= _pageImages.length) return;
     if (_pageAspect.containsKey(i) || !_aspectPending.add(i)) {
       return;
     }
-    final Uint8List? bytes = mangaPrefetcher
-        .pageBytesIfCached(_pageImages[i], adult: _adultPages);
+    final Uint8List? bytes = i < _pageKeyList.length
+        ? mangaPrefetcher.pageBytesPeekKey(_pageKeyList[i],
+            adult: _adultPages)
+        : null;
     if (bytes == null) {
       _aspectPending.remove(i);
       return; // pageReady re-asks when bytes land
     }
-    final ImageStream stream =
-        MemoryImage(bytes).resolve(const ImageConfiguration());
+    final double? aspect = _headerAspect(bytes);
+    if (aspect != null) {
+      _aspectPending.remove(i);
+      _seatAspect(i, aspect);
+      return;
+    }
+    // Unknown header (AVIF etc.): tiny 96px decode only.
+    final ImageStream stream = ResizeImage(MemoryImage(bytes),
+            width: 96)
+        .resolve(const ImageConfiguration());
     late final ImageStreamListener listener;
     listener = ImageStreamListener((ImageInfo info, bool _) {
       stream.removeListener(listener);
       _aspectPending.remove(i);
       final int w = info.image.width;
       final int h = info.image.height;
-      if (w > 0 && h > 0 && mounted) {
-        final double aspect = w / h;
-        setState(() => _pageAspect[i] = aspect);
-        // Long-strip chapter opens in roll mode unless a
-        // mode was explicitly chosen (laneC).
-        if (!_vertical && !_modeExplicit && aspect < 0.4) {
-          setState(() => _vertical = true);
-          _scrollRestored = false;
-          _restoreScroll();
-        }
-      }
+      if (w > 0 && h > 0 && mounted) _seatAspect(i, w / h);
     }, onError: (Object e, StackTrace? st) {
       stream.removeListener(listener);
       _aspectPending.remove(i);
@@ -9219,7 +9416,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
             fit: BoxFit.cover,
             width: double.infinity,
             height: double.infinity,
-            cacheWidth: 360,
+            cacheWidth: 216,
             errorBuilder:
                 (BuildContext c, Object e, StackTrace? s) =>
                     ColoredBox(
@@ -9262,15 +9459,21 @@ class _MangaReaderState extends State<MangaReaderScreen>
     // strip never shrinks to a contain column); tall page-mode
     // pages scroll vertically at full width; skeleton carries
     // the real loading-% badge.
-    final src.MangaPageImage page = _pageImages[i];
-    final Uint8List? bytes =
-        mangaPrefetcher.pageBytesIfCached(page, adult: _adultPages);
+    final Uint8List? bytes = i < _pageKeyList.length
+        ? mangaPrefetcher.pageBytesPeekKey(_pageKeyList[i],
+            adult: _adultPages)
+        : null;
     if (bytes == null) {
       final Widget skeleton = GestureDetector(
         onTap: () => _retryPage(i),
         child: Stack(fit: StackFit.expand, children: <Widget>[
           _coverSkeleton(),
-          _loadBadge(i),
+          // Badge repaints alone on byte progress.
+          ValueListenableBuilder<int>(
+            valueListenable: _loadTick,
+            builder: (BuildContext c, int _, Widget? __) =>
+                _loadBadge(i),
+          ),
         ]),
       );
       return vertical
@@ -9278,19 +9481,29 @@ class _MangaReaderState extends State<MangaReaderScreen>
               aspectRatio: _pageAspect[i] ?? 0.66, child: skeleton)
           : skeleton;
     }
-    final MediaQueryData mq = MediaQuery.of(context);
+    // Header aspect synchronously (no decode, no layout jump
+    // when _ensureAspect lands later).
+    double? slotAspect = _pageAspect[i];
+    if (slotAspect == null) {
+      slotAspect = _headerAspect(bytes);
+      if (slotAspect != null) _pageAspect[i] = slotAspect;
+    }
+    // Decode cap: ~1.15x screen pixels wide AND ~5MP total.
+    // Before: 1.5x/1920 wide with no pixel cap — a tall strip
+    // decoded to 1600x8000+ (50MB+ bitmap) per built page.
+    int decodeW = _decodeWidth;
+    if (slotAspect != null && slotAspect > 0) {
+      final int byPixels =
+          _sqrtInt((5000000 * slotAspect).round());
+      if (byPixels < decodeW) decodeW = byPixels.clamp(640, 1920);
+    }
     Widget pageImage = Image.memory(
       bytes,
       fit: BoxFit.fitWidth,
       width: double.infinity,
       gaplessPlayback: true,
-      // Decode cap ~1.5x screen pixels (max 1920): full-res
-      // 4000px bitmaps per page were the zoom/scroll lag;
-      // still sharp at 2.5x zoom on a phone.
-      cacheWidth: (mq.size.width * mq.devicePixelRatio * 1.5)
-          .round()
-          .clamp(1080, 1920),
-      filterQuality: FilterQuality.medium,
+      cacheWidth: decodeW,
+      filterQuality: FilterQuality.low,
       errorBuilder: (BuildContext c, Object e, StackTrace? s) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _onDecodeError(i);
@@ -9317,7 +9530,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
     }
     final bool showBoxes =
         i == _page && _translatedPage == i && _bubbles.isNotEmpty;
-    final double? aspect = _pageAspect[i];
+    final double? aspect = slotAspect;
     if (!showBoxes || aspect == null) {
       if (vertical) {
         return aspect == null
@@ -9445,9 +9658,19 @@ class _MangaReaderState extends State<MangaReaderScreen>
       final double w = box.maxWidth;
       return ClipRect(
         child: Transform.translate(
-          offset: Offset(_rollPanX, 0),
-          child: Align(
+          offset: Offset(_clampRollPan(_rollPanX, _rollScale, w), 0),
+          // OverflowBox, not Align+SizedBox: Align loosened but
+          // still capped the child at viewport width, so the
+          // strip never actually widened on zoom — double-tap
+          // only panned it left and the right half went black
+          // (phone screenshot 2026-12-28). OverflowBox lets the
+          // strip be w*scale wide inside the viewport.
+          child: OverflowBox(
             alignment: Alignment.topLeft,
+            minWidth: w * _rollScale,
+            maxWidth: w * _rollScale,
+            minHeight: box.maxHeight,
+            maxHeight: box.maxHeight,
             child: SizedBox(
               width: w * _rollScale,
               height: box.maxHeight,
@@ -9459,7 +9682,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
                 child: ListView.builder(
                   controller: _scrollController,
                   padding: EdgeInsets.zero,
-                  cacheExtent: box.maxHeight * 1.5,
+                  cacheExtent: box.maxHeight * 0.75,
                   physics: (_pinching || _rollPanLock)
                       ? const NeverScrollableScrollPhysics()
                       : const ClampingScrollPhysics(),
@@ -9624,6 +9847,10 @@ class _MangaReaderState extends State<MangaReaderScreen>
     // bottom chrome are sliding overlays (no layout jump);
     // middle tap hides them AND the phone status/navigation
     // bars (immersiveSticky), tap again restores everything.
+    final MediaQueryData mq = MediaQuery.of(context);
+    _decodeWidth = (mq.size.width * mq.devicePixelRatio * 1.15)
+        .round()
+        .clamp(900, 1440);
     final int ready = _readyCount;
     final int loadedPct = _pageImages.isEmpty
         ? 0
@@ -9687,7 +9914,12 @@ class _MangaReaderState extends State<MangaReaderScreen>
             left: 0,
             right: 0,
             top: _chromeVisible ? 0 : -140,
-            child: Container(
+            // Page label follows _pageTick (roll scroll does
+            // not setState the whole reader any more).
+            child: ValueListenableBuilder<int>(
+              valueListenable: _pageTick,
+              builder: (BuildContext c, int _, Widget? __) =>
+                  Container(
               color: const Color(0xE6000000),
               child: SafeArea(
                 bottom: false,
@@ -9749,6 +9981,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
                   ),
                 ]),
               ),
+                  ),
             ),
           ),
           if (_pageImages.isNotEmpty)
@@ -9758,7 +9991,10 @@ class _MangaReaderState extends State<MangaReaderScreen>
             left: 10,
             right: 10,
             bottom: _chromeVisible ? 12 : -190,
-            child: Container(
+            child: ValueListenableBuilder<int>(
+              valueListenable: _pageTick,
+              builder: (BuildContext c, int _, Widget? __) =>
+                  Container(
               padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
               decoration: BoxDecoration(
                 color: const Color(0xE6141416),
@@ -9843,6 +10079,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
                       ),
                     ]),
                   ]),
+                  ),
             ),
           ),
         ],
