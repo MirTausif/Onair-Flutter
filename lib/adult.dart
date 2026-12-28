@@ -41,7 +41,7 @@ import 'theme.dart'
         PosterSemantics,
         fontGrow,
         gridCols,
-        pushOnce;
+        pushOnce, showGlassDialog;
 
 /// Main Settings builder for the JAV hub gear (old jvsetGo exited
 /// the hub overlays to the main Settings tab and back restored the
@@ -388,7 +388,7 @@ Future<bool> _forgotAdultPin(BuildContext context) async {
   final String want = (await getPref('pinRecoveryA')) ?? '';
   if (!context.mounted) return false;
   if (question.isEmpty || want.isEmpty) {
-    await showDialog<void>(
+    await showGlassDialog<void>(
       context: context,
       builder: (BuildContext d) => AlertDialog(
         title: Text(tr('No recovery question is set')),
@@ -403,7 +403,7 @@ Future<bool> _forgotAdultPin(BuildContext context) async {
     return false;
   }
   final TextEditingController answer = TextEditingController();
-  final String? given = await showDialog<String>(
+  final String? given = await showGlassDialog<String>(
     context: context,
     builder: (BuildContext d) => AlertDialog(
       title: Text(tr('Forgot PIN?')),
@@ -442,7 +442,7 @@ Future<bool> _forgotAdultPin(BuildContext context) async {
   final TextEditingController pin = TextEditingController();
   final TextEditingController repeat = TextEditingController();
   String error = '';
-  final bool? ok = await showDialog<bool>(
+  final bool? ok = await showGlassDialog<bool>(
     context: context,
     builder: (BuildContext d) => StatefulBuilder(
       builder: (BuildContext d, StateSetter setD) => AlertDialog(
@@ -533,7 +533,7 @@ Future<bool> showAdultPinDialog(BuildContext context, String title) async {
   var wrong = false;
   var popped = false;
   var forgot = false;
-  final bool? ok = await showDialog<bool>(
+  final bool? ok = await showGlassDialog<bool>(
     context: context,
     builder: (BuildContext ctx) => StatefulBuilder(
       builder: (BuildContext ctx, StateSetter setLocal) {
@@ -4494,7 +4494,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                 borderRadius: BorderRadius.circular(18),
                 child: Container(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
                   decoration: BoxDecoration(
                     color: const Color(0xFF2A0A2E),
                     borderRadius: BorderRadius.circular(18),
@@ -4502,15 +4502,15 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                   ),
                   child: Row(children: <Widget>[
                     Container(
-                      width: 44,
-                      height: 44,
+                      width: 34,
+                      height: 34,
                       decoration: const BoxDecoration(
                         gradient: LinearGradient(colors: <Color>[
                           Color(0xFFFF2FB3), Color(0xFFC4128A)]),
                         shape: BoxShape.circle,
                       ),
                       child: const Icon(Icons.auto_awesome,
-                          color: Colors.white, size: 22),
+                          color: Colors.white, size: 18),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
@@ -4550,7 +4550,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                         softWrap: true,
                         style: const TextStyle(
                             color: Colors.white,
-                            fontSize: 14.5,
+                            fontSize: 13,
                             height: 1.25,
                             fontWeight: FontWeight.w700),
                       ),
@@ -4561,18 +4561,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               ),
             ),
           ],
-          // ONE reserved Verify slot (95): the SupJav row / Verify
-          // chips used to insert above Studios when a blocked site
-          // registered mid-scroll, pushing every row below down
-          // (first Studios tile cut mid-push) and collapsing again
-          // when cleared. The slot is always 56 high; the row or
-          // the chips fill it in place, clearing leaves it empty —
-          // Studios never moves. SupJav row only when SupJav truly
-          // answered blocked, is not verified, and is not already
-          // a chip; row + other chips = chips with SupJav first.
-          SizedBox(
-            height: 56,
-            child: ValueListenableBuilder<int>(
+          // Verify row takes space only when a site needs verify.
+          ValueListenableBuilder<int>(
               valueListenable: _VerifyState.rev,
               builder: (BuildContext c, int rev, Widget? w) {
                 final AdultSite sup = javSites
@@ -4587,7 +4577,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                 s.id != 'porntrex' &&
                 !_VerifyState.isOk(s.id));
                 if (hasChips) {
-                  return Align(
+                  return Container(
+                    height: 48,
                     alignment: Alignment.centerLeft,
                     child: _verifyChips(
                         supRow
@@ -4622,6 +4613,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                           },
                     child: Row(children: <Widget>[
                       Checkbox(
+                        visualDensity: VisualDensity.compact,
                         value: checking,
                         onChanged: checking
                             ? null
@@ -4644,12 +4636,12 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                                     tr('Verify · SupJav'),
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12),
                       )),
                     ]),
                   ),
                 );
               },
-            ),
           ),
           if (actressHit.isNotEmpty)
             ListTile(
@@ -4802,38 +4794,43 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // repaint dragged the whole header sliver with it.
     return RepaintBoundary(
         child: Container(
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-      padding: const EdgeInsets.fromLTRB(0, 8, 0, 6),
+      margin: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+      padding: const EdgeInsets.fromLTRB(0, 6, 0, 6),
       decoration: BoxDecoration(
         color: Colors.white.withValues(alpha: 0.04),
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(color: const Color(0x2EFF50C8)),
       ),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 0, 8, 6),
+              padding: const EdgeInsets.fromLTRB(12, 0, 8, 4),
               child: Row(children: <Widget>[
-                Container(width: 4, height: 20,
+                Container(width: 3, height: 16,
                     color: const Color(0xFFFF2FB3)),
                 const SizedBox(width: 8),
                 if (title == tr('Shorts')) ...<Widget>[
                   Container(
-                    width: 24, height: 24,
+                    width: 20, height: 20,
                     decoration: BoxDecoration(
                         color: const Color(0xFFE50914),
                         borderRadius: BorderRadius.circular(6)),
                     child: const Icon(Icons.play_arrow,
-                        color: Colors.white, size: 17),
+                        color: Colors.white, size: 14),
                   ),
                   const SizedBox(width: 7),
                 ],
                 Expanded(child: Text(title,
                     style: const TextStyle(
-                        fontSize: 17, fontWeight: FontWeight.w800,
+                        fontSize: 15, fontWeight: FontWeight.w800,
                         color: Colors.white))),
                 TextButton(
                     onPressed: onSeeAll,
+                    style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 28),
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        visualDensity: VisualDensity.compact,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
                     child: Text(seeAll == 'VIEW ALL' ? 'VIEW ALL →' : seeAll,
                         style: TextStyle(
                             color: seeAll == 'VIEW ALL'
@@ -4903,7 +4900,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
         JavCatalogue.instance.javStudios.take(24).toList();
     if (tiles.isEmpty) {
       return const SizedBox(
-          height: 72,
+          height: 60,
           child: Center(
               child: SizedBox(
                   width: 20,
@@ -4913,10 +4910,10 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // Old JAV hub marquee: single row, right-to-left, 24px/s
     // (data-d=1, data-v=24), looping with duplicated tiles.
     return MarqueeRow(
-      height: 72,
+      height: 60,
       direction: 1,
       speed: 24,
-      itemWidth: 80,
+      itemWidth: 68,
       itemCount: tiles.length,
       itemBuilder: (BuildContext c, int i) => Padding(
           padding: const EdgeInsets.only(right: 10),
@@ -4926,8 +4923,8 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
             // below duplicated the plain-text tile's own name
             // and truncated long studio names.
             child: SizedBox(
-              width: 70,
-              height: 72,
+              width: 60,
+              height: 60,
               child: _javStudioLogo(tiles[i], priority: i < 5),
             ),
           ),
@@ -4948,7 +4945,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
     // wrapping 1-vs-2 lines unevenly inside a fixed 104.
     final double nameH =
         MediaQuery.textScalerOf(context).scale(11) * 2 * 1.3;
-    final double rowH = 62 + nameH;
+    final double rowH = 54 + nameH;
     if (tiles.isEmpty) {
       // Same height as the loaded row: no layout jump when the
       // stars feed lands.
@@ -4979,7 +4976,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
               onTap: () => _push(ActressProfileScreen(
                   name: name, star: star, javTheme: true)),
               child: SizedBox(
-                width: 68,
+                width: 62,
                 child: Column(children: <Widget>[
                   Container(
                     decoration: BoxDecoration(
@@ -4998,13 +4995,13 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                     child: ClipOval(
                       key: ValueKey<String>('hubact:$name'),
                       child: SizedBox(
-                        width: 52,
-                        height: 52,
+                        width: 44,
+                        height: 44,
                         child: _starPhoto(star, cacheWidth: 192),
                       ),
                     ),
                   ),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: 3),
 SizedBox(
                     height: nameH,
                     child: Text(name,
@@ -5952,14 +5949,14 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
     // only flat surfaceContainerHighest boxes in the sections.
     return Glass(
       radius: 18,
-      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
+      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
       onTap: onTap,
       child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
             Container(
-              width: 46,
-              height: 46,
+              width: 38,
+              height: 38,
               decoration: BoxDecoration(
                 gradient: LinearGradient(
                     begin: Alignment.topLeft,
@@ -5967,23 +5964,23 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                     colors: old == null
                         ? <Color>[a, b]
                         : <Color>[_hexColor(old[1]), _hexColor(old[2])]),
-                borderRadius: BorderRadius.circular(16),
+                borderRadius: BorderRadius.circular(13),
               ),
               clipBehavior: Clip.antiAlias,
               child: label == 'JAV'
                   ? Image.memory(base64Decode(javTileB64),
-                      fit: BoxFit.cover, width: 46, height: 46)
+                      fit: BoxFit.cover, width: 38, height: 38)
                   : old != null && old[3].isNotEmpty
-                      ? Center(child: _OldTileIcon(old[3], size: 30))
-                      : Icon(icon, color: Colors.white, size: 27),
+                      ? Center(child: _OldTileIcon(old[3], size: 25))
+                      : Icon(icon, color: Colors.white, size: 22),
             ),
-            const SizedBox(height: 5),
-            Text(tr(label),
-                maxLines: 2,
-                textAlign: TextAlign.center,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                    fontSize: 13, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 4),
+            FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(tr(label),
+                    maxLines: 1,
+                    style: const TextStyle(
+                        fontSize: 12, fontWeight: FontWeight.w800))),
           ],
         ),
     );
@@ -5993,7 +5990,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
     return InkWell(
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
+        padding: const EdgeInsets.fromLTRB(14, 6, 14, 4),
         child: Row(
           children: <Widget>[
             Text(label,
@@ -6066,10 +6063,13 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
               child: GridView.count(
                 crossAxisCount: 3,
                 shrinkWrap: true,
+                // Without this GridView adds the status-bar and nav
+                // insets again: the big gaps above and below.
+                padding: EdgeInsets.zero,
                 physics: const NeverScrollableScrollPhysics(),
-                crossAxisSpacing: 10,
-                mainAxisSpacing: 10,
-                childAspectRatio: 1.08,
+                crossAxisSpacing: 8,
+                mainAxisSpacing: 8,
+                childAspectRatio: 1.3,
                 children: <Widget>[
                   _tile('Stars', Icons.star, const Color(0xFFFF4D6D),
                       const Color(0xFF8A2BE2),
@@ -6107,7 +6107,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                   // block from one text line to 184px and shove
                   // every category row down mid-scroll.
                   SizedBox(
-                    height: 158,
+                    height: 146,
                     child: Padding(
                       padding:
                           const EdgeInsets.symmetric(horizontal: 14),
@@ -6131,10 +6131,10 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                       padding:
                           EdgeInsets.only(bottom: row == 0 ? 6 : 0),
                       child: MarqueeRow(
-                      height: 76,
+                      height: 70,
                       direction: row == 0 ? -1 : 1,
                       speed: row == 0 ? 22 : 26,
-                      itemWidth: 82,
+                      itemWidth: 76,
                       itemCount: row == 0
                           ? (strip.length > 12 ? 12 : strip.length)
                           : (strip.length > 12 ? strip.length - 12 : 0),
@@ -6150,7 +6150,7 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
                               onTap: () =>
                                   _push(_PlatformSearchScreen(name: name)),
                               child: SizedBox(
-                                width: 72,
+                                width: 66,
                                 child: Column(
                                   children: <Widget>[
                                     Expanded(
@@ -8411,7 +8411,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
       return;
     }
     BuildContext? dialogCtx;
-    showDialog<void>(
+    showGlassDialog<void>(
       context: context,
       builder: (BuildContext c) {
         dialogCtx = c;
@@ -9344,7 +9344,7 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
     final String title = '${g['t'] ?? ''}';
     final String source = '${g['src'] ?? ''}';
     if (!url.startsWith('http')) return;
-    showDialog<void>(
+    showGlassDialog<void>(
       context: context,
         builder: (_) => const Center(child: CircularProgressIndicator()),
     );
@@ -14380,7 +14380,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     if (!AdultGate.open) return;
     List<String> photos = g.preloaded;
     if (photos.isEmpty) {
-      showDialog<void>(
+      showGlassDialog<void>(
         context: context,
             builder: (_) => const Center(child: CircularProgressIndicator()),
       );
@@ -29450,7 +29450,7 @@ class _ExProfileSetupState extends State<_ExProfileSetup> {
         if (options.length >= 90) break;
       }
     }
-    final String? picked = await showDialog<String>(
+    final String? picked = await showGlassDialog<String>(
       context: context,
       builder: (BuildContext context) => AlertDialog(
         title: const Text('Choose profile picture'),
@@ -31707,7 +31707,7 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
     if (!AdultGate.open) return;
     final TextEditingController box =
         TextEditingController(text: _query);
-    final String? q = await showDialog<String>(
+    final String? q = await showGlassDialog<String>(
       context: context,
       builder: (BuildContext c) => AlertDialog(
         title: const Text('Search reels'),
@@ -32269,7 +32269,7 @@ class _HubShortsRowState extends State<_HubShortsRow> {
       final int pages = (widget.items.length / 4).ceil();
       return Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
         SizedBox(
-          height: w * 1.45,
+          height: w * 1.3,
           child: ListView.builder(
             controller: _sc,
             scrollDirection: Axis.horizontal,
