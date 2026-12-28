@@ -115,7 +115,9 @@ Future<List<ShowItem>> apiSearchItems(String query,
     'kind': anime ? 'anime' : 'movie',
     'q': q,
   });
-  final json = await _apiGetJson(uri, timeout: const Duration(seconds: 16));
+  // 25s: live Worker search measured 14s on slow egress
+  // (2026-12-28); 16s discarded real API cards on the phone.
+  final json = await _apiGetJson(uri, timeout: const Duration(seconds: 25));
   if (json == null || json['ok'] != true || json['items'] is! List) {
     return const <ShowItem>[];
   }
@@ -334,7 +336,7 @@ Future<ResolveOutcome> apiResolveSource(ShowSource s,
   // run server-side; movie VidLink must stay inside the detail
   // primary cap, so its Worker budgets are tighter.
   final json = await _apiGetJson(uri,
-      timeout: Duration(seconds: s.type == 'anime' ? 32 : 15));
+      timeout: Duration(seconds: s.type == 'anime' ? 45 : 20));
   if (json == null) {
     return ResolveOutcome(const <StreamOption>[],
         note: '${s.siteName} is not responding (timeout).');

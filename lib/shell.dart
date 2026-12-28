@@ -981,11 +981,7 @@ class _NavBarState extends State<_NavBar> {
           ]),
           child: ClipRRect(
             borderRadius: r,
-            child: BackdropFilter(
-              // Sigma 12, not 18: this blur re-runs over scrolling
-              // content every frame; 12 keeps the frosted look at
-              // roughly half the GPU cost on a 120Hz panel.
-              filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+            child: LiquidGlass(radius: 26, sigma: 12,
               child: CustomPaint(
                 foregroundPainter: GlassEdge(26, dark: dark),
                 child: Container(

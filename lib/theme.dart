@@ -1,4 +1,4 @@
-import 'dart:ui' show ImageFilter;
+import 'dart:ui' show FragmentProgram, FragmentShader, ImageFilter;
 
 import 'package:flutter/material.dart';
 
@@ -775,6 +775,136 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
   );
 }
 
+
+/// Real liquid glass (Ruposh reference videos 2026-12-28): sharp
+/// centre, rim refraction + dispersion + specular, via the
+/// Impeller fragment shader in shaders/liquid_glass.frag. This
+/// replaces every plain BackdropFilter blur in the app (nav,
+/// search pills, JAV Trailer/Play Now, sheets, close buttons).
+/// Fallback where the shader cannot run (Skia / load failure /
+/// Lite graphics): the old frost blur at the same sigma, so no
+/// surface ever goes blank. Perf: one small-sigma blur pass
+/// (sigma/4, centre stays sharp like the videos) + one shader
+/// pass with 3 taps, only on surfaces that already paid for a
+/// backdrop blur — never per scrolling card.
+class LiquidGlass extends StatefulWidget {
+  const LiquidGlass({
+    super.key,
+    required this.child,
+    this.radius = 24,
+    this.sigma = 14,
+    this.saturate = false,
+  });
+  final Widget child;
+
+  /// Corner radius of the glass body (999 = pill / oval).
+  final double radius;
+
+  /// Old blur sigma for this surface; drives frost + fallback.
+  final double sigma;
+
+  /// Extra colour saturation (search pills over posters).
+  final bool saturate;
+
+  static FragmentProgram? _program;
+  static Future<FragmentProgram?>? _loading;
+
+  static Future<FragmentProgram?> _load() {
+    if (_program != null) return Future.value(_program);
+    return _loading ??= () async {
+      try {
+        _program =
+            await FragmentProgram.fromAsset('shaders/liquid_glass.frag');
+      } catch (_) {
+        _program = null; // fallback blur forever, never crash
+      }
+      return _program;
+    }();
+  }
+
+  @override
+  State<LiquidGlass> createState() => _LiquidGlassState();
+}
+
+class _LiquidGlassState extends State<LiquidGlass> {
+  final _key = GlobalKey();
+  FragmentShader? _shader;
+  Rect? _rect; // global logical rect of the glass body
+
+  @override
+  void initState() {
+    super.initState();
+    if (ImageFilter.isShaderFilterSupported) {
+      LiquidGlass._load().then((program) {
+        if (mounted && program != null) {
+          setState(() => _shader = program.fragmentShader());
+        }
+      });
+    }
+  }
+
+  void _measure() {
+    final box = _key.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final rect = box.localToGlobal(Offset.zero) & box.size;
+    if (_rect == null ||
+        (rect.left - _rect!.left).abs() > .5 ||
+        (rect.top - _rect!.top).abs() > .5 ||
+        (rect.width - _rect!.width).abs() > .5 ||
+        (rect.height - _rect!.height).abs() > .5) {
+      if (mounted) setState(() => _rect = rect);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Rect can move (search morph, sheet slide): re-measure after
+    // layout; setState only fires when it actually changed.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
+    final r = BorderRadius.circular(widget.radius);
+    final shader = _shader;
+    final rect = _rect;
+    final lite = gfxOf(context) == 'lite';
+    if (shader == null || rect == null || lite) {
+      return ClipRRect(
+        borderRadius: r,
+        child: BackdropFilter(
+          key: _key,
+          filter: ImageFilter.blur(
+              sigmaX: widget.sigma, sigmaY: widget.sigma),
+          child: widget.child,
+        ),
+      );
+    }
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final bezel = (widget.radius.clamp(10, 26)).toDouble();
+    shader
+      ..setFloat(2, rect.left * dpr)
+      ..setFloat(3, rect.top * dpr)
+      ..setFloat(4, rect.width * dpr)
+      ..setFloat(5, rect.height * dpr)
+      ..setFloat(6, widget.radius * dpr)
+      ..setFloat(7, bezel * dpr)
+      ..setFloat(8, 14 * dpr) // displacement: rim bend strength
+      ..setFloat(9, widget.saturate ? 1.45 : 1.22);
+    // Blur first (ancestor), refract second (descendant filters
+    // everything painted so far): small sigma keeps the centre
+    // sharp, the shader bends only the bezel band.
+    final frost = (widget.sigma / 4).clamp(2.0, 5.0);
+    return ClipRRect(
+      borderRadius: r,
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: frost, sigmaY: frost),
+        child: BackdropFilter(
+          key: _key,
+          filter: ImageFilter.shader(shader),
+          child: widget.child,
+        ),
+      ),
+    );
+  }
+}
+
 /// Frosted wrapper for ONE sheet/dialog surface: the only places
 /// (with the nav bar) that pay for a real BackdropFilter, per the
 /// perf rule — scrolling cards never blur. High + Liquid Glass
@@ -801,8 +931,9 @@ class GlassSheet extends StatelessWidget {
         : BorderRadius.circular(radius);
     return ClipRRect(
       borderRadius: r,
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+      child: LiquidGlass(
+        radius: radius,
+        sigma: 18,
         child: CustomPaint(
           foregroundPainter: GlassEdge(radius,
               dark: Theme.of(context).brightness == Brightness.dark),
@@ -1240,6 +1371,19 @@ class GlassEdge extends CustomPainter {
                   ],
           ).createShader(rect));
     if (simple) return;
+    // Dispersion fringe: cyan/magenta hairlines hugging the rim,
+    // like the colour split at the edge in the reference videos.
+    for (final (deflate, color) in [
+      (0.2, const Color(0x2E22D3EE)),
+      (1.3, const Color(0x24F472B6)),
+    ]) {
+      canvas.drawRRect(
+          RRect.fromRectAndRadius(rect.deflate(deflate), r),
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 0.8
+            ..color = color);
+    }
     // Inner refraction: clear at the top, coloured at the bottom.
     canvas.drawRRect(
         RRect.fromRectAndRadius(rect.deflate(1.8), r),

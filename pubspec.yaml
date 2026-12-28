@@ -18,6 +18,8 @@ dependencies:
 
 flutter:
   uses-material-design: true
+  shaders:
+    - shaders/liquid_glass.frag
   # Server catalogues (2026-12-27 final merge, staged NOT pushed):
   # full JAV/Show/Stars/xMovies/indian+adult logos/Exclusive-local
   # datasets come from the onair-data Worker shards + disk cache

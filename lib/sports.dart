@@ -14,7 +14,13 @@ import 'show.dart' show getJson;
 /// Tapping a live card opens its embed fullscreen in the in-app
 /// browser (ad blocker on, back returns here); multiple sources
 /// get a source picker. Upcoming cards show the start time.
-const _api = 'https://onair-ai.tausif01729.workers.dev/sports'; // Worker proxy, API not in app
+// Worker proxies, provider API not in app. Two Workers carry the
+// same /sports route; whichever is deployed answers (2026-12-28:
+// onair-ai deploy was pending, so Sports loaded nothing).
+const _apis = [
+  'https://onair-ai.tausif01729.workers.dev/sports',
+  'https://onair-sport-live.tausif01729.workers.dev/sports',
+];
 
 String _s(dynamic v) => v == null ? '' : '$v';
 int _n(dynamic v) => v is num ? v.toInt() : int.tryParse(_s(v)) ?? 0;
@@ -79,17 +85,23 @@ class _SportsScreenState extends State<SportsScreen> {
   Future<void> _load({bool quiet = false}) async {
     if (!quiet && mounted) setState(() => _loading = true);
     try {
-      final j = await getJson(Uri.parse(_api));
-      final cats = j is Map ? j['streams'] : null;
-      final out = <_Ev>[];
-      if (cats is List) {
-        for (final c in cats) {
-          if (c is! Map) continue;
-          final cat = _s(c['category']);
-          for (final x in (c['streams'] as List? ?? const [])) {
-            if (x is Map) out.add(_Ev(x, cat));
+      var out = <_Ev>[];
+      for (final api in _apis) {
+        try {
+          final j = await getJson(Uri.parse(api));
+          final cats = j is Map ? j['streams'] : null;
+          if (cats is List) {
+            for (final c in cats) {
+              if (c is! Map) continue;
+              final cat = _s(c['category']);
+              for (final x in (c['streams'] as List? ?? const [])) {
+                if (x is Map) out.add(_Ev(x, cat));
+              }
+            }
           }
-        }
+        } catch (_) {}
+        if (out.isNotEmpty) break;
+        out = <_Ev>[];
       }
       if (!mounted) return;
       setState(() {
@@ -132,7 +144,9 @@ class _SportsScreenState extends State<SportsScreen> {
       play([m], ['${e.name} · ${_s(s['name'])}'], 0,
           referer: 'https://ondemand.st/');
     } else {
-      browse(_s(s['embed']), hideBar: true, returnToCaller: true);
+      // No hideBar: hideBar+returnToCaller bounced straight back
+      // on phone (DramaRush d03a826); proven path shows the bar.
+      browse(_s(s['embed']), returnToCaller: true);
     }
   }
 
