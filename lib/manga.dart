@@ -7791,7 +7791,10 @@ class _MangaReaderState extends State<MangaReaderScreen>
     _loadSub = mangaPrefetcher.pageLoadProgress.listen(
         (pf.MangaPageLoadProgress prog) {
       if (!mounted || !_pageKeys.contains(prog.key)) return;
-      setState(() => _loadProg[prog.key] = prog);
+      _loadProg[prog.key] = prog;
+      final int pi = _pageImages.indexWhere(
+          (src.MangaPageImage q) => pf.mangaPageCacheKey(q) == prog.key);
+      if (pi >= 0 && (pi - _page).abs() <= 1) setState(() {});
     });
     _armChromeTimer();
     // Page bytes landing swap skeleton slots for pages; only
@@ -7804,7 +7807,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
               pf.mangaPageCacheKey(p) == ready.key);
       _loadProg.remove(ready.key);
       if (i >= 0) _ensureAspect(i);
-      setState(() {});
+      if (i < 0 || (i - _page).abs() <= 2) setState(() {});
     });
     mangaRefreshMetered();
     _load();
@@ -7855,7 +7858,12 @@ class _MangaReaderState extends State<MangaReaderScreen>
     AdultGate.unlockTick.removeListener(_gateChanged);
     _readySub?.cancel();
     // Report final place before leaving cancels the session.
-    if (_srcTitle != null && _srcChapter != null) {
+    final DateTime nowR = DateTime.now();
+    if (_srcTitle != null &&
+        _srcChapter != null &&
+        (_lastScrollReportAt == null ||
+            nowR.difference(_lastScrollReportAt!).inMilliseconds > 300)) {
+      _lastScrollReportAt = nowR;
       mangaPrefetcher.reportProgress(_session,
           title: _srcTitle!,
           chapter: _srcChapter!,
@@ -8223,6 +8231,14 @@ class _MangaReaderState extends State<MangaReaderScreen>
   double _pinchStartScale = 1.0;
   Offset _pinchFocal = Offset.zero;
   DateTime? _lastMiddleTapAt;
+  Size _readerSize = Size.zero;
+  bool _rollPanLock = false;
+  Offset _panLockStart = Offset.zero;
+  bool _pinchFrameQueued = false;
+  double? _pendingRollScale;
+  double? _pendingRollPanX;
+  double? _pendingRollOffset;
+  DateTime? _lastScrollReportAt;
   Offset _lastMiddleTapPos = Offset.zero;
   late final AnimationController _zoomAnim;
   void Function(double)? _animStep;
@@ -8319,10 +8335,39 @@ class _MangaReaderState extends State<MangaReaderScreen>
   }
 
   void _animateZoom(void Function(double t) step) {
-    _animStep = step;
+    _animStep = (double t) => step(Curves.easeOutCubic.transform(t));
     _zoomAnim
       ..reset()
       ..forward();
+  }
+
+  /// Clamp page-mode zoom so the scaled page never leaves a
+  /// black void: cover the viewport where the page is larger,
+  /// stay centred where it is smaller (zoom-out included).
+  Matrix4 _clampZoom(Matrix4 m) {
+    final Size vp = _readerSize;
+    if (vp.isEmpty) return m;
+    final double sc = m.getMaxScaleOnAxis();
+    final double? aspect = _pageAspect[_page];
+    double w = vp.width;
+    double h = aspect == null ? vp.height : w / aspect;
+    if (aspect != null && aspect >= 0.45 && h > vp.height) {
+      h = vp.height;
+      w = h * aspect;
+    }
+    double clampAxis(double t, double view, double page) {
+      final double scaled = page * sc;
+      if (scaled <= view) return view * (1 - sc) / 2;
+      final double lo = view - sc * (view + page) / 2;
+      final double hi = -sc * (view - page) / 2;
+      return t.clamp(lo, hi).toDouble();
+    }
+    final Matrix4 out = m.clone();
+    out.setTranslationRaw(
+        clampAxis(m.storage[12], vp.width, w),
+        clampAxis(m.storage[13], vp.height, h),
+        0);
+    return out;
   }
 
   void _doubleTapZoomAt(Offset at, Size size) {
@@ -8362,13 +8407,13 @@ class _MangaReaderState extends State<MangaReaderScreen>
     final Matrix4 from = _zoomController.value.clone();
     final Matrix4 to = zoomed
         ? Matrix4.identity()
-        : (Matrix4.identity()
+        : _clampZoom(Matrix4.identity()
           ..translate(at.dx * (1 - scale), at.dy * (1 - scale))
           ..scale(scale));
     final Matrix4Tween tween = Matrix4Tween(begin: from, end: to);
     _animateZoom((double t) {
       if (!mounted) return;
-      _zoomController.value = tween.transform(t);
+      _zoomController.value = _clampZoom(tween.transform(t));
       if (t >= 1) setState(() => _zoomed = !zoomed);
     });
   }
@@ -8411,6 +8456,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
   void _onPointerDown(PointerDownEvent e) {
     _pointers[e.pointer] = e.localPosition;
     if (_pointers.length == 1) {
+      _panLockStart = e.localPosition;
       _downPos = e.localPosition;
       _downAt = DateTime.now();
       _pinching = false;
@@ -8426,7 +8472,26 @@ class _MangaReaderState extends State<MangaReaderScreen>
 
   void _onPointerMove(PointerMoveEvent e, Size size) {
     if (!_pointers.containsKey(e.pointer)) return;
+    final Offset prevPos = _pointers[e.pointer]!;
     _pointers[e.pointer] = e.localPosition;
+    if (_vertical && _pointers.length == 1 && _rollScale > 1.01) {
+      // Zoomed roll: horizontal drag pans the strip; once the
+      // drag is clearly horizontal, lock vertical scroll so
+      // the two never fight (lag/jitter root).
+      final Offset d = e.localPosition - _panLockStart;
+      if (!_rollPanLock &&
+          d.dx.abs() > 14 &&
+          d.dx.abs() > d.dy.abs() * 1.4) {
+        setState(() => _rollPanLock = true);
+      }
+      if (_rollPanLock) {
+        final double nextX = (_rollPanX + e.localPosition.dx - prevPos.dx)
+            .clamp(size.width - size.width * _rollScale, 0.0)
+            .toDouble();
+        if (nextX != _rollPanX) setState(() => _rollPanX = nextX);
+        return;
+      }
+    }
     if (!_vertical || _pointers.length != 2 || _pinchStartDist <= 0) {
       return;
     }
@@ -8438,24 +8503,44 @@ class _MangaReaderState extends State<MangaReaderScreen>
         (_pinchStartScale * dist / _pinchStartDist).clamp(0.35, 2.5);
     if ((next - 1).abs() < 0.03) next = 1.0; // snap exact full width
     final double ratio = next / old;
-    setState(() {
-      _rollScale = next.toDouble();
-      // Anchor the strip under the fingers, clamp pan.
-      _rollPanX = next <= 1
-          ? (size.width - size.width * next) / 2
-          : (focal.dx - (_pinchFocal.dx - _rollPanX) * ratio)
-              .clamp(size.width - size.width * next, 0.0)
-              .toDouble();
-    });
-    _pinchFocal = focal;
+    // Coalesce to one rebuild per frame: pointer moves fire
+    // far faster than vsync and each setState rebuilt every
+    // visible full-res page (the roll lag).
+    _pendingRollScale = next.toDouble();
+    _pendingRollPanX = next <= 1
+        ? (size.width - size.width * next) / 2
+        : (focal.dx - (_pinchFocal.dx - _rollPanX) * ratio)
+            .clamp(size.width - size.width * next, 0.0)
+            .toDouble();
     if (_scrollController.hasClients && ratio != 1) {
       final double off = _scrollController.offset;
-      _scrollController.jumpTo(((off + focal.dy) * ratio - focal.dy)
-          .clamp(0, _scrollController.position.maxScrollExtent));
+      _pendingRollOffset = (off + focal.dy) * ratio - focal.dy;
+    }
+    _pinchFocal = focal;
+    if (!_pinchFrameQueued) {
+      _pinchFrameQueued = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _pinchFrameQueued = false;
+        if (!mounted || _pendingRollScale == null) return;
+        setState(() {
+          _rollScale = _pendingRollScale!;
+          _rollPanX = _pendingRollPanX ?? _rollPanX;
+        });
+        _pendingRollScale = null;
+        _pendingRollPanX = null;
+        if (_pendingRollOffset != null && _scrollController.hasClients) {
+          _scrollController.jumpTo(_pendingRollOffset!.clamp(
+              0, _scrollController.position.maxScrollExtent));
+        }
+        _pendingRollOffset = null;
+      });
     }
   }
 
   void _onPointerUp(PointerUpEvent e, Size size) {
+    if (_rollPanLock && _pointers.length <= 1) {
+      setState(() => _rollPanLock = false);
+    }
     final bool wasPinching = _pinching;
     _pointers.remove(e.pointer);
     if (_pointers.isEmpty) _pinching = false;
@@ -8497,6 +8582,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
   }
 
   void _onPointerCancel(PointerCancelEvent e) {
+    if (_rollPanLock) setState(() => _rollPanLock = false);
     _pointers.remove(e.pointer);
     if (_pointers.isEmpty) _pinching = false;
   }
@@ -9192,11 +9278,19 @@ class _MangaReaderState extends State<MangaReaderScreen>
               aspectRatio: _pageAspect[i] ?? 0.66, child: skeleton)
           : skeleton;
     }
+    final MediaQueryData mq = MediaQuery.of(context);
     Widget pageImage = Image.memory(
       bytes,
       fit: BoxFit.fitWidth,
       width: double.infinity,
       gaplessPlayback: true,
+      // Decode cap ~1.5x screen pixels (max 1920): full-res
+      // 4000px bitmaps per page were the zoom/scroll lag;
+      // still sharp at 2.5x zoom on a phone.
+      cacheWidth: (mq.size.width * mq.devicePixelRatio * 1.5)
+          .round()
+          .clamp(1080, 1920),
+      filterQuality: FilterQuality.medium,
       errorBuilder: (BuildContext c, Object e, StackTrace? s) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _onDecodeError(i);
@@ -9286,7 +9380,10 @@ class _MangaReaderState extends State<MangaReaderScreen>
     // laneC-2026-12-28 gallery page mode: pinch maxScale 5,
     // swipe locked while zoomed, neighbours pre-built, tap
     // layer for edge prev/next + middle chrome/double zoom.
-    return _tapLayer(PageView.builder(
+    return _tapLayer(LayoutBuilder(
+        builder: (BuildContext c, BoxConstraints box) {
+      _readerSize = Size(box.maxWidth, box.maxHeight);
+      return PageView.builder(
       controller: _controller,
       allowImplicitScrolling: true,
       physics: _zoomed
@@ -9295,24 +9392,48 @@ class _MangaReaderState extends State<MangaReaderScreen>
       itemCount: _pageImages.length,
       onPageChanged: (int i) => _onPageSettled(i),
       itemBuilder: (BuildContext context, int i) {
+        // Only the settled page is zoomable; neighbours stay
+        // plain (one shared controller transforming 3 built
+        // pages was lag + wrong-page zoom).
+        if (i != _page) {
+          return RepaintBoundary(child: _pageSlot(i, vertical: false));
+        }
         return InteractiveViewer(
           transformationController: _zoomController,
           minScale: 1,
-          maxScale: 5,
+          maxScale: 4,
+          boundaryMargin: EdgeInsets.zero,
+          clipBehavior: Clip.hardEdge,
           panEnabled: _zoomed,
+          onInteractionStart: (ScaleStartDetails d) {
+            // Enable pan DURING the pinch, not after it ends.
+            if (d.pointerCount >= 2 && !_zoomed) {
+              setState(() => _zoomed = true);
+            }
+          },
+          onInteractionUpdate: (_) {
+            _zoomController.value = _clampZoom(_zoomController.value);
+            if (!_zoomed &&
+                _zoomController.value.getMaxScaleOnAxis() > 1.01) {
+              setState(() => _zoomed = true);
+            }
+          },
           onInteractionEnd: (_) {
             double s = _zoomController.value.getMaxScaleOnAxis();
             if (s < 1.05) {
               _zoomController.value = Matrix4.identity();
               s = 1;
+            } else {
+              _zoomController.value = _clampZoom(_zoomController.value);
             }
             final bool z = s > 1.01;
             if (z != _zoomed) setState(() => _zoomed = z);
           },
-          child: _pageSlot(i, vertical: false),
+          child: RepaintBoundary(child: _pageSlot(i, vertical: false)),
         );
       },
-    ));
+      );
+    }));
   }
 
   Widget _verticalReader() {
@@ -9338,11 +9459,14 @@ class _MangaReaderState extends State<MangaReaderScreen>
                 child: ListView.builder(
                   controller: _scrollController,
                   padding: EdgeInsets.zero,
-                  cacheExtent: 2400,
-                  physics: const ClampingScrollPhysics(),
+                  cacheExtent: box.maxHeight * 1.5,
+                  physics: (_pinching || _rollPanLock)
+                      ? const NeverScrollableScrollPhysics()
+                      : const ClampingScrollPhysics(),
                   itemCount: _pageImages.length,
                   itemBuilder: (BuildContext context, int i) =>
-                      _pageSlot(i, vertical: true),
+                      RepaintBoundary(
+                          child: _pageSlot(i, vertical: true)),
                 ),
               ),
             ),
