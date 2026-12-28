@@ -42,14 +42,18 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data' show ByteData, BytesBuilder, Uint8List;
-import 'dart:ui' as ui show ImageByteFormat, instantiateImageCodec;
+import 'dart:ui' as ui
+    show ImageByteFormat, ImageFilter, instantiateImageCodec;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, SystemChrome, SystemUiMode,
+        SystemUiOverlay;
 
 import 'adult.dart' show AdultGate;
 import 'adult_fetch.dart';
 import 'bridge.dart';
+import 'i18n.dart' show language;
 import 'anime_characters.dart' show AnimeCharacter, AnimeCharacterService;
 import 'manga_categories.dart';
 import 'manga_characters.dart';
@@ -60,6 +64,11 @@ import 'manga_sources.dart' as src;
 import 'manga_translate.dart';
 import 'nav_logos.dart' show mangaWordmarkPng;
 import 'theme.dart' show gridCols, pushOnce;
+
+/// UI-language string (Ruposh 2026-12-28): English selected =
+/// English only, Bangla/Japanese = whole string in that language.
+String _mt(String en, String bn, String ja) =>
+    language.value == 'bn' ? bn : language.value == 'ja' ? ja : en;
 
 /// Hentai manga is allowed only while the 18+ gate is ON and any
 /// Adult PIN has been entered this session. Checked at the data
@@ -131,7 +140,11 @@ src.MangaAdultClass mangaHostAdultClass(String url, String siteId) {
   Map<String, src.MangaAdultClass>? map = _registryHostClass;
   if (map == null) {
     map = <String, src.MangaAdultClass>{};
-    for (final src.MangaSourceDef d in reg.mangaRegistrySeed) {
+    for (final src.MangaSourceDef d in <src.MangaSourceDef>[
+      ...reg.mangaRegistrySeed,
+      ...reg.mangaAdultTop10Seed,
+      ...reg.mangaAdultExtraSeed,
+    ]) {
       final String h = _hostKey(Uri.tryParse(d.baseUrl)?.host ?? '');
       if (h.isNotEmpty) map[h] = d.adultClass;
     }
@@ -171,6 +184,20 @@ bool mangaItemMaySeat(MangaItem item, {required bool adultScreen}) {
   if (mangaItemNeedsGate(item) && !mangaAdultAllowed()) return false;
   if (!adultScreen && mangaItemExplicitAdult(item)) return false;
   return true;
+}
+
+/// Mixed-feed dedupe key: same work from many websites is one
+/// card. Unicode letters/numbers — the old [^a-z0-9] strip made
+/// every Japanese/Thai title key '' and the feed dropped them
+/// all (and accented titles collided). No-letter titles fall
+/// back to site+id, never a shared ''.
+String mangaNormTitleKey(String title) => title
+    .toLowerCase()
+    .replaceAll(RegExp(r'[^\p{L}\p{N}]', unicode: true), '');
+
+String mangaItemDedupeKey(MangaItem item) {
+  final String key = mangaNormTitleKey(item.title);
+  return key.isEmpty ? 'id:${item.siteId}:${item.id}' : key;
 }
 
 /// 3-mode classification for one row (manga_modes.dart): page
@@ -286,7 +313,8 @@ final HttpClient _mangaBytesClient = HttpClient()
 
 Future<Uint8List> _mangaFetchBytes(Uri url,
     {Map<String, String> headers = const <String, String>{},
-    pf.MangaCancelToken? token}) async {
+    pf.MangaCancelToken? token,
+    pf.MangaBytesProgress? onBytes}) async {
   if (token != null && token.cancelled) {
     throw const HttpException('cancelled');
   }
@@ -738,18 +766,77 @@ src.MangaChapter mangaSrcChapter(MangaItem item, MangaChapter c) =>
       adult: mangaItemNeedsGate(item),
     );
 
-/// Transport for registry adapters (seated Madara fallback):
-/// same native-first adultGet the UI sources use. A challenge
-/// answer maps to 403 so health records blocked, never dead.
+/// Transport for registry adapters (seated Madara/Themesia +
+/// adult top-10): same native-first fetch the UI sources use. A
+/// challenge answer maps to 403 so health records blocked, never
+/// dead. POST bodies are really POSTed (nativeHttpText method) —
+/// ignoring postBody turned Madara's ajax/chapters POST into a
+/// GET and AJAX chapter lists came back empty.
 Future<src.MangaHttpResult> _mangaRegistryFetch(Uri url,
     {Map<String, String> headers = const <String, String>{},
     String? postBody}) async {
+  if (postBody != null) {
+    final Map<dynamic, dynamic>? r = await nativeHttpText(
+        url.toString(),
+        method: 'POST',
+        body: postBody,
+        headers: headers,
+        timeoutSec: 20);
+    if (r == null) return const src.MangaHttpResult(0, '');
+    final String body = '${r['body'] ?? ''}';
+    final int status = r['status'] is num ? (r['status'] as num).toInt() : 0;
+    if (_isChallenge(body)) {
+      return src.MangaHttpResult(403, '', finalUrl: '${r['url'] ?? url}');
+    }
+    return src.MangaHttpResult(status, body,
+        finalUrl: '${r['url'] ?? url}');
+  }
   final AdultFetchResult r = await adultGet(url.toString(),
-      timeoutSec: 12, headers: headers);
+      timeoutSec: 20, headers: headers);
   if (_isChallenge(r.body)) {
     return src.MangaHttpResult(403, '', finalUrl: r.url);
   }
   return src.MangaHttpResult(r.status, r.body, finalUrl: r.url);
+}
+
+/// Registry def for a siteId (321 seed + adult top-10), or null
+/// for chip sources / unknown ids.
+src.MangaSourceDef? mangaRegistryDefById(String siteId) {
+  for (final src.MangaSourceDef d in <src.MangaSourceDef>[
+    ...reg.mangaRegistrySeed,
+    ...reg.mangaAdultTop10Seed,
+      ...reg.mangaAdultExtraSeed,
+  ]) {
+    if (d.id == siteId) return d;
+  }
+  return null;
+}
+
+/// Seated/wired adapter for a registry siteId, else null.
+/// `unknown` engine defs return null here (mangaAdapterFor):
+/// unproven hosts are never searched or shown as working.
+src.MangaAdapter? mangaRegistryAdapterById(String siteId) {
+  final src.MangaSourceDef? def = mangaRegistryDefById(siteId);
+  if (def == null || def.infra) return null;
+  // A host seated by probeUnknown (persisted engine) must open
+  // detail/chapter/pages with that engine, not its seed
+  // `unknown` — otherwise probed adult hosts browse but a tap
+  // finds no adapter.
+  final src.MangaEngine seated = _mangaSeatedEngines[def.id] ?? def.engine;
+  final src.MangaSourceDef effective = seated == def.engine
+      ? def
+      : src.MangaSourceDef(
+          id: def.id,
+          name: def.name,
+          baseUrl: def.baseUrl,
+          engine: seated,
+          candidateEngine: def.candidateEngine,
+          adultClass: def.adultClass,
+          language: def.language,
+          oneSeries: def.oneSeries,
+        );
+  return src.mangaAdapterFor(effective, _mangaRegistryFetch,
+      adultAllowed: mangaAdultAllowed);
 }
 
 /// Adapter over this file's native parsers for one chip source,
@@ -900,21 +987,95 @@ class _MangaUiAdapter extends src.MangaAdapter {
 
 /// Primary adapter for the open title (registered with its
 /// chapter list so next-chapter resolution knows every chapter).
-_MangaUiAdapter mangaPrimaryAdapter(
+/// A seated registry title drives its own adapter; an unknown
+/// siteId with a real URL drives the generic parser on THAT
+/// host. The old `?? mangaSites.first` sent every seated Madara
+/// title to MangaDex: pages() called the at-home API with a
+/// foreign chapter id, always empty, so seated titles only
+/// ever read via slow cross-source fallback (or not at all).
+src.MangaAdapter mangaPrimaryAdapter(
     MangaItem item, List<MangaChapter> chapters,
     {required bool adultScreen}) {
-  final AdultSite site = mangaSiteById(item.siteId) ?? mangaSites.first;
+  final src.MangaAdapter? seated = mangaRegistryAdapterById(item.siteId);
+  if (seated != null) return seated;
+  AdultSite? site = mangaSiteById(item.siteId);
+  if (site == null) {
+    final Uri? u = Uri.tryParse(item.url);
+    site = AdultSite(
+        item.siteId,
+        item.source,
+        (u != null && u.host.isNotEmpty)
+            ? '${u.scheme}://${u.host}'
+            : mangaSites.first.base,
+        '',
+        'manga');
+  }
   final _MangaUiAdapter a = _MangaUiAdapter(
       site: site, adultScreen: adultScreen, primaryItem: item);
   a.register(item, chapters);
   return a;
 }
 
+/// Chapter list from whichever website the card came from.
+/// Seated registry adapter first (Madara AJAX POST chapter
+/// lists, /chap-N/ slugs — the generic anchor parser returned
+/// 0-2 chapters for Mangasushi/ManhuaHot/ManhwaReads live),
+/// generic native parse as fallback.
+Future<MangaDetailData> mangaItemDetail(MangaItem item,
+    {required bool adult}) async {
+  if (item.siteId == 'mangadex') {
+    return MangaDetailData(
+        await mangaDexChapters(item.id, adult: adult, item: item), '', '');
+  }
+  final src.MangaAdapter? a = mangaRegistryAdapterById(item.siteId);
+  if (a != null) {
+    try {
+      final src.MangaDetails d = await a
+          .details(mangaSrcTitle(item))
+          .timeout(const Duration(seconds: 25));
+      if (d.chapters.isNotEmpty) {
+        return MangaDetailData(
+          <MangaChapter>[
+            for (final src.MangaChapter c in d.chapters)
+              MangaChapter(c.url, c.name, url: c.url),
+          ],
+          d.description,
+          '',
+          tags: mangaCanonicalTags(d.genres),
+        );
+      }
+    } catch (_) {}
+  }
+  return mangaSiteDetail(item, adult: adult);
+}
+
+/// Page URLs from the card's own website (registry adapter
+/// first, generic native parse as fallback).
+Future<List<String>> mangaItemPages(MangaItem item, MangaChapter chapter,
+    {required bool adult}) async {
+  if (item.siteId == 'mangadex') {
+    return mangaDexPages(chapter.id, adult: adult, item: item);
+  }
+  final src.MangaAdapter? a = mangaRegistryAdapterById(item.siteId);
+  if (a != null) {
+    try {
+      final List<src.MangaPageImage> pages = await a
+          .pages(mangaSrcChapter(item, chapter))
+          .timeout(const Duration(seconds: 25));
+      if (pages.isNotEmpty) {
+        return <String>[for (final src.MangaPageImage pg in pages) pg.url];
+      }
+    } catch (_) {}
+  }
+  return mangaSitePages(chapter, item, adult: adult);
+}
+
 /// Silent-fallback pool, best first: the other chip sources
 /// (MangaDex excluded as a fallback target — its external
 /// chapters are the usual reason fallback runs, and its feed
 /// pagination is slow), then the registry's live-proven Madara
-/// seats. Adult/uncertain seats join ONLY on the adult screen
+/// seats (Madara/Themesia) + nhentai. Adult/uncertain seats
+/// join ONLY on the adult screen
 /// with the gate open; a general title in the normal tab can
 /// never silently fall back to an adult source.
 List<src.MangaAdapter> mangaFallbackAdapters(MangaItem item,
@@ -924,8 +1085,20 @@ List<src.MangaAdapter> mangaFallbackAdapters(MangaItem item,
       if (s.id != item.siteId && s.id != 'mangadex')
         _MangaUiAdapter(site: s, adultScreen: adultScreen),
   ];
-  for (final src.MangaSourceDef def in reg.mangaRegistrySeed) {
-    if (def.engine != src.MangaEngine.madara) continue;
+  for (final src.MangaSourceDef def in <src.MangaSourceDef>[
+    ...reg.mangaRegistrySeed,
+    ...reg.mangaAdultTop10Seed,
+      ...reg.mangaAdultExtraSeed,
+  ]) {
+    // Seated engines only (Madara/Themesia proven, nhentai wired
+    // adult-only): unknown/generic/MangaDex registry rows never
+    // join fallback. The title's own source is not its fallback.
+    if (def.id == item.siteId) continue;
+    if (def.engine != src.MangaEngine.madara &&
+        def.engine != src.MangaEngine.themesia &&
+        def.engine != src.MangaEngine.nhentai) {
+      continue;
+    }
     if (def.adultClass != src.MangaAdultClass.general &&
         !(adultScreen && mangaAdultAllowed())) {
       continue;
@@ -1151,6 +1324,8 @@ class MangaItem {
     this.score = 0,
     this.lastChapter = '',
     this.status = '',
+    this.createdAt = '',
+    this.alternates = const <MangaItem>[],
   });
   final String id;
   final String title;
@@ -1184,7 +1359,143 @@ class MangaItem {
   final double score;
   final String lastChapter;
   final String status;
+  /// MangaDex createdAt (deep-catalogue cursor past 10k window).
+  final String createdAt;
+
+  /// Same title on other websites (dedupe merge: one card, every
+  /// source kept, detail SOURCE chips switch website).
+  final List<MangaItem> alternates;
+
+  int get sourceCount => 1 + alternates.length;
+
+  MangaItem copyWith({
+    String? cover,
+    String? description,
+    bool? adult,
+    String? rating,
+    String? format,
+    String? origin,
+    List<String>? tags,
+    String? author,
+    double? score,
+    String? lastChapter,
+    String? status,
+    String? createdAt,
+    List<MangaItem>? alternates,
+  }) =>
+      MangaItem(
+        id: id,
+        title: title,
+        cover: cover ?? this.cover,
+        description: description ?? this.description,
+        source: source,
+        url: url,
+        siteId: siteId,
+        adult: adult ?? this.adult,
+        rating: rating ?? this.rating,
+        format: format ?? this.format,
+        origin: origin ?? this.origin,
+        tags: tags ?? this.tags,
+        author: author ?? this.author,
+        score: score ?? this.score,
+        lastChapter: lastChapter ?? this.lastChapter,
+        status: status ?? this.status,
+        createdAt: createdAt ?? this.createdAt,
+        alternates: alternates ?? this.alternates,
+      );
 }
+
+String mangaTitleKey(String t) => mangaNormTitleKey(t);
+
+/// Merge [incoming] into [base] when they are the same title:
+/// richer copy wins the card (MangaDex metadata first), the
+/// other copy is kept in alternates — no source is dropped.
+MangaItem mangaMergeItem(MangaItem base, MangaItem incoming) {
+  final List<MangaItem> all = <MangaItem>[
+    base,
+    ...base.alternates,
+    incoming,
+    ...incoming.alternates,
+  ];
+  final Set<String> seen = <String>{};
+  final List<MangaItem> uniq = <MangaItem>[];
+  for (final MangaItem i in all) {
+    if (seen.add('${i.siteId}|${i.url}|${i.id}')) uniq.add(i);
+  }
+  int rank(MangaItem i) =>
+      (i.siteId == 'mangadex' ? 0 : 10) +
+      (i.cover.isEmpty ? 2 : 0) +
+      (i.author.isEmpty ? 1 : 0) +
+      (i.score <= 0 ? 1 : 0);
+  uniq.sort((MangaItem a, MangaItem b) => rank(a) - rank(b));
+  MangaItem primary = uniq.first;
+  final Set<String> tags = <String>{...primary.tags};
+  String cover = primary.cover;
+  String author = primary.author;
+  String desc = primary.description;
+  double score = primary.score;
+  for (final MangaItem i in uniq.skip(1)) {
+    tags.addAll(i.tags);
+    if (cover.isEmpty) cover = i.cover;
+    if (author.isEmpty) author = i.author;
+    if (desc.isEmpty) desc = i.description;
+    if (score <= 0) score = i.score;
+  }
+  // Adult-leak: worst evidence wins the merged card — a safe
+  // primary must never hide an explicit alternate (or rating).
+  int ratingRank(String r) => r == 'pornographic'
+      ? 3
+      : r == 'erotica'
+          ? 2
+          : r == 'suggestive'
+              ? 1
+              : 0;
+  String worstRating = primary.rating;
+  bool anyAdult = primary.adult;
+  for (final MangaItem i in uniq) {
+    if (i.adult) anyAdult = true;
+    if (ratingRank(i.rating) > ratingRank(worstRating)) {
+      worstRating = i.rating;
+    }
+  }
+  primary = primary.copyWith(
+    adult: anyAdult,
+    rating: worstRating,
+    cover: cover,
+    author: author,
+    description: desc,
+    score: score,
+    tags: tags.toList(),
+    alternates: <MangaItem>[
+      for (final MangaItem i in uniq.skip(1))
+        i.copyWith(alternates: const <MangaItem>[]),
+    ],
+  );
+  return primary;
+}
+
+/// Merge a batch into a list by title identity, preserving
+/// first-seen order. Returns the new list.
+List<MangaItem> mangaMergeInto(
+    List<MangaItem> base, Iterable<MangaItem> incoming) {
+  final List<MangaItem> out = List<MangaItem>.of(base);
+  final Map<String, int> index = <String, int>{
+    for (int i = 0; i < out.length; i++) mangaTitleKey(out[i].title): i,
+  };
+  for (final MangaItem item in incoming) {
+    final String key = mangaTitleKey(item.title);
+    if (key.isEmpty) continue;
+    final int? at = index[key];
+    if (at == null) {
+      index[key] = out.length;
+      out.add(item);
+    } else {
+      out[at] = mangaMergeItem(out[at], item);
+    }
+  }
+  return out;
+}
+
 
 class MangaChapter {
   MangaChapter(this.id, this.label,
@@ -1212,7 +1523,10 @@ const List<AdultSite> mangaSites = <AdultSite>[
   AdultSite('mangadex', 'MangaDex', 'https://mangadex.org',
       '/search?q={q}', 'manga'),
   AdultSite('mangabuddy', 'MangaBuddy', 'https://comizy.io',
-      '/search?q={p}', 'manga'),
+      '/search?q={p}', 'manga',
+      // '/' is a landing page with no catalogue (live 2026-12-28:
+      // 0 items); /latest is the SSR listing (24 items, ?page=N).
+      browsePath: '/latest'),
   AdultSite('manhuaplus', 'ManhuaPlus', 'https://manhuaplus.com',
       '/?s={p}&post_type=wp-manga', 'manga',
       browsePath: '/manga/'),
@@ -1257,8 +1571,201 @@ const Map<String, String> _mangaDexHeaders = <String, String>{
   'user-agent': 'Onair/1.0 (Android)',
 };
 
+Future<(List<MangaItem>, int)> mangaDexPage(String query,
+    {bool adult = false,
+    int offset = 0,
+    String tagId = '',
+    String createdAtSince = '',
+    int limit = 100}) async {
+  // Adult screen + gate closed = nothing, never a silent downgrade
+  // to safe/suggestive rows seated under an adult query. Normal
+  // tab: safe always; suggestive (probable adult) only while the
+  // gate is open; erotica/pornographic never (adult screen only).
+  if (adult && !mangaAdultAllowed()) return (<MangaItem>[], 0);
+  final String ratings = adult
+      ? 'contentRating[]=erotica&contentRating[]=pornographic'
+      : mangaAdultAllowed()
+          ? 'contentRating[]=safe&contentRating[]=suggestive'
+          : 'contentRating[]=safe';
+  final int safeOffset = offset < 0
+      ? 0
+      : (offset > 9900 ? 9900 : offset);
+  final String order = createdAtSince.isNotEmpty
+      ? '&createdAtSince=${Uri.encodeComponent(createdAtSince)}'
+          '&order[createdAt]=asc'
+      : tagId.isNotEmpty || query.trim().isEmpty
+          ? '&order[followedCount]=desc'
+          : '';
+  final String url = 'https://api.mangadex.org/manga?limit=${limit < 1 ? 1 : (limit > 100 ? 100 : limit)}'
+      '&offset=$safeOffset'
+      '&includes[]=cover_art&includes[]=author&$ratings'
+      '${tagId.isNotEmpty ? '&includedTags[]=${Uri.encodeComponent(tagId)}' : ''}'
+      '${query.trim().isEmpty ? '' : '&title=${Uri.encodeComponent(query.trim())}'}'
+      '$order';
+  final AdultFetchResult r = await adultGet(url, timeoutSec: 15, headers: _mangaDexHeaders);
+  // API-only: a challenge/blocked answer is a note, never the
+  // mangadex.org verification page.
+  if (!r.ok || _isChallenge(r.body) || !r.body.trimLeft().startsWith('{')) {
+    mangaLastNote = _blockedNote;
+    return (<MangaItem>[], 0);
+  }
+  mangaLastNote = '';
+  try {
+    final dynamic j = jsonDecode(r.body);
+    final List<dynamic> data =
+        (j is Map && j['data'] is List) ? j['data'] as List<dynamic> : <dynamic>[];
+    final List<MangaItem> out = <MangaItem>[];
+    for (final dynamic m in data) {
+      if (m is! Map || m['id'] == null) continue;
+      final Map<dynamic, dynamic> attrs = m['attributes'] is Map
+          ? m['attributes'] as Map<dynamic, dynamic>
+          : <dynamic, dynamic>{};
+      final Map<dynamic, dynamic> titleMap = attrs['title'] is Map
+          ? attrs['title'] as Map<dynamic, dynamic>
+          : <dynamic, dynamic>{};
+      final Map<dynamic, dynamic> descMap = attrs['description'] is Map
+          ? attrs['description'] as Map<dynamic, dynamic>
+          : <dynamic, dynamic>{};
+      String cover = '';
+      String author = '';
+      for (final dynamic rel
+          in (m['relationships'] is List ? m['relationships'] as List : <dynamic>[])) {
+        if (rel is Map && rel['type'] == 'author') {
+          final String n =
+              '${(rel['attributes'] is Map ? (rel['attributes'] as Map)['name'] : null) ?? ''}';
+          if (n.isNotEmpty && author.isEmpty) author = n;
+        }
+        if (rel is Map && rel['type'] == 'cover_art') {
+          final String file =
+              '${(rel['attributes'] is Map ? (rel['attributes'] as Map)['fileName'] : null) ?? ''}';
+          if (file.isNotEmpty) {
+            cover = 'https://uploads.mangadex.org/covers/'
+                '${Uri.encodeComponent('${m['id']}')}/'
+                '${Uri.encodeComponent(file)}.256.jpg';
+          }
+        }
+      }
+      // title.en is often missing (Sono Bisque Doll only has ja-ro);
+      // the English name then lives in altTitles. Preferring it also
+      // makes the cross-source fallback search match other sites.
+      String altEn = '';
+      for (final dynamic alt
+          in (attrs['altTitles'] is List ? attrs['altTitles'] as List : <dynamic>[])) {
+        if (alt is Map && '${alt['en'] ?? ''}'.trim().isNotEmpty) {
+          altEn = '${alt['en']}'.trim();
+          break;
+        }
+      }
+      // Rating/origin/tags ride on the item: rating drives the
+      // gate, originalLanguage + tags drive Colorful/Sketch
+      // (MangaDex tags include format tags like Long Strip /
+      // Full Color). The response is seat-checked against its
+      // OWN rating — the request filter alone was trusted before,
+      // so a mis-rated/mis-filtered row seated ungated.
+      final String rating = '${attrs['contentRating'] ?? ''}';
+      final List<String> tags = <String>[
+        for (final dynamic tag
+            in (attrs['tags'] is List ? attrs['tags'] as List : <dynamic>[]))
+          if (tag is Map &&
+              tag['attributes'] is Map &&
+              (tag['attributes'] as Map)['name'] is Map &&
+              '${((tag['attributes'] as Map)['name'] as Map)['en'] ?? ''}'
+                  .isNotEmpty)
+            '${((tag['attributes'] as Map)['name'] as Map)['en']}',
+      ];
+      final MangaItem item = MangaItem(
+        id: '${m['id']}',
+        title: '${titleMap['en'] ?? (altEn.isNotEmpty ? altEn : (titleMap.isEmpty ? 'Untitled' : titleMap.values.first))}',
+        cover: cover,
+        description: '${descMap['en'] ?? ''}',
+        url: '', // API-only; no website page exists to open
+        adult: mangaRatingIsAdult(rating),
+        rating: rating,
+        origin: '${attrs['originalLanguage'] ?? ''}',
+        tags: mangaCanonicalTags(tags,
+            origin: '${attrs['originalLanguage'] ?? ''}'),
+        author: author,
+        lastChapter: '${attrs['lastChapter'] ?? ''}',
+        status: '${attrs['status'] ?? ''}',
+        createdAt: '${attrs['createdAt'] ?? ''}',
+      );
+      if (!mangaItemMaySeat(item, adultScreen: adult)) continue;
+      out.add(item);
+    }
+    // Gate closed mid-search: gated rows never seat late.
+    if (adult && !mangaAdultAllowed()) return (<MangaItem>[], 0);
+    final int total = j is Map && j['total'] is num
+        ? (j['total'] as num).toInt()
+        : out.length;
+    return (await _mangaDexScores(out), total);
+  } catch (e) {
+    debugPrint('MangaDex search failed: $e');
+    mangaLastNote = _blockedNote;
+    return (<MangaItem>[], 0);
+  }
+}
+
+
+class _DexPager {
+  int offset = 0;
+  String since = '';
+  int total = -1;
+  bool done = false;
+
+  void reset() {
+    offset = 0;
+    since = '';
+    total = -1;
+    done = false;
+  }
+
+  Future<List<MangaItem>> next(String query,
+      {required bool adult, String tagId = ''}) async {
+    if (done) return <MangaItem>[];
+    final (List<MangaItem> items, int t) = await mangaDexPage(query,
+        adult: adult, offset: offset, tagId: tagId, createdAtSince: since);
+    if (t > 0) total = t;
+    if (items.isEmpty) {
+      done = true;
+      return items;
+    }
+    offset += 100;
+    if (since.isEmpty && total > 0 && offset >= total) done = true;
+    if (offset >= 9900 && !done) {
+      if (since.isEmpty) {
+        // Popular window exhausted: restart as a createdAt-asc
+        // sweep from the beginning (merge dedupes the overlap)
+        // so every catalogue title is eventually reachable.
+        since = '1970-01-01T00:00:00';
+        offset = 0;
+      } else {
+        // Asc sweep window edge: cursor = newest row returned.
+        String newest = '';
+        for (final MangaItem i in items) {
+          if (i.createdAt.compareTo(newest) > 0) newest = i.createdAt;
+        }
+        if (newest.isNotEmpty && newest != since) {
+          since = newest;
+          offset = 0;
+        } else {
+          done = true;
+        }
+      }
+    }
+    if (items.length < 100 && since.isEmpty) done = true;
+    return items;
+  }
+}
+
+/// Real MangaDex average scores (statistics endpoint), best
+/// effort: failure leaves score 0 and the UI omits stars.
+/// MangaItem is immutable, so scored copies replace the rows.
+
 Future<List<MangaItem>> mangaDexSearch(String query,
-    {bool adult = false, int offset = 0, String tagId = ''}) async {
+    {bool adult = false,
+    int offset = 0,
+    String tagId = '',
+    int limit = 24}) async {
   // Adult screen + gate closed = nothing, never a silent downgrade
   // to safe/suggestive rows seated under an adult query. Normal
   // tab: safe always; suggestive (probable adult) only while the
@@ -1269,7 +1776,8 @@ Future<List<MangaItem>> mangaDexSearch(String query,
       : mangaAdultAllowed()
           ? 'contentRating[]=safe&contentRating[]=suggestive'
           : 'contentRating[]=safe';
-  final String url = 'https://api.mangadex.org/manga?limit=24'
+  final String url =
+      'https://api.mangadex.org/manga?limit=${limit < 1 ? 1 : (limit > 100 ? 100 : limit)}'
       '&offset=${offset < 0 ? 0 : offset}'
       '&includes[]=cover_art&includes[]=author&$ratings'
       '${tagId.isNotEmpty ? '&includedTags[]=${Uri.encodeComponent(tagId)}&order[followedCount]=desc' : query.trim().isEmpty ? '&order[followedCount]=desc' : '&title=${Uri.encodeComponent(query.trim())}'}';
@@ -1383,7 +1891,9 @@ Future<List<MangaItem>> _mangaDexScores(List<MangaItem> items) async {
         .join('&');
     final AdultFetchResult r = await adultGet(
         'https://api.mangadex.org/statistics/manga?$ids',
-        timeoutSec: 10,
+        // Scores are decoration; a slow statistics answer must
+        // not hold the whole feed hostage after items arrived.
+        timeoutSec: 5,
         headers: _mangaDexHeaders);
     if (!r.ok || !r.body.trimLeft().startsWith('{')) return items;
     final dynamic j = jsonDecode(r.body);
@@ -1730,8 +2240,11 @@ String _absUrl(String base, String href) {
 }
 
 String _attr(String attrs, String name) {
+  // Attribute-name boundary: without it, asking for `src` matches
+  // the tail of `data-src=` (placeholder wins over the real src)
+  // and `href` matches `data-href=`.
   final Match? m = RegExp(
-          '$name\\s*=\\s*"([^"]*)"|$name\\s*=\\s*\'([^\']*)\'',
+          '(?:^|\\s)$name\\s*=\\s*"([^"]*)"|(?:^|\\s)$name\\s*=\\s*\'([^\']*)\'',
           caseSensitive: false)
       .firstMatch(attrs);
   return _htmlUnescape(m?.group(1) ?? m?.group(2) ?? '');
@@ -1780,7 +2293,7 @@ bool _badMangaHref(String href) {
       h.startsWith('mailto:')) {
     return true;
   }
-  if (RegExp(r'chapter[-/]?\d').hasMatch(h) ||
+  if (RegExp(r'(chapter|chap)[-/]?\d').hasMatch(h) ||
       h.contains('/genre') ||
       h.contains('manga-genre') ||
       h.contains('/login') ||
@@ -1815,11 +2328,25 @@ bool _badMangaHref(String href) {
 /// ssrItems name/url/cover, Flame series title/series_id/cover);
 /// otherwise Madara/Themesia/Astro anchors (title attr or img alt,
 /// data-src cover). Nav/genre/chapter links never become cards.
-List<MangaItem> mangaParseListing(String html, AdultSite site, String pageUrl) {
+List<MangaItem> mangaParseListing(String html, AdultSite site, String pageUrl,
+    {String titleFilter = ''}) {
+  // Flame search is local over its whole-catalogue /browse page:
+  // the filter must run BEFORE the 60-item cap, or every title
+  // past the first 60 (alphabetical A-J live) searches as absent
+  // (Solo Leveling is in the page, id 1, and returned 0).
+  final List<String> filterWords = titleFilter
+      .toLowerCase()
+      .split(RegExp(r'\s+'))
+      .where((String w) => w.isNotEmpty)
+      .toList();
   final List<MangaItem> out = <MangaItem>[];
   final Set<String> seen = <String>{};
   void add(String title, String url, String cover, String desc) {
     final String t = _stripHtml(title);
+    if (filterWords.isNotEmpty &&
+        !filterWords.every((String w) => t.toLowerCase().contains(w))) {
+      return;
+    }
     final String u = _absUrl(pageUrl, url);
     final String c = _absUrl(pageUrl, cover);
     if (t.length < 2 || u.isEmpty || _badMangaHref(u) || !seen.add(u)) {
@@ -1913,9 +2440,9 @@ String _stableId(String s) {
 }
 
 double _chapterNum(String s) {
-  final Match? m =
-      RegExp(r'chapter[- ]?(\d+(?:\.\d+)?)', caseSensitive: false)
-          .firstMatch(s);
+  final Match? m = RegExp(r'(?:chapter|chap)[- ]?(\d+(?:\.\d+)?)',
+          caseSensitive: false)
+      .firstMatch(s);
   return double.tryParse(m?.group(1) ?? '') ?? 1e9;
 }
 
@@ -1963,7 +2490,10 @@ List<MangaChapter> mangaParseChapters(
             caseSensitive: false)
         .allMatches(html)) {
       final String href = _attr(m.group(1)!, 'href');
-      if (!href.toLowerCase().contains('chapter') ||
+      // ManhuaHot-style /chap-52/ chapter URLs contain no
+      // 'chapter' at all (live: 53 chapters, generic parse 0).
+      if (!RegExp(r'(chapter|chap)[-_/]?\d', caseSensitive: false)
+              .hasMatch(href) ||
           href.startsWith('#') ||
           href.startsWith('javascript:')) {
         continue;
@@ -1983,8 +2513,22 @@ List<MangaChapter> mangaParseChapters(
       if (out.length >= 3000) break;
     }
   }
+  // Sidebar/related widgets carry OTHER titles' chapter links
+  // (live ManhuaPlus detail: 546 parsed, 18 from other manga,
+  // incl. Martial Peak ch.3862 as this title's "latest"). When
+  // any chapter sits under the title URL, only those are its
+  // chapters; when none do (chapter URLs on another path shape,
+  // e.g. /read/<slug>/...), keep all rather than zero the list.
+  final String titlePrefix =
+      item.url.endsWith('/') ? item.url : '${item.url}/';
+  final List<MangaChapter> own = item.url.isEmpty
+      ? out
+      : out
+          .where((MangaChapter c) => c.url.startsWith(titlePrefix))
+          .toList();
+  final List<MangaChapter> scoped = own.isNotEmpty ? own : out;
   final List<MapEntry<int, MangaChapter>> indexed =
-      out.asMap().entries.toList()
+      scoped.asMap().entries.toList()
         ..sort((MapEntry<int, MangaChapter> a, MapEntry<int, MangaChapter> b) {
           final int c = _chapterNum('${a.value.label} ${a.value.url}')
               .compareTo(_chapterNum('${b.value.label} ${b.value.url}'));
@@ -2015,6 +2559,12 @@ List<String> mangaParsePages(String html, String pageUrl) {
         low.contains('default-pp') ||
         low.contains('/icon') ||
         low.contains('sprite') ||
+        // Asura chapter page seats the series cover as page 1;
+        // Flame inserts read_on_flame promo images between pages
+        // (live: 8 of 85). Neither is a chapter page.
+        low.contains('/covers/') ||
+        low.contains('read_on_flame') ||
+        low.contains('/assets/read/') ||
         !RegExp(r'\.(jpg|jpeg|png|webp|gif|avif)(\?|$)').hasMatch(low)) {
       return;
     }
@@ -2090,9 +2640,21 @@ String _metaContent(String html, String property) {
 /// Page 2+ URL for an HTML source listing: WordPress/Madara
 /// browse paths take /page/N/, query-string searches take
 /// &page=N (both shapes the manga sources use).
-String mangaPageUrl(String url, int page) {
+String mangaPageUrl(String url, int page, {String siteId = ''}) {
   if (page <= 1) return url;
-  if (url.contains('?')) return '$url&page=$page';
+  // Live pagination shapes differ per source: Asura/Comizy use
+  // ?page=N even on browse paths (/browse/comics?page=2,
+  // /latest?page=2 — /page/2/ there is a dead path), WordPress
+  // search takes &paged=N (&page=N repeats page 1), WordPress
+  // browse takes /page/N/.
+  if (siteId == 'asurascans' ||
+      siteId == 'mangabuddy' ||
+      siteId == 'mangareader') {
+    return url.contains('?') ? '$url&page=$page' : '$url?page=$page';
+  }
+  if (url.contains('?')) {
+    return siteId == 'manhuaplus' ? '$url&paged=$page' : '$url&page=$page';
+  }
   return '${url.endsWith('/') ? url : '$url/'}page/$page/';
 }
 
@@ -2109,22 +2671,22 @@ Future<List<MangaItem>> mangaSiteSearch(AdultSite site, String query,
   }
   if (adult && !mangaAdultAllowed()) return <MangaItem>[];
   final String q = query.trim();
+  // Flame /browse is the whole catalogue in one page (155 series
+  // live); page 2+ has nothing new — never refetch 1.5 MB to
+  // return the same rows for the caller to dedupe.
+  if (site.id == 'flamecomics' && page > 1) return <MangaItem>[];
   final String base =
       (q.isEmpty || site.id == 'flamecomics') ? site.browseUrl() : site.searchUrl(q);
-  final String url = mangaPageUrl(base, page);
-  final AdultFetchResult r = await adultGet(url, timeoutSec: 20);
+  final String url = mangaPageUrl(base, page, siteId: site.id);
+  // 15 s: a dead source (MangaReader 522 after 28 s live)
+  // must not hold the mixed feed / chip screen for 20 s+.
+  final AdultFetchResult r = await adultGet(url, timeoutSec: 15);
   if (!r.ok || _isChallenge(r.body)) {
     mangaLastNote = _blockedNote;
     return <MangaItem>[];
   }
-  List<MangaItem> items = mangaParseListing(r.body, site, r.url);
-  if (site.id == 'flamecomics' && q.isNotEmpty) {
-    final List<String> words = q.toLowerCase().split(RegExp(r'\s+'));
-    items = items
-        .where((MangaItem i) =>
-            words.every((String w) => i.title.toLowerCase().contains(w)))
-        .toList();
-  }
+  List<MangaItem> items = mangaParseListing(r.body, site, r.url,
+      titleFilter: site.id == 'flamecomics' ? q : '');
   // Seat filter (also catches gate closing mid-fetch): gated
   // rows out while closed, explicit adult out of the normal tab.
   items = items
@@ -2144,6 +2706,46 @@ Future<MangaDetailData> mangaSiteDetail(MangaItem item,
   // itself, not the caller's bool, before touching the host.
   if (!mangaItemMaySeat(item, adultScreen: adult)) {
     return MangaDetailData(<MangaChapter>[], '', '');
+  }
+  // Registry-seated source (Madara/Themesia/nhentai): its adapter
+  // knows the chapter list shape (incl. Madara AJAX chapters and
+  // Themesia wrapped rows) that the generic anchor parse misses.
+  // Adapter failure/empty falls through to the generic parse —
+  // never a dead detail while the page itself might parse.
+  final src.MangaAdapter? registryAdapter =
+      mangaRegistryAdapterById(item.siteId);
+  if (registryAdapter != null) {
+    try {
+      final src.MangaDetails d = await registryAdapter
+          .details(src.MangaTitle(
+            sourceId: item.siteId,
+            title: item.title,
+            url: item.url,
+            coverUrl: item.cover,
+            adult: mangaItemNeedsGate(item),
+          ))
+          .timeout(const Duration(seconds: 20));
+      if (d.chapters.isNotEmpty &&
+          mangaItemMaySeat(item, adultScreen: adult)) {
+        mangaLastNote = '';
+        return MangaDetailData(
+          // Adapter lists newest first; this file's contract is
+          // oldest first (reader prev/next + Continue rely on it).
+          <MangaChapter>[
+            for (final src.MangaChapter c in d.chapters.reversed)
+              MangaChapter(_stableId(c.url), c.name, url: c.url),
+          ],
+          d.description,
+          item.cover,
+          tags: mangaCanonicalTags(d.genres),
+        );
+      }
+    } catch (_) {
+      // Fall through to generic HTML parse below.
+    }
+    if (!mangaItemMaySeat(item, adultScreen: adult)) {
+      return MangaDetailData(<MangaChapter>[], '', '');
+    }
   }
   final AdultSite? site = mangaSiteById(item.siteId);
   final AdultFetchResult r =
@@ -2191,6 +2793,31 @@ Future<List<String>> mangaSitePages(MangaChapter chapter, MangaItem item,
           !mangaAdultAllowed())) {
     return <String>[];
   }
+  final src.MangaAdapter? registryAdapter =
+      mangaRegistryAdapterById(item.siteId);
+  if (registryAdapter != null) {
+    try {
+      final List<src.MangaPageImage> pages = await registryAdapter
+          .pages(src.MangaChapter(
+            sourceId: item.siteId,
+            titleUrl: item.url,
+            name: chapter.label,
+            url: chapter.url,
+            adult: mangaItemNeedsGate(item),
+          ))
+          .timeout(const Duration(seconds: 20));
+      if (pages.isNotEmpty &&
+          mangaItemMaySeat(item, adultScreen: adult)) {
+        mangaLastNote = '';
+        return <String>[for (final src.MangaPageImage p in pages) p.url];
+      }
+    } catch (_) {
+      // Fall through to generic page parse below.
+    }
+    if (!mangaItemMaySeat(item, adultScreen: adult)) {
+      return <String>[];
+    }
+  }
   final AdultFetchResult r =
       await adultGet(chapter.url, timeoutSec: 20, referer: item.url);
   if (!r.ok || _isChallenge(r.body)) {
@@ -2213,8 +2840,11 @@ Map<String, String>? mangaImageHeaders(MangaItem item, {String referer = ''}) {
   if (item.siteId == 'mangadex') {
     return const <String, String>{'User-Agent': 'Onair/1.0 (Android)'};
   }
-  final String ref =
-      referer.isNotEmpty ? referer : (mangaSiteById(item.siteId)?.base ?? '');
+  final String ref = referer.isNotEmpty
+      ? referer
+      : (mangaSiteById(item.siteId)?.base ??
+          mangaRegistryDefById(item.siteId)?.baseUrl ??
+          '');
   return ref.isEmpty ? null : <String, String>{'Referer': ref};
 }
 
@@ -2236,6 +2866,19 @@ TextStyle _edHead(double size) => TextStyle(
     fontWeight: FontWeight.w900,
     letterSpacing: 0.4,
     height: 1.05);
+
+Widget _edTitle(String text, double size,
+    {int maxLines = 2, Color color = Colors.white}) {
+  return Transform.scale(
+    scaleX: 0.84,
+    alignment: Alignment.centerLeft,
+    child: Text(text,
+        maxLines: maxLines,
+        overflow: TextOverflow.ellipsis,
+        style: _edHead(size).copyWith(color: color)),
+  );
+}
+
 
 Widget _edCover(MangaItem m, {double? width, double? height}) {
   if (m.cover.isEmpty) {
@@ -2277,6 +2920,16 @@ Widget _edScore(MangaItem m) {
             fontSize: 12,
             fontWeight: FontWeight.w800)),
   ]);
+}
+
+/// Finite manga grid cell height: cover (width/0.76) + title
+/// block. Aspect-ratio-only cells with an infinite-width card
+/// blanked RESULTS / All Titles grids on phone.
+double _mangaGridExtent(BuildContext context) {
+  final int cols = gridCols(context, target: 118);
+  final double cellW =
+      (MediaQuery.sizeOf(context).width - 32 - 12 * (cols - 1)) / cols;
+  return cellW / 0.76 + 54;
 }
 
 Widget _edTag(String text, {bool red = false}) => Container(
@@ -2379,8 +3032,7 @@ String _mangaAiSearchTerms(String q) {
   return words.take(4).join(' ');
 }
 
-String _mangaAiNorm(String s) =>
-    s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+String _mangaAiNorm(String s) => mangaNormTitleKey(s);
 
 class MangaAiChatScreen extends StatefulWidget {
   const MangaAiChatScreen(
@@ -2434,12 +3086,25 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
     _msgs.add(_MangaAiMsg(
         'm',
         name.isEmpty || name == 'Guest'
-            ? 'হাই! আমি MANGAi — Manga সাজেশন চাও, anime নিয়ে '
-                'আড্ডা দেবে, নাকি একটা manga page/cover পাঠাবে '
-                'analysis-এর জন্য?'
-            : 'হাই $name! আমি MANGAi — Manga সাজেশন চাও, anime '
-                'নিয়ে আড্ডা দেবে, নাকি একটা manga page/cover '
-                'পাঠাবে analysis-এর জন্য?',
+            ? _mt(
+                'Hi! I am MANGAi — want a manga suggestion, an '
+                    'anime chat, or send a manga page/cover for '
+                    'analysis?',
+                'হাই! আমি MANGAi — Manga সাজেশন চাও, anime নিয়ে '
+                    'আড্ডা দেবে, নাকি একটা manga page/cover পাঠাবে '
+                    'analysis-এর জন্য?',
+                'やあ！MANGAiだよ — mangaのおすすめがほしい？animeの話がしたい？'
+                    'それともmangaのページ／表紙を送って分析する？')
+            : _mt(
+                'Hi $name! I am MANGAi — want a manga suggestion, '
+                    'an anime chat, or send a manga page/cover '
+                    'for analysis?',
+                'হাই $name! আমি MANGAi — Manga সাজেশন চাও, anime '
+                    'নিয়ে আড্ডা দেবে, নাকি একটা manga page/cover '
+                    'পাঠাবে analysis-এর জন্য?',
+                'やあ $name！MANGAiだよ — mangaのおすすめがほしい？'
+                    'animeの話がしたい？それともmangaのページ／表紙を'
+                    '送って分析する？'),
         time: _mangAiNow()));
   }
 
@@ -2525,8 +3190,12 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
     if (!mounted) return;
     if (picked == null) {
       _note(camera
-          ? 'Camera খোলা যায়নি, gallery থেকে দাও।'
-          : 'ছবি পাওয়া যায়নি, আবার চেষ্টা করো।');
+          ? _mt('Camera could not open, pick from gallery.',
+              'Camera খোলা যায়নি, gallery থেকে দাও।',
+              'カメラを開けませんでした。ギャラリーから選んでください。')
+          : _mt('No image found, try again.',
+              'ছবি পাওয়া যায়নি, আবার চেষ্টা করো।',
+              '画像が見つかりませんでした。もう一度お試しください。'));
       return;
     }
     setState(() {
@@ -2540,7 +3209,9 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
     final String? said = await speechText();
     if (!mounted) return;
     if (said == null || said.trim().isEmpty) {
-      _note('Voice শোনা যায়নি, লিখে দাও।');
+      _note(_mt('Voice was not heard, please type.',
+          'Voice শোনা যায়নি, লিখে দাও।',
+          '音声が聞き取れませんでした。入力してください。'));
       return;
     }
     _box.text = said.trim();
@@ -2570,7 +3241,9 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
     if (_busy) return;
     if (widget.adultOnly && !mangaAdultAllowed()) return;
     final String ask = q.isEmpty
-        ? 'এই manga page/cover-টা analysis করো।'
+        ? _mt('Analyse this manga page/cover.',
+            'এই manga page/cover-টা analysis করো।',
+            'このmangaのページ／表紙を分析して。')
         : q;
     _lastImage = img;
     _lastImageName = name;
@@ -2583,13 +3256,20 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
     String reply = '';
     try {
       reply = await mangaVisionReply(img, ask, _history,
-          userName: profileName.value, adult: _adult);
+          userName: profileName.value,
+          adult: _adult,
+          lang: language.value);
     } catch (_) {}
     if (!mounted) return;
     if (widget.adultOnly && !mangaAdultAllowed()) return;
     if (reply.isEmpty) {
-      reply = 'ছবিটা analysis করা গেল না এখন। Vision server '
-          'ready হলে আবার পাঠাও তো।';
+      reply = _mt(
+          'Could not analyse the image right now. Send it again '
+              'when the vision server is ready.',
+          'ছবিটা analysis করা গেল না এখন। Vision server '
+              'ready হলে আবার পাঠাও তো।',
+          '今は画像を分析できませんでした。ビジョンサーバーが'
+              '準備できたらもう一度送ってください。');
     }
     setState(() {
       _msgs.add(_MangaAiMsg('m', reply,
@@ -2600,15 +3280,26 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
     _toEnd();
   }
 
-  /// Analysis follow-up chips reuse the last uploaded image.
+  /// Chip tap NEVER opens the picker (Ruposh 2026-12-28): it only
+  /// sends the question — with the pending/last image when one is
+  /// attached, else as plain text. Picker = icon buttons only.
   Future<void> _visionChip(String ask) async {
     if (_busy) return;
-    if (_lastImage == null) {
-      _note('আগে একটা manga page/cover upload করো।');
-      await _pick(false);
+    if (_pendingImage != null) {
+      final Uint8List img = _pendingImage!;
+      final String name = _pendingName;
+      setState(() {
+        _pendingImage = null;
+        _pendingName = '';
+      });
+      await _sendImage(img, name, ask);
       return;
     }
-    await _sendImage(_lastImage!, _lastImageName, ask);
+    if (_lastImage != null) {
+      await _sendImage(_lastImage!, _lastImageName, ask);
+      return;
+    }
+    await _send(ask);
   }
 
   Future<void> _send([String? preset]) async {
@@ -2659,12 +3350,15 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
       reply = await mangaAiReply(q, _history,
           evidence: evidence,
           userName: profileName.value,
-          adult: _adult);
+          adult: _adult,
+          lang: language.value);
     } catch (_) {}
     if (!mounted) return;
     if (widget.adultOnly && !mangaAdultAllowed()) return;
     if (reply.isEmpty) {
-      reply = 'এখন উত্তর আসছে না, একটু পরে আবার বলো তো।';
+      reply = _mt('No reply right now, ask again in a bit.',
+          'এখন উত্তর আসছে না, একটু পরে আবার বলো তো।',
+          '今は返信がありません。少し後でもう一度聞いてください。');
     }
     final String normReply = _mangaAiNorm(reply);
     List<MangaItem> cards = evidenceRows
@@ -2785,7 +3479,7 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
               borderRadius: BorderRadius.circular(20),
               border: Border.all(color: Colors.white30),
             ),
-            child: const Text('PROFILE',
+            child: Text(_mt('PROFILE', 'প্রোফাইল', 'プロフィール'),
                 style: TextStyle(
                     color: Colors.white,
                     fontSize: 10,
@@ -2851,7 +3545,7 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
               borderRadius: BorderRadius.circular(20),
               border: Border.all(color: Colors.white30),
             ),
-            child: const Text('VIEW MANGA',
+            child: Text(_mt('VIEW MANGA', 'MANGA দেখো', 'MANGAを見る'),
                 style: TextStyle(
                     color: Colors.white,
                     fontSize: 10,
@@ -2867,18 +3561,25 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
     final List<(String, VoidCallback)> chips =
         <(String, VoidCallback)>[
       (
-        'Art Breakdown',
-        () => _visionChip(
-            'Art style আর artist-এর technique আরো গভীরে ভাঙো।')
+        _mt('Art Breakdown', 'Art ভাঙো', 'アート解説'),
+        () => _visionChip(_mt(
+            'Break down the art style and artist technique deeper.',
+            'Art style আর artist-এর technique আরো গভীরে ভাঙো।',
+            '画風と作家の技法をもっと深く解説して。'))
       ),
       (
-        'Similar Works',
-        () => _send('আগের ছবির মতো manga সাজেশন দাও')
+        _mt('Similar Works', 'একই রকম কাজ', '似た作品'),
+        () => _send(_mt('Suggest manga like the previous image',
+            'আগের ছবির মতো manga সাজেশন দাও',
+            '前の画像に似たmangaをおすすめして'))
       ),
       (
-        'SFX মানে',
-        () => _visionChip(
-            'ছবির সব Japanese SFX আর background লেখার মানে বলো।')
+        _mt('SFX meaning', 'SFX মানে', 'SFXの意味'),
+        () => _visionChip(_mt(
+            'Explain every Japanese SFX and background text in '
+                'the image.',
+            'ছবির সব Japanese SFX আর background লেখার মানে বলো।',
+            '画像の日本語SFXと背景の文字をすべて説明して。'))
       ),
     ];
     return Padding(
@@ -2923,7 +3624,7 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
                 const Icon(Icons.search,
                     color: Color(0xFF2EC4B6), size: 15),
                 const SizedBox(width: 6),
-                Text('MANGAi ANALYSIS',
+                Text(_mt('ANALYSIS', 'বিশ্লেষণ', '分析'),
                     style: _edHead(13)),
               ]),
               const SizedBox(height: 8),
@@ -2943,8 +3644,9 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
                 Expanded(
                   child: Text(
                       m.imageName.isEmpty
-                          ? 'Uploaded image'
-                          : 'Uploaded: ${m.imageName}',
+                          ? _mt('Uploaded image', 'Upload করা ছবি',
+                              'アップロード画像')
+                          : '${_mt('Uploaded', 'Upload করা', 'アップロード済み')}: ${m.imageName}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -3007,66 +3709,6 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
     );
   }
 
-  Widget _banner() {
-    return Container(
-      margin: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-      padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
-      decoration: BoxDecoration(
-        color: _edCard,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.white12),
-      ),
-      child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Container(
-              margin: const EdgeInsets.only(top: 4),
-              width: 9,
-              height: 9,
-              decoration: const BoxDecoration(
-                  color: _edRed, shape: BoxShape.circle),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    RichText(
-                      text: TextSpan(
-                        style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                            height: 1.35,
-                            fontWeight: FontWeight.w700),
-                        children: <TextSpan>[
-                          const TextSpan(
-                              text: 'VISION ACTIVE',
-                              style: TextStyle(color: _edRed)),
-                          TextSpan(
-                              text: _adult
-                                  ? ' — ADULT MANGA PAGE, COVER '
-                                      'বা SKETCH পাঠাও, MANGAi '
-                                      'ANALYSIS করবে'
-                                  : ' — MANGA PAGE, COVER বা '
-                                      'SKETCH পাঠাও, MANGAi '
-                                      'ANALYSIS করবে'),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    const Text(
-                        'Manga সাজেশন, story arc, anime আড্ডা — '
-                        'সবই জিজ্ঞেস করো',
-                        style: TextStyle(
-                            color: _edMuted, fontSize: 12)),
-                  ]),
-            ),
-            const Icon(Icons.visibility_outlined,
-                color: _edMuted, size: 18),
-          ]),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     if (widget.adultOnly && !mangaAdultAllowed()) {
@@ -3078,27 +3720,80 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
     }
     final List<(String, VoidCallback)> chips =
         <(String, VoidCallback)>[
+      // Ruposh 2026-12-28: first default questions, text-only
+      // send (never the image picker), label + question follow
+      // the selected UI language.
       (
-        'এই mangaka কে?',
-        () => _visionChip(
+        _mt('How to read manga?', 'Manga কীভাবে পড়ব?',
+            'マンガの読み方は？'),
+        () => _send(_mt(
+            'How to read manga? Explain it simply for a '
+            'beginner — reading direction, panels, speech '
+            'bubbles, and where to start.',
+            'Manga কীভাবে পড়ব? Beginner-এর জন্য সহজ করে বোঝাও — '
+            'কোন দিক থেকে পড়তে হয়, panel, speech bubble, '
+            'কোথা থেকে শুরু করব।',
+            'マンガの読み方を初心者向けに簡単に教えて。読む方向、'
+            'コマ、吹き出し、どこから始めるかも。'))
+      ),
+      (
+        _mt('Manga reading tips', 'Manga পড়ার tips',
+            'マンガを読むコツ'),
+        () => _send(_mt(
+            'Give me manga reading tips — how to enjoy it '
+            'more, follow the art and story, and pick what '
+            'to read next.',
+            'Manga পড়ার tips দাও — কীভাবে বেশি মজা পাব, art আর '
+            'story ঠিকমতো follow করব, এরপর কী পড়ব বাছব।',
+            'マンガを読むコツを教えて。もっと楽しむ方法、絵と'
+            'ストーリーの追い方、次に読む作品の選び方も。'))
+      ),
+      (
+        _mt('Who is this mangaka?', 'এই mangaka কে?',
+            'この漫画家は誰？'),
+        () => _visionChip(_mt(
+            'From this image, who might the mangaka/artist be, '
+                'and which manga panel does it look like?',
             'এই ছবি দেখে mangaka/artist কে হতে পারে, '
-            'কোন manga-র panel মনে হচ্ছে বলো।')
+                'কোন manga-র panel মনে হচ্ছে বলো।',
+            'この画像から、漫画家／作家は誰で、どのmangaの'
+                'コマに見えるか教えて。'))
       ),
       (
-        'Panel composition ভাঙো',
-        () => _visionChip('Panel composition-টা ভেঙে বোঝাও।')
+        _mt('Break down panel composition',
+            'Panel composition ভাঙো', 'コマ構成を解説'),
+        () => _visionChip(_mt(
+            'Break down the panel composition.',
+            'Panel composition-টা ভেঙে বোঝাও।',
+            'コマ構成を解説して。'))
       ),
       (
-        'Japanese SFX মানে কী?',
-        () => _visionChip(
-            'ছবির Japanese SFX গুলোর মানে আর উচ্চারণ বলো।')
+        _mt('What do the Japanese SFX mean?',
+            'Japanese SFX মানে কী?', '日本語SFXの意味は？'),
+        () => _visionChip(_mt(
+            'Explain the Japanese SFX in the image with '
+                'pronunciation.',
+            'ছবির Japanese SFX গুলোর মানে আর উচ্চারণ বলো।',
+            '画像の日本語SFXの意味と読み方を教えて。'))
       ),
-      ('Manga সাজেশন দাও', () => _send('Manga সাজেশন দাও')),
       (
-        'Solo Leveling-এর মতো manhwa',
-        () => _send('Solo Leveling-এর মতো manhwa সাজেশন দাও')
+        _mt('Suggest manga', 'Manga সাজেশন দাও', 'mangaをおすすめして'),
+        () => _send(_mt('Suggest manga', 'Manga সাজেশন দাও',
+            'mangaをおすすめして'))
       ),
-      ('Anime আড্ডা', () => _send('Anime নিয়ে আড্ডা দাও')),
+      (
+        _mt('Manhwa like Solo Leveling',
+            'Solo Leveling-এর মতো manhwa',
+            'Solo Levelingみたいなmanhwa'),
+        () => _send(_mt('Suggest manhwa like Solo Leveling',
+            'Solo Leveling-এর মতো manhwa সাজেশন দাও',
+            'Solo Levelingみたいなmanhwaをおすすめして'))
+      ),
+      (
+        _mt('Anime chat', 'Anime আড্ডা', 'animeの話'),
+        () => _send(_mt('Chat about anime', 'Anime নিয়ে আড্ডা দাও',
+            'animeについて話そう'))
+      ),
     ];
     return Scaffold(
       backgroundColor: _edBg,
@@ -3113,14 +3808,12 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
             child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  Text('MANGAi // COMPANION',
+                  Text('MANGAi',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: _edHead(17)),
                   Text(
-                      _adult
-                          ? 'ONLINE • 18+ • VISION + সাজেশন'
-                          : 'ONLINE • VISION + সাজেশন + আড্ডা',
+                      _adult ? 'ONLINE 18+' : 'ONLINE',
                       style: const TextStyle(
                           color: _edMuted,
                           fontSize: 10,
@@ -3131,12 +3824,12 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
         actions: <Widget>[
           IconButton(
             icon: const Icon(Icons.add_photo_alternate_outlined),
-            tooltip: 'ছবি upload',
+            tooltip: _mt('Upload image', 'ছবি upload', '画像をアップロード'),
             onPressed: _busy ? null : () => _pick(false),
           ),
           IconButton(
             icon: const Icon(Icons.delete_outline),
-            tooltip: 'Chat মুছো',
+            tooltip: _mt('Delete chat', 'Chat মুছো', 'チャットを削除'),
             onPressed: () {
               setState(() {
                 _msgs.clear();
@@ -3151,7 +3844,6 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
       ),
       body: SafeArea(
         child: Column(children: <Widget>[
-          _banner(),
           Expanded(
             child: ListView.builder(
               controller: _scroll,
@@ -3176,7 +3868,8 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
                           border: Border.all(
                               color: Colors.white12),
                         ),
-                        child: const Text('MANGAi ভাবছে…',
+                        child: Text(_mt('MANGAi is thinking…', 'MANGAi ভাবছে…',
+                                'MANGAiが考え中…'),
                             style:
                                 TextStyle(color: _edMuted)),
                       ),
@@ -3225,7 +3918,9 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
                 Expanded(
                   child: Text(
                       _pendingName.isEmpty
-                          ? 'ছবি ready — প্রশ্ন লিখে send করো'
+                          ? _mt('Image ready — write a question and send',
+                              'ছবি ready — প্রশ্ন লিখে send করো',
+                              '画像準備完了 — 質問を書いて送信')
                           : _pendingName,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -3235,7 +3930,7 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
                 IconButton(
                   icon: const Icon(Icons.close,
                       color: _edMuted, size: 19),
-                  tooltip: 'ছবি বাদ',
+                  tooltip: _mt('Remove image', 'ছবি বাদ', '画像を削除'),
                   onPressed: () => setState(() {
                     _pendingImage = null;
                     _pendingName = '';
@@ -3255,7 +3950,8 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
               IconButton(
                 icon: const Icon(Icons.image_outlined,
                     color: Colors.white),
-                tooltip: 'Gallery থেকে ছবি',
+                tooltip: _mt('Image from gallery', 'Gallery থেকে ছবি',
+                    'ギャラリーから画像'),
                 onPressed: _busy ? null : () => _pick(false),
               ),
               Expanded(
@@ -3265,8 +3961,8 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
                   textInputAction: TextInputAction.send,
                   onSubmitted: (_) => _submit(),
                   decoration: InputDecoration(
-                    hintText:
-                        'Ask MANGAi… (Vision Connected)',
+                    hintText: _mt('Ask MANGAi', 'MANGAi-কে জিজ্ঞেস করো',
+                        'MANGAiに聞く'),
                     hintStyle:
                         const TextStyle(color: _edMuted),
                     filled: true,
@@ -3311,6 +4007,638 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
   }
 }
 
+// Ruposh 2026-12-28: category মাত্র এই কয়টা title কেন — each
+// category row fetches its own titles (MangaDex tag pages,
+// load-more by offset) instead of only what the mixed feed
+// happened to load, deduped against every other row via the
+// shared claim set. SEE ALL opens a category page with
+// load-more. No fake titles: a category with no fetchable
+// titles hides its row.
+final Map<String, String> _dexTagCache = <String, String>{};
+bool _dexTagLoaded = false;
+
+Future<String> _dexTagId(String genre) async {
+  if (!_dexTagLoaded) {
+    _dexTagLoaded = true;
+    try {
+      final AdultFetchResult r = await adultGet(
+          'https://api.mangadex.org/manga/tag',
+          timeoutSec: 12,
+          headers: _mangaDexHeaders);
+      if (r.ok && r.body.trimLeft().startsWith('{')) {
+        final dynamic j = jsonDecode(r.body);
+        final dynamic data = j is Map ? j['data'] : null;
+        if (data is List) {
+          for (final dynamic t in data) {
+            if (t is! Map) continue;
+            final dynamic name = (t['attributes'] is Map)
+                ? (t['attributes'] as Map)['name']
+                : null;
+            final String en = name is Map ? '${name['en'] ?? ''}' : '';
+            if (en.isNotEmpty) {
+              _dexTagCache[mangaCanonicalCategory(en)] = '${t['id']}';
+            }
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  return _dexTagCache[genre] ?? '';
+}
+
+String _mangaTitleKey(String t) =>
+    t.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+
+/// One page of real titles for a category. MangaDex tag page
+/// when the category is a MangaDex tag; otherwise a title
+/// search for the category word (manhwa-site genres like
+/// Murim/Regression live in titles/tags of the pool).
+Future<List<MangaItem>> _categoryPage(String genre, int page,
+    {required bool adult}) async {
+  final String tagId = await _dexTagId(genre);
+  if (tagId.isNotEmpty) {
+    return mangaDexSearch('',
+        adult: adult, offset: page * 24, tagId: tagId, limit: 24);
+  }
+  return mangaDexSearch(genre,
+      adult: adult, offset: page * 24, limit: 24);
+}
+
+
+// ---- All-websites seating + deep paging (Ruposh 2026-12-28) -------
+// Title অনেক কম, website গুলোর সব চাই: every registry host is
+// probed in bounded lanes (candidate engine first, then Madara /
+// Themesia / generic heuristic); a host seats only when its
+// listing actually parses to titles, then joins browse, search,
+// category and load-more at its own page cursor. Seated engines
+// and dead/blocked backoff persist in prefs, so relaunch starts
+// with every proven website and skips dead ones. Counts shown
+// in UI are live seated/total, never a fake all-working claim.
+final Map<String, src.MangaEngine> _mangaSeatedEngines =
+    <String, src.MangaEngine>{};
+bool _mangaSeatedLoaded = false;
+Future<void>? _mangaSeatedLoading;
+
+Future<void> mangaLoadSeated() {
+  if (_mangaSeatedLoaded) return Future<void>.value();
+  return _mangaSeatedLoading ??= () async {
+    try {
+      final dynamic j =
+          jsonDecode(await getPref('mangaSeatedEnginesV1') ?? '{}');
+      if (j is Map) {
+        j.forEach((dynamic k, dynamic v) {
+          for (final src.MangaEngine e in src.MangaEngine.values) {
+            if (e.name == '$v' && e != src.MangaEngine.unknown) {
+              _mangaSeatedEngines['$k'] = e;
+            }
+          }
+        });
+      }
+      final dynamic b =
+          jsonDecode(await getPref('mangaSourceBackoffV1') ?? '{}');
+      if (b is Map) {
+        b.forEach((dynamic k, dynamic v) {
+          if (v is Map) {
+            mangaSourceHealth.restoreBackoff('$k',
+                deadUntil: (v['d'] as num?)?.toInt() ?? 0,
+                blockedUntil: (v['b'] as num?)?.toInt() ?? 0,
+                probeMissUntil: (v['p'] as num?)?.toInt() ?? 0);
+          }
+        });
+      }
+    } catch (_) {}
+    _mangaSeatedLoaded = true;
+  }();
+}
+
+Future<void> _mangaPersistSeated() async {
+  try {
+    await setPref(
+        'mangaSeatedEnginesV1',
+        jsonEncode(<String, String>{
+          for (final MapEntry<String, src.MangaEngine> e
+              in _mangaSeatedEngines.entries)
+            e.key: e.value.name,
+        }));
+    final Map<String, Map<String, int>> backoff =
+        <String, Map<String, int>>{};
+    for (final src.MangaSourceDef d in reg.mangaRegistrySeed) {
+      final int dead = mangaSourceHealth.deadUntilMs(d.id);
+      final int blocked = mangaSourceHealth.blockedUntilMs(d.id);
+      final int miss = mangaSourceHealth.probeMissUntilMs(d.id);
+      if (dead > 0 || blocked > 0 || miss > 0) {
+        backoff[d.id] = <String, int>{'d': dead, 'b': blocked, 'p': miss};
+      }
+    }
+    await setPref('mangaSourceBackoffV1', jsonEncode(backoff));
+  } catch (_) {}
+}
+
+String _mangaHostOf(String url) =>
+    _hostKey(Uri.tryParse(url)?.host ?? '');
+
+/// Registry defs eligible for this screen, seated engine applied.
+/// Chip-source hosts are excluded (already fetched natively, no
+/// double work). Normal tab = general hosts only; adult feed =
+/// adult/uncertain hosts only, gate-checked by callers.
+List<src.MangaSourceDef> mangaRegistryDefs({required bool adult}) {
+  final Set<String> chipHosts = <String>{
+    for (final AdultSite s in mangaSites) _mangaHostOf(s.base),
+  };
+  final List<src.MangaSourceDef> out = <src.MangaSourceDef>[];
+  for (final src.MangaSourceDef d in <src.MangaSourceDef>[
+    ...reg.mangaRegistrySeed,
+    ...reg.mangaAdultTop10Seed,
+      ...reg.mangaAdultExtraSeed,
+  ]) {
+    if (d.infra) continue;
+    if (chipHosts.contains(_mangaHostOf(d.baseUrl))) continue;
+    if (adult != d.needsAdultGate) continue;
+    final src.MangaEngine seated =
+        _mangaSeatedEngines[d.id] ?? d.engine;
+    out.add(src.MangaSourceDef(
+      id: d.id,
+      name: d.name,
+      baseUrl: d.baseUrl,
+      engine: seated,
+      candidateEngine: d.candidateEngine,
+      adultClass: d.adultClass,
+      language: d.language,
+      oneSeries: d.oneSeries,
+    ));
+  }
+  return out;
+}
+
+src.MangaSourceDef? mangaDefById(String id) {
+  for (final bool adult in <bool>[false, true]) {
+    for (final src.MangaSourceDef d in mangaRegistryDefs(adult: adult)) {
+      if (d.id == id) return d;
+    }
+  }
+  return null;
+}
+
+int mangaSeatedRegistryCount({required bool adult}) =>
+    mangaRegistryDefs(adult: adult)
+        .where((src.MangaSourceDef d) =>
+            d.engine != src.MangaEngine.unknown)
+        .length;
+
+MangaItem _mangaItemFromTitle(
+        src.MangaSourceDef def, src.MangaTitle t, bool adult) =>
+    MangaItem(
+      id: t.url,
+      title: t.title,
+      cover: t.coverUrl,
+      description: '',
+      source: def.name,
+      url: t.url,
+      siteId: def.id,
+      adult: t.adult || adult,
+      lastChapter: t.latestChapter,
+    );
+
+/// One page from one seated registry website. Failure records
+/// health (blocked/dead backoff) and returns empty — dead
+/// sources are skipped, never shown as working.
+Future<List<MangaItem>> mangaRegistryPage(
+  src.MangaSourceDef def,
+  int page, {
+  String query = '',
+  String category = '',
+  required bool adult,
+}) async {
+  if (adult && !mangaAdultAllowed()) return <MangaItem>[];
+  if (mangaSourceHealth.isDead(def.id) ||
+      mangaSourceHealth.isBlocked(def.id)) {
+    return <MangaItem>[];
+  }
+  final src.MangaAdapter? a = src.mangaAdapterFor(
+      def, _mangaRegistryFetch,
+      adultAllowed: mangaAdultAllowed);
+  if (a == null) return <MangaItem>[];
+  try {
+    final List<src.MangaTitle> titles = await (category.isNotEmpty
+            ? a.category(category, page)
+            : query.trim().isEmpty
+                ? a.browse(page)
+                : a.search(query, page))
+        .timeout(const Duration(seconds: 15));
+    if (titles.isNotEmpty) mangaSourceHealth.markOk(def.id);
+    return <MangaItem>[
+      for (final src.MangaTitle t in titles)
+        if (mangaItemMaySeat(_mangaItemFromTitle(def, t, adult),
+            adultScreen: adult))
+          _mangaItemFromTitle(def, t, adult),
+    ];
+  } on src.MangaSourceException catch (e) {
+    if (e.status == 403 || e.status == 429 || e.status == 503) {
+      mangaSourceHealth.markBlocked(def.id);
+    } else if (e.message != 'adult gate closed') {
+      mangaSourceHealth.markFail(def.id);
+    }
+    return <MangaItem>[];
+  } catch (_) {
+    mangaSourceHealth.markFail(def.id);
+    return <MangaItem>[];
+  }
+}
+
+/// Deep pager over EVERY website: MangaDex (100/page + cursor
+/// past 10k), chip sources, and every seated registry source,
+/// each at its own page cursor; unseated registry hosts are
+/// probed in the background and join as they prove themselves.
+/// Load-more is infinite until every source is exhausted
+/// (empty page or a page that only repeats seen titles).
+class _AllSourcePager {
+  _AllSourcePager({
+    required this.adult,
+    this.query = '',
+    this.category = '',
+    this.filterId = '',
+  });
+
+  final bool adult;
+  final String query;
+  final String category;
+  final String filterId;
+  final _DexPager _dex = _DexPager();
+  final Map<String, int> _nextPage = <String, int>{};
+  final Map<String, Set<String>> _seen = <String, Set<String>>{};
+  final Set<String> _exhausted = <String>{};
+  bool _probeStarted = false;
+  bool probeDone = false;
+  bool _loading = false;
+  String _tagId = '';
+  bool _tagResolved = false;
+
+  int get totalWebsites {
+    if (filterId.isNotEmpty) return 1;
+    return 1 +
+        (adult ? 0 : mangaSites.length - 1) +
+        mangaRegistryDefs(adult: adult).length;
+  }
+
+  int get seatedWebsites {
+    if (filterId.isNotEmpty) return 1;
+    return 1 +
+        (adult ? 0 : mangaSites.length - 1) +
+        mangaSeatedRegistryCount(adult: adult);
+  }
+
+  bool get done {
+    if (!probeDone && filterId.isEmpty) return false;
+    if (filterId.isEmpty || filterId == 'mangadex') {
+      if (!_dex.done) return false;
+    }
+    final List<String> ids = <String>[
+      if (filterId.isEmpty && !adult)
+        for (final AdultSite s in mangaSites)
+          if (s.id != 'mangadex') s.id,
+      if (filterId.isNotEmpty && filterId != 'mangadex') filterId,
+      if (filterId.isEmpty)
+        for (final src.MangaSourceDef d
+            in mangaRegistryDefs(adult: adult))
+          if (d.engine != src.MangaEngine.unknown) d.id,
+    ];
+    return ids.every(_exhausted.contains);
+  }
+
+  bool _fresh(String sourceId, List<MangaItem> items) {
+    final Set<String> seen = _seen.putIfAbsent(sourceId, () => <String>{});
+    bool any = false;
+    for (final MangaItem i in items) {
+      if (seen.add('${i.siteId}|${i.url}|${i.id}')) any = true;
+    }
+    if (!any) _exhausted.add(sourceId);
+    return any;
+  }
+
+  Future<void> _probe(
+      void Function(List<MangaItem>) onBatch, bool Function() alive) async {
+    if (_probeStarted || filterId.isNotEmpty) {
+      probeDone = true;
+      return;
+    }
+    _probeStarted = true;
+    await mangaLoadSeated();
+    final List<src.MangaSourceDef> unknown = mangaRegistryDefs(adult: adult)
+        .where((src.MangaSourceDef d) =>
+            d.engine == src.MangaEngine.unknown)
+        .toList();
+    if (unknown.isEmpty) {
+      probeDone = true;
+      return;
+    }
+    final src.MangaRegistry registry =
+        src.MangaRegistry(unknown, mangaSourceHealth);
+    await registry.probeUnknown(
+      _mangaRegistryFetch,
+      adultAllowed: mangaAdultAllowed,
+      concurrency: 4,
+      query: query,
+      category: category,
+      shouldContinue: alive,
+      onSeated: (src.MangaSourceDef def, src.MangaEngine engine,
+          List<src.MangaTitle> titles) {
+        _mangaSeatedEngines[def.id] = engine;
+        _nextPage[def.id] = 2;
+        final List<MangaItem> items = <MangaItem>[
+          for (final src.MangaTitle t in titles)
+            _mangaItemFromTitle(def, t, adult),
+        ];
+        _fresh(def.id, items);
+        if (alive()) onBatch(items);
+        _mangaPersistSeated();
+      },
+    );
+    probeDone = true;
+    _mangaPersistSeated();
+    if (alive()) onBatch(const <MangaItem>[]);
+  }
+
+  /// Fetch the next page from every live source, batch by batch.
+  Future<void> loadNext(
+      void Function(List<MangaItem>) onBatch, bool Function() alive) async {
+    if (_loading) return;
+    _loading = true;
+    try {
+      await mangaLoadSeated();
+      if (!alive()) return;
+      if (!_tagResolved && category.isNotEmpty) {
+        _tagResolved = true;
+        _tagId = await _dexTagId(category);
+      }
+      // Background seating of every remaining website.
+      unawaited(_probe(onBatch, alive));
+      final List<Future<void> Function()> tasks =
+          <Future<void> Function()>[];
+      if (filterId.isEmpty || filterId == 'mangadex') {
+        tasks.add(() async {
+          if (_dex.done) return;
+          final List<MangaItem> items = await _dex.next(
+              category.isNotEmpty && _tagId.isEmpty ? category : query,
+              adult: adult,
+              tagId: _tagId);
+          if (alive() && items.isNotEmpty) onBatch(items);
+        });
+      }
+      if (filterId != 'mangadex' && (!adult || filterId.isNotEmpty)) {
+        for (final AdultSite site in mangaSites) {
+          if (site.id == 'mangadex') continue;
+          if (filterId.isNotEmpty && filterId != site.id) continue;
+          if (_exhausted.contains(site.id)) continue;
+          tasks.add(() async {
+            final int page = _nextPage[site.id] ?? 1;
+            _nextPage[site.id] = page + 1;
+            final List<MangaItem> items = category.isNotEmpty
+                ? await mangaSiteSearch(site, category,
+                    page: page, adult: adult)
+                : await mangaSiteSearch(site, query,
+                    page: page, adult: adult);
+            if (_fresh(site.id, items) && alive()) onBatch(items);
+          });
+        }
+      }
+      if (filterId != 'mangadex' &&
+          mangaSiteById(filterId) == null) {
+        for (final src.MangaSourceDef def
+            in mangaRegistryDefs(adult: adult)) {
+          if (def.engine == src.MangaEngine.unknown) continue;
+          if (filterId.isNotEmpty && filterId != def.id) continue;
+          if (_exhausted.contains(def.id)) continue;
+          tasks.add(() async {
+            final int page = _nextPage[def.id] ?? 1;
+            _nextPage[def.id] = page + 1;
+            final List<MangaItem> items = await mangaRegistryPage(
+                def, page,
+                query: query, category: category, adult: adult);
+            if (_fresh(def.id, items) && alive()) onBatch(items);
+          });
+        }
+      }
+      int next = 0;
+      Future<void> worker() async {
+        while (next < tasks.length && alive()) {
+          await tasks[next++]();
+        }
+      }
+
+      final int workers = tasks.length < 6 ? tasks.length : 6;
+      if (workers > 0) {
+        await Future.wait(
+            List<Future<void>>.generate(workers, (_) => worker()));
+      }
+    } finally {
+      _loading = false;
+    }
+  }
+}
+
+class _CategoryRail extends StatefulWidget {
+  const _CategoryRail(
+      {super.key,
+      required this.genre,
+      required this.initial,
+      required this.adult,
+      required this.claimed,
+      required this.cardBuilder,
+      required this.onOpenAll});
+  final String genre;
+  final List<MangaItem> initial;
+  final bool adult;
+  final Set<String> claimed;
+  final Widget Function(MangaItem) cardBuilder;
+  final void Function(List<MangaItem>) onOpenAll;
+  @override
+  State<_CategoryRail> createState() => _CategoryRailState();
+}
+
+class _CategoryRailState extends State<_CategoryRail> {
+  late List<MangaItem> _items;
+  bool _loading = false;
+  bool _tried = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _items = List<MangaItem>.of(widget.initial);
+    if (_items.length < 10) _fetch();
+  }
+
+  Future<void> _fetch() async {
+    if (_loading) return;
+    _loading = true;
+    _tried = true;
+    final List<MangaItem> more =
+        await _categoryPage(widget.genre, 0, adult: widget.adult);
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      for (final MangaItem i in more) {
+        if (!mangaItemMaySeat(i, adultScreen: widget.adult)) continue;
+        if (widget.adult && !mangaItemExplicitAdult(i)) continue;
+        if (!widget.claimed.add(_mangaTitleKey(i.title))) continue;
+        _items.add(i);
+        if (_items.length >= 14) break;
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_items.isEmpty) {
+      return _tried && !_loading
+          ? const SizedBox.shrink()
+          : const SizedBox(height: 8);
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
+        child: Row(children: [
+          Expanded(
+              child: _edTitle(
+                  'GENRE ARCHIVES: ${widget.genre.toUpperCase()}', 19)),
+          GestureDetector(
+            onTap: () => widget.onOpenAll(_items),
+            child: Text(_mt('SEE ALL','সব দেখাও','すべて見る'),
+                style: TextStyle(
+                    color: _edRed,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w900)),
+          ),
+        ]),
+      ),
+      SizedBox(
+        height: 196,
+        child: ListView.builder(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          itemCount: _items.length,
+          itemBuilder: (BuildContext c, int i) => Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: widget.cardBuilder(_items[i])),
+        ),
+      ),
+    ]);
+  }
+}
+
+/// Category page: grid + load-more (next MangaDex tag pages),
+/// deduped, seat-checked. Many real titles per category.
+class _MangaCategoryScreen extends StatefulWidget {
+  const _MangaCategoryScreen(
+      {required this.genre,
+      required this.initial,
+      required this.adult,
+      required this.cardBuilder,
+      this.query = '',
+      this.filterId = ''});
+  final String genre;
+  final String query;
+  final String filterId;
+  final List<MangaItem> initial;
+  final bool adult;
+  final Widget Function(MangaItem) cardBuilder;
+  @override
+  State<_MangaCategoryScreen> createState() =>
+      _MangaCategoryScreenState();
+}
+
+class _MangaCategoryScreenState extends State<_MangaCategoryScreen> {
+  late List<MangaItem> _items;
+  late final _AllSourcePager _pager;
+  bool _busy = false;
+  bool _done = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _items = mangaMergeInto(<MangaItem>[], widget.initial);
+    _pager = _AllSourcePager(adult: widget.adult, category: widget.genre, query: widget.query, filterId: widget.filterId);
+    _more();
+  }
+
+  void _absorb(List<MangaItem> batch) {
+    if (!mounted) return;
+    final List<MangaItem> kept = <MangaItem>[
+      for (final MangaItem i in batch)
+        if (mangaItemMaySeat(i, adultScreen: widget.adult) &&
+            (!widget.adult || mangaItemExplicitAdult(i)))
+          i,
+    ];
+    setState(() {
+      if (kept.isNotEmpty) _items = mangaMergeInto(_items, kept);
+      _done = _pager.done;
+    });
+  }
+
+  Future<void> _more() async {
+    if (_busy || _done) return;
+    setState(() => _busy = true);
+    await _pager.loadNext(_absorb, () => mounted);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _done = _pager.done;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: _edBg,
+      appBar: AppBar(
+        backgroundColor: _edBg,
+        foregroundColor: Colors.white,
+        title: _edTitle(
+            '${(widget.genre.isEmpty ? 'ALL TITLES' : widget.genre).toUpperCase()} · ${_items.length} · '
+            '${_pager.seatedWebsites}/${_pager.totalWebsites} websites',
+            18),
+      ),
+      body: NotificationListener<ScrollNotification>(
+        onNotification: (ScrollNotification n) {
+          if (n.metrics.pixels > n.metrics.maxScrollExtent - 900) {
+            _more();
+          }
+          return false;
+        },
+        child: CustomScrollView(slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+            sliver: SliverGrid.builder(
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: gridCols(context, target: 118),
+                crossAxisSpacing: 12,
+                mainAxisSpacing: 16,
+                childAspectRatio: 0.54,
+              ),
+              itemCount: _items.length,
+              itemBuilder: (BuildContext c, int i) =>
+                  widget.cardBuilder(_items[i]),
+            ),
+          ),
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 110),
+              child: Center(
+                child: _done
+                    ? Text(_mt('No more', 'আর নেই', 'これ以上ありません'),
+                        style: const TextStyle(color: _edMuted))
+                    : OutlinedButton(
+                        onPressed: _busy ? null : _more,
+                        child: Text(_busy ? _mt('Loading…', 'Load হচ্ছে…', '読み込み中…') : _mt('Load more', 'আরো দেখাও', 'もっと見る'))),
+              ),
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
+
 class MangaScreen extends StatefulWidget {
   const MangaScreen({super.key, this.adult = false});
   final bool adult; // coordinator/hub only opens this when 18+ is ON
@@ -3325,6 +4653,9 @@ class _MangaState extends State<MangaScreen> {
   bool _moreBusy = false, _noMore = false;
   int _page = 1;
   String _query = '';
+  _AllSourcePager? _pager;
+  String _sourceFilterId = ''; // '' = all websites mix
+  final Set<String> _rowClaimed = <String>{};
   List<MangaLibraryEntry> _library = <MangaLibraryEntry>[];
   int _req = 0;
   String _note = '';
@@ -3337,9 +4668,93 @@ class _MangaState extends State<MangaScreen> {
   String _sort = 'Popular';
   bool _searchOpen = false;
   final FocusNode _searchFocus = FocusNode();
+  // Live search (Ruposh 2026-12-28): typing shows instant local
+  // suggestions, then a debounced all-websites search replaces
+  // them — no submit needed, no black blank while waiting.
+  String _typed = '';
+  Timer? _searchDebounce;
+  Offset? _tapDownPos;
+  DateTime? _tapDownAt;
+
+  void _onSearchTyped(String v) {
+    final String q = v.trim();
+    setState(() => _typed = q);
+    _searchDebounce?.cancel();
+    if (q.isEmpty) {
+      if (_query.isNotEmpty) {
+        _searchDebounce = Timer(const Duration(milliseconds: 250), () {
+          if (mounted && _box.text.trim().isEmpty) _load('');
+        });
+      }
+      return;
+    }
+    // One letter: local suggestions only, never hammer every
+    // website for it. Two+ letters: debounced live search.
+    if (q.length < 2 || q == _query) return;
+    _searchDebounce = Timer(const Duration(milliseconds: 450), () {
+      if (mounted && _box.text.trim() == q && q != _query) _load(q);
+    });
+  }
+
+  /// Instant suggestions from already-loaded titles while the
+  /// debounced all-websites search runs: exact first, then
+  /// starts-with, then contains; score breaks ties.
+  List<MangaItem> _suggestions(String q) {
+    String norm(String t) =>
+        t.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
+    final String nq = norm(q);
+    if (nq.isEmpty) return const <MangaItem>[];
+    int tier(MangaItem i) {
+      final String t = norm(i.title);
+      if (t == nq) return 0;
+      if (t.startsWith(nq)) return 1;
+      if (t.contains(' $nq')) return 2;
+      if (t.contains(nq)) return 3;
+      return 4;
+    }
+    final List<MangaItem> out = _items
+        .where((MangaItem i) =>
+            tier(i) < 4 &&
+            mangaItemMaySeat(i, adultScreen: _adultScreen) &&
+            (!_adultOnly || mangaItemExplicitAdult(i)) &&
+            mangaItemMatchesMode(i, _mode))
+        .toList()
+      ..sort((MangaItem a, MangaItem b) {
+        final int t = tier(a).compareTo(tier(b));
+        return t != 0 ? t : b.score.compareTo(a.score);
+      });
+    return out.take(24).toList();
+  }
+
+  /// Search results relevance order (exact title first, not
+  /// buried under the whole mixed feed).
+  List<MangaItem> _rankedResults(List<MangaItem> items) {
+    if (_query.trim().isEmpty) return items;
+    String norm(String t) =>
+        t.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
+    final String nq = norm(_query);
+    int tier(MangaItem i) {
+      final String t = norm(i.title);
+      if (t == nq) return 0;
+      if (t.startsWith(nq)) return 1;
+      if (t.contains(' $nq')) return 2;
+      if (t.contains(nq)) return 3;
+      // Every query word present (alt-title / word-order rows).
+      if (nq.split(' ').every((String w) => t.contains(w))) return 4;
+      return 5;
+    }
+    return List<MangaItem>.of(items)
+      ..sort((MangaItem a, MangaItem b) {
+        final int t = tier(a).compareTo(tier(b));
+        return t != 0 ? t : b.score.compareTo(a.score);
+      });
+  }
 
   void _openSearch() {
-    setState(() => _searchOpen = true);
+    setState(() {
+      _searchOpen = true;
+      _typed = _box.text.trim();
+    });
     // Focus after the grow starts so keyboard + bar move together.
     Future<void>.delayed(const Duration(milliseconds: 120), () {
       if (mounted && _searchOpen) _searchFocus.requestFocus();
@@ -3352,8 +4767,10 @@ class _MangaState extends State<MangaScreen> {
     if (!_searchOpen) return;
     _searchFocus.unfocus();
     setState(() => _searchOpen = false);
-    if (!keepQuery && _box.text.trim().isEmpty && _query.isNotEmpty) {
-      _load('');
+    if (!keepQuery && _box.text.trim().isEmpty) {
+      _searchDebounce?.cancel();
+      _typed = '';
+      if (_query.isNotEmpty) _load('');
     }
   }
   bool get _adultScreen => widget.adult || _adultOnly;
@@ -3389,9 +4806,6 @@ class _MangaState extends State<MangaScreen> {
   void initState() {
     super.initState();
     _adultOnly = widget.adult;
-    _box.addListener(() {
-      if (mounted && _searchOpen) setState(() {});
-    });
     AdultGate.enabled.addListener(_gateChanged);
     AdultGate.unlockTick.addListener(_gateChanged);
     _mangaColorTick.addListener(_colorEvidenceChanged);
@@ -3459,17 +4873,19 @@ class _MangaState extends State<MangaScreen> {
     }
   }
 
-/// One page from every proven website, interleaved round-robin
+  /// One page from every proven website, interleaved round-robin
   /// (Ruposh: সব website থেকে mix করে আসবে), deduped by
   /// normalised title — MangaDex copy wins (author/score/tags).
   /// Hentai/18+ filter ON: adult sources only (MangaDex adult +
-  /// seated adult Madara), explicit-adult rows only, gate
+  /// seated adult Madara/Themesia + nhentai), explicit-adult
+  /// rows only, gate
   /// fail-closed at every layer. Single-source filter narrows it.
   Future<List<MangaItem>> _fetchPage(String q, int page) async {
     final bool adult = _adultOnly;
     if (adult && !mangaAdultAllowed()) return <MangaItem>[];
     final List<Future<List<MangaItem>>> jobs =
         <Future<List<MangaItem>>>[];
+    List<List<MangaItem>>? seatBuckets;
     final AdultSite? only = _sourceFilter;
     if (only != null) {
       jobs.add(only.id == 'mangadex'
@@ -3485,25 +4901,45 @@ class _MangaState extends State<MangaScreen> {
           jobs.add(mangaSiteSearch(site, q, page: page));
         }
       }
-      // Seated Madara engines from the 321 registry: general
-      // seats join the general mix, adult seats ONLY the
-      // adult-only feed with the gate open.
-      for (final src.MangaSourceDef def in reg.mangaRegistrySeed) {
-        if (def.engine != src.MangaEngine.madara) continue;
-        final bool seatAdult =
-            def.adultClass != src.MangaAdultClass.general;
-        if (seatAdult != adult) continue;
-        if (seatAdult && !mangaAdultAllowed()) continue;
-        final src.MangaAdapter? a = src.mangaAdapterFor(
-            def, _mangaRegistryFetch,
-            adultAllowed: mangaAdultAllowed);
-        if (a == null) continue;
-        jobs.add(() async {
+      // Seated engines from the 321 registry (Madara/Themesia
+      // proven full-chain) + nhentai (adult top-10, wired not
+      // live-proven): general seats join the general mix, adult
+      // seats ONLY the adult-only feed with the gate open.
+      // Registry jobs run bounded (8 at once, 8 s each): seating
+      // more proven sources must not turn one feed page into
+      // dozens of parallel website fetches on the phone.
+      final List<src.MangaSourceDef> seats = <src.MangaSourceDef>[
+        for (final src.MangaSourceDef def in <src.MangaSourceDef>[
+          ...reg.mangaRegistrySeed,
+          ...reg.mangaAdultTop10Seed,
+      ...reg.mangaAdultExtraSeed,
+        ])
+          if ((def.engine == src.MangaEngine.madara ||
+                  def.engine == src.MangaEngine.themesia ||
+                  def.engine == src.MangaEngine.nhentai) &&
+              (def.adultClass != src.MangaAdultClass.general) == adult &&
+              (!adult || mangaAdultAllowed()))
+            def,
+      ];
+      final List<List<MangaItem>> seatParts =
+          List<List<MangaItem>>.filled(seats.length, const <MangaItem>[]);
+      int seatNext = 0;
+      Future<void> seatWorker() async {
+        while (seatNext < seats.length) {
+          final int i = seatNext++;
+          final src.MangaSourceDef def = seats[i];
+          final bool seatAdult =
+              def.adultClass != src.MangaAdultClass.general;
+          final src.MangaAdapter? a = src.mangaAdapterFor(
+              def, _mangaRegistryFetch,
+              adultAllowed: mangaAdultAllowed);
+          if (a == null) continue;
           try {
-            final List<src.MangaTitle> titles = q.trim().isEmpty
-                ? await a.browse(page)
-                : await a.search(q, page);
-            return <MangaItem>[
+            final List<src.MangaTitle> titles = await (q.trim().isEmpty
+                    ? a.browse(page)
+                    : a.search(q, page))
+                .timeout(const Duration(seconds: 8));
+            seatParts[i] = <MangaItem>[
               for (final src.MangaTitle t in titles)
                 MangaItem(
                   id: t.url,
@@ -3514,16 +4950,41 @@ class _MangaState extends State<MangaScreen> {
                   url: t.url,
                   siteId: def.id,
                   adult: t.adult || seatAdult,
+                  lastChapter: t.latestChapter,
                 ),
             ];
           } catch (_) {
-            return <MangaItem>[];
+            // Dead/blocked/slow seat: skipped this page, never
+            // shown as working, never fails the mixed feed.
+            seatParts[i] = const <MangaItem>[];
           }
-        }());
+        }
       }
+
+      final int seatLanes = seats.length < 8 ? seats.length : 8;
+      if (seatLanes > 0) {
+        jobs.add(Future.wait(
+                List<Future<void>>.generate(seatLanes, (_) => seatWorker()))
+            .then((_) => <MangaItem>[
+                  // Flattened only to join `jobs`; real per-seat
+                  // buckets are spliced back below for round-robin.
+                  for (final List<MangaItem> part in seatParts) ...part,
+                ]));
+      }
+      // Splice marker: seat buckets replace the flattened job.
+      seatBuckets = seatParts;
     }
-    final List<List<MangaItem>> parts = await Future.wait(jobs);
+    final List<List<MangaItem>> waited = await Future.wait(jobs);
     if (adult && !mangaAdultAllowed()) return <MangaItem>[];
+    final List<List<MangaItem>> parts = <List<MangaItem>>[
+      ...waited,
+      ...?seatBuckets,
+    ];
+    // The flattened seat job (last of `waited` when seats ran)
+    // duplicates the buckets; drop it so dedupe/order stay clean.
+    if (parts.length > waited.length && waited.isNotEmpty) {
+      parts.removeAt(waited.length - 1);
+    }
     final Set<String> seenTitles = <String>{};
     final List<MangaItem> out = <MangaItem>[];
     int maxLen = 0;
@@ -3536,73 +4997,87 @@ class _MangaState extends State<MangaScreen> {
         final MangaItem item = part[i];
         if (!mangaItemMaySeat(item, adultScreen: adult)) continue;
         if (adult && !mangaItemExplicitAdult(item)) continue;
-        final String key = item.title
-            .toLowerCase()
-            .replaceAll(RegExp(r'[^a-z0-9]'), '');
-        if (key.isEmpty || !seenTitles.add(key)) continue;
+        if (!seenTitles.add(mangaItemDedupeKey(item))) continue;
         out.add(item);
       }
     }
     return out;
   }
 
+  void _absorbBatch(int mine, List<MangaItem> batch) {
+    if (!mounted || mine != _req) return;
+    final bool adult = _adultOnly;
+    final List<MangaItem> kept = <MangaItem>[
+      for (final MangaItem i in batch)
+        if (mangaItemMaySeat(i, adultScreen: adult) &&
+            (!adult || mangaItemExplicitAdult(i)))
+          i,
+    ];
+    setState(() {
+      if (kept.isNotEmpty) {
+        _items = mangaMergeInto(_items, kept);
+        _busy = false;
+        _note = '';
+      }
+      _noMore = _pager?.done ?? false;
+    });
+    if (kept.isNotEmpty) mangaLoadColorEvidence(kept);
+  }
+
   Future<void> _load(String q) async {
     if (_adultOnly && !mangaAdultAllowed()) return;
     final int mine = ++_req;
     _query = q;
-    _page = 1;
+    _genre = '';
     _noMore = false;
+    _pager = _AllSourcePager(
+        adult: _adultOnly, query: q, filterId: _sourceFilter?.id ?? _sourceFilterId);
     setState(() {
+      _items = <MangaItem>[];
       _busy = true;
       _note = '';
     });
-    final List<MangaItem> r = await _fetchPage(q, 1);
+    await _pager!.loadNext(
+        (List<MangaItem> b) => _absorbBatch(mine, b),
+        () => mounted && mine == _req);
     if (!mounted || mine != _req) return;
     setState(() {
-      _items = r;
       _busy = false;
-      _noMore = r.length < 12;
-      _note = r.isEmpty ? mangaLastNote : '';
+      _noMore = _pager?.done ?? false;
+      _note = _items.isEmpty ? mangaLastNote : '';
     });
     _loadLibrary();
-    mangaLoadColorEvidence(_items);
   }
 
   void _colorEvidenceChanged() {
     if (mounted) setState(() {});
   }
 
+  /// Infinite load-more: next page from every website that is
+  /// not exhausted; stops only when all sources + MangaDex
+  /// catalogue + probing are done.
   Future<void> _loadMore() async {
-    if (_moreBusy || _busy || _noMore) return;
+    if (_moreBusy || _busy || _noMore || _pager == null) return;
     if (_adultOnly && !mangaAdultAllowed()) return;
     final int mine = _req;
-    final int nextPage = _page + 1;
     setState(() => _moreBusy = true);
-    final List<MangaItem> r = await _fetchPage(_query, nextPage);
+    await _pager!.loadNext(
+        (List<MangaItem> b) => _absorbBatch(mine, b),
+        () => mounted && mine == _req);
     if (!mounted || mine != _req) return;
-    final Set<String> seen = <String>{
-      for (final MangaItem i in _items)
-        i.title.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '')
-    };
-    final List<MangaItem> fresh = <MangaItem>[
-      for (final MangaItem i in r)
-        if (seen.add(
-            i.title.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '')))
-          i
-    ];
     setState(() {
-      _items = <MangaItem>[..._items, ...fresh];
-      _page = nextPage;
       _moreBusy = false;
-      if (fresh.isEmpty) _noMore = true;
+      _noMore = _pager?.done ?? false;
     });
   }
+
 
   @override
   void dispose() {
     AdultGate.enabled.removeListener(_gateChanged);
     AdultGate.unlockTick.removeListener(_gateChanged);
     _mangaColorTick.removeListener(_colorEvidenceChanged);
+    _searchDebounce?.cancel();
     _box.dispose();
     _searchFocus.dispose();
     super.dispose();
@@ -3626,16 +5101,20 @@ class _MangaState extends State<MangaScreen> {
   }
 
   Widget _card(MangaItem m, {double width = 128}) {
+    // Grid passes width=infinity: cover height must stay
+    // finite (infinity cover blanked All Titles on phone).
+    final bool grid = !width.isFinite;
+    final double w = grid ? 128 : width;
     return GestureDetector(
       onTap: () => _openDetail(m),
       child: SizedBox(
-        width: width,
+        width: w,
         child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               ClipRRect(
                 borderRadius: BorderRadius.circular(8),
-                child: _edCover(m, width: width, height: width * 1.32),
+                child: _edCover(m, width: w, height: w * 1.32),
               ),
               const SizedBox(height: 6),
               Text(m.title.toUpperCase(),
@@ -3657,12 +5136,227 @@ class _MangaState extends State<MangaScreen> {
                 ),
                 _edScore(m),
               ]),
+              if (m.sourceCount > 1)
+                Text('${m.sourceCount} websites',
+                    style: const TextStyle(
+                        color: _edMuted, fontSize: 10)),
             ]),
       ),
     );
   }
 
-  Widget _rowHead(String title, String sub, List<MangaItem> items) {
+  Widget _wideCard(MangaItem m, {String badge = '', int tilt = 0}) {
+    return GestureDetector(
+      onTap: () => _openDetail(m),
+      child: Transform.rotate(
+        angle: tilt.isEven ? -0.012 : 0.012,
+        child: Container(
+          width: 238,
+          height: 158,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: Colors.white12),
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Stack(fit: StackFit.expand, children: <Widget>[
+              _edCover(m, width: 238, height: 158),
+              const DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: <Color>[
+                      Colors.transparent,
+                      Colors.black87
+                    ],
+                  ),
+                ),
+              ),
+              if (badge.isNotEmpty)
+                Positioned(
+                  right: 8,
+                  top: 8,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 7, vertical: 4),
+                    decoration: const BoxDecoration(
+                      color: _edRed,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Text(badge,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 7.5,
+                            fontWeight: FontWeight.w900,
+                            height: 1.05)),
+                  ),
+                ),
+              Positioned(
+                left: 10,
+                right: 10,
+                bottom: 9,
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      _edTitle(m.title.toUpperCase(), 15),
+                      Row(children: <Widget>[
+                        Expanded(
+                          child: Text(_edChapterLine(m),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 10)),
+                        ),
+                        _edScore(m),
+                      ]),
+                    ]),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Reference tape card (Genre Archives / Hidden Gems):
+  /// masking-tape strip on top, slight tilt, title below.
+  Widget _tapeCard(MangaItem m, {int tilt = 0}) {
+    return GestureDetector(
+      onTap: () => _openDetail(m),
+      child: Transform.rotate(
+        angle: tilt.isEven ? -0.02 : 0.018,
+        child: SizedBox(
+          width: 142,
+          child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Stack(children: <Widget>[
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: _edCover(m, width: 142, height: 104),
+                  ),
+                  Positioned(
+                    left: 42,
+                    top: -2,
+                    child: Transform.rotate(
+                      angle: -0.06,
+                      child: Container(
+                        width: 58,
+                        height: 16,
+                        color: const Color(0xFFD8C9A3)
+                            .withOpacity(0.85),
+                      ),
+                    ),
+                  ),
+                ]),
+                const SizedBox(height: 7),
+                _edTitle(m.title.toUpperCase(), 13),
+                Row(children: <Widget>[
+                  Expanded(
+                    child: Text(_edChapterLine(m),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: _edMuted, fontSize: 10)),
+                  ),
+                  _edScore(m),
+                ]),
+              ]),
+        ),
+      ),
+    );
+  }
+
+  /// Reference vinyl card (Soundtrack & Panel Mix).
+  Widget _vinylCard(MangaItem m) {
+    return GestureDetector(
+      onTap: () => _openDetail(m),
+      child: SizedBox(
+        width: 132,
+        child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Stack(children: <Widget>[
+                Positioned(
+                  right: 0,
+                  top: 8,
+                  child: Container(
+                    width: 84,
+                    height: 84,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF111113),
+                      shape: BoxShape.circle,
+                      border: Border.all(color: Colors.white24),
+                    ),
+                    child: const Center(
+                      child: Icon(Icons.music_note,
+                          color: _edRed, size: 18),
+                    ),
+                  ),
+                ),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: _edCover(m, width: 100, height: 100),
+                ),
+              ]),
+              const SizedBox(height: 7),
+              _edTitle(m.title.toUpperCase(), 13),
+              Row(children: <Widget>[
+                Expanded(
+                  child: Text(_edChapterLine(m),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          color: _edMuted, fontSize: 10)),
+                ),
+                _edScore(m),
+              ]),
+            ]),
+      ),
+    );
+  }
+
+
+  /// Creator Spotlight banner: avatar initial + name + cover
+  /// thumb, then the creator rail (UI parity 2026-12-28).
+  Widget _creatorBanner(String name, List<MangaItem> items) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+            color: _edCard, borderRadius: BorderRadius.circular(12)),
+        child: Row(children: <Widget>[
+          CircleAvatar(
+            radius: 22,
+            backgroundColor: _edRed,
+            child: Text(name.isEmpty ? '?' : name[0].toUpperCase(),
+                style: const TextStyle(
+                    color: Colors.white, fontWeight: FontWeight.w900)),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                _edTitle(name.toUpperCase(), 17),
+                Text('${items.length} titles',
+                    style: const TextStyle(color: _edMuted, fontSize: 12)),
+              ])),
+          if (items.isNotEmpty)
+            ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: _edCover(items.first, width: 42, height: 60)),
+        ]),
+      ),
+    );
+  }
+
+  Widget _rowHead(String title, String sub, List<MangaItem> items,
+      {VoidCallback? onSeeAll, bool hideSeeAll = false}) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 22, 16, 10),
       child: Row(
@@ -3672,17 +5366,17 @@ class _MangaState extends State<MangaScreen> {
               child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Text(title, style: _edHead(19)),
+                    _edTitle(title, 20),
                     if (sub.isNotEmpty)
                       Text(sub,
                           style: const TextStyle(
                               color: _edMuted, fontSize: 12)),
                   ]),
             ),
-            if (items.length > 3)
+            if (!hideSeeAll && (onSeeAll != null || items.length > 3))
               GestureDetector(
-                onTap: () => _openGrid(title, items),
-                child: const Text('SEE ALL',
+                onTap: onSeeAll ?? () => _openGrid(title, items),
+                child: Text(_mt('SEE ALL','সব দেখাও','すべて見る'),
                     style: TextStyle(
                         color: _edRed,
                         fontSize: 12,
@@ -3692,9 +5386,19 @@ class _MangaState extends State<MangaScreen> {
     );
   }
 
-  Widget _rail(List<MangaItem> items, {bool numbered = false}) {
+  Widget _rail(List<MangaItem> items,
+      {bool numbered = false, String kind = 'card'}) {
+    final double h = kind == 'wide'
+        ? 166
+        : kind == 'tape'
+            ? 158
+            : kind == 'vinyl'
+                ? 152
+                : numbered
+                    ? 204
+                    : 218;
     return SizedBox(
-      height: numbered ? 218 : 232,
+      height: h,
       child: ListView.builder(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -3705,19 +5409,41 @@ class _MangaState extends State<MangaScreen> {
               ? Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                      Text((i + 1).toString().padLeft(2, '0'),
-                          style: const TextStyle(
-                              color: Colors.white24,
-                              fontSize: 44,
-                              fontWeight: FontWeight.w900)),
-                      const SizedBox(width: 4),
-                      _card(items[i], width: 112),
+                      // Huge outlined rank number overlapping
+                      // the cover, reference Weekly Pulse style.
+                      Transform.translate(
+                        offset: const Offset(10, 18),
+                        child: Text(
+                            (i + 1).toString().padLeft(2, '0'),
+                            style: TextStyle(
+                              fontSize: 62,
+                              fontWeight: FontWeight.w900,
+                              height: 0.95,
+                              foreground: Paint()
+                                ..style = PaintingStyle.stroke
+                                ..strokeWidth = 1.6
+                                ..color = Colors.white38,
+                            )),
+                      ),
+                      _card(items[i], width: 108),
                     ])
-              : _card(items[i]),
+              : kind == 'wide'
+                  ? _wideCard(items[i],
+                      badge: i == 2 ? "READERS'\nCHOICE" : '',
+                      tilt: i)
+                  : kind == 'tape'
+                      ? _tapeCard(items[i], tilt: i)
+                      : kind == 'vinyl'
+                          ? _vinylCard(items[i])
+                          : _card(items[i]),
         ),
       ),
     );
   }
+
+  /// Category from EVERY website: MangaDex tag deep paging +
+  /// chip/registry genre archives + background probing, merged
+  /// by title. Load-more continues the same pager.
 
   Map<String, String>? _dexTagIds;
 
@@ -3727,57 +5453,32 @@ class _MangaState extends State<MangaScreen> {
   /// real titles from the websites, not only what happened to
   /// load in the mixed feed.
   Future<void> _loadCategory(String genre) async {
-    setState(() => _genre = genre);
-    if (genre.isEmpty || _adultOnly) return;
-    try {
-      Map<String, String>? map = _dexTagIds;
-      if (map == null) {
-        map = <String, String>{};
-        final AdultFetchResult r = await adultGet(
-            'https://api.mangadex.org/manga/tag',
-            timeoutSec: 12,
-            headers: _mangaDexHeaders);
-        if (r.ok && r.body.trimLeft().startsWith('{')) {
-          final dynamic j = jsonDecode(r.body);
-          final dynamic data = j is Map ? j['data'] : null;
-          if (data is List) {
-            for (final dynamic t in data) {
-              if (t is! Map) continue;
-              final dynamic name =
-                  (t['attributes'] is Map)
-                      ? (t['attributes'] as Map)['name']
-                      : null;
-              final String en =
-                  name is Map ? '${name['en'] ?? ''}' : '';
-              if (en.isNotEmpty) {
-                map[mangaCanonicalCategory(en)] = '${t['id']}';
-              }
-            }
-          }
-        }
-        _dexTagIds = map;
-      }
-      final String? tagId = map[genre];
-      if (tagId == null) return;
-      final List<MangaItem> more =
-          await mangaDexSearch('', tagId: tagId);
-      if (!mounted || _genre != genre) return;
-      final Set<String> seen = <String>{
-        for (final MangaItem i in _items)
-          i.title.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '')
-      };
-      setState(() {
-        _items = <MangaItem>[
-          ..._items,
-          for (final MangaItem i in more)
-            if (seen.add(i.title
-                .toLowerCase()
-                .replaceAll(RegExp(r'[^a-z0-9]'), '')))
-              i,
-        ];
-      });
-      mangaLoadColorEvidence(more);
-    } catch (_) {}
+    if (genre.isEmpty) {
+      _load(_box.text.trim());
+      return;
+    }
+    if (_adultOnly && !mangaAdultAllowed()) return;
+    final int mine = ++_req;
+    _genre = genre;
+    _query = '';
+    _noMore = false;
+    _pager = _AllSourcePager(
+        adult: _adultOnly,
+        category: genre,
+        filterId: _sourceFilter?.id ?? _sourceFilterId);
+    setState(() {
+      _items = <MangaItem>[];
+      _busy = true;
+      _note = '';
+    });
+    await _pager!.loadNext(
+        (List<MangaItem> b) => _absorbBatch(mine, b),
+        () => mounted && mine == _req);
+    if (!mounted || mine != _req) return;
+    setState(() {
+      _busy = false;
+      _noMore = _pager?.done ?? false;
+    });
   }
 
   Future<void> _filterSheet() async {
@@ -3797,11 +5498,13 @@ class _MangaState extends State<MangaScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Text('FILTER', style: _edHead(20)),
+                  Text(_mt('FILTER', 'ফিল্টার', 'フィルター'), style: _edHead(20)),
                   const SizedBox(height: 14),
                   Row(children: <Widget>[
-                    const Expanded(
-                      child: Text('Hentai / 18+ only',
+                    Expanded(
+                      child: Text(
+                          _mt('Hentai / 18+ only',
+                              'শুধু Hentai / 18+', 'Hentai / 18+のみ'),
                           style: TextStyle(
                               color: Colors.white,
                               fontWeight: FontWeight.w800)),
@@ -3812,9 +5515,12 @@ class _MangaState extends State<MangaScreen> {
                       onChanged: (bool v) {
                         if (v && !mangaAdultAllowed()) {
                           ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                  content: Text(
-                                      '18+ ON করে PIN দিলে adult manga আসবে')));
+                              SnackBar(
+                                  content: Text(_mt(
+                                      'Turn 18+ ON and enter PIN for '
+                                          'adult manga',
+                                      '18+ ON করে PIN দিলে adult manga আসবে',
+                                      '18+をオンにしてPINを入れるとadult mangaが表示されます'))));
                           return;
                         }
                         setSheet(() {});
@@ -3827,7 +5533,7 @@ class _MangaState extends State<MangaScreen> {
                     ),
                   ]),
                   const SizedBox(height: 10),
-                  const Text('MODE',
+                  Text(_mt('MODE', 'মোড', 'モード'),
                       style: TextStyle(color: _edMuted, fontSize: 11)),
                   Wrap(spacing: 8, children: <Widget>[
                     for (final MangaMode m in MangaMode.values)
@@ -3842,11 +5548,11 @@ class _MangaState extends State<MangaScreen> {
                       ),
                   ]),
                   const SizedBox(height: 14),
-                  const Text('SOURCE',
+                  Text(_mt('SOURCE', 'সোর্স', 'ソース'),
                       style: TextStyle(color: _edMuted, fontSize: 11)),
                   Wrap(spacing: 8, children: <Widget>[
                     ChoiceChip(
-                      label: const Text('All websites'),
+                      label: Text(_mt('All websites', 'সব website', 'すべてのサイト')),
                       selected: _sourceFilter == null,
                       onSelected: (_) {
                         setSheet(() {});
@@ -3866,7 +5572,7 @@ class _MangaState extends State<MangaScreen> {
                       ),
                   ]),
                   const SizedBox(height: 14),
-                  const Text('SORT',
+                  Text(_mt('SORT', 'সাজানো', '並び替え'),
                       style: TextStyle(color: _edMuted, fontSize: 11)),
                   Wrap(spacing: 8, children: <Widget>[
                     for (final String s
@@ -3882,12 +5588,13 @@ class _MangaState extends State<MangaScreen> {
                   ]),
                   if (genres.isNotEmpty) ...<Widget>[
                     const SizedBox(height: 14),
-                    const Text('GENRE / CATEGORY',
+                    Text(_mt('GENRE / CATEGORY', 'ধরন / ক্যাটাগরি',
+                            'ジャンル / カテゴリー'),
                         style:
                             TextStyle(color: _edMuted, fontSize: 11)),
                     Wrap(spacing: 8, runSpacing: 4, children: <Widget>[
                       ChoiceChip(
-                        label: const Text('All'),
+                        label: Text(_mt('All', 'সব', 'すべて')),
                         selected: _genre.isEmpty,
                         onSelected: (_) {
                           setSheet(() {});
@@ -3950,15 +5657,7 @@ class _MangaState extends State<MangaScreen> {
               child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Text('MANGAi // সাজেশন + আড্ডা',
-                        style: _edHead(16)),
-                    const SizedBox(height: 3),
-                    Text(
-                        _adultOnly
-                            ? 'Adult manga সাজেশন, anime আড্ডা — বলো কী চাও'
-                            : 'কী পড়বে বুঝছ না? সাজেশন নাও, anime আড্ডা দাও',
-                        style: const TextStyle(
-                            color: _edMuted, fontSize: 12.5)),
+                    Text('MANGAi', style: _edHead(16)),
                   ]),
             ),
             const Icon(Icons.arrow_forward_ios,
@@ -3978,9 +5677,34 @@ class _MangaState extends State<MangaScreen> {
               child: Text('18+ is OFF',
                   style: TextStyle(color: Colors.white))));
     }
+    _rowClaimed.clear();
     final List<MangaItem> visible = _visibleItems;
     final bool searching =
         _query.trim().isNotEmpty || _genre.isNotEmpty;
+    // Live typing state: suggestions until the debounced search
+    // for exactly this text has landed.
+    final bool liveTyping = _searchOpen && _typed.isNotEmpty;
+    final bool livePending = liveTyping &&
+        (_typed != _query || (_busy && visible.isEmpty));
+    final List<MangaItem> suggestions =
+        livePending ? _suggestions(_typed) : const <MangaItem>[];
+    final List<MangaItem> results =
+        searching ? _rankedResults(visible) : visible;
+    final double _kb = MediaQuery.viewInsetsOf(context).bottom;
+    // Header width budget (COLORFUL overlap, Ruposh screenshot):
+    // wordmark intrinsic (~170 subtitle) + search + filter + mode
+    // pill overflowed the row and icons sat on the wordmark.
+    // Fixed: mode pill ALL 62 / COLORFUL 104 / SKETCH 84, search
+    // 40, filter 38, gap 4 (+4 slack); wordmark gets the rest,
+    // clamped 96-176 and scaled down, never overlapped.
+    final double _hdrW = MediaQuery.sizeOf(context).width - 32;
+    final double _modeW = switch (_mode) {
+      MangaMode.all => 62,
+      MangaMode.colorful => 104,
+      MangaMode.sketch => 84,
+    };
+    final double _wordW =
+        (_hdrW - _modeW - 40 - 38 - 8).clamp(96.0, 176.0);
     final MangaItem? hero = visible.isEmpty ? null : visible.first;
     List<MangaItem> byTags(List<String> want) => visible
         .where((MangaItem i) => i.tags.any((String t) =>
@@ -4023,13 +5747,31 @@ class _MangaState extends State<MangaScreen> {
       },
       child: Scaffold(
       backgroundColor: _edBg,
+      // The shell Scaffold already resizes its body above the
+      // keyboard. Resizing AGAIN here cut the viewport a second
+      // time: it ended mid-hero and the rest of the screen was
+      // a black void down to the keyboard (Ruposh screenshot).
+      resizeToAvoidBottomInset: false,
       body: SafeArea(
         bottom: false,
         child: Listener(
           behavior: HitTestBehavior.translucent,
           onPointerDown: (PointerDownEvent e) {
-            // Tap anywhere below the header row reverses the morph.
-            if (_searchOpen && e.localPosition.dy > 92) {
+            _tapDownPos = e.localPosition;
+            _tapDownAt = DateTime.now();
+          },
+          onPointerUp: (PointerUpEvent e) {
+            // A real TAP below the header reverses the morph
+            // (Ruposh order); a scroll drag through live
+            // results must not close search / drop keyboard.
+            final Offset? d = _tapDownPos;
+            final DateTime? at = _tapDownAt;
+            _tapDownPos = null;
+            _tapDownAt = null;
+            if (!_searchOpen || d == null || at == null) return;
+            final bool tap = (e.localPosition - d).distance < 14 &&
+                DateTime.now().difference(at).inMilliseconds < 350;
+            if (tap && e.localPosition.dy > 92) {
               _closeSearch(keepQuery: _box.text.trim().isNotEmpty);
             }
           },
@@ -4058,7 +5800,13 @@ class _MangaState extends State<MangaScreen> {
                               opacity: _searchOpen ? 0 : 1,
                               child: _searchOpen
                                   ? const SizedBox(width: 0)
-                                  : Column(
+                                  : SizedBox(
+                                      width: _wordW,
+                                      child: FittedBox(
+                                        fit: BoxFit.scaleDown,
+                                        alignment:
+                                            Alignment.centerLeft,
+                                        child: Column(
                                       crossAxisAlignment:
                                           CrossAxisAlignment.start,
                                       mainAxisAlignment:
@@ -4082,11 +5830,15 @@ class _MangaState extends State<MangaScreen> {
                                             _adultOnly
                                                 ? 'MANGA // 18+ // ADULT ONLY'
                                                 : 'MANGA // EDITORIAL CURATION',
+                                            maxLines: 1,
+                                            softWrap: false,
                                             style: const TextStyle(
                                                 color: _edMuted,
                                                 fontSize: 10,
                                                 letterSpacing: 1.2)),
                                       ]),
+                                      ),
+                                    ),
                             ),
                           ),
                           // Search bar grows LEFT from the icon,
@@ -4099,24 +5851,55 @@ class _MangaState extends State<MangaScreen> {
                                 duration: const Duration(
                                     milliseconds: 340),
                                 curve: Curves.easeOutCubic,
-                                width: _searchOpen
-                                    ? MediaQuery.sizeOf(context)
-                                            .width -
-                                        32
-                                    : 44,
+                                width: _searchOpen ? _hdrW - 8 : 40,
                                 height: 44,
+                                // ONE fresh minimal liquid-glass
+                                // pill while searching, nothing
+                                // else (Ruposh): translucent
+                                // gradient + blur + one hairline.
                                 decoration: BoxDecoration(
+                                  gradient: _searchOpen
+                                      ? LinearGradient(
+                                          begin: Alignment.topLeft,
+                                          end: Alignment.bottomRight,
+                                          colors: <Color>[
+                                            Colors.white
+                                                .withOpacity(0.13),
+                                            Colors.white
+                                                .withOpacity(0.05),
+                                          ],
+                                        )
+                                      : null,
                                   color: _searchOpen
-                                      ? _edCard
+                                      ? null
                                       : Colors.transparent,
                                   borderRadius:
                                       BorderRadius.circular(24),
                                   border: Border.all(
                                       color: _searchOpen
-                                          ? Colors.white24
+                                          ? Colors.white
+                                              .withOpacity(0.22)
                                           : Colors.transparent),
+                                  boxShadow: _searchOpen
+                                      ? <BoxShadow>[
+                                          BoxShadow(
+                                            color: Colors.black
+                                                .withOpacity(0.35),
+                                            blurRadius: 18,
+                                            offset:
+                                                const Offset(0, 6),
+                                          ),
+                                        ]
+                                      : null,
                                 ),
-                                child: _searchOpen
+                                child: ClipRRect(
+                                  borderRadius:
+                                      BorderRadius.circular(24),
+                                  child: BackdropFilter(
+                                    filter: ui.ImageFilter.blur(
+                                        sigmaX: _searchOpen ? 18 : 0,
+                                        sigmaY: _searchOpen ? 18 : 0),
+                                    child: _searchOpen
                                     ? Row(children: <Widget>[
                                         const Padding(
                                           padding: EdgeInsets.only(
@@ -4140,11 +5923,30 @@ class _MangaState extends State<MangaScreen> {
                                               hintStyle:
                                                   const TextStyle(
                                                       color: _edMuted),
+                                              // No nested pill:
+                                              // theme focusedBorder
+                                              // drew a second oval
+                                              // inside the glass.
                                               border: InputBorder.none,
+                                              enabledBorder:
+                                                  InputBorder.none,
+                                              focusedBorder:
+                                                  InputBorder.none,
+                                              disabledBorder:
+                                                  InputBorder.none,
+                                              filled: false,
                                               isDense: true,
+                                              contentPadding:
+                                                  EdgeInsets.zero,
                                             ),
+                                            onChanged: _onSearchTyped,
                                             onSubmitted: (String q) {
-                                              _load(q);
+                                              _searchDebounce
+                                                  ?.cancel();
+                                              _typed = q.trim();
+                                              if (q.trim() != _query) {
+                                                _load(q);
+                                              }
                                               _closeSearch(
                                                   keepQuery: true);
                                             },
@@ -4157,13 +5959,22 @@ class _MangaState extends State<MangaScreen> {
                                                 color: _edMuted,
                                                 size: 19),
                                             onPressed: () {
+                                              _searchDebounce
+                                                  ?.cancel();
                                               _box.clear();
-                                              setState(() {});
+                                              setState(
+                                                  () => _typed = '');
                                               _load('');
                                             },
                                           ),
                                       ])
                                     : IconButton(
+                                        padding: EdgeInsets.zero,
+                                        constraints:
+                                            const BoxConstraints
+                                                .tightFor(
+                                                    width: 40,
+                                                    height: 44),
                                         icon: Icon(Icons.search,
                                             color: _query
                                                     .trim()
@@ -4172,9 +5983,12 @@ class _MangaState extends State<MangaScreen> {
                                                 : Colors.white),
                                         onPressed: _openSearch,
                                       ),
+                                  ),
+                                ),
                               ),
                             ),
                           ),
+                          const SizedBox(width: 4),
                           AnimatedSize(
                             duration:
                                 const Duration(milliseconds: 340),
@@ -4190,6 +6004,12 @@ class _MangaState extends State<MangaScreen> {
                                       mainAxisSize: MainAxisSize.min,
                                       children: <Widget>[
                                         IconButton(
+                                          padding: EdgeInsets.zero,
+                                          constraints:
+                                              const BoxConstraints
+                                                  .tightFor(
+                                                      width: 38,
+                                                      height: 40),
                                           icon: const Icon(
                                               Icons.filter_list,
                                               color: Colors.white),
@@ -4219,10 +6039,11 @@ class _MangaState extends State<MangaScreen> {
                                                                   .white))),
                                           ],
                                           child: Container(
+                                            width: _modeW,
                                             padding:
                                                 const EdgeInsets
                                                     .symmetric(
-                                                    horizontal: 12,
+                                                    horizontal: 8,
                                                     vertical: 8),
                                             decoration: BoxDecoration(
                                               color: _edCard,
@@ -4236,24 +6057,33 @@ class _MangaState extends State<MangaScreen> {
                                                 mainAxisSize:
                                                     MainAxisSize.min,
                                                 children: <Widget>[
-                                                  Text(
-                                                      mangaModeLabel(
-                                                              _mode)
-                                                          .toUpperCase(),
-                                                      style:
-                                                          const TextStyle(
-                                                              color: Colors
-                                                                  .white,
-                                                              fontWeight:
-                                                                  FontWeight
-                                                                      .w900,
-                                                              fontSize:
-                                                                  12)),
+                                                  Expanded(
+                                                    child: Text(
+                                                        mangaModeLabel(
+                                                                _mode)
+                                                            .toUpperCase(),
+                                                        maxLines: 1,
+                                                        overflow:
+                                                            TextOverflow
+                                                                .ellipsis,
+                                                        textAlign:
+                                                            TextAlign
+                                                                .center,
+                                                        style:
+                                                            const TextStyle(
+                                                                color: Colors
+                                                                    .white,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w900,
+                                                                fontSize:
+                                                                    11)),
+                                                  ),
                                                   const Icon(
                                                       Icons
                                                           .arrow_drop_down,
                                                       color: Colors.white,
-                                                      size: 18),
+                                                      size: 16),
                                                 ]),
                                           ),
                                         ),
@@ -4272,7 +6102,81 @@ class _MangaState extends State<MangaScreen> {
                         style: const TextStyle(color: _edRed)),
                   ),
                 ),
-              if (_busy && visible.isEmpty)
+              if (livePending && suggestions.isNotEmpty) ...<Widget>[
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          const Text('SUGGESTIONS',
+                              style: TextStyle(
+                                  color: _edMuted,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: 1.4)),
+                          const SizedBox(height: 6),
+                          const LinearProgressIndicator(
+                            minHeight: 2,
+                            color: _edRed,
+                            backgroundColor: Colors.white12,
+                          ),
+                        ]),
+                  ),
+                ),
+                SliverList.builder(
+                  itemCount: suggestions.length,
+                  itemBuilder: (BuildContext c, int i) {
+                    final MangaItem m = suggestions[i];
+                    return ListTile(
+                      dense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 2),
+                      leading: ClipRRect(
+                        borderRadius: BorderRadius.circular(5),
+                        child:
+                            _edCover(m, width: 36, height: 50),
+                      ),
+                      title: Text(m.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w700)),
+                      subtitle: Text(
+                          '${m.source} · ${_edChapterLine(m)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: _edMuted, fontSize: 11)),
+                      onTap: () => _openDetail(m),
+                    );
+                  },
+                ),
+              ] else if ((_busy || livePending) &&
+                  visible.isEmpty) ...<Widget>[
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                              liveTyping
+                                  ? 'Searching “$_typed” · all websites…'
+                                  : 'Loading manga…',
+                              style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w800)),
+                          const SizedBox(height: 8),
+                          const LinearProgressIndicator(
+                            minHeight: 2,
+                            color: _edRed,
+                            backgroundColor: Colors.white12,
+                          ),
+                        ]),
+                  ),
+                ),
                 SliverPadding(
                   padding: const EdgeInsets.all(16),
                   sliver: SliverGrid.builder(
@@ -4287,11 +6191,17 @@ class _MangaState extends State<MangaScreen> {
                     itemBuilder: (BuildContext c, int i) =>
                         ClipRRect(
                       borderRadius: BorderRadius.circular(8),
-                      child: Container(color: _edCard),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: _edCard,
+                          border:
+                              Border.all(color: Colors.white12),
+                        ),
+                      ),
                     ),
                   ),
-                )
-              else if (visible.isEmpty)
+                ),
+              ] else if (visible.isEmpty)
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: const EdgeInsets.all(32),
@@ -4313,21 +6223,27 @@ class _MangaState extends State<MangaScreen> {
                         _genre.isNotEmpty
                             ? _genre.toUpperCase()
                             : 'RESULTS',
-                        '${visible.length} titles · all websites mix',
-                        visible)),
+                        '${results.length} titles · all websites mix',
+                        results,
+                        // Direct results in place (Ruposh):
+                        // no SEE ALL extra tap on RESULTS.
+                        hideSeeAll: true)),
                 SliverPadding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                   sliver: SliverGrid.builder(
+                    // Explicit finite cell height (cover + title
+                    // block): aspect-ratio-only cells with an
+                    // infinite-width card blanked this grid.
                     gridDelegate:
                         SliverGridDelegateWithFixedCrossAxisCount(
                       crossAxisCount: gridCols(context, target: 118),
                       crossAxisSpacing: 12,
                       mainAxisSpacing: 16,
-                      childAspectRatio: 0.56,
+                      mainAxisExtent: _mangaGridExtent(context),
                     ),
-                    itemCount: visible.length,
+                    itemCount: results.length,
                     itemBuilder: (BuildContext c, int i) =>
-                        _card(visible[i], width: double.infinity),
+                        _card(results[i], width: double.infinity),
                   ),
                 ),
               ] else ...<Widget>[
@@ -4513,13 +6429,21 @@ class _MangaState extends State<MangaScreen> {
                 if (underground.isNotEmpty) ...<Widget>[
                   SliverToBoxAdapter(
                       child: _rowHead(
-                          'THE UNDERGROUND • RAW & UNFILTERED',
-                          'Indie, gritty, seinen manga',
+                          _mt('THE UNDERGROUND • RAW & UNFILTERED',
+                              'আন্ডারগ্রাউন্ড • কাঁচা ও ফিল্টারছাড়া',
+                              'アンダーグラウンド • 生々しく無修正'),
+                          _mt('Indie, gritty, seinen manga',
+                              'Indie, gritty, seinen manga',
+                              'インディーで荒々しい青年manga'),
                           underground)),
-                  SliverToBoxAdapter(child: _rail(underground)),
+                  SliverToBoxAdapter(
+                      child: _rail(underground, kind: 'wide')),
                 ],
                 SliverToBoxAdapter(
-                    child: _rowHead('WEEKLY PULSE // HOT RELEASES',
+                    child: _rowHead(
+                        _mt('WEEKLY PULSE // HOT RELEASES',
+                            'সাপ্তাহিক ধারা // নতুন গরম রিলিজ',
+                            '週間パルス // 話題の新作'),
                         '', visible.take(10).toList())),
                 SliverToBoxAdapter(
                     child:
@@ -4527,8 +6451,10 @@ class _MangaState extends State<MangaScreen> {
                 if (topGenres.isNotEmpty) ...<Widget>[
                   SliverToBoxAdapter(
                       child: _rowHead(
-                          'GENRE ARCHIVES: ${topGenres.first.toUpperCase()}',
-                          'Categories from every website',
+                          '${_mt('GENRE ARCHIVES', 'ধরনের আর্কাইভ', 'ジャンルアーカイブ')}: ${topGenres.first.toUpperCase()}',
+                          _mt('Categories from every website',
+                              'সব website থেকে ক্যাটাগরি',
+                              'すべてのサイトのカテゴリー'),
                           byTags(<String>[
                             topGenres.first.toLowerCase()
                           ]))),
@@ -4555,45 +6481,94 @@ class _MangaState extends State<MangaScreen> {
                     ),
                   ),
                   SliverToBoxAdapter(
-                      child: _rail(byTags(<String>[
-                    topGenres.first.toLowerCase()
-                  ]))),
+                      child: _rail(
+                          byTags(<String>[topGenres.first.toLowerCase()]),
+                          kind: 'tape')),
                   for (final String g in topGenres.skip(1).take(3)) ...<Widget>[
                     SliverToBoxAdapter(
                         child: _rowHead(
-                            'GENRE ARCHIVES: ${g.toUpperCase()}',
+                            '${_mt('GENRE ARCHIVES', 'ধরনের আর্কাইভ', 'ジャンルアーカイブ')}: ${g.toUpperCase()}',
                             '',
                             byTags(<String>[g.toLowerCase()]))),
                     SliverToBoxAdapter(
-                        child: _rail(byTags(<String>[g.toLowerCase()]))),
+                        child: _rail(byTags(<String>[g.toLowerCase()]),
+                            kind: 'tape')),
                   ],
                 ],
                 if (creators.isNotEmpty) ...<Widget>[
                   SliverToBoxAdapter(
                       child: _rowHead(
-                          'CREATOR SPOTLIGHT: ${creators.first.key.toUpperCase()}',
-                          'More from this creator',
+                          '${_mt('CREATOR SPOTLIGHT', 'স্রষ্টা স্পটলাইট', 'クリエイタースポットライト')}: ${creators.first.key.toUpperCase()}',
+                          _mt('More from this creator',
+                              'এই স্রষ্টার আরো কাজ',
+                              'このクリエイターの他の作品'),
                           creators.first.value)),
                   SliverToBoxAdapter(
-                      child: _rail(creators.first.value)),
+                      child: _creatorBanner(
+                          creators.first.key, creators.first.value)),
+                  SliverToBoxAdapter(
+                      child: _rail(creators.first.value, kind: 'wide')),
                 ],
                 if (hiddenGems.isNotEmpty) ...<Widget>[
                   SliverToBoxAdapter(
-                      child: _rowHead('HIDDEN GEMS // TOP RATED',
-                          'High score, easy to miss', hiddenGems)),
-                  SliverToBoxAdapter(child: _rail(hiddenGems)),
+                      child: _rowHead(
+                          _mt('HIDDEN GEMS // TOP RATED',
+                              'লুকানো রত্ন // সেরা রেটেড',
+                              '隠れた名作 // 高評価'),
+                          _mt('High score, easy to miss',
+                              'বেশি স্কোর, সহজে মিস হয়',
+                              '高スコア、見逃しやすい'),
+                          hiddenGems)),
+                  SliverToBoxAdapter(
+                      child: _rail(hiddenGems, kind: 'tape')),
                 ],
                 if (!searching)
                   SliverToBoxAdapter(
                       child: MangaCharactersSection(
                           adultOnly: _adultOnly)),
+                if (!searching)
+                  for (final String g in mangaCategories)
+                    SliverToBoxAdapter(
+                        child: _CategoryRail(
+                      genre: g,
+                      initial: byTags(<String>[g.toLowerCase()]),
+                      adult: _adultOnly,
+                      claimed: _rowClaimed,
+                      cardBuilder: (MangaItem m) => _tapeCard(m),
+                      onOpenAll: (List<MangaItem> items) => pushOnce(
+                          context,
+                          MaterialPageRoute<void>(
+                              builder: (_) => _MangaCategoryScreen(
+                                  genre: g,
+                                  initial: items,
+                                  adult: _adultOnly,
+                                  cardBuilder: (MangaItem m) =>
+                                      _card(m)))),
+                    )),
                 SliverToBoxAdapter(
                     child: _rowHead(
                         _adultOnly
-                            ? 'ALL ADULT MANGA'
-                            : 'ALL TITLES // EVERY WEBSITE',
-                        '${visible.length} titles mixed',
-                        visible)),
+                            ? _mt('ALL ADULT MANGA',
+                                'সব ADULT MANGA', 'すべてのADULT MANGA')
+                            : _mt('ALL TITLES // EVERY WEBSITE',
+                                'সব টাইটেল // সব WEBSITE',
+                                'すべてのタイトル // すべてのサイト'),
+                        '${visible.length} titles · '
+                        '${_pager?.seatedWebsites ?? 0}/${_pager?.totalWebsites ?? 0} websites live'
+                        '${_pager != null && !_pager!.probeDone ? ' · checking more…' : ''}',
+                        visible,
+                        onSeeAll: () => pushOnce(
+                            context,
+                            MaterialPageRoute<void>(
+                                builder: (_) => _MangaCategoryScreen(
+                                    genre: '',
+                                    initial: visible,
+                                    adult: _adultOnly,
+                                    query: _query,
+                                    filterId: _sourceFilter?.id ??
+                                        _sourceFilterId,
+                                    cardBuilder: (MangaItem m) =>
+                                        _card(m)))))),
                 SliverPadding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                   sliver: SliverGrid.builder(
@@ -4602,7 +6577,7 @@ class _MangaState extends State<MangaScreen> {
                       crossAxisCount: gridCols(context, target: 118),
                       crossAxisSpacing: 12,
                       mainAxisSpacing: 16,
-                      childAspectRatio: 0.56,
+                      mainAxisExtent: _mangaGridExtent(context),
                     ),
                     itemCount: visible.length,
                     itemBuilder: (BuildContext c, int i) =>
@@ -4613,7 +6588,8 @@ class _MangaState extends State<MangaScreen> {
               if (visible.isNotEmpty && !_noMore)
                 SliverToBoxAdapter(
                   child: Padding(
-                    padding: const EdgeInsets.only(bottom: 110),
+                    padding: EdgeInsets.only(
+                        bottom: _kb > 0 ? 24 : 110),
                     child: Center(
                       child: OutlinedButton(
                         onPressed: _moreBusy ? null : _loadMore,
@@ -4623,8 +6599,8 @@ class _MangaState extends State<MangaScreen> {
                   ),
                 )
               else
-                const SliverToBoxAdapter(
-                    child: SizedBox(height: 110)),
+                SliverToBoxAdapter(
+                    child: SizedBox(height: _kb > 0 ? 24 : 110)),
             ],
           ),
           ),
@@ -4661,7 +6637,7 @@ class _MangaGridScreen extends StatelessWidget {
           crossAxisCount: gridCols(context, target: 118),
           crossAxisSpacing: 12,
           mainAxisSpacing: 16,
-          childAspectRatio: 0.56,
+          mainAxisExtent: _mangaGridExtent(context),
         ),
         itemCount: visible.length,
         itemBuilder: (BuildContext c, int i) {
@@ -4840,19 +6816,116 @@ class _MangaDetailState extends State<MangaDetailScreen> {
     });
   }
 
+  Future<(MangaItem, MangaDetailData)?> _chapterFallback() async {
+    final String key = mangaTitleKey(_item.title);
+    Future<(MangaItem, MangaDetailData)?> tryItem(MangaItem cand) async {
+      if (cand.siteId == _item.siteId && cand.id == _item.id) {
+        return null;
+      }
+      if (mangaTitleKey(cand.title) != key) return null;
+      if (!mangaItemMaySeat(cand, adultScreen: widget.adult)) {
+        return null;
+      }
+      try {
+        final MangaDetailData d = await mangaItemDetail(cand,
+                adult: widget.adult)
+            .timeout(const Duration(seconds: 25));
+        if (d.chapters.isNotEmpty) return (cand, d);
+      } catch (_) {}
+      return null;
+    }
+
+    for (final MangaItem alt in _item.alternates) {
+      final (MangaItem, MangaDetailData)? r = await tryItem(alt);
+      if (r != null) return r;
+      if (!mounted || _blocked) return null;
+    }
+    final List<Future<List<MangaItem>>> searches =
+        <Future<List<MangaItem>>>[
+      if (_item.siteId != 'mangadex')
+        mangaDexSearch(_item.title, adult: widget.adult, limit: 20),
+      for (final AdultSite site in mangaSites)
+        if (site.id != _item.siteId && site.id != 'mangadex')
+          mangaSiteSearch(site, _item.title, adult: widget.adult),
+    ];
+    final List<List<MangaItem>> results = await Future.wait(
+        searches.map((Future<List<MangaItem>> f) =>
+            f.catchError((Object _) => <MangaItem>[])));
+    for (final List<MangaItem> rows in results) {
+      for (final MangaItem cand in rows) {
+        final (MangaItem, MangaDetailData)? r = await tryItem(cand);
+        if (r != null) return r;
+        if (!mounted || _blocked) return null;
+      }
+    }
+    return null;
+  }
+
+
   bool _chaptersStarted = false;
 
   void _loadChapters() {
     if (_chaptersStarted) return;
     _chaptersStarted = true;
     // Native only: MangaDex API feed, other sources parsed in-app.
-    final Future<MangaDetailData> fut = _item.siteId == 'mangadex'
-        ? mangaDexChapters(_item.id,
-                adult: widget.adult, item: _item)
-            .then((List<MangaChapter> c) => MangaDetailData(c, '', ''))
-        : mangaSiteDetail(_item, adult: widget.adult);
-    fut.then((MangaDetailData d) {
+    final Future<MangaDetailData> fut =
+        mangaItemDetail(_item, adult: widget.adult);
+    fut.then((MangaDetailData d) async {
       if (!mounted || _blocked) return; // gate closed mid-load
+      // Adult-leak detail re-check: fetched genres/tags/description
+      // are evidence too — explicit/probable evidence blocks
+      // chapters when the 18+ filter is OFF or the gate is closed,
+      // even if the listing row looked safe.
+      final src.MangaAdultEvidence ev = src.mangaClassifyAdultEvidence(
+          '${d.tags.join(' ')} ${d.description} ${_item.tags.join(' ')}');
+      if (ev.needsGate && !widget.adult) {
+        _item = _item.copyWith(adult: true);
+        if (_blocked) {
+          setState(() {
+            _busy = false;
+            _chapters = <MangaChapter>[];
+            _note = '';
+          });
+          return;
+        }
+      }
+      if (d.chapters.isEmpty) {
+        // No blank chapter list: same title, another website.
+        final (MangaItem, MangaDetailData)? fb =
+            await _chapterFallback();
+        if (!mounted || _blocked) return;
+        if (fb != null) {
+          final MangaItem found = fb.$1;
+          d = fb.$2;
+          _item = MangaItem(
+            id: found.id,
+            title: found.title,
+            cover: found.cover.isNotEmpty ? found.cover : _item.cover,
+            description: found.description.isNotEmpty
+                ? found.description
+                : _item.description,
+            source: found.source,
+            url: found.url,
+            siteId: found.siteId,
+            adult: found.adult,
+            rating: found.rating.isNotEmpty ? found.rating : _item.rating,
+            format: found.format,
+            origin: found.origin,
+            tags: mangaCanonicalTags(
+                <String>[..._item.tags, ...found.tags, ...d.tags]),
+            author:
+                found.author.isNotEmpty ? found.author : _item.author,
+            score: found.score > 0 ? found.score : _item.score,
+            lastChapter: found.lastChapter,
+            status: found.status,
+            alternates: <MangaItem>[
+              _item.copyWith(alternates: const <MangaItem>[]),
+              ..._item.alternates,
+            ],
+          );
+          mangaLastNote = 'Chapters from ${found.source}';
+        }
+      }
       setState(() {
         _chapters = d.chapters;
         _busy = false;
@@ -4862,24 +6935,10 @@ class _MangaDetailState extends State<MangaDetailScreen> {
           _cover = d.cover;
         }
         if (d.tags.isNotEmpty || d.author.isNotEmpty) {
-          _item = MangaItem(
-            id: _item.id,
-            title: _item.title,
-            cover: _item.cover,
-            description: _item.description,
-            source: _item.source,
-            url: _item.url,
-            siteId: _item.siteId,
-            adult: _item.adult,
-            rating: _item.rating,
-            format: _item.format,
-            origin: _item.origin,
+          _item = _item.copyWith(
             tags: mangaCanonicalTags(
                 <String>[..._item.tags, ...d.tags]),
             author: _item.author.isNotEmpty ? _item.author : d.author,
-            score: _item.score,
-            lastChapter: _item.lastChapter,
-            status: _item.status,
           );
         }
       });
@@ -5032,9 +7091,8 @@ class _MangaDetailState extends State<MangaDetailScreen> {
     int ok = 0;
     int total = 0;
     try {
-      final List<String> pages = _item.siteId == 'mangadex'
-          ? await mangaDexPages(c.id, adult: widget.adult, item: _item)
-          : await mangaSitePages(c, _item, adult: widget.adult);
+      final List<String> pages =
+          await mangaItemPages(_item, c, adult: widget.adult);
       total = pages.length;
       for (int i = 0; i < pages.length; i++) {
         if (_blocked) break;
@@ -5150,24 +7208,22 @@ class _MangaDetailState extends State<MangaDetailScreen> {
         .toList();
     final List<String> tabs = <String>[
       'OVERVIEW',
-      'CHAPTERS (${_chapters.length})',
+      _chapters.isEmpty ? 'CHAPTERS' : 'CHAPTERS (${_chapters.length})',
       if (related.isNotEmpty) 'RELATED',
     ];
     if (_tab >= tabs.length) _tab = 0;
 
     Widget chapterList({int? limit}) {
       if (_busy) {
-        return Column(children: <Widget>[
-          for (int i = 0; i < 6; i++)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6),
-              child: Container(
-                  height: 44,
-                  decoration: BoxDecoration(
-                      color: _edCard,
-                      borderRadius: BorderRadius.circular(8))),
-            ),
-        ]);
+        // No blank skeleton boxes: progress + source note only.
+        return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              const LinearProgressIndicator(color: _edRed),
+              const SizedBox(height: 10),
+              Text('Loading chapters from ${_item.source}…',
+                  style: const TextStyle(color: _edMuted)),
+            ]);
       }
       if (_chapters.isEmpty) {
         return Column(
@@ -5207,7 +7263,8 @@ class _MangaDetailState extends State<MangaDetailScreen> {
             backgroundColor: _edBg,
             foregroundColor: Colors.white,
             pinned: true,
-            title: const Text('MANGA // TITLES',
+            title: Text(_mt('MANGA // TITLES', 'MANGA // টাইটেল',
+                  'MANGA // タイトル'),
                 style: TextStyle(
                     color: _edMuted,
                     fontSize: 12,
@@ -5314,6 +7371,7 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                           const SizedBox(height: 16),
                           Row(children: <Widget>[
                             Expanded(
+                              flex: 5,
                               child: FilledButton.icon(
                                 style: FilledButton.styleFrom(
                                   backgroundColor: _edRed,
@@ -5329,18 +7387,22 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                                     : () => _readChapter(readTarget,
                                         page: _continue?.page),
                                 icon: const Icon(Icons.play_arrow),
-                                label: Text(
-                                    _continue != null
-                                        ? 'CONTINUE READING — ${_continue!.chapter.label.toUpperCase()}'
-                                        : 'START READING',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                        fontWeight: FontWeight.w900)),
+                                label: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                      _continue != null
+                                          ? 'CONTINUE'
+                                          : 'START READING',
+                                      maxLines: 1,
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.w900)),
+                                ),
                               ),
                             ),
                             const SizedBox(width: 10),
-                            OutlinedButton.icon(
+                            Expanded(
+                              flex: 4,
+                              child: OutlinedButton.icon(
                               style: OutlinedButton.styleFrom(
                                 foregroundColor: Colors.white,
                                 side: const BorderSide(
@@ -5352,10 +7414,15 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                               icon: Icon(_inLibrary
                                   ? Icons.bookmark
                                   : Icons.bookmark_border),
-                              label: Text(_inLibrary
-                                  ? 'IN LIBRARY'
-                                  : 'ADD TO LIBRARY'),
-                            ),
+                                  label: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: Text(_inLibrary
+                                        ? 'IN LIBRARY'
+                                        : 'ADD TO LIBRARY',
+                                        maxLines: 1),
+                                  ),
+                                ),
+                              ),
                             const SizedBox(width: 10),
                             IconButton.outlined(
                               tooltip: 'Download latest chapter',
@@ -5366,6 +7433,50 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                                   color: Colors.white),
                             ),
                           ]),
+                          if (_item.alternates.isNotEmpty) ...<Widget>[
+                            const SizedBox(height: 14),
+                            Text(
+                                'SOURCE · ${_item.sourceCount} websites',
+                                style: const TextStyle(
+                                    color: _edMuted,
+                                    fontSize: 11,
+                                    letterSpacing: 0.8)),
+                            const SizedBox(height: 8),
+                            Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: <Widget>[
+                                  _edTag(_item.source, red: true),
+                                  for (final MangaItem alt
+                                      in _item.alternates)
+                                    GestureDetector(
+                                      onTap: () {
+                                        if (!mangaItemMaySeat(alt,
+                                            adultScreen: widget.adult)) {
+                                          return;
+                                        }
+                                        setState(() {
+                                          _item = alt.copyWith(
+                                              alternates: <MangaItem>[
+                                                _item.copyWith(
+                                                    alternates:
+                                                        const <MangaItem>[]),
+                                                ..._item.alternates.where(
+                                                    (MangaItem a) =>
+                                                        a.siteId !=
+                                                            alt.siteId ||
+                                                        a.id != alt.id),
+                                              ]);
+                                          _chapters = <MangaChapter>[];
+                                          _busy = true;
+                                          _chaptersStarted = false;
+                                        });
+                                        _loadChapters();
+                                      },
+                                      child: _edTag(alt.source),
+                                    ),
+                                ]),
+                          ],
                           const SizedBox(height: 18),
                           Row(children: <Widget>[
                             for (int i = 0; i < tabs.length; i++)
@@ -5398,22 +7509,23 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                           const Divider(color: Colors.white12),
                           const SizedBox(height: 14),
                           if (_tab == 0) ...<Widget>[
-                            Text('SYNOPSIS', style: _edHead(18)),
-                            const SizedBox(height: 8),
-                            Text(
-                                desc.isEmpty
-                                    ? 'No synopsis from ${_item.source}.'
-                                    : desc,
-                                style: const TextStyle(
-                                    color: Colors.white70,
-                                    height: 1.45)),
+                            if (desc.isNotEmpty) ...<Widget>[
+                              Text(_mt('SYNOPSIS', 'সারসংক্ষেপ', 'あらすじ'),
+                                style: _edHead(18)),
+                              const SizedBox(height: 8),
+                              Text(desc,
+                                  style: const TextStyle(
+                                      color: Colors.white70,
+                                      height: 1.45)),
+                            ],
                             const SizedBox(height: 10),
                             OutlinedButton.icon(
                               onPressed:
                                   _translating ? null : _translate,
                               icon: const Icon(Icons.translate,
                                   size: 17),
-                              label: const Text('Translate to Bangla'),
+                              label: Text(_mt('Translate to Bangla', 'বাংলায় অনুবাদ',
+                                  'ベンガル語に翻訳')),
                             ),
                             if (_bangla.isNotEmpty)
                               Padding(
@@ -5426,7 +7538,8 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                               ),
                             if (_item.author.isNotEmpty) ...<Widget>[
                               const SizedBox(height: 20),
-                              Text('CREATOR', style: _edHead(18)),
+                              Text(_mt('CREATOR', 'স্রষ্টা', 'クリエイター'),
+                                      style: _edHead(18)),
                               const SizedBox(height: 8),
                               Row(children: <Widget>[
                                 const CircleAvatar(
@@ -5448,7 +7561,8 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                             const SizedBox(height: 22),
                             Row(children: <Widget>[
                               Expanded(
-                                  child: Text('CHAPTER LIST',
+                                  child: Text(_mt('CHAPTER LIST', 'অধ্যায়ের তালিকা',
+                                          'チャプターリスト'),
                                       style: _edHead(18))),
                               TextButton.icon(
                                 onPressed: () => setState(() =>
@@ -5457,8 +7571,9 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                                 icon: const Icon(Icons.swap_vert,
                                     size: 16),
                                 label: Text(_chaptersLatestFirst
-                                    ? 'Latest'
-                                    : 'Oldest'),
+                                    ? _mt('Latest', 'সর্বশেষ', '最新')
+                                    : _mt('Oldest', 'সবচেয়ে পুরোনো',
+                                        '最古')),
                               ),
                             ]),
                             chapterList(limit: 12),
@@ -5467,13 +7582,16 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                                 child: TextButton(
                                     onPressed: () =>
                                         setState(() => _tab = 1),
-                                    child: const Text(
-                                        'See all chapters')),
+                                    child: Text(_mt(
+                                        'See all chapters',
+                                        'সব অধ্যায় দেখো',
+                                        'すべてのチャプターを見る'))),
                               ),
                           ] else if (_tab == 1) ...<Widget>[
                             Row(children: <Widget>[
                               Expanded(
-                                  child: Text('CHAPTER LIST',
+                                  child: Text(_mt('CHAPTER LIST', 'অধ্যায়ের তালিকা',
+                                          'チャプターリスト'),
                                       style: _edHead(18))),
                               TextButton.icon(
                                 onPressed: () => setState(() =>
@@ -5482,13 +7600,15 @@ class _MangaDetailState extends State<MangaDetailScreen> {
                                 icon: const Icon(Icons.swap_vert,
                                     size: 16),
                                 label: Text(_chaptersLatestFirst
-                                    ? 'Latest'
-                                    : 'Oldest'),
+                                    ? _mt('Latest', 'সর্বশেষ', '最新')
+                                    : _mt('Oldest', 'সবচেয়ে পুরোনো',
+                                        '最古')),
                               ),
                             ]),
                             chapterList(),
                           ] else ...<Widget>[
-                            Text('RELATED', style: _edHead(18)),
+                            Text(_mt('RELATED', 'সম্পর্কিত', '関連'),
+                                style: _edHead(18)),
                             const SizedBox(height: 12),
                             GridView.builder(
                               shrinkWrap: true,
@@ -5594,7 +7714,8 @@ class MangaReaderScreen extends StatefulWidget {
 /// prefetch, vertical + page modes, pinch/double-tap zoom,
 /// full-quality page bytes (no cacheWidth decode cap),
 /// page+scroll progress, gate-close cancel/purge.
-class _MangaReaderState extends State<MangaReaderScreen> {
+class _MangaReaderState extends State<MangaReaderScreen>
+    with SingleTickerProviderStateMixin {
   List<src.MangaPageImage> _pageImages = <src.MangaPageImage>[];
   Set<String> _pageKeys = <String>{};
   bool _busy = true;
@@ -5617,7 +7738,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
 
   pf.MangaReaderSession _session = mangaNewSession('reader');
   StreamSubscription<pf.MangaPageReady>? _readySub;
-  _MangaUiAdapter? _adapter;
+  src.MangaAdapter? _adapter;
   List<src.MangaAdapter> _fallback = <src.MangaAdapter>[];
   src.MangaTitle? _srcTitle;
   src.MangaChapter? _srcChapter;
@@ -5663,6 +7784,16 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     AdultGate.enabled.addListener(_gateChanged);
     AdultGate.unlockTick.addListener(_gateChanged);
     _scrollController.addListener(_onScroll);
+    _zoomAnim = AnimationController(
+        vsync: this,
+        duration: const Duration(milliseconds: 240))
+      ..addListener(() => _animStep?.call(_zoomAnim.value));
+    _loadSub = mangaPrefetcher.pageLoadProgress.listen(
+        (pf.MangaPageLoadProgress prog) {
+      if (!mounted || !_pageKeys.contains(prog.key)) return;
+      setState(() => _loadProg[prog.key] = prog);
+    });
+    _armChromeTimer();
     // Page bytes landing swap skeleton slots for pages; only
     // this chapter's keys rebuild the reader.
     _readySub = mangaPrefetcher.pageReady.listen(
@@ -5671,6 +7802,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
       final int i = _pageImages.indexWhere(
           (src.MangaPageImage p) =>
               pf.mangaPageCacheKey(p) == ready.key);
+      _loadProg.remove(ready.key);
       if (i >= 0) _ensureAspect(i);
       setState(() {});
     });
@@ -5741,6 +7873,13 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     _controller?.dispose();
     _zoomController.dispose();
     _vZoomController.dispose();
+    _chromeTimer?.cancel();
+    _tapTimer?.cancel();
+    _edgeTimer?.cancel();
+    _loadSub?.cancel();
+    _zoomAnim.dispose();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+        overlays: SystemUiOverlay.values);
     super.dispose();
   }
 
@@ -5794,6 +7933,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     if (!_modeLoaded) {
       _modeLoaded = true;
       final String? mode = await getPref('mangaReaderMode');
+      _modeExplicit = mode != null;
       _vertical = mode == 'vertical';
       _enhance = (await getPref('mangaEnhance')) == '1';
       if (!mounted || mine != _req) return;
@@ -6015,7 +8155,8 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scrollController.hasClients) return;
       _restoringScroll = true;
-      final double width = MediaQuery.sizeOf(context).width;
+      final double width =
+          MediaQuery.sizeOf(context).width * _rollScale;
       final double target = _scrollOffset > 0
           ? _scrollOffset
           : _offsetForPage(_page, width);
@@ -6037,7 +8178,8 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     // Aspect estimates make the restore jump approximate; it
     // must not overwrite the saved page/progress it restores.
     if (_restoringScroll) return;
-    final double width = MediaQuery.sizeOf(context).width;
+    final double width =
+          MediaQuery.sizeOf(context).width * _rollScale;
     double cum = 0;
     int first = _pageImages.length - 1;
     for (int i = 0; i < _pageImages.length; i++) {
@@ -6059,9 +8201,327 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     }
   }
 
+
+  // ---- laneC-2026-12-28 reader gallery + loading % ----------
+  bool _chromeVisible = true;
+  bool _settingsOpen = false;
+  bool _modeExplicit = false;
+  Timer? _chromeTimer;
+  Timer? _tapTimer;
+  Timer? _edgeTimer;
+  int _edgeTarget = -1;
+  StreamSubscription<pf.MangaPageLoadProgress>? _loadSub;
+  final Map<String, pf.MangaPageLoadProgress> _loadProg =
+      <String, pf.MangaPageLoadProgress>{};
+  double _rollScale = 1.0;
+  double _rollPanX = 0;
+  final Map<int, Offset> _pointers = <int, Offset>{};
+  Offset _downPos = Offset.zero;
+  DateTime? _downAt;
+  bool _pinching = false;
+  double _pinchStartDist = 0;
+  double _pinchStartScale = 1.0;
+  Offset _pinchFocal = Offset.zero;
+  DateTime? _lastMiddleTapAt;
+  Offset _lastMiddleTapPos = Offset.zero;
+  late final AnimationController _zoomAnim;
+  void Function(double)? _animStep;
+
+  void _setChrome(bool visible) {
+    if (!mounted) return;
+    setState(() => _chromeVisible = visible);
+    // Phone status bar + navigation bar hide/show WITH the
+    // reader chrome (gallery immersive), never separately.
+    SystemChrome.setEnabledSystemUIMode(
+        visible
+            ? SystemUiMode.manual
+            : SystemUiMode.immersiveSticky,
+        overlays: visible ? SystemUiOverlay.values : null);
+    if (visible) {
+      _armChromeTimer();
+    } else {
+      _chromeTimer?.cancel();
+    }
+  }
+
+  void _armChromeTimer() {
+    _chromeTimer?.cancel();
+    // Auto-hide after 5s like the gallery; never while loading,
+    // on error, or while the settings sheet is open.
+    _chromeTimer = Timer(const Duration(seconds: 5), () {
+      if (!mounted || !_chromeVisible || _settingsOpen) return;
+      if (_busy || _pageImages.isEmpty || _error.isNotEmpty) {
+        _armChromeTimer();
+        return;
+      }
+      _setChrome(false);
+    });
+  }
+
+  int get _readyCount {
+    int n = 0;
+    for (final src.MangaPageImage p in _pageImages) {
+      if (mangaPrefetcher.isPageCached(p, adult: _adultPages)) {
+        n++;
+      }
+    }
+    return n;
+  }
+
+  /// Loading badge (laneC): real byte % when the server gave a
+  /// total, received KB otherwise (never a fake %), plus
+  /// ready/total pages and the actual source name.
+  Widget _loadBadge(int i) {
+    final pf.MangaPageLoadProgress? prog =
+        _loadProg[pf.mangaPageCacheKey(_pageImages[i])];
+    final double? frac = prog?.fraction;
+    final String head = frac != null
+        ? '${(frac * 100).round()}%'
+        : prog != null
+            ? '${(prog.received / 1024).round()} KB'
+            : 'Loading…';
+    final String source =
+        mangaSiteById(_actualSourceId)?.name ?? _actualSourceId;
+    return Center(
+      child: Container(
+        margin: const EdgeInsets.symmetric(horizontal: 36),
+        padding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        decoration: BoxDecoration(
+          color: const Color(0xD9141416),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: Colors.white24),
+        ),
+        child: Column(mainAxisSize: MainAxisSize.min, children: <Widget>[
+          Text(head,
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 22,
+                  fontWeight: FontWeight.w900)),
+          const SizedBox(height: 8),
+          LinearProgressIndicator(
+            value: frac,
+            minHeight: 4,
+            backgroundColor: Colors.white24,
+            color: _edRed,
+          ),
+          const SizedBox(height: 8),
+          Text(
+              'Page ${i + 1}/${_pageImages.length} · '
+              '$_readyCount/${_pageImages.length} ready'
+              '${source.isEmpty ? '' : ' · $source'}',
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                  color: Colors.white70, fontSize: 11)),
+        ]),
+      ),
+    );
+  }
+
+  void _animateZoom(void Function(double t) step) {
+    _animStep = step;
+    _zoomAnim
+      ..reset()
+      ..forward();
+  }
+
+  void _doubleTapZoomAt(Offset at, Size size) {
+    if (_vertical) {
+      final double fromS = _rollScale;
+      final double fromX = _rollPanX;
+      final double toS = fromS > 1.05 ? 1.0 : 2.0;
+      final double toX = toS == 1.0
+          ? 0
+          : (at.dx - (at.dx - fromX) * (toS / fromS))
+              .clamp(size.width - size.width * toS, 0.0)
+              .toDouble();
+      final double fromOff =
+          _scrollController.hasClients ? _scrollController.offset : 0;
+      _animateZoom((double t) {
+        if (!mounted) return;
+        setState(() {
+          _rollScale = fromS + (toS - fromS) * t;
+          _rollPanX = fromX + (toX - fromX) * t;
+          if (t >= 1 && ( _rollScale - 1).abs() < 0.02) {
+            _rollScale = 1.0;
+            _rollPanX = 0;
+          }
+        });
+        if (_scrollController.hasClients) {
+          final double target =
+              fromOff * (_rollScale / fromS);
+          _scrollController.jumpTo(target.clamp(
+              0, _scrollController.position.maxScrollExtent));
+        }
+      });
+      return;
+    }
+    final bool zoomed =
+        _zoomController.value.getMaxScaleOnAxis() > 1.01;
+    const double scale = 2.5;
+    final Matrix4 from = _zoomController.value.clone();
+    final Matrix4 to = zoomed
+        ? Matrix4.identity()
+        : (Matrix4.identity()
+          ..translate(at.dx * (1 - scale), at.dy * (1 - scale))
+          ..scale(scale));
+    final Matrix4Tween tween = Matrix4Tween(begin: from, end: to);
+    _animateZoom((double t) {
+      if (!mounted) return;
+      _zoomController.value = tween.transform(t);
+      if (t >= 1) setState(() => _zoomed = !zoomed);
+    });
+  }
+
+  void _edgeTap(int dir) {
+    if (_pageImages.isEmpty || _blocked) return;
+    if (!_vertical && _zoomed) return; // zoomed: edges pan, not page
+    final int base = _edgeTarget >= 0 ? _edgeTarget : _page;
+    final int target =
+        (base + dir).clamp(0, _pageImages.length - 1).toInt();
+    if (target == base && _edgeTarget >= 0) return;
+    _edgeTarget = target;
+    _edgeTimer?.cancel();
+    _edgeTimer = Timer(const Duration(milliseconds: 450), () {
+      if (_edgeTarget == target) _edgeTarget = -1;
+    });
+    if (_vertical) {
+      if (_scrollController.hasClients) {
+        final double stripW =
+            MediaQuery.sizeOf(context).width * _rollScale;
+        _scrollController.animateTo(
+            _offsetForPage(target, stripW).clamp(
+                0, _scrollController.position.maxScrollExtent),
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut);
+      }
+      _onPageSettled(target, fromScroll: true);
+    } else {
+      _controller?.animateToPage(target,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOut);
+    }
+  }
+
+  // Hand-timed tap/pinch (laneC): edge tap fires on pointer-up
+  // with no double-tap wait; middle tap waits 280ms only to tell
+  // single (chrome toggle) from double (zoom). Pinch in roll
+  // mode zooms the WHOLE strip; page mode pinch is the
+  // InteractiveViewer's, here it only suppresses the tap.
+  void _onPointerDown(PointerDownEvent e) {
+    _pointers[e.pointer] = e.localPosition;
+    if (_pointers.length == 1) {
+      _downPos = e.localPosition;
+      _downAt = DateTime.now();
+      _pinching = false;
+    } else if (_pointers.length == 2) {
+      _pinching = true;
+      _tapTimer?.cancel();
+      final List<Offset> pts = _pointers.values.toList();
+      _pinchStartDist = (pts[0] - pts[1]).distance;
+      _pinchStartScale = _rollScale;
+      _pinchFocal = (pts[0] + pts[1]) / 2;
+    }
+  }
+
+  void _onPointerMove(PointerMoveEvent e, Size size) {
+    if (!_pointers.containsKey(e.pointer)) return;
+    _pointers[e.pointer] = e.localPosition;
+    if (!_vertical || _pointers.length != 2 || _pinchStartDist <= 0) {
+      return;
+    }
+    final List<Offset> pts = _pointers.values.toList();
+    final double dist = (pts[0] - pts[1]).distance;
+    final Offset focal = (pts[0] + pts[1]) / 2;
+    final double old = _rollScale;
+    double next =
+        (_pinchStartScale * dist / _pinchStartDist).clamp(0.35, 2.5);
+    if ((next - 1).abs() < 0.03) next = 1.0; // snap exact full width
+    final double ratio = next / old;
+    setState(() {
+      _rollScale = next.toDouble();
+      // Anchor the strip under the fingers, clamp pan.
+      _rollPanX = next <= 1
+          ? (size.width - size.width * next) / 2
+          : (focal.dx - (_pinchFocal.dx - _rollPanX) * ratio)
+              .clamp(size.width - size.width * next, 0.0)
+              .toDouble();
+    });
+    _pinchFocal = focal;
+    if (_scrollController.hasClients && ratio != 1) {
+      final double off = _scrollController.offset;
+      _scrollController.jumpTo(((off + focal.dy) * ratio - focal.dy)
+          .clamp(0, _scrollController.position.maxScrollExtent));
+    }
+  }
+
+  void _onPointerUp(PointerUpEvent e, Size size) {
+    final bool wasPinching = _pinching;
+    _pointers.remove(e.pointer);
+    if (_pointers.isEmpty) _pinching = false;
+    if (wasPinching || _pointers.isNotEmpty) return;
+    final DateTime? downAt = _downAt;
+    if (downAt == null) return;
+    if (DateTime.now().difference(downAt).inMilliseconds > 350) {
+      return;
+    }
+    if ((e.localPosition - _downPos).distance > 18) return;
+    final double x = e.localPosition.dx;
+    if (x < size.width * 0.18) {
+      _tapTimer?.cancel();
+      _edgeTap(-1);
+      return;
+    }
+    if (x > size.width * 0.82) {
+      _tapTimer?.cancel();
+      _edgeTap(1);
+      return;
+    }
+    final DateTime now = DateTime.now();
+    final bool isDouble = _lastMiddleTapAt != null &&
+        now.difference(_lastMiddleTapAt!).inMilliseconds < 320 &&
+        (e.localPosition - _lastMiddleTapPos).distance < 48;
+    if (isDouble) {
+      _tapTimer?.cancel();
+      _lastMiddleTapAt = null;
+      _doubleTapZoomAt(e.localPosition, size);
+      return;
+    }
+    _lastMiddleTapAt = now;
+    _lastMiddleTapPos = e.localPosition;
+    _tapTimer?.cancel();
+    _tapTimer = Timer(const Duration(milliseconds: 300), () {
+      _lastMiddleTapAt = null;
+      _setChrome(!_chromeVisible);
+    });
+  }
+
+  void _onPointerCancel(PointerCancelEvent e) {
+    _pointers.remove(e.pointer);
+    if (_pointers.isEmpty) _pinching = false;
+  }
+
+  Widget _tapLayer(Widget child) {
+    return LayoutBuilder(
+        builder: (BuildContext c, BoxConstraints box) {
+      final Size size = Size(box.maxWidth, box.maxHeight);
+      return Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: _onPointerDown,
+        onPointerMove: (PointerMoveEvent e) => _onPointerMove(e, size),
+        onPointerUp: (PointerUpEvent e) => _onPointerUp(e, size),
+        onPointerCancel: _onPointerCancel,
+        child: child,
+      );
+    });
+  }
+
   void _toggleMode() {
+    _modeExplicit = true;
     setState(() {
       _vertical = !_vertical;
+      _rollScale = 1.0;
+      _rollPanX = 0;
       _zoomController.value = Matrix4.identity();
       _vZoomController.value = Matrix4.identity();
       _zoomed = false;
@@ -6110,7 +8570,15 @@ class _MangaReaderState extends State<MangaReaderScreen> {
       final int w = info.image.width;
       final int h = info.image.height;
       if (w > 0 && h > 0 && mounted) {
-        setState(() => _pageAspect[i] = w / h);
+        final double aspect = w / h;
+        setState(() => _pageAspect[i] = aspect);
+        // Long-strip chapter opens in roll mode unless a
+        // mode was explicitly chosen (laneC).
+        if (!_vertical && !_modeExplicit && aspect < 0.4) {
+          setState(() => _vertical = true);
+          _scrollRestored = false;
+          _restoreScroll();
+        }
       }
     }, onError: (Object e, StackTrace? st) {
       stream.removeListener(listener);
@@ -6187,6 +8655,48 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     }
   }
 
+
+  /// laneC-2026-12-28 translate auto-retry: on imageFetchFailed
+  /// (Worker could not fetch the CDN image) retry ONCE sending
+  /// the page bytes the reader already holds as imageBase64,
+  /// native-capped via ocrJpegBytes. Adult gate re-checked
+  /// before the retry; refusal/not-configured stay honest.
+  Future<MangaPageTranslation> _translateWithRetry(
+      src.MangaPageImage image, int page,
+      {required bool forceRefresh}) async {
+    final bool adult =
+        widget.adult || _adultPages || mangaItemNeedsGate(_manga);
+    Future<MangaPageTranslation> call(Uint8List? bytes) =>
+        mangaTranslator.translatePage(
+          imageUrl: image.url,
+          isAdult: adult,
+          referer: image.headers['Referer'] ??
+              image.headers['referer'] ??
+              (_srcChapter?.url ?? ''),
+          manga: _manga.title,
+          chapter: widget.chapter.label,
+          page: page,
+          forceRefresh: forceRefresh,
+          priority: true,
+          imageBytes: bytes,
+        );
+    try {
+      return await call(null);
+    } on MangaTranslateException catch (e) {
+      if (e.error != MangaTranslateError.imageFetchFailed ||
+          _blocked) {
+        rethrow;
+      }
+      final Uint8List? held = mangaPrefetcher.pageBytesIfCached(
+          image, adult: _adultPages);
+      if (held == null || held.isEmpty) rethrow;
+      Uint8List? capped = await ocrJpegBytes(held);
+      capped ??= held.length <= 2400000 ? held : null;
+      if (capped == null || capped.isEmpty || _blocked) rethrow;
+      return call(capped);
+    }
+  }
+
   Future<void> _translateBubbleInner(
       {required bool forceRefresh}) async {
     final int page = _page;
@@ -6194,19 +8704,8 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     _ensureAspect(page);
     try {
       final MangaPageTranslation result =
-          await mangaTranslator.translatePage(
-        imageUrl: image.url,
-        isAdult:
-            widget.adult || _adultPages || mangaItemNeedsGate(_manga),
-        referer: image.headers['Referer'] ??
-            image.headers['referer'] ??
-            (_srcChapter?.url ?? ''),
-        manga: _manga.title,
-        chapter: widget.chapter.label,
-        page: page,
-        forceRefresh: forceRefresh,
-        priority: true,
-      );
+          await _translateWithRetry(image, page,
+              forceRefresh: forceRefresh);
       if (_blocked) return;
       if (!mounted || _page != page) return;
       setState(() {
@@ -6263,16 +8762,87 @@ class _MangaReaderState extends State<MangaReaderScreen> {
   /// Ruposh: "bubble লাগবে না, background-এর লেখা মুছে translated
   /// লেখা ওখানে বসবে". Tap toggles the untouched original page:
   /// cover and Bangla both vanish, only the tap target remains.
-  Widget _inpaintBox(
-      MangaBubbleBox b, int index, double pageW, double pageH) {
-    final ({double left, double top, double width, double height}) r =
-        b.rectFor(pageW, pageH);
+  /// Paint rects for every overlay region on one page.
+  /// Glitch fix 2026-12-28 (Ruposh screenshot): vertical columns
+  /// were widened to 34% of page width, so a narrow caption became
+  /// a giant box overlapping its neighbours with huge Bangla.
+  /// Now: cover = original text rect + tiny pad; vertical widening
+  /// is capped (<=1.7x original, <=26% page width); any remaining
+  /// overlap shrinks the widened box back toward its original
+  /// width instead of painting over the neighbouring region.
+  List<Rect> _overlayRects(double pageW, double pageH) {
+    final List<Rect> orig = <Rect>[];
+    final List<Rect> out = <Rect>[];
+    for (final MangaBubbleBox b in _bubbles) {
+      final r = b.rectFor(pageW, pageH);
+      final double px = (r.width * 0.03 + 1).clamp(1.0, 5.0).toDouble();
+      final double py = (r.height * 0.03 + 1).clamp(1.0, 5.0).toDouble();
+      Rect rect = Rect.fromLTRB(
+        (r.left - px).clamp(0.0, pageW).toDouble(),
+        (r.top - py).clamp(0.0, pageH).toDouble(),
+        (r.left + r.width + px).clamp(0.0, pageW).toDouble(),
+        (r.top + r.height + py).clamp(0.0, pageH).toDouble(),
+      );
+      orig.add(rect);
+      final bool vertical = b.vertical || r.height > r.width * 1.9;
+      if (vertical) {
+        final double target =
+            (rect.width * 1.7).clamp(rect.width, pageW * 0.26).toDouble();
+        if (target > rect.width) {
+          double left = rect.center.dx - target / 2;
+          left = left.clamp(0.0, (pageW - target).clamp(0.0, pageW)).toDouble();
+          rect = Rect.fromLTWH(left, rect.top, target, rect.height);
+        }
+      }
+      out.add(rect);
+    }
+    // Overlap resolution: a widened box must never cover a
+    // neighbour's region (its cover would erase that Bangla).
+    for (int pass = 0; pass < 3; pass++) {
+      for (int i = 0; i < out.length; i++) {
+        for (int j = 0; j < out.length; j++) {
+          if (i == j) continue;
+          final Rect inter = out[i].intersect(out[j]);
+          if (inter.width <= 0 || inter.height <= 0) continue;
+          final double smaller = out[i].width * out[i].height <
+                  out[j].width * out[j].height
+              ? out[i].width * out[i].height
+              : out[j].width * out[j].height;
+          if (inter.width * inter.height < smaller * 0.08) continue;
+          // Shrink the box that was widened beyond its original.
+          final int k =
+              (out[i].width - orig[i].width) >= (out[j].width - orig[j].width)
+                  ? i
+                  : j;
+          final Rect o = out[k == i ? j : i];
+          double left = out[k].left;
+          double right = out[k].right;
+          if (out[k].center.dx < o.center.dx) {
+            right = o.left;
+          } else {
+            left = o.right;
+          }
+          if (right - left >= orig[k].width * 0.75 && right > left) {
+            out[k] = Rect.fromLTRB(left, out[k].top, right, out[k].bottom);
+          } else if (out[k].width > orig[k].width) {
+            // Cannot fit beside the neighbour: fall back to the
+            // original text rect, font will shrink instead.
+            out[k] = orig[k];
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  Widget _inpaintBox(MangaBubbleBox b, int index, double pageW,
+      double pageH, Rect rect) {
     if (_showOriginal) {
       return Positioned(
-        left: r.left,
-        top: r.top,
-        width: r.width,
-        height: r.height,
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: () => setState(() => _showOriginal = false),
@@ -6280,32 +8850,10 @@ class _MangaReaderState extends State<MangaReaderScreen> {
         ),
       );
     }
-    // Cover a hair beyond the model rect: glyph anti-alias edges
-    // and descenders the box clipped must be erased too, or a
-    // ghost of the original text shows around the Bangla.
-    double left = r.left - (r.width * 0.04 + 1.5);
-    double top = r.top - (r.height * 0.04 + 1.5);
-    double right = r.left + r.width + (r.width * 0.04 + 1.5);
-    double bottom = r.top + r.height + (r.height * 0.04 + 1.5);
-    if (left < 0) left = 0;
-    if (top < 0) top = 0;
-    if (right > pageW) right = pageW;
-    if (bottom > pageH) bottom = pageH;
-    double width = right - left;
-    final double height = bottom - top;
-    // Vertical printed text (Japanese tategaki): Bangla stays
-    // horizontal — vertical glyph stacking breaks conjuncts. Same
-    // centre, cover widened so wrapped Bangla fits readably; this
-    // erases a little more background beside the column (layout
-    // not final, Ruposh to judge on phone).
-    final bool vertical = b.vertical || r.height > r.width * 1.9;
-    if (vertical && width < pageW * 0.34) {
-      final double cx = left + width / 2;
-      width = pageW * 0.34;
-      left = cx - width / 2;
-      if (left < 0) left = 0;
-      if (left + width > pageW) left = pageW - width;
-    }
+    final double left = rect.left;
+    final double top = rect.top;
+    final double width = rect.width;
+    final double height = rect.height;
     final Color cover =
         (index < _inpaintBg.length ? _inpaintBg[index] : null) ??
             Colors.white;
@@ -6314,17 +8862,18 @@ class _MangaReaderState extends State<MangaReaderScreen> {
         : (cover.computeLuminance() > 0.55
             ? Colors.black
             : Colors.white);
-    // A model ink hint that matches the sampled cover would paint
-    // invisible Bangla; contrast wins over the hint.
     if ((ink.computeLuminance() - cover.computeLuminance()).abs() <
         0.3) {
       ink = cover.computeLuminance() > 0.55
           ? Colors.black
           : Colors.white;
     }
-    final double pad = (width * 0.04).clamp(2.0, 8.0).toDouble();
-    final double fontSize =
-        _fitFontSize(b.translated, width - pad * 2, height - pad);
+    final double pad = (width * 0.04).clamp(2.0, 6.0).toDouble();
+    // Font cap tied to page width: printed manga text is small;
+    // the old 42px cap let a widened box render giant Bangla.
+    final double cap = (pageW * 0.042).clamp(9.0, 18.0).toDouble();
+    final double fontSize = _fitFontSize(
+        b.translated, width - pad * 2, height - pad, cap);
     return Positioned(
       left: left,
       top: top,
@@ -6333,7 +8882,6 @@ class _MangaReaderState extends State<MangaReaderScreen> {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: () => setState(() => _showOriginal = true),
-        // Flat cover only: ColoredBox has no radius/border/shadow.
         child: ColoredBox(
           color: cover,
           child: Padding(
@@ -6343,6 +8891,11 @@ class _MangaReaderState extends State<MangaReaderScreen> {
               child: Text(
                 b.translated,
                 textAlign: TextAlign.center,
+                softWrap: true,
+                overflow: TextOverflow.clip,
+                // Fit math assumes unscaled text; the device font
+                // scale must not blow the Bangla out of its region.
+                textScaler: TextScaler.noScaling,
                 style: TextStyle(
                     color: ink,
                     fontSize: fontSize,
@@ -6359,9 +8912,9 @@ class _MangaReaderState extends State<MangaReaderScreen> {
   /// Largest font size (6..42) whose wrapped layout fits the rect,
   /// by TextPainter binary search. Bangla usually runs longer than
   /// the printed text, so size — never position — gives way first.
-  double _fitFontSize(String text, double maxW, double maxH) {
+  double _fitFontSize(String text, double maxW, double maxH, double cap) {
     if (maxW <= 4 || maxH <= 4) return 6;
-    final String key = '$text|${maxW.round()}|${maxH.round()}';
+    final String key = '$text|${maxW.round()}|${maxH.round()}|${cap.round()}';
     final double? hit = _fitCache[key];
     if (hit != null) return hit;
     bool fits(double fs) {
@@ -6380,8 +8933,9 @@ class _MangaReaderState extends State<MangaReaderScreen> {
       return ok;
     }
 
-    double lo = 6;
-    double hi = (maxH * 0.9).clamp(10.0, 42.0).toDouble();
+    double lo = 5.5;
+    double hi = cap.clamp(5.5, 18.0).toDouble();
+    if (hi < lo) hi = lo;
     if (fits(lo)) {
       while (hi - lo > 0.5) {
         final double mid = (lo + hi) / 2;
@@ -6392,8 +8946,8 @@ class _MangaReaderState extends State<MangaReaderScreen> {
         }
       }
     }
-    // Even 6px overflows a tiny rect: keep 6 (readable floor);
-    // the text may spill a hair rather than shrink to nothing.
+    // Even 5.5px overflows a tiny rect: keep 5.5 and clip
+    // (TextOverflow.clip) rather than spill over the artwork.
     if (_fitCache.length > 300) _fitCache.clear();
     _fitCache[key] = lo;
     return lo;
@@ -6447,44 +9001,55 @@ class _MangaReaderState extends State<MangaReaderScreen> {
   /// when too few opaque pixels could be sampled.
   Color? _sampleRectBg(
       ByteData data, int iw, int ih, MangaBubbleBox b) {
-    final List<int> rs = <int>[];
-    final List<int> gs = <int>[];
-    final List<int> bs = <int>[];
-    void px(double nx, double ny) {
-      final int x = (nx * iw).floor().clamp(0, iw - 1).toInt();
-      final int y = (ny * ih).floor().clamp(0, ih - 1).toInt();
-      final int o = (y * iw + x) * 4;
-      if (o + 3 >= data.lengthInBytes) return;
-      if (data.getUint8(o + 3) < 128) return; // transparent: no bg
-      rs.add(data.getUint8(o));
-      gs.add(data.getUint8(o + 1));
-      bs.add(data.getUint8(o + 2));
-    }
-
-    final double ix = b.w * 0.04 + 0.002; // ring just inside
-    final double iy = b.h * 0.04 + 0.002;
-    final double ox = b.w * 0.03 + 0.003; // ring just outside
-    final double oy = b.h * 0.03 + 0.003;
-    const int steps = 24;
+    // Dominant-colour (mode) histogram INSIDE the text rect only.
+    // The old median of rings inside+outside mixed the black panel
+    // border into a white bubble and painted a grey cover
+    // (Ruposh screenshot 2026-12-28). Inside a bubble the
+    // background is the most common colour; glyphs are the
+    // minority. A black caption box modes to black, correctly.
+    final Map<int, int> hist = <int, int>{};
+    final Map<int, List<int>> sums = <int, List<int>>{};
+    const int steps = 28;
+    // Inset 10% so bubble outline / panel border stays out.
+    final double x0 = b.x + b.w * 0.10;
+    final double y0 = b.y + b.h * 0.10;
+    final double x1 = b.x + b.w * 0.90;
+    final double y1 = b.y + b.h * 0.90;
+    int total = 0;
     for (int i = 0; i <= steps; i++) {
-      final double fx = b.x + b.w * i / steps;
-      final double fy = b.y + b.h * i / steps;
-      px(fx, b.y + iy);
-      px(fx, b.y + b.h - iy);
-      px(b.x + ix, fy);
-      px(b.x + b.w - ix, fy);
-      px(fx, b.y - oy);
-      px(fx, b.y + b.h + oy);
-      px(b.x - ox, fy);
-      px(b.x + b.w + ox, fy);
+      for (int j = 0; j <= steps; j++) {
+        final double nx = x0 + (x1 - x0) * i / steps;
+        final double ny = y0 + (y1 - y0) * j / steps;
+        final int x = (nx * iw).floor().clamp(0, iw - 1).toInt();
+        final int y = (ny * ih).floor().clamp(0, ih - 1).toInt();
+        final int o = (y * iw + x) * 4;
+        if (o + 3 >= data.lengthInBytes) continue;
+        if (data.getUint8(o + 3) < 128) continue;
+        final int r = data.getUint8(o);
+        final int g = data.getUint8(o + 1);
+        final int bl = data.getUint8(o + 2);
+        final int key = ((r >> 5) << 6) | ((g >> 5) << 3) | (bl >> 5);
+        hist[key] = (hist[key] ?? 0) + 1;
+        final List<int> acc = sums.putIfAbsent(key, () => <int>[0, 0, 0]);
+        acc[0] += r;
+        acc[1] += g;
+        acc[2] += bl;
+        total++;
+      }
     }
-    if (rs.length < 12) return null;
-    int med(List<int> v) {
-      v.sort();
-      return v[v.length ~/ 2];
+    if (total < 40 || hist.isEmpty) return null;
+    int bestKey = hist.keys.first;
+    for (final MapEntry<int, int> e in hist.entries) {
+      if (e.value > hist[bestKey]!) bestKey = e.key;
     }
-
-    return Color.fromARGB(255, med(rs), med(gs), med(bs));
+    // The dominant colour must actually dominate; a busy art
+    // background has no flat cover colour — fall back to the
+    // model hint / white-out instead of a wrong flat patch.
+    if (hist[bestKey]! < total * 0.28) return null;
+    final List<int> acc = sums[bestKey]!;
+    final int n = hist[bestKey]!;
+    return Color.fromARGB(
+        255, acc[0] ~/ n, acc[1] ~/ n, acc[2] ~/ n);
   }
 
   /// Nearest chapter with a higher (dir=1) / lower (dir=-1)
@@ -6607,13 +9172,20 @@ class _MangaReaderState extends State<MangaReaderScreen> {
   /// cacheWidth cap — zoom must stay sharp), cover skeleton
   /// until bytes land, inpaint overlay aligned by aspect.
   Widget _pageSlot(int i, {required bool vertical}) {
+    // laneC-2026-12-28: full-width fitWidth everywhere (a long
+    // strip never shrinks to a contain column); tall page-mode
+    // pages scroll vertically at full width; skeleton carries
+    // the real loading-% badge.
     final src.MangaPageImage page = _pageImages[i];
     final Uint8List? bytes =
         mangaPrefetcher.pageBytesIfCached(page, adult: _adultPages);
     if (bytes == null) {
       final Widget skeleton = GestureDetector(
         onTap: () => _retryPage(i),
-        child: _coverSkeleton(),
+        child: Stack(fit: StackFit.expand, children: <Widget>[
+          _coverSkeleton(),
+          _loadBadge(i),
+        ]),
       );
       return vertical
           ? AspectRatio(
@@ -6622,8 +9194,8 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     }
     Widget pageImage = Image.memory(
       bytes,
-      fit: vertical ? BoxFit.fitWidth : BoxFit.contain,
-      width: vertical ? double.infinity : null,
+      fit: BoxFit.fitWidth,
+      width: double.infinity,
       gaplessPlayback: true,
       errorBuilder: (BuildContext c, Object e, StackTrace? s) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -6633,9 +9205,6 @@ class _MangaReaderState extends State<MangaReaderScreen> {
       },
     );
     if (_enhance) {
-      // Contrast 1.18 + saturation 1.25 + slight lift: a real
-      // per-pixel matrix over the original bytes (no re-encode,
-      // no fake upscale claim).
       const double c = 1.18;
       const double sat = 1.25;
       const double lr = 0.2126, lg = 0.7152, lb = 0.0722;
@@ -6656,116 +9225,131 @@ class _MangaReaderState extends State<MangaReaderScreen> {
         i == _page && _translatedPage == i && _bubbles.isNotEmpty;
     final double? aspect = _pageAspect[i];
     if (!showBoxes || aspect == null) {
-      if (!vertical) return pageImage;
-      return aspect == null
-          ? pageImage
-          : AspectRatio(aspectRatio: aspect, child: pageImage);
+      if (vertical) {
+        return aspect == null
+            ? pageImage
+            : AspectRatio(aspectRatio: aspect, child: pageImage);
+      }
+      if (aspect != null && aspect < 0.45) {
+        // Tall strip in page mode: full width, scrolls inside.
+        return SingleChildScrollView(
+          physics: const ClampingScrollPhysics(),
+          child: AspectRatio(aspectRatio: aspect, child: pageImage),
+        );
+      }
+      return LayoutBuilder(
+          builder: (BuildContext c, BoxConstraints box) {
+        double w = box.maxWidth;
+        if (aspect != null && w / aspect > box.maxHeight) {
+          w = box.maxHeight * aspect;
+        }
+        return Center(
+            child: SizedBox(
+                width: w,
+                child: aspect == null
+                    ? pageImage
+                    : AspectRatio(
+                        aspectRatio: aspect, child: pageImage)));
+      });
     }
     return LayoutBuilder(
         builder: (BuildContext c, BoxConstraints box) {
       double w = box.maxWidth;
       double h = w / aspect;
-      if (!vertical && h > box.maxHeight) {
+      final bool tall = !vertical && aspect < 0.45;
+      if (!vertical && !tall && h > box.maxHeight) {
         h = box.maxHeight;
         w = h * aspect;
       }
-      return Center(
-        child: SizedBox(
-          width: w,
-          height: h,
-          child: Stack(
-            fit: StackFit.expand,
-            children: <Widget>[
-              pageImage,
-              for (int b = 0; b < _bubbles.length; b++)
-                _inpaintBox(_bubbles[b], b, w, h),
-            ],
-          ),
+      final List<Rect> rects = _overlayRects(w, h);
+      final Widget framed = SizedBox(
+        width: w,
+        height: h,
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            pageImage,
+            for (int b = 0; b < _bubbles.length; b++)
+              _inpaintBox(_bubbles[b], b, w, h, rects[b]),
+          ],
         ),
       );
+      if (tall) {
+        return SingleChildScrollView(
+            physics: const ClampingScrollPhysics(), child: framed);
+      }
+      return Center(child: framed);
     });
   }
 
-  void _doubleTapZoom(
-      TransformationController controller, bool zoomed,
-      void Function(bool) setZoomed) {
-    if (zoomed) {
-      controller.value = Matrix4.identity();
-      setZoomed(false);
-    } else {
-      const double scale = 2.5;
-      controller.value = Matrix4.identity()
-        ..translate(_doubleTapAt.dx * (1 - scale),
-            _doubleTapAt.dy * (1 - scale))
-        ..scale(scale);
-      setZoomed(true);
-    }
-  }
-
   Widget _pageReader() {
-    return PageView.builder(
+    // laneC-2026-12-28 gallery page mode: pinch maxScale 5,
+    // swipe locked while zoomed, neighbours pre-built, tap
+    // layer for edge prev/next + middle chrome/double zoom.
+    return _tapLayer(PageView.builder(
       controller: _controller,
+      allowImplicitScrolling: true,
       physics: _zoomed
           ? const NeverScrollableScrollPhysics()
           : const PageScrollPhysics(),
       itemCount: _pageImages.length,
       onPageChanged: (int i) => _onPageSettled(i),
       itemBuilder: (BuildContext context, int i) {
-        return GestureDetector(
-          onDoubleTapDown: (TapDownDetails d) =>
-              _doubleTapAt = d.localPosition,
-          onDoubleTap: () => _doubleTapZoom(_zoomController,
-              _zoomed, (bool v) => setState(() => _zoomed = v)),
-          child: InteractiveViewer(
-            transformationController: _zoomController,
-            minScale: 1,
-            maxScale: 4,
-            panEnabled: _zoomed,
-            onInteractionEnd: (_) {
-              final bool z =
-                  _zoomController.value.getMaxScaleOnAxis() > 1.01;
-              if (z != _zoomed) setState(() => _zoomed = z);
-            },
-            child: _pageSlot(i, vertical: false),
-          ),
+        return InteractiveViewer(
+          transformationController: _zoomController,
+          minScale: 1,
+          maxScale: 5,
+          panEnabled: _zoomed,
+          onInteractionEnd: (_) {
+            double s = _zoomController.value.getMaxScaleOnAxis();
+            if (s < 1.05) {
+              _zoomController.value = Matrix4.identity();
+              s = 1;
+            }
+            final bool z = s > 1.01;
+            if (z != _zoomed) setState(() => _zoomed = z);
+          },
+          child: _pageSlot(i, vertical: false),
         );
       },
-    );
+    ));
   }
 
   Widget _verticalReader() {
-    return GestureDetector(
-      onDoubleTapDown: (TapDownDetails d) =>
-          _doubleTapAt = d.localPosition,
-      onDoubleTap: () => _doubleTapZoom(_vZoomController,
-          _vZoomed, (bool v) => setState(() => _vZoomed = v)),
-      child: InteractiveViewer(
-        transformationController: _vZoomController,
-        minScale: 1,
-        maxScale: 4,
-        panEnabled: _vZoomed,
-        onInteractionEnd: (_) {
-          final bool z =
-              _vZoomController.value.getMaxScaleOnAxis() > 1.01;
-          if (z != _vZoomed) setState(() => _vZoomed = z);
-        },
-        child: NotificationListener<UserScrollNotification>(
-          onNotification: (UserScrollNotification n) {
-            _restoringScroll = false;
-            return false;
-          },
-          child: ListView.builder(
-          controller: _scrollController,
-          physics: _vZoomed
-              ? const NeverScrollableScrollPhysics()
-              : const ClampingScrollPhysics(),
-          itemCount: _pageImages.length,
-          itemBuilder: (BuildContext context, int i) =>
-              _pageSlot(i, vertical: true),
+    // laneC-2026-12-28 roll mode: zero-gap full-width strip,
+    // whole-roll pinch/double zoom (tap layer Listener, never
+    // steals one-finger roll), cacheExtent preload ahead.
+    return _tapLayer(LayoutBuilder(
+        builder: (BuildContext c, BoxConstraints box) {
+      final double w = box.maxWidth;
+      return ClipRect(
+        child: Transform.translate(
+          offset: Offset(_rollPanX, 0),
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: w * _rollScale,
+              height: box.maxHeight,
+              child: NotificationListener<UserScrollNotification>(
+                onNotification: (UserScrollNotification n) {
+                  _restoringScroll = false;
+                  return false;
+                },
+                child: ListView.builder(
+                  controller: _scrollController,
+                  padding: EdgeInsets.zero,
+                  cacheExtent: 2400,
+                  physics: const ClampingScrollPhysics(),
+                  itemCount: _pageImages.length,
+                  itemBuilder: (BuildContext context, int i) =>
+                      _pageSlot(i, vertical: true),
+                ),
+              ),
+            ),
           ),
         ),
-      ),
-    );
+      );
+    }));
   }
 
 
@@ -6774,7 +9358,8 @@ class _MangaReaderState extends State<MangaReaderScreen> {
     final int target = i.clamp(0, _pageImages.length - 1);
     if (_vertical) {
       if (_scrollController.hasClients) {
-        final double w = MediaQuery.sizeOf(context).width;
+        final double w =
+            MediaQuery.sizeOf(context).width * _rollScale;
         _scrollController.jumpTo(_offsetForPage(target, w).clamp(
             0, _scrollController.position.maxScrollExtent));
       }
@@ -6785,6 +9370,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
   }
 
   void _readerSettings() {
+    _settingsOpen = true;
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: _edCard,
@@ -6795,13 +9381,18 @@ class _MangaReaderState extends State<MangaReaderScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text('READER SETTINGS', style: _edHead(18)),
+                Text(_mt('READER SETTINGS', 'রিডার সেটিংস', 'リーダー設定'),
+                    style: _edHead(18)),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('Quality enhancer',
+                  title: Text(_mt('Quality enhancer', 'কোয়ালিটি এনহ্যান্সার',
+                          '画質エンハンサー'),
                       style: TextStyle(color: Colors.white)),
-                  subtitle: const Text(
-                      'Contrast + colour lift on full-quality pages',
+                  subtitle: Text(
+                      _mt(
+                          'Contrast + colour lift on full-quality pages',
+                          'পূর্ণ কোয়ালিটির পেজে contrast + রঙ বাড়ানো',
+                          'フル画質ページのコントラスト＋色補正'),
                       style: TextStyle(color: _edMuted, fontSize: 12)),
                   value: _enhance,
                   activeColor: _edRed,
@@ -6811,7 +9402,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                     setPref('mangaEnhance', v ? '1' : '0');
                   },
                 ),
-                const Text('Brightness',
+                Text(_mt('Brightness', 'উজ্জ্বলতা', '明るさ'),
                     style: TextStyle(color: Colors.white)),
                 Slider(
                   value: _brightness,
@@ -6825,7 +9416,7 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                 ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('Vertical reading',
+                  title: Text(_mt('Vertical reading', 'উল্লম্ব পড়া', '縦読み'),
                       style: TextStyle(color: Colors.white)),
                   value: _vertical,
                   activeColor: _edRed,
@@ -6838,7 +9429,8 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.translate,
                       color: Colors.white),
-                  title: const Text('Translate page to Bangla',
+                  title: Text(_mt('Translate page to Bangla',
+                          'পেজ বাংলায় অনুবাদ', 'ページをベンガル語に翻訳'),
                       style: TextStyle(color: Colors.white)),
                   onTap: () {
                     Navigator.of(c).pop();
@@ -6849,7 +9441,8 @@ class _MangaReaderState extends State<MangaReaderScreen> {
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.download,
                       color: Colors.white),
-                  title: const Text('Download chapter',
+                  title: Text(_mt('Download chapter', 'অধ্যায় ডাউনলোড',
+                          'チャプターをダウンロード'),
                       style: TextStyle(color: Colors.white)),
                   onTap: () {
                     Navigator.of(c).pop();
@@ -6859,7 +9452,10 @@ class _MangaReaderState extends State<MangaReaderScreen> {
               ]),
         ),
       ),
-    );
+    ).whenComplete(() {
+      _settingsOpen = false;
+      _armChromeTimer();
+    });
   }
 
   @override
@@ -6900,206 +9496,233 @@ class _MangaReaderState extends State<MangaReaderScreen> {
       );
     }
 
+    // laneC-2026-12-28: reader full-screen underneath, top and
+    // bottom chrome are sliding overlays (no layout jump);
+    // middle tap hides them AND the phone status/navigation
+    // bars (immersiveSticky), tap again restores everything.
+    final int ready = _readyCount;
+    final int loadedPct = _pageImages.isEmpty
+        ? 0
+        : (ready * 100 / _pageImages.length).round();
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
-        title: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Text(_manga.title.toUpperCase(),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                      fontSize: 16, fontWeight: FontWeight.w900)),
-              Text(
-                  '${widget.chapter.label.toUpperCase()} // PAGE ${_page + 1}/${_pageImages.length}',
-                  style: const TextStyle(
-                      color: _edMuted, fontSize: 10, letterSpacing: 1)),
-            ]),
-        actions: <Widget>[
-          IconButton(
-            tooltip: 'Bookmark this page',
-            icon: Icon(_bookmarked
-                ? Icons.bookmark
-                : Icons.bookmark_border),
-            onPressed: () {
-              mangaLibrarySave(
-                  _manga, widget.chapter, _page, widget.adult);
-              setState(() => _bookmarked = true);
-              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                  content: Text('Bookmarked — Continue Reading-এ পাবে')));
-            },
-          ),
-          IconButton(
-            tooltip: 'Translate to Bangla',
-            icon: const Icon(Icons.translate),
-            onPressed: _translating ? null : _translateBubble,
-          ),
-          IconButton(
-            tooltip: 'Reader settings',
-            icon: const Icon(Icons.settings),
-            onPressed: _readerSettings,
-          ),
-        ],
-      ),
-      body: _busy && _pageImages.isEmpty
-          ? _coverSkeleton()
-          : _pageImages.isEmpty
-              ? Center(
-                  child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                      Padding(
-                        padding:
-                            const EdgeInsets.symmetric(horizontal: 24),
-                        child: Text(
-                            _error.isEmpty
-                                ? 'Pages could not be loaded'
-                                : _error,
-                            textAlign: TextAlign.center,
-                            style:
-                                const TextStyle(color: Colors.white)),
-                      ),
-                      TextButton(
-                          onPressed: () => _load(retry: true),
-                          child: const Text('Try again')),
-                    ]))
-              : Stack(
-                  children: <Widget>[
-                    Positioned.fill(
-                      child: _vertical
-                          ? _verticalReader()
-                          : _pageReader(),
-                    ),
-                    if (_brightness < 1.0)
-                      Positioned.fill(
-                        child: IgnorePointer(
-                          child: ColoredBox(
-                              color: Colors.black
-                                  .withOpacity(1.0 - _brightness)),
-                        ),
-                      ),
-                    if (_translateNote.isNotEmpty)
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: 118,
-                        child: Container(
-                          color: Colors.black87,
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 8),
-                          child: Text(_translateNote,
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                  color: Colors.white)),
-                        ),
-                      ),
-                    Positioned(
-                      left: 10,
-                      right: 10,
-                      bottom: 12,
-                      child: Container(
-                        padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
-                        decoration: BoxDecoration(
-                          color: const Color(0xE6141416),
-                          borderRadius: BorderRadius.circular(22),
-                          border: Border.all(color: Colors.white12),
-                        ),
+      body: Stack(
+        children: <Widget>[
+          Positioned.fill(
+            child: _busy && _pageImages.isEmpty
+                ? _coverSkeleton()
+                : _pageImages.isEmpty
+                    ? Center(
                         child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: <Widget>[
-                              Row(children: <Widget>[
-                                pill(
-                                    prevChapter == null
-                                        ? '‹ PREV'
-                                        : '‹ ${prevChapter.label.toUpperCase()}',
-                                    prevChapter == null
-                                        ? null
-                                        : () =>
-                                            _openChapter(prevChapter)),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: pill(
-                                      widget.chapter.label
-                                          .toUpperCase(),
-                                      null,
-                                      current: true),
-                                ),
-                                const SizedBox(width: 8),
-                                pill(
-                                    nextChapter == null
-                                        ? 'NEXT ›'
-                                        : '${nextChapter.label.toUpperCase()} ›',
-                                    nextChapter == null
-                                        ? null
-                                        : () =>
-                                            _openChapter(nextChapter)),
-                              ]),
-                              Row(children: <Widget>[
-                                Text(
-                                    '${_page + 1} / ${_pageImages.length}',
-                                    style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w800)),
-                                Expanded(
-                                  child: SliderTheme(
-                                    data: SliderTheme.of(context)
-                                        .copyWith(
-                                      trackHeight: 2.5,
-                                      thumbShape:
-                                          const RoundSliderThumbShape(
-                                              enabledThumbRadius: 6),
-                                    ),
-                                    child: Slider(
-                                      value: _page.toDouble(),
-                                      min: 0,
-                                      max: (_pageImages.length - 1)
-                                          .toDouble(),
-                                      activeColor: _edRed,
-                                      inactiveColor: Colors.white24,
-                                      onChanged: (double v) =>
-                                          _jumpToPage(v.round()),
-                                    ),
-                                  ),
-                                ),
-                                IconButton(
-                                  tooltip: 'Brightness',
-                                  icon: const Icon(
-                                      Icons.brightness_6,
-                                      color: Colors.white,
-                                      size: 19),
-                                  onPressed: _readerSettings,
-                                ),
-                                if (actualName.isNotEmpty &&
-                                    _actualSourceId != _manga.siteId)
-                                  Text(actualName,
-                                      style: const TextStyle(
-                                          color: _edMuted,
-                                          fontSize: 11)),
-                                TextButton.icon(
-                                  onPressed: _toggleMode,
-                                  icon: Icon(
-                                      _vertical
-                                          ? Icons.swap_vert
-                                          : Icons.view_carousel,
-                                      size: 16,
-                                      color: Colors.white),
-                                  label: Text(
-                                      _vertical ? 'VERTICAL' : 'PAGE',
-                                      style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w900)),
-                                ),
-                              ]),
-                            ]),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 24),
+                              child: Text(
+                                  _error.isEmpty
+                                      ? 'Pages could not be loaded'
+                                      : _error,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                      color: Colors.white)),
+                            ),
+                            TextButton(
+                                onPressed: () => _load(retry: true),
+                                child: const Text('Try again')),
+                          ]))
+                    : _vertical
+                        ? _verticalReader()
+                        : _pageReader(),
+          ),
+          if (_brightness < 1.0)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: ColoredBox(
+                    color: Colors.black
+                        .withOpacity(1.0 - _brightness)),
+              ),
+            ),
+          if (_translateNote.isNotEmpty)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: _chromeVisible ? 118 : 24,
+              child: Container(
+                color: Colors.black87,
+                padding: const EdgeInsets.symmetric(
+                    horizontal: 12, vertical: 8),
+                child: Text(_translateNote,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Colors.white)),
+              ),
+            ),
+          AnimatedPositioned(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+            left: 0,
+            right: 0,
+            top: _chromeVisible ? 0 : -140,
+            child: Container(
+              color: const Color(0xE6000000),
+              child: SafeArea(
+                bottom: false,
+                child: Row(children: <Widget>[
+                  IconButton(
+                    icon: const Icon(Icons.arrow_back,
+                        color: Colors.white),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                  Expanded(
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(_manga.title.toUpperCase(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w900)),
+                          Text(
+                              '${widget.chapter.label.toUpperCase()} // PAGE ${_page + 1}/${_pageImages.length} · $loadedPct% loaded',
+                              style: const TextStyle(
+                                  color: _edMuted,
+                                  fontSize: 10,
+                                  letterSpacing: 1)),
+                        ]),
+                  ),
+                  IconButton(
+                    tooltip: 'Bookmark this page',
+                    icon: Icon(
+                        _bookmarked
+                            ? Icons.bookmark
+                            : Icons.bookmark_border,
+                        color: Colors.white),
+                    onPressed: () {
+                      mangaLibrarySave(_manga, widget.chapter,
+                          _page, widget.adult);
+                      setState(() => _bookmarked = true);
+                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                          content: Text(_mt(
+                              'Bookmarked — find it in Continue Reading',
+                              'Bookmarked — Continue Reading-এ পাবে',
+                              'ブックマーク済み — Continue Readingで見つかります'))));
+                    },
+                  ),
+                  IconButton(
+                    tooltip: 'Translate to Bangla',
+                    icon: const Icon(Icons.translate,
+                        color: Colors.white),
+                    onPressed:
+                        _translating ? null : _translateBubble,
+                  ),
+                  IconButton(
+                    tooltip: 'Reader settings',
+                    icon: const Icon(Icons.settings,
+                        color: Colors.white),
+                    onPressed: _readerSettings,
+                  ),
+                ]),
+              ),
+            ),
+          ),
+          if (_pageImages.isNotEmpty)
+          AnimatedPositioned(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+            left: 10,
+            right: 10,
+            bottom: _chromeVisible ? 12 : -190,
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+              decoration: BoxDecoration(
+                color: const Color(0xE6141416),
+                borderRadius: BorderRadius.circular(22),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Row(children: <Widget>[
+                      pill(
+                          prevChapter == null
+                              ? '‹ PREV'
+                              : '‹ ${prevChapter.label.toUpperCase()}',
+                          prevChapter == null
+                              ? null
+                              : () => _openChapter(prevChapter)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: pill(
+                            widget.chapter.label.toUpperCase(), null,
+                            current: true),
                       ),
-                    ),
-                  ],
-                ),
+                      const SizedBox(width: 8),
+                      pill(
+                          nextChapter == null
+                              ? 'NEXT ›'
+                              : '${nextChapter.label.toUpperCase()} ›',
+                          nextChapter == null
+                              ? null
+                              : () => _openChapter(nextChapter)),
+                    ]),
+                    Row(children: <Widget>[
+                      Text('${_page + 1} / ${_pageImages.length}',
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800)),
+                      Expanded(
+                        child: SliderTheme(
+                          data: SliderTheme.of(context).copyWith(
+                            trackHeight: 2.5,
+                            thumbShape: const RoundSliderThumbShape(
+                                enabledThumbRadius: 6),
+                          ),
+                          child: Slider(
+                            value: _page.clamp(0, (_pageImages.length - 1).clamp(0, 100000)).toDouble(),
+                            min: 0,
+                            max: (_pageImages.length - 1).clamp(1, 100000).toDouble(),
+                            activeColor: _edRed,
+                            inactiveColor: Colors.white24,
+                            onChanged: (double v) =>
+                                _jumpToPage(v.round()),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Brightness',
+                        icon: const Icon(Icons.brightness_6,
+                            color: Colors.white, size: 19),
+                        onPressed: _readerSettings,
+                      ),
+                      if (actualName.isNotEmpty &&
+                          _actualSourceId != _manga.siteId)
+                        Text(actualName,
+                            style: const TextStyle(
+                                color: _edMuted, fontSize: 11)),
+                      TextButton.icon(
+                        onPressed: _toggleMode,
+                        icon: Icon(
+                            _vertical
+                                ? Icons.swap_vert
+                                : Icons.view_carousel,
+                            size: 16,
+                            color: Colors.white),
+                        label: Text(
+                            _vertical ? 'VERTICAL' : 'PAGE',
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w900)),
+                      ),
+                    ]),
+                  ]),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

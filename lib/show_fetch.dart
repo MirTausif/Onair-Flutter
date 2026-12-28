@@ -11886,6 +11886,593 @@ String _showAiSafe(String answer, String language) {
       'for a movie, series or anime instead.';
 }
 
+/// ------------------------------------------------------------------
+/// Show AI catalogue knowledge (Ruposh 2026-12-28): the AI must know
+/// EVERYTHING in the Show catalogue (~89k rows). 89k rows cannot ride
+/// in one prompt, so this is retrieval over the whole catalogue the
+/// app already holds: a token index + filter scan + aggregate stats,
+/// built once per catalogue instance, then a compact evidence pack
+/// (exact/fuzzy title hits, filtered recommendations, counts) goes
+/// to the Worker. The model may only claim what the pack proves:
+/// title/year/type/season/episodes/sources/quality/dub/langs/rating.
+/// Adult rows never enter (cat.sources already excludes the adult
+/// lane; showItemAdult double-checks every card).
+class ShowAiCatalogueEvidence {
+  const ShowAiCatalogueEvidence(
+      {required this.cards, required this.facts, required this.totalRows});
+  final List<ShowItem> cards;
+
+  /// Compact fact lines for the Worker prompt (bounded, see builder).
+  final String facts;
+  final int totalRows;
+}
+
+ShowCatalogue? _aiCatRef;
+Map<String, List<int>>? _aiTokenIndex;
+String _aiStatsLine = '';
+int _aiYearMax = 0;
+
+const Set<String> _aiStop = {
+  'the', 'a', 'an', 'of', 'and', 'or', 'to', 'in', 'on', 'for', 'me',
+  'i', 'you', 'please', 'suggest', 'recommend', 'recommendation',
+  'show', 'give', 'tell', 'want', 'watch', 'watching', 'any', 'some',
+  'good', 'best', 'top', 'new', 'latest', 'old', 'classic', 'movie',
+  'movies', 'film', 'films', 'series', 'anime', 'drama', 'season',
+  'episode', 'episodes', 'dub', 'dubbed', 'quality', 'available',
+  'ache', 'ase', 'ki', 'ko', 'ka', 'ke', 'mein', 'hai', 'hain', 'dao',
+  'daw', 'bolo', 'chai', 'chao', 'dekhao', 'dekhabo', 'dekhbo', 'kisu',
+  'kichu', 'ekta', 'akta', 'valo', 'bhalo', 'moto', 'motur', 'like',
+  'similar', 'type', 'genre', 'year', 'koyta', 'koto', 'kotogulo',
+  'how', 'many', 'much', 'is', 'are', 'there', 'with', 'without',
+  'koy', 'kon', 'website', 'site', 'mot', 'total', 'count', 'list',
+  'সাজেস্ট', 'দাও', 'বলো', 'চাই', 'আছে', 'কি', 'কী', 'একটা', 'ভালো',
+  'মতো', 'দেখাও', 'কয়টা', 'কত', 'সিনেমা', 'মুভি',
+};
+
+const Map<String, String> _aiGenres = {
+  'action': 'action', 'comedy': 'comedy', 'romance': 'romance',
+  'thriller': 'thriller', 'horror': 'horror', 'fantasy': 'fantasy',
+  'crime': 'crime', 'mystery': 'mystery', 'adventure': 'adventure',
+  'animation': 'animation', 'family': 'family', 'war': 'war',
+  'western': 'western', 'history': 'history', 'historical': 'history',
+  'music': 'music', 'documentary': 'documentary', 'isekai': 'isekai',
+  'shounen': 'shounen', 'shonen': 'shounen', 'seinen': 'seinen',
+  'shoujo': 'shoujo', 'school': 'school', 'sports': 'sports',
+  'mecha': 'mecha', 'supernatural': 'supernatural',
+  'psychological': 'psychological', 'cultivation': 'cultivation',
+  'murim': 'murim', 'wuxia': 'wuxia', 'xianxia': 'xianxia',
+  'sci fi': 'sci-fi', 'science fiction': 'sci-fi',
+  'slice of life': 'slice of life', 'martial arts': 'martial arts',
+  'kdrama': 'korean', 'k drama': 'korean', 'bollywood': 'hindi',
+};
+
+const Map<String, String> _aiLangs = {
+  'hindi': 'hi', 'bangla': 'bn', 'bengali': 'bn', 'english': 'en',
+  'tamil': 'ta', 'telugu': 'te', 'malayalam': 'ml', 'kannada': 'kn',
+  'korean': 'ko', 'japanese': 'ja', 'chinese': 'zh', 'thai': 'th',
+  'turkish': 'tr', 'urdu': 'ur', 'punjabi': 'pa', 'marathi': 'mr',
+  'হিন্দি': 'hi', 'বাংলা': 'bn', 'ইংরেজি': 'en',
+};
+
+int _aiQualityOf(ShowSource s) {
+  final hay = '${s.spec} ${s.meta} ${s.title}';
+  var best = 0;
+  for (final m
+      in RegExp(r'\b(2160|1440|1080|720|480|360)p\b|dlq:(2160|1440|1080|720|480)')
+          .allMatches(hay)) {
+    final q = int.tryParse(m.group(1) ?? m.group(2) ?? '') ?? 0;
+    if (q > best) best = q;
+  }
+  if (best == 0 && RegExp(r'\b4k\b', caseSensitive: false).hasMatch(hay)) {
+    best = 2160;
+  }
+  return best;
+}
+
+double _aiRatingOf(ShowSource s) {
+  // newcat meta: lang|genres|rating|dur|s1|s2|eps|adult|langs|srv|sub
+  final p = s.meta.split('|');
+  if (p.length < 11) return 0;
+  final r = double.tryParse(p[2]) ?? 0;
+  return (r > 0 && r < 10) ? r : 0;
+}
+
+List<String> _aiGenresOf(ShowSource s) {
+  final p = s.meta.split('|');
+  final raw = s.site == 'kaidrama'
+      ? (p.length > 2 ? p[2] : '')
+      : (p.length > 1 ? p[1] : '');
+  return [
+    for (final g in raw.split(RegExp(r'[,/]')))
+      if (g.trim().isNotEmpty && g.trim().length <= 24) g.trim(),
+  ].take(6).toList();
+}
+
+void _aiBuildIndex(ShowCatalogue cat) {
+  if (identical(_aiCatRef, cat) && _aiTokenIndex != null) return;
+  _aiCatRef = cat;
+  final index = <String, List<int>>{};
+  final byType = <String, int>{};
+  final bySite = <String, int>{};
+  final byGenre = <String, int>{};
+  final byLang = <String, int>{};
+  final groups = <String>{};
+  var dub = 0, q1080 = 0, yMin = 9999, yMax = 0, animeRows = 0;
+  for (var i = 0; i < cat.sources.length; i++) {
+    final s = cat.sources[i];
+    byType[s.type] = (byType[s.type] ?? 0) + 1;
+    bySite[s.siteName] = (bySite[s.siteName] ?? 0) + 1;
+    // Cheap merged-card approximation; _groupKey over 89k rows was
+    // seconds of regex work for one stats line.
+    groups.add('${s.key}|${showIsMovieRow(s) ? 'm' : 's'}|${s.season}');
+    if (s.isAnime) animeRows++;
+    if (s.dub) dub++;
+    if ((s.spec.contains('1080') || s.meta.contains('1080') ||
+            s.spec.contains('2160') || s.title.contains('1080')) &&
+        _aiQualityOf(s) >= 1080) {
+      q1080++;
+    }
+    final y = showYearOf(s.year);
+    if (y > 0) {
+      if (y < yMin) yMin = y;
+      if (y > yMax) yMax = y;
+    }
+    for (final g in _aiGenresOf(s)) {
+      byGenre[g] = (byGenre[g] ?? 0) + 1;
+    }
+    for (final c in s.langs.toLowerCase().split(RegExp(r'[,+/ ]+'))) {
+      if (c.length == 2) byLang[c] = (byLang[c] ?? 0) + 1;
+    }
+    final seen = <String>{};
+    for (final t in s.normTitle.split(' ')) {
+      if (t.length < 2 || _aiStop.contains(t) || !seen.add(t)) continue;
+      (index[t] ??= []).add(i);
+    }
+  }
+  _aiTokenIndex = index;
+  _aiYearMax = yMax;
+  String top(Map<String, int> m, int n) {
+    final e = m.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    return e.take(n).map((x) => '${x.key}=${x.value}').join(', ');
+  }
+
+  _aiStatsLine = 'CATALOGUE TOTALS (rows = title-on-one-website; '
+      'cards = merged titles): rows=${cat.sources.length}, '
+      'cards~${groups.length}, animeRows=$animeRows, byType{${top(byType, 5)}}, '
+      'bySite{${top(bySite, 19)}}, dubRows=$dub, '
+      'quality1080plusRows=$q1080, years=$yMin-$yMax, '
+      'topGenres{${top(byGenre, 15)}}, topLangs{${top(byLang, 10)}}';
+}
+
+int _aiEdit(String a, String b, int cap) {
+  if ((a.length - b.length).abs() > cap) return cap + 1;
+  var prev = List<int>.generate(b.length + 1, (i) => i);
+  for (var i = 1; i <= a.length; i++) {
+    final cur = <int>[i];
+    var rowMin = i;
+    for (var j = 1; j <= b.length; j++) {
+      final v = [
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1),
+      ].reduce((x, y) => x < y ? x : y);
+      cur.add(v);
+      if (v < rowMin) rowMin = v;
+    }
+    if (rowMin > cap) return cap + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+class _AiFilter {
+  String type = '';
+  String genre = '';
+  String lang = '';
+  String site = '';
+  int year = 0, yearFrom = 0, yearTo = 0, season = 0, quality = 0;
+  bool dub = false, latest = false, best = false, random = false;
+  bool get active =>
+      type.isNotEmpty ||
+      genre.isNotEmpty ||
+      lang.isNotEmpty ||
+      site.isNotEmpty ||
+      year > 0 ||
+      yearFrom > 0 ||
+      season > 0 ||
+      quality > 0 ||
+      dub;
+}
+
+_AiFilter _aiParseFilter(String norm, int yMax) {
+  final f = _AiFilter();
+  final padded = ' $norm ';
+  bool has(String w) => padded.contains(' $w ');
+  if (has('anime')) {
+    f.type = 'anime';
+  } else if (has('movie') || has('movies') || has('film') ||
+      has('films') || has('সিনেমা') || has('মুভি')) {
+    f.type = 'movie';
+  } else if (has('series') || has('সিরিজ')) {
+    f.type = 'tv';
+  }
+  for (final e in _aiGenres.entries) {
+    if (has(e.key)) {
+      f.genre = e.value;
+      break;
+    }
+  }
+  for (final e in _aiLangs.entries) {
+    if (has(e.key)) {
+      f.lang = e.value;
+      break;
+    }
+  }
+  for (final site in showSites.values) {
+    if (has(showNorm(site.name)) || has(site.key)) {
+      f.site = site.key;
+      break;
+    }
+  }
+  final ym = RegExp(r'\b(19|20)\d{2}\b').firstMatch(norm);
+  if (ym != null) f.year = int.parse(ym.group(0)!);
+  final dec = RegExp(r'\b(19|20)(\d)0s\b').firstMatch(norm);
+  if (dec != null) {
+    f.yearFrom = int.parse('${dec.group(1)}${dec.group(2)}0');
+    f.yearTo = f.yearFrom + 9;
+    f.year = 0;
+  }
+  if (has('latest') || has('new') || has('নতুন')) {
+    f.latest = true;
+    if (f.year == 0 && f.yearFrom == 0 && yMax > 0) {
+      f.yearFrom = yMax - 1;
+      f.yearTo = yMax;
+    }
+  }
+  if (has('old') || has('classic') || has('পুরনো')) {
+    f.yearFrom = 1900;
+    f.yearTo = 2000;
+  }
+  final sm = RegExp(r'\bseason\s*(\d{1,2})\b|\bs(\d{1,2})\b')
+      .firstMatch(norm);
+  if (sm != null) {
+    f.season = int.tryParse(sm.group(1) ?? sm.group(2) ?? '') ?? 0;
+  }
+  final qm = RegExp(r'\b(2160|1440|1080|720|480)p?\b').firstMatch(norm);
+  if (qm != null) f.quality = int.parse(qm.group(1)!);
+  if (has('4k')) f.quality = 2160;
+  f.dub = has('dub') || has('dubbed') || has('ডাব');
+  f.best = has('best') || has('top') || has('rating') || has('সেরা');
+  f.random = has('random') || has('যেকোনো');
+  return f;
+}
+
+bool _aiMatches(ShowSource s, _AiFilter f) {
+  if (f.type == 'movie' && !showIsMovieRow(s)) return false;
+  if (f.type == 'anime' && !s.isAnime) return false;
+  if (f.type == 'tv' && (showIsMovieRow(s) || s.isAnime)) return false;
+  if (f.site.isNotEmpty && s.site != f.site) return false;
+  if (f.season > 0 && s.season != 0 && s.season != f.season) return false;
+  final y = showYearOf(s.year);
+  if (f.year > 0 && y != f.year) return false;
+  if (f.yearFrom > 0 && (y < f.yearFrom || y > f.yearTo)) return false;
+  if (f.dub && !s.dub) return false;
+  if (f.quality > 0 && _aiQualityOf(s) < f.quality) return false;
+  if (f.lang.isNotEmpty) {
+    final codes = s.langs.toLowerCase().split(RegExp(r'[,+/ ]+')).toSet();
+    final name = _aiLangs.entries
+        .firstWhere((e) => e.value == f.lang,
+            orElse: () => const MapEntry('', ''))
+        .key;
+    if (!codes.contains(f.lang) &&
+        !' ${s.normMeta} '.contains(' $name ') &&
+        !s.spec.contains('a=${f.lang}') &&
+        !s.spec.contains('+${f.lang}')) {
+      return false;
+    }
+  }
+  if (f.genre.isNotEmpty) {
+    final hay = ' ${s.normMeta} ${s.normTitle} ';
+    if (!hay.contains(' ${f.genre} ') &&
+        !hay.contains(' ${f.genre.replaceAll('-', ' ')} ') &&
+        !hay.replaceAll(' ', '').contains(f.genre.replaceAll('-', ''))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+String _aiCardFact(ShowItem item, {int askedSeason = 0}) {
+  final sites = <String>{};
+  final quals = <int>{};
+  final langs = <String>{};
+  var dub = false, eps = 0;
+  var rating = 0.0;
+  final genres = <String>{};
+  for (final s in item.sources) {
+    sites.add(s.siteName);
+    final q = _aiQualityOf(s);
+    if (q > 0) quals.add(q);
+    if (s.dub) dub = true;
+    for (final c in s.langs.toLowerCase().split(RegExp(r'[,+/ ]+'))) {
+      if (c.length == 2) langs.add(c);
+    }
+    final e = episodeCount(s,
+        season: askedSeason > 0 ? askedSeason : item.season);
+    if (e > eps) eps = e;
+    final r = _aiRatingOf(s);
+    if (r > rating) rating = r;
+    genres.addAll(_aiGenresOf(s));
+  }
+  final seasons = item.seasons.isNotEmpty
+      ? item.seasons.join(',')
+      : (item.season > 0 ? '${item.season}' : '');
+  return '- "${item.title}" (${item.year.isEmpty ? 'year?' : item.year}) '
+      '${item.type}'
+      '${seasons.isEmpty ? '' : ' seasons[$seasons]'}'
+      '${eps > 0 ? ' episodes=$eps' : ''} '
+      'sources=${item.sources.length}[${sites.take(6).join(', ')}] '
+      'quality=${quals.isEmpty ? 'unknown' : (quals.toList()..sort((a, b) => b.compareTo(a))).map((q) => '${q}p').join('/')} '
+      'dub=${dub ? 'yes' : 'no'}'
+      '${langs.isEmpty ? '' : ' langs=${langs.join('+')}'}'
+      '${rating > 0 ? ' rating=$rating' : ''}'
+      '${genres.isEmpty ? '' : ' genres=${genres.take(5).join(',')}'}'
+      ' poster=${item.poster.isEmpty ? 'no' : 'yes'}';
+}
+
+/// Whole-catalogue evidence for one Show AI question. [messages] is
+/// the chat (role/text); the last user turn is the question, earlier
+/// user turns give follow-up context ("season 2 ache?", "dub ache?").
+Future<ShowAiCatalogueEvidence> showAiCatalogueEvidence(
+    List<Map<String, String>> messages) async {
+  final cat = await ShowCatalogue.load();
+  _aiBuildIndex(cat);
+  final index = _aiTokenIndex!;
+  final userTurns = [
+    for (final m in messages)
+      if (m['role'] != 'model' && (m['text'] ?? '').trim().isNotEmpty)
+        m['text']!.trim(),
+  ];
+  final question = userTurns.isEmpty ? '' : userTurns.last;
+  final context = userTurns.length > 1
+      ? userTurns.sublist(0, userTurns.length - 1).reversed.take(3).join(' ')
+      : '';
+  final qNorm = showNorm(question);
+  final filter = _aiParseFilter(qNorm, _aiYearMax == 0 ? 2026 : _aiYearMax);
+  final similarAsk = RegExp(r'\b(like|similar|moto|motur)\b|মতো')
+      .hasMatch(qNorm);
+  final countAsk = RegExp(
+          r'\b(koyta|koto|kotogulo|how many|how much|total|count)\b|কয়টা|কত')
+      .hasMatch(qNorm);
+
+  // --- Title retrieval: exact/prefix/fuzzy over the token index ---
+  List<String> tokensOf(String text) => [
+        for (final t in showNorm(text).split(' '))
+          if (t.length >= 2 && !_aiStop.contains(t)) t,
+      ].take(12).toList();
+  var qTokens = tokensOf(question)
+      .where((tok) =>
+          !_aiGenres.containsKey(tok) &&
+          !_aiLangs.containsKey(tok) &&
+          !RegExp(r'^(2160|1440|1080|720|480)p?$').hasMatch(tok) &&
+          !RegExp(r'^(19|20)\d{2}$').hasMatch(tok))
+      .toList();
+  if (countAsk) qTokens = const [];
+  // Follow-up with no title words of its own: borrow context tokens.
+  if (qTokens.length < 2 && context.isNotEmpty) {
+    qTokens = [...qTokens, ...tokensOf(context)].take(12).toList();
+  }
+  final srcScore = <int, double>{};
+  final srcMask = <int, int>{};
+  void hit(int idx, double pts, int bit) {
+    srcScore[idx] = (srcScore[idx] ?? 0) + pts;
+    srcMask[idx] = (srcMask[idx] ?? 0) | bit;
+  }
+
+  for (var ti = 0; ti < qTokens.length; ti++) {
+    final t = qTokens[ti];
+    final bit = 1 << ti;
+    final exact = index[t];
+    if (exact != null) {
+      for (final i in exact) {
+        hit(i, 3, bit);
+      }
+      continue;
+    }
+    var expanded = 0;
+    if (t.length >= 3) {
+      for (final key in index.keys) {
+        if (key.length > t.length && key.startsWith(t)) {
+          for (final i in index[key]!) {
+            hit(i, 2, bit);
+          }
+          if (++expanded >= 40) break;
+        }
+      }
+    }
+    if (expanded == 0 && t.length >= 5) {
+      final cap = t.length >= 8 ? 2 : 1;
+      for (final key in index.keys) {
+        if (_aiEdit(t, key, cap) <= cap) {
+          for (final i in index[key]!) {
+            hit(i, 1.5, bit);
+          }
+          if (++expanded >= 40) break;
+        }
+      }
+    }
+  }
+  // Group source hits into merged cards, coverage first.
+  final groupScore = <String, double>{};
+  final groupRows = <String, List<ShowSource>>{};
+  final fullMask = qTokens.isEmpty ? 0 : (1 << qTokens.length) - 1;
+  srcScore.forEach((i, pts) {
+    final s = cat.sources[i];
+    if (showAiAdultText(s.title)) return;
+    var covered = 0;
+    var mask = srcMask[i]! & fullMask;
+    while (mask != 0) {
+      covered += mask & 1;
+      mask >>= 1;
+    }
+    final gk = '${s.key}|${showIsMovieRow(s) ? 'm' : 's'}|${s.season}';
+    final total = pts + covered * 4 + (s.hasVideo ? 0.5 : 0);
+    if (total > (groupScore[gk] ?? -1)) groupScore[gk] = total;
+    (groupRows[gk] ??= []).add(s);
+  });
+  final titleKeys = groupScore.keys.toList()
+    ..sort((a, b) => groupScore[b]!.compareTo(groupScore[a]!));
+  // Only trust title hits covering most query tokens (a one-word
+  // overlap on a long question is not the title asked about).
+  final trustedTitleKeys = [
+    for (final k in titleKeys)
+      if (qTokens.length <= 2 ||
+          groupScore[k]! >= qTokens.length * 5) k,
+  ];
+
+  // --- Filter / recommendation scan over every row ---
+  // A season alone is a title dimension, not a recommendation
+  // filter; a count question needs stats, not cards. Both used to
+  // scan/group the whole catalogue and seat unrelated cards.
+  final recFilter = filter.active &&
+      !(filter.season > 0 &&
+          filter.type.isEmpty &&
+          filter.genre.isEmpty &&
+          filter.lang.isEmpty &&
+          filter.site.isEmpty &&
+          filter.year == 0 &&
+          filter.yearFrom == 0 &&
+          filter.quality == 0 &&
+          !filter.dub);
+  final filterGroups = <String, List<ShowSource>>{};
+  var filterRows = 0;
+  var filterCardCount = 0;
+  if (recFilter && !countAsk && !similarAsk) {
+    final scored = <(double, ShowSource)>[];
+    final cardKeys = <String>{};
+    for (final s in cat.sources) {
+      if (!s.hasVideo || showAiAdultText(s.title)) continue;
+      if (!_aiMatches(s, filter)) continue;
+      filterRows++;
+      cardKeys.add('${s.key}|${showIsMovieRow(s) ? 'm' : 's'}|${s.season}');
+      final rating = _aiRatingOf(s);
+      final year = showYearOf(s.year);
+      var v = (s.poster.isNotEmpty ? 2.0 : 0.0) + rating * 3;
+      if (filter.best) v += rating * 7;
+      if (filter.latest) v += (year - 2000) * 2;
+      if (!filter.best && !filter.latest) v += (year - 2000) * 0.2;
+      if (filter.random) v += (s.key.hashCode % 1000) / 10;
+      scored.add((v, s));
+    }
+    filterCardCount = cardKeys.length;
+    scored.sort((a, b) => b.$1.compareTo(a.$1));
+    for (final e in scored.take(400)) {
+      final s = e.$2;
+      (filterGroups['${s.key}|${showIsMovieRow(s) ? 'm' : 's'}|${s.season}'] ??=
+              [])
+          .add(s);
+    }
+  }
+  final filterKeys = filterGroups.keys.toList();
+
+  // --- Merge: exact title first, then filtered recommendations ---
+  final cards = <ShowItem>[];
+  final seenCard = <String>{};
+  void addCard(List<ShowSource> rows) {
+    if (rows.isEmpty || cards.length >= 12) return;
+    final group = cat.sourcesFor(rows.first.title,
+        year: rows.first.year,
+        type: rows.first.type,
+        season: filter.season > 0 ? filter.season : rows.first.season,
+        preferredSite: rows.first.site);
+    final item = cat._item(group.isEmpty ? rows : group,
+        anime: rows.any((s) => s.isAnime));
+    if (showItemAdult(item)) return;
+    if (seenCard.add(item.id)) cards.add(item);
+  }
+
+  for (final k in trustedTitleKeys.take(6)) {
+    addCard(groupRows[k]!);
+  }
+  if (similarAsk && cards.isNotEmpty) {
+    // Similar = same-genre anime/series, never the title itself.
+    final seed = cards.first;
+    final seedGenres = <String>{
+      for (final s in seed.sources)
+        for (final g in _aiGenresOf(s)) showNorm(g),
+    };
+    final scored = <(double, ShowSource)>[];
+    for (final s in cat.sources) {
+      if (!s.hasVideo || s.key == seed.sources.first.key) continue;
+      if (seed.sources.any((x) => x.isAnime) && !s.isAnime) continue;
+      var overlap = 0;
+      for (final g in _aiGenresOf(s)) {
+        if (seedGenres.contains(showNorm(g))) overlap++;
+      }
+      if (overlap < 2) continue;
+      scored.add((overlap * 10 + _aiRatingOf(s) * 3, s));
+    }
+    scored.sort((a, b) => b.$1.compareTo(a.$1));
+    final seenKey = <String>{};
+    for (final e in scored) {
+      if (cards.length >= 12) break;
+      if (seenKey.add(e.$2.key)) addCard([e.$2]);
+    }
+    // The seed title/franchise itself is not a recommendation.
+    final seedKey = seed.sources.first.key;
+    cards.removeWhere((c) =>
+        c.sources.any((s) => s.key == seedKey) ||
+        showNorm(c.title).startsWith(showNorm(seed.title)));
+  } else if (trustedTitleKeys.isEmpty) {
+    for (final k in filterKeys) {
+      if (cards.length >= 12) break;
+      addCard(filterGroups[k]!);
+    }
+  }
+  // No trusted title + no filter = honestly no cards. Weak
+  // one-word overlaps used to seat unrelated titles as 'verified'.
+
+  final facts = StringBuffer()
+    ..writeln(_aiStatsLine)
+    ..writeln('QUESTION FILTER: type=${filter.type.isEmpty ? 'any' : filter.type} '
+        'genre=${filter.genre.isEmpty ? 'any' : filter.genre} '
+        'lang=${filter.lang.isEmpty ? 'any' : filter.lang} '
+        'site=${filter.site.isEmpty ? 'any' : filter.site} '
+        'year=${filter.year > 0 ? filter.year : (filter.yearFrom > 0 ? '${filter.yearFrom}-${filter.yearTo}' : 'any')} '
+        'season=${filter.season > 0 ? filter.season : 'any'} '
+        'quality>=${filter.quality > 0 ? filter.quality : 'any'} '
+        'dub=${filter.dub ? 'yes' : 'any'}')
+    ..writeln(recFilter && !countAsk
+        ? 'FILTER MATCHES: $filterRows rows / $filterCardCount cards '
+            'in the whole catalogue match the filter above.'
+        : 'FILTER MATCHES: no recommendation filter asked.')
+    ..writeln(trustedTitleKeys.isEmpty
+        ? 'TITLE MATCH: no exact catalogue title matched the question words.'
+        : 'TITLE MATCH: ${trustedTitleKeys.length} catalogue card(s) matched '
+            'the title words (exact/fuzzy).')
+    ..writeln(trustedTitleKeys.isNotEmpty && filter.active
+        ? 'TITLE+FILTER: ${cards.expand((c) => c.sources).where((s) => _aiMatches(s, filter)).length} '
+            'of the matched title sources satisfy the asked filter '
+            '(quality/dub/lang/season); if 0, say that exact '
+            'combination is not proven in the catalogue.'
+        : 'TITLE+FILTER: n/a')
+    ..writeln('VERIFIED CARDS (only these may be recommended as '
+        'available in Onair):');
+  for (final c in cards) {
+    facts.writeln(_aiCardFact(c, askedSeason: filter.season));
+  }
+  if (cards.isEmpty) {
+    facts.writeln('- none matched. Say honestly it was not found in '
+        'the catalogue; do not invent availability.');
+  }
+  var text = facts.toString();
+  if (text.length > 6000) text = text.substring(0, 6000);
+  return ShowAiCatalogueEvidence(
+      cards: cards, facts: text, totalRows: cat.sources.length);
+}
+
+
 /// Show AI through the Worker. [verifiedTitles] are catalogue titles the
 /// answer may recommend; the Worker/model must not invent others. When
 /// the caller passes none, verified titles are derived here from the
@@ -11893,26 +12480,37 @@ String _showAiSafe(String answer, String language) {
 Future<String> askShowAi(List<Map<String, String>> messages,
     {List<String> verifiedTitles = const [],
     String language = 'English'}) async {
+  final r = await askShowAiWithCards(messages,
+      verifiedTitles: verifiedTitles, language: language);
+  return r.$1;
+}
+
+/// Same as [askShowAi] plus the verified catalogue cards behind the
+/// answer, so the chat UI can seat exactly the titles the model was
+/// allowed to recommend (poster/year/type/sources ride on the card).
+Future<(String, List<ShowItem>)> askShowAiWithCards(
+    List<Map<String, String>> messages,
+    {List<String> verifiedTitles = const [],
+    String language = 'English'}) async {
   if (!workerReady) {
     throw StateError('Show AI Worker endpoint is not set yet');
   }
-  var verified = verifiedTitles;
-  if (verified.isEmpty && messages.isNotEmpty) {
-    try {
-      final cat = await ShowCatalogue.load();
-      final words = showNorm(messages.last['text'] ?? '')
-          .split(' ')
-          .where((w) => w.length > 3);
-      final seen = <String>{};
-      verified = [
-        for (final w in words)
-          for (final item in cat.search(w, limit: 4))
-            if (!showItemAdult(item) && seen.add(item.id)) item.title,
-      ].take(12).toList();
-    } catch (_) {
-      verified = const [];
-    }
+  // Whole-catalogue evidence (~89k rows): exact/fuzzy title hits,
+  // filter scan, aggregate counts. Caller titles are only a hint;
+  // the evidence pack is what the model may claim from.
+  ShowAiCatalogueEvidence? evidence;
+  try {
+    evidence = await showAiCatalogueEvidence(messages);
+  } catch (_) {
+    evidence = null;
   }
+  final seenTitle = <String>{};
+  var verified = <String>[
+    for (final c in evidence?.cards ?? const <ShowItem>[])
+      if (seenTitle.add(c.title)) c.title,
+    for (final v in verifiedTitles)
+      if (seenTitle.add(v)) v,
+  ];
   // Worker contract: <=12 turns, each sliced at 2000 chars, last
   // turn must be the user, body <=64 KB. Blank/junk turns and a
   // trailing model turn 400'd the whole question.
@@ -11942,6 +12540,7 @@ Future<String> askShowAi(List<Map<String, String>> messages,
       'messages': tail,
       'language': language,
       'verifiedTitles': verified,
+      'catalogue': evidence?.facts ?? '',
       'system':
           'You are Onair Show AI, completely separate from JAV AI. '
               'Help with movies, series and anime only. NEVER suggest '
@@ -11955,7 +12554,18 @@ Future<String> askShowAi(List<Map<String, String>> messages,
               'dark/dry Instagram-comment humour, one-two line punchline '
               'then the helpful answer, never repeat a joke, jokes OFF '
               'when user is upset or has an app problem. Answer in '
-              '$language only.',
+              '$language only. CATALOGUE KNOWLEDGE: the facts below '
+              'come from searching the WHOLE Onair Show catalogue '
+              '(about 89k rows) for this question. For availability, '
+              'counts, year, type, seasons, episodes, source '
+              'websites, quality, dub, languages and rating, claim '
+              'ONLY what the facts prove; if a detail is not in the '
+              'facts, say it is not in the catalogue info you have '
+              'instead of guessing. Rows are title-on-one-website, '
+              'cards are merged titles - do not mix the two counts. '
+              'When recommending, name the source website, quality '
+              'and dub from the facts when present.\n'
+              '${evidence?.facts ?? 'Catalogue facts unavailable this turn; do not claim availability.'}',
     })));
     final res = await req.close().timeout(const Duration(seconds: 35));
     final buf = StringBuffer();
@@ -11973,14 +12583,17 @@ Future<String> askShowAi(List<Map<String, String>> messages,
     final data = jsonDecode(body);
     if (data is Map) {
       final text = data['text'] ?? data['answer'] ?? data['reply'];
-      if (text is String && text.trim().isNotEmpty) return _showAiSafe(text.trim(), language);
+      if (text is String && text.trim().isNotEmpty) {
+        return (_showAiSafe(text.trim(), language),
+            evidence?.cards ?? const <ShowItem>[]);
+      }
       // Tolerate a Worker that proxies the provider shape unchanged:
       // OpenAI choices[0].message.content / Gemini candidates parts.
       final choices = data['choices'];
       if (choices is List && choices.isNotEmpty && choices.first is Map) {
         final msg = (choices.first as Map)['message'];
         if (msg is Map && msg['content'] is String) {
-          return _showAiSafe(msg['content'] as String, language);
+          return (_showAiSafe(msg['content'] as String, language), evidence?.cards ?? const <ShowItem>[]);
         }
       }
       final candidates = data['candidates'];
@@ -11994,7 +12607,10 @@ Future<String> askShowAi(List<Map<String, String>> messages,
             for (final p in parts)
               if (p is Map && p['text'] is String) p['text'] as String,
           ].join();
-          if (joined.trim().isNotEmpty) return _showAiSafe(joined.trim(), language);
+          if (joined.trim().isNotEmpty) {
+            return (_showAiSafe(joined.trim(), language),
+                evidence?.cards ?? const <ShowItem>[]);
+          }
         }
       }
     }
