@@ -19,7 +19,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data' show BytesBuilder, Uint8List;
+import 'dart:typed_data' show ByteData, BytesBuilder, Uint8List;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
@@ -250,6 +250,14 @@ class JavItem {
   // expands these). ''/empty for every non-Shorts item; the card
   // title stays the CODE Name Part N label.
   String shortCaption = '';
+  // Real video dimensions when the Shorts API carried them
+  // (RedGIFs width/height, Javtiful width/height fields);
+  // 0 = unknown. Lets the reel preset the actual-ratio
+  // transform BEFORE the first frame instead of stretching
+  // fullscreen for a second then snapping to fit (Ruposh
+  // phone 2026-12-28 06:00).
+  int shortWidth = 0;
+  int shortHeight = 0;
   List<String> shortTags = <String>[];
   // JavTrailers Shorts (random user uploads, Ruposh 2026-12-27):
   // live flag + quality label from the shorts page ("1080p"); the
@@ -377,7 +385,9 @@ class AdultSite {
       {this.backups = const <List<String>>[],
       this.browsePath = '/',
       this.pagePath = '',
-      this.browsePagePath = ''});
+      this.browsePagePath = '',
+      this.categoryPath = '',
+      this.categoryPagePath = ''});
   final String id;
   final String name;
   final String base;
@@ -391,6 +401,11 @@ class AdultSite {
   final String pagePath;
   // Browse page 2+ template (old jls/htUrl), same placeholders.
   final String browsePagePath;
+  // Category/genre/tag page template ({d}=dash slug, {q}=percent,
+  // {p}=plus); '' = no proven category route, category browsing
+  // falls back to searching the category term on that site.
+  final String categoryPath;
+  final String categoryPagePath;
 
   String searchUrl(String q, {int page = 1}) => base +
       fillPath(page > 1 && pagePath.isNotEmpty ? pagePath : searchPath, q,
@@ -399,6 +414,13 @@ class AdultSite {
       fillPath(
           page > 1 && browsePagePath.isNotEmpty ? browsePagePath : browsePath,
           '',
+          page: page);
+  String categoryUrl(String category, {int page = 1}) => base +
+      fillPath(
+          page > 1 && categoryPagePath.isNotEmpty
+              ? categoryPagePath
+              : categoryPath,
+          category,
           page: page);
 }
 
@@ -618,19 +640,246 @@ const List<AdultSite> wetreelSites = <AdultSite>[
       browsePath: '/r/nsfw/'),
 ];
 
-/// Hentai = old HT_SITES only. Rule34Video stays paused (2026-12-21:
-/// surface hidden, code kept in old app) so it is not listed here.
+/// Hentai sites (Ruposh 2026-12-28: Hanime/HentaiHaven only
+/// both Failed "stream not found" on phone — Megami Tantei
+/// Vinus File / Oppai Heart — so the lane grows to the top
+/// sites with a same-title fallback across all of them).
+/// Evidence tiers, honest: Hanime/HentaiHaven/HentaiMama/
+/// Hentai.tv/AnimeIDHentai shapes are documented by live
+/// provider catalogues crawled 2026-12-27 (handshake/manifest,
+/// player.php token+api.php, DooPlay get_player_contents,
+/// /api/browse+/api/search+nhplayer embed). Hentaigasm/
+/// Oppai.stream/WatchHentai/HentaiPlay/HentaiCity are ranked
+/// top-10 hentai sites (browser-tested 2026-11-11) seated
+/// with their public browse/search paths + generic/render
+/// extraction; their stream shapes are NOT yet proven from
+/// this VM (egress TLS stalls, adult domains policy-blocked
+/// in fetch) — probeStream paints only proven green, a site
+/// that yields nothing surfaces Verify, never a fake card.
+/// Rule34Video stays paused (2026-12-21) and no 3D site is
+/// seated (Ruposh 2026-12-28). 2026-12-28 expansion: the
+/// remaining pure-hentai sites (HStream/HenVids/Hentai.SH/
+/// HentaiStream/UncensoredHentai/Iku.gg/HentaiWorld +
+/// MuchoHentai/Ohentai/HentaiFreak Verify-only + MioHentai/
+/// HentaiOcean/TioHentai + XAnimePorn/FreeHentaiStream/
+/// HentaiBros) with live-probed browse/search/category
+/// shapes; category pages come from the websites' own
+/// genre/tag routes, Uncensored first in the filter.
 const List<AdultSite> hentaiSites = <AdultSite>[
   AdultSite('hanime', 'Hanime', 'https://hanime.tv',
       '/search?q={q}&order=created_at_desc', 'hentai',
       browsePath: '/search?order=created_at_desc',
       pagePath: '/search?q={q}&order=created_at_desc&page={n}',
-      browsePagePath: '/search?order=created_at_desc&page={n}'),
+      browsePagePath: '/search?order=created_at_desc&page={n}',
+      categoryPath: '/search?tags%5B%5D={d}',
+      categoryPagePath: '/search?tags%5B%5D={d}&page={n}'),
+  // Madara WP: latest /hentai/page/N/, search /?s= (single
+  // page), cards /watch/{slug}/, episodes .../episode-K.
+  // The old /search/?q= + /watch/ paths were not its routes.
   AdultSite('hentaihaven', 'HentaiHaven', 'https://hentaihaven.xxx',
-      '/search/?q={q}', 'hentai',
-      browsePath: '/watch/',
+      '/?s={p}', 'hentai',
+      browsePath: '/hentai/',
+      browsePagePath: '/hentai/page/{n}/',
+      categoryPath: '/genre/{d}/',
+      categoryPagePath: '/genre/{d}/page/{n}/'),
+  // DooPlay WP: /episodes/ latest, /tvshows/{slug}/ series,
+  // search /?s= paged /page/N/?s=.
+  AdultSite('hentaimama', 'HentaiMama', 'https://hentaimama.io',
+      '/?s={p}', 'hentai',
+      browsePath: '/episodes/',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/episodes/page/{n}/',
+      categoryPath: '/genre/{d}/',
+      categoryPagePath: '/genre/{d}/page/{n}/'),
+  // JSON API sites (see _hentaiApiList): HTML paths are the
+  // Verify/browse landing only, cards come from the API.
+  AdultSite('hentaitv', 'Hentai.tv', 'https://hentai.tv',
+      '/search?q={q}', 'hentai',
+      browsePath: '/browse',
+      browsePagePath: '/browse?page={n}',
+      categoryPath: '/browse?tag={d}',
+      categoryPagePath: '/browse?tag={d}&page={n}'),
+  AdultSite('animeidhentai', 'AnimeIDHentai',
+      'https://animeidhentai.com', '/search?q={q}', 'hentai',
+      browsePath: '/',
+      pagePath: '/search?q={q}&page={n}',
+      browsePagePath: '/?page={n}',
+      categoryPath: '/?tag={d}',
+      categoryPagePath: '/?tag={d}&page={n}'),
+  AdultSite('hentaigasm', 'Hentaigasm', 'https://hentaigasm.com',
+      '/?s={p}', 'hentai',
+      browsePath: '/',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/page/{n}/',
+      categoryPath: '/tag/{d}/',
+      categoryPagePath: '/tag/{d}/page/{n}/'),
+  AdultSite('oppaistream', 'Oppai.stream', 'https://oppai.stream',
+      '/search?q={q}', 'hentai',
+      browsePath: '/',
+      pagePath: '/search?q={q}&page={n}',
+      browsePagePath: '/?page={n}'),
+  AdultSite('watchhentai', 'WatchHentai', 'https://watchhentai.net',
+      '/?s={p}', 'hentai',
+      browsePath: '/',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/page/{n}/'),
+  AdultSite('hentaiplay', 'HentaiPlay', 'https://hentaiplay.net',
+      '/?s={p}', 'hentai',
+      browsePath: '/',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/page/{n}/'),
+  // Tube shape: search /search/video/<q> (browser-tested
+  // 2026-11-11), video pages under /video/.
+  AdultSite('hentaicity', 'HentaiCity', 'https://www.hentaicity.com',
+      '/search/video/{d}', 'hentai',
+      browsePath: '/',
+      pagePath: '/search/video/{d}/{n}',
+      browsePagePath: '/?page={n}'),
+  // --- 2026-12-28 expansion (live-probed shapes) ---
+  // HStream: /hentai/{slug}-{ep}, search GET ?search= (the
+  // POST form is the same route), category = tags[0] filter
+  // (homepage links prove it), player POST /player/api.
+  AdultSite('hstream', 'HStream', 'https://hstream.moe',
+      '/search?search={q}', 'hentai',
+      browsePath: '/search?order=recently-uploaded',
+      pagePath: '/search?search={q}&page={n}',
+      browsePagePath: '/search?order=recently-uploaded&page={n}',
+      categoryPath: '/search?order=recently-uploaded&tags%5B0%5D={d}',
+      categoryPagePath:
+          '/search?order=recently-uploaded&tags%5B0%5D={d}&page={n}'),
+  // HenVids: /hentai/{slug}, /search?q=, /tag/{slug} (the
+  // homepage tag cloud is the category list), detail HTML
+  // carries the playlist.m3u8.
+  AdultSite('henvids', 'HenVids', 'https://henvids.com',
+      '/search?q={q}', 'hentai',
+      browsePath: '/latest',
+      pagePath: '/search?q={q}&page={n}',
+      browsePagePath: '/latest?page={n}',
+      categoryPath: '/tag/{d}',
+      categoryPagePath: '/tag/{d}?page={n}'),
+  // Hentai.SH: /video/{slug}, search is /browse?q= (the
+  // /search route 404s), detail carries master.m3u8; the
+  // browse preview.mp4 rows are never the episode.
+  AdultSite('hentaish', 'Hentai.SH', 'https://hentai.sh',
+      '/browse?q={q}', 'hentai',
+      browsePath: '/browse',
+      pagePath: '/browse?q={q}&page={n}',
+      browsePagePath: '/browse?page={n}',
+      categoryPath: '/browse?q={q}',
+      categoryPagePath: '/browse?q={q}&page={n}'),
+  // HentaiStream / UncensoredHentai: /watch/{slug}/ with an
+  // nhplayer embed (same family as AnimeIDHentai), genre
+  // routes /genre/ and /genres/ from their own menus.
+  AdultSite('hentaistream', 'HentaiStream',
+      'https://hentaistream.xxx', '/search/?q={q}', 'hentai',
+      browsePath: '/',
       pagePath: '/search/?q={q}&page={n}',
-      browsePagePath: '/watch/page/{n}/'),
+      browsePagePath: '/page/{n}/',
+      categoryPath: '/genre/{d}/',
+      categoryPagePath: '/genre/{d}/page/{n}/'),
+  AdultSite('uncensoredhentai', 'UncensoredHentai',
+      'https://uncensoredhentai.xxx', '/?s={p}', 'hentai',
+      browsePath: '/',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/page/{n}/',
+      categoryPath: '/genres/{d}/',
+      categoryPagePath: '/genres/{d}/page/{n}/'),
+  // Iku.gg: /watch/{slug}, search /videos?q= (SearchAction),
+  // /categories/{slug}; detail iframes /embed/{slug} whose
+  // page carries the direct mp4.
+  AdultSite('iku', 'Iku.gg', 'https://iku.gg', '/videos?q={q}',
+      'hentai',
+      browsePath: '/videos',
+      pagePath: '/videos?q={q}&page={n}',
+      browsePagePath: '/videos?page={n}',
+      categoryPath: '/categories/{d}',
+      categoryPagePath: '/categories/{d}?page={n}'),
+  // HentaiWorld: /videos/{slug}, /search?q=, /tags/{slug};
+  // detail carries the own video.mp4 beside preview.mp4s.
+  AdultSite('hentaiworld', 'HentaiWorld',
+      'https://hentaiworld.tv', '/search?q={q}', 'hentai',
+      browsePath: '/new-releases',
+      pagePath: '/search?q={q}&page={n}',
+      browsePagePath: '/new-releases?page={n}',
+      categoryPath: '/tags/{d}',
+      categoryPagePath: '/tags/{d}?page={n}'),
+  // Cloudflare-walled from the VM (403): Verify-surface
+  // sites. Plain fetch rides the Verify cookie jar after
+  // the user clears them; until then the chip shows, never
+  // a fake card. WP shapes (search /?s=, /category/).
+  AdultSite('muchohentai', 'MuchoHentai',
+      'https://muchohentai.com', '/?s={p}', 'hentai',
+      browsePath: '/home',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/home/page/{n}/',
+      categoryPath: '/category/{d}/',
+      categoryPagePath: '/category/{d}/page/{n}/'),
+  AdultSite('ohentai', 'Ohentai', 'https://ohentai.org',
+      '/?s={p}', 'hentai',
+      browsePath: '/',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/page/{n}/',
+      categoryPath: '/category/{d}/',
+      categoryPagePath: '/category/{d}/page/{n}/'),
+  AdultSite('hentaifreak', 'HentaiFreak',
+      'https://hentaifreak.org', '/?s={p}', 'hentai',
+      browsePath: '/',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/page/{n}/',
+      categoryPath: '/category/{d}/',
+      categoryPagePath: '/category/{d}/page/{n}/'),
+  // MioHentai: root-slug episodes, /tag/{slug}/ categories;
+  // its HTML search is a JS form, so search rides the WP
+  // REST posts endpoint (see _mioSearch). Detail carries
+  // data-video-src on the player.
+  AdultSite('miohentai', 'MioHentai', 'https://miohentai.com',
+      '/?s={p}', 'hentai',
+      browsePath: '/',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/page/{n}/',
+      categoryPath: '/tag/{d}/',
+      categoryPagePath: '/tag/{d}/page/{n}/'),
+  // HentaiOcean: /watch/{slug}, /genre/{Genre} (capitalised
+  // genre names), no search route — search filters the
+  // /explore catalogue locally (see _oceanSearch). Detail
+  // JSON carries the mirror player page.
+  AdultSite('hentaiocean', 'HentaiOcean',
+      'https://hentaiocean.com', '/explore', 'hentai',
+      browsePath: '/explore',
+      categoryPath: '/genre/{q}',
+      categoryPagePath: '/genre/{q}?page={n}'),
+  // TioHentai (Spanish): series /hentai/{slug}, episodes
+  // /ver/{slug}, search /directorio?q=.
+  AdultSite('tiohentai', 'TioHentai', 'https://tiohentai.com',
+      '/directorio?q={q}', 'hentai',
+      browsePath: '/directorio',
+      pagePath: '/directorio?q={q}&page={n}',
+      browsePagePath: '/directorio?page={n}',
+      categoryPath: '/directorio?q={q}',
+      categoryPagePath: '/directorio?q={q}&page={n}'),
+  // WP root-slug episode sites; XAnimePorn has real
+  // /uncensored/ + /censored/ category pages.
+  AdultSite('xanimeporn', 'XAnimePorn',
+      'https://xanimeporn.com', '/?s={p}', 'hentai',
+      browsePath: '/',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/page/{n}/',
+      categoryPath: '/{d}/',
+      categoryPagePath: '/{d}/page/{n}/'),
+  AdultSite('freehentaistream', 'FreeHentaiStream',
+      'https://watch.freehentaistream.com', '/?s={p}', 'hentai',
+      browsePath: '/',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/page/{n}/',
+      categoryPath: '/category/{d}/',
+      categoryPagePath: '/category/{d}/page/{n}/'),
+  AdultSite('hentaibros', 'HentaiBros', 'https://hentaibros.net',
+      '/?s={p}', 'hentai',
+      browsePath: '/',
+      pagePath: '/page/{n}/?s={p}',
+      browsePagePath: '/page/{n}/',
+      categoryPath: '/category/{d}/',
+      categoryPagePath: '/category/{d}/page/{n}/'),
 ];
 
 List<AdultSite> get allAdultSites => <AdultSite>[
@@ -1964,6 +2213,30 @@ const Set<String> _hardTagWords = <String>{
   'crowd', 'everyone', 'everybody', 'someone', 'somebody', 'anyone',
   'nobody', 'people', 'person', 'man', 'men', 'boy', 'boys',
   'guy', 'guys', 'male', 'female', 'human', 'humans', 'creature',
+  // Title-tail sentence fragments are not actresses (Ruposh
+  // 2026-12-28: Performers showed a blank "Decided To" card):
+  // function words + common title verbs kill a derived name.
+  'to', 'for', 'and', 'or', 'but', 'if', 'then', 'than', 'as',
+  'at', 'by', 'in', 'on', 'of', 'an', 'the', 'is', 'are', 'was',
+  'were', 'be', 'been', 'being', 'has', 'have', 'had', 'do',
+  'does', 'did', 'will', 'would', 'can', 'could', 'shall',
+  'should', 'may', 'might', 'must', 'not', 'no', 'all', 'any',
+  'decided', 'decide', 'decides', 'wants', 'want', 'wanted',
+  'goes', 'going', 'went', 'gets', 'getting', 'got', 'makes',
+  'making', 'made', 'takes', 'taking', 'took', 'comes',
+  'coming', 'came', 'becomes', 'became', 'tries', 'trying',
+  'tried', 'starts', 'started', 'begins', 'began', 'keeps',
+  'kept', 'lets', 'puts', 'says', 'said', 'tells', 'told',
+  'asks', 'asked', 'meets', 'met', 'finds', 'found', 'leaves',
+  'left', 'brings', 'brought', 'gives', 'gave', 'shows',
+  'showed', 'turns', 'turned', 'falls', 'fell', 'looks',
+  'looked', 'feels', 'felt', 'knows', 'knew', 'thinks',
+  'thought', 'loves', 'loved', 'hates', 'needs', 'needed',
+  'helps', 'helped', 'uses', 'used', 'works', 'worked',
+  'plays', 'played', 'lives', 'lived', 'dies', 'died',
+  'arrives', 'arrived', 'returns', 'returned', 'enters',
+  'entered', 'visits', 'visited', 'joins', 'joined',
+  'discovers', 'discovered', 'realizes', 'realized',
 };
 
 /// Is [name] plausibly a real person, not a tag/category phrase?
@@ -2214,6 +2487,54 @@ final Map<String, (JavTrailer, int)> _javTrailerCache =
 final Map<String, int> _javTrailerMiss = <String, int>{};
 final Map<String, Future<JavTrailer?>> _javTrailerFlight =
     <String, Future<JavTrailer?>>{};
+
+/// JavFilms answered with a Cloudflare wall (phone 2026-12-28:
+/// START-126 seated JavTrailers only, JavFilms silently absent —
+/// its verify needs a human tap, which the hidden WebView can
+/// never give). The JAV detail surfaces a Verify JAVFilms chip
+/// off this, exactly like the JAV-site Verify chips; the chip
+/// opens javfilms.com in the in-app browser (same WebView
+/// cookie jar the hidden page + native fetch read, so the
+/// clearance persists), and on return the detail invalidates
+/// and refetches so the JavFilms trailer itself seats beside
+/// JavTrailers in the trailer Source list — not just a chip.
+/// Set only on a proven block wall, cleared only when the
+/// JavFilms leg answers non-blocked (hit or genuine miss).
+final ValueNotifier<bool> javFilmsTrailerVerify =
+    ValueNotifier<bool>(false);
+
+/// Both trailer legs of the in-flight/last check per code, so
+/// fetchJavTrailers joins the SAME search/detail loads instead
+/// of doubling hidden-WebView cost.
+final Map<String, (Future<JavTrailer?>, Future<JavTrailer?>)>
+    _javTrailerLegs =
+    <String, (Future<JavTrailer?>, Future<JavTrailer?>)>{};
+final Map<String, (List<JavTrailer>, int)> _javTrailerListCache =
+    <String, (List<JavTrailer>, int)>{};
+
+/// After a Verify return: drop cache/miss/legs for [code] so
+/// the next fetch really re-asks JavFilms with the fresh
+/// clearance cookie instead of serving the pre-verify
+/// JavTrailers-only hit / 10-minute miss.
+void invalidateJavTrailer(String code) {
+  final String c = code.trim().toUpperCase();
+  _javTrailerCache.remove(c);
+  _javTrailerMiss.remove(c);
+  _javTrailerLegs.remove(c);
+  _javTrailerListCache.remove(c);
+}
+
+/// Cloudflare wall in a rendered/raw body (the hidden page
+/// returns the challenge HTML on timeout; raw 403/503 is
+/// AdultFetchResult.blocked).
+bool _trailerChallengeBody(String? body) {
+  if (body == null || body.isEmpty) return false;
+  return body.contains('Just a moment') ||
+      body.contains('cf-chl') ||
+      body.contains('Attention Required') ||
+      body.contains('Verify you are human') ||
+      body.contains('challenge-platform');
+}
 
 RegExp _trailerCodeRe(String code) {
   final RegExpMatch? m =
@@ -2558,7 +2879,7 @@ List<String> _trailerStreamsIn(String html, String pageUrl, String code,
 /// [hiddenBudget] allows — its wait token is stamped by initJs
 /// only when real result anchors exist in the DOM, so a JS
 /// bundle string can never satisfy it.
-Future<(List<String>, int)> _trailerDetailUrls(
+Future<(List<String>, int, bool)> _trailerDetailUrls(
     String host, String code, int hiddenBudget) async {
   final String q = Uri.encodeQueryComponent(code);
   // Real shapes (userscript + site, 2026-12-27): JavTrailers
@@ -2621,6 +2942,7 @@ Future<(List<String>, int)> _trailerDetailUrls(
       await Future.wait(<Future<AdultFetchResult>>[
     for (final String u in searchUrls) adultGet(u, timeoutSec: 8),
   ]);
+  bool blocked = pages.any((AdultFetchResult p) => p.blocked);
   for (int i = 0; i < pages.length; i++) {
     if (!pages[i].ok) continue;
     // Exact search only when the FINAL url is still that search:
@@ -2657,11 +2979,16 @@ Future<(List<String>, int)> _trailerDetailUrls(
         // Dart cap: nativeHiddenPage alone would wait
         // timeoutSec+40 with initJs, holding the slot (M4).
         .timeout(const Duration(seconds: 12), onTimeout: () => null);
+    if (_trailerChallengeBody(rendered)) blocked = true;
     if (rendered != null) scan(rendered, searchUrls.first, true);
   }
+  // A card found means the wall (if any) was on a guess path,
+  // not the site: only a cardless blocked answer is Verify.
+  if (exact.isNotEmpty || videoCards.isNotEmpty) blocked = false;
   return (
     <String>[...exact, ...videoCards].take(6).toList(),
     hiddenUsed,
+    blocked,
   );
 }
 
@@ -2758,13 +3085,23 @@ Future<bool> _trailerTooLong(String url, String referer) async {
 Future<JavTrailer?> _trailerFromSite(
     String host, String siteName, String code,
     {required bool trailerOnlySite, int hiddenBudget = 2}) async {
+  bool blocked = false;
+  bool provenAny = false;
   try {
     // Bounded hidden cost per code across BOTH sites (caller
     // splits it): never starve the Where/Verify queue.
-    final (List<String> details, int hiddenUsed) =
+    final bool isFilms = host == 'javfilms.com';
+    final (List<String> details, int hiddenUsed, bool searchBlocked) =
         await _trailerDetailUrls(host, code, hiddenBudget);
     hiddenBudget -= hiddenUsed;
-    if (details.isEmpty) return null;
+    blocked = searchBlocked;
+    if (details.isEmpty) {
+      // Proven Cloudflare wall + no card: surface Verify
+      // (JavFilms only; JavTrailers keeps its silent lane).
+      // A non-blocked genuine miss clears a stale chip.
+      if (isFilms) javFilmsTrailerVerify.value = blocked;
+      return null;
+    }
     // Raw detail pages in parallel (bounded 12 x 8 s): wrong-code
     // cards are proof-rejected without serial timeouts, and a
     // real card behind related ones is still reached.
@@ -2772,6 +3109,9 @@ Future<JavTrailer?> _trailerFromSite(
         await Future.wait(<Future<AdultFetchResult>>[
       for (final String d in details) adultGet(d, timeoutSec: 8),
     ]);
+    if (pages.any((AdultFetchResult p) => p.blocked)) {
+      blocked = true;
+    }
     int probeBudget = 8;
     for (int i = 0; i < details.length; i++) {
       final String detail = details[i];
@@ -2829,11 +3169,15 @@ Future<JavTrailer?> _trailerFromSite(
       bool proven = page.ok &&
           finalHost == host &&
           _trailerPageProvesCode(page.body, page.url, code);
+      if (proven) provenAny = true;
       if (proven) {
         final JavTrailer? hit = await tryCandidates(_trailerStreamsIn(
             page.body, page.url, code,
             trailerOnlySite: trailerOnlySite));
-        if (hit != null) return hit;
+        if (hit != null) {
+          if (isFilms) javFilmsTrailerVerify.value = false;
+          return hit;
+        }
       }
       final bool wrong = page.ok &&
           (finalHost != host || _trailerPageWrongCode(page.body, code));
@@ -2879,13 +3223,18 @@ Future<JavTrailer?> _trailerFromSite(
                 waitFor: 'onaStampReady', timeoutSec: 12, initJs: stampJs)
             .timeout(const Duration(seconds: 12),
                 onTimeout: () => null);
+        if (_trailerChallengeBody(rendered)) blocked = true;
         if (rendered != null &&
             _trailerPageProvesCode(rendered, detail, code)) {
           proven = true;
+          provenAny = true;
           final JavTrailer? hit = await tryCandidates(_trailerStreamsIn(
               rendered, detail, code,
               trailerOnlySite: trailerOnlySite));
-          if (hit != null) return hit;
+          if (hit != null) {
+          if (isFilms) javFilmsTrailerVerify.value = false;
+          return hit;
+        }
         } else if (rendered != null &&
             _trailerPageWrongCode(rendered, code)) {
           continue; // wrong card: no iframe hop off it
@@ -2922,11 +3271,20 @@ Future<JavTrailer?> _trailerFromSite(
         final JavTrailer? hit = await tryCandidates(_trailerStreamsIn(
             hopPage.body, hopPage.url, code,
             trailerOnlySite: false));
-        if (hit != null) return hit;
+        if (hit != null) {
+          if (isFilms) javFilmsTrailerVerify.value = false;
+          return hit;
+        }
       }
     }
   } catch (_) {
     return null;
+  }
+  // Cards existed but every leg was walled and no trailer
+  // seated: Verify. A proven page with no trailer marker is
+  // a genuine miss and clears the chip instead.
+  if (host == 'javfilms.com') {
+    javFilmsTrailerVerify.value = blocked && !provenAny;
   }
   return null;
 }
@@ -2953,6 +3311,51 @@ Future<JavTrailer?> fetchJavTrailer(String code) {
   return _javTrailerFlight[c] ??= _fetchJavTrailerNow(c).whenComplete(() {
     _javTrailerFlight.remove(c);
   });
+}
+
+/// BOTH proven trailers for [code] (JavTrailers first,
+/// JavFilms second), for the trailer mini Source list: a
+/// JavTrailers hit must not hide the JavFilms trailer
+/// (Ruposh 2026-12-28, START-126 Source showed one row).
+/// Joins the same legs fetchJavTrailer started — no second
+/// search/hidden load — and caches the pair 30 min. A
+/// Cloudflare-walled JavFilms leg seats nothing here and
+/// raises javFilmsTrailerVerify instead; after Verify the
+/// detail invalidates and calls this again, and the
+/// JavFilms row seats beside JavTrailers.
+Future<List<JavTrailer>> fetchJavTrailers(String code) async {
+  final String c = code.trim().toUpperCase();
+  if (!RegExp(r'^[A-Z0-9]+-\d+$').hasMatch(c)) {
+    return const <JavTrailer>[];
+  }
+  final int now = DateTime.now().millisecondsSinceEpoch;
+  final (List<JavTrailer>, int)? hit = _javTrailerListCache[c];
+  if (hit != null && now - hit.$2 < 30 * 60 * 1000) return hit.$1;
+  // Kick the shared flight (fast single + both legs), then
+  // join the legs themselves for the full pair.
+  unawaited(fetchJavTrailer(c).catchError((Object _) => null));
+  final (Future<JavTrailer?>, Future<JavTrailer?>)? legs =
+      _javTrailerLegs[c];
+  if (legs == null) {
+    final JavTrailer? single = await fetchJavTrailer(c)
+        .timeout(const Duration(seconds: 45), onTimeout: () => null);
+    return single == null ? const <JavTrailer>[] : <JavTrailer>[single];
+  }
+  final List<JavTrailer?> both = await Future.wait(<Future<JavTrailer?>>[
+    legs.$1.timeout(const Duration(seconds: 45),
+        onTimeout: () => null),
+    legs.$2.timeout(const Duration(seconds: 45),
+        onTimeout: () => null),
+  ]).catchError((Object _) => <JavTrailer?>[null, null]);
+  final List<JavTrailer> out = <JavTrailer>[
+    for (final JavTrailer? t in both)
+      if (t != null) t,
+  ];
+  if (out.isNotEmpty) {
+    _javTrailerListCache[c] =
+        (out, DateTime.now().millisecondsSinceEpoch);
+  }
+  return out;
 }
 
 Future<JavTrailer?> _fetchJavTrailerNow(String c) async {
@@ -3002,9 +3405,14 @@ Future<JavTrailer?> _fetchJavTrailerNow(String c) async {
   // javtrailers wins; a fast hit is never held hostage to the
   // slow leg, and the whole check has a 40 s deadline so the
   // Checking spinner cannot run for minutes.
-  _trailerFromSite('javtrailers.com', 'JavTrailers', c,
-          trailerOnlySite: true, hiddenBudget: 2)
-      .then((JavTrailer? v) {
+  final Future<JavTrailer?> legFirst = _trailerFromSite(
+      'javtrailers.com', 'JavTrailers', c,
+      trailerOnlySite: true, hiddenBudget: 2);
+  final Future<JavTrailer?> legSecond = _trailerFromSite(
+      'javfilms.com', 'JAVFilms', c,
+      trailerOnlySite: false, hiddenBudget: 2);
+  _javTrailerLegs[c] = (legFirst, legSecond);
+  legFirst.then((JavTrailer? v) {
     first = v;
     firstDone = true;
     cacheHit(v, isFirst: true);
@@ -3013,9 +3421,7 @@ Future<JavTrailer?> _fetchJavTrailerNow(String c) async {
     firstDone = true;
     settle();
   });
-  _trailerFromSite('javfilms.com', 'JAVFilms', c,
-          trailerOnlySite: false, hiddenBudget: 2)
-      .then((JavTrailer? v) {
+  legSecond.then((JavTrailer? v) {
     second = v;
     secondDone = true;
     cacheHit(v, isFirst: false);
@@ -10296,15 +10702,201 @@ class _HAnchor {
   final String inner;
 }
 
+/// Chrome segments that are never an episode page, whatever
+/// the site shape (category/tag/genre/search/page/...).
+bool _hentaiChromePath(String path) {
+  const Set<String> chrome = <String>{
+    'category', 'categories', 'tag', 'tags', 'genre', 'genres',
+    'search', 'page', 'login', 'register', 'signup', 'premium',
+    'upload', 'uploads', 'members', 'member', 'channels',
+    'channel', 'characters', 'character', 'pics', 'pictures',
+    'gallery', 'galleries', 'random', 'new', 'latest', 'popular',
+    'trending', 'uncensored', 'censored', 'preview', 'upcoming',
+    'studio', 'studios', 'brand', 'brands', 'series-list',
+    'hentai-list', 'az-list', 'dmca', 'contact', 'about',
+    'hentai-series', 'hentai-release', 'top-10', 'contact-us',
+    'directorio', 'explore', 'browse', 'videos', 'home',
+    'library', 'community', 'playlists', 'join-matrix',
+    'api-docs', 'scroller', 'profile', 'auth', 'cartoon',
+    'shop', 'me', 'legal', 'genres-list',
+    'big-tits', 'big-boobs', 'hentai-videos', 'sub-eng',
+    'subbed', 'dubbed', 'raw',
+  };
+  final List<String> segs = path
+      .toLowerCase()
+      .split('/')
+      .where((String e) => e.isNotEmpty)
+      .toList();
+  if (segs.isEmpty) return true;
+  // Chrome as first segment (/category/big-boobs/,
+  // /tag/oppai-heart/) or as the slug segment itself is
+  // never an episode page on any seated shape. Episode
+  // prefixes are exempt: /videos/{slug} (HentaiWorld,
+  // WatchHentai) is an episode, /videos alone is chrome
+  // via the last-segment check.
+  const Set<String> episodePrefixes = <String>{
+    'videos', 'video', 'watch', 'hentai', 'ver', 'episode',
+    'episodes',
+  };
+  if (chrome.contains(segs.first) &&
+      !episodePrefixes.contains(segs.first)) {
+    return true;
+  }
+  if (chrome.contains(segs.last)) return true;
+  return false;
+}
+
+/// Normalised hentai title words for same-title matching:
+/// episode/subbed/quality chrome removed, episode number
+/// kept separately so Episode 1 never seats as Episode 2.
+(String, int) hentaiTitleKey(String title) {
+  String t = title.toLowerCase();
+  int ep = 0;
+  final RegExpMatch? em = RegExp(
+          r'\b(?:episode|ep|part)\s*#?\s*(\d{1,3})\b')
+      .firstMatch(t);
+  if (em != null) ep = int.tryParse(em.group(1) ?? '') ?? 0;
+  t = t
+      .replaceAll(
+          RegExp(r'\b(?:episode|ep|part)\s*#?\s*\d{1,3}\b'), ' ')
+      .replaceAll(
+          RegExp(
+              r'\b(?:subbed|dubbed|uncensored|censored|english|sub|dub|hd|4k|1080p|720p|480p|watch|online|free|hentai)\b'),
+          ' ')
+      .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
+      .trim();
+  // Trailing bare number is the episode on slug-style titles
+  // ("oppai heart 1"); only when no explicit episode was found
+  // and real words remain before it.
+  if (ep == 0) {
+    final RegExpMatch? tm = RegExp(r'^(.+\D)\s+(\d{1,3})$')
+        .firstMatch(t);
+    if (tm != null && (tm.group(1) ?? '').trim().length >= 4) {
+      ep = int.tryParse(tm.group(2) ?? '') ?? 0;
+      t = (tm.group(1) ?? '').trim();
+    }
+  }
+  return (t, ep);
+}
+
+/// Same hentai title? >=70% of the wanted words present
+/// (whole-word), and episode numbers must not conflict when
+/// both sides state one. A wrong episode is a wrong video.
+bool hentaiTitleMatches(String want, String got) {
+  final (String w, int we) = hentaiTitleKey(want);
+  final (String g, int ge) = hentaiTitleKey(got);
+  if (w.isEmpty || g.isEmpty) return false;
+  if (we > 0 && ge > 0 && we != ge) return false;
+  final List<String> ww =
+      w.split(' ').where((String x) => x.length >= 2).toSet().toList();
+  if (ww.isEmpty) return false;
+  final Set<String> gg = g.split(' ').toSet();
+  final int hit = ww.where(gg.contains).length;
+  return hit * 10 >= ww.length * 7;
+}
+
+/// Hentai.tv / AnimeIDHentai JSON API listing
+/// ({videos:[{slug,titleSlug,ep,title,thumb,backdrop,views,
+/// duration:"MM:SS",embedUrl}]}; provider catalogue crawled
+/// 2026-12-27). Card URL is the reachable watch/series page;
+/// the nhplayer embed is re-resolved at detail time by slug.
+List<JavItem> parseHentaiApiListing(
+    String body, AdultSite site, {int limit = 80}) {
+  final List<JavItem> out = <JavItem>[];
+  try {
+    final dynamic data = jsonDecode(body);
+    final dynamic videos = data is Map ? data['videos'] : null;
+    if (videos is! List) return out;
+    final Set<String> seen = <String>{};
+    for (final dynamic v in videos) {
+      if (out.length >= limit) break;
+      if (v is! Map) continue;
+      final String slug = '${v['slug'] ?? ''}'.trim();
+      final String titleSlug = '${v['titleSlug'] ?? ''}'.trim();
+      String title = cleanListingTitle('${v['title'] ?? ''}',
+          siteName: site.name);
+      final int ep = (v['ep'] as num?)?.toInt() ??
+          int.tryParse('${v['ep'] ?? ''}') ??
+          0;
+      if (title.isEmpty) {
+        title = (titleSlug.isNotEmpty ? titleSlug : slug)
+            .replaceAll(RegExp(r'[-_]+'), ' ')
+            .trim();
+      }
+      if (title.isEmpty) continue;
+      if (ep > 0 &&
+          !RegExp(r'\b(?:episode|ep)\s*#?\s*\d+\b',
+                  caseSensitive: false)
+              .hasMatch(title)) {
+        title = '$title Episode $ep';
+      }
+      final String pageSlug =
+          site.id == 'animeidhentai' && titleSlug.isNotEmpty
+              ? titleSlug
+              : slug;
+      if (pageSlug.isEmpty) continue;
+      final String url = site.id == 'animeidhentai'
+          ? '${site.base}/series/$pageSlug'
+          : '${site.base}/hentai/$pageSlug';
+      if (!seen.add(url)) continue;
+      String poster = '${v['thumb'] ?? ''}'.trim();
+      if (!isRealPosterUrl(poster)) {
+        poster = '${v['backdrop'] ?? v['cover'] ?? ''}'.trim();
+      }
+      if (poster.startsWith('/')) poster = '${site.base}$poster';
+      if (!isRealPosterUrl(poster)) poster = '';
+      out.add(JavItem(
+        code: '',
+        site: site.id,
+        title: title,
+        poster: poster,
+        url: url,
+        siteName: site.name,
+        sources: <JavSource>[JavSource(site.id, url, 0)],
+        durationSec: _durationOf('${v['duration'] ?? ''}'),
+        views: (v['views'] as num?)?.toInt() ?? 0,
+      ));
+    }
+  } catch (e) {
+    if (kDebugMode) debugPrint('hentai api listing failed: $e');
+  }
+  return out;
+}
+
 /// Hanime / HentaiHaven list parser (old HT_SITES rule): a link is a
 /// video only when its path has the site's video-page shape. The card
 /// area is the HTML between the neighbouring cards, so the poster and
 /// title may sit outside the anchor. Title falls back to the address.
 List<JavItem> parseHentaiListing(String html, AdultSite site, String pageUrl,
     {int limit = 80}) {
-  final RegExp pathRe = site.id == 'hanime'
-      ? RegExp(r'^/videos/hentai/[^/?#]+/?$')
-      : RegExp(r'^/watch/[^/?#]+(?:/episode-\d+)?/?$');
+  // Per-site video-page shape: a link is a card only when its
+  // path is that site's episode/series page, never nav,
+  // category, tag, genre or pagination chrome.
+  final RegExp pathRe = switch (site.id) {
+    'hanime' => RegExp(r'^/videos/hentai/[^/?#]+/?$'),
+    'hentaihaven' =>
+      RegExp(r'^/watch/[^/?#]+(?:/episode-\d+)?/?$'),
+    'hentaimama' => RegExp(r'^/(?:episodes|tvshows)/[^/?#]+/?$'),
+    'hentaitv' => RegExp(r'^/hentai/[^/?#]+/?$'),
+    'animeidhentai' => RegExp(r'^/series/[^/?#]+/?$'),
+    'hentaicity' =>
+      RegExp(r'^/(?:video|videos)/[^/?#]+(?:/[^/?#]+)?/?$'),
+    'hstream' || 'henvids' => RegExp(r'^/hentai/[^/?#]+/?$'),
+    'hentaish' => RegExp(r'^/video/[^/?#]+/?$'),
+    'hentaistream' ||
+    'uncensoredhentai' ||
+    'iku' ||
+    'hentaiocean' =>
+      RegExp(r'^/watch/[^/?#]+/?$'),
+    'hentaiworld' => RegExp(r'^/videos/[^/?#]+/?$'),
+    'tiohentai' => RegExp(r'^/(?:ver|hentai)/[^/?#]+/?$'),
+    // Root-slug episode posts (Hentaigasm) / section-slug
+    // pages (Oppai/WatchHentai/HentaiPlay): hyphenated slug,
+    // chrome segments rejected by _hentaiChromePath below.
+    _ => RegExp(
+        r'^/(?:(?:hentai|watch|video|videos|episode|episodes)/)?'
+        r'[^/?#]*-[^/?#]+(?:/[^/?#]+)?/?$'),
+  };
   final String host =
       (Uri.tryParse(site.base)?.host ?? '').replaceAll('www.', '');
   final List<_HAnchor> occ = <_HAnchor>[];
@@ -10317,6 +10909,7 @@ List<JavItem> parseHentaiListing(String html, AdultSite site, String pageUrl,
     final Uri? u = Uri.tryParse(abs);
     if (u == null || u.host.replaceAll('www.', '') != host) continue;
     if (!pathRe.hasMatch(u.path)) continue;
+    if (_hentaiChromePath(u.path)) continue;
     final String key = '${u.scheme}://${u.host}${u.path}';
     occ.add(_HAnchor(key, m.start, m.end,
         '${m.group(1) ?? ''} ${m.group(3) ?? ''}', m.group(4) ?? ''));
@@ -10629,13 +11222,135 @@ Future<List<JavItem>> _hqFilterDead(List<JavItem> items) async {
 
 /// Exclusive / Wetreel / Reddit / hentai browse-or-search list.
 Future<List<JavItem>> genericAdultList(AdultSite site, String query,
-        {void Function(AdultSite)? onVerify, int page = 1}) =>
+        {void Function(AdultSite)? onVerify,
+        int page = 1,
+        String category = ''}) =>
     _timedPage(
         '${site.id} list',
-        () => _genericAdultList(site, query, onVerify: onVerify, page: page));
+        () => _genericAdultList(site, query,
+            onVerify: onVerify, page: page, category: category));
+
+/// MioHentai search: its HTML search is a JS form with no
+/// named field; the WP REST posts endpoint is the same
+/// catalogue with poster embeds (live-probed 2026-12-28).
+Future<List<JavItem>> _mioSearch(AdultSite site, String query,
+    int page) async {
+  final String url = '${site.base}/wp-json/wp/v2/posts'
+      '?search=${Uri.encodeQueryComponent(query.trim())}'
+      '&per_page=40&page=$page&_embed=wp:featuredmedia'
+      '&_fields=id,link,title,_embedded';
+  final AdultFetchResult r = await adultGet(url, timeoutSec: 9);
+  if (!r.ok || r.blocked) return <JavItem>[];
+  final List<JavItem> out = <JavItem>[];
+  try {
+    final dynamic data = jsonDecode(r.body);
+    if (data is! List) return out;
+    for (final dynamic v in data) {
+      if (v is! Map) continue;
+      final String link = '${v['link'] ?? ''}'.trim();
+      final dynamic t = v['title'];
+      String title = cleanListingTitle(
+          t is Map ? '${t['rendered'] ?? ''}' : '',
+          siteName: site.name);
+      if (link.isEmpty) continue;
+      if (title.isEmpty) {
+        final List<String> segs = (Uri.tryParse(link)
+                    ?.pathSegments ??
+                const <String>[])
+            .where((String e) => e.isNotEmpty)
+            .toList();
+        title = segs.isEmpty
+            ? ''
+            : segs.last.replaceAll(RegExp(r'[-_]+'), ' ').trim();
+      }
+      if (title.isEmpty) continue;
+      String poster = '';
+      final dynamic emb = v['_embedded'];
+      final dynamic media =
+          emb is Map ? emb['wp:featuredmedia'] : null;
+      if (media is List && media.isNotEmpty && media.first is Map) {
+        poster = '${(media.first as Map)['source_url'] ?? ''}';
+      }
+      if (!isRealPosterUrl(poster)) poster = '';
+      out.add(JavItem(
+        code: '',
+        site: site.id,
+        title: title,
+        poster: poster,
+        url: link,
+        siteName: site.name,
+        sources: <JavSource>[JavSource(site.id, link, 0)],
+      ));
+    }
+  } catch (e) {
+    if (kDebugMode) debugPrint('mio search failed: $e');
+  }
+  adultDiag[site.id] =
+      '${site.name}: REST HTTP ${r.status}, ${out.length} cards';
+  return out;
+}
+
+/// HentaiOcean has no search route: /explore is the whole
+/// catalogue on one page, so search parses it and keeps
+/// title matches (exact-ish first). Category browsing uses
+/// its real /genre/ pages instead.
+Future<List<JavItem>> _oceanSearch(AdultSite site, String query,
+    {void Function(AdultSite)? onVerify}) async {
+  final AdultFetchResult r =
+      await adultGet('${site.base}/explore', timeoutSec: 10);
+  if (!r.ok || r.blocked) {
+    if (onVerify != null) onVerify(site);
+    return <JavItem>[];
+  }
+  final List<JavItem> all =
+      parseHentaiListing(r.body, site, r.url, limit: 2000);
+  final String q = query.trim().toLowerCase();
+  final List<String> words =
+      q.split(RegExp(r'[^a-z0-9]+')).where((String w) => w.length >= 2).toList();
+  final List<JavItem> exact = <JavItem>[];
+  final List<JavItem> partial = <JavItem>[];
+  for (final JavItem it in all) {
+    final String t = it.title.toLowerCase();
+    if (hentaiTitleMatches(query, it.title)) {
+      exact.add(it);
+    } else if (words.isNotEmpty &&
+        words.every((String w) => t.contains(w))) {
+      partial.add(it);
+    }
+  }
+  final List<JavItem> out = <JavItem>[...exact, ...partial];
+  adultDiag[site.id] =
+      '${site.name}: explore ${all.length} cards, ${out.length} match';
+  return out.take(80).toList();
+}
 
 Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
-    {void Function(AdultSite)? onVerify, int page = 1}) async {
+    {void Function(AdultSite)? onVerify,
+    int page = 1,
+    String category = ''}) async {
+  final bool catMode = category.trim().isNotEmpty;
+  // Category with no proven route on this site = search the
+  // category term there (Uncensored first-class either way).
+  if (catMode && site.categoryPath.isEmpty) {
+    return _genericAdultList(
+        site, category.trim().replaceAll('-', ' '),
+        onVerify: onVerify, page: page);
+  }
+  if (catMode) query = category.trim();
+  // MioHentai / HentaiOcean search specials (category mode
+  // uses their real tag/genre pages below).
+  if (!catMode && query.trim().isNotEmpty && site.id == 'miohentai') {
+    final List<JavItem> r = await _mioSearch(site, query, page);
+    if (r.isEmpty && page <= 1 && onVerify != null) {
+      final String diag = adultDiag[site.id] ?? '';
+      if (!diag.contains('REST HTTP 200')) onVerify(site);
+    }
+    return r;
+  }
+  if (!catMode && query.trim().isNotEmpty && site.id == 'hentaiocean') {
+    if (page > 1) return <JavItem>[];
+    return _oceanSearch(site, query, onVerify: onVerify);
+  }
   // Eporner browse: home HTML is category tiles, the official API
   // order=latest is the daily-new list (same route as its search).
   if (site.id == 'eporner' && query.trim().isEmpty) {
@@ -10659,16 +11374,74 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
   }
   // Page 2+ only with an old pg/jls pattern for that mode.
   if (page > 1 &&
-      (query.trim().isEmpty
-          ? site.browsePagePath.isEmpty
-          : site.pagePath.isEmpty)) {
+      (catMode
+          ? site.categoryPagePath.isEmpty
+          : query.trim().isEmpty
+              ? site.browsePagePath.isEmpty
+              : site.pagePath.isEmpty)) {
     return <JavItem>[];
   }
-  final String url = query.trim().isEmpty
-      ? site.browseUrl(page: page)
-      : site.searchUrl(query, page: page);
+  // Hentai.tv / AnimeIDHentai: clean JSON API first for
+  // browse/search (/api/browse?page=N, /api/search?q=Q[&page=N]);
+  // category mode uses each website's own category route below.
+  // The HTML
+  // listing + hidden render below stays the fallback and
+  // Verify still surfaces when both give nothing.
+  if (!catMode &&
+      (site.id == 'hentaitv' || site.id == 'animeidhentai')) {
+    final String apiUrl = query.trim().isEmpty
+        ? '${site.base}/api/browse?page=$page'
+        : '${site.base}/api/search?q='
+            '${Uri.encodeQueryComponent(query.trim())}'
+            '${site.id == 'animeidhentai' ? '&page=$page' : ''}';
+    final AdultFetchResult ar = await adultGet(apiUrl, timeoutSec: 8);
+    if (ar.ok && !ar.blocked) {
+      final List<JavItem> api = parseHentaiApiListing(ar.body, site);
+      adultDiag[site.id] =
+          '${site.name}: API HTTP ${ar.status}, ${api.length} cards';
+      if (api.isNotEmpty) return api;
+      // Genuine API empty on a search = title absent, not a
+      // wall: no Verify chip, no HTML scrape of chrome.
+      if (query.trim().isNotEmpty &&
+          RegExp(r'"videos"\s*:\s*\[\s*\]').hasMatch(ar.body)) {
+        return <JavItem>[];
+      }
+    }
+  }
+  final String url = catMode
+      ? site.categoryUrl(
+          site.id == 'hentaiocean'
+              ? category
+                  .trim()
+                  .split('-')
+                  .map((String w) => w.isEmpty
+                      ? w
+                      : w[0].toUpperCase() + w.substring(1))
+                  .join(' ')
+              : category.trim(),
+          page: page)
+      : query.trim().isEmpty
+          ? site.browseUrl(page: page)
+          : site.searchUrl(query, page: page);
   final bool hentai = site.tag == 'hentai';
-  final String waitFor = site.id == 'hanime' ? '/videos/hentai/' : '/watch/';
+  final String waitFor = switch (site.id) {
+    'hanime' => '/videos/hentai/',
+    'hentaihaven' => '/watch/',
+    'hentaimama' => '/episodes/',
+    'hentaitv' => '/hentai/',
+    'animeidhentai' => '/series/',
+    'hentaicity' => '/video/',
+    'hstream' || 'henvids' => '/hentai/',
+    'hentaish' => '/video/',
+    'hentaistream' ||
+    'uncensoredhentai' ||
+    'iku' ||
+    'hentaiocean' =>
+      '/watch/',
+    'hentaiworld' => '/videos/',
+    'tiohentai' => '/ver/',
+    _ => 'episode',
+  };
   AdultFetchResult r = (hentai && _needsBrowser.contains(site.id))
       ? AdultFetchResult(0, '', url)
       : site.id == 'pornhub'
@@ -10707,10 +11480,30 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
         ? _missavCards(r.body, site, limit: 80)
         : <JavItem>[];
   }
-  // Hanime / HentaiHaven: their own list shape when the generic
-  // parser finds no card in a page that did load.
-  if (hentai && items.isEmpty && r.ok && !r.blocked) {
-    items = parseHentaiListing(r.body, site, r.url);
+  // Hentai: the site-shape parser FIRST (generic anchors seat
+  // category/tag chrome as cards on tube-shaped sites);
+  // generic only when the shape found nothing on a loaded
+  // page (shape changed / unknown site layout).
+  if (hentai && r.ok && !r.blocked) {
+    final List<JavItem> shaped = parseHentaiListing(r.body, site, r.url);
+    if (shaped.isNotEmpty) items = shaped;
+  }
+  // Category page that 404s or redirects home (Oppai tag,
+  // WatchHentai/HentaiPlay/HentaiCity category) carries
+  // related/latest cards that are NOT this category: drop
+  // them, skip the render of that wrong page, and let the
+  // search fallback below decide.
+  bool catWrongPage = false;
+  if (catMode && hentai) {
+    final String finalPath =
+        (Uri.tryParse(r.url)?.path ?? '').toLowerCase();
+    if (r.status >= 400 ||
+        finalPath == '/' ||
+        finalPath == '/home' ||
+        finalPath == '/home/') {
+      catWrongPage = true;
+      items = <JavItem>[];
+    }
   }
   bool reachable = r.ok && !r.blocked;
   bool blocked = r.blocked;
@@ -10759,7 +11552,9 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
     reachable = false;
     if (_missavWall(r.body)) blocked = true;
   }
-  if ((hentai || western || javBrowse || supMissSearch) && items.isEmpty) {
+  if ((hentai || western || javBrowse || supMissSearch) &&
+      items.isEmpty &&
+      !catWrongPage) {
     final String? hp = await nativeHiddenPage(url,
         waitFor: hentai
             ? waitFor
@@ -10776,7 +11571,14 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
                     ? (query.trim().isEmpty ? 11 : 14)
                     : (javBrowse || supMissSearch)
                         ? 10
-                        : 20);
+                        : (hentai && blocked)
+                            // Cloudflare human wall: a managed
+                            // challenge auto-solves in seconds,
+                            // a checkbox never does in a hidden
+                            // page — surface Verify fast instead
+                            // of queueing 20 s per walled site.
+                            ? 10
+                            : 20);
     if (hp != null) {
       items = site.id == 'supjav'
           ? _supjavCards(hp, site, limit: 80)
@@ -10827,6 +11629,15 @@ Future<List<JavItem>> _genericAdultList(AdultSite site, String query,
           : await parseListingBg(r.body, site, r.url, limit: 80);
       if (items.isNotEmpty) break;
     }
+  }
+  // Category route proven empty/wrong on a reachable site:
+  // search the category term on that site instead (its own
+  // tag search), never seat the wrong page's cards. A
+  // blocked category page keeps the Verify path below.
+  if (catMode && hentai && items.isEmpty && !blocked && page <= 1) {
+    return _genericAdultList(
+        site, category.trim().replaceAll('-', ' '),
+        onVerify: onVerify, page: page);
   }
   // Empty is never silent: blocked, 404 (IsitMaal search), a JS
   // shell with 0 cards (Hanime) and a timeout all surface Verify
@@ -11091,6 +11902,1569 @@ bool _javggPageWrongCode(String html, String slug) {
 /// Landing HTML is never returned as a stream. A blocked/dead main
 /// domain falls back to the site's backup domains (same title path)
 /// only when the main page yielded no server at all.
+// ------------------------------------------------- hentai extractors
+// Why Hanime/HentaiHaven Failed on phone (2026-12-28): neither
+// title page carries a stream in raw HTML. Hanime is a JS app
+// whose player sources come from a signed handshake/manifest
+// API; HentaiHaven's episode page only iframes player.php,
+// whose secure token must be decoded and POSTed to api.php.
+// The generic scrape found no .m3u8/.mp4, and both hidden-
+// render rescues in _resolveServersPage excluded hentai
+// sites entirely, so resolve returned empty = "Failed stream
+// not found" beside a working website. Site extractors below
+// replay each site's own public player flow (no login, no
+// VIP/premium bypass: premium/guest-blocked rows are dropped,
+// never seated). Green still comes only from probeStream.
+
+/// Quality rank: highest first in every sort (rank beats
+/// quality in raceResolve/detail ordering).
+int _hRank(int quality) => quality >= 2160
+    ? 0
+    : quality >= 1080
+        ? 1
+        : quality >= 720
+            ? 2
+            : quality >= 480
+                ? 3
+                : quality > 0
+                    ? 4
+                    : 5;
+
+AdultServer _hServer(JavSource source, String pageUrl, String name,
+        String streamUrl, int quality, String referer,
+        {int episode = 1, String embedUrl = ''}) =>
+    AdultServer(
+        site: source.site,
+        pageUrl: pageUrl,
+        name: _qualityLabel(name, quality),
+        streamUrl: streamUrl,
+        embedUrl: embedUrl,
+        quality: quality,
+        uncensored: source.uncensored,
+        rank: (episode - 1) * 10 + _hRank(quality),
+        referer: referer);
+
+/// POST form (HentaiHaven api.php / HentaiMama admin-ajax):
+/// native jar first (Verify cookies), Dart fallback. A native
+/// answer under 500 is authoritative, like adultGet.
+Future<AdultFetchResult> _adultPostForm(
+    String url, Map<String, String> fields,
+    {String referer = '', int timeoutSec = 8}) async {
+  final String body = fields.entries
+      .map((MapEntry<String, String> e) =>
+          '${Uri.encodeQueryComponent(e.key)}='
+          '${Uri.encodeQueryComponent(e.value)}')
+      .join('&');
+  try {
+    final Map<dynamic, dynamic>? native = await nativeHttpText(url,
+            method: 'POST',
+            body: body,
+            referer: referer,
+            headers: const <String, String>{
+              'Content-Type': 'application/x-www-form-urlencoded',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+            timeoutSec: timeoutSec)
+        .timeout(Duration(seconds: timeoutSec), onTimeout: () => null);
+    if (native != null) {
+      final int status = (native['status'] as num?)?.toInt() ?? 0;
+      final String b = '${native['body'] ?? ''}';
+      if (status < 500 && (b.isNotEmpty || status >= 400)) {
+        return AdultFetchResult(status, b, '${native['url'] ?? url}');
+      }
+    }
+  } catch (_) {
+    // Dart fallback below.
+  }
+  final HttpClient client = HttpClient()
+    ..connectionTimeout = Duration(seconds: timeoutSec)
+    ..userAgent = _ua;
+  try {
+    final HttpClientRequest req =
+        await client.postUrl(Uri.parse(url)).timeout(
+            Duration(seconds: timeoutSec));
+    req.followRedirects = false;
+    req.headers.contentType =
+        ContentType('application', 'x-www-form-urlencoded');
+    req.headers.set('X-Requested-With', 'XMLHttpRequest');
+    if (referer.isNotEmpty) {
+      req.headers.set(HttpHeaders.refererHeader, referer);
+    }
+    req.add(utf8.encode(body));
+    final HttpClientResponse res =
+        await req.close().timeout(Duration(seconds: timeoutSec));
+    final Uint8List bytes = await _readBodyBounded(
+        res.timeout(Duration(seconds: timeoutSec)),
+        limit: 4 * 1024 * 1024 + 1,
+        overall: Duration(seconds: timeoutSec));
+    return AdultFetchResult(res.statusCode,
+        utf8.decode(bytes, allowMalformed: true), url);
+  } catch (_) {
+    return AdultFetchResult(0, '', url);
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Master playlist -> highest variant row + master row.
+/// ABR starting low was the "not highest quality" complaint
+/// class; the fixed top rung heads, master stays fallback.
+Future<List<AdultServer>> _hlsVariantServers(JavSource source,
+    String pageUrl, String name, String masterUrl, String referer,
+    {int episode = 1}) async {
+  final List<AdultServer> out = <AdultServer>[];
+  try {
+    final AdultFetchResult r =
+        await adultGet(masterUrl, timeoutSec: 7, referer: referer);
+    if (r.ok && r.body.contains('#EXT-X-STREAM-INF')) {
+      final List<String> lines = r.body.split('\n');
+      int bestH = 0;
+      String bestUrl = '';
+      for (int i = 0; i < lines.length; i++) {
+        if (!lines[i].contains('#EXT-X-STREAM-INF')) continue;
+        final RegExpMatch? rm =
+            RegExp(r'RESOLUTION=\d+x(\d+)').firstMatch(lines[i]);
+        final int h = int.tryParse(rm?.group(1) ?? '') ?? 0;
+        for (int j = i + 1; j < lines.length; j++) {
+          final String u = lines[j].trim();
+          if (u.isEmpty || u.startsWith('#')) continue;
+          if (h > bestH) {
+            bestH = h;
+            bestUrl = _abs(masterUrl, u);
+          }
+          break;
+        }
+      }
+      if (bestUrl.isNotEmpty && bestH > 0) {
+        out.add(_hServer(
+            source, pageUrl, name, bestUrl, bestH, referer,
+            episode: episode));
+      }
+    }
+  } catch (_) {
+    // Master row below still seats; probe decides honestly.
+  }
+  out.add(_hServer(source, pageUrl, name, masterUrl,
+      out.isEmpty ? 0 : out.first.quality, referer,
+      episode: episode));
+  // Master behind its own top variant, ahead of lower sites'
+  // unknown rows: nudge rank by +1 (same episode band).
+  final AdultServer master = out.last;
+  out[out.length - 1] = AdultServer(
+      site: master.site,
+      pageUrl: master.pageUrl,
+      name: master.name,
+      streamUrl: master.streamUrl,
+      quality: master.quality,
+      uncensored: master.uncensored,
+      rank: master.rank + 1,
+      referer: master.referer);
+  return out;
+}
+
+// --- pure-Dart SHA-256 + AES-256-GCM (no crypto package) ---
+// Hanime's handshake envelope + x-signature need both; the
+// PIN hash in adult.dart is private there, so the algorithm
+// lives here once for the hentai lane. Test vectors in
+// test/hentai_fetch_test.dart (SHA-256 "abc", NIST GCM).
+
+const List<int> _hShaK = <int>[
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b,
+  0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+  0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7,
+  0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+  0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152,
+  0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+  0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+  0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+  0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+  0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+Uint8List hentaiSha256(List<int> input) {
+  final List<int> h = <int>[
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ];
+  final int bitLen = input.length * 8;
+  final int padded = ((input.length + 9 + 63) ~/ 64) * 64;
+  final Uint8List msg = Uint8List(padded)..setAll(0, input);
+  msg[input.length] = 0x80;
+  ByteData.view(msg.buffer).setUint64(padded - 8, bitLen);
+  int rotr(int x, int n) => ((x >> n) | (x << (32 - n))) & 0xffffffff;
+  final List<int> w = List<int>.filled(64, 0);
+  for (int block = 0; block < padded; block += 64) {
+    for (int i = 0; i < 16; i++) {
+      final int o = block + i * 4;
+      w[i] = (msg[o] << 24) |
+          (msg[o + 1] << 16) |
+          (msg[o + 2] << 8) |
+          msg[o + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+      final int s0 =
+          rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      final int s1 =
+          rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff;
+    }
+    int a = h[0], b = h[1], c = h[2], d = h[3];
+    int e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; i++) {
+      final int s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      final int ch = (e & f) ^ (~e & g);
+      final int t1 = (hh + s1 + ch + _hShaK[i] + w[i]) & 0xffffffff;
+      final int s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      final int maj = (a & b) ^ (a & c) ^ (b & c);
+      final int t2 = (s0 + maj) & 0xffffffff;
+      hh = g;
+      g = f;
+      f = e;
+      e = (d + t1) & 0xffffffff;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + t2) & 0xffffffff;
+    }
+    h[0] = (h[0] + a) & 0xffffffff;
+    h[1] = (h[1] + b) & 0xffffffff;
+    h[2] = (h[2] + c) & 0xffffffff;
+    h[3] = (h[3] + d) & 0xffffffff;
+    h[4] = (h[4] + e) & 0xffffffff;
+    h[5] = (h[5] + f) & 0xffffffff;
+    h[6] = (h[6] + g) & 0xffffffff;
+    h[7] = (h[7] + hh) & 0xffffffff;
+  }
+  final Uint8List out = Uint8List(32);
+  final ByteData bd = ByteData.view(out.buffer);
+  for (int i = 0; i < 8; i++) {
+    bd.setUint32(i * 4, h[i]);
+  }
+  return out;
+}
+
+List<int>? _aesSboxCache;
+
+/// AES S-box generated (GF inverse + affine), no 256-entry
+/// table to typo.
+List<int> _aesSbox() {
+  final List<int>? cached = _aesSboxCache;
+  if (cached != null) return cached;
+  int gfMul(int a, int b) {
+    int r = 0;
+    int x = a;
+    int y = b;
+    while (y > 0) {
+      if (y & 1 != 0) r ^= x;
+      x = (x << 1) ^ ((x & 0x80) != 0 ? 0x11b : 0);
+      x &= 0xff;
+      y >>= 1;
+    }
+    return r;
+  }
+
+  final List<int> sbox = List<int>.filled(256, 0);
+  for (int i = 0; i < 256; i++) {
+    int inv = 0;
+    if (i != 0) {
+      // i^254 in GF(2^8).
+      int result = 1;
+      int base = i;
+      int exp = 254;
+      while (exp > 0) {
+        if (exp & 1 != 0) result = gfMul(result, base);
+        base = gfMul(base, base);
+        exp >>= 1;
+      }
+      inv = result;
+    }
+    int s = inv;
+    for (int k = 1; k <= 4; k++) {
+      s ^= ((inv << k) | (inv >> (8 - k))) & 0xff;
+    }
+    sbox[i] = (s ^ 0x63) & 0xff;
+  }
+  return _aesSboxCache = sbox;
+}
+
+/// AES-256 single block encrypt (GCM needs encrypt only).
+Uint8List _aes256Block(Uint8List key, Uint8List block) {
+  final List<int> sbox = _aesSbox();
+  const List<int> rcon = <int>[
+    1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 108, 216, 171, 77,
+  ];
+  // Key expansion: 60 words.
+  final List<int> w = List<int>.filled(240, 0);
+  w.setAll(0, key);
+  for (int i = 8; i < 60; i++) {
+    int t0 = w[(i - 1) * 4];
+    int t1 = w[(i - 1) * 4 + 1];
+    int t2 = w[(i - 1) * 4 + 2];
+    int t3 = w[(i - 1) * 4 + 3];
+    if (i % 8 == 0) {
+      final int u0 = sbox[t1] ^ rcon[i ~/ 8 - 1];
+      final int u1 = sbox[t2];
+      final int u2 = sbox[t3];
+      final int u3 = sbox[t0];
+      t0 = u0;
+      t1 = u1;
+      t2 = u2;
+      t3 = u3;
+    } else if (i % 8 == 4) {
+      t0 = sbox[t0];
+      t1 = sbox[t1];
+      t2 = sbox[t2];
+      t3 = sbox[t3];
+    }
+    w[i * 4] = w[(i - 8) * 4] ^ t0;
+    w[i * 4 + 1] = w[(i - 8) * 4 + 1] ^ t1;
+    w[i * 4 + 2] = w[(i - 8) * 4 + 2] ^ t2;
+    w[i * 4 + 3] = w[(i - 8) * 4 + 3] ^ t3;
+  }
+  final Uint8List st = Uint8List.fromList(block);
+  void addRound(int round) {
+    for (int i = 0; i < 16; i++) {
+      st[i] ^= w[round * 16 + i];
+    }
+  }
+
+  int xtime(int x) =>
+      ((x << 1) ^ ((x & 0x80) != 0 ? 0x1b : 0)) & 0xff;
+  addRound(0);
+  for (int round = 1; round <= 14; round++) {
+    for (int i = 0; i < 16; i++) {
+      st[i] = sbox[st[i]];
+    }
+    // ShiftRows (state is column-major: st[col*4+row]).
+    final Uint8List old = Uint8List.fromList(st);
+    for (int row = 0; row < 4; row++) {
+      for (int col = 0; col < 4; col++) {
+        st[col * 4 + row] = old[((col + row) % 4) * 4 + row];
+      }
+    }
+    if (round < 14) {
+      for (int col = 0; col < 4; col++) {
+        final int a0 = st[col * 4];
+        final int a1 = st[col * 4 + 1];
+        final int a2 = st[col * 4 + 2];
+        final int a3 = st[col * 4 + 3];
+        st[col * 4] = xtime(a0) ^ (xtime(a1) ^ a1) ^ a2 ^ a3;
+        st[col * 4 + 1] = a0 ^ xtime(a1) ^ (xtime(a2) ^ a2) ^ a3;
+        st[col * 4 + 2] = a0 ^ a1 ^ xtime(a2) ^ (xtime(a3) ^ a3);
+        st[col * 4 + 3] = (xtime(a0) ^ a0) ^ a1 ^ a2 ^ xtime(a3);
+      }
+    }
+    addRound(round);
+  }
+  return st;
+}
+
+BigInt _ghashMul(BigInt x, BigInt y) {
+  final BigInt r = BigInt.parse('e1000000000000000000000000000000',
+      radix: 16);
+  BigInt z = BigInt.zero;
+  BigInt v = y;
+  for (int i = 0; i < 128; i++) {
+    if ((x >> (127 - i)) & BigInt.one == BigInt.one) z ^= v;
+    v = (v & BigInt.one) == BigInt.one ? (v >> 1) ^ r : v >> 1;
+  }
+  return z;
+}
+
+BigInt _bytesToBig(List<int> bytes) {
+  BigInt v = BigInt.zero;
+  for (final int b in bytes) {
+    v = (v << 8) | BigInt.from(b & 0xff);
+  }
+  return v;
+}
+
+Uint8List _bigToBytes(BigInt v, int len) {
+  final Uint8List out = Uint8List(len);
+  BigInt x = v;
+  for (int i = len - 1; i >= 0; i--) {
+    out[i] = (x & BigInt.from(0xff)).toInt();
+    x >>= 8;
+  }
+  return out;
+}
+
+/// AES-256-GCM seal/open, 12-byte IV, AAD supported.
+/// Returns (ciphertext, tag) / plaintext or null on tag fail.
+(Uint8List, Uint8List) hentaiAesGcmSeal(
+    Uint8List key, Uint8List iv, List<int> plain, List<int> aad) {
+  final Uint8List h = _aes256Block(key, Uint8List(16));
+  final Uint8List j0 = Uint8List(16)
+    ..setAll(0, iv)
+    ..[15] = 1;
+  final Uint8List cipher = _gcmCrypt(key, j0, plain);
+  final Uint8List tag = _gcmTag(key, h, j0, aad, cipher);
+  return (cipher, tag);
+}
+
+Uint8List? hentaiAesGcmOpen(Uint8List key, Uint8List iv,
+    List<int> cipher, List<int> aad, List<int> tag) {
+  final Uint8List h = _aes256Block(key, Uint8List(16));
+  final Uint8List j0 = Uint8List(16)
+    ..setAll(0, iv)
+    ..[15] = 1;
+  final Uint8List want = _gcmTag(key, h, j0, aad, cipher);
+  if (want.length != tag.length) return null;
+  int diff = 0;
+  for (int i = 0; i < want.length; i++) {
+    diff |= want[i] ^ tag[i];
+  }
+  if (diff != 0) return null;
+  return _gcmCrypt(key, j0, cipher);
+}
+
+Uint8List _gcmCrypt(Uint8List key, Uint8List j0, List<int> data) {
+  final Uint8List out = Uint8List(data.length);
+  final Uint8List counter = Uint8List.fromList(j0);
+  for (int off = 0; off < data.length; off += 16) {
+    // inc32: counter starts at J0+1.
+    int c = ByteData.view(counter.buffer).getUint32(12);
+    c = (c + 1) & 0xffffffff;
+    ByteData.view(counter.buffer).setUint32(12, c);
+    final Uint8List ks = _aes256Block(key, counter);
+    final int n = min(16, data.length - off);
+    for (int i = 0; i < n; i++) {
+      out[off + i] = data[off + i] ^ ks[i];
+    }
+  }
+  return out;
+}
+
+Uint8List _gcmTag(Uint8List key, Uint8List h, Uint8List j0,
+    List<int> aad, List<int> cipher) {
+  final BigInt hb = _bytesToBig(h);
+  BigInt y = BigInt.zero;
+  void absorb(List<int> data) {
+    for (int off = 0; off < data.length; off += 16) {
+      final Uint8List block = Uint8List(16);
+      final int n = min(16, data.length - off);
+      block.setAll(0, data.sublist(off, off + n));
+      y = _ghashMul(y ^ _bytesToBig(block), hb);
+    }
+  }
+
+  absorb(aad);
+  absorb(cipher);
+  final Uint8List lens = Uint8List(16);
+  ByteData.view(lens.buffer).setUint64(0, aad.length * 8);
+  ByteData.view(lens.buffer).setUint64(8, cipher.length * 8);
+  y = _ghashMul(y ^ _bytesToBig(lens), hb);
+  final Uint8List s = _bigToBytes(y, 16);
+  final Uint8List ej0 = _aes256Block(key, j0);
+  return Uint8List.fromList(
+      <int>[for (int i = 0; i < 16; i++) s[i] ^ ej0[i]]);
+}
+
+// --- Hanime ---
+// Current player flow (provider catalogue + extension
+// sources crawled 2026-12-26/27): POST auth.hanime.tv
+// /api/v11/handshake with an AES-256-GCM envelope token
+// ({timestamp_unix, directive, slug}; key = SHA-256 of the
+// site's public handshake seed, AAD fixed) + x-signature
+// headers; free sources return in the x-token response
+// header as the same envelope ({sources:[{src,height,label,
+// kind}]}; kind=promotion rows are premium teasers with
+// empty src and are dropped). Fallback: signed
+// /api/v8/video + guest manifest, guest-allowed streams only.
+
+Map<String, String> _hanimeSigHeaders(int ts) {
+  final String pre = '$ts,Xkdi29,https://hanime.tv,mn2,$ts';
+  final String sig = hentaiSha256(utf8.encode(pre))
+      .map((int b) => b.toRadixString(16).padLeft(2, '0'))
+      .join();
+  return <String, String>{
+    'x-signature': sig,
+    'x-time': '$ts',
+    'x-signature-version': 'web2',
+    'Origin': 'https://hanime.tv',
+    'Referer': 'https://hanime.tv/',
+  };
+}
+
+String _b64UrlNoPad(List<int> bytes) =>
+    base64Url.encode(bytes).replaceAll('=', '');
+
+List<int> _b64UrlDecode(String s) {
+  String t = s.trim().replaceAll('-', '+').replaceAll('_', '/');
+  while (t.length % 4 != 0) {
+    t += '=';
+  }
+  return base64.decode(t);
+}
+
+Uint8List get _hanimeHandshakeKey =>
+    hentaiSha256(utf8.encode('htv-insecure-handshake-v1'));
+
+String _hanimeSealEnvelope(String plaintext) {
+  final Random rnd = Random.secure();
+  final Uint8List iv =
+      Uint8List.fromList(<int>[for (int i = 0; i < 12; i++) rnd.nextInt(256)]);
+  final (Uint8List data, Uint8List tag) = hentaiAesGcmSeal(
+      _hanimeHandshakeKey, iv, utf8.encode(plaintext),
+      utf8.encode('htv-insecure-v1'));
+  final String envelope = jsonEncode(<String, dynamic>{
+    'v': 1,
+    'alg': 'AES-256-GCM',
+    'iv': _b64UrlNoPad(iv),
+    'tag': _b64UrlNoPad(tag),
+    'data': _b64UrlNoPad(data),
+  });
+  return _b64UrlNoPad(utf8.encode(envelope));
+}
+
+String? _hanimeOpenEnvelope(String token) {
+  try {
+    final dynamic env =
+        jsonDecode(utf8.decode(_b64UrlDecode(token)));
+    if (env is! Map) return null;
+    final Uint8List? plain = hentaiAesGcmOpen(
+        _hanimeHandshakeKey,
+        Uint8List.fromList(_b64UrlDecode('${env['iv']}')),
+        _b64UrlDecode('${env['data']}'),
+        utf8.encode('htv-insecure-v1'),
+        _b64UrlDecode('${env['tag']}'));
+    return plain == null ? null : utf8.decode(plain);
+  } catch (_) {
+    return null;
+  }
+}
+
+Future<List<AdultServer>> _hanimeServers(
+    JavSource source, String pageUrl) async {
+  final List<String> segs = (Uri.tryParse(pageUrl)?.pathSegments ??
+          const <String>[])
+      .where((String e) => e.isNotEmpty)
+      .toList();
+  final String slug = segs.isEmpty ? '' : segs.last;
+  if (slug.isEmpty) return <AdultServer>[];
+  const String referer = 'https://player.hanime.tv/';
+  // 1) Handshake (twice: the auth host occasionally refuses
+  // one of a burst, per provider catalogue).
+  for (int attempt = 0; attempt < 2; attempt++) {
+    try {
+      final int ts =
+          DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final String token = _hanimeSealEnvelope(jsonEncode(
+          <String, dynamic>{
+            'timestamp_unix': ts,
+            'directive': 'htv_player_handshake',
+            'slug': slug,
+          }));
+      final HttpClient client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 8)
+        ..userAgent = _ua;
+      try {
+        final HttpClientRequest req = await client
+            .postUrl(Uri.parse(
+                'https://auth.hanime.tv/api/v11/handshake'))
+            .timeout(const Duration(seconds: 8));
+        req.followRedirects = false;
+        req.headers.contentType = ContentType.json;
+        req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+        _hanimeSigHeaders(ts).forEach(req.headers.set);
+        req.add(utf8.encode(jsonEncode(<String, String>{
+          'token': token,
+        })));
+        final HttpClientResponse res =
+            await req.close().timeout(const Duration(seconds: 10));
+        final Uint8List bytes = await _readBodyBounded(
+            res.timeout(const Duration(seconds: 10)),
+            limit: 1024 * 1024 + 1,
+            overall: const Duration(seconds: 10));
+        final String xToken =
+            res.headers.value('x-token') ?? '';
+        if (res.statusCode >= 200 &&
+            res.statusCode < 300 &&
+            xToken.isNotEmpty) {
+          final String? plain = _hanimeOpenEnvelope(xToken);
+          final List<AdultServer> rows = plain == null
+              ? <AdultServer>[]
+              : _hanimeSourcesFromJson(
+                  source, pageUrl, plain, referer);
+          if (rows.isNotEmpty) return rows;
+        }
+        // Body-carried token variant (shape tolerance).
+        final String body = utf8.decode(bytes, allowMalformed: true);
+        try {
+          final dynamic j = jsonDecode(body);
+          final String t = j is Map ? '${j['token'] ?? ''}' : '';
+          if (t.isNotEmpty) {
+            final String? plain = _hanimeOpenEnvelope(t);
+            final List<AdultServer> rows = plain == null
+                ? <AdultServer>[]
+                : _hanimeSourcesFromJson(
+                    source, pageUrl, plain, referer);
+            if (rows.isNotEmpty) return rows;
+          }
+        } catch (_) {}
+      } finally {
+        client.close(force: true);
+      }
+    } catch (_) {
+      // Retry once, then manifest fallback below.
+    }
+    if (attempt == 0) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    }
+  }
+  // 2) Signed video + guest manifest fallback.
+  try {
+    final int ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final AdultFetchResult v = await adultGet(
+        'https://h.freeanimehentai.net/api/v8/video'
+        '?id=${Uri.encodeQueryComponent(slug)}',
+        timeoutSec: 8,
+        referer: 'https://hanime.tv/',
+        headers: _hanimeSigHeaders(ts));
+    if (v.ok && !v.blocked) {
+      final List<AdultServer> rows =
+          _hanimeStreamsFromJson(source, pageUrl, v.body, referer);
+      if (rows.isNotEmpty) return rows;
+      // Guest manifest by numeric hv id when the video JSON
+      // carried no guest streams itself.
+      String hvId = '';
+      try {
+        final dynamic j = jsonDecode(v.body);
+        final dynamic hv = j is Map ? j['hentai_video'] : null;
+        if (hv is Map) hvId = '${hv['id'] ?? ''}';
+      } catch (_) {}
+      if (hvId.isNotEmpty && hvId != 'null') {
+        final int ts2 =
+            DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final AdultFetchResult m = await adultGet(
+            'https://cached.freeanimehentai.net/api/v8/guest/'
+            'videos/$hvId/manifest',
+            timeoutSec: 8,
+            referer: 'https://hanime.tv/',
+            headers: _hanimeSigHeaders(ts2));
+        if (m.ok && !m.blocked) {
+          return _hanimeStreamsFromJson(
+              source, pageUrl, m.body, referer);
+        }
+      }
+    }
+  } catch (_) {
+    // Generic scrape/render below is the last resort.
+  }
+  return <AdultServer>[];
+}
+
+/// Handshake payload {sources:[{src,height,label,kind}]}:
+/// free ("normal") rows only, highest height first.
+List<AdultServer> _hanimeSourcesFromJson(JavSource source,
+    String pageUrl, String body, String referer) {
+  final List<AdultServer> out = <AdultServer>[];
+  try {
+    final dynamic j = jsonDecode(body);
+    final dynamic sources = j is Map ? j['sources'] : null;
+    if (sources is! List) return out;
+    final Set<String> seen = <String>{};
+    for (final dynamic s in sources) {
+      if (s is! Map) continue;
+      if ('${s['kind'] ?? 'normal'}' != 'normal') continue;
+      String url = '${s['src'] ?? ''}'.trim();
+      if (url.isEmpty) continue;
+      if (url.startsWith('/')) url = 'https://hanime.tv$url';
+      if (!url.startsWith('http') ||
+          _isJunkStreamUrl(url) ||
+          !seen.add(url)) {
+        continue;
+      }
+      final int h = (s['height'] as num?)?.toInt() ??
+          int.tryParse('${s['height'] ?? ''}') ??
+          _qualityOf(url);
+      out.add(_hServer(source, pageUrl, 'Hanime', url, h, referer));
+    }
+  } catch (_) {}
+  out.sort((AdultServer a, AdultServer b) =>
+      b.quality.compareTo(a.quality));
+  return out;
+}
+
+/// Video/manifest JSON streams walk: every {url,height}
+/// stream object, guest-allowed only (premium_alert /
+/// is_guest_allowed=false rows never seat — no VIP bypass),
+/// decoy streamable.cloud placeholder dropped.
+List<AdultServer> _hanimeStreamsFromJson(JavSource source,
+    String pageUrl, String body, String referer) {
+  final List<AdultServer> out = <AdultServer>[];
+  final Set<String> seen = <String>{};
+  void walk(dynamic node) {
+    if (node is Map) {
+      final String url = '${node['url'] ?? ''}'.trim();
+      final bool streamLike = url.startsWith('http') &&
+          (url.contains('.m3u8') || url.contains('.mp4'));
+      if (streamLike &&
+          node['premium_alert'] != true &&
+          node['is_guest_allowed'] != false &&
+          node['isGuestAllowed'] != false &&
+          !_isJunkStreamUrl(url) &&
+          seen.add(url)) {
+        final int h = (node['height'] as num?)?.toInt() ??
+            int.tryParse('${node['height'] ?? ''}') ??
+            _qualityOf(url);
+        out.add(
+            _hServer(source, pageUrl, 'Hanime', url, h, referer));
+      }
+      node.values.forEach(walk);
+    } else if (node is List) {
+      node.forEach(walk);
+    }
+  }
+
+  try {
+    walk(jsonDecode(body));
+  } catch (_) {}
+  out.sort((AdultServer a, AdultServer b) =>
+      b.quality.compareTo(a.quality));
+  return out;
+}
+
+// --- HentaiHaven ---
+// Madara + player-logic: episode page iframes
+// /wp-content/plugins/player-logic/player.php?data=...;
+// that page carries <meta name="x-secure-token">; decode =
+// strip "sha512-", 3x (rot13 -> base64-decode), JSON
+// {en,iv,...}; POST player-logic/api.php
+// action=zarat_get_data_player_ajax&a={en}&b={iv} ->
+// {status:true,data:{sources:[{src:"...m3u8"}]}}.
+
+String _rot13(String s) => s.replaceAllMapped(
+    RegExp(r'[a-zA-Z]'), (Match m) {
+      final int c = m.group(0)!.codeUnitAt(0);
+      final int base = c >= 97 ? 97 : 65;
+      return String.fromCharCode(base + (c - base + 13) % 26);
+    });
+
+/// Decoded secure-token JSON text, or null. Public for tests.
+String? hentaiHavenTokenDecode(String token) {
+  String t = token.trim();
+  if (t.startsWith('sha512-')) t = t.substring(7);
+  for (int i = 0; i < 3; i++) {
+    try {
+      t = utf8.decode(_b64UrlDecode(_rot13(t)));
+    } catch (_) {
+      return null;
+    }
+  }
+  return t;
+}
+
+Future<List<AdultServer>> _hentaiHavenEpisode(
+    JavSource source, String episodeUrl, int episode) async {
+  final AdultFetchResult page =
+      await adultGet(episodeUrl, timeoutSec: 8);
+  if (!page.ok || page.blocked) return <AdultServer>[];
+  final String html = _unescape(page.body);
+  final RegExpMatch? im = RegExp(
+          r'''<iframe[^>]*src=["']([^"']*player\.php[^"']*)["']''',
+          caseSensitive: false)
+      .firstMatch(html);
+  if (im == null) return <AdultServer>[];
+  final String playerUrl = _abs(episodeUrl, im.group(1) ?? '');
+  if (playerUrl.isEmpty) return <AdultServer>[];
+  final AdultFetchResult player =
+      await adultGet(playerUrl, timeoutSec: 8, referer: episodeUrl);
+  if (!player.ok || player.blocked) return <AdultServer>[];
+  final RegExpMatch? tm = RegExp(
+          r'''name=["']x-secure-token["'][^>]*content=["']([^"']+)["']'''
+          r'''|content=["']([^"']+)["'][^>]*name=["']x-secure-token["']''',
+          caseSensitive: false)
+      .firstMatch(player.body);
+  final String token = tm?.group(1) ?? tm?.group(2) ?? '';
+  if (token.isEmpty) return <AdultServer>[];
+  final String? decoded = hentaiHavenTokenDecode(token);
+  if (decoded == null) return <AdultServer>[];
+  String en = '';
+  String iv = '';
+  try {
+    final dynamic j = jsonDecode(decoded);
+    if (j is Map) {
+      en = '${j['en'] ?? ''}';
+      iv = '${j['iv'] ?? ''}';
+    }
+  } catch (_) {}
+  if (en.isEmpty || iv.isEmpty) return <AdultServer>[];
+  final String apiUrl =
+      '${Uri.parse(playerUrl).origin}'
+      '/wp-content/plugins/player-logic/api.php';
+  final AdultFetchResult api = await _adultPostForm(
+      apiUrl,
+      <String, String>{
+        'action': 'zarat_get_data_player_ajax',
+        'a': en,
+        'b': iv,
+      },
+      referer: playerUrl);
+  if (!api.ok) return <AdultServer>[];
+  final List<String> srcs = <String>[];
+  try {
+    final dynamic j = jsonDecode(api.body);
+    final dynamic data = j is Map ? j['data'] : null;
+    final dynamic sources = data is Map ? data['sources'] : null;
+    if (sources is List) {
+      for (final dynamic s in sources) {
+        final String raw =
+            s is Map ? '${s['src'] ?? ''}'.trim() : '$s'.trim();
+        final String u = _abs(episodeUrl, raw);
+        if (u.startsWith('http') && !_isJunkStreamUrl(u)) {
+          srcs.add(u);
+        }
+      }
+    }
+  } catch (_) {}
+  if (srcs.isEmpty) {
+    // Shape drift: any m3u8 in the answer is still evidence.
+    for (final RegExpMatch m in _streamRe.allMatches(api.body)) {
+      final String u = m.group(0) ?? '';
+      if (u.contains('.m3u8') && !_isJunkStreamUrl(u)) srcs.add(u);
+    }
+  }
+  final List<AdultServer> out = <AdultServer>[];
+  for (final String u in srcs.take(2)) {
+    out.addAll(await _hlsVariantServers(source, episodeUrl,
+        episode > 1 ? 'HentaiHaven Episode $episode' : 'HentaiHaven',
+        u, 'https://hentaihaven.xxx/',
+        episode: episode));
+  }
+  return out;
+}
+
+Future<List<AdultServer>> _hentaiHavenServers(
+    JavSource source, String pageUrl) async {
+  final RegExpMatch? em =
+      RegExp(r'/episode-(\d+)').firstMatch(pageUrl);
+  if (em != null) {
+    return _hentaiHavenEpisode(
+        source, pageUrl, int.tryParse(em.group(1) ?? '') ?? 1);
+  }
+  // Series page: episode links in manga-chapters-holder.
+  // Episode 1 heads, Episode 2 fallback row (labelled);
+  // resolving every episode would burn the race budget.
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 8);
+  if (!page.ok || page.blocked) return <AdultServer>[];
+  final Map<int, String> eps = <int, String>{};
+  for (final RegExpMatch m in RegExp(
+          r'''href=["']([^"']*/watch/[^"']*/episode-(\d+)/?)["']''',
+          caseSensitive: false)
+      .allMatches(_unescape(page.body))) {
+    final int n = int.tryParse(m.group(2) ?? '') ?? 0;
+    final String u = _abs(pageUrl, m.group(1) ?? '');
+    if (n > 0 && u.isNotEmpty) eps[n] = u;
+  }
+  if (eps.isEmpty) {
+    // Single-episode series may iframe the player directly.
+    return _hentaiHavenEpisode(source, pageUrl, 1);
+  }
+  final List<int> nums = eps.keys.toList()..sort();
+  final List<List<AdultServer>> rows =
+      await Future.wait(<Future<List<AdultServer>>>[
+    for (final int n in nums.take(2))
+      _hentaiHavenEpisode(source, eps[n]!, n),
+  ]);
+  return rows.expand((List<AdultServer> r) => r).toList();
+}
+
+// --- HentaiMama ---
+// DooPlay: POST /wp-admin/admin-ajax.php
+// action=get_player_contents&a={post_id}&i=1 -> JSON array
+// of iframe HTML; dt_embed=rtmp&p={base64} decodes to the
+// storage path on gdvid.info (direct mp4); dt_embed=cu is
+// the signed mirror embed (jwplayer file: inside).
+
+Future<List<AdultServer>> _hentaiMamaEpisode(
+    JavSource source, String episodeUrl, int episode,
+    {String pageHtml = ''}) async {
+  String html = pageHtml;
+  if (html.isEmpty) {
+    final AdultFetchResult page =
+        await adultGet(episodeUrl, timeoutSec: 8);
+    if (!page.ok || page.blocked) return <AdultServer>[];
+    html = _unescape(page.body);
+  }
+  final RegExpMatch? pm = RegExp(
+          r'''(?:id=["']post-(\d+)["']|postid-(\d+)|data-post=["'](\d+)["']|[?&]p=(\d+))''')
+      .firstMatch(html);
+  String postId = '';
+  if (pm != null) {
+    for (int g = 1; g <= 4; g++) {
+      final String v = pm.group(g) ?? '';
+      if (v.isNotEmpty) {
+        postId = v;
+        break;
+      }
+    }
+  }
+  final List<String> iframes = <String>[];
+  if (postId.isNotEmpty) {
+    for (final int slot in <int>[1, 0, 2, 3]) {
+      final AdultFetchResult r = await _adultPostForm(
+          'https://hentaimama.io/wp-admin/admin-ajax.php',
+          <String, String>{
+            'action': 'get_player_contents',
+            'a': postId,
+            'i': '$slot',
+          },
+          referer: episodeUrl);
+      if (!r.ok) continue;
+      final String body = _unescape(r.body);
+      final List<String> found = <String>[
+        for (final RegExpMatch m in RegExp(
+                r'''<iframe[^>]*src=["']([^"']+)["']''',
+                caseSensitive: false)
+            .allMatches(body))
+          _abs(episodeUrl, m.group(1) ?? ''),
+      ].where((String u) => u.isNotEmpty).toList();
+      if (found.isNotEmpty) {
+        iframes.addAll(found);
+        break;
+      }
+      // "Coming soon" placeholder series answer [] on every
+      // slot: honest empty, generic path decides Verify.
+      if (body.trim() == '[]' && slot == 3) break;
+    }
+  }
+  if (iframes.isEmpty) {
+    iframes.addAll(<String>[
+      for (final RegExpMatch m in RegExp(
+              r'''<iframe[^>]*src=["']([^"']*dt_embed[^"']*)["']''',
+              caseSensitive: false)
+          .allMatches(html))
+        _abs(episodeUrl, m.group(1) ?? ''),
+    ].where((String u) => u.isNotEmpty));
+  }
+  final List<AdultServer> out = <AdultServer>[];
+  final String label =
+      episode > 1 ? 'HentaiMama Episode $episode' : 'HentaiMama';
+  for (final String frame in iframes) {
+    final Uri? fu = Uri.tryParse(frame);
+    final String kind = fu?.queryParameters['dt_embed'] ?? '';
+    final String p = fu?.queryParameters['p'] ?? '';
+    if (kind == 'rtmp' && p.isNotEmpty) {
+      try {
+        final String path = utf8.decode(_b64UrlDecode(p)).trim();
+        final String url = path.startsWith('http')
+            ? path
+            : 'https://gdvid.info/${path.replaceAll(RegExp(r'^/+'), '')}';
+        if (!_isJunkStreamUrl(url)) {
+          out.add(_hServer(source, episodeUrl, label, url,
+              _qualityOf(url), episodeUrl,
+              episode: episode));
+          continue;
+        }
+      } catch (_) {}
+    }
+    // cu mirror / unknown embed: fetch it, pull jwplayer file.
+    final AdultFetchResult emb =
+        await adultGet(frame, timeoutSec: 7, referer: episodeUrl);
+    if (emb.ok && !emb.blocked) {
+      final String eh = _unescape(emb.body);
+      String? direct = extractDirectStream(eh, frame);
+      if (direct == null || _isJunkStreamUrl(direct)) {
+        for (final RegExpMatch m in _streamRe.allMatches(eh)) {
+          final String u = m.group(0) ?? '';
+          if (!_isJunkStreamUrl(u)) {
+            direct = u.startsWith('//') ? 'https:$u' : u;
+            break;
+          }
+        }
+      }
+      if (direct != null && direct.isNotEmpty) {
+        out.add(_hServer(source, episodeUrl, label, direct,
+            _qualityOf(direct), frame,
+            episode: episode));
+        continue;
+      }
+    }
+    // Embed row last resort: _resolveEmbedServer (fetch +
+    // hidden render) still gets its turn, dot stays yellow
+    // until a real file probes green.
+    out.add(_hServer(source, episodeUrl, label, '', 0, episodeUrl,
+        episode: episode, embedUrl: frame));
+  }
+  out.sort((AdultServer a, AdultServer b) {
+    final int sa = a.streamUrl.isNotEmpty ? 1 : 0;
+    final int sb = b.streamUrl.isNotEmpty ? 1 : 0;
+    if (sa != sb) return sb.compareTo(sa);
+    return b.quality.compareTo(a.quality);
+  });
+  return out;
+}
+
+Future<List<AdultServer>> _hentaiMamaServers(
+    JavSource source, String pageUrl) async {
+  final RegExpMatch? em =
+      RegExp(r'episode-(\d+)').firstMatch(pageUrl);
+  if (pageUrl.contains('/episodes/')) {
+    return _hentaiMamaEpisode(
+        source, pageUrl, int.tryParse(em?.group(1) ?? '') ?? 1);
+  }
+  // Series page: episode links, Episode 1 heads + 2 fallback.
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 8);
+  if (!page.ok || page.blocked) return <AdultServer>[];
+  final Map<int, String> eps = <int, String>{};
+  for (final RegExpMatch m in RegExp(
+          r'''href=["']([^"']*/episodes/[^"']*episode-(\d+)/?)["']''',
+          caseSensitive: false)
+      .allMatches(_unescape(page.body))) {
+    final int n = int.tryParse(m.group(2) ?? '') ?? 0;
+    final String u = _abs(pageUrl, m.group(1) ?? '');
+    if (n > 0 && u.isNotEmpty) eps[n] = u;
+  }
+  if (eps.isEmpty) return <AdultServer>[];
+  final List<int> nums = eps.keys.toList()..sort();
+  final List<List<AdultServer>> rows =
+      await Future.wait(<Future<List<AdultServer>>>[
+    for (final int n in nums.take(2))
+      _hentaiMamaEpisode(source, eps[n]!, n),
+  ]);
+  return rows.expand((List<AdultServer> r) => r).toList();
+}
+
+// --- Hentai.tv / AnimeIDHentai (nhplayer embed) ---
+// API episode JSON carries embedUrl nhplayer.com/v/{id}/;
+// its MP4 sits behind a JS proof-of-work challenge, so the
+// honest seat is: extract a direct file when the embed page
+// plainly carries one, else an embed row for the generic
+// embed resolver + hidden render. Never a fake stream.
+
+Future<List<AdultServer>> _nhplayerSiteServers(
+    JavSource source, String pageUrl) async {
+  AdultSite? site;
+  for (final AdultSite s in hentaiSites) {
+    if (s.id == source.site) site = s;
+  }
+  if (site == null) return <AdultServer>[];
+  final List<String> segs = (Uri.tryParse(pageUrl)?.pathSegments ??
+          const <String>[])
+      .where((String e) => e.isNotEmpty)
+      .toList();
+  final String slug = segs.isEmpty ? '' : segs.last;
+  if (slug.isEmpty) return <AdultServer>[];
+  String embed = '';
+  int ep = 1;
+  final String q = slug.replaceAll(RegExp(r'[-_]+'), ' ');
+  final AdultFetchResult r = await adultGet(
+      '${site.base}/api/search?q=${Uri.encodeQueryComponent(q)}',
+      timeoutSec: 8);
+  if (r.ok && !r.blocked) {
+    try {
+      final dynamic j = jsonDecode(r.body);
+      final dynamic videos = j is Map ? j['videos'] : null;
+      if (videos is List) {
+        for (final dynamic v in videos) {
+          if (v is! Map) continue;
+          final String vs = '${v['slug'] ?? ''}';
+          final String ts = '${v['titleSlug'] ?? ''}';
+          if (vs == slug || ts == slug) {
+            embed = '${v['embedUrl'] ?? ''}'.trim();
+            ep = (v['ep'] as num?)?.toInt() ?? 1;
+            if (embed.isNotEmpty) break;
+          }
+        }
+        // Series card (titleSlug) with several episodes: the
+        // first listed match may be a later episode; prefer
+        // the lowest ep among same-series rows.
+        if (embed.isEmpty || site.id == 'animeidhentai') {
+          int bestEp = 1 << 30;
+          for (final dynamic v in videos) {
+            if (v is! Map) continue;
+            if ('${v['titleSlug'] ?? ''}' != slug &&
+                '${v['slug'] ?? ''}' != slug) {
+              continue;
+            }
+            final int ve = (v['ep'] as num?)?.toInt() ?? 1;
+            final String veUrl = '${v['embedUrl'] ?? ''}'.trim();
+            if (veUrl.isNotEmpty && ve < bestEp) {
+              bestEp = ve;
+              embed = veUrl;
+              ep = ve;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  if (embed.isEmpty) {
+    // Page HTML iframe fallback.
+    final AdultFetchResult page =
+        await adultGet(pageUrl, timeoutSec: 8);
+    if (page.ok && !page.blocked) {
+      final RegExpMatch? m = RegExp(
+              r'''<iframe[^>]*src=["']([^"']*nhplayer[^"']*)["']''',
+              caseSensitive: false)
+          .firstMatch(_unescape(page.body));
+      if (m != null) embed = _abs(pageUrl, m.group(1) ?? '');
+    }
+  }
+  if (embed.isEmpty || !embed.startsWith('http')) {
+    return <AdultServer>[];
+  }
+  final String label = ep > 1 ? '${site.name} Episode $ep' : site.name;
+  final AdultFetchResult emb =
+      await adultGet(embed, timeoutSec: 7, referer: pageUrl);
+  if (emb.ok && !emb.blocked) {
+    final String eh = _unescape(emb.body);
+    String? direct = extractDirectStream(eh, embed);
+    if (direct == null || _isJunkStreamUrl(direct)) {
+      for (final RegExpMatch m in _streamRe.allMatches(eh)) {
+        final String u = m.group(0) ?? '';
+        if (!_isJunkStreamUrl(u)) {
+          direct = u.startsWith('//') ? 'https:$u' : u;
+          break;
+        }
+      }
+    }
+    if (direct != null && direct.isNotEmpty) {
+      if (direct.contains('.m3u8')) {
+        return _hlsVariantServers(
+            source, pageUrl, label, direct, embed,
+            episode: ep);
+      }
+      return <AdultServer>[
+        _hServer(source, pageUrl, label, direct,
+            _qualityOf(direct), embed,
+            episode: ep),
+      ];
+    }
+  }
+  return <AdultServer>[
+    _hServer(source, pageUrl, label, '', 0, pageUrl,
+        episode: ep, embedUrl: embed),
+  ];
+}
+
+
+// --- 2026-12-28 expansion extractors ---
+
+/// HStream: detail page carries e_id + the Laravel form
+/// _token; POST /player/api (form, native cookie jar) is
+/// the site's own player flow and returns stream_url +
+/// stream_domains (+ asia fallback). Sources are DASH
+/// {domain}/{stream_url}/{2160|1080|720}/manifest.mpd
+/// (interpolated 48fps rungs when flagged) and the legacy
+/// x264.720p.mp4 — player-data chunk shapes, live-probed
+/// 2026-12-28 (manifest + mp4 HEAD 200). Highest first.
+Future<List<AdultServer>> _hstreamServers(
+    JavSource source, String pageUrl) async {
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (!page.ok || page.blocked) return <AdultServer>[];
+  final String eid = RegExp(r'id="e_id"[^>]*value="(\d+)"')
+          .firstMatch(page.body)
+          ?.group(1) ??
+      '';
+  final String token =
+      RegExp(r'name="_token" value="([^"]+)"')
+              .firstMatch(page.body)
+              ?.group(1) ??
+          '';
+  if (eid.isEmpty || token.isEmpty) return <AdultServer>[];
+  final AdultFetchResult r = await _adultPostForm(
+      'https://hstream.moe/player/api',
+      <String, String>{'episode_id': eid, '_token': token},
+      referer: pageUrl,
+      timeoutSec: 9);
+  if (!r.ok || r.blocked) return <AdultServer>[];
+  final List<AdultServer> out = <AdultServer>[];
+  try {
+    final dynamic j = jsonDecode(r.body);
+    if (j is! Map) return out;
+    final String streamUrl = '${j['stream_url'] ?? ''}'.trim();
+    final dynamic domains = j['stream_domains'];
+    final dynamic asia = j['asia_stream_domains'];
+    if (streamUrl.isEmpty || domains is! List || domains.isEmpty) {
+      return out;
+    }
+    final bool interp = '${j['interpolated']}' == '1';
+    final bool interpUhd = '${j['interpolated_uhd']}' == '1';
+    void addDomain(String domain, bool fallback) {
+      final String d = domain.replaceAll(RegExp(r'/+$'), '');
+      if (!d.startsWith('http')) return;
+      final String base = '$d/$streamUrl';
+      final List<(String, int)> rungs = <(String, int)>[
+        if (interpUhd) ('$base/2160i/manifest.mpd', 2160),
+        ('$base/2160/manifest.mpd', 2160),
+        if (interp) ('$base/1080i/manifest.mpd', 1080),
+        ('$base/1080/manifest.mpd', 1080),
+        ('$base/720/manifest.mpd', 720),
+        ('$base/x264.720p.mp4', 720),
+      ];
+      for (final (String url, int q) in rungs) {
+        final AdultServer row =
+            _hServer(source, pageUrl, 'HStream', url, q, pageUrl);
+        // Asia/fallback domain behind the main domain's rows.
+        out.add(fallback
+            ? AdultServer(
+                site: row.site,
+                pageUrl: row.pageUrl,
+                name: row.name,
+                streamUrl: row.streamUrl,
+                quality: row.quality,
+                uncensored: row.uncensored,
+                rank: row.rank + 6,
+                referer: row.referer)
+            : row);
+      }
+    }
+
+    addDomain('${domains.first}', false);
+    if (asia is List && asia.isNotEmpty) {
+      addDomain('${asia.first}', true);
+    } else if (domains.length > 1) {
+      addDomain('${domains[1]}', true);
+    }
+  } catch (e) {
+    if (kDebugMode) debugPrint('hstream extractor failed: $e');
+  }
+  return out;
+}
+
+/// nhplayer embed page -> direct file when it plainly
+/// carries one, else one embed row for the generic embed
+/// resolver + hidden render. Never a fake stream.
+Future<List<AdultServer>> _nhplayerEmbedServers(JavSource source,
+    String pageUrl, String label, String embed,
+    {int episode = 1}) async {
+  final AdultFetchResult emb =
+      await adultGet(embed, timeoutSec: 7, referer: pageUrl);
+  if (emb.ok && !emb.blocked) {
+    final String eh = _unescape(emb.body);
+    String? direct = extractDirectStream(eh, embed);
+    if (direct == null || _isJunkStreamUrl(direct)) {
+      for (final RegExpMatch m in _streamRe.allMatches(eh)) {
+        final String u = m.group(0) ?? '';
+        if (!_isJunkStreamUrl(u) && !u.contains('preview')) {
+          direct = u.startsWith('//') ? 'https:$u' : u;
+          break;
+        }
+      }
+    }
+    if (direct != null && direct.isNotEmpty) {
+      if (direct.contains('.m3u8')) {
+        return _hlsVariantServers(
+            source, pageUrl, label, direct, embed,
+            episode: episode);
+      }
+      return <AdultServer>[
+        _hServer(source, pageUrl, label, direct,
+            _qualityOf(direct), embed,
+            episode: episode),
+      ];
+    }
+  }
+  return <AdultServer>[
+    _hServer(source, pageUrl, label, '', 0, pageUrl,
+        episode: episode, embedUrl: embed),
+  ];
+}
+
+/// HentaiStream / UncensoredHentai: /watch/ page iframes
+/// nhplayer (live-probed); reuse the embed leg above.
+Future<List<AdultServer>> _nhplayerPageServers(
+    JavSource source, String pageUrl, String label) async {
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (!page.ok || page.blocked) return <AdultServer>[];
+  final RegExpMatch? m = RegExp(
+          r"""<iframe[^>]*src=["']([^"']*nhplayer[^"']*)["']""",
+          caseSensitive: false)
+      .firstMatch(_unescape(page.body));
+  if (m == null) return <AdultServer>[];
+  final String embed = _abs(pageUrl, m.group(1) ?? '');
+  if (!embed.startsWith('http')) return <AdultServer>[];
+  return _nhplayerEmbedServers(source, pageUrl, label, embed);
+}
+
+/// Iku.gg: detail iframes /embed/{slug}; the embed page
+/// carries the direct mp4 (live-probed hgasm2 file).
+Future<List<AdultServer>> _ikuServers(
+    JavSource source, String pageUrl) async {
+  final List<String> segs = (Uri.tryParse(pageUrl)?.pathSegments ??
+          const <String>[])
+      .where((String e) => e.isNotEmpty)
+      .toList();
+  final String slug = segs.isEmpty ? '' : segs.last;
+  if (slug.isEmpty) return <AdultServer>[];
+  final String embed = 'https://iku.gg/embed/$slug';
+  final AdultFetchResult r =
+      await adultGet(embed, timeoutSec: 8, referer: pageUrl);
+  final List<AdultServer> out = <AdultServer>[];
+  if (r.ok && !r.blocked) {
+    final Set<String> seen = <String>{};
+    for (final RegExpMatch m
+        in _streamRe.allMatches(_unescape(r.body))) {
+      String u = m.group(0) ?? '';
+      if (u.startsWith('//')) u = 'https:$u';
+      if (_isJunkStreamUrl(u) || u.contains('preview')) continue;
+      if (!seen.add(u)) continue;
+      out.add(_hServer(
+          source, pageUrl, 'Iku.gg', u, _qualityOf(u), embed));
+    }
+    out.sort((AdultServer a, AdultServer b) =>
+        b.quality.compareTo(a.quality));
+  }
+  if (out.isNotEmpty) return out;
+  return <AdultServer>[
+    _hServer(source, pageUrl, 'Iku.gg', '', 0, pageUrl,
+        embedUrl: embed),
+  ];
+}
+
+/// MioHentai: the player carries data-video-src (CDN
+/// endpoint, live-probed on the detail page).
+Future<List<AdultServer>> _mioServers(
+    JavSource source, String pageUrl) async {
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (!page.ok || page.blocked) return <AdultServer>[];
+  final List<AdultServer> out = <AdultServer>[];
+  final Set<String> seen = <String>{};
+  for (final RegExpMatch m in RegExp(
+          r"""data-video-(?:src|url)=["']([^"']+)["']""",
+          caseSensitive: false)
+      .allMatches(_unescape(page.body))) {
+    final String u = _abs(pageUrl, m.group(1) ?? '');
+    if (!u.startsWith('http') || !seen.add(u)) continue;
+    out.add(_hServer(
+        source, pageUrl, 'MioHentai', u, _qualityOf(u), pageUrl));
+  }
+  return out;
+}
+
+/// HentaiOcean: detail JSON mirrors[] carries the mirror
+/// player page (play?vid=...mp4 is a player, not a file —
+/// live-probed), so it seats as an embed row beside the
+/// site's own /embed/{slug}.
+Future<List<AdultServer>> _oceanServers(
+    JavSource source, String pageUrl) async {
+  final List<String> segs = (Uri.tryParse(pageUrl)?.pathSegments ??
+          const <String>[])
+      .where((String e) => e.isNotEmpty)
+      .toList();
+  final String slug = segs.isEmpty ? '' : segs.last;
+  final List<AdultServer> out = <AdultServer>[];
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (page.ok && !page.blocked) {
+    final RegExpMatch? m = RegExp(
+            r'"mirrorurl"\s*:\s*"([^"]+)"', caseSensitive: false)
+        .firstMatch(page.body);
+    if (m != null) {
+      final String mirror = (m.group(1) ?? '')
+          .replaceAll(r'\/', '/')
+          .replaceAll(' ', '%20')
+          .replaceAll('[', '%5B')
+          .replaceAll(']', '%5D');
+      if (mirror.startsWith('http')) {
+        out.add(_hServer(source, pageUrl, 'HentaiOcean', '', 0,
+            pageUrl,
+            embedUrl: mirror));
+      }
+    }
+  }
+  if (slug.isNotEmpty) {
+    out.add(_hServer(source, pageUrl, 'HentaiOcean', '', 0,
+        pageUrl,
+        embedUrl: 'https://hentaiocean.com/embed/$slug'));
+  }
+  return out;
+}
+
+/// Direct-stream detail pages (HenVids playlist.m3u8,
+/// Hentai.SH master.m3u8, HentaiWorld video.mp4): own
+/// stream only — preview.mp4 rows are related-card
+/// previews, never the episode. HenVids' playlist URL
+/// carries the slug; HentaiWorld's first non-preview mp4
+/// is the player source.
+Future<List<AdultServer>> _hentaiDirectServers(JavSource source,
+    String pageUrl, String label) async {
+  final AdultFetchResult page =
+      await adultGet(pageUrl, timeoutSec: 9);
+  if (!page.ok || page.blocked) return <AdultServer>[];
+  final List<String> segs = (Uri.tryParse(pageUrl)?.pathSegments ??
+          const <String>[])
+      .where((String e) => e.isNotEmpty)
+      .toList();
+  final String slug = segs.isEmpty ? '' : segs.last;
+  final List<String> streams = <String>[];
+  final Set<String> seen = <String>{};
+  for (final RegExpMatch m
+      in _streamRe.allMatches(_unescape(page.body))) {
+    String u = m.group(0) ?? '';
+    if (u.startsWith('//')) u = 'https:$u';
+    if (_isJunkStreamUrl(u) || u.toLowerCase().contains('preview')) {
+      continue;
+    }
+    if (seen.add(u)) streams.add(u);
+  }
+  if (streams.isEmpty) return <AdultServer>[];
+  // Slug-carrying stream wins (HenVids/Hentai.SH CDN paths
+  // embed the episode slug); else first stream is the
+  // player source (HentaiWorld).
+  String pick = streams.first;
+  for (final String u in streams) {
+    if (slug.isNotEmpty && u.contains(slug)) {
+      pick = u;
+      break;
+    }
+  }
+  if (pick.contains('.m3u8')) {
+    return _hlsVariantServers(source, pageUrl, label, pick, pageUrl);
+  }
+  return <AdultServer>[
+    _hServer(source, pageUrl, label, pick, _qualityOf(pick), pageUrl),
+  ];
+}
+
+/// Site-specific hentai extraction; empty = generic scrape +
+/// hidden render in _resolveServersPage decides.
+Future<List<AdultServer>> _hentaiServers(
+    JavSource source, String pageUrl) async {
+  final String host = _hostOf(pageUrl);
+  try {
+    if (source.site == 'hanime' || host == 'hanime.tv') {
+      return await _hanimeServers(source, pageUrl);
+    }
+    if (source.site == 'hentaihaven' ||
+        host == 'hentaihaven.xxx') {
+      return await _hentaiHavenServers(source, pageUrl);
+    }
+    if (source.site == 'hentaimama' || host == 'hentaimama.io') {
+      return await _hentaiMamaServers(source, pageUrl);
+    }
+    if (source.site == 'hentaitv' ||
+        source.site == 'animeidhentai' ||
+        host == 'hentai.tv' ||
+        host == 'animeidhentai.com') {
+      return await _nhplayerSiteServers(source, pageUrl);
+    }
+    if (source.site == 'hstream' || host == 'hstream.moe') {
+      return await _hstreamServers(source, pageUrl);
+    }
+    if (source.site == 'hentaistream' ||
+        host == 'hentaistream.xxx') {
+      return await _nhplayerPageServers(
+          source, pageUrl, 'HentaiStream');
+    }
+    if (source.site == 'uncensoredhentai' ||
+        host == 'uncensoredhentai.xxx') {
+      return await _nhplayerPageServers(
+          source, pageUrl, 'UncensoredHentai');
+    }
+    if (source.site == 'iku' || host == 'iku.gg') {
+      return await _ikuServers(source, pageUrl);
+    }
+    if (source.site == 'miohentai' || host == 'miohentai.com') {
+      return await _mioServers(source, pageUrl);
+    }
+    if (source.site == 'hentaiocean' ||
+        host == 'hentaiocean.com') {
+      return await _oceanServers(source, pageUrl);
+    }
+    if (source.site == 'henvids' || host == 'henvids.com') {
+      return await _hentaiDirectServers(source, pageUrl, 'HenVids');
+    }
+    if (source.site == 'hentaish' || host == 'hentai.sh') {
+      return await _hentaiDirectServers(
+          source, pageUrl, 'Hentai.SH');
+    }
+    if (source.site == 'hentaiworld' ||
+        host == 'hentaiworld.tv') {
+      return await _hentaiDirectServers(
+          source, pageUrl, 'HentaiWorld');
+    }
+  } catch (e) {
+    if (kDebugMode) debugPrint('hentai extractor failed: $e');
+  }
+  return <AdultServer>[];
+}
+
+/// Same-title fallback across the hentai top-10: every other
+/// enabled hentai site searched by title in parallel, exact-
+/// ish title + episode match only (wrong episode = wrong
+/// video), max 2 rows per site, progressive onItems so a
+/// proven source folds in the moment its site answers.
+/// Blocked sites surface Verify, never silently drop.
+Future<void> hentaiSearch(String title,
+    {required Set<String> enabled,
+    String excludeSite = '',
+    void Function(List<JavItem>)? onItems,
+    void Function(AdultSite)? onVerify}) async {
+  final String query = title.trim();
+  if (query.isEmpty) return;
+  final List<AdultSite> sites = hentaiSites
+      .where((AdultSite s) =>
+          enabled.contains(s.id) &&
+          canonicalSiteId(s.id) != canonicalSiteId(excludeSite))
+      .toList();
+  // 26 sites: cap concurrency so the hidden-render queue
+  // and the phone line are not flooded; progressive onItems
+  // still paints each site as it lands.
+  int nextSite = 0;
+  Future<void> siteWorker() async {
+    while (nextSite < sites.length) {
+      final AdultSite site = sites[nextSite++];
+      await () async {
+    try {
+      // Verify only on blocked evidence: a site that simply
+      // does not carry this title must not flood Where with
+      // nine Verify chips (absent != blocked).
+      final List<AdultSite> verify = <AdultSite>[];
+      final List<JavItem> items = await genericAdultList(site, query,
+              onVerify: verify.add)
+          .timeout(const Duration(seconds: 25),
+              onTimeout: () => <JavItem>[]);
+      final void Function(AdultSite)? ov = onVerify;
+      if (items.isEmpty && ov != null) {
+        final String diag = adultDiag[site.id] ?? '';
+        if (diag.contains('HTTP 403') ||
+            diag.contains('HTTP 503') ||
+            diag.contains('no direct answer')) {
+          verify.forEach(ov);
+        }
+      }
+      final List<JavItem> matched = <JavItem>[];
+      for (final JavItem it in items) {
+        // Card title OR its slug must match: series cards
+        // carry no episode, slug-style titles carry it.
+        final List<String> slugSegs =
+            (Uri.tryParse(it.url)?.pathSegments ?? const <String>[])
+                .where((String e) => e.isNotEmpty)
+                .toList();
+        final String slugTitle = slugSegs.isEmpty
+            ? ''
+            : slugSegs.last.replaceAll(RegExp(r'[-_]+'), ' ');
+        if (hentaiTitleMatches(query, it.title) ||
+            hentaiTitleMatches(query, slugTitle)) {
+          matched.add(it);
+          if (matched.length >= 2) break;
+        }
+      }
+      if (matched.isNotEmpty && onItems != null) onItems(matched);
+    } catch (_) {
+      // One site failing never loses the others.
+    }
+      }();
+    }
+  }
+
+  await Future.wait(<Future<void>>[
+    for (int w = 0; w < 8 && w < sites.length; w++) siteWorker(),
+  ]);
+}
+
+
 Future<List<AdultServer>> resolveServers(JavSource source) async {
   // HQPorner card proven removed earlier: no fetch, no junk
   // Popular-list streams from its 404 page, honest empty.
@@ -11549,7 +13923,7 @@ final RegExp _junkStreamUrlRe = RegExp(
     // (main file is the <source data-src> cloudinary row); Eporner
     // gvideo unsigned mp4 403s (signed ladder via /xhr/video/).
     r'videofile/|/tr_\d+p\.mp4|c\.trexporn\.net/vp/|'
-    r'gvideo\.eporner\.com',
+    r'gvideo\.eporner\.com|streamable\.cloud/hls/stream',
     caseSensitive: false);
 
 /// Old junk list OR the central ad filter (bridge.dart): ad-network
@@ -12733,6 +15107,17 @@ Future<List<AdultServer>> _resolveServersPage(
   if (source.site == 'missav') {
     return _missavServers(source, pageUrl);
   }
+  // Hentai site extractors first (Hanime handshake/manifest,
+  // HentaiHaven player.php token+api.php, HentaiMama DooPlay
+  // ajax, Hentai.tv/AnimeID nhplayer): raw title pages carry
+  // no stream, generic scrape seated nothing and both render
+  // rescues excluded hentai = Failed on phone 2026-12-28.
+  // Empty extractor falls through to generic + render below.
+  if (hentaiSites.any((AdultSite x) => x.id == source.site)) {
+    final List<AdultServer> hs =
+        await _hentaiServers(source, pageUrl);
+    if (hs.isNotEmpty) return hs;
+  }
   // 7 s: raceResolve caps each source at 9 s, a 14 s page fetch
   // was always abandoned mid-flight and its mirror never tried.
   // XNXX/XVideos: old TubeDirect.cookieFor sent html5=1 on the
@@ -12843,6 +15228,7 @@ Future<List<AdultServer>> _resolveServersPage(
     // and still returns empty honestly.
     if (javSites.any((AdultSite x) => x.id == source.site) ||
         westernSites.any((AdultSite x) => x.id == source.site) ||
+        hentaiSites.any((AdultSite x) => x.id == source.site) ||
         _serverHostRe.hasMatch(_hostOf(source.url))) {
       // Pornhub render spends only what the shared budget
       // still holds (no clamp(1, 10) min past the deadline),
@@ -13494,7 +15880,8 @@ Future<List<AdultServer>> _resolveServersPage(
       phRender2Sec >= 2 &&
       (pornhubClock == null || phRender2Sec >= 2) &&
       (javSites.any((AdultSite s) => s.id == source.site) ||
-          westernSites.any((AdultSite s) => s.id == source.site))) {
+          westernSites.any((AdultSite s) => s.id == source.site) ||
+          hentaiSites.any((AdultSite s) => s.id == source.site))) {
     final String? rendered = await nativeHiddenPage(pageUrl,
             // BestJavPorn: 'box-server' is in the raw
             // shell before any button builds (same
@@ -13616,6 +16003,8 @@ Future<List<AdultServer>> _resolveServersPage(
       // behind 1080p/master. Every other western site unchanged.
       if (source.site != 'xhamster' &&
           source.site != 'xnxx' &&
+          // Hentai: highest quality is primary (4K rows head).
+          !hentaiSites.any((AdultSite x) => x.id == source.site) &&
           s.quality > 1080 &&
           s.rank < 7) {
         out[i] = AdultServer(
@@ -17101,7 +19490,10 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
     // 18 s the cap fired mid-backup and DISCARDED its rows.
     // Playback no longer waits on this - onServer feeds the
     // mini queue progressively, green first.
-    final bool isJav = javSites.any((AdultSite x) => x.id == src.site);
+    final bool isJav = javSites.any((AdultSite x) => x.id == src.site) ||
+        // Hentai extractors stack handshake/ajax + playlist +
+        // render fallback; 26 s discarded slow successes whole.
+        hentaiSites.any((AdultSite x) => x.id == src.site);
     // Western 26 s (XNXX page+render+embed rescue stack);
     // Eporner 30 s (page+embed-hash+xhr+retry stack). A cap
     // below the stacked route DISCARDED rows found (Part7).
@@ -17174,6 +19566,685 @@ Future<List<AdultServer>> raceResolve(List<JavSource> sources,
   return all;
 }
 
+// ---------------------------------------------------------- MyJavList
+// Collected 2026-12-28 from myjavlist.com public pages only:
+// 1,037 list names + categories + claimed film counts, and the
+// free-preview codes each list shows publicly (5,588 rows /
+// 4,808 unique). The rest of every list is coin/VIP locked;
+// nothing here invents locked codes (Ruposh order: JAV AI gets
+// access to what was collected, honest about the locked rest).
+// Packed gzip+base64, decoded once on first JAV AI question.
+class MyJavListHit {
+  const MyJavListHit(this.name, this.filmCount, this.categories,
+      this.publicCodes);
+  final String name;
+  final int filmCount;
+  final List<String> categories;
+  final List<String> publicCodes;
+  int get lockedCount =>
+      filmCount > publicCodes.length ? filmCount - publicCodes.length : 0;
+}
+
+List<MyJavListHit>? _myJavLists;
+
+List<MyJavListHit> _loadMyJavLists() {
+  final List<MyJavListHit>? cached = _myJavLists;
+  if (cached != null) return cached;
+  final List<MyJavListHit> out = <MyJavListHit>[];
+  try {
+    final String raw =
+        utf8.decode(GZipCodec().decode(base64Decode(_myJavListB64)));
+    for (final String line in raw.split('\n')) {
+      final List<String> p = line.split('|');
+      if (p.length < 4 || p[0].isEmpty) continue;
+      out.add(MyJavListHit(
+        p[0],
+        int.tryParse(p[1]) ?? 0,
+        p[2].isEmpty ? const <String>[] : p[2].split(','),
+        p[3].isEmpty ? const <String>[] : p[3].split(','),
+      ));
+    }
+  } catch (e) {
+    if (kDebugMode) debugPrint('MyJavList decode failed: $e');
+  }
+  _myJavLists = out;
+  return out;
+}
+
+Set<String> _myJavTokens(String s) => s
+    .toLowerCase()
+    .split(RegExp(r'[^a-z0-9]+'))
+    .where((String w) => w.length >= 2)
+    .toSet();
+
+const Set<String> _myJavStop = <String>{
+  'list', 'lists', 'myjavlist', 'jav', 'the', 'of', 'and', 'for',
+  'with', 'from', 'show', 'give', 'codes', 'code', 'video',
+  'videos', 'suggest', 'recommend', 'please', 'want', 'need',
+};
+
+/// List-name / category retrieval for JAV AI. A hit needs real
+/// overlap: exact name phrase, or >=2 name tokens, or one long
+/// (>=6) name token — generic words alone never seat a list.
+List<MyJavListHit> myJavListSearch(String query, {int limit = 3}) {
+  final String ql = query.toLowerCase();
+  final Set<String> q = _myJavTokens(query).difference(_myJavStop);
+  if (q.isEmpty) return const <MyJavListHit>[];
+  final List<(int, MyJavListHit)> scored = <(int, MyJavListHit)>[];
+  for (final MyJavListHit h in _loadMyJavLists()) {
+    final Set<String> nameTok = _myJavTokens(h.name);
+    final Set<String> catTok = <String>{
+      for (final String c in h.categories) ..._myJavTokens(c)
+    };
+    int score = 0;
+    if (h.name.length >= 6 && ql.contains(h.name.toLowerCase())) {
+      score += 100;
+    }
+    final Set<String> nameHit = nameTok.intersection(q);
+    final Set<String> catHit = catTok.intersection(q);
+    score += nameHit.length * 10 + catHit.length * 3;
+    final bool strong = score >= 100 ||
+        nameHit.length >= 2 ||
+        (nameHit.length == 1 && nameHit.first.length >= 6) ||
+        (nameHit.isNotEmpty && catHit.isNotEmpty);
+    if (strong) scored.add((score, h));
+  }
+  scored.sort(((int, MyJavListHit) a, (int, MyJavListHit) b) =>
+      b.$1.compareTo(a.$1));
+  // Exact list name named: that list only, no token neighbours.
+  final List<(int, MyJavListHit)> exact =
+      scored.where(((int, MyJavListHit) e) => e.$1 >= 100).toList();
+  final List<(int, MyJavListHit)> use = exact.isNotEmpty ? exact : scored;
+  return use.take(limit).map(((int, MyJavListHit) e) => e.$2).toList();
+}
+
+/// Lists whose public preview contains [code] (reverse index).
+List<MyJavListHit> myJavListsForCode(String code) {
+  final String c = code.trim().toUpperCase();
+  if (c.isEmpty) return const <MyJavListHit>[];
+  return _loadMyJavLists()
+      .where((MyJavListHit h) => h.publicCodes.contains(c))
+      .take(6)
+      .toList();
+}
+
+/// Evidence packet section for JAV AI: matched lists with ONLY
+/// their public codes; locked remainder stated, never invented.
+String myJavListEvidencePacket(String query, {String code = ''}) {
+  final List<MyJavListHit> hits = myJavListSearch(query);
+  final List<MyJavListHit> byCode =
+      code.isEmpty ? const <MyJavListHit>[] : myJavListsForCode(code);
+  if (hits.isEmpty && byCode.isEmpty) return '';
+  final StringBuffer b = StringBuffer()
+    ..writeln('MYJAVLIST ACCESS: 1037 collected lists (name, '
+        'categories, claimed film count, public preview codes). '
+        'Full list contents are coin/VIP locked on MyJavList; '
+        'only the public codes below are known — NEVER invent '
+        'locked codes, say honestly how many remain locked.');
+  final Set<String> seen = <String>{};
+  for (final MyJavListHit h in <MyJavListHit>[...hits, ...byCode]) {
+    if (!seen.add(h.name)) continue;
+    b.writeln('LIST "${h.name}" | ${h.filmCount} films claimed | '
+        'categories: ${h.categories.join(', ')} | '
+        'public codes (${h.publicCodes.length}): '
+        '${h.publicCodes.join(', ')} | '
+        'locked remainder: ${h.lockedCount} codes unknown');
+  }
+  return b.toString().trim();
+}
+
+const String _myJavListB64 =
+    'H4sIAHsbMmsC/7y9yXYbSZMuuNdTYFX/rXPAzvAhprvDwBEEwSQ4SNr0gURIwi+SYAFg5q86sbgP0U/YT9L2mZnHBICk6tbtRSaC'
+    'AcjNw8PdZvus9/37ar5eL/6adwY/Fv9cdu6Wj7Onwma+OJo/3i8fu4f33xdP37uH/5x/fXmYbRbLp85g+bRZLR+603H3aLn6Or/v'
+    'jmfr5dcfi/WmM6Z/PT7t9Q7iNOue3RwdHrgs7Z5efj7Ibdwdnw4PD5LUyEVqM71I4g+9H/Pvs2VnuFouH4hg53z+fV3YJC3ki+7g'
+    '5bG47V0Mrw6iyHf755OrA2vT7sXJ8HpAV5HrHt+eHGS56Q570ylTK7+zYfTDX/PO1fKBCUxW32frx87/+7/+n87lbLXpmCJP8kDt'
+    'aj570F+s6XnORwc2TXTAKMnDlX3XyLY+cu/5x2p5v1gvZl+bVI7OTi8OTBTp2MYZes7ymhaq1z+Is6g7Ho0vD1Jju1eD6+FBGrn3'
+    'TMHRFLKdD4dVS/O0e3l1ODzIaNX4RiqfmcvK5fzQe1jMnzrT+b8Kk0YF/9UdLNfPD7Nf3aPZ02a2/lUcXx1eH+Bd8GfcvT4+vjxI'
+    'vP6ddY8/fhwe2KR7fHo1OcCYj7P/pB11uVzPC5e5YrD8+/ti9dC5WtzTYxR4/B7NxmGf3B4kmekOzibDA5PEepGGi9zVB+ucvHyf'
+    'd/qr+Wy9WReJLeSyczTfLNY/uv2X9eZX0etfHmTedfHps5g/U2v4M7GWP2Pru/K76EPvidaNnr+zeOqcLL7/6JzM5w+0SeOkwFfd'
+    '6l538u3b4uu8OOvRJvERj5DnQil38plm4e+8Grm2GzOf67DLl/X878W3eXF4cXgQmYQWYzqmfa0XRo9B/8DbvNu7Ph0exMZ1r/rD'
+    'gzy1O8a21dgDWpbH58VczmwS5zokH1Fc5L7LX9Eh6g4Op8MDl0fd0c0UE4l3jO1o7IzHLsa39HPvMtm6xFKwlWiPOSVivdULfr+9'
+    'Q6Jmdgzp20OaWB+O5iY3jC5ARkOe3XyktU67vcNjmmSEEReP886/gTV9n3V697PnDfOxIs1dse/L7sX1FU3q/Kjc4rfLX/OXVfd4'
+    '9jhfd6eb+fPj8vGP8fKRlm5M7CHGc+LCx92bK6JMD8Wf2OXVmSdC6/XsO+12kxV6jcd8WK66k8VD+LrBJvrz2cvmV2c6e6BJT0a9'
+    'jwfO0aN/PJ4Sv3D08mkNoyjRTzpk0wNLyz69Hd4OD5IkqdNfd24eNovH2YYYPvGK+Vfm6EaWuPpZ8fF2enWQEeseX9BwUZR3j4hD'
+    'HBjatNPB5FK+YpbkU/0q8m8TwtZLG4Rk/CTqnowviH3TZFe0IcNJpZn5mPZq/V5xe3jx8cDQOl8cTg7S2HWHo2mfjoHu+SSTjZbS'
+    'TuVf2Lw1qKVBs9agg0PipjaOukeHVz06ALTAw0+03ekkuOH09ooePSa+dXNBB9dgvF+dm6fFt+XqsTP9On+arwvnskJvFcSbD+I8'
+    '7x72704OLHbj5Igl14feev3P5ZfOyXJzv/wO0dqZPd13rn8Q76D7xE2yvJhsfsxXnYvF1x/zote7omOYuO6od31zENEz4Ubm5DMl'
+    'GvjMiSvwLyNDJF6eNjzqxfz5x/zvwvu4OH36Ol9vSFBvXlbzxvbFeYmJRV9N6B0mpkure0P8ni9omdOcT5Tnk/WJRFEi4+N4jper'
+    'eedo8UBixOZZY9pnN1c0aq7nMoricEWvS65MeWqdjwIDM+ZDf/bw0AGDhgBIiXPX/u6qUjIdF8OLM3onxOcujob02MS5+AJPwBf0'
+    'hrvXl+e0t2zUHY4ndzSJVAY/nn2vM9rYpYXqMaTZfFs8zR/n9ID95dM9TiLRoo1OBymV159lzBIhenO9SGK5yOhiej24pcMf7yBl'
+    'mRRpTdOXL48L1rq6wtbA/HDGjnvHQ/AsIZSm+qmKk8lUcSJeSsNvfhDfmv5Y/k2LborUREXjXkFK12c6WTG9tz9JWvju6JT5UsI3'
+    'TBK1xrAFPVFrDBxKb2htLy7P6KiTxBrSDVrR8SEdjjT2ojfglGD/RHn2od+/o43x2O3wNlmuOlPSC2moxNhi8OPly5dfIn7rm7Ar'
+    '27OYXl7RKtIM+yM6jDltmtGJ7B75BkL5jj5p6jWeWPJU0p5ai9DgoxcvK9IMhsuvm6U8WUKS5PTyI50m2ZQ92vckpa4ur/E2mjRI'
+    'HhR5lhT1m90WA4fMGLx8/bl8uC+OpkPSm8AvmRnlxK4uLy/BlWJZvJyOMutW1uci/qxrPdd0fv/CfLNwLcKiX3SrHwzOJ3QISEaP'
+    'h7JevX7vwBnbHPCOtAh+kszFBWZb6hYNIVM+xEmPmBZ0wHN+GGKKR5PBlNkkawU5bYDbi+GUKNFmnU5IP8lIIe0vvneIz3VYltdO'
+    'Gr0fo3rHy+qvXwXbBz5Puuc35zfEBvJuv9+74DtBH+gOJz1+MFnF1O8Z3MrLrwZXHU9eZgYmdkT/3riS04RHMKqOODJY5Nfpvidw'
+    'e4jw2E3lCXqJI07RuyVhaRMjxFKvE4ltuoeGf/VBSLXuD0k8kdDVbRV1WSuMVGFziRUKPk32UIiLPFf1Tw6ivAx5B/QQN9PeMWmt'
+    'YaUSaMCDz6Ri01tQNStNlZqvlopHIWnwnQRMQ4+ld94496obHw2GZNl40uhxpCGBeN4pvSv5ihh473ZKqqcqBwmp4K8TI+2Clq62'
+    'avT/nz9nP0kcfRr3WHU+u7n4RFs61gt6Sv0Km/zygqSFD+Sx1dbzf73Q2l3/WM3n6yVpiuFkkAVU3vzjaEmchS7CuekOfsxnLK/O'
+    '5+vFlwXZxIf9CY58JvwmyWU/ZMQDICktaW3D294ZrT8JjofZ15+dHrgUSXD6/2w1ZyPj9In46Gr2dcFbQyjhMPNOSGiVLo5hCZFd'
+    'IHuDtoLeCRce5M5hOgiV+X3nbPY8I+1lTtoMqTFrkuj3hSFbsU7smJTjL/Rft2kzHJIhih15cvjpM3GfhHidiYw1nszTiOQmKWOG'
+    'L/hTKD7OSMm9WxCLvni5J6UpNmmhmnXtkWo2j7CeyBM7Jsv2/hv9gs2Df+tUf+PlP5EEm/692HyFzhiTrCm/bgxMP3n6Pl/9Mf17'
+    '9vwMDWM6IY5jSBCw4eRIieRN5/L4/QRJsBvzXoJnZ8fHvGxqJbyfjPsdMhDUKbEJ3t4Gb2k4vcA6do/HZyPa54bVgJjEEfNtmyXV'
+    'TGhfQDUk/luMl9DqDoazl+8/aEd0rpff57jTbWqUNUGya37F6QCL250OL4hrkC3JD4/JTGG6KzdzpChD2SQdmOay/BuKMp2yJZHu'
+    'zDrHJGJ/keL8MC/IJBi8kOL9N+lYSzz5H53j5c+fL0/d4Xz+zP9mtmlYbKyRJ8Trp0NSoHyi7hPr4pLSzdM9PR89W2c4X/8krTkq'
+    'VMzWB91Nt8BzJPI4WdY9ubkgZQIH4qRHNlhMEoEvEpI/bMDFaUX37sfiYd6ZPhARVnkTWvOHOXSm7vRpPvv564/p/OtqvsH22Ede'
+    '9DNDCuPFlIUBGT5TUbtv+qesBV4fjqGXdj+PD2kfJKQZiILbEZ26iDPWTYOGXaqoMI1bDj64hlzk2UXkPLGbcf+MhgwXEV/QrkuI'
+    'hS6JW8MWOXx8fqD3Me/0vmEbnYBlNsREkofllo8O/qlurwJbFS6a6XXvirQNr5sWfiBRtGIyt1nhdWSoTKenU9LT3Xup2zr1kndj'
+    '27K6G2HEi9ODxBkZGo5L0a7JJLzrESM3EJL4bZ6/l6irEZVnVcEICZHbVEjB2cEXcZbonSiSC0d38Fvv3k3TE81sF01V8EidU35L'
+    'BievcJToM8OfOx2Ob0hW8jLQeuSZEr4mEbsuSf9jzXpmQdpnUdOIg84axIe4IUthIiP6TNQBGG2y5rnSJ9NCJ8Kc6xOEKFNXcpWy'
+    'rAeZD7HJU5lDeKn6vDx26svHJbYvE4j0IqULNm18lLL2YTw2869vq8Wclnn6g4TyunO8WD3IHZoFBFrndnE/X3b+hoA74i/WBTHR'
+    'sARk9XemzyvdXd0e3CMvq4IO7xQEunxhiW2cXkyvbw9iOshy5XPXHV2PBiKp+pMLsWbFqXn4z1nbN18/WamN2u7Ph9nTz8632df5'
+    'H4ePS/w74jdr5i96/BsuYtltdKp7gxM63rAC2OFDuttwSmoFMRNdRzIDukcXMGmSd03O8uQuJ7evhRmUP4nlmyvxiCjxybNkFIsA'
+    'yyO1jonJyQTT/EPjwTtHy68vpHP4vLUg57Ov4vaD+JVvxouHn92mMSwsxwV6tA58EUd6VrzRiyQN/CnLwgymtAXg7Wloxukuv3T3'
+    'YvH8TBLh8mH2q+hPaO9Z4uNy4XHR7zPXZQ3SEAc6Pbw4Ii1ZfnOLw2P2UoWKTLakKMfvWoPmbE6hIoMSLogx8rTgnpqOxmfs8eH5'
+    'eePDRPevAHHAKN7pmZcxXBjealDH0gKzzZiQui7DQyaAMtmMSufbfI7YQSMC0DgOzhV733djLper+fen2dNGg2JstWfEIq8Oe+fE'
+    'hsQxlpG4vxqdkk3suyOIWlod/nTmXROyr09o+0UVaoM5J3RIpxmc35CdRntDrE1Sp2QGCRsXJL9aM1k8dS5fvjwsvnYmL5v75XIF'
+    '5+XeORz+6wfZMPiC5H9X/mFtEmfjjzQJYtc3UC/bD10Nyjxx30uJ/e+tAe2LAQuJ4x5JRFIbTw/5SKbdycmEQy74ArtDf+n+K/Mi'
+    'vd7bd24W2bigCn4g08plFrnFJ0kZY/VGFg4QyZQVK9iduxmp+CRSjmb8J2S5OM5I8Zw/dc6Wi6d1kWbBkSs/68pPDhZPB+ezv4uT'
+    'fo+UaDj2xOztHOzx9scpcUD5DTTKfVolWDnE0uiuL4LwaGAPXOqT2CaqE+Ue3tBzMihc+gZZ+16yk6MzYqbwLYIsvO6sZ8IL+hkR'
+    'JdPlXzhSDU6HfZxJU5Jm03L8QuTBtCCfaW9HpkE2mLMFh1INWNX4jhhoyuol2c2m+/Hq7iCLgr4ZkVoiX2V0lF4eHn6xz3+2WizX'
+    'zQByHDzJKrRGo5EoF8PxNfNqCcoYsrr4K5N0J5c38HUmXY4ZOLefgK0TqPmQp+OCx3dRzoOkpDYIYSN+6TjK1b9pNbBr7Ct0HNMZ'
+    'kF72stYIvxDwUAb5AayRcSLSVca3cBdJDJIkAJk6F/C0YRc+Pf3id1CkuS1asWI9MdCtXKb+EMeOJUQiSZqx+gU2O+4NSReKicG/'
+    'rBdP0FSuV4tn0cHuO1fL5aO8dmiDBa0ga3xtbTNogKxeg2CpcPINvHzcyFJVAPnt8wUvFU2Vxn/8sv4xf2j7NKNd8rRQrT3l8XPS'
+    '1S8vL8VRd/gJLgesHAcMnVjiJkr201H35i5tQXxrNeWEjQSbSFzckWgW31McSzQqSjPd1rnx+ym6+pMF/932A5qgMFuvpJEzwHfi'
+    'oCCpZnaLiNx+gn6boKjp0Ifpc4pIuT4LdD56hGs2AFnpw+OpyvUKjXjv6wphXnmqyAQeQ9JcHIRWI3DGqorjaKer1gtjmkmGQZhK'
+    '2O+q0ow+XfTZ88j7AB5cfpYk86TI3okLkhR7OCVTHU6ZiI1cyMapO2xldyIM2huAa5EovkDSBYKNp2yFc3pBFMuR8i7sY5zIzvGc'
+    'JN30Yfb8TKebXpUuCqJTDy+bYnwzosNHx4SVnTyJWMlJaJWPx4djTL8+GCkUdz8WxO4hti4XZFxMfyxWm4aEt66ozX47giFmVxbp'
+    'Lg15GK7M/ZBEDLGD8dNy1d83BRI/1hR1F3Q3RGtFeyd1SS7SSPZbnMgSJjA9J4fgBMoS4sbTi/n7aflCesV49kSm4O1iRebMgl67'
+    'zYK2rY6ykg+xRpvx4T8nEpG4v5NEg22WtTc4xGPD1NOSaOUc5X1Wc73VCSF5QXVWq7EOyFLxW5iMyeaxU0e0d2zlRuUmOZ+v4bim'
+    'Lf1CklQoBW/2TpVsQHqWoZfTuxkds3HEDja4ifjC0z4cjI/oxWZKIQTPSL9ZzZ7hW6olQAjBVxIk5FRxSC0jYsMh7RkHLXR0KCyO'
+    'jdaU1JQ7zpYaXV/1RD9V4lgk1exrTCG8JT5hn3qjSalGs2wKyxkWD46I1Hn+O4bvRwYXn6lqZUkWFdWdh9nf4T3hBYmnMIOnkK9S'
+    'uBvoqk8CL/gRyUYOHkXSVeQqL9lcg5h4QWg3TpdPgX7usp30m0kA5yTxPD9PnsUSJeBQ0p90HuRvw6HkK+xZJc0BVVm9emxVx7+c'
+    'Lf7zZbXQteQ3ZYl/TEbwQxMfHPYuhli9SAKjJgu34jTpHo2ubuC/rFPq9Of368U9KZWIiOwjGw51GKE7HvZH7Kljxgtxe3N1ecdB'
+    'RewNZ0uy4f2pg+x8dq+sXPlFnXmItjG6Fp7On97KJ7Gu0fX0mLU74She96NxgWdN/148rl8Wm87xavbXS3iccFd3N/+bPIFONOxx'
+    'aI8voixoCuz4Yo6yFjvmYr74/uPLcrWbM5S8R4Rc4gM7i/nwxzTfixEi78RyLoY4Ly5tUArOOjJ6a4NXASHOT4u6r3CdPdym8uDR'
+    '3j15WZN6DpeauNAKB3W0FuyQp6nYIHYn0iduDyGpSQDeHg5IIXF6g3RVubA+XIQ3zee/U5mG4kQ9of/9c/mlcDb7LetPvBW5Omui'
+    'OKt7bdjey8RbkdKKD2/HkKNZYybDFSn0a0gRWpKHe9UAGnKUlr6uDCiLh/PwFI/Gh/gIqmAkFz5EPWnz6VeR+S2idoto0M+ENqnM'
+    '7IqLrJhqNnaSPISTIVooHQD+bZwmDdJsXaw7h0/37IEUj2ORmqxo8pDmareyc49JbOZqc6ckT49IOSNGeQnz0XBUHmYjrf3FJzqd'
+    'xjVmMH1k1rhWyX00+zovSFXB53qxYZ+xHsaLCR/gLl9EuW8Mc02/JYWNNmmHTMz1j2VT+Yls84GKfu8z5waySW2i1CV0utkMpbOH'
+    'e9b5xNHJ0ad5NzF6WZFpEWMaxjmEmUeDYY+TMWV5cFpHA7JCTCJ3wPXpnfWRYNcgWrdzTTuhdssIYb3fW/UGulR4fEZmruSxZUGv'
+    'dmY3FctUdhse6lrVbU3C/WRCGqI1GZLVeFSf6EVmhbIvOW+LjpOnqQv/PUe+KN2+YoSE4CpiuZpWYPTpsIYngxNwvA8D0lbuVdGI'
+    'EbicPW8Wf5Fu2N2fdFYgySPKyVQcnw3ZzyqZjYY/XRLsenrMKxJuxiQfIBO/0zlesayEi4ulZBxlTSGpAbVjMtoTK0nzJoI3grSm'
+    'VByIhl4Xvie2y582x/CI/3ZKCUJ7s6hHyrZDlQXrEkZ0I8PpqZdT0m9pcwx7Y0m9IO0CXBK/cJH9EAYMWRZ7vFfG+qwhD8r8BE7Y'
+    'LfMy2JKpLIxK/F1Mj8RrSP8Y6REZ6zWJSSVvB8yE8xfJXH3XlOz//pR650MSwPQG+r3pGasSmAGcBPKNlUQRo86C2NemJgHkkCxw'
+    'N1uQNjB52UBVKmLjmwGwXSFlSWk5P+l/gmjsygXZ81pvQYeW00eQOniIHFP4ly4GU4SCaBYrUt0fZ2tE5hf3s8qjVPjcN3JCD28h'
+    'jOn48Gcqn9BtJX/E04mWr4x+0uHh86/pPkj+uV60HMd5vJNJdM85H2IRQptQntS6y2u+g1IwilGO7yR2nL9Fmvhs7pvuETXLVTyI'
+    '2Zp5U/kNlF+pWyRNVT10eJkPZNd0ruYvT7CFTWIab62QLEsS6XAmJbm6phBn4m9k4vC5eDpFD/PZXxzY52iXK23769Vs8fQHXZfO'
+    'MZ7w1ZDWguxPfKKk5ujmYsS2FN+gkfmT3jlpyzHZ/YMHSMx7bLH56uuSbQCbFjtuE4dbli/keLV4uuecKDo9/wp3r2dPT/SPpj8X'
+    'T8Uh2Rokrm+vrlEcQISWEHCL1VdkfGSmqP/NinDq6LGPR6e0EXE8xpDPucYksXnw+xGcpLSC1tr35IygzEiLk+Ju7/hwfPqR16B3'
+    'PP5Iq5RL2n1mrIwOudCK6qWeCTVGlehmIXLVqUZi2fj+jLSwIHIjL3dKrcXm2R5CtiS0P3QqBKMsk8HgQpc7XHmB4bOInezI35UZ'
+    'xLrsU7KivmHOrpWOTpsAuZ5IrEdIWNzBLsd6zCHOGjYJTUWV+SKxaSMboOJ8SFQyhv79E6ehRHSg+ZIN1PVCEmHqcY4yW3hAh4Gz'
+    'A9kkRv6oZvHSE2vpkI3CVRorCZbpPytjhmRToLgnNwEObVQalQRvJ5wjEYeLXKcQ5aEUx+Z5IDdYklSmhekvyZz0SaTExAEUhzoK'
+    'eNRPDj8fJJFTB4CxvChbuoFxvEJbieq7avEQG2DVgZQVaAootMDfNheVAjkk+ARXxGdm8wZN+NWXLzXaeVTmypeedX2jqj0F+7t/'
+    'PmLvnbi9kZrMeZ7EaCRjxxvN9UiItqSTe2z2pzXt4w0SjxqpAz/o2M6JpTdtIWIKYRqlxMURltSARH2HUJiuJp9EkyoXV40WKDfv'
+    'JwpbiOx02pnfNAKHTYpU8IaHpQwxyRPSkRdiSVqtx13v4jMpSLF6ka3jidCZeCHDttx822VhWbF7m1ZExY1sNDcJaqkkKZHVyUSz'
+    'LHxFdpncSfO3iUvxTpPm9vKHlFt5PJspbaeJ8NbqWoCZ8uqYVCeRZP7tSTiexBsrgPDbjHSi6/mMmNaq0MUPc6GL0RWdadinmr7l'
+    'ZApppnNJmwuCKRTGu/abv9e0yJANWU5AJezxnFQy5MxKMG08v198pT/rHJWDQFGumYk4MXwB37tcGKNJi3AnyW94p/w1f1rMiWxn'
+    'ukEdDon91c8iM2mx9V2YTeWyqddeqEUgpxJeG9mzWQgTpZlWh/qMWehfLw/rqsZ0zWks5RvgDOHLya248zk9AwqVZdc5x4s0sSsK'
+    'PjEkTkisLKqGp4M4/Y+XxWrTEq55bhriiNUhF8sxt4mOlIcLE3LlSvrEod8gYreIhNmpthZrlo8Lga7yDkQDKw+Z7ORXqLhtKpJu'
+    'pwuWR0lIcSzz3vQRskRiikni3iDiiUi0/SjIFOGgp9W4XOTy6l2wqy6OhEYW4RhwHKsuMGvRrfIuH5vYpXJ+rFNe4+NILlA+wIaz'
+    'T7NyzJvd9p2txt9boClpvUe9TxKuGx9PznGiU86YGxwk7C1FfDVKXyMH283k7yV3fTrqo6K8O7j8jKCNcSrN8jKcG5uSnKhCal6Z'
+    'OKkWrWYp3s3vudZZSkYQzoMLFiUrUsVIquDl9cXksyTZjAeSc49oXGqhdSE8E/StKbzjZLTgsyANtminhTcoy78N6ZP0C3akSsXf'
+    'n5xYx1WgsIuPURQI3yK0NRebcCMNE+Bw4gkR+QVnHlFad2abMpgTm6Z1XPMdB7u0WbbVDPwg++CGJQdrYEhD0Coe8YRw6RRnp0KQ'
+    'dccDmrV3UZhbePhgIq/fXprt2o5CjEafZ8G9nQa/hRwm4pesyqahXMqb/ENYYhCpDlCeVf7s7WkEVhpSc2+Hh8KX6WqMM5qKieQy'
+    'J8+cZBaFU/x+5DcODqE66fDkVf1KjiPWev/d19akKPcAOwNgKeodeuAJbUsHr7444lLvP2zvrjh2O2i+vuy7CxuQDrt30dW8d05q'
+    'Ei2zsDqsgKbnzuebzs1zQ7ey0G4rk1Xj72JZ04Hs9Y+w54X7IkOZhk8ixWaAQ4vFZJpk7yNI+hTOReOnJZKCxLiNjsn6Acua1Gu1'
+    'HBfWj64QUJU71r/zQd0uupDZwsqi3Eq6JS6uD+GrowMvj5bF8rCOJV0PiZ78sMvVT+wuieDIy62va57uyAQvaDVjryO7RIKM4vk6'
+    'J10jemtcWr482TUuaktQGSwCP9ZobSLFq7FJGn7HBH7HcDCtj95WrtlJn7Cz3pAoJuOwz3450RvxWtih7mypZJYEOqePz5xUyhkP'
+    'IkcDgfpXLftTLKcyP8Tl3aaGb0MVHaf94MLCjgtENZRfpCTnyhB+SXfHmWtSF7U95bwuKacegQQyblhmIYZV0uIdR8LzV2c8f9qq'
+    '/dxW1FtFAJxkR0b0eNLvTaokb1YWh9cn7D68GHw6YuiVt4ja1go3LETY9CgAEB0XMW4xWFKvJI1aAqSncUZbYv2bFDVpqiK0f5Fl'
+    'AvS+jqbXUvPN79Sg+JkvYomRxrTVRDWAsH2Dvt/3xLuWmbMDj+G88fKAiAVN+v1b5nEyCaNYCsj3eYu41JW+69ll8EgWNg6mYeSs'
+    'SHNnvUwN3gKeGvTp1XLz9QeHCc/ms6d1EduoBTnwiUPZiouTARhhyEXrcifFjnlZ/5AC6AbnEPgT1EkK2AnxCn49qOQdTSTTfdQD'
+    'CEQornQZLYiGBBqZxYUlZhcY0t6ceppBmU7O48XEWU8kaOaqgev5jkUG8VkTlq0MR5UYuYgn7/2OhEb+JheFJTYVoSqwH1fFKuUL'
+    'xGwDekPczBvyyFuSAlrTZbSbPC5H1VTmkNnciIdGlQJUWdRqROPhjmaPi4dfwnsyshx4tVyuSjHy0Ng88VIChSxkYe7mTeq2QR20'
+    'lGxtIi0Xl0zDR7nmhaWxomQ4H/huSDjyXmWn8W/OxPFM6gJsey3q6wA7Uy4Yw4F0z8TLMmQh5TLJpQwtfnsd/L63oKnltZUp1+HT'
+    'JXvMutefoAGSRjSa9s/kuHJ0P/PBn6ITAlbKWxOJi+brkN8V5b87eaElWJDZdg/TJoS56h73pGFdFEG8l3q6gFYookvuRCHwkXkv'
+    'CbuDRIjFiQUQlFJBX4pDxhiQn+7geHovJUeU0gal8RUK82yi8cA0RE+T9w7pt4YMelaw5TgcGqWmNPvEJeXhgEJGaZTWaLE3v3PA'
+    'utg/OGODLL77hZruPjXFToW+EkUcAS3NvnoSzxWDJkmmMIAaMC1L5q8mD/l3zsL+784CL5aJA2ZJtnoeSxw24igeM8Ct2YT3ANUu'
+    'qe2XZp6S2I2NrEEZ0eXCluPt1Q5HZjtpsWHO0/V/vJBopHVR/2cp3ti9zhu/0nxzRsUAiI7WCyFqwlvB5e0pHJSljwXZ3A2yUmVd'
+    'cBKyi1zgDdVYcmGc6N1I1tRFLonQMJ3jFVmGnDdg3Z63VymopTJe7hFOWIzziihv8tzpnvYaNa/eGtk7un8658slx9Zmm85g9jhf'
+    'zYq49Yy8W2AhDSejKVegMFoDgEr4gpOTOUJIx6nfG5xx4mG/d3wFr01FczV/5rpRJvttuepMJPeo4d+3OxMJ1P9g8lx5i9pLmeD7'
+    'ZFkcXuZvkLMNcuqJqtdcp2lULm2d54W9w3VAkIkZAs/vpusadLdVRnApdm2g2DTsTX7MyFepGe8mBwS56oW+sp9K8RH7aucIxpyy'
+    'R3aLtznwVIqqyMCp+9Xrb5GzQEoqtXQQsvUUpiDI2mrMQvHjdAZ5YEZ0fgN2RH0GkvnV2LZ1Lz9moDSagBv4xzyRHfMr30i5Jz5x'
+    'GvyYVD0vmGF01BvTcIVL7OvTeAfhxkyZK6eAM+HEHeIkF6fXV8BVqygHH586mMjYtft9bJxE2qjtLQW4qgotP2eVxRR8XiVl3nU9'
+    'OjlfIYE3S+ZhSPhr8OYQ7Q56AYsCOrOXR4fCr9gLggS9Uv4x004y26QkBeYDgIudLDfzh8Km2U5S3csfy6c5/7LgPCdAr416xyec'
+    'noYX6V3cvRlPJ2TdwY19eM36oySUJOXeOgDzQyRtPdckYwCNIjZGxo3mHvXnnIfEYuqe02brWq2+xJJ3XiJhk2wtDski1UHczE4E'
+    '/G4RBt3CyoPu/sEe+JjxBOabSwLYU6JyPM/Dq36NqH2LaOXIrluTkk+eG2UVqJES+yllsKkTxs5EMkojNcBwhUxZplhwwQ2A+VBd'
+    'nCJe3+dUPSnESbuMSoh6O77BStpjZ4gcH7yMsgayHtBuVNwazh7RqH1wO7LxYgJWZ26dmDPq7+sx9EUIpf8OQZTSRk3M0W6NfJ1F'
+    'aES9ULs4V4Mq06mYJNLJZbqFhBFiKgvhAcPl308CqbimE370sFyuCmsqv0gx7Y1RgiUqsESK4MtMJOsOxevhXPLAh40UwAP4lVxR'
+    'ffEHMq6eXp51Dzz+XKzXtayIRjoGq530cqUG0Mfd4ZDYiYP60Ltl9xZblkgiV2+sQU5gH9mZ9bk8qB9vXRhkwG3PRdO1K3/f7lpb'
+    '8XfEuqQ2QJcB6u0cWC4MkwZPDC8SDi7rbYHcQXU8DcLA2/OohXrqNt7bKDPlSvKa9YfTMS+c4FcZiXykdJ65gBRQwyIbXQnD2pwm'
+    'j8UCivhTS2/et3jhbe2QWtv7tRLgTKoYDpFPBX/RkFOuMp4P0tE6IUXCercvJy0wgi1/rcQJba4eMhcL/ACKzuVFxZrFCicBc4ZM'
+    'XhjyWThFL9Q4LOhQSAYZvp480UF92izm6zKDgysUPJwOHFRK9MRPkLa/vC9MJrPXv1+r6OZqAOuz7uQCZRBkxQr6klffps2x7wBd'
+    '6BXHzhsXZn2M1EiS6IkwLHXyj28GwwBECHefF2xWnGk+SQxXc0acC3Gqo6s+QwHz9J6Wf3+ZMUw2sdxk3wsouVT5Bnb4McuV33on'
+    'nEjtTCJyFeDh4Rh9aBHUJTKGzbndc3l5LF+KBH9srlljkbL/OCAM0oENq/1Bt2LY1p3Cs4K4td1r41fbF/iqcPZzpDlGfsxozI5Q'
+    'sQPwejgzlpPqS3iwEu+zjXDRyJapAxuql9JInj5imZIda7QuDIUbvL6x0dIW66wSxyb+1VEg3/PF15/E5tMmsK/S0hTdUo39yBBH'
+    'xN5ya/5vTzxW8H+d7ZZAwFx9iXgbch05xZ5pXj68PD7rY6t3Dmia22imzVIZLnvDFmH+nvlUfGcGFRF8EelXKe0evgBGZLmuQokd'
+    'HYV3UdFwD75q0jQWftvN10KQmHD1BFcZ9sm6tHpSE6SjgOMio4ZrBmISWZcoZKrNUaACbFTCDe/LltJfsqqbs2ozYgiB0/4dqU0S'
+    'FoB2jL/ThEhDXoOll7RKs9iQnl8+awsco0ayuDz9NGEvNTsqslwxGUQjgyfbaJ10HikOBOlapiIYitPUO+mz4mhvGlghKcyp1/YG'
+    'WdQ9+Xw85Cyks5vREWrUqpErcMkGNlCyC2ByFzHtspAEvKpIwvFQ4sQdSXfwqqIQ3cj8q8Qtw/LU3uCu3bODGcp2UPshDhmPRrMV'
+    'fEav9XhyTe9ZsRbJ/PgwnH/Z1LNxQu1Aw71r0q2c00awtNL2ORagjrTEB3dsqgWUpKGIwuc0apAk75gAsS+TvAYQ3UCWyKyMjeR+'
+    '8T+jDp9d8ppaFWDb8syBOtlWl/MVMmZntOJFkqWFJg1KslYGK4IDQ0ZB5xDAkdSwEoHK5B+Qbr7hbPPO7fJxseHk2HoO+ulq9fI4'
+    '2yz/kL8PvgkcU5d/HUqrGPcERScXkKEBVBakP16dH3KuAd+BNi4x6Ix2MlcWdU7mD8/rTkhIWtLTkF5H3MAXjbd1/Otp/nX5sPyO'
+    'TMjO4b9mj6yFtcCWen9OTzjvgI8r4oDjm4szyfTiC9RJ40xhJvybJKXtRM/Cg5SZP5yJxFbr5Uz7nEhBO7pNbKe7bGenhJerOebI'
+    '+rgDa0jxmUD7YoAE0mTob+DDlHMIZ6zwcVP67VR+C4XrUC6UMF9CKmEaqcmYVEPz/MYMO9DwETdSJaseLnUTeY8hezUnS3RdeYy3'
+    '1GvJ0HXiSM3UhWytCV7I35mcpck1Y5m1ie5zYZ8PUVwsJfcJIBomZzeMfqUQfo7YyiWw5yIpW4+i31owR3Oy7QVj110D+vJw3B+z'
+    'VSQ+CwZ6Y4D7tOV69lYK3rI8rU2D+OSTYDvVXv78qbAxSH9Z/vrjekVGHaMOt60jnVtzPtMegL/RH+Z4/CfnmgixzWrxr86fL3Mi'
+    't11DnNmynHe6Wc2el22ATxEpeYjmcZYd8kStoOVEaEMjPkmBZkaO1Zt0Sa7YtNj1FN0GJn542HoCNxMJXjIAcgokI5kmrKaC2V73'
+    'zs95JTT++o4ZufqMWhNQAO56aYOmkadJcIX4gOqtieXwkvPEouCi8Onbs/BhFq3X31yi3bPUwiLUWjDy0licCgIwnwWIRBPpi/Rx'
+    'mGhUnxcXhpFZWNuVikfQpFbBw7bwYAEJg9oG2Y3WhotE0GKwbwQ2Bj0O0F+IrLvh8uULvWHGJr8kiUcbkUNnMbHLYe+y8z9qP/h3'
+    'eR16p/brKjwiSqm2K3JRXkOQZ68Rg3UcIR5MCn0kwqKaAEsIFPkNFw/3TVCvhLvE7Ka+Nc+ixHtnb2eSqRnB82B8cRJgd9NLTusO'
+    'XXDeNxNLM7F7Z3K0WKt/mU5uzGBIvQvO4BNwIYtSLeIRDIIwvkFZJ5B1+MInH7ZHrDTsLE2KV1Z+xyKEPkWh/VEJi88WOdyh/E2S'
+    'Kd0D5Le0yO/EkCNtP8t2TWZ7APFs5QGEApgionWmujZAQRheVlO/fFmvf/175986W8/TGJaUrmLrn9V/8e/dPbs3vKJQQShI0NYg'
+    'eeIQtlbIbTGaEgTQBP5tQltktXjiIOX0eb56JKn4XFhn3+Mw4MePxMeJCnywcFh0rGDAWxGYuWWgkWOpw0IftudfVQeteAvGSAv+'
+    'r3oMms7mLVLH5cIbxcDIAuRG7jHm30+KP0nSF0YVOucUPkmaiVx9KQoaDLhkiZGzUwDG4EjFORbj5TuK6iFIwzakPxsIBaXKXm82'
+    '1EMzspz42FmfgzqSR52HlGHG5+CCRh/gubLMvEkOUAW+MkJ30D25AYeu7GrDSj0tXWxLkB9XfolmS2izYcCklDYDTQHxARW2T3P4'
+    'xfDREOqk0G4Vd5/AtDt9+mu2xjFpzklmkndHF4hnZqEJj3VhYeD0ZxwwZD5dT4Gi4949IwhXG15CQDQvpuPJiHU1MQpDfAG+HaEZ'
+    '3opNEGvr97kTy3tp+jrNbUQCIW61l1W5AdCfSR4vDW2KUFMUMNXfTT2uU683nil9tzykpnFBShmdABDGeQIA0RuPBh9ZodRb6Ydd'
+    'GMqam26S/E3V4TVQ5Ql3FfFBfSSRIHficJHqBfKpRdf0Hw7BjldLVEwyT45aTY3UvTMY37JbawCtxKVd/pve+IAZA7jc1THj1PEN'
+    'OteHZFnPGGm4ubFjEXtEpNVoMnR/K/vgSS+UXD8DmGTozOIit5OGfY1G1Q9Pu9jt7sKHgvXDlXoRmogMXBsj+6bIXLSvEma/cVaB'
+    'SSjz3V2mXCVKnJc5MbDMDv/1NfT4JHGh4EYNFQdpiBXMM4uPgE0+Hkwn0ncGee/EIPkzTyTtA02xJP+D9sfddHrFofE3CAI6IS9U'
+    'dZVhcsGWJY0+zrDzcTOFnwP1jg7hHkky8d2j65Nr7ixQhyV+JAFlil1AxSH4zLZ0nEjnwAQuRbBfy9Dd3O8tEwBjl9DAm9WcuObJ'
+    'bHX/FZWVlWul8N69x6miu4bINd0mgGYu/Sdyh3/DTpcP9bi6TtuS7qXZGnuBOyRbhlO64wAeB1mOMHsa3IJI75OL4AI1SjG0DD0i'
+    'G0B6rmXprmale0I7EhvKOPykbVK5kylAygCiVMa4F+hn9dgsCoitfQ8gsOTos3YBUE5LMitAA8MctQBuYSAFxoi8Aw70W7Rtm7YW'
+    'rCIhX1GPBQDUAaJJWtAk3ZOrW86LBBHivEJkKjBRZDx9+7b8uhVop1dQ1H/XbfFKYcTqb0fvQl5QBLJ4z6PKS9ogWe2SgsTttwlb'
+    'JryLVrf+j2vvT6dAJv3x+OoTe/+kh6YJzTSdqqiWlDkZ5EGzburMBMGQBtmmNNrnh9z37llNIsGsOpTVFHAwBQYxcnkAQ9o7KTKd'
+    'nP/vnxRpTFBRket8MoJqjdpNhLB4Hgeb5YFsQvVguTzeSiqUtMkMfk5Gb0OycuhDVKX5XSH560MNkmwPMFJufR24rJB+DYn20YJv'
+    'kZMUEXZlN4An2+zo/Fbqa0K8+k06pO42AdKK8Xg05d0hWRMM8QSoT69mcJzhqHAAKwTRG5koebkuElMJKApNTIWy1RXqATjxWoEq'
+    'jU9U5kmrDuILe8khDyWEbsLAtbBGO03aZ1IskaM0hDOxk1yDkCTwJHBnpVAHqURKFbXCnFjWOBfGtKJ2ZWOiIfutBCY1jhjDOzPy'
+    'mQt+KiTVK6Pb2uj8fagb4CG8EWxx+K4ZSMCnQsNa+YQXG7jhsQ00xqRSIoUSSXLYB6HrU+FTwEqGLiYF45+YzKoREycya2TAT1CR'
+    'mrnQRjRtDz2YrV+k1S8DHId2UvvaTYUsC30wUQxC1S/X+fMdTpCvgyXENlwk5fvhkljaybezr5qubaI3Uo4bCYJIDCxrCrTIgMbm'
+    '6vvCwLkq13Wchwr2vJF3OOqPUaNIL3l8eMV6t3g0ySJgiB2S33IDHWD5t7ySGw1AwySVsLS4lusmsDNNMO0ShkouyAQtW8rqV6Hh'
+    'ngngfCxp3qRlt2lJ+oMLbM3YgEUZhfCGDdRDK77kXc/ltmmVYFplR0GFGIzCyPqAUVr1GHwPLU+0XkVALyufNHZDPGI8+sxLywtp'
+    'uJ8ZV2oqxrvDHuRN8W+ci3RNqnvn5rmgWZcR12Ut1SQUwyDRFv1QSFwIxLd0ZWfUaPj5rPtQ8TTgAOOhwiEK9+rMSGNSzWIjNS8a'
+    'WaThvAmcRh46cMUKQYY8AI625F7LadNQkvQ7M7K/PyOFHFV0iTzURqFPVajJas1AMQwvtdFa4lqwyCGBKxAqk48HB2kUc7cXE1Qg'
+    'yCBpUBBJVQVQjFge0Elt0b1acmxXXLuvvZQ4aUumBuxVObEW4lIr45VTDiLFbHEBvCUGzjLf8dpkz2X/pXnSq4rj981zZ+4f59cn'
+    'Lq06B/Ns0DmKEx6TONce7ol0SiDF4oMaxIy5TOwpADKH7NEAm9yGtIZew5pBJBnPmRPQBpuFAjr5OyZbqEaC9+oYf4WeZiQh0l3t'
+    '6a6Rh80R67Kl7Z9cpcVUnNRmmFBalSvVtPFAAW46eHRIVVVKekcyKtBqB//YKW6mV6QYSAZ8kdpwOMmmbIx/+UIGsdQP1R/JZVGT'
+    'UDu4VAe6Fp0nCa166RgEzAGRT8bGanr6yAfqmhiws1cK1LAGMGldViqGWCUz9zYsk6SLSIARaelEW0vl70hTQTINjSVR8vbUoCEm'
+    '/y1Tk6w1F1p2pakmgOQBBju0MvBkt/aPkPJWTY+Dcy1TMjf5nvjpzqhg8Nd1x70LdUJMLi95w6iSoXIKX4k/JHl1BnB0Z8WeKGA7'
+    'n4FoHbPslQuXdP+8GopKyCkTiQ93yMYJHSRfo+6Yup4JmTfZL3IBpDf2YMKvwk/rMiWM+nl+7DR+bXRfG313VLz9gNLjMguyHjnc'
+    'fCG+02NpdU86HCBv5RtrPjTj2poy10a4av4oBBSqtkXg8NIPES4LozWTsLv4FGRe3SL8hfTieYOuZaSoN+iKwBc4egCUWU1vS1zQ'
+    'BfROlsu5I7bbJlx1aRQo8woKl5OtW2F/Tu+3gj80ZutYmmRE+f5x7TvGZd0hCdFwmMEIH8c2JOwpwpYTfvFl+atpZwMm5C2ne5uX'
+    '1uJbRwiJOwVZQbOm8WQyYEQLTQ1oOGhMFhc1x816lxdJ9uN0fEzMpTs6vRY3n27QvHvSn/Jh1/gOPd0R2Wg+kAsOWq7xKXy8h8ko'
+    'zmiLKqccEL+NUutNzIB/KhmS0LYg0RxSjsXewFFvo5J2rfFa4fO0iW2Pt5KRDJe2amnZ1lEvSP3to0M9e4wFnb0atyrGzeNyBbcT'
+    'TVrefuYdUeAmLqkWkc60sJWy3Y5exIFmAK1qAB243YvZ6mzSWlTRhIAUy5YFy7VD7jApuAdADZXf2Ewh9m1s985DKgNbJHVadb//'
+    'xa/H5x9QZhAfFMqa8ZPgiPAZLDvucrgYxi+S9/k3ploJ4tDOley0qWbvrPXhGglimBOAksbdT1OAOQg8eUrSHX8jJqd2UI3OQW3p'
+    'UDOZpKWXJfByBehEDUeddigp2VXF8yrj/zRhaHerGZCxtE1BWeTH8WTMeQ06v8v59+9iaiRBcHG3NEhFbDATkdHLOYihZomjDI5U'
+    'wPekbm67kVmyZkGuo4cQN8QxcdS9HUrfOYmkRKGtbkaLuVjRg14D+A4xMOIAGgxr9FkQzkvK+ehmKr5gKTMxAZ8m81XOjUbNMDYn'
+    'PexpCUimBG0S+QknSRQaFLE6Ai1Ub/B5yBC7o2uyrdmq7zP8WDk29vkYgZqjxQNN1JitMZF7TUfm8Hz4kcWkXMSCF8zqFxy59EZv'
+    'b9GdzxPbr2DA9qSi+Dyvg4WJTIkD+4OGPDwBIqFRlw5SGcQ/mhkevtlz/Hr2BW2WsrSBQFaDQK7QiNnVRuabegy9Lb15nPgNGEz2'
+    '+zkNL/uUWL0I/HrRobS6iLKiLef7fXT07Pb7CBt1JxecyBZrjgSH/m4uh4y5zfos6Rth+DBElcW0q9+pT9okS/tQuzodS8UBV/ly'
+    'BUZAqGCG41MtjvWZ2N4mLmegOfFI2goH/40iBNVqEuVz4tlDyzrwGgBS8N/GB8CZQAmQsIunzsni+4/OyXz+sCYm68OD1e6igxi2'
+    '1iEQuI3W11m4TNGtE1x0dDbiaItgu7s6AcmbEDFms7yoINzLHvGtvBPRDpH8zi/HelUTEThRLS3VhHL4+y6Rw/nhSLtaowf9Wpop'
+    'cgtvEux7otWaESm5PUDExgUQnTTbJ7Tcya1eJCRI/vyTZaqS+8dae1dxhv+O+pl2Ro3SFKgZJjVA06buyfXJUEL0LI4C8gsQvPAT'
+    '50lbXBE3vpo/kE6IPNzNsqrYZusdukdWNNFBKhWyWeVbOefqdmGI8txcjUZcacBhG/UAAC5BatetHpoYnsAXzvOnF71p49wmKTEX'
+    '+To4OQI6Q93HwXUxrOrdkiJCpvjliWRhSXsGqCb7aFii0UTlC+dBjjkCgtxOFmU5h9NLhunSO9CBcDJNpF/BsHmhlSVTumHLeDoQ'
+    'er+7rTDvxVoVtORCawTpdY4vepxyIXey0FsuSTQtHed/iz7ZNN6V9GU0VPCjoA3d6ORGolFVgCqX7Ku32cwAgo/0tHVhbVI0YDgY'
+    'ok4NnNAYloszDmKGHAeEWSygajGd53LY0KSWO79ltZSxEIfmLwaHU+lpFwAAuHrHYNFR12dN93qMtiWIy36a9lDYX5FAx4rVAubt'
+    'g7ixTp82q5f7FshInsfVEx2O+8TEc6sgyj50XkUsAhYK+nJwp9zYa2UNKTi/RRDW5XaCXJkTJg08c61gRN87rqCJJbccXXMFYDOg'
+    'XPk0/z36AFt2W/Sb1eCRcniTO0U4UasW6Fba0VbTz+Pk98j7neTLx5fIiFUQa8Pp5VgQdWaxA4etUmImMlVbe+HNCHUFWV/YtFYY'
+    'tydPdBcsIWkXA/Sd6MoVlCO5iknBEAjIBCH3qyFn5As4E6k05YxIKBK7JS67/BbKFlvVXFt5TSFjr5TUAnsViUMBpWKZhF+hdEgf'
+    'ISQlcLmHqt8kwd83BctT2NI8AvcbTC45eFhqGmVRCV/AuSKCm7bl9Q00BPs+uo7oxtuPvifcKHncXktZMlPDMSLzj5jW5xv0pvRq'
+    'E5MIrmYxnq1oEdF7A6N1LpZP682yAXSb5tUKFHK4LD2OoEzrvs9/Z0jbGHJfghpUoZTTZy5JXTXvH57WLk+auxlhVB4Qde58LjOr'
+    'CO02rW2FShNdLr8QL09Mne1yH8HZav646x2UDZS1wlIxD13VzSwkCaMvDHNIU6PMahQSRKXjGFf9oMqKVqSFjZr72sPthZ7mRG1m'
+    'EZnit6eK8SjKI84hd8tltAj7+xOBwIxfnYgUteSSZQWBLIWM6nf0ScUxOUPKZL8/CdecxI5k6vHNaMBuXU71ipU4Yq6gmZqg+Nqy'
+    '88Tvz8K/uRS8Ak4KkdBKDH+HB4+8wFMDhFSKOO1/YSXiN+eg4R60leeeAXHwBDMs5meGeMURgdtIWhZgW8zJsJyRFdZsDCB96b32'
+    'YD358/aKU3Onw/GYPfRTpInlSdnBPk27J8dnjGRzPH/aPEhXVulAFyJZmWnGUfQ+a05Op5iItIfaoUBboQEG0ZJCZu8CiVrNkliK'
+    'Ngp1CaFyTxtT9o5vrog/kiocfIcawcpDLkAiZzfF2ZVATR7I6DxZCX9fVV4x7N/2OYvnz8PDHq/cn4fDz1wGOLi6FLDM8fH4jCPW'
+    'IWbRpNfEkW14Rptol9E7m5Lq1JBY60itAAMT2BnatgwqZEQZhgjVJpBO81CM/S/MjYRAnO+dW3DsNjIoShDc8RhtIkW8Ac6UQ2bW'
+    'e+G0DnKYK6tc+l+YmHt1YjsXTdoVkxkrK0YLMzi/6XPMgPuMhr6SQDzkvGuYD82JlQ3CuQZ6V/tU9hQBU1esZxLm/SMuzBHJ47Jq'
+    '08pPoXijCGGI9i7SsVXccw1pkpYO/OCyLy3ZsjNLRvq+tFMP2K0xXG3IFwytyFMXSpDxbG+QtUx2V6WBzmF30TO3VzfaZp1Yt/Ru'
+    'A9uS1EXFGoekldYlJtWpLGkipbK7Zti/8fJp/qvIDJjm43wd0uzUJVTPdENW3a5UuCH7tzX/7kPoKz/dLNnfupZMfs4vBcxZmhWA'
+    'zPn1Y7neEUKvN7/j5ujILWZFJaHdzNnuCZlw6JULzywdTpij9Do+XQ6AOO2FfsCdKAE44byQDmat5gXAgSu7PFbhr9KDqFGFxITE'
+    'AaRRsx4TlQqNCe2pvHZEtNlvTcPSNCr9vkpYqTCqTyWHUuaCLSaUk0QuIA9kCllo2G1+byUcFyw2e16G1dB+8UDCgLqWGKfks0ip'
+    'ehceXO9YGFt18scvvzp3P5adqzmWtcmaSag2U2FalD2a+/KTIx1HMuGiPCD3hDZGucpzH7t3kibOmzp+5tqL3y5/4kGT2lsXyRsW'
+    'IQ3NA+LwfhDSkRmI7bjuXC40PQY6eAO2NC34u1Co2N1fmqgdBdD5c3LRJ1VCawfwyiWUQAJK2D20Ag4ExOm7JmJ/byIXhxOR2uxp'
+    'Ros/uQPfs1wofRfqNVibfMdEgHAa7yvPbM7v7eiOztMHkKzIh+mpOxmw4zI9D/Qvbj0v07wGw6bjMVZNk2XUr6BIAQ5h8Vh4lxS7'
+    'wQam41Ailoc6MB8uxOOVxWqVWKd7RSyuFWLVRWxNremRIEuB9fmUxJyJunLtfJwbvbYG2Et6PyepJIOy0ny+RE/Jb53Lly+Lr4Jg'
+    '5k1Tj5VyhjwyAbSMdAqxkInVQNlB5uJFb/CR4f8Y/dInwmCUqVStKyvMY9JQthBNQ8Z4AAgRL2Kq/QESoxCKWcCshw9D7hgt8PUw'
+    'gSvCQEGWtXt5eAAcZLzLPSvdoWKrbaLQ35Iv6InlAt16+SINX2VRjUzpdd/mp6TwZg0/fAO5VDq6+6D3xIL8AUDei+FVjyt95SKV'
+    'nDvAV+0iez37slwWZiv7sgGdW+ssXciopK+06UR6QbJDf5OUU2DSQKN5fJ5vFBX4SXQOUoSLfTZ/9bhSPu4U4gHZnaqUpaF4U/vI'
+    'ZJL+78AqH5Yr0gaALkNKeomyKzCGtYCu+qKNdqZAnqDs1rh0S/s0+Kfp5WnnXNJbm0h9RYy4ci1cWAWFQrPdFrQfFzpxFSz8Z70r'
+    'wfbhC1SryQU9Ij4zeJ7lBu3T1fK56jU9/TEnzfYvbB5ibf9cfinQsq0esq4CVSWiDCMVcYsN7kCfSYU4MgzGPdKxc9hDDAIe3ORt'
+    'UHUADr5dLVbFwYC3F4nCZzhHAf0dDXdtQgIFfwLjZIhuhMQDXubcKpgLKLgFs6iRtzPawaTKI2NfgxJxbMKrU73RhDeHfGCJTnh6'
+    'cw2sI+3+yJhHhUPJ+DYUUvkGx/VMrFJ/4iwQ44nE4UdUCWXABu1xFff1DUrxkdV/dcP4tqPeFSf0nfAKAXmEOPHm5VEKU38VSa3r'
+    'nRR7as1kwe8DrXO10T0ScC6QHYiMDFwZTog5pnUlph/Sh/A6SFseL182DSAiYuOv4BSwSJCa0qx7dA7fFalnXN5HZ0Dq/VCJdj3C'
+    '4QsVgKl9gyxAB7PX4BFaTZ9bSSCFZDIkWljoicVo82arM3BO5+TD5EhFeX1O7rU5teaza04MAJz60Cta54YoGE/J21RjT1Fo7xzn'
+    '5ZQmcMwoAGhB0yg3WtkLvMEo6mYDF+ZmNhUcuUSqfVAq6BMefn1wRHy0gftbleIWMAv3F+ZqEZTUNbiEBb/NbYrnZCUgiVP4B/h+'
+    'nHocYLmOk8zj8YiR78kuASYtneIWr9+J4wlWQPKE8zNMaL0JzFsJfRhvXqVk301pPOyPuJJDBsYJHo4ndwwNKBYIGv0xfnRmk1eJ'
+    'uncT5fF6HC1QuydEd2B2coA6ispmeULzrpXBwRD6OwSmkFdQ1tJjLrac01o5bFEmDEcpO2Xx3PJjMjBPSCedLcjM/kUsD2Ft4kzb'
+    'DWorRUjM+n3RYzwtY2479mXiElz67HZ4B3bV/YyTATX2zwtAeZEc0gviZPPVsjOcf5uHZirBkSn5npKCKWnfpBgfn6D7Xpp2j08A'
+    'CU9DywVQj05Gf5JBR5/nKByOeOQF0Nh/cKuJwlk84oqmrieGvVBAqWNNmZ5l8dcCXk2F5T4+Pb4EQsz11fSEVpEGnlzR2ejKHEhh'
+    'Pj69miClk/E+bhfrxYYe5AHe2F8FMoqbMcdt8Sy9Zth5nGkkGLwOHcldhjaAY1bBBMGReF+/f4ryJqbHCe/izIaZaUxchNsFozIb'
+    'qL63N/Bx8RUaWrrU6hWaZ8gV2aY04OqJZO3Dy+agyulFaxdAQ0VmD1pXM2GjkOikrZW5qhs+YIgDVI8xshyWbL1BXqTiOQLR/HFG'
+    '6neJOknvmiNXsUauACOJv8EP8Tctx+khivoTDd16MCYdVd7lvNP7Eh6m7qpj82gbUrKJ2rIjBtJqoV51VXe5EwUrYjRieo0xYBTY'
+    'dxYn75kVynujorYFlXodur0owwxMPvWu7OAePDs2hKSiEJSAzH6bvGPy7f1aRvyEXp6GxsW21V8e6LnSSZkRkRFHj9176Hp57BC4'
+    'bAfpm+0V40DFhbwwpPtJG/dEG2jHJivplrGfBq7YdpirXPWizLzgNKJUwQTzPO6OL46njLHGYWifuBALfIWa5YS4dtJdY5cJxVyf'
+    'J0mygEZkjdBO80QtH6voGeiIWNUCt/tDh5VsNvZtNtWsVRKPLsbib8GRQhY559VA42SdNyYbpEYrNBY2pF1Ut9tZ1dsdmI4RwQcI'
+    'HXgA8VF26gODgy+g1fIF0v7kK9N4RMCMVQ2dfbPxhoop1aeaZb6hatJplqFUlSfaVyRF03f5Re5C+1qb7qOsuXm5q7WYKpdgFwRU'
+    'ePrmLDLiENxHBloifvOTVFD2C6z+gjA3sJPLzLcg+DQJT+3VLPhZ0G9Q+xMTe9QuxMxcdYBO79u32WLFzRfzpJl5Vu+Q9SerKWJZ'
+    'a+fW3NTb3qGBla2NO5z92nDqsozfbDkaFc3cvVYuKNJD6x3wSrRo4WaJxNnRJlQC3dozLUnK7naaK8E85q0Z2V0zqpzUW8WvjUy/'
+    '6eVQUjeZcKQzyKOyTXjcaHPr8vgdM3I7Z7TXe88B99D1HoloEjly2p4xNhpLQqcxAUE275iEf3NZytci0J6Rlt4CuE0IazMsBFk5'
+    'WzfW5WEL4c0JxAp2Wb2A3QvSfB/ablHQIQRYGsm8/AViePwWfKodAGkh6pUuibEat25GH+sl7SZRO8SnuQI+Z5FaJlEc+k3qhTFN'
+    'CjA/rxcod57+DXV2xV2ZykLZcy46AHeWeCTXrg4vx6faL5lR9gEQALUz06dC3TlHBmMcdoTmI0idOtXL2eI/X1YLWVD9o7vjQQsO'
+    'onJpJKf4eY2q6g1pccwX4ScuEUrT/3hZrNrpstxcOLiGGlULwFbCuWULGXWOt6foG2E0GRoOPk5wT4CA0oPNbPxeQlYI1f3N15eX'
+    'F3wUuA+cCYlASG+ADwPw/tef7obsOOVvjN8/vh7HRl7G3RF75sZoPW7Cc0ClQ6Ia8Db6Q3S7h6Zw1Idffe/onvvzhnYWBaYH/en8'
+    'c59rEvSCI38osAhMDvUF4vKwZu/Y0vu3MXFOpLM6LDLDp6MxeoXSs7ANHCDF6A0IZUdnVbGZB9rwkGGbceNsCYDaUwAlv9UckP0V'
+    'NvUJ8HgCJBo3hwVsAt5STMrN2cU1bMTdFE9mfzGuEhkzZJIUu5gid0KLM1824TsBzKog0XySPjrKCUsSHD0P3YLZ0Cti01QhduV4'
+    'D68ur7mAAKLPxyKCIJoEj8bbisBi/RW1HfoU5VRpzYu6R73qU8VNDNGCmJcFsoTvJEk5JpfUyHjsEeg9iRcfjvSsOftCliBGyQiZ'
+    'jREp6dd9YGMT+yId7ugEWSjEu6trJ6tmTfUetPZhsxR87gb4//t6QlZGQ6VWHPbviKK1AUup1mSNU3+SgItsNaOcTNxySiczZCR2'
+    'Tu/nM85y3APfF1ZbuwM6bZ5qwwV3A7sACGEkF4ADlYssrYjNZ+H9wRlIco+rg+6AM1APt5JutgMQroVcMb0TVoFUPManR98Y+kBe'
+    'DW7SY9NHCh/u75C3TL4ppbeDzUQN6W937K6mDxgxoG2kGVqPmzhrW+n8NxfA0QzSHT3mds8Daj19xIYx+xkiiDHidB7IspUr2p3l'
+    'PErQhJsn0hY2P769PIjeHe9Cri+2TlBQ6Gvn867OY3pkqbw8bOb3nNraGFEzkYEpBoAKjlNEwsNIzPPfzmsvaoSfcIOM17foAHRx'
+    'R0CRyxaQdBfoMTxwRkYCd2Uh1apFeDcdPXX0OK4ZKy1NaK7FSQQCAxWt/HfuVWOT54OnjhWnNNlNBjnCi/t7BDOkVWvqkp3taBH5'
+    'BOi3XGThAiF+viBJzRfYj2dnDCVTHoN/rGum1vpHI2e9Qm7jDsGxMnrgX0rgF/gG8KTafM9wnaOXh2+LhweggXqzi///0V8t7kmE'
+    'SmcBV28xAEMc/S+5tQAwAkMXBMaeQRFwRVTKrEhkJrv6xreMrlhTzb1glySpNFyNjeCIAkJDHRwm+3B6v3zY0r9wsxsiSq817ZUE'
+    'XigCfAF2LHesXvjwFTCq+SJNWzQtKxwNkiUzahFC/YgQigIhFwiVpPUrY/IP9W4l+7MwbautiSi5rS4mmsAk6V7EDlPA3ch1mhgj'
+    '2H5IAWOdxTri1gHEJSc99B0zsftm0kKq4nICo/EVeqko/pPEUFrtSOG5EBfgH2RplFobULGJhb1jJu59M5FkDJNqql8iuR4mJVXR'
+    'yTVxYYCmTKQDo65NHkdR0no3u2M+xOaL3e2B3q1BcPwt+Kiar7RV0SDeZBtaj6TaeiEF5iLueEaHugKW+9tztzT35P+/uXMjVGe0'
+    'sAU9XqTMFjXipxcAFTMfFFKwRFOshy7p1MctRMM9sc26Olu2ApS+CKHfDRpy3faOb5gdcGdTxFOb5HkxDkzhTbv/Wa1Mel+1b3D3'
+    'VGpiCw+A2WBO7G+KLglkgEovNHgiBVkwZjSCjLfmdMhA2LvmZ/9PzW88vOX0XJ1QGjAP0c4KYItoO6ggqVHoihOT/bFrkq7wUf5/'
+    'YpIlLt0RYuIMa4ky6kgnjXaunGuHotXDm5shl+MLcBQzeZnr5cOyyW7zZkeyNnyEwI3CqJeLlKmiEJaViszsGdjywHWzlXFgIgGe'
+    'SIJMT0kY4gYqX4E5a70QsKQM7R7Y0cD+lRk3ITFCIYdT9FeYZNpNKGWCPvH8CfWMvyDZsYcyWfkVmubblPlxslJbJR29fzViF5u4'
+    'XHMlCE+WLm5ClJ+WXxGvGiPPff6VGNCaQ3YMilDzhdc9Z+tm21Rpbp44dkEj5C7VH6G3eSw+4JiYkfwgqqhKdy5W8cGUOF+vyJ1Q'
+    'rjhmMxO3AVhXlG5DbR5lECGEhxV6tbhabYBX81oPihnQgKvZ1wWx0bPZX3sEkLdY//KXO9qBvNE/pMWmsSMgmceT41MGrdA+Jgpv'
+    'aeLsXRNDL2v73zkxbg8Ln7x0mCGOOZwg7qj1sybWHkiJFmIBxy9Ux5ZFs51mEIo09mJX8FPS8dA8XGqEkTssOShkSJT1u2rPZaHd'
+    'dsy7RutxizitI9eyuZOEXk6Nkct/XI5Mo/w1XyEpQOBykHkXFU3XbQ1Ipxhdj87Z53VxDGRk6Frsv0UDEKQ8g+lJ7mmmLdh9Ch71'
+    '12K9wNojW1cDLm10kxzvsPa7MjDD+C3TzfJ5vy18Szt7yrlhcoWi7+FNAFI7/8jPLF95Whn9eRK3Zna5mj39XAtaakEWXFFaFOXq'
+    'MiJ3ToepP0KzI6gUzP5dqNj3kVSUxSmxUE2A/p+S/oT81+/I7KilREH1WP9Y1ls1FpYMzX25041UxNqoBW/RJA2C0sVSL4k47uH4'
+    'vM8cV+549+F0Pf85W5RvgovAnperTWFxkvjLcvnVCimmvVPx+gymg+syoIlyfg5sOqnII26igU734exg8PLMXs7+4juggHaYG3kS'
+    'N4FoxWMvCjr7caTw1WuiQx6KeegBJRcn9iHtP38HRRKMid9JkenAu8Ub2pmAJaJ4QnmaKcE0VHSQ+fA2QVcj2DQYNPKhAXdvlDQc'
+    'W5xmHGehhETTjtKI1rR322nmbRrnTNG4JalnZbPeh8XT/TcIK02CPDkbT7jRoFxALQXDs4y2QRcw3+Qiij+czWlrBLyg3WIhSVzB'
+    'P+six+7HvhRdoDYyAJKMnZHg7zPCrw1Q7cFp6QPipkuztydgaQL2XROQnBnig9LHgU6qArq50NE0VRbpXQj1wr55cwru3VOQVhKZ'
+    '5taijFYoI1aAuTDj4nZqZKOcTU47Z/PVzwNiQyQ31sTvFaHJueJychsq0HYVpwVPuGAwRFrKEMVatxs5bSiXGwV5R/+XMdry0Esf'
+    'oQ1XR9Llzpd/NYHfTL4rW64pMvR8BYEqteSQ9AKuEGoeuTwLFofXmtU8f4245bBCrbY9pEN5GRj+eKlWpz0lSXgBqw+IekIqjj6M'
+    'aNH+sZZsaJu54jWrc8unJCBVRppawdmbc4OJa87d4YsMzRL5DmnVJydHvKR7ajQZHNntq+BU934SOoTFsW6OiEHDBpzSdoT8Ob+X'
+    'gH2VwHB48pnLEi9OwXpouaRM1krcOQ66Tpwpu00dSG3m/2Kmdz4XzO8GDAao4Qch8qterFqCoSY9BFU81tISxoTnC+dDYkT8GjUg'
+    'Xph3Usuz0F4jCmSVCDyC2v1Dfc+A3DifrxFNZNfAaMH58wUxrTLMWJY/vJKKvbMjvZxLtQwzaUOfZEaOBBKxpDOZ1ebwHvV06GZI'
+    'kqKclPrms6yaTq2u6ZjB23MBoTWGIfkG/HL1QmGGYu/0jknLocudwmlA+0qLS7K7AAQuLobs3Z1c3gwZxfXyGjV/pN/fQGkkgdMH'
+    '50dMqnc1HnKX50A+5D9ZW3u2/nz2AuE2e1huAUxOFg/lP5JcJ+JxmvQklNHbSW6gZp0vkpAFRbZPoKxqbn/BwS5wmpJ+XQM+vKUN'
+    'gpakcoFCBTwM4hh8B3bD+ee7MbsI+A7smECE8XcPJjvdZEWGgyo/DEC9hQyO7XEzOj5IYgVXzZFQcESnsRpaMP5LDAbEMYF4uoO5'
+    'lZFyTufDqWM+gxivyl0GNAVrzaRbC4m3D+FfdRpFfrsRBGnnNEsBS5IiX3M+cpwLTvbw+eeh4MbyEUDV5PD0lts4hWwOJH0gWKbZ'
+    '2KSUFWWixzZ4uZafZwGW0MBX84nLrz+cL7npx9P3l3nQwwDbN31CXY7c776nkCE4IqUBpiYzc6Ot0kUFYDotrUoCAlSigMl07j+N'
+    'h0OIwA8s5MjEmD90Dp++Ll9gyK6LJHVFqF4Zk8FP83tCqJb0iM2v4uJ6xPFWfHoUdfZw5mEyAhUTRwzfoKgfnzG9vjGDpB+03l7t'
+    'pSW0DE100OYrfDUxOUQL+xMkint9TLLLxbVoxcWYZrp9M7IOxrPFPW/5NvB4rdI82B4CQZlFJbQnWZuozDQxEBY4b9QkAq3gXcxD'
+    'dyYvm2+LTdvKpBNUFgftzriuu6kLRt9FO0Mh4rRdpLGpEEFKIWpNOXEAXpk2oEV4uNpDVQ1fZNdIvMAb0VSQ0y2Py03qkQWPKC/m'
+    'Ycvu1GR5vEXeNshLMcOOlRV44UTTf/MoCm3cslBR4XVeRrCkU5u8Sdsx7ZrDqoYdEI4KL6xT9cxzI0O0Icw1IyyLY4W74d+AF3n/'
+    'gWvHBj+IHB0CMqORzklK4tefhX0PRkMTElla/CSR1BZFpOjz8JfzOU5G7xseCazgmgxjZIaS3lrskOivKOEApZByywCxZumsIjkI'
+    'RZYcHspyizTDmzEcX2mXBGZqYplImY1UOI8w7WP3zScsuIIKBaRaJuW0lIrLzdFILrdaZRWn4rDI8uRDvSSPH7NRo6cMVrdS0fg1'
+    'qQWKQD7dvIA5FQi7Nf996wfj0QQ9ijP1zALBhlOq0lx6GQCETVLYrIINJdEH9hvBYabeGRIIm2WnlKooznBlMYhKCW1UbUV0wgIY'
+    'fOpds2aiF3F3ev6Rq7P0hmFCADfWrriXy/XmQCFBwj7gfi67YPQb2CRF6DugKNa5anpR1VudiU1JIVwH3er8F7YeIpG0tOez58JA'
+    '0r0P3kWax5RgLuLTjkLkIDaiv4NhSqQyVhREJClhIqWiILXa4mSWhiHcjjW43ncoFPt6WxXit8xNosaS9QnTultCmt08oxQpFNq6'
+    '2DQKbWHgNor1TrjB9hGAk6yXTy+f4Fb4PuJie2Rv4pFWK2SlhY2qubFyrAWNrZ52FLlif85P8PpXVqD0svM5d93MEu3H6tLot+ja'
+    'Jl09aK8lunPUJ5XUEinUPicLNDiKrKS0eKNYnSZNfms+juZjdx7esl63Xr8usQZkHcHlDJVUEIUTCbqjwEJwJW3IWo5sOR8pqzoi'
+    'LUswbrDjUSWyXKH6r4QbrucrS+cbYDshjRPgGoPpFav3fGHy0GMys2n3+PT4nARl0iIoWfp5M8mrWl9N2wrCB7lt7PNHvo1U4suN'
+    'jBWA2sDsT9DqlJ2A4Hkdn4+jizX52IImKI9YwWkU3IHqin2S3GIoEezdONESR4+5rNG8OTTmDb3nmrfb4O+NtpGlm7DgMKZHpPO8'
+    'd8vpZKyXw3fEX6HxHHzM0GY5KSyJeALV0CErqNkAJDNRS8HcUWRSq+lA/7sUgJXn6ApCe5p7PBriZMefezQfF1Udq7iwO0nyt+eB'
+    'M1e1ZXy1tUWz/dThGMWUiKeFpCVV851mrLLWjfQlpKy/OQ/XmMc2NH9tIUImVJk2NbrgQLPE77hcATIVHn7RnaKoor/4yvybDNVW'
+    '6WlrK2j5S+/qTpqPyQXAFOQiCxeue3N8c8xZsPpjHGqxyd9VKVUv94MuxLD6veNj6eDLEgPgG4LYY6EdkBLgE1NSabb1yHzU6gAh'
+    'kEQpsqRP726v2EWnuUdOXQGZDQCGpAeNp0cn2N4lATCJOM404Lur8kqc6JZhXHsoKYjCqkhpqWdltTEpb7c6VbyOaQRIc2kKG3ph'
+    'oXjBhyoGqwmGaNbKj+RMi+S+11FzmXT3zWj7zVxOptf0GlJBJ48DPmvstqhqSmAjzZHdZ7kv9hSycfpezZPDh9/aXLpgJiRooSFn'
+    'Jq3WmzsAoAkB/yRL8/Y8TmbPz7/IpL5v1VTkWXvDtDZoo3JYumDmCh1NLE9bmGShMhR1+5PBVBCKcMcl6fumYnkq25lQVTEqh0NC'
+    'ba/1CkpsQoES8jjkwoUJGv8+2o5h7abLGVmBT/dND1urwo8LgjTjxOeh15cRIZRx3usVQ/kJsvB7Z+B5Bq1DwnvLq2MWvRnk8dI4'
+    '5LObECNSIGMXJ0xuTotYFgZIIkXjlbcpdfcoANXbVZAj9RRWaaLoFSnt+7RqLsnSN6eAV51Wml771L2i8ZUrIcueeGUItBNlsYzW'
+    'T4TcgMApeTrMItf0KpHjtt6QSrESZjCeQ2U5XJOaTiLiFadqY2swwilapfBnldLpNI6VluVHRrgpRCls5vPl7H6tMD+8vSRQEP5k'
+    'b7mWOQETrGq9lXsvvcbygD/v7Osj2/0jDw7HALTRERNN1RMXx7EUebONhpgvg8EmFpIUgrFTr/ck1flpSUqd6NLtKr9trYYV10yb'
+    'Okde4ru5kypQF8nfmQ9FoFmgqT7N89n9r4LOQKs5ZFOJLMbnqEEA0hwuUO6kFymx7itxTAKENGFt/IpxIbbpMCzky2JD+7VFro0q'
+    'H8CwxAjJtBVkaAwR6noAMKJUNLsJ2FyMQfFp+cINgthTbVr4gq08q9Be02UhnV4WM1Ud2DH7FzKs55ezBWBV+wk4ESvTiWrvyjyT'
+    '9B5v5X5ifYAob44coDPw0oNfiZMFt/qWsUcLp0Xc62kW8LbT0DQ41SYaenySJGnRqiFtpsY2IbG0RWgt8+wYmiIgk7jzAVQFuYh9'
+    'V3shhK9sSKMwtkmxTDFHspeSKO/xusSyTVNkYnDICl15BGFFFtILbj2yFRpD087qP3D3iQA7WhhbvpzgzxdUniyNQ/a4iV2aOq/Z'
+    '1A7lVZI5TaqHTdWNFqc+MeH3Po6jaIv2aPG4fFoWcWqLtq1RumQDoirqQYxAFHAbqCF4m5XcSLy185tB6H2MnN8WMXVLkcHjqhhS'
+    'OLSNJEUOiBnEwfiCNrVcGKtBEe/EewVcLvnKx01iJWAAc/WWWtOMm0kVf03LklASvbfBSS8g4DEYEWl94x6jBHPGcpTRIWHENOeT'
+    'neSD/I5zW7wiS5qnuiZsg45fyjSVtXFeiTsRyIlvTiCA/dW5iawFDmXtkCCdVjAJpLdSaqUQxMXa1JYeG9nG3rQOfLvlkwz/Svfs'
+    'sh+5pDEyv8eFE0bvMgWjNaH8GYGpBsm61Zw3Wwg1t6o0Vjk6vOpJslTw9fEOjhNNcbW+7PnEWzrN9pCzTK69cs3uRSLMYtVDiE3I'
+    '2Ekts5cLoVL5wji7h5iriO2gwv82clqzI68Mx52JmWjPmP49DyDT0kznsrSf1AEeG8B3+CKuv5P5EyCSWbEDYCCqwdK42EGiXnx0'
+    'xamh3bOrzwL1JnfiTC6AGCRfYafwBWwpmjqwn5aPDdgx9fYjCTcxxSshh4aNz0vLcbpWQ00p7khVfYPuKDYl2bNcq2Cd1/5j2Vsz'
+    'khaMr0Qmtl7wrhlxOIgBmhi8KNc89cxUaEbjxcM3fRU1v9rt8uH/okXJ5KVrX820+/GWNBzg/nKql3FipLASefSJWwzJjTiX52tl'
+    'JG7Nucm2WU/IBSc0R/4anz/d8IzHih1mQ72cbdGw76DRPmzMuTIAql98ZIBNoZnpps31YECna9CS9MM9B0JOAqCNAgNhvoHSJb4R'
+    'yxmBZNCyg9bo/rXR64+ANvM6pihsJqySkU+IWf47d3jTi81s9atSRkhJ22rmd9T7CCjKLn/SmxbUoLK7F5Dg5MLzT2xOk188SZn6'
+    'z4IUyeLk1/PTcr1YN5twMCpqaJ6Vhwy9PNO9hCQzVeM0qk+q74etCL2U1HqTFVtfbcOAlDUmELYk8/LgBgtJSwnjgHySrCDmVlEo'
+    '8s2gwS3+hfp7WD+1VGXk79Twc5pW/fHh9ZTjJmI0AtpOQjS5Uu8zLAJOPVfgh9BOcO5I1YFkvq602V3TnRkE1J7Y0K44Un0tuHYL'
+    'mLg40ghQS52KkU9SkI4PLwRSsz8iBSlCRgFNtrf+uUa7VIFQB7+WYtFmH3SbFbVWfa/0cS1kV7lIJSnxjdEprIdUzO+E9rVwTCPC'
+    '3buE59Hs3tBodb6/ywWzsNAOQkr6I1v1ZwgtJBj7wVSRvdcIohDovR0i1FiVrg/CILkZrNbNlC0tuBdrbMM+yZwsveJLn4ZWUZPQ'
+    'KqrwPt/VBrFRG66lWlt+0E9ECyFhYnw3B4nL9IKEF3+TBRbluCJfV3/AQdVmA92GUmWrWvddJTw0I4ZSfMdglgd7BfFZD8y0QmQq'
+    'xPx33eGwr/zknIN3bG8mwb2UKIqVTiMwPjGeabiyEHpduKjWhq2sh9plcTBJeDUwIuc1tYsf0Ti1+QC7sqGKsrgRhVZ5oudUz2tk'
+    '5dOatCyHZJIl+ADCfehqTDZPUWuS1noRYUsGZUB3PFZqAJRGERlJiFagf9XVGNXisg2mtKeQMcDQzrr4jH8CyEVri/q7aenV9R6q'
+    'ORIzrrg9XVU8JvqpllDFatoDH5EJL59apVOxK7ZVs6bVqek/RpHxxPxECoe4KxSkDhVlXOAK8Gqm9ffs+Zn5fZoWO3Zed/o3m9Z/'
+    'lD88kVIH0uCvR2PO1iI1cMghLayrI034enKIgFLUoNA5/NeGthttwMLa+JV8gC2KQoh5ygDwr3KIIaM5fu4rgt0wuSblVhZX6oo2'
+    'jVbF6wDN2IUcsS5upIryoPExrRzxTh5dgtprZjNJ7ouGKGbcztyq3CFmh08fyX5HHSM+EUbife90RKCPdkpgCEdHaUdj25r/rgC6'
+    'KTRG/qR1kE/Pnyb8qV/HwmcDbAQ2GTKvXlZfEGxuLZFNkm2WUH/CPz+ec4G3qGe55ntn5YaWakXZ4JnhA/WPtVYnds6h3djM72Dr'
+    'BXtLAOEAAWkRML1EV08g48pXoX1tML3iiHfyI3dveCz7DIUwH0lyaVaF3KISrvat9lXNXC+pJyaC15Nr6UncuwKPJTtHLjLX7U+A'
+    'muHCV3H6QYH9ew/Lp3lntuGSvsLbpGi6FXbB2qk2Xpbr8ob3qkhbdLTm9Ncki1Sl55db6VRIY01NUctq3cUXD8e9zwfAA5YLa/SC'
+    '7AP9Ci7AHrBvs/rwpTamHRl8KcG29bQ2YChQ51Ms4CW3FBUFCfh0l/xc7IKzNoF6TLcc85BtwlUr6ILbjSuNPXlEMlC3N/mMxfws'
+    'hf1oZoI71iThDjxpfMHncZuqVJXUUzTjZP+TS42JNuI1WuuZhshQGksCXRyQCpHmJHcS9x7q9nXq+yCpFSsweMZcqqaKwphKEEa+'
+    'otdzfQmbxfqdE5rOyOh5LFxMEn+8X1NvHiXuwgJAYHwiwZA+UTLGfyNgzH+b7mB8C/6yk/COxvZ7qbedX1Wbc1EuyzcvlptiHvUZ'
+    '5003g6JYCJwFqeiN1wM2yinY081y1ezomtpib4F3HopoYzHzkcvKcpkzJFDZ7dQmT+P3kEOnI7OTnBj4gZV4DYmrtyFGwxQ2TdR6'
+    'N1naJlf28qKjFu0kwRg7LgJABRwXFvhywBKCj+jm5grkFIcnN1ujP8x+1bqU5Wb3UyiGqg0dQeBt0KvIVOVwcpFygRx3mmhRu1kt'
+    'NDWb0zB3VP4HMSR4HLlqFIi+yEUeLuDKbg5ee/fWpnkdbKBSqGuqQeU2wazB3UVFM8FPkwn4PInRvaTw3rcp7WOEsqGibunBKwle'
+    'nDKoR6LpEJkJ7s29lN0OykXwE08PoXGAAnJybaRPBDWUAdYyfcKolCtHpG4quPysThAVqklxNGsf5qLEzdCumKRSDa8Zr56oo5uc'
+    'EeGSqEfWw5PcoFXvSszGBB6oSrITIV039IuAxRAGohGuaKDhCkjvIT4YDKwGqHXsXzHygkHbQKBBXrGoPnGkrMAJQlvwdfnfnYcU'
+    '8/3mPKAICyQOmAdPCDkMwyNBF28gi6DDsE7pdN2ZdS5XS+Tav2zmXZ7J0QKulMnLpshKA2A/5w7ZJeV8xFWCWny+sOpuRgRIMHLI'
+    'nJc7sd4xvmRnajvyqoxfHjYL1GSNUalfa2Pf4gU107Lh8zRin/pSQzNq0GWyQglZ5ww948rzM519XS2gjYnx2l/eC9vjjYfUxr1v'
+    'JWg3wj4Gh+hs71NFIUBukxiVpP1ffDpn5RSeHokXkwadlrtk+oMUgHXrfJHBnhZVTcmWzKxlCPSGYu7paeoCQzYB4kQ4Zhc94Mqn'
+    'eYtgSCvl4jKQ9NlOHi+6ILF4ufA6MnApFdO9HJmDatd/L5VDJPnbu3pPexO4yiajKfKiiZUMYE4oESS4/JpzPGL2dRM6PEFkzedi'
+    'Mdu8ambVbILWMNR3+Qla9U/IVi+RMgcnSEZ3TsvpYvaCXHzibDVJkvJ5NUfSgTuHNI6ItTxLisadGpEKuDpkitUmtisEU/b2YOda'
+    'WZReix2Wfnt+nB1xxlagRgIrcaa1QFpFjiRwuYBFMJ2gTQMZUqMRIO8+7GMQqCZ3+fs0v5qYaoI2Ca6T6oJaVWTJlkPAlRv6BNwo'
+    'rS8KKCiJd+LIFNt2zwztf/sMWWesOg3lrjIeRFdn0wqYa2DJ5+NLLh/fO0H33z1BRmfwVlWMDAwRU0YqKBZuwP2ZZILeh6coz7Wm'
+    '77TMDA7REwN9lD0E93vztP+GEcTOU0AI9HuDM9ZHTlDng8Ts4fmnylENyPLBIUv7uDW5/vw7e0/C39/qqbLWxL8hYCUYAOMDfZ7x'
+    'NvUi14tIv+JucHwn9a3p7M+Xde112o6vFId/cstVdobnXvwM0J/PT/qfWIzKBUkZ/MREtkW9nmJEqntbfFZfcr4tGq7zhSu5bBjo'
+    'ZP7wXF/WIo7aQrEBVVXfjwLJpg0RvcSe0WQpqE+SS2a3aTb7SBRJ+wFqGZdlIp5VJ5eJJQGE4+/skZfMBadIoSZLtsjtRtynHd3W'
+    'ynamAwbPq/ivYwQzuAbRtAntSJVy7W2pT3R3iWZ/3QmDygPX7fLkuM4yqhE1AWrrJe/wK42OuQdN99pmUkzVHivg7Re26QJsjRx+'
+    'xVsGzQsU9iDa8cCfXn7ONjOa3t53+FozkOKiNz3R2qOxuEfY2QgGwYuNHtWHU6ncbZAOyVB+iyntz2PSs4eMKAB/314MkWVD++nT'
+    '+d0Fg/BPRr2P8MS0iF0QE0P9eosU3+4Ml183y6aNND4da/CNPae2vW66ALoNkyjft3YtlDiS/Iq6P7phbGKuoPJ5QtKHW2PRGeDP'
+    'JJJ6htLu1yHKvCs98BjVtzcD9IvAMZsHseKg7F7OFaPXSC5mmmorVGJXoTlqHgqw3NYShJIFk7r0bd4dCsngsGFumaeSyZHEwciN'
+    'fLdsCis/KR0RB9Af63anLGyREGlVvjnvt/boO2Myam4jiACfTtAKS9WcyVq4MV/WUOvI5l2QDr4O6GSGbB69U2b2iYeAXRGZelJi'
+    'E0kyJtyW3AUDKVTc1zP8hF76h4uZmtMKEUUb7bXehgKCwY0ORp9hTgrQBb3/Dxdz4lqkfv718rDeEbjJnSnqbSxCg86CcVekvmMo'
+    '2VJ8Ac8Gf5UEZC7ANvEd2iREbfH9x5cleu/+DEDaouYHYdr7e/aryPJGfvZ293TJMbAau5TkI4QZ8XqQ6MqxzKxG765q/BMyL9vl'
+    'a6Fdiix/qt1MvPopXaiXQGqHkm8N38hsrPIad22nRj9jKQH1WhsaSYsII3C96E7L8K/GaLVKQjwl0P3Huv5gDXcYIBarJQxGw5Zl'
+    'UoSnxWfGuT6fGFtKdLIsCs8qqfCJf5M2urbZYl8P5Zqc5XCaViH4Wt1IqI+RFxKFAh6k3YdX8uYkHE9id8lIbRVCDZ2+gPCoMqk4'
+    'C72VagCcmvb99jJ4bqm3p5WQ0kVRBgqzeFATbM2EWLjiXWdx9R7kuywiyiR0Zqhw4OgCMdFmI4g9DaUL7vBgU4Y7vJH0YXY9og5Y'
+    'ACyIVcvg6zL6vsPJTmezmeV/rrn5nzjvUyqtrdM+SIqKFEfJm2PbIs2aKUm4/o+X+eypcxBgC8p6vtDl5OTz8ZB9LxznDXCxmaLI'
+    'CxN4na7bohu6n9STQ6Vwk5/S/X+1fdly28iy7bu+Qk9nnx0hRwNVhemREjVZFqUWJXl4uaFts9sMy6Kvhu7jE/j4m2tlFiaCkrzj'
+    '7pcmmpSRBaBQlcPKtfKWYZ/xdR5ln8SLMerq9EWzYWhWd7lEpb7SzNj10EGhknuyy0QVGW7CvmxtKOaZLujkM3uyKxVt79KstnCW'
+    'j2+qxC5CcZEHmtk18nWDl2ZR7yyvxNRy8bld467uPt8Sw163i7J2lYOsSsl7CruAItsacDX5plWhx9TETocq05YHH+GYEr6yXw/h'
+    'q/1SbXX+3UbF3TSpu6dXeokiAklLQ5aKn6lRO3IjULhBpYiIjlC+aMatm6FDkKOQd646XIyNsGevtmUn1X93uaIPLLt8LQ/t7tv2'
+    'HzefF7/tf1/hV6qY4mdVxg3ibOkNQOf+4clxS2KNFgf9RmaLHcjNFg8P9Ksy8e7ulrdyx5/wwB7FH54/3d8DEXJfewmbDfDbk6ki'
+    '+gdLgu56lW3wRSQJIAnHLvPPl9P5FdFOMs90ERSHpGkLqYLnBGx4nzp5TRb+DAoLDLPCpjJZ6Q/ZqDTdJaed3LOnLzJrAPuAFC8P'
+    '5CY+rO4fd55zdxSXiXmsOVuwelwfg1REQprjfUbXFGMXJ8U3f6zWrIL/fnX/7Ye8T+L8Fw2v7KjNLpHVfPoW1lDzkwNPpR18A80S'
+    'HKDGqAfIfeIApLazpzuTaRAft56BjG7AitclBueKk3CT2LueE0m3P704ZH/5HExu8mJPj0CqgfuHOIXJHcYq0QUCjVMvhhlyWtgO'
+    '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'
+    'ncbNAQA=';
+
 // ---------------------------------------------------------------- JAV AI
 
 /// JAV AI through the Worker (no key in app). Returns reply text or ''.
@@ -17214,6 +20285,9 @@ Future<String> javAiReply(String question, List<Map<String, String>> history,
                 'থেকে পাওয়া বলে জানাবে, দুটো মিললে catalogue আগে। '
                 'Code suggest করলে সর্বোচ্চ ৬টা, evidence-এর code-ই '
                 'শুধু, প্রতিটার uncensored/censored বলে দেবে। আগের '
+                'MYJAVLIST packet থাকলে list-এর নাম, মোট film '
+                'সংখ্যা আর public code-গুলোই বলবে; locked বাকি '
+                'code জানা নেই সত্যি করে বলবে, বানাবে না। '
                 'chat মনে রাখবে (পছন্দ/অপছন্দ/আগের code-actress), '
                 'প্রতিবার একই opening দেবে না। Plain text-এ লিখবে, '
                 'markdown ** বা # heading না।',
@@ -17230,7 +20304,7 @@ Future<String> javAiReply(String question, List<Map<String, String>> history,
   try {
     final dynamic j = jsonDecode(body);
     if (j is Map && j['reply'] is String) {
-      return (j['reply'] as String).trim();
+      return _cleanAiReply(j['reply'] as String);
     }
   } catch (e) {
     return body.trim();
@@ -17243,11 +20317,31 @@ Future<String> javAiReply(String question, List<Map<String, String>> history,
 /// Returns reply text or ''. History: {'r':'u'|'m','t':text}.
 /// [evidence] = verified catalogue rows only; the model must
 /// suggest from those rows, never invent a title.
+/// Old live Worker leaked debug in reply text ("[v5] 1st=400
+/// Thinking level MINIMAL... | last=timeout", phone 2026-12-28).
+/// Never show that: map to '' so caller shows its clean note.
+String _cleanAiReply(String t) {
+  final String x = t.trim();
+  if (x.contains('[v5]') || x.contains('1st=') ||
+      x.contains('Thinking level') || x.contains('last=timeout') ||
+      x.contains('API key')) return '';
+  return x;
+}
+
 Future<String> mangaAiReply(String question,
     List<Map<String, String>> history,
     {String evidence = '',
     String userName = '',
-    bool adult = false}) async {
+    bool adult = false,
+    String lang = 'en'}) async {
+  // Reply language follows the selected UI language (Ruposh
+  // 2026-12-28): English = English only, no Bangla; Bangla =
+  // Bangla script; Japanese = Japanese.
+  final String langRule = lang == 'bn'
+      ? 'মূল ভাষা শুধু বাংলা হরফে informal Bangla। '
+      : lang == 'ja'
+          ? 'Reply only in Japanese. '
+          : 'Reply only in English. Never use Bangla script or Banglish. ';
   final String name = userName.trim();
   final String nameRule = name.isEmpty || name == 'Guest'
       ? 'User-এর নাম জানা নেই, নাম ধরে ডাকবে না, তুমি করে বলবে। '
@@ -17257,11 +20351,26 @@ Future<String> mangaAiReply(String question,
         'route': 'manga-ai-v1',
         'q': question,
         'sys':
-            'তুমি MANGAi, Onair-এর manga AI। তোমার নাম MANGAi, '
-                'নাম জিজ্ঞেস করলে MANGAi-ই বলবে। '
-                'Manga/manhwa/manhua suggest করো আর '
-                'anime নিয়ে আড্ডা দাও। শুধু বাংলা হরফে, informal '
-                'বন্ধুর মতো উত্তর দাও। $nameRule'
+            'তুমি MANGAi — Onair-এর manga-পাগল otaku '
+                'সঙ্গী, Show AI বা সাধারণ assistant একদমই না। '
+                'তোমার নাম MANGAi, নাম জিজ্ঞেস করলে MANGAi-ই '
+                'বলবে। তোমার মাথায় শুধু manga/manhwa/manhua, '
+                'anime, chapter, panel, mangaka, character, '
+                'arc, power system আর fandom আড্ডা। কথা বলবে '
+                'একজন আসল otaku বন্ধুর মতো: উচ্ছ্বসিত, একটু '
+                'নাটকীয়, মাঝে মাঝে একটা-দুটো Japanese শব্দ '
+                '(ne, sugoi, nakama, senpai) স্বাভাবিকভাবে, '
+                '$langRule'
+                'Movie/series/TV নিয়ে জিজ্ঞেস করলে হেসে বলবে '
+                'ওটা Show AI-এর এলাকা, তুমি manga/anime-র '
+                'মানুষ, তারপর আড্ডা manga/anime-তে ফেরাবে। '
+                'কখনো corporate/helpdesk সুরে কথা বলবে না, '
+                '"আমি একটি AI" জাতীয় generic লাইন না। '
+                'প্রতিটা উত্তরে manga/anime-র নির্দিষ্ট detail '
+                'থাকবে — chapter/arc/character/art style/'
+                'pacing নিয়ে নিজের মতামত দেবে, শুধু তথ্য '
+                'ঢালবে না। Spoiler দেওয়ার আগে সাবধান করবে। '
+                '$nameRule'
                 'বানান ঠিক রাখবে: তোমার (তুমার নয়)। User তুই বললে '
                 'তুই, তুমি বললে তুমি করে বলবে। Greeting হলে শুধু '
                 'greeting+invite, জোর করে suggestion ধরিয়ে দেবে না। '
@@ -17277,7 +20386,7 @@ Future<String> mangaAiReply(String question,
                 '${adult ? 'User 18+ filter ON করেছে, adult manga নিয়ে খোলামেলা কথা চলবে। ' : 'Adult/hentai manga suggest করবে না, 18+ filter OFF আছে। '}'
                 'Plain text-এ লিখবে, markdown ** বা # heading না।',
         'mode': 'manga',
-        'lang': 'bn',
+        'lang': lang,
         'adult': adult,
         'h': history.length > 20
             ? history.sublist(history.length - 20)
@@ -17290,7 +20399,7 @@ Future<String> mangaAiReply(String question,
   try {
     final dynamic j = jsonDecode(body);
     if (j is Map && j['reply'] is String) {
-      return (j['reply'] as String).trim();
+      return _cleanAiReply(j['reply'] as String);
     }
   } catch (e) {
     return body.trim();
@@ -17307,7 +20416,12 @@ Future<String> mangaAiReply(String question,
 /// never a fake analysis.
 Future<String> mangaVisionReply(Uint8List imageJpeg,
     String question, List<Map<String, String>> history,
-    {String userName = '', bool adult = false}) async {
+    {String userName = '', bool adult = false, String lang = 'en'}) async {
+  final String langRule = lang == 'bn'
+      ? 'শুধু বাংলা হরফে, informal বন্ধুর মতো উত্তর দাও, '
+      : lang == 'ja'
+          ? 'Reply only in Japanese, like an informal friend, '
+          : 'Reply only in English, like an informal friend. Never use Bangla script or Banglish, ';
   if (imageJpeg.isEmpty) return '';
   final String name = userName.trim();
   final String nameRule = name.isEmpty || name == 'Guest'
@@ -17319,11 +20433,15 @@ Future<String> mangaVisionReply(Uint8List imageJpeg,
         'route': 'manga-vision-v1',
         'q': question,
         'sys':
-            'তুমি MANGAi, Onair-এর manga AI। তোমার নাম MANGAi, '
-                'নাম জিজ্ঞেস করলে MANGAi-ই বলবে। User একটা '
+            'তুমি MANGAi — manga-পাগল otaku সঙ্গী, Show AI '
+                'বা সাধারণ assistant না। তোমার নাম MANGAi, '
+                'নাম জিজ্ঞেস করলে MANGAi-ই বলবে। Panel দেখলেই '
+                'তুমি উত্তেজিত হয়ে যাও: ink, screentone, '
+                'panel flow নিয়ে otaku-র চোখে বিশ্লেষণ করো, '
+                'মাঝে মাঝে একটা Japanese শব্দ চলবে। User একটা '
                 'manga page/cover/sketch-এর ছবি পাঠিয়েছে। '
-                'শুধু বাংলা হরফে, informal বন্ধুর মতো উত্তর '
-                'দাও, কিন্তু heading গুলো ঠিক এই English-এ '
+                '$langRule'
+                'কিন্তু heading গুলো ঠিক এই English-এ '
                 'রাখবে: ART STYLE & TECHNIQUE, TEXT / SFX '
                 'TRANSLATION, SCENE INSIGHT — প্রতিটা heading-এর '
                 'নিচে ছবিতে যা সত্যি দেখছ তাই বলবে: art style, '
@@ -17339,7 +20457,7 @@ Future<String> mangaVisionReply(Uint8List imageJpeg,
                 '${adult ? 'User 18+ filter ON করেছে, adult manga নিয়ে খোলামেলা কথা চলবে। ' : 'Adult/hentai নিয়ে suggest করবে না, 18+ filter OFF আছে। '}'
                 'Plain text-এ লিখবে, markdown ** বা # heading না।',
         'mode': 'manga',
-        'lang': 'bn',
+        'lang': lang,
         'adult': adult,
         'image': base64Encode(imageJpeg),
         'mime': 'image/jpeg',
@@ -17354,7 +20472,7 @@ Future<String> mangaVisionReply(Uint8List imageJpeg,
   try {
     final dynamic j = jsonDecode(body);
     if (j is Map && j['reply'] is String) {
-      return (j['reply'] as String).trim();
+      return _cleanAiReply(j['reply'] as String);
     }
   } catch (_) {}
   return '';
@@ -18862,6 +21980,10 @@ JavItem? _shortFromApi(dynamic raw, String actressSlug) {
   if (out.shortTags.length > 12) {
     out.shortTags = out.shortTags.sublist(0, 12);
   }
+  out.shortWidth = _shInt(it['width'] ?? it['video_width'] ??
+      it['videoWidth'] ?? it['media_width']);
+  out.shortHeight = _shInt(it['height'] ?? it['video_height'] ??
+      it['videoHeight'] ?? it['media_height']);
   out.likes = _shInt(
       it['likes'] ?? it['like_count'] ?? it['likes_count'] ?? it['likeCount']);
   final dynamic cm = it['comments'] ?? it['comment_count'] ?? it['comments_count'];
@@ -19631,6 +22753,8 @@ Future<List<JavItem>> fetchRedgifsJavShorts(
         views: _shInt(g['views']),
       );
       item.shortMedia = stream;
+      item.shortWidth = _shInt(g['width']);
+      item.shortHeight = _shInt(g['height']);
       item.actSlug = handle;
       item.actName = handle;
       item.actAvatar = avatars[handle.toLowerCase()] ?? '';
