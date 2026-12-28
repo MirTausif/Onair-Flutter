@@ -9787,7 +9787,10 @@ int? _ladderFirst(AdultServer a, AdultServer b) {
   if (a.site != b.site ||
       (a.site != 'noodlemagazine' &&
           a.site != 'xhamster' &&
-          a.site != 'xnxx')) {
+          a.site != 'xnxx' &&
+          // Hentai ladder: highest rung first (4K/1080 head,
+          // never a low rung over a proven higher one).
+          adultSiteTag(a.site) != 'hentai')) {
     return null;
   }
   if (a.status < 1 || b.status < 1) return null;
@@ -9817,11 +9820,13 @@ int? _ladderFirst(AdultServer a, AdultServer b) {
   // 1080 cap is Noodle's; xHamster/XNXX order by real quality.
   final int aq = a.site == 'xhamster' ||
           a.site == 'xnxx' ||
+          adultSiteTag(a.site) == 'hentai' ||
           a.quality <= 1080
       ? a.quality
       : 1080;
   final int bq = b.site == 'xhamster' ||
           b.site == 'xnxx' ||
+          adultSiteTag(b.site) == 'hentai' ||
           b.quality <= 1080
       ? b.quality
       : 1080;
@@ -9895,7 +9900,8 @@ class JavDetailScreen extends StatefulWidget {
   State<JavDetailScreen> createState() => _JavDetailState();
 }
 
-class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
+class _JavDetailState extends State<JavDetailScreen>
+    with _GateLoad, WidgetsBindingObserver {
   List<JavSource> _sources = <JavSource>[];
   List<AdultServer> _servers = <AdultServer>[];
   List<AdultSite> _verify = <AdultSite>[];
@@ -9986,8 +9992,70 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _variantFeed.close();
     super.dispose();
+  }
+
+  // JavFilms Verify return: the in-app browser solved the
+  // Cloudflare check into the shared WebView cookie jar;
+  // on resume, drop the pre-verify trailer cache/miss and
+  // refetch BOTH trailer legs so the JavFilms trailer
+  // itself seats beside JavTrailers (Ruposh 2026-12-28:
+  // START-126 Source had JavTrailers only). Cookie-flush
+  // delay + one retry, same as the JAV-site Verify flow.
+  bool _filmsVerifyAwaiting = false;
+  bool _filmsVerifyChecking = false;
+  bool _filmsVerifyStill = false;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed ||
+        !_filmsVerifyAwaiting) {
+      return;
+    }
+    _filmsVerifyAwaiting = false;
+    () async {
+      await Future<void>.delayed(
+          const Duration(milliseconds: 900));
+      if (await _refetchTrailersAfterVerify()) return;
+      await Future<void>.delayed(
+          const Duration(milliseconds: 3500));
+      await _refetchTrailersAfterVerify();
+    }();
+  }
+
+  Future<bool> _refetchTrailersAfterVerify() async {
+    if (!mounted || !AdultGate.open) return false;
+    setState(() => _filmsVerifyChecking = true);
+    invalidateJavTrailer(_detailQuery);
+    final List<JavTrailer> list = await fetchJavTrailers(_detailQuery)
+        .timeout(const Duration(seconds: 45),
+            onTimeout: () => const <JavTrailer>[])
+        .catchError((Object _) => const <JavTrailer>[]);
+    if (!mounted) return false;
+    final bool filmsSeated =
+        list.any((JavTrailer t) => t.siteName == 'JAVFilms');
+    setState(() {
+      _filmsVerifyChecking = false;
+      _filmsVerifyStill = !filmsSeated &&
+          javFilmsTrailerVerify.value;
+      if (list.isNotEmpty) {
+        _trailers = list;
+        _trailer = list.first;
+        _trailerChecked = true;
+      }
+    });
+    return filmsSeated || !javFilmsTrailerVerify.value;
+  }
+
+  Future<void> _openFilmsVerify() async {
+    if (!AdultGate.open || _filmsVerifyChecking) return;
+    _filmsVerifyAwaiting = true;
+    setState(() => _filmsVerifyStill = false);
+    // Site home, fewest redirects; clearance is host-wide
+    // and persists in the shared cookie jar.
+    await browse('https://javfilms.com/', returnToCaller: true);
   }
   final Set<String> _selTags = <String>{};
   bool _titleExpanded = false;
@@ -10133,6 +10201,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     // Site ON/OFF applies to catalogue sources too: an OFF site must
     // not appear in Where or be resolved in Source. Lane filter
     // too: catalogue rows merged with western sources must not
@@ -10184,11 +10253,29 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           if (!mounted) return;
           setState(() {
             _trailer = t;
+            if (t != null && _trailers.isEmpty) {
+              _trailers = <JavTrailer>[t];
+            }
             _trailerChecked = true;
           });
         }).catchError((Object _) {
           if (mounted) setState(() => _trailerChecked = true);
         });
+        // Both legs for the trailer Source list: JavFilms
+        // seats beside JavTrailers, and a Cloudflare-walled
+        // JavFilms leg raises the Verify chip below instead
+        // of vanishing silently.
+        fetchJavTrailers(_detailQuery)
+            .timeout(const Duration(seconds: 45),
+                onTimeout: () => const <JavTrailer>[])
+            .then((List<JavTrailer> list) {
+          if (!mounted || list.isEmpty) return;
+          setState(() {
+            _trailers = list;
+            _trailer = list.first;
+            _trailerChecked = true;
+          });
+        }).catchError((Object _) {});
       }
       // xHamster card with empty / 16x9-pixel listing poster:
       // rescue the real detail poster (thumbBig/og:image
@@ -10217,9 +10304,13 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
           }).catchError((Object _) {});
         }
       }
-      // JAV merges by code; adult merges by title. Western main
-      // video comes from ONE website: no cross-site live merge.
-      if (!_western && (_kind == 'jav' || _kind == 'adult')) {
+      // JAV merges by code; adult/hentai merge by title.
+      // Western main video comes from ONE website: no
+      // cross-site live merge. Hentai had NO merge at all:
+      // one Failed site (Hanime/HentaiHaven, phone
+      // 2026-12-28) meant no fallback source existed.
+      if (!_western &&
+          (_kind == 'jav' || _kind == 'adult' || _kind == 'hentai')) {
         _liveMerge();
       }
     }));
@@ -10446,6 +10537,24 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
               if (_verify.any((AdultSite x) => x.id == site.id)) return;
               setState(() => _verify = <AdultSite>[..._verify, site]);
             });
+      } else if (kind == 'hentai') {
+        // Same title on the other hentai top-10 sites,
+        // progressive fold; own site excluded (already
+        // resolving), episode-conflict rows never fold
+        // (hentaiTitleMatches inside hentaiSearch). Servers
+        // race/probe through the normal _resolveSources path,
+        // green highest-quality heads the queue, failed site
+        // auto-nexts to the next site's proven row.
+        await hentaiSearch(_headline,
+            enabled: AdultGate.enabledSiteIds,
+            excludeSite: widget.item.site,
+            onItems: (List<JavItem> items) =>
+                fold(items, <AdultSite>[]),
+            onVerify: (AdultSite site) {
+              if (!mounted || !AdultGate.open) return;
+              if (_verify.any((AdultSite x) => x.id == site.id)) return;
+              setState(() => _verify = <AdultSite>[..._verify, site]);
+            });
       }
     } finally {
       _liveMerging = false;
@@ -10575,6 +10684,7 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   // 2026-12-27): checked beside the detail resolve, never a
   // Where/Source row. Null + checked = honest not-available.
   JavTrailer? _trailer;
+  List<JavTrailer> _trailers = <JavTrailer>[];
   bool _trailerChecked = false;
 
   bool _miniOpen = false; // double-tap Play Now / server row
@@ -10593,27 +10703,40 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                   meta: <String>[tr('ADULT 18+'), t.siteName].join(' · '),
                   emptyNote: tr('Trailer not available'),
                   allowPreview: true,
+                  // Both sites' trailers as Source rows
+                  // (JavTrailers + JavFilms), never Where.
                   initialVariants: <MiniVariant>[
-                    MiniVariant(
-                      url: t.streamUrl,
-                      label: tr('Trailer'),
-                      siteName: t.siteName,
-                      referer: t.referer.isNotEmpty ? t.referer : t.pageUrl,
-                      status: 1,
-                    ),
-                  ],
-                  loadVariants: () async {
-                    final JavTrailer? fresh =
-                        await fetchJavTrailer(_detailQuery);
-                    final JavTrailer use = fresh ?? t;
-                    return <MiniVariant>[
+                    for (final JavTrailer x in _trailers.isEmpty
+                        ? <JavTrailer>[t]
+                        : _trailers)
                       MiniVariant(
-                        url: use.streamUrl,
+                        url: x.streamUrl,
                         label: tr('Trailer'),
-                        siteName: use.siteName,
-                        referer: use.referer.isNotEmpty ? use.referer : use.pageUrl,
+                        siteName: x.siteName,
+                        referer:
+                            x.referer.isNotEmpty ? x.referer : x.pageUrl,
                         status: 1,
                       ),
+                  ],
+                  loadVariants: () async {
+                    final List<JavTrailer> fresh =
+                        await fetchJavTrailers(_detailQuery);
+                    final List<JavTrailer> use = fresh.isNotEmpty
+                        ? fresh
+                        : (_trailers.isEmpty
+                            ? <JavTrailer>[t]
+                            : _trailers);
+                    return <MiniVariant>[
+                      for (final JavTrailer x in use)
+                        MiniVariant(
+                          url: x.streamUrl,
+                          label: tr('Trailer'),
+                          siteName: x.siteName,
+                          referer: x.referer.isNotEmpty
+                              ? x.referer
+                              : x.pageUrl,
+                          status: 1,
+                        ),
                     ];
                   },
                 ))).whenComplete(() => _miniOpen = false);
@@ -10628,6 +10751,171 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
   /// loading state and starts when a server is ready, instead of
   /// the tap silently waiting on the resolve behind the detail.
   void _playNow() => _openMini();
+
+  /// JAV bottom overlay actions (Ruposh 2026-12-28): Trailer +
+  /// Play Now float at the very bottom like a navigation bar,
+  /// as two slim liquid-glass pills in the same pink theme.
+  /// There is NO bar/block behind them: the gap between the
+  /// pills and the space at both sides stay fully transparent
+  /// and content scrolls underneath. Play Now carries a small
+  /// "(full version)" line under its label. Trailer states
+  /// stay honest: checking spinner, ready tap, or
+  /// not-available (disabled, never a dead-looking Play).
+  Widget _javBottomOverlayButtons() {
+    final bool trailerReady = _trailer != null;
+    final bool trailerChecking = !trailerReady && !_trailerChecked;
+    Widget pill({
+      required VoidCallback? onTap,
+      required bool primary,
+      required Widget child,
+    }) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(999),
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              onTap: onTap,
+              child: Container(
+                height: 42,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: primary
+                        ? <Color>[
+                            const Color(0xFFFF5FB8)
+                                .withValues(alpha: .72),
+                            const Color(0xFFFF2E9A)
+                                .withValues(alpha: .82),
+                            const Color(0xFFD6007F)
+                                .withValues(alpha: .88),
+                          ]
+                        : <Color>[
+                            Colors.white.withValues(alpha: .16),
+                            const Color(0xFF2A0A1E)
+                                .withValues(alpha: .42),
+                          ],
+                  ),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: primary
+                        ? Colors.white.withValues(alpha: .55)
+                        : const Color(0xFFFF2E9A)
+                            .withValues(alpha: .80),
+                    width: 1,
+                  ),
+                  boxShadow: primary
+                      ? const <BoxShadow>[
+                          BoxShadow(
+                              color: Color(0x55FF2E9A),
+                              blurRadius: 14,
+                              spreadRadius: 0)
+                        ]
+                      : null,
+                ),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: child,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Row(
+      children: <Widget>[
+        Expanded(
+          flex: 5,
+          child: pill(
+            primary: false,
+            onTap: trailerReady ? _openTrailer : null,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                if (trailerChecking)
+                  const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(
+                          strokeWidth: 2, color: Color(0xFFFF2E9A)))
+                else
+                  Icon(
+                      trailerReady
+                          ? Icons.play_arrow
+                          : Icons.info_outline,
+                      color: Colors.white,
+                      size: 17),
+                const SizedBox(width: 5),
+                Text(
+                    tr(trailerChecking
+                        ? 'Checking trailer'
+                        : trailerReady
+                            ? 'Trailer'
+                            : 'Trailer not available'),
+                    maxLines: 1,
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700)),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          flex: 5,
+          child: pill(
+            primary: true,
+            onTap: _detailFailed
+                ? () {
+                    _resolveAll();
+                    _playNow();
+                  }
+                : _playNow,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: <Widget>[
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(
+                        _detailFailed
+                            ? Icons.refresh
+                            : Icons.play_arrow,
+                        color: Colors.white,
+                        size: 17),
+                    const SizedBox(width: 4),
+                    Text(tr(_detailFailed ? 'Retry' : 'Play Now'),
+                        maxLines: 1,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13.5,
+                            height: 1,
+                            fontWeight: FontWeight.w800)),
+                  ],
+                ),
+                if (!_detailFailed)
+                  Text(tr('(full version)'),
+                      maxLines: 1,
+                      style: TextStyle(
+                          color: Colors.white.withValues(alpha: .85),
+                          fontSize: 8.5,
+                          height: 1.1,
+                          fontWeight: FontWeight.w600)),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 
   void _openMini({AdultServer? first}) {
     if (!AdultGate.open || _miniOpen) return;
@@ -11093,9 +11381,18 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
             ..javProven = item.javProven
             ..shortMedia = item.shortMedia)
         : item;
+    final bool javOverlay = _provenJav && !_western;
+    final double overlayBottom =
+        MediaQuery.paddingOf(context).bottom + 12;
     return Scaffold(
-      body: ListView(
-        padding: EdgeInsets.zero,
+      body: Stack(
+        children: <Widget>[
+          ListView(
+            // Content scrolls under the floating pills; the
+            // bottom padding only lets the last rows clear
+            // them at full scroll (no block/bar behind).
+            padding: EdgeInsets.only(
+                bottom: javOverlay ? overlayBottom + 58 : 0),
         children: <Widget>[
           // Old hero: 16/11 backdrop fade, glass X top-left,
           // poster overlapping the bottom edge with U on it.
@@ -11654,8 +11951,8 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                               : null),
                       onPressed: _busy ? null : _resolveAll,
                     ),
-                    // JAV hub: Play Now lives in the Trailer row
-                    // below Where (screenshot layout), not here.
+                    // JAV hub: Play Now is the floating glass
+                    // overlay at the page bottom, not here.
                     if (!_provenJav || _western)
                     // Honest state (80): after a proven failure
                     // this is Retry (fresh resolve + mini), not
@@ -11825,173 +12122,47 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                       _verifyOpened,
                       _detailQuery,
                       _liveMerge),
-                // JAV hub trailer row (Ruposh 2026-12-27):
-                // trailer from javtrailers/javfilms only, never
-                // a Where row. Found = Trailer beside Play Now;
-                // checked-none = not-available pill above a
-                // full-width Play Now (screenshot layout).
-                if (_provenJav && !_western) ...<Widget>[
-                  const SizedBox(height: 8),
-                  if (_trailer != null || !_trailerChecked)
-                    Row(children: <Widget>[
-                      Expanded(
-                        child: GestureDetector(
-                          onTap: _trailer == null ? null : _openTrailer,
-                          child: Container(
-                            height: 56,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF2A0A1E),
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(
-                                  color: const Color(0xFFFF2E9A),
-                                  width: 1.4),
-                            ),
-                            child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: <Widget>[
-                                  if (_trailer == null)
-                                    const SizedBox(
-                                        width: 18,
-                                        height: 18,
-                                        child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                            color: Color(0xFFFF2E9A)))
-                                  else
-                                    const Icon(Icons.play_arrow,
-                                        color: Colors.white),
-                                  const SizedBox(width: 8),
-                                  Flexible(
-                                    child: Text(
-                                        tr(_trailer == null
-                                            ? 'Checking trailer'
-                                            : 'Trailer'),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 16,
-                                            fontWeight: FontWeight.w700)),
-                                  ),
-                                ]),
+                // Trailer + Play Now live as the slim glass
+                // floating overlay at the very bottom
+                // (Ruposh 2026-12-28), not in this column.
+                // JavFilms Cloudflare wall: Verify chip like
+                // the JAV sites, shown even when a JavTrailers
+                // trailer already seated — tap opens javfilms
+                // in the in-app browser, return refetches and
+                // the JavFilms trailer seats in Source.
+                if (_provenJav && !_western)
+                  ValueListenableBuilder<bool>(
+                    valueListenable: javFilmsTrailerVerify,
+                    builder: (BuildContext c, bool need, Widget? w) {
+                      if (!need && !_filmsVerifyChecking) {
+                        return const SizedBox.shrink();
+                      }
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: ActionChip(
+                            avatar: _filmsVerifyChecking
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2))
+                                : const Icon(Icons.verified_user,
+                                    size: 16),
+                            label: Text(_filmsVerifyChecking
+                                ? tr('Checking JAVFilms…')
+                                : _filmsVerifyStill
+                                    ? tr('Still blocked · Verify JAVFilms')
+                                    : tr('Verify JAVFilms')),
+                            onPressed: _filmsVerifyChecking
+                                ? null
+                                : _openFilmsVerify,
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: GestureDetector(
-                          onTap: _detailFailed
-                              ? () {
-                                  _resolveAll();
-                                  _playNow();
-                                }
-                              : _playNow,
-                          child: Container(
-                            height: 56,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              gradient: const LinearGradient(colors: <Color>[
-                                Color(0xFFFF5FB8),
-                                Color(0xFFFF2E9A),
-                                Color(0xFFD6007F),
-                              ]),
-                              borderRadius: BorderRadius.circular(999),
-                              boxShadow: const <BoxShadow>[
-                                BoxShadow(
-                                    color: Color(0x88FF2E9A),
-                                    blurRadius: 20,
-                                    spreadRadius: 1)
-                              ],
-                            ),
-                            child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: <Widget>[
-                                  Icon(
-                                      _detailFailed
-                                          ? Icons.refresh
-                                          : Icons.play_arrow,
-                                      color: Colors.white),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                      tr(_detailFailed
-                                          ? 'Retry'
-                                          : 'Play Now'),
-                                      style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 16,
-                                          fontWeight: FontWeight.w800)),
-                                ]),
-                          ),
-                        ),
-                      ),
-                    ])
-                  else ...<Widget>[
-                    Container(
-                      width: double.infinity,
-                      height: 44,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF241019),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: <Widget>[
-                          const Icon(Icons.info_outline,
-                              size: 17, color: Colors.white70),
-                          const SizedBox(width: 6),
-                          Text(tr('Trailer not available'),
-                              style: const TextStyle(
-                                  color: Colors.white70,
-                                  fontWeight: FontWeight.w600)),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    GestureDetector(
-                      onTap: _detailFailed
-                          ? () {
-                              _resolveAll();
-                              _playNow();
-                            }
-                          : _playNow,
-                      child: Container(
-                        width: double.infinity,
-                        height: 58,
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          gradient: const LinearGradient(colors: <Color>[
-                            Color(0xFFFF5FB8),
-                            Color(0xFFFF2E9A),
-                            Color(0xFFD6007F),
-                          ]),
-                          borderRadius: BorderRadius.circular(999),
-                          boxShadow: const <BoxShadow>[
-                            BoxShadow(
-                                color: Color(0x88FF2E9A),
-                                blurRadius: 20,
-                                spreadRadius: 1)
-                          ],
-                        ),
-                        child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: <Widget>[
-                              Icon(
-                                  _detailFailed
-                                      ? Icons.refresh
-                                      : Icons.play_arrow,
-                                  color: Colors.white),
-                              const SizedBox(width: 8),
-                              Text(tr(_detailFailed ? 'Retry' : 'Play Now'),
-                                  style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 17,
-                                      fontWeight: FontWeight.w800)),
-                            ]),
-                      ),
-                    ),
-                  ],
-                ],
+                      );
+                    },
+                  ),
                 const SizedBox(height: 16),
                 if (actress.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 18),
@@ -12012,13 +12183,28 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
                             width: 84,
                             child: Column(
                               children: <Widget>[
-                                CircleAvatar(
-                                  radius: 34,
-                                  backgroundColor:
-                                      c.surfaceContainerHighest,
+                                Container(
+                                  width: 68,
+                                  height: 68,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    gradient: const LinearGradient(
+                                      begin: Alignment.topLeft,
+                                      end: Alignment.bottomRight,
+                                      colors: <Color>[
+                                        Color(0xFF3A0E28),
+                                        Color(0xFFD6007F),
+                                      ],
+                                    ),
+                                    border: Border.all(
+                                        color: const Color(0xFFFF2E9A)
+                                            .withValues(alpha: .7)),
+                                  ),
                                   child: Text(
                                       actress[0].toUpperCase(),
                                       style: const TextStyle(
+                                          color: Colors.white,
                                           fontSize: 26,
                                           fontWeight: FontWeight.w800)),
                                 ),
@@ -12041,6 +12227,23 @@ class _JavDetailState extends State<JavDetailScreen> with _GateLoad {
               ],
             ),
           ),
+            ],
+          ),
+          // FIXED bottom overlay, main-app navigation-bar
+          // style, JAV detail only: sibling of the ListView
+          // in this Stack, never inside it, so scrolling
+          // never moves it. Two slim glass pills only.
+          // No container, no
+          // background — the middle gap and both sides are
+          // transparent and taps there reach the content
+          // scrolling underneath. Safe-area aware.
+          if (javOverlay)
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: overlayBottom,
+              child: _javBottomOverlayButtons(),
+            ),
         ],
       ),
     );
@@ -16727,6 +16930,25 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
     preload.forEach((String referer, List<String> urls) {
       preloadReels(urls, referer: referer);
     });
+    // Poster metadata for the next pages too (not only after
+    // a swipe lands): the opaque poster cover must already
+    // be decoded when the page settles, or the first frame
+    // shows bare while it downloads.
+    if (mounted) {
+      for (final int j in <int>[i + 1, i + 2, i + 3]) {
+        if (j < _items.length && _items[j].poster.isNotEmpty) {
+          precacheImage(
+                  ResizeImage(
+                      DiskImage(_items[j].poster,
+                          headers: <String, String>{
+                            'Referer': _items[j].shortReferer
+                          }),
+                      width: 720),
+                  context)
+              .catchError((Object _) {});
+        }
+      }
+    }
     // Infinite reel: resolved-stream cache must not grow
     // forever. Url-keyed: keep only the window around i.
     final Set<String> keepKeys = <String>{
@@ -17430,6 +17652,8 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
                                 cacheMedia: true,
                                 compactProgress: true,
                                 posterUrl: item.poster,
+                                videoWidth: item.shortWidth,
+                                videoHeight: item.shortHeight,
                                 onDoubleTapLike: () => _likeOn(item)),
                           // IgnorePointer: this gradient sits OVER
                           // the reel and its painted area swallowed
@@ -19900,6 +20124,37 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
         }
       }
     }
+    // MyJavList access (Ruposh 2026-12-28): list-name query ->
+    // matched list + ONLY its public codes; catalogue-verified
+    // ones seat at evidence head as cards, locked remainder is
+    // stated in the packet, never invented.
+    String myJavPacket = '';
+    if (!greeting) {
+      try {
+        final List<MyJavListHit> mjHits = myJavListSearch(scanQ);
+        myJavPacket = myJavListEvidencePacket(scanQ,
+            code: exactItems.isEmpty ? '' : exactItems.first.code);
+        if (mjHits.isNotEmpty) {
+          final List<JavItem> mjItems = <JavItem>[];
+          final Set<String> mjSeen = <String>{};
+          for (final MyJavListHit h in mjHits) {
+            for (final String c in h.publicCodes) {
+              final JavItem? it = cat.exact(c);
+              if (it != null && mjSeen.add(it.code)) mjItems.add(it);
+            }
+          }
+          if (mjItems.isNotEmpty) {
+            evidence = <JavItem>[
+              ...mjItems.take(6),
+              ...evidence.where(
+                  (JavItem i) => !mjSeen.contains(i.code)),
+            ].take(12).toList();
+          }
+        }
+      } catch (e) {
+        if (kDebugMode) debugPrint('MyJavList retrieval failed: $e');
+      }
+    }
     if (_srcTotalFor != cat.items.length) {
       _srcTotalFor = cat.items.length;
       _srcTotal = cat.items
@@ -19940,6 +20195,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
           'Below is retrieval from that full data for this question.',
       'EVIDENCE CODES:',
       if (evidenceLines.isNotEmpty) evidenceLines,
+      if (myJavPacket.isNotEmpty) capLines(myJavPacket, 1600),
       if (starPacket.isNotEmpty)
         capLines(starPacket.toString().trim(), 3300),
       if (studioPacket.isNotEmpty)
@@ -19969,7 +20225,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
       if (it != null && seen.add(it.code) && cards.length < 6) cards.add(it);
     }
     final bool asked = RegExp(
-            r'দাও|দেখাও|সাজেস্ট|চমক|suggest|recommend|surprise|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর|no[ -]mosaic|মোজাইক নেই|মোজাইক ছাড়া|married|wife|details|বিস্তারিত|সম্পর্কে|actress|অভিনেত্রী|studio|স্টুডিও|おすすめ|動画|無修正|人妻',
+            r'দাও|দেখাও|সাজেস্ট|চমক|suggest|recommend|surprise|ভিডিও|code|কোড|খুঁজ|uncensored|আনসেন্সর|no[ -]mosaic|মোজাইক নেই|মোজাইক ছাড়া|married|wife|details|বিস্তারিত|সম্পর্কে|actress|অভিনেত্রী|studio|স্টুডিও|list|লিস্ট|myjavlist|おすすめ|動画|無修正|人妻',
             caseSensitive: false)
         .hasMatch(q);
     if (cards.isEmpty && asked && evidence.isNotEmpty) {
@@ -20917,6 +21173,12 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   // cleared _busy: _more must not interleave page 2 into it.
   bool _page1Busy = false;
   String _query = '';
+  // Website category slug ('' = none): Uncensored first in
+  // the filter, from the hentai websites' own genre/tag
+  // lists (HentaiStream/HenVids/HentaiWorld/MioHentai menus,
+  // live-probed 2026-12-28). Browses each site's category
+  // page, search fallback where a site has no such route.
+  String _category = '';
   List<AdultSite> _verify = <AdultSite>[];
   final Set<String> _verifyOpened = <String>{};
   // Pordax adult Anime (Hentai screen only, 18+ gate): '' = the
@@ -21064,13 +21326,17 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
     // Per-site catch: one throwing site used to lose every list and
     // leave _busy spinning forever. Progressive paint: one slow/
     // blocked site (Hanime hidden-browser 20s) must not hold the
-    // other sites' daily-new cards behind a spinner.
-    final List<List<JavItem>> all = await Future.wait(sites.map(
-        (AdultSite s) => genericAdultList(s, q,
+    // other sites' daily-new cards behind a spinner. Hentai now
+    // has 26 sites: cap concurrency at 8 so the hidden-render
+    // queue and the phone line are not flooded.
+    Future<List<JavItem>> fetchSite(AdultSite s) =>
+        genericAdultList(s, q,
                 page: page,
+                category: widget.title == 'Hentai' ? _category : '',
                 onVerify: (AdultSite v) {
               if (!mounted || gen != _loadGen) return;
-              _VerifyState.noteVerify(v, q);
+              _VerifyState.noteVerify(
+                  v, _category.isNotEmpty ? _category : q);
               if (!_verify.any((AdultSite e) => e.id == v.id)) {
                 setState(() => _verify = <AdultSite>[..._verify, v]);
               }
@@ -21088,7 +21354,24 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                 }
               }
               return items;
-            }).catchError((Object e) => <JavItem>[])));
+            }).catchError((Object e) => <JavItem>[]);
+    final List<List<JavItem>> all;
+    if (widget.title == 'Hentai' && sites.length > 8) {
+      all = List<List<JavItem>>.filled(sites.length, <JavItem>[]);
+      int nextSite = 0;
+      Future<void> siteWorker() async {
+        while (nextSite < sites.length) {
+          final int i = nextSite++;
+          all[i] = await fetchSite(sites[i]);
+        }
+      }
+
+      await Future.wait(<Future<void>>[
+        for (int w = 0; w < 8; w++) siteWorker(),
+      ]);
+    } else {
+      all = await Future.wait(sites.map(fetchSite));
+    }
     final Set<String> seen = <String>{};
     return all
         .expand((List<JavItem> l) => l)
@@ -21096,8 +21379,10 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
         .toList();
   }
 
-  Future<void> _load(String q, {bool preserve = false}) async {
+  Future<void> _load(String q,
+      {bool preserve = false, String? category}) async {
     if (!AdultGate.open) return;
+    if (category != null) _category = category;
     final int gen = ++_loadGen;
     // preserve = back from the Verify browser (58/62): keep the
     // exact list/scroll/page; cleared-site cards append below
@@ -21190,7 +21475,575 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
   Widget build(BuildContext context) =>
       _gateGuard(() => _buildOpen(context));
 
+  /// Search submit, verbatim from the old stacked TextField:
+  /// Hentai All mode merges Pordax anime, a Pordax category
+  /// searches Pordax only, everything else reloads the sites.
+  Future<void> _submitSearch(String q) async {
+    if (widget.title == 'Hentai' &&
+        _pordaxFilter.isEmpty &&
+        q.trim().isNotEmpty &&
+        AdultGate.open) {
+      // All mode: Hanime/HentaiHaven + Pordax anime
+      // together, neither silently dropped.
+      setState(() => _pordaxSearchItems = <PordaxPost>[]);
+      pordaxSearch(q, section: 'anime').then((List<PordaxPost> r) {
+        if (mounted && AdultGate.open) {
+          setState(() => _pordaxSearchItems = r);
+        }
+      });
+      _load(q, category: '');
+      return;
+    }
+    if (widget.title == 'Hentai' &&
+        _pordaxFilter.isNotEmpty &&
+        AdultGate.open) {
+      setState(() => _pordaxBusy = true);
+      final List<PordaxPost> r = await pordaxSearch(q, section: 'anime');
+      if (!mounted) return;
+      setState(() {
+        _pordaxItems = r;
+        _pordaxBusy = false;
+        _pordaxMoreEnd = true;
+      });
+      return;
+    }
+    _load(q, category: '');
+  }
+
+  // ---- Hentai minimal glass layout (Ruposh: upore eto jinish
+  // chai na). ONLY title == 'Hentai'; every other
+  // GenericAdultScreen keeps the stacked AppBar/chips/search
+  // below, untouched. No AppBar stack: the title header is a
+  // sliver that scrolls away with the portrait 3/4 grid, back
+  // floats top-left, search + filter float in one glass pill
+  // at the bottom, and site/category/tag chips live in the
+  // filter sheet. All callbacks/logic identical to before.
+
+  Widget _hentaiGlass(BuildContext context,
+      {required Widget child, required BorderRadius radius}) {
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+              color: Colors.black.withValues(alpha: dark ? 0.35 : 0.14),
+              blurRadius: 22,
+              offset: const Offset(0, 8)),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: radius,
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: radius,
+              color: (dark ? Colors.black : Colors.white)
+                  .withValues(alpha: dark ? 0.38 : 0.55),
+              border: Border.all(
+                  color: Colors.white
+                      .withValues(alpha: dark ? 0.18 : 0.65)),
+            ),
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openHentaiFilter() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (BuildContext sheet) {
+        final ColorScheme cs = Theme.of(sheet).colorScheme;
+        Widget label(String t) => Padding(
+              padding: const EdgeInsets.only(top: 16, bottom: 8),
+              child: Text(t.toUpperCase(),
+                  style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1.2,
+                      color: cs.onSurfaceVariant)),
+            );
+        ActionChip chip(
+                {required Widget? avatar,
+                required String text,
+                required bool selected,
+                required VoidCallback onTap}) =>
+            ActionChip(
+              avatar: avatar,
+              label: Text(text),
+              backgroundColor: selected
+                  ? cs.onSurface.withValues(alpha: 0.16)
+                  : null,
+              side: selected
+                  ? BorderSide(color: cs.onSurface.withValues(alpha: 0.55))
+                  : null,
+              onPressed: () {
+                Navigator.of(sheet).pop();
+                onTap();
+              },
+            );
+        return Padding(
+          padding:
+              EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(sheet).bottom),
+          child: _hentaiGlass(sheet,
+              radius:
+                  const BorderRadius.vertical(top: Radius.circular(26)),
+              child: SafeArea(
+                top: false,
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(18, 10, 18, 18),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Center(
+                        child: Container(
+                          width: 40,
+                          height: 4,
+                          decoration: BoxDecoration(
+                              color: cs.onSurface.withValues(alpha: 0.3),
+                              borderRadius: BorderRadius.circular(2)),
+                        ),
+                      ),
+                      Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: Text(tr('Filters'),
+                                style: const TextStyle(
+                                    fontSize: 17,
+                                    fontWeight: FontWeight.w700)),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close, size: 20),
+                            onPressed: () => Navigator.of(sheet).pop(),
+                          ),
+                        ],
+                      ),
+                      label(tr('Site')),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: widget.sites
+                            .where((AdultSite s) => AdultGate.siteOn(s.id))
+                            .map((AdultSite s) => chip(
+                                  avatar: Icon(
+                                      _onlySite == s.id
+                                          ? Icons.check_circle
+                                          : Icons.language,
+                                      size: 16),
+                                  text: s.name,
+                                  selected: _onlySite == s.id,
+                                  onTap: () {
+                                    if (!AdultGate.open) return;
+                                    // Same as the old site chip:
+                                    // browse that site in-app,
+                                    // tapping again clears to all.
+                                    setState(() => _onlySite =
+                                        _onlySite == s.id ? '' : s.id);
+                                    _load(
+                                        _category.isNotEmpty
+                                            ? ''
+                                            : _box.text.trim(),
+                                        category: _category);
+                                  },
+                                ))
+                            .toList(),
+                      ),
+                      label(tr('Anime')),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: <Widget>[
+                          // Pordax adult Anime categories
+                          // (live-fetch, 18+ gate).
+                          for (final (String, String) c
+                              in const <(String, String)>[
+                            ('', 'All'),
+                            ('ecchi', 'Ecchi'),
+                            ('harem', 'Harem'),
+                            ('erotica', 'Erotica'),
+                            ('hentai', 'Hentai'),
+                          ])
+                            chip(
+                              avatar: Icon(
+                                  _pordaxFilter == c.$1
+                                      ? Icons.check_circle
+                                      : Icons.animation,
+                                  size: 16),
+                              text: c.$2,
+                              selected: _pordaxFilter == c.$1,
+                              onTap: () => _loadPordax(c.$1),
+                            ),
+                        ],
+                      ),
+                      label(tr('Category')),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: <Widget>[
+                          // The websites' own genre/tag lists
+                          // (HentaiStream/HenVids/HentaiWorld/
+                          // MioHentai/Iku menus), Uncensored
+                          // first. Tap again clears to all.
+                          for (final String t in const <String>[
+                            'uncensored', 'censored', 'big-boobs',
+                            'milf', 'harem', 'romance', 'vanilla',
+                            'plot', 'fantasy', 'comedy', 'horror',
+                            'school-girl', 'teacher', 'maid',
+                            'cosplay', 'glasses', 'swimsuit',
+                            'virgin', 'ahegao', 'futanari',
+                            'tentacle', 'monster', 'yuri', 'ntr',
+                            'mind-control', 'bondage', 'anal',
+                            'blow-job', 'paizuri', 'creampie',
+                            'gangbang', 'threesome', 'orgy',
+                            'public-sex', 'masturbation',
+                            'sex-toys', 'x-ray', 'pov',
+                            'ugly-bastard', 'dark-skin',
+                            'pregnant', 'lactation', 'tsundere',
+                            'trap', 'inflation', 'facial',
+                            'hand-job', 'foot-job', 'boob-job',
+                          ])
+                            chip(
+                              avatar: Icon(
+                                  _category == t
+                                      ? Icons.check_circle
+                                      : Icons.label_outline,
+                                  size: 16),
+                              text: t
+                                  .split('-')
+                                  .map((String w) => w.isEmpty
+                                      ? w
+                                      : w[0].toUpperCase() +
+                                          w.substring(1))
+                                  .join(' '),
+                              selected: _category == t,
+                              onTap: () {
+                                setState(() {
+                                  _pordaxFilter = '';
+                                  _pordaxSearchItems = <PordaxPost>[];
+                                });
+                                _load('',
+                                    category:
+                                        _category == t ? '' : t);
+                              },
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              )),
+        );
+      },
+    );
+  }
+
+  Widget _buildHentai(BuildContext context) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final double topPad = MediaQuery.paddingOf(context).top;
+    final bool pordaxMode = _pordaxFilter.isNotEmpty;
+    // Same blank/junk filtering as _grid, portrait 3/4 kept.
+    final List<JavItem> shown = _items
+        .where((JavItem it) =>
+            (it.code.isNotEmpty || _cardTitle(it).isNotEmpty) &&
+            !_itemHidden(it))
+        .toList();
+    _learnDurations(shown);
+    final String siteName = _onlySite.isEmpty
+        ? ''
+        : widget.sites
+            .where((AdultSite s) => s.id == _onlySite)
+            .map((AdultSite s) => s.name)
+            .firstOrNull ??
+            '';
+    final String sub = <String>[
+      if (siteName.isNotEmpty) siteName,
+      if (pordaxMode)
+        _pordaxFilter[0].toUpperCase() + _pordaxFilter.substring(1),
+      if (_category.isNotEmpty)
+        _category
+            .split('-')
+            .map((String w) =>
+                w.isEmpty ? w : w[0].toUpperCase() + w.substring(1))
+            .join(' '),
+      if (_query.isNotEmpty) '"$_query"',
+    ].join(' · ');
+    return Scaffold(
+      body: Stack(
+        children: <Widget>[
+          CustomScrollView(
+            // Same controllers as the old grids: infinite
+            // scroll + scroll restore keep working as-is.
+            controller:
+                pordaxMode ? _pordaxScroll.controller : _scroll.controller,
+            cacheExtent: 160,
+            physics: _query.isNotEmpty && !pordaxMode
+                ? const AlwaysScrollableScrollPhysics()
+                : null,
+            slivers: <Widget>[
+              // Header scrolls away with the grid (no AppBar).
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(68, topPad + 16, 16, 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(widget.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 26, fontWeight: FontWeight.w800)),
+                      Text(sub.isEmpty ? tr('All sites') : sub,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontSize: 12.5, color: cs.onSurfaceVariant)),
+                    ],
+                  ),
+                ),
+              ),
+              if (!pordaxMode && _pordaxSearchItems.isNotEmpty)
+                SliverToBoxAdapter(
+                  child: SizedBox(
+                    height: 168,
+                    child: ListView.builder(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      itemCount: _pordaxSearchItems.length,
+                      itemBuilder: (BuildContext context, int i) =>
+                          SizedBox(
+                        // Portrait 3/4 poster in the 168 strip.
+                        width: 126,
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 10),
+                          child: PordaxCard(
+                              post: _pordaxSearchItems[i], portrait: true),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (pordaxMode)
+                if (_pordaxItems.isEmpty && !_pordaxBusy)
+                  SliverFillRemaining(
+                    hasScrollBody: false,
+                    child: Center(child: Text(tr('Nothing found'))),
+                  )
+                else
+                  SliverPadding(
+                    padding: const EdgeInsets.all(6),
+                    sliver: SliverGrid.builder(
+                      gridDelegate:
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: 2,
+                        crossAxisSpacing: 6,
+                        mainAxisSpacing: 8,
+                        // Portrait 3/4, same as before.
+                        childAspectRatio: 3 / 4,
+                      ),
+                      itemCount: _pordaxItems.length,
+                      itemBuilder: (BuildContext context, int i) =>
+                          PordaxCard(
+                              post: _pordaxItems[i], portrait: true),
+                    ),
+                  )
+              else if (_items.isEmpty && !_busy)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                              tr('No list loaded — try a site chip / search again'),
+                              textAlign: TextAlign.center),
+                          TextButton.icon(
+                            onPressed: () => _load(_box.text.trim()),
+                            icon: const Icon(Icons.refresh, size: 16),
+                            label: Text(tr('Retry')),
+                          ),
+                          for (final AdultSite s in widget.sites)
+                            if (adultDiag[s.id] != null)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 8),
+                                child: Text(adultDiag[s.id]!,
+                                    textAlign: TextAlign.center,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodySmall),
+                              ),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
+              else
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(
+                      6,
+                      6,
+                      6,
+                      // Search few-cards: scrollable to the
+                      // bottom so page 2+ can trigger (as _grid).
+                      _query.isNotEmpty && shown.length <= 10
+                          ? MediaQuery.sizeOf(context).height * 0.8
+                          : 6),
+                  sliver: SliverGrid.builder(
+                    gridDelegate:
+                        SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 2,
+                      crossAxisSpacing: 6,
+                      mainAxisSpacing: 8,
+                      // Portrait 3/4 poster, same extent as _grid.
+                      mainAxisExtent:
+                          (MediaQuery.sizeOf(context).width - 18) /
+                              2 *
+                              4 /
+                              3,
+                    ),
+                    itemCount: shown.length + (_moreBusy ? 2 : 0),
+                    addRepaintBoundaries: false,
+                    addAutomaticKeepAlives: false,
+                    itemBuilder: (BuildContext context, int i) {
+                      if (i >= shown.length) {
+                        return _morePlaceholder(context, portrait: true);
+                      }
+                      _prefetchGridPosters(shown, i);
+                      return RepaintBoundary(
+                          key: ValueKey<String>(
+                              '${shown[i].code}|${shown[i].url}'),
+                          child: JavCard(
+                              item: shown[i], wide: true, portrait: true));
+                    },
+                  ),
+                ),
+              if (pordaxMode && _pordaxBusy && _pordaxItems.isNotEmpty)
+                const SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.all(12),
+                    child: Center(child: CircularProgressIndicator()),
+                  ),
+                ),
+              // Clearance so the last row scrolls above the
+              // floating search pill.
+              const SliverToBoxAdapter(child: SizedBox(height: 96)),
+            ],
+          ),
+          // Floating glass back (header itself scrolls away).
+          Positioned(
+            top: topPad + 10,
+            left: 12,
+            child: _hentaiGlass(context,
+                radius: BorderRadius.circular(22),
+                child: IconButton(
+                  icon: const Icon(Icons.arrow_back, size: 20),
+                  onPressed: () => Navigator.of(context).maybePop(),
+                )),
+          ),
+          // Verify chips: minimal glass overlay above the
+          // pill, only while a blocked site needs it.
+          if (_verify.isNotEmpty)
+            Positioned(
+              left: 12,
+              right: 12,
+              bottom: MediaQuery.paddingOf(context).bottom + 84,
+              child: _hentaiGlass(context,
+                  radius: BorderRadius.circular(24),
+                  child: _verifyChips(_verify, _verifyOpened,
+                      _category.isNotEmpty
+                          ? _category
+                          : _box.text.trim(), () async {
+                    await _load(_box.text.trim(),
+                        preserve: true, category: _category);
+                  })),
+            ),
+          // Progress: thin monochrome line at the very top
+          // edge, no stacked bar.
+          if (_busy || _pordaxBusy)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: LinearProgressIndicator(
+                minHeight: 2,
+                color: cs.onSurface,
+                backgroundColor: Colors.transparent,
+              ),
+            ),
+          // Floating glass search + filter pill.
+          Positioned(
+            left: 12,
+            right: 12,
+            bottom: MediaQuery.paddingOf(context).bottom + 12,
+            child: _hentaiGlass(context,
+                radius: BorderRadius.circular(28),
+                child: Row(
+                  children: <Widget>[
+                    const Padding(
+                      padding: EdgeInsets.only(left: 16, right: 4),
+                      child: Icon(Icons.search, size: 20),
+                    ),
+                    Expanded(
+                      child: TextField(
+                        controller: _box,
+                        textInputAction: TextInputAction.search,
+                        decoration: InputDecoration(
+                          hintText: 'Search ${widget.title}…',
+                          filled: false,
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          isDense: true,
+                          contentPadding:
+                              const EdgeInsets.symmetric(vertical: 16),
+                        ),
+                        onSubmitted: _submitSearch,
+                      ),
+                    ),
+                    Stack(
+                      clipBehavior: Clip.none,
+                      children: <Widget>[
+                        IconButton(
+                          icon: const Icon(Icons.tune, size: 20),
+                          tooltip: tr('Filters'),
+                          onPressed: _openHentaiFilter,
+                        ),
+                        if (_onlySite.isNotEmpty ||
+                            pordaxMode ||
+                            _category.isNotEmpty)
+                          Positioned(
+                            top: 8,
+                            right: 8,
+                            child: Container(
+                              width: 7,
+                              height: 7,
+                              decoration: BoxDecoration(
+                                  color: cs.onSurface,
+                                  shape: BoxShape.circle),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                )),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildOpen(BuildContext context) {
+    // Hentai gets the minimal floating-glass layout; all other
+    // GenericAdultScreen users keep the layout below unchanged.
+    if (widget.title == 'Hentai') return _buildHentai(context);
     return Scaffold(
       appBar: AppBar(
           title: Text(widget.title,
@@ -21256,20 +22109,21 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                       ),
                     ),
                   for (final String t in const <String>[
-                    'uncensored', 'censored', '3d', 'ahegao',
-                    'big breasts', 'creampie', 'milf', 'schoolgirl',
-                    'tentacle',
+                    'uncensored', 'censored', 'big-boobs', 'milf',
+                    'harem', 'romance', 'ahegao', 'creampie',
+                    'school-girl', 'tentacle',
                   ])
                     Padding(
                       padding: const EdgeInsets.only(right: 8),
                       child: ActionChip(
-                          label: Text(t),
+                          label: Text(t.replaceAll('-', ' ')),
                           onPressed: () {
                             setState(() {
                               _pordaxFilter = '';
                               _pordaxSearchItems = <PordaxPost>[];
                             });
-                            _load(t);
+                            _load('',
+                                category: _category == t ? '' : t);
                           }),
                     ),
                 ],
@@ -21284,44 +22138,14 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
                 prefixIcon: const Icon(Icons.search),
                 border: const OutlineInputBorder(),
               ),
-              onSubmitted: (String q) async {
-                if (widget.title == 'Hentai' &&
-                    _pordaxFilter.isEmpty &&
-                    q.trim().isNotEmpty &&
-                    AdultGate.open) {
-                  // All mode: Hanime/HentaiHaven + Pordax anime
-                  // together, neither silently dropped.
-                  setState(() => _pordaxSearchItems = <PordaxPost>[]);
-                  pordaxSearch(q, section: 'anime')
-                      .then((List<PordaxPost> r) {
-                    if (mounted && AdultGate.open) {
-                      setState(() => _pordaxSearchItems = r);
-                    }
-                  });
-                  _load(q);
-                  return;
-                }
-                if (widget.title == 'Hentai' &&
-                    _pordaxFilter.isNotEmpty &&
-                    AdultGate.open) {
-                  setState(() => _pordaxBusy = true);
-                  final List<PordaxPost> r =
-                      await pordaxSearch(q, section: 'anime');
-                  if (!mounted) return;
-                  setState(() {
-                    _pordaxItems = r;
-                    _pordaxBusy = false;
-                    _pordaxMoreEnd = true;
-                  });
-                  return;
-                }
-                _load(q);
-              },
+              onSubmitted: _submitSearch,
             ),
           ),
-          _verifyChips(_verify, _verifyOpened, _box.text.trim(),
+          _verifyChips(_verify, _verifyOpened,
+              _category.isNotEmpty ? _category : _box.text.trim(),
               () async {
-            await _load(_box.text.trim(), preserve: true);
+            await _load(_box.text.trim(),
+                preserve: true, category: _category);
           }),
           if (_busy || _pordaxBusy) const LinearProgressIndicator(),
           if (widget.title == 'Hentai' &&
