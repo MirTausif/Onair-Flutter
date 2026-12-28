@@ -51,6 +51,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data' show Uint8List;
 
 import 'manga_sources.dart' show MangaFetch, MangaHttpResult;
 
@@ -320,7 +321,9 @@ List<MangaBubbleBox> _dedupeBoxes(List<MangaBubbleBox> boxes) {
       final double union = a.w * a.h + b.w * b.h - inter;
       final double iou = union > 0 ? inter / union : 0;
       final bool sameText = a.translated == b.translated;
-      if (iou > 0.55 || (sameText && iou > 0.25)) {
+      final double contain =
+          inter / (a.w * a.h < b.w * b.h ? a.w * a.h : b.w * b.h);
+      if (iou > 0.35 || contain > 0.6 || (sameText && iou > 0.15)) {
         dup = true;
         break;
       }
@@ -381,7 +384,7 @@ class MangaPageTranslation {
   final String model;
 
   String toCacheJson() => jsonEncode(<String, Object?>{
-        'v': 3,
+        'v': 4,
         'lang': lang.code,
         'model': model,
         'bubbles': bubbles.map((MangaBubbleBox b) => b.toJson()).toList(),
@@ -396,9 +399,9 @@ class MangaPageTranslation {
       final Object? j = jsonDecode(raw);
       if (j is! Map) return null;
       final Map<String, Object?> m = j.cast<String, Object?>();
-      // v3: pre-recheck entries (unclamped edges, possible
+      // v4: pre-glitch-fix entries (giant widened boxes) not served. v3: pre-recheck entries (unclamped edges, possible
       // overlapping covers, no bg/fg hints) are not served again.
-      if (m['v'] != 3 || m['bubbles'] is! List) return null;
+      if (m['v'] != 4 || m['bubbles'] is! List) return null;
       final MangaTranslateLang lang = m['lang'] == 'en'
           ? MangaTranslateLang.english
           : MangaTranslateLang.bangla;
@@ -538,7 +541,7 @@ class MangaTranslator {
       h1 = ((h1 * 33) ^ c) & 0xffffffff;
       h2 = ((h2 * 31) + c) & 0xffffffff;
     }
-    return 'mangaOcr:v3:${lang.code}:$h1-$h2-${imageUrl.length}';
+    return 'mangaOcr:v4:${lang.code}:$h1-$h2-${imageUrl.length}';
   }
 
   /// Translate one page image into overlay bubbles.
@@ -569,6 +572,7 @@ class MangaTranslator {
     int page = 0,
     bool forceRefresh = false,
     bool priority = false,
+    Uint8List? imageBytes,
   }) {
     if (isAdult && !adultAllowed()) {
       return Future<MangaPageTranslation>.error(
@@ -625,6 +629,7 @@ class MangaTranslator {
             page: page,
             forceRefresh: true,
             priority: priority,
+            imageBytes: imageBytes,
           ),
           onError: (Object _) => translatePage(
             imageUrl: imageUrl,
@@ -636,6 +641,7 @@ class MangaTranslator {
             page: page,
             forceRefresh: true,
             priority: priority,
+            imageBytes: imageBytes,
           ),
         );
       }
@@ -667,6 +673,7 @@ class MangaTranslator {
         isAdult: isAdult,
         forceRefresh: forceRefresh,
         referer: referer,
+        imageBytes: imageBytes,
         manga: manga,
         chapter: chapter,
         page: page,
@@ -773,6 +780,7 @@ class MangaTranslator {
     required bool isAdult,
     required bool forceRefresh,
     required String referer,
+    Uint8List? imageBytes,
     required String manga,
     required String chapter,
     required int page,
@@ -803,6 +811,14 @@ class MangaTranslator {
           // cache; force bypasses it (retry tap).
           'adult': isAdult,
           'force': forceRefresh,
+          // Retry lane (2026-12-28): the reader already holds the
+          // page bytes; sending them bypasses CDN hotlink blocks
+          // that kill the Worker's own image fetch (live 502
+          // 'image fetch failed'). Capped client-side; the Worker
+          // re-checks size + magic bytes. Adult bytes go only to
+          // the Worker/Groq for this page, never cached shared.
+          if (imageBytes != null && imageBytes.isNotEmpty)
+            'imageBase64': base64Encode(imageBytes),
           if (refOk) 'referer': _cap(referer, 512),
           'manga': _cleanText(manga, 120),
           'chapter': _cleanText(chapter, 60),
@@ -917,6 +933,14 @@ class MangaTranslator {
         return MangaTranslateError.notConfigured;
       case 'upstream':
         return MangaTranslateError.network;
+      // Legacy live Worker (pre-Groq patch) error strings.
+      case 'image fetch failed':
+        return MangaTranslateError.imageFetchFailed;
+      case 'image too large':
+        return MangaTranslateError.imageTooLarge;
+    }
+    if (code is String && code.contains('rate')) {
+      return MangaTranslateError.rateLimited;
     }
     if (status == 404) return MangaTranslateError.notConfigured;
     if (status == 429) return MangaTranslateError.rateLimited;

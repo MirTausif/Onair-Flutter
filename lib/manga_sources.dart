@@ -36,7 +36,7 @@ import 'dart:convert';
 /// Theme/API family a source site runs on. One adapter serves every
 /// site on that engine — that is how hundreds of VyseTV manga hosts
 /// are covered without per-site code.
-enum MangaEngine { madara, themesia, mangaDex, generic, unknown }
+enum MangaEngine { madara, themesia, mangaDex, generic, nhentai, unknown }
 
 /// Adult classification from registry evidence. `uncertain` is
 /// fail-closed: treated as adult until a live check proves general,
@@ -51,6 +51,7 @@ class MangaSourceDef {
     required this.name,
     required this.baseUrl,
     this.engine = MangaEngine.unknown,
+    this.candidateEngine = MangaEngine.unknown,
     this.adultClass = MangaAdultClass.uncertain,
     this.language = 'en',
     this.oneSeries = false,
@@ -64,6 +65,11 @@ class MangaSourceDef {
   /// Origin only, no trailing slash, e.g. https://mangadex.org
   final String baseUrl;
   final MangaEngine engine;
+
+  /// Registry adapter guess (Madara/Themesia/generic). A candidate
+  /// is NOT proven: it only orders probing. The source seats when
+  /// probeUnknown full-chain-proves it (browse+details+pages).
+  final MangaEngine candidateEngine;
   final MangaAdultClass adultClass;
   final String language;
 
@@ -289,18 +295,26 @@ abstract class MangaAdapter {
 
   Future<List<MangaTitle>> search(String query, int page);
 
+  /// Category/genre listing, 1-based page. Default falls back to
+  /// searching the category word; theme adapters override with
+  /// the site's real genre archive paths.
+  Future<List<MangaTitle>> category(String genre, int page) =>
+      search(genre, page);
+
   /// Title page + full chapter list (newest first).
   Future<MangaDetails> details(MangaTitle title);
 
   /// Ordered page images for one chapter.
   Future<List<MangaPageImage>> pages(MangaChapter chapter);
 
-  /// Cheap liveness+engine probe for the source picker / dead-skip.
-  /// Default: page 1 of browse must parse to at least one title —
-  /// a bare 200 with junk markup is not proof the source works.
+  /// Cheap liveness probe for the source picker / dead-skip.
+  /// Page 1 of browse must parse to at least 3 titles — one
+  /// stray anchor (header/logo link) is not proof a listing
+  /// works. Seating a NEW engine needs the full chain instead
+  /// (see MangaRegistry.probeUnknown).
   Future<bool> probe() async {
     final List<MangaTitle> first = await browse(1);
-    return first.isNotEmpty;
+    return first.length >= 3;
   }
 
   void guardAdult() {
@@ -335,9 +349,11 @@ abstract class MangaAdapter {
   /// Resolve a scraped href/src. Returns '' for non-navigable
   /// values (empty, data:, javascript:, mailto:, bare #fragment)
   /// so callers never fabricate a cover/page URL from nothing.
-  /// Relative paths resolve against the origin (scraped listing
-  /// links are root-relative or absolute on these themes).
-  String abs(String href) {
+  /// Relative paths resolve against [base] (the page they were
+  /// scraped from) when given, else the origin — a bare
+  /// `chapter-2/` or `../page.jpg` resolved against the origin
+  /// alone lands on the wrong URL.
+  String abs(String href, [String? base]) {
     final String h = href.trim().replaceAll('&amp;', '&');
     if (h.isEmpty || h.startsWith('#')) return '';
     final String lower = h.toLowerCase();
@@ -351,10 +367,16 @@ abstract class MangaAdapter {
       return h.replaceAll(' ', '%20');
     }
     if (h.startsWith('//')) return 'https:${h.replaceAll(' ', '%20')}';
-    if (h.startsWith('/')) {
-      return '${def.baseUrl}${h.replaceAll(' ', '%20')}';
+    try {
+      final Uri resolved =
+          Uri.parse(base ?? '${def.baseUrl}/').resolve(h);
+      if (resolved.scheme != 'http' && resolved.scheme != 'https') {
+        return '';
+      }
+      return resolved.toString().replaceAll(' ', '%20');
+    } catch (_) {
+      return '';
     }
-    return '${def.baseUrl}/${h.replaceAll(' ', '%20')}';
   }
 }
 
@@ -363,17 +385,28 @@ abstract class MangaAdapter {
 // ---------------------------------------------------------------------
 
 String mangaStripTags(String html) {
-  return html
+  String out = html
       .replaceAll(RegExp(r'<script[\s\S]*?</script>', caseSensitive: false), ' ')
       .replaceAll(RegExp(r'<style[\s\S]*?</style>', caseSensitive: false), ' ')
-      .replaceAll(RegExp(r'<[^>]+>'), ' ')
-      .replaceAll('&amp;', '&')
+      .replaceAll(RegExp(r'<[^>]+>'), ' ');
+  // Numeric entities (&#8217; &#x2019;) are how WordPress titles
+  // carry quotes/dashes; leaving them raw seats '&#8217;' in cards
+  // and breaks cross-source title dedupe.
+  out = out.replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (Match m) {
+    final int? v = int.tryParse(m.group(1)!, radix: 16);
+    return (v == null || v > 0x10FFFF) ? '' : String.fromCharCode(v);
+  });
+  out = out.replaceAllMapped(RegExp(r'&#(\d+);'), (Match m) {
+    final int? v = int.tryParse(m.group(1)!);
+    return (v == null || v > 0x10FFFF) ? '' : String.fromCharCode(v);
+  });
+  return out
       .replaceAll('&quot;', '"')
-      .replaceAll('&#039;', "'")
       .replaceAll('&apos;', "'")
       .replaceAll('&lt;', '<')
       .replaceAll('&gt;', '>')
       .replaceAll('&nbsp;', ' ')
+      .replaceAll('&amp;', '&') // last: never double-unescape
       .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
 }
@@ -381,14 +414,17 @@ String mangaStripTags(String html) {
 String? mangaAttr(String tag, String name) {
   // Attribute-name boundary: without it, asking for `src` matches
   // the tail of `data-src=` and `href` matches `data-href=`.
+  // Unquoted values (href=/manga/x/) are legal HTML and some
+  // minified themes emit them.
   final RegExp re = RegExp(
-    r'(?:^|\s)' + name + r'''\s*=\s*(?:"([^"]*)"|'([^']*)')''',
+    r'(?:^|\s)' + name + r'''\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))''',
     caseSensitive: false,
   );
   final RegExpMatch? m = re.firstMatch(tag);
   if (m == null) return null;
-  final String v =
-      (m.group(1) ?? m.group(2) ?? '').trim().replaceAll('&amp;', '&');
+  final String v = (m.group(1) ?? m.group(2) ?? m.group(3) ?? '')
+      .trim()
+      .replaceAll('&amp;', '&');
   return v.isEmpty ? null : v;
 }
 
@@ -410,6 +446,9 @@ String? mangaImgSrc(String imgTag) {
     final String? url =
         name.contains('srcset') ? _largestSrcsetCandidate(v) : v;
     if (url == null || url.startsWith('data:')) continue;
+    // A placeholder in data-src must not shadow the real src:
+    // returning it made callers drop the cover entirely.
+    if (mangaIsPlaceholderImage(url)) continue;
     return url;
   }
   return null;
@@ -485,12 +524,26 @@ double? mangaChapterNumber(String name) {
   // Prefer the number after a chapter keyword: 'Vol.2 Chapter 10'
   // is 10, '2024 Special Chapter 5' is 5 — not the first number.
   final RegExpMatch? kw = RegExp(
-    r'(?:chapter|chap|ch|episode|ep|#)\.?\s*(\d+(?:\.\d+)?)',
+    // \b matters: without it 'March 2024' reads chapter 2024
+    // ('ch' inside March) and 'Step 3' reads episode 3.
+    r'\b(?:chapter|chap|ch|episode|ep)\.?\s*(\d+(?:\.\d+)?)|#\s*(\d+(?:\.\d+)?)',
     caseSensitive: false,
   ).firstMatch(clean);
-  if (kw != null) return double.tryParse(kw.group(1)!);
+  if (kw != null) return double.tryParse(kw.group(1) ?? kw.group(2)!);
   final RegExpMatch? m = RegExp(r'(\d+(?:\.\d+)?)').firstMatch(clean);
   return m == null ? null : double.tryParse(m.group(1)!);
+}
+
+/// Cross-source dedupe key for the mixed feed: same work on five
+/// websites is one card. Unicode letters/numbers only — the old
+/// [^a-z0-9] strip made every Japanese/Thai title key '' (dropped
+/// from the feed) and 'Pokémon' collide with 'Pokmon'. A title
+/// with no letters at all falls back to its URL, never ''.
+String mangaTitleDedupeKey(MangaTitle t) {
+  final String key = t.title
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^\p{L}\p{N}]', unicode: true), '');
+  return key.isEmpty ? 'url:${t.url}' : key;
 }
 
 List<MangaTitle> mangaDedupeTitles(List<MangaTitle> items) {
@@ -501,6 +554,56 @@ List<MangaTitle> mangaDedupeTitles(List<MangaTitle> items) {
     if (seen.add(t.url)) out.add(t);
   }
   return out;
+}
+
+/// Page URLs from a `"images":[...]` JSON blob (Themesia
+/// ts_reader, some Madara reader scripts). The array end is found
+/// by scanning with string/escape awareness — indexOf(']') cuts
+/// the array at a ']' inside a URL and jsonDecode then fails,
+/// silently dropping every page to the img fallback.
+List<String> mangaImagesJsonUrls(String html) {
+  final RegExpMatch? start = RegExp(r'"images"\s*:\s*\[').firstMatch(html);
+  if (start == null) return const <String>[];
+  final int arrStart = start.end - 1;
+  int depth = 0;
+  bool inString = false;
+  bool escaped = false;
+  for (int i = arrStart; i < html.length; i++) {
+    final String ch = html[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch == r'\') {
+        escaped = true;
+      } else if (ch == '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch == '"') {
+      inString = true;
+    } else if (ch == '[') {
+      depth++;
+    } else if (ch == ']') {
+      depth--;
+      if (depth == 0) {
+        try {
+          final Object? decoded =
+              jsonDecode(html.substring(arrStart, i + 1));
+          if (decoded is List) {
+            return <String>[
+              for (final Object? u in decoded)
+                if (u is String && u.isNotEmpty) u,
+            ];
+          }
+        } on FormatException {
+          return const <String>[];
+        }
+        return const <String>[];
+      }
+    }
+  }
+  return const <String>[];
 }
 
 List<MangaChapter> mangaDedupeChapters(List<MangaChapter> items) {
@@ -517,24 +620,102 @@ List<MangaChapter> mangaDedupeChapters(List<MangaChapter> items) {
 // Madara (WordPress wp-manga theme — hundreds of scanlator sites)
 // ---------------------------------------------------------------------
 
+
+/// Shared adult-evidence classifier (adult-leak fix 2026-12-28).
+/// A general host can list explicit rows (live: comizy.io
+/// Demon Slayer search seated explicit MangaBuddy rows with
+/// Hentai/18+ OFF because listing parsers discarded genre/tag
+/// evidence and the title alone carried no marker). Evidence =
+/// card/inner HTML, title, URL, genres/tags, description.
+/// explicit: Adult/Smut/Erotica/Hentai/18+/NSFW/pornographic...
+/// probable: Ecchi/Doujinshi/Suggestive (needs gate, fail-closed).
+/// Word boundaries matter: "Adulting" and "Mature Romance" and
+/// "Solo Leveling" are NOT evidence; "mature" alone never gates.
+class MangaAdultEvidence {
+  const MangaAdultEvidence(this.explicit, this.probable);
+  final bool explicit;
+  final bool probable;
+  bool get needsGate => explicit || probable;
+}
+
+final RegExp _mangaExplicitEvidence = RegExp(
+  r'(?<![a-z0-9])(adult|smut|erotica|erotic|hentai|nsfw|pornographic|porn|xxx|18\+|r-?18|uncensored adult)(?![a-z0-9])',
+  caseSensitive: false,
+);
+final RegExp _mangaProbableEvidence = RegExp(
+  r'(?<![a-z0-9])(ecchi|doujinshi|suggestive)(?![a-z0-9])',
+  caseSensitive: false,
+);
+
+MangaAdultEvidence mangaClassifyAdultEvidence(String evidence) {
+  if (evidence.isEmpty) return const MangaAdultEvidence(false, false);
+  // URL slugs use -/_ as separators: normalise so /genre/adult/
+  // and adult-manga count, while adulting still cannot match.
+  final String norm = evidence.toLowerCase().replaceAll(RegExp(r'[-_/]+'), ' ');
+  return MangaAdultEvidence(
+    _mangaExplicitEvidence.hasMatch(norm),
+    _mangaProbableEvidence.hasMatch(norm),
+  );
+}
+
 class MadaraAdapter extends MangaAdapter {
   MadaraAdapter(super.def, super.fetch, {required super.adultAllowed});
 
-  @override
-  Future<List<MangaTitle>> browse(int page) async {
-    final int p = MangaAdapter.clampPage(page);
-    final String html =
-        await getHtml(uri('/manga/page/$p/?m_orderby=latest'));
-    return _parseListing(html);
+  Future<List<MangaTitle>> _firstListing(List<String> paths) async {
+    Object? lastError;
+    for (final String path in paths) {
+      try {
+        final List<MangaTitle> titles =
+            _parseListing(await getHtml(uri(path)));
+        if (titles.isNotEmpty) return titles;
+      } catch (e) {
+        lastError = e;
+        if (e is MangaSourceException &&
+            (e.status == 403 || e.status == 429 || e.status == 503)) {
+          rethrow;
+        }
+      }
+    }
+    if (lastError != null) throw lastError;
+    return const <MangaTitle>[];
   }
 
   @override
-  Future<List<MangaTitle>> search(String query, int page) async {
+  Future<List<MangaTitle>> browse(int page) {
+    final int p = MangaAdapter.clampPage(page);
+    // Madara slug varies (manga/series/comic/read); try the
+    // standard archives in order, first parse wins.
+    return _firstListing(<String>[
+      '/manga/page/$p/?m_orderby=latest',
+      '/series/page/$p/?m_orderby=latest',
+      '/comic/page/$p/?m_orderby=latest',
+      '/manga/?m_orderby=latest&page=$p',
+      '/page/$p/',
+    ]);
+  }
+
+  @override
+  Future<List<MangaTitle>> search(String query, int page) {
     final int p = MangaAdapter.clampPage(page);
     final String q = Uri.encodeQueryComponent(query.trim());
-    final String html =
-        await getHtml(uri('/?s=$q&post_type=wp-manga&paged=$p'));
-    return _parseListing(html);
+    return _firstListing(<String>[
+      '/?s=$q&post_type=wp-manga&paged=$p',
+      '/page/$p/?s=$q&post_type=wp-manga',
+    ]);
+  }
+
+  @override
+  Future<List<MangaTitle>> category(String genre, int page) {
+    final int p = MangaAdapter.clampPage(page);
+    final String slug = genre
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    return _firstListing(<String>[
+      '/manga-genre/$slug/page/$p/',
+      '/genre/$slug/page/$p/',
+      '/genres/$slug/page/$p/',
+    ]);
   }
 
   List<MangaTitle> _parseListing(String html) {
@@ -543,7 +724,13 @@ class MadaraAdapter extends MangaAdapter {
     // <img …> … chapter link. Attribute order/quotes vary per
     // site and the title slug is not always /manga/ (series/comic/
     // read are common), so parse <a> tags + attrs, not one regex.
-    final List<String> cards = html.split('page-item-detail');
+    // Split on the class ATTRIBUTE only: the theme CSS also
+    // contains '.page-item-detail' selectors, and splitting on
+    // the bare string seated a fake first card (site-name title,
+    // header link) ahead of the real listing (live: euphoriascan
+    // 11 titles for 10 cards).
+    final List<String> cards =
+        html.split(RegExp(r'class="[^"]*page-item-detail'));
     for (int i = 1; i < cards.length; i++) {
       final String card = cards[i];
       String href = '';
@@ -554,12 +741,12 @@ class MadaraAdapter extends MangaAdapter {
         final String? h = mangaAttr(tag, 'href');
         if (h == null) continue;
         final bool titlePath = RegExp(
-          r'/(manga|series|comic|read|title)/[^/]+',
+          r'/(manga|series|comics?|read|title|webtoon|manhwa|manhua|doujin|hentai|porncomic|webcomic)/[^/]+',
           caseSensitive: false,
         ).hasMatch(h);
         if (!titlePath) continue;
         // Skip chapter links inside the card (…/chapter-12/).
-        if (RegExp(r'chapter[-_/]?\d', caseSensitive: false).hasMatch(h)) {
+        if (RegExp(r'(chapter|chap)[-_/]?\d', caseSensitive: false).hasMatch(h)) {
           continue;
         }
         href = h;
@@ -593,7 +780,8 @@ class MadaraAdapter extends MangaAdapter {
         coverUrl: mangaIsPlaceholderImage(cover) ? '' : cover,
         latestChapter:
             chap == null ? '' : mangaStripTags(chap.group(1)!),
-        adult: def.needsAdultGate,
+        adult: def.needsAdultGate ||
+            mangaClassifyAdultEvidence('$title $href $card').needsGate,
       ));
     }
     return mangaDedupeTitles(out);
@@ -641,7 +829,10 @@ class MadaraAdapter extends MangaAdapter {
       String html, String titleUrl, bool adult) {
     final List<MangaChapter> out = <MangaChapter>[];
     final RegExp re = RegExp(
-      r'<li\b[^>]*class="[^"]*wp-manga-chapter[^"]*"[^>]*>\s*(<a\b[^>]*>)([\s\S]*?)</a>',
+      // Wrapper divs between <li> and <a> are common; tempered
+      // scan stops at </li> so a chapter row without a link can
+      // never steal the next row's anchor.
+      r'<li\b[^>]*class="[^"]*wp-manga-chapter[^"]*"[^>]*>(?:(?!</li>)[\s\S])*?(<a\b[^>]*>)([\s\S]*?)</a>',
       caseSensitive: false,
     );
     for (final RegExpMatch m in re.allMatches(html)) {
@@ -661,7 +852,7 @@ class MadaraAdapter extends MangaAdapter {
         sourceId: id,
         titleUrl: titleUrl,
         name: name,
-        url: abs(href),
+        url: abs(href, titleUrl),
         number: mangaChapterNumber(name),
         adult: adult || def.needsAdultGate,
       ));
@@ -675,21 +866,39 @@ class MadaraAdapter extends MangaAdapter {
     final String html = await getHtml(Uri.parse(chapter.url));
     // Scope to the reading-content div by depth counting; falling
     // back to the whole page would seat logos/related thumbs as
-    // pages, so no scope = no pages (honest failure, next source).
+    // pages. Some Madara variants name it page-break wrappers or
+    // ship pages only in an "images" JSON blob — try those before
+    // honest failure (next source), never the whole page.
     final String? scope = mangaDivScope(
-      html,
-      RegExp(r'<div\b[^>]*class="[^"]*reading-content', caseSensitive: false),
-    );
-    if (scope == null) {
-      throw MangaSourceException(id, 'no reading-content parsed');
-    }
+          html,
+          RegExp(r'<div\b[^>]*class="[^"]*reading-content',
+              caseSensitive: false),
+        ) ??
+        mangaDivScope(
+          html,
+          RegExp(r'<div\b[^>]*class="[^"]*page-break',
+              caseSensitive: false),
+        );
     final List<MangaPageImage> out = <MangaPageImage>[];
     final Set<String> seen = <String>{};
+    if (scope == null) {
+      for (final String u in mangaImagesJsonUrls(html)) {
+        final String url = abs(u, chapter.url);
+        if (url.isEmpty || mangaIsPlaceholderImage(url)) continue;
+        if (!seen.add(url)) continue;
+        out.add(MangaPageImage(url,
+            headers: <String, String>{'Referer': '${def.baseUrl}/'}));
+      }
+      if (out.isEmpty) {
+        throw MangaSourceException(id, 'no reading-content parsed');
+      }
+      return out;
+    }
     for (final RegExpMatch m
         in RegExp(r'<img\b[^>]*>', caseSensitive: false).allMatches(scope)) {
       final String? src = mangaImgSrc(m.group(0)!);
       if (src == null) continue;
-      final String url = abs(src);
+      final String url = abs(src, chapter.url);
       if (url.isEmpty || mangaIsPlaceholderImage(url)) continue;
       if (!seen.add(url)) continue;
       out.add(MangaPageImage(url,
@@ -709,20 +918,57 @@ class MadaraAdapter extends MangaAdapter {
 class ThemesiaAdapter extends MangaAdapter {
   ThemesiaAdapter(super.def, super.fetch, {required super.adultAllowed});
 
-  @override
-  Future<List<MangaTitle>> browse(int page) async {
-    final int p = MangaAdapter.clampPage(page);
-    final String html =
-        await getHtml(uri('/manga/?order=update&page=$p'));
-    return _parseListing(html);
+  Future<List<MangaTitle>> _firstListing(List<String> paths) async {
+    Object? lastError;
+    for (final String path in paths) {
+      try {
+        final List<MangaTitle> titles =
+            _parseListing(await getHtml(uri(path)));
+        if (titles.isNotEmpty) return titles;
+      } catch (e) {
+        lastError = e;
+        if (e is MangaSourceException &&
+            (e.status == 403 || e.status == 429 || e.status == 503)) {
+          rethrow;
+        }
+      }
+    }
+    if (lastError != null) throw lastError;
+    return const <MangaTitle>[];
   }
 
   @override
-  Future<List<MangaTitle>> search(String query, int page) async {
+  Future<List<MangaTitle>> browse(int page) {
+    final int p = MangaAdapter.clampPage(page);
+    return _firstListing(<String>[
+      '/manga/?order=update&page=$p',
+      '/manga/page/$p/?order=update',
+      '/page/$p/',
+    ]);
+  }
+
+  @override
+  Future<List<MangaTitle>> search(String query, int page) {
     final int p = MangaAdapter.clampPage(page);
     final String q = Uri.encodeQueryComponent(query.trim());
-    final String html = await getHtml(uri('/page/$p/?s=$q'));
-    return _parseListing(html);
+    return _firstListing(<String>[
+      '/page/$p/?s=$q',
+      '/?s=$q&paged=$p',
+    ]);
+  }
+
+  @override
+  Future<List<MangaTitle>> category(String genre, int page) {
+    final int p = MangaAdapter.clampPage(page);
+    final String slug = genre
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    return _firstListing(<String>[
+      '/genres/$slug/page/$p/',
+      '/genre/$slug/page/$p/',
+      '/manga-genre/$slug/page/$p/',
+    ]);
   }
 
   List<MangaTitle> _parseListing(String html) {
@@ -761,7 +1007,8 @@ class ThemesiaAdapter extends MangaAdapter {
         coverUrl: mangaIsPlaceholderImage(cover) ? '' : cover,
         latestChapter:
             chap == null ? '' : mangaStripTags(chap.group(1)!),
-        adult: def.needsAdultGate,
+        adult: def.needsAdultGate ||
+            mangaClassifyAdultEvidence('$title $href $inner').needsGate,
       ));
     }
     return mangaDedupeTitles(out);
@@ -775,7 +1022,11 @@ class ThemesiaAdapter extends MangaAdapter {
     // #chapterlist rows: <li data-num="12"><a href><span class=
     // "chapternum">Chapter 12</span><span class="chapterdate">…
     final RegExp re = RegExp(
-      r'''<li\b[^>]*data-num=["']([^"']*)["'][^>]*>\s*(<a\b[^>]*>)([\s\S]*?)</a>''',
+      // Live markup is <li data-num><div class="chbox"><div
+      // class="eph-num"><a …> on ngomik/komikstation/komiktap —
+      // requiring <li>\s*<a> parsed 0 chapters on a working
+      // listing. Tempered scan cannot cross into the next row.
+      r'''<li\b[^>]*data-num=["']([^"']*)["'][^>]*>(?:(?!</li>)[\s\S])*?(<a\b[^>]*>)([\s\S]*?)</a>''',
       caseSensitive: false,
     );
     for (final RegExpMatch m in re.allMatches(html)) {
@@ -797,12 +1048,33 @@ class ThemesiaAdapter extends MangaAdapter {
         sourceId: id,
         titleUrl: title.url,
         name: name,
-        url: abs(href),
+        url: abs(href, title.url),
         number: double.tryParse(m.group(1) ?? '') ??
             mangaChapterNumber(name),
         dateLabel: dateM == null ? '' : mangaStripTags(dateM.group(1)!),
         adult: title.adult || def.needsAdultGate,
       ));
+    }
+    if (chapters.isEmpty) {
+      // Older Themesia rows carry no data-num; the chapternum
+      // span inside the anchor is the stable marker.
+      final RegExp fb = RegExp(
+        r'(<a\b[^>]*>)\s*<span\b[^>]*class="[^"]*chapternum[^"]*"[^>]*>([^<]+)</span>',
+        caseSensitive: false,
+      );
+      for (final RegExpMatch m in fb.allMatches(html)) {
+        final String? href = mangaAttr(m.group(1)!, 'href');
+        if (href == null) continue;
+        final String name = mangaStripTags(m.group(2)!);
+        chapters.add(MangaChapter(
+          sourceId: id,
+          titleUrl: title.url,
+          name: name,
+          url: abs(href, title.url),
+          number: mangaChapterNumber(name),
+          adult: title.adult || def.needsAdultGate,
+        ));
+      }
     }
     final String? desc = mangaDivScope(
       html,
@@ -819,29 +1091,12 @@ class ThemesiaAdapter extends MangaAdapter {
   Future<List<MangaPageImage>> pages(MangaChapter chapter) async {
     guardTitle(chapter.adult);
     final String html = await getHtml(Uri.parse(chapter.url));
-    final List<String> urls = <String>[];
-    // Preferred: ts_reader.run({... "images":[...]}) JSON blob.
-    // Decode the array as JSON so relative URLs, \/ and \uXXXX
-    // escapes all resolve; a https-only regex drops relative pages.
-    final RegExpMatch? blobStart =
-        RegExp(r'"images"\s*:\s*\[').firstMatch(html);
-    if (blobStart != null) {
-      final int arrStart = blobStart.end - 1;
-      final int arrEnd = html.indexOf(']', arrStart);
-      if (arrEnd > arrStart) {
-        try {
-          final Object? decoded =
-              jsonDecode(html.substring(arrStart, arrEnd + 1));
-          if (decoded is List) {
-            for (final Object? u in decoded) {
-              if (u is String && u.isNotEmpty) urls.add(abs(u));
-            }
-          }
-        } on FormatException {
-          // Fall through to readerarea imgs below.
-        }
-      }
-    }
+    final List<String> urls = <String>[
+      // Preferred: ts_reader.run({... "images":[...]}) JSON blob,
+      // decoded as JSON so relative URLs and \/ escapes resolve.
+      for (final String u in mangaImagesJsonUrls(html))
+        abs(u, chapter.url),
+    ];
     if (urls.isEmpty) {
       final String? scope = mangaDivScope(
         html,
@@ -852,7 +1107,7 @@ class ThemesiaAdapter extends MangaAdapter {
                 caseSensitive: false)
             .allMatches(scope)) {
           final String? src = mangaImgSrc(m.group(0)!);
-          if (src != null) urls.add(abs(src));
+          if (src != null) urls.add(abs(src, chapter.url));
         }
       }
     }
@@ -880,9 +1135,15 @@ class MangaDexAdapter extends MangaAdapter {
 
   static const String _api = 'https://api.mangadex.org';
 
+  // Gate closed = safe ONLY. Suggestive is probable-adult
+  // (fail-closed, same rule manga.dart applies); requesting it
+  // with the gate closed seated suggestive rows in the no-PIN
+  // tab through this adapter. Gate open may return every rating,
+  // but suggestive+ rows are flagged adult below so a general
+  // caller must seat-check them, never trust the request filter.
   List<String> get _ratings => adultAllowed()
       ? const <String>['safe', 'suggestive', 'erotica', 'pornographic']
-      : const <String>['safe', 'suggestive'];
+      : const <String>['safe'];
 
   Uri _apiUri(String path, Map<String, List<String>> params) {
     final List<String> parts = <String>[];
@@ -922,8 +1183,8 @@ class MangaDexAdapter extends MangaAdapter {
   @override
   Future<List<MangaTitle>> browse(int page) {
     return _list(_apiUri('/manga', <String, List<String>>{
-      'limit': <String>['30'],
-      'offset': <String>['${(MangaAdapter.clampPage(page) - 1) * 30}'],
+      'limit': <String>['100'],
+      'offset': <String>['${(MangaAdapter.clampPage(page) - 1) * 100}'],
       'order[latestUploadedChapter]': <String>['desc'],
       'contentRating[]': _ratings,
       'includes[]': <String>['cover_art'],
@@ -935,8 +1196,8 @@ class MangaDexAdapter extends MangaAdapter {
   Future<List<MangaTitle>> search(String query, int page) {
     return _list(_apiUri('/manga', <String, List<String>>{
       'title': <String>[query.trim()],
-      'limit': <String>['30'],
-      'offset': <String>['${(MangaAdapter.clampPage(page) - 1) * 30}'],
+      'limit': <String>['100'],
+      'offset': <String>['${(MangaAdapter.clampPage(page) - 1) * 100}'],
       'order[relevance]': <String>['desc'],
       'contentRating[]': _ratings,
       'includes[]': <String>['cover_art'],
@@ -1003,7 +1264,7 @@ class MangaDexAdapter extends MangaAdapter {
         // back out. Site URL stays human-openable in the browser.
         url: 'https://mangadex.org/title/$mangaId',
         coverUrl: cover,
-        adult: rating == 'erotica' || rating == 'pornographic',
+        adult: rating != 'safe',
       ));
     }
     return mangaDedupeTitles(out);
@@ -1064,7 +1325,11 @@ class MangaDexAdapter extends MangaAdapter {
         chapters.add(MangaChapter(
           sourceId: id,
           titleUrl: title.url,
-          name: chTitle.isEmpty ? 'Chapter $chNum' : 'Chapter $chNum: $chTitle',
+          name: chNum.isEmpty
+              ? (chTitle.isEmpty ? 'Oneshot' : chTitle)
+              : (chTitle.isEmpty
+                  ? 'Chapter $chNum'
+                  : 'Chapter $chNum: $chTitle'),
           url: 'https://mangadex.org/chapter/${m['id']}',
           number: double.tryParse(chNum),
           adult: title.adult,
@@ -1146,6 +1411,187 @@ class MangaDexAdapter extends MangaAdapter {
 }
 
 // ---------------------------------------------------------------------
+// nhentai (adult top-10 #2 — WIRED, NOT live-proven)
+// ---------------------------------------------------------------------
+// Built from the public API documentation collected in lane B
+// (adult-sites.json): /api/galleries/search, /api/gallery/{id},
+// media_id + images.pages[].t, i/t.nhentai.net CDN. The adult
+// domain was policy-blocked in the VM, so NOTHING here is
+// live-verified or phone-proven; a blocked/changed API surfaces
+// as an empty/blocked source, never a fake working claim.
+// Ruposh's phone must verify search + one gallery's pages before
+// this is called working. Fail-closed: the def is adult-class,
+// guardAdult runs before every request, and manga.dart only
+// joins it to the adult-only feed/fallback with the gate open.
+
+class NhentaiAdapter extends MangaAdapter {
+  NhentaiAdapter(super.def, super.fetch, {required super.adultAllowed});
+
+  static String _ext(Object? t) {
+    switch ('$t') {
+      case 'j':
+        return 'jpg';
+      case 'p':
+        return 'png';
+      case 'g':
+        return 'gif';
+      case 'w':
+        return 'webp';
+      default:
+        final String v = '$t'.toLowerCase();
+        return RegExp(r'^[a-z0-9]{2,4}$').hasMatch(v) ? v : 'jpg';
+    }
+  }
+
+  Future<Map<String, Object?>> _getJson(Uri url) async {
+    final String body = await getHtml(url);
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(body);
+    } on FormatException {
+      throw MangaSourceException(id, 'bad JSON');
+    }
+    if (decoded is! Map) throw MangaSourceException(id, 'bad JSON');
+    return decoded.cast<String, Object?>();
+  }
+
+  @override
+  Future<List<MangaTitle>> browse(int page) async {
+    guardAdult();
+    final int p = MangaAdapter.clampPage(page);
+    final Map<String, Object?> json =
+        await _getJson(uri('/api/galleries/all?page=$p'));
+    return _parseGalleries(json);
+  }
+
+  @override
+  Future<List<MangaTitle>> search(String query, int page) async {
+    guardAdult();
+    final String q = query.trim();
+    if (q.isEmpty) return browse(page);
+    final int p = MangaAdapter.clampPage(page);
+    final Map<String, Object?> json = await _getJson(uri(
+        '/api/galleries/search?query=${Uri.encodeQueryComponent(q)}'
+        '&page=$p'));
+    return _parseGalleries(json);
+  }
+
+  List<MangaTitle> _parseGalleries(Map<String, Object?> json) {
+    final List<MangaTitle> out = <MangaTitle>[];
+    final Object? result = json['result'];
+    if (result is! List) return out;
+    for (final Object? item in result) {
+      if (item is! Map) continue;
+      final Map<String, Object?> g = item.cast<String, Object?>();
+      final Object? gid = g['id'];
+      final Object? mediaId = g['media_id'];
+      if (gid == null || mediaId == null) continue;
+      final Map<String, Object?> title =
+          ((g['title'] as Map?) ?? const <String, Object?>{})
+              .cast<String, Object?>();
+      final String name = ((title['english'] as String?) ?? '').trim();
+      final String pretty = ((title['pretty'] as String?) ?? '').trim();
+      final String japanese =
+          ((title['japanese'] as String?) ?? '').trim();
+      final String display =
+          name.isNotEmpty ? name : (pretty.isNotEmpty ? pretty : japanese);
+      if (display.isEmpty) continue;
+      final Map<String, Object?> images =
+          ((g['images'] as Map?) ?? const <String, Object?>{})
+              .cast<String, Object?>();
+      final Map<String, Object?> cover =
+          ((images['cover'] as Map?) ?? const <String, Object?>{})
+              .cast<String, Object?>();
+      final Object? numPages = g['num_pages'];
+      out.add(MangaTitle(
+        sourceId: id,
+        title: display,
+        url: '${def.baseUrl}/g/$gid/',
+        coverUrl:
+            'https://t.nhentai.net/galleries/$mediaId/cover.${_ext(cover['t'])}',
+        latestChapter:
+            numPages is num ? '${numPages.toInt()} pages' : '',
+        adult: true,
+      ));
+    }
+    return mangaDedupeTitles(out);
+  }
+
+  String _galleryId(String url) {
+    final List<String> segs = Uri.parse(url)
+        .pathSegments
+        .where((String x) => x.isNotEmpty)
+        .toList();
+    final int g = segs.indexOf('g');
+    if (g < 0 || g + 1 >= segs.length) {
+      throw MangaSourceException(id, 'missing gallery id in $url');
+    }
+    return segs[g + 1];
+  }
+
+  Future<Map<String, Object?>> _gallery(String url) =>
+      _getJson(uri('/api/gallery/${_galleryId(url)}'));
+
+  @override
+  Future<MangaDetails> details(MangaTitle title) async {
+    guardTitle(true);
+    final Map<String, Object?> g = await _gallery(title.url);
+    final List<String> genres = <String>[];
+    final Object? tags = g['tags'];
+    if (tags is List) {
+      for (final Object? tag in tags) {
+        if (tag is! Map) continue;
+        final String name = ((tag['name'] as String?) ?? '').trim();
+        if (name.isNotEmpty) genres.add(name);
+      }
+    }
+    final Object? numPages = g['num_pages'];
+    return MangaDetails(
+      title: title,
+      genres: genres,
+      // A gallery is one readable unit: one chapter row, so the
+      // reader/detail machinery needs no gallery special case.
+      chapters: <MangaChapter>[
+        MangaChapter(
+          sourceId: id,
+          titleUrl: title.url,
+          name: numPages is num
+              ? 'Full gallery · ${numPages.toInt()} pages'
+              : 'Full gallery',
+          url: title.url,
+          number: 1,
+          adult: true,
+        ),
+      ],
+    );
+  }
+
+  @override
+  Future<List<MangaPageImage>> pages(MangaChapter chapter) async {
+    guardTitle(true);
+    final Map<String, Object?> g = await _gallery(chapter.url);
+    final Object? mediaId = g['media_id'];
+    final Map<String, Object?> images =
+        ((g['images'] as Map?) ?? const <String, Object?>{})
+            .cast<String, Object?>();
+    final Object? pageList = images['pages'];
+    if (mediaId == null || pageList is! List || pageList.isEmpty) {
+      throw MangaSourceException(id, 'no pages in gallery JSON');
+    }
+    final List<MangaPageImage> out = <MangaPageImage>[];
+    for (int i = 0; i < pageList.length; i++) {
+      final Object? pg = pageList[i];
+      final Object? t = pg is Map ? pg['t'] : null;
+      out.add(MangaPageImage(
+        'https://i.nhentai.net/galleries/$mediaId/${i + 1}.${_ext(t)}',
+        headers: <String, String>{'Referer': '${def.baseUrl}/'},
+      ));
+    }
+    return out;
+  }
+}
+
+// ---------------------------------------------------------------------
 // Generic selector adapter (one-series + odd themes; per-site config)
 // ---------------------------------------------------------------------
 
@@ -1212,7 +1658,10 @@ class GenericSelectorAdapter extends MangaAdapter {
             m.groupCount >= 2 ? (m.group(2) ?? '') : ''),
         url: abs(m.group(1) ?? ''),
         coverUrl: mangaIsPlaceholderImage(cover) ? '' : cover,
-        adult: def.needsAdultGate,
+        adult: def.needsAdultGate ||
+            mangaClassifyAdultEvidence(
+                    '${m.groupCount >= 2 ? (m.group(2) ?? '') : ''} ${m.group(1) ?? ''}')
+                .needsGate,
       ));
     }
     return mangaDedupeTitles(out);
@@ -1250,7 +1699,7 @@ class GenericSelectorAdapter extends MangaAdapter {
     for (final RegExpMatch m in re.allMatches(html)) {
       final String? src = m.group(1);
       if (src == null || src.startsWith('data:')) continue;
-      final String url = abs(src);
+      final String url = abs(src, chapter.url);
       if (url.isEmpty || mangaIsPlaceholderImage(url)) continue;
       if (!seen.add(url)) continue;
       out.add(MangaPageImage(url,
@@ -1266,6 +1715,193 @@ class GenericSelectorAdapter extends MangaAdapter {
 /// Build the adapter for a registry def. `unknown` engine returns
 /// null: an unprobed site is never silently guessed into an adapter
 /// and shown as working — the probe stage seats its engine first.
+
+/// Generic-HTML heuristic adapter (all-titles 2026-12-28): for
+/// registry hosts whose candidate engine is `generic`. Listing =
+/// anchors with a cover or a title-like path (nav links never
+/// seat); chapters = chapter-like anchors on the title page;
+/// pages = reader-scope images. Seats only on a real parse via
+/// probeUnknown full-chain proof — never shown working before.
+class HeuristicAdapter extends MangaAdapter {
+  HeuristicAdapter(super.def, super.fetch, {required super.adultAllowed});
+
+  Future<List<MangaTitle>> _firstListing(List<String> paths) async {
+    Object? lastError;
+    for (final String path in paths) {
+      try {
+        final List<MangaTitle> titles =
+            _parseListing(await getHtml(uri(path)));
+        if (titles.isNotEmpty) return titles;
+      } catch (e) {
+        lastError = e;
+        if (e is MangaSourceException &&
+            (e.status == 403 || e.status == 429 || e.status == 503)) {
+          rethrow;
+        }
+      }
+    }
+    if (lastError != null) throw lastError;
+    return const <MangaTitle>[];
+  }
+
+  @override
+  Future<List<MangaTitle>> browse(int page) {
+    final int p = MangaAdapter.clampPage(page);
+    return _firstListing(p == 1
+        ? const <String>['/', '/manga/', '/series/', '/browse', '/comics/']
+        : <String>[
+            '/page/$p/',
+            '/manga/page/$p/',
+            '/series/page/$p/',
+            '/?page=$p',
+            '/browse?page=$p',
+          ]);
+  }
+
+  @override
+  Future<List<MangaTitle>> search(String query, int page) {
+    final int p = MangaAdapter.clampPage(page);
+    final String q = Uri.encodeQueryComponent(query.trim());
+    return _firstListing(<String>[
+      '/?s=$q&paged=$p',
+      '/search?q=$q&page=$p',
+      '/search?keyword=$q&page=$p',
+      '/page/$p/?s=$q',
+    ]);
+  }
+
+  @override
+  Future<List<MangaTitle>> category(String genre, int page) {
+    final int p = MangaAdapter.clampPage(page);
+    final String slug = genre
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    return _firstListing(<String>[
+      '/genre/$slug/page/$p/',
+      '/genres/$slug/page/$p/',
+      '/manga-genre/$slug/page/$p/',
+      '/category/$slug/page/$p/',
+    ]);
+  }
+
+  List<MangaTitle> _parseListing(String html) {
+    final List<MangaTitle> out = <MangaTitle>[];
+    final RegExp anchor =
+        RegExp(r'<a\b([^>]*)>([\s\S]*?)</a>', caseSensitive: false);
+    for (final RegExpMatch m in anchor.allMatches(html)) {
+      final String attrs = m.group(1)!;
+      final String inner = m.group(2)!;
+      final String? href = mangaAttr(attrs, 'href');
+      if (href == null) continue;
+      final String low = href.toLowerCase();
+      if (low.startsWith('#') ||
+          low.contains('chapter') ||
+          low.contains('/genre') ||
+          low.contains('/category') ||
+          low.contains('/tag') ||
+          low.contains('/author') ||
+          low.contains('login') ||
+          low.contains('register')) {
+        continue;
+      }
+      final RegExpMatch? img =
+          RegExp(r'<img\b[^>]*>', caseSensitive: false).firstMatch(inner);
+      String title = mangaAttr(attrs, 'title') ?? '';
+      if (title.isEmpty && img != null) {
+        title = mangaAttr(img.group(0)!, 'alt') ?? '';
+      }
+      if (title.isEmpty) title = mangaStripTags(inner);
+      title = mangaStripTags(title);
+      if (title.length < 2 || title.length > 160) continue;
+      if (RegExp(r'^[\d.\s★☆/]+$').hasMatch(title)) continue;
+      final bool titlePath = RegExp(
+              r'/(manga|series|comics?|title|read|book)/[^/]+',
+              caseSensitive: false)
+          .hasMatch(href);
+      if (img == null && !titlePath) continue;
+      final String cover =
+          img == null ? '' : abs(mangaImgSrc(img.group(0)!) ?? '');
+      out.add(MangaTitle(
+        sourceId: id,
+        title: title,
+        url: abs(href),
+        coverUrl: mangaIsPlaceholderImage(cover) ? '' : cover,
+        adult: def.needsAdultGate ||
+            mangaClassifyAdultEvidence('$title $href $inner').needsGate,
+      ));
+      if (out.length >= 80) break;
+    }
+    return mangaDedupeTitles(out);
+  }
+
+  @override
+  Future<MangaDetails> details(MangaTitle title) async {
+    guardTitle(title.adult);
+    final String html = await getHtml(Uri.parse(title.url));
+    final List<MangaChapter> chapters = <MangaChapter>[];
+    for (final RegExpMatch m in RegExp(r'<a\b([^>]*)>([\s\S]*?)</a>',
+            caseSensitive: false)
+        .allMatches(html)) {
+      final String? href = mangaAttr(m.group(1)!, 'href');
+      if (href == null) continue;
+      final String name = mangaStripTags(m.group(2)!);
+      final bool chapterLike = href.toLowerCase().contains('chapter') ||
+          RegExp(r'(chapter|episode|ch\.)\s*\d', caseSensitive: false)
+              .hasMatch(name);
+      if (!chapterLike) continue;
+      chapters.add(MangaChapter(
+        sourceId: id,
+        titleUrl: title.url,
+        name: name.isEmpty ? 'Chapter' : name,
+        url: abs(href, title.url),
+        number: mangaChapterNumber(name.isEmpty ? href : name),
+        adult: title.adult || def.needsAdultGate,
+      ));
+      if (chapters.length >= 3000) break;
+    }
+    return MangaDetails(
+        title: title, chapters: mangaDedupeChapters(chapters));
+  }
+
+  @override
+  Future<List<MangaPageImage>> pages(MangaChapter chapter) async {
+    guardTitle(chapter.adult);
+    final String html = await getHtml(Uri.parse(chapter.url));
+    String scope = html;
+    final RegExpMatch? reader = RegExp(
+            r'<div[^>]+(?:class|id)="[^"]*(reading-content|readerarea|chapter-content|page-break)',
+            caseSensitive: false)
+        .firstMatch(html);
+    if (reader != null) scope = html.substring(reader.start);
+    final List<MangaPageImage> out = <MangaPageImage>[];
+    final Set<String> seen = <String>{};
+    for (final RegExpMatch m
+        in RegExp(r'<img\b[^>]*>', caseSensitive: false).allMatches(scope)) {
+      final String? src = mangaImgSrc(m.group(0)!);
+      if (src == null) continue;
+      final String url = abs(src, chapter.url);
+      final String low = url.toLowerCase();
+      if (url.isEmpty ||
+          mangaIsPlaceholderImage(url) ||
+          low.contains('logo') ||
+          low.contains('avatar') ||
+          low.contains('banner') ||
+          low.contains('sprite')) {
+        continue;
+      }
+      if (!seen.add(url)) continue;
+      out.add(MangaPageImage(url,
+          headers: <String, String>{'Referer': '${def.baseUrl}/'}));
+      if (out.length >= 400) break;
+    }
+    if (out.isEmpty) {
+      throw MangaSourceException(id, 'no pages parsed');
+    }
+    return out;
+  }
+}
+
 MangaAdapter? mangaAdapterFor(
   MangaSourceDef def,
   MangaFetch fetch, {
@@ -1279,8 +1915,12 @@ MangaAdapter? mangaAdapterFor(
       return ThemesiaAdapter(def, fetch, adultAllowed: adultAllowed);
     case MangaEngine.mangaDex:
       return MangaDexAdapter(def, fetch, adultAllowed: adultAllowed);
+    case MangaEngine.nhentai:
+      return NhentaiAdapter(def, fetch, adultAllowed: adultAllowed);
     case MangaEngine.generic:
-      if (genericConfig == null) return null;
+      if (genericConfig == null) {
+        return HeuristicAdapter(def, fetch, adultAllowed: adultAllowed);
+      }
       return GenericSelectorAdapter(def, fetch,
           adultAllowed: adultAllowed, config: genericConfig);
     case MangaEngine.unknown:
@@ -1297,9 +1937,37 @@ class MangaSourceHealth {
   final Map<String, int> _deadUntilMs = <String, int>{};
   final Map<String, int> _blockedUntilMs = <String, int>{};
   final Map<String, int> _probeMissUntilMs = <String, int>{};
+  final Map<String, int> _probeTriedUntilMs = <String, int>{};
   final Set<String> _provenOk = <String>{};
 
   bool isProvenOk(String id) => _provenOk.contains(id);
+
+  int deadUntilMs(String id) => _deadUntilMs[id] ?? 0;
+  int blockedUntilMs(String id) => _blockedUntilMs[id] ?? 0;
+  int probeMissUntilMs(String id) => _probeMissUntilMs[id] ?? 0;
+
+  /// Restore persisted backoff (mangaSourceBackoffV1) so relaunch
+  /// skips dead/blocked hosts instead of re-probing them.
+  void restoreBackoff(String id,
+      {int deadUntil = 0, int blockedUntil = 0, int probeMissUntil = 0}) {
+    if (deadUntil > 0) _deadUntilMs[id] = deadUntil;
+    if (blockedUntil > 0) _blockedUntilMs[id] = blockedUntil;
+    if (probeMissUntil > 0) _probeMissUntilMs[id] = probeMissUntil;
+  }
+
+  /// Search/category probe tried recently (30m): empty search
+  /// proves nothing about the host, so it must not rotate 24h,
+  /// but re-probing every keystroke is waste.
+  bool isProbeTried(String id, {int? nowMs}) {
+    final int until = _probeTriedUntilMs[id] ?? 0;
+    final int now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    return until > now;
+  }
+
+  void markProbeTried(String id, {int? nowMs}) {
+    final int now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    _probeTriedUntilMs[id] = now + 30 * 60 * 1000;
+  }
 
   /// Dead = host-root proven 404/410, or 3 straight non-blocked
   /// failures, until backoff expires. A single timeout never
@@ -1335,6 +2003,7 @@ class MangaSourceHealth {
     _deadUntilMs.remove(id);
     _blockedUntilMs.remove(id);
     _probeMissUntilMs.remove(id);
+    _probeTriedUntilMs.remove(id);
   }
 
   void markBlocked(String id, {int? nowMs}) {
@@ -1413,12 +2082,83 @@ class MangaRegistry {
   /// swallowed per-source. Results keep source order (proven-ok
   /// sources first), adult titles dropped if the gate closed
   /// mid-search.
+  /// Bounded fan-out over every seated source: browse (empty
+  /// query), search, or category, at [page]. [onBatch] fires per
+  /// source as it lands; [shouldContinue] stops new work when
+  /// the screen/query changed. Adult rows seat-checked here too.
+  Future<List<MangaTitle>> fanout(
+    MangaFetch fetch, {
+    required bool Function() adultAllowed,
+    String query = '',
+    String category = '',
+    int page = 1,
+    int concurrency = 6,
+    Duration perSourceTimeout = const Duration(seconds: 15),
+    Map<String, MangaSelectorConfig> genericConfigs =
+        const <String, MangaSelectorConfig>{},
+    void Function(MangaSourceDef def, List<MangaTitle> titles)? onBatch,
+    bool Function()? shouldContinue,
+  }) async {
+    final List<MangaAdapter> adapters = liveAdapters(fetch,
+        adultAllowed: adultAllowed, genericConfigs: genericConfigs);
+    adapters.sort((MangaAdapter a, MangaAdapter b) {
+      final int pa = health.isProvenOk(a.id) ? 0 : 1;
+      final int pb = health.isProvenOk(b.id) ? 0 : 1;
+      return pa - pb;
+    });
+    final List<MangaTitle> out = <MangaTitle>[];
+    int next = 0;
+    Future<void> worker() async {
+      while (next < adapters.length) {
+        if (shouldContinue != null && !shouldContinue()) return;
+        final MangaAdapter a = adapters[next++];
+        try {
+          final List<MangaTitle> r = await (category.isNotEmpty
+                  ? a.category(category, page)
+                  : query.trim().isEmpty
+                      ? a.browse(page)
+                      : a.search(query, page))
+              .timeout(perSourceTimeout);
+          if (r.isNotEmpty) health.markOk(a.id);
+          final List<MangaTitle> kept = <MangaTitle>[
+            for (final MangaTitle t in r)
+              if (!t.adult || adultAllowed()) t,
+          ];
+          out.addAll(kept);
+          onBatch?.call(a.def, kept);
+        } on MangaSourceException catch (e) {
+          if (e.status == 403 || e.status == 429 || e.status == 503) {
+            health.markBlocked(a.id);
+          } else if (e.message != 'adult gate closed' &&
+              (e.status == 0 || e.status >= 500)) {
+            health.markFail(a.id);
+          }
+          onBatch?.call(a.def, const <MangaTitle>[]);
+        } catch (_) {
+          health.markFail(a.id);
+          onBatch?.call(a.def, const <MangaTitle>[]);
+        }
+      }
+    }
+
+    final int lanes = concurrency < 1 ? 1 : concurrency;
+    final int workers = lanes < adapters.length ? lanes : adapters.length;
+    if (workers > 0) {
+      await Future.wait(
+          List<Future<void>>.generate(workers, (_) => worker()));
+    }
+    return out;
+  }
+
   Future<List<MangaTitle>> searchAll(
     String query,
     MangaFetch fetch, {
     required bool Function() adultAllowed,
+    int page = 1,
     int concurrency = 6,
     Duration perSourceTimeout = const Duration(seconds: 12),
+    void Function(MangaSourceDef def, List<MangaTitle> titles)? onBatch,
+    bool Function()? shouldContinue,
     Map<String, MangaSelectorConfig> genericConfigs =
         const <String, MangaSelectorConfig>{},
   }) async {
@@ -1439,14 +2179,20 @@ class MangaRegistry {
         final MangaAdapter a = adapters[i];
         try {
           final List<MangaTitle> r =
-              await a.search(query, 1).timeout(perSourceTimeout);
+              await a.search(query, page).timeout(perSourceTimeout);
+          onBatch?.call(a.def, r);
           if (r.isNotEmpty) health.markOk(a.id);
           buckets[i] = r;
         } on MangaSourceException catch (e) {
-          // Search-path 404 = wrong slug/path, never host-dead.
+          // Search-path 404 = wrong slug/path, never host-dead,
+          // and never a fail streak either: three searches on a
+          // source whose browse works but search path differs
+          // must not dead-skip it for 6 hours. Only transport /
+          // 5xx failures count toward dead.
           if (e.status == 403 || e.status == 429 || e.status == 503) {
             health.markBlocked(a.id);
-          } else if (e.message != 'adult gate closed') {
+          } else if (e.message != 'adult gate closed' &&
+              (e.status == 0 || e.status >= 500)) {
             health.markFail(a.id);
           }
         } catch (_) {
@@ -1459,10 +2205,21 @@ class MangaRegistry {
     final int workers = lanes < adapters.length ? lanes : adapters.length;
     await Future.wait(
         List<Future<void>>.generate(workers, (_) => worker()));
+    // Mixed-feed dedupe, round-robin so no single website fills
+    // the first screen: same work from five sources is one card
+    // (proven-ok source order wins), keyed unicode-safely.
     final List<MangaTitle> out = <MangaTitle>[];
+    final Set<String> seen = <String>{};
+    int maxLen = 0;
     for (final List<MangaTitle> bucket in buckets) {
-      for (final MangaTitle t in bucket) {
+      if (bucket.length > maxLen) maxLen = bucket.length;
+    }
+    for (int i = 0; i < maxLen; i++) {
+      for (final List<MangaTitle> bucket in buckets) {
+        if (i >= bucket.length) continue;
+        final MangaTitle t = bucket[i];
         if (t.adult && !adultAllowed()) continue;
+        if (!seen.add(mangaTitleDedupeKey(t))) continue;
         out.add(t);
       }
     }
@@ -1477,9 +2234,15 @@ class MangaRegistry {
   Future<Map<String, MangaEngine>> probeUnknown(
     MangaFetch fetch, {
     required bool Function() adultAllowed,
-    int concurrency = 6,
-    Duration perSourceTimeout = const Duration(seconds: 12),
-    int limit = 60,
+    int concurrency = 4,
+    Duration perSourceTimeout = const Duration(seconds: 15),
+    int limit = 10000,
+    String query = '',
+    String category = '',
+    void Function(MangaSourceDef def, MangaEngine engine,
+            List<MangaTitle> titles)?
+        onSeated,
+    bool Function()? shouldContinue,
   }) async {
     final List<MangaSourceDef> todo = sources
         .where((MangaSourceDef s) =>
@@ -1488,25 +2251,44 @@ class MangaRegistry {
             !health.isDead(s.id) &&
             !health.isBlocked(s.id) &&
             !health.isProbeMiss(s.id) &&
+            !health.isProbeTried(s.id) &&
             (adultAllowed() || !s.needsAdultGate))
         .take(limit < 1 ? 1 : limit)
         .toList();
+    // Candidate Madara/Themesia first (fastest proof), generic
+    // heuristic hosts after; general before gated.
+    int rank(MangaSourceDef s) =>
+        (s.needsAdultGate ? 10 : 0) +
+        (s.candidateEngine == MangaEngine.madara ||
+                s.candidateEngine == MangaEngine.themesia
+            ? 0
+            : 1);
+    todo.sort((MangaSourceDef a, MangaSourceDef b) => rank(a) - rank(b));
     final Map<String, MangaEngine> seated = <String, MangaEngine>{};
     int next = 0;
     Future<void> worker() async {
       while (next < todo.length) {
+        if (shouldContinue != null && !shouldContinue()) return;
         final MangaSourceDef def = todo[next++];
         bool anyHttp = false;
         bool anyBlocked = false;
-        for (final MangaEngine engine in <MangaEngine>[
+        final List<MangaEngine> engines = <MangaEngine>[
+          if (def.candidateEngine != MangaEngine.unknown)
+            def.candidateEngine,
           MangaEngine.madara,
           MangaEngine.themesia,
-        ]) {
+          MangaEngine.generic,
+        ];
+        final Set<MangaEngine> triedEngines = <MangaEngine>{};
+        for (final MangaEngine engine in engines) {
+          if (!triedEngines.add(engine)) continue;
+          if (shouldContinue != null && !shouldContinue()) return;
           final MangaSourceDef trial = MangaSourceDef(
             id: def.id,
             name: def.name,
             baseUrl: def.baseUrl,
             engine: engine,
+            candidateEngine: def.candidateEngine,
             adultClass: def.adultClass,
             language: def.language,
             oneSeries: def.oneSeries,
@@ -1515,9 +2297,48 @@ class MangaRegistry {
               mangaAdapterFor(trial, fetch, adultAllowed: adultAllowed);
           if (a == null) continue;
           try {
-            if (await a.probe().timeout(perSourceTimeout)) {
+            // Seat only on FULL-CHAIN proof, not a homepage or a
+            // browse parse alone (live 2026-12-28: Themesia
+            // listings parsed 22-30 titles while details parsed
+            // 0 chapters — browse-only seating seats dead taps):
+            // browse >=3 titles, then details >=1 chapter and
+            // pages >=1 image for one of the first titles.
+            final List<MangaTitle> titles = await (category.isNotEmpty
+                    ? a.category(category, 1)
+                    : query.trim().isEmpty
+                        ? a.browse(1)
+                        : a.search(query, 1))
+                .timeout(perSourceTimeout);
+            bool proven = false;
+            if (titles.length >= 3 ||
+                (def.oneSeries && titles.isNotEmpty)) {
+              for (final MangaTitle t in titles.take(2)) {
+                try {
+                  final MangaDetails d =
+                      await a.details(t).timeout(perSourceTimeout);
+                  if (d.chapters.isEmpty) continue;
+                  final List<MangaPageImage> pages = await a
+                      .pages(d.chapters.first)
+                      .timeout(perSourceTimeout);
+                  if (pages.isNotEmpty) {
+                    proven = true;
+                    break;
+                  }
+                } on MangaSourceException catch (e) {
+                  if (e.status == 403 ||
+                      e.status == 429 ||
+                      e.status == 503) {
+                    anyBlocked = true;
+                  }
+                } catch (_) {
+                  // One stub title must not fail the source.
+                }
+              }
+            }
+            if (proven) {
               seated[def.id] = engine;
               health.markOk(def.id);
+              onSeated?.call(trial, engine, titles);
               break;
             }
           } on MangaSourceException catch (e) {
@@ -1526,7 +2347,7 @@ class MangaRegistry {
             // never mark proven-dead from a probe path.
             if (e.status == 403 || e.status == 429 || e.status == 503) {
               anyBlocked = true;
-            } else if (e.status > 0) {
+            } else if (e.status >= 500) {
               anyHttp = true;
             }
           } catch (_) {
@@ -1535,9 +2356,13 @@ class MangaRegistry {
           }
         }
         if (!seated.containsKey(def.id)) {
-          // Rotate: even a 200-with-no-parse source must not block
-          // the bounded probe queue on every run.
-          health.markProbeMiss(def.id);
+          // Browse miss rotates 24h; search/category emptiness
+          // proves nothing about the host (30m tried only).
+          if (query.trim().isNotEmpty || category.isNotEmpty) {
+            health.markProbeTried(def.id);
+          } else {
+            health.markProbeMiss(def.id);
+          }
           if (anyBlocked) {
             health.markBlocked(def.id);
           } else if (anyHttp) {

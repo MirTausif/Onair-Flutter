@@ -513,6 +513,38 @@ class MainActivity : FlutterActivity() {
                             result.success(null)
                         }
                     }
+                    "ocrJpeg" -> {
+                        // Manga translate retry payload: decode page
+                        // bytes, cap longest side 2048px, JPEG q87.
+                        val raw = call.argument<ByteArray>("bytes")
+                        if (raw == null || raw.isEmpty()) result.success(null)
+                        else Thread {
+                            val out = try {
+                                var bmp = android.graphics.BitmapFactory
+                                    .decodeByteArray(raw, 0, raw.size)
+                                if (bmp == null) null else {
+                                    val scale = minOf(1f, 2048f /
+                                        maxOf(bmp.width, bmp.height))
+                                    if (scale < 1f) bmp =
+                                        android.graphics.Bitmap
+                                            .createScaledBitmap(bmp,
+                                                (bmp.width * scale).toInt()
+                                                    .coerceAtLeast(1),
+                                                (bmp.height * scale).toInt()
+                                                    .coerceAtLeast(1), true)
+                                    val os = java.io.ByteArrayOutputStream()
+                                    if (bmp.compress(
+                                            android.graphics.Bitmap
+                                                .CompressFormat.JPEG, 87, os))
+                                        os.toByteArray() else null
+                                }
+                            } catch (e: Exception) { null }
+                            runOnUiThread {
+                                try { result.success(out) }
+                                catch (e: Exception) { }
+                            }
+                        }.start()
+                    }
                     "speechText" -> {
                         // MANGAi voice: system recognizer UI, the
                         // app itself needs no mic permission.
@@ -660,6 +692,15 @@ class MainActivity : FlutterActivity() {
                                 call.argument<String>("overlay"))
                             .putExtra("overlayLogo",
                                 call.argument<String>("overlayLogo"))
+                            .putExtra("epSeason",
+                                call.argument<Int>("epSeason") ?: 0)
+                            .putExtra("epEpisode",
+                                call.argument<Int>("epEpisode") ?: 0)
+                            .putExtra("epTotal",
+                                call.argument<Int>("epTotal") ?: 0)
+                            .putIntegerArrayListExtra("epSeasons",
+                                ArrayList(call.argument<List<Int>>("epSeasons")
+                                    ?: emptyList()))
                             .putStringArrayListExtra("overlayTitles",
                                 ArrayList(call.argument<List<String>>("overlayTitles")
                                     ?: emptyList()))
@@ -1603,6 +1644,14 @@ class MainActivity : FlutterActivity() {
         fun end(t: String?) {
             if (done) return
             done = true
+            // Persist any clearance cookie this hidden page
+            // earned (JavFilms/JAV Cloudflare) before the
+            // WebView dies: without flush the next native
+            // fetch / Verify browser could lose it on
+            // process death and re-wall the site.
+            try {
+                android.webkit.CookieManager.getInstance().flush()
+            } catch (e: Exception) { }
             for (c in childWindows) {
                 try { (c.parent as? android.view.ViewGroup)?.removeView(c) } catch (e: Exception) { }
                 try { c.stopLoading(); c.destroy() } catch (e: Exception) { }
@@ -1957,6 +2006,12 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Back from the Verify browser (BrowserActivity):
+        // flush its Cloudflare clearance to disk at once so
+        // the trailer/JAV refetch and later sessions keep it.
+        try {
+            android.webkit.CookieManager.getInstance().flush()
+        } catch (e: Exception) { }
         try { useFastestRefresh() } catch (e: Exception) { }
         // WAITING_WIFI downloads hold no service/locks while waiting;
         // app resume is one of their wake-up checks (the network
@@ -2007,6 +2062,10 @@ object SharedMiniPlayer {
     var returnUrl: String = ""
     var returnPosMs: Long = 0L
     var returnPlaying: Boolean = false
+    // Main-player Next/Prev episode request (0 = none):
+    // PlayerActivity finishes, mini resolves this episode.
+    var pendingEpSeason: Int = 0
+    var pendingEpEpisode: Int = 0
 
     fun restoreToMini() {
         inMain = false
@@ -2017,6 +2076,7 @@ object SharedMiniPlayer {
         if (player === p) {
             player = null; url = ""; owner = null; inMain = false
             returnUrl = ""; returnPosMs = 0L; returnPlaying = false
+            pendingEpSeason = 0; pendingEpEpisode = 0
         }
     }
 }
@@ -2298,6 +2358,11 @@ class InlineVideoView(
     // setAspect can still change it later. Default "fill" keeps
     // any caller that sends neither exactly as before.
     private var aspectMode = "fill"
+    // Known video dimensions from creation params (Shorts API
+    // metadata): preset the actual-ratio transform before the
+    // first frame. 0 = unknown.
+    private var expectedW = 0
+    private var expectedH = 0
     private var disposed = false
     // Mini watch page only: this view's player is the shared
     // mini/main instance (see SharedMiniPlayer).
@@ -2322,11 +2387,22 @@ class InlineVideoView(
                 name to value
             }?.toMap() ?: emptyMap()
         val muted = params["muted"] as? Boolean ?: true
-        val loop = params["loop"] as? Boolean ?: true
+        val loop = params["loop"] as? Boolean ?: false // default OFF; reels pass true explicitly
         aspectMode = when (params["aspect"] as? String) {
             "fit", "stretch" -> params["aspect"] as String
             else -> "fill"
         }
+        expectedW = (params["videoWidth"] as? Number)?.toInt() ?: 0
+        expectedH = (params["videoHeight"] as? Number)?.toInt() ?: 0
+        // No stretched first frame (Ruposh 2026-12-28 JAV
+        // Shorts blink): the TextureView fills the screen with
+        // an identity transform until applyCrop runs on the
+        // real video size, so a landscape short rendered
+        // fullscreen-stretched for ~1s then snapped to fit.
+        // Keep it invisible (black root + Dart poster cover)
+        // until the crop transform is actually applied;
+        // "stretch" is the intended look, reveal at once.
+        texture.alpha = if (aspectMode == "stretch") 1f else 0f
         sharedMini = params["shared"] as? Boolean ?: false
         sharedUrl = url
         // Returning from the main player on a different server:
@@ -2353,9 +2429,9 @@ class InlineVideoView(
             listener = sharedListener(adopt)
             adopt.addListener(listener!!)
             texture.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                player?.videoSize?.let { applyCrop(it) }
+                revealWithCrop(player?.videoSize)
             }
-            adopt.videoSize.let { applyCrop(it) }
+            revealWithCrop(adopt.videoSize)
         } else if (url.startsWith("http://") || url.startsWith("https://")) {
           // ExoPlayer build/setup can throw (no codec/provider):
           // platform-view creation must degrade to the error chip
@@ -2435,7 +2511,7 @@ class InlineVideoView(
             listener = sharedListener(p)
             p.addListener(listener!!)
             texture.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                player?.videoSize?.let { applyCrop(it) }
+                revealWithCrop(player?.videoSize)
             }
             val item = MediaItem.Builder().setUri(url)
                 .apply {
@@ -2599,7 +2675,7 @@ class InlineVideoView(
                         "fit", "stretch" -> call.argument<String>("mode")!!
                         else -> "fill"
                     }
-                    player?.videoSize?.let { applyCrop(it) }
+                    revealWithCrop(player?.videoSize)
                     result.success(null)
                 }
                 "seekTo" -> {
@@ -2665,12 +2741,26 @@ class InlineVideoView(
         p.trackSelectionParameters = b.build()
     }
 
-    /** Center-crop (fill) the TextureView, vertical-reel style. */
-    private fun applyCrop(size: VideoSize) {
-        if (disposed || size.width <= 0 || size.height <= 0) return
+    /** Apply the crop for [size] (or the expected metadata
+     *  size) and only then make the texture visible: the
+     *  first visible frame is already at actual ratio. */
+    private fun revealWithCrop(size: VideoSize?) {
+        if (disposed) return
+        val s = if (size != null && size.width > 0 && size.height > 0)
+            size
+        else if (expectedW > 0 && expectedH > 0)
+            VideoSize(expectedW, expectedH)
+        else null
+        if (s != null && applyCrop(s)) texture.alpha = 1f
+    }
+
+    /** Center-crop (fill) the TextureView, vertical-reel style.
+     *  True when the transform is on screen (laid out + sized). */
+    private fun applyCrop(size: VideoSize): Boolean {
+        if (disposed || size.width <= 0 || size.height <= 0) return false
         val vw = texture.width.toFloat()
         val vh = texture.height.toFloat()
-        if (vw <= 0f || vh <= 0f) return
+        if (vw <= 0f || vh <= 0f) return false
         // Rotated video displays swapped; cropping by coded size
         // stretched a portrait reel the wrong way.
         val rotated = size.unappliedRotationDegrees == 90 ||
@@ -2686,7 +2776,7 @@ class InlineVideoView(
         val sh = if (rotated) dispW else dispH
         if (aspectMode == "stretch") {
             try { texture.setTransform(Matrix()) } catch (_: Exception) { }
-            return
+            return true
         }
         // "fit" letterboxes the whole frame; "fill" (reels and
         // Drama Rush 9:16/3:4 boxes) centre-crops to the box.
@@ -2701,13 +2791,14 @@ class InlineVideoView(
         val deg = ((size.unappliedRotationDegrees % 360) + 360) % 360
         val sx = scale * (if (rotated) sh else sw) / vw
         val sy = scale * (if (rotated) sw else sh) / vh
-        if (!sx.isFinite() || !sy.isFinite()) return
-        try {
+        if (!sx.isFinite() || !sy.isFinite()) return false
+        return try {
             texture.setTransform(Matrix().apply {
                 setScale(sx, sy, vw / 2f, vh / 2f)
                 if (deg != 0) postRotate(deg.toFloat(), vw / 2f, vh / 2f)
             })
-        } catch (_: Exception) { }
+            true
+        } catch (_: Exception) { false }
     }
 
     override fun getView(): View = root
@@ -2715,7 +2806,12 @@ class InlineVideoView(
     private fun sharedListener(p: ExoPlayer): Player.Listener =
         object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (!disposed) applyCrop(videoSize)
+                if (!disposed) revealWithCrop(videoSize)
+            }
+            override fun onRenderedFirstFrame() {
+                // Belt: size callback can race the first frame;
+                // reveal only with the crop on, never stretched.
+                if (!disposed) revealWithCrop(p.videoSize)
             }
             override fun onCues(
                 cueGroup: androidx.media3.common.text.CueGroup) {
@@ -2729,7 +2825,10 @@ class InlineVideoView(
                 if (!disposed) error = e.errorCodeName
             }
             override fun onPlaybackStateChanged(state: Int) {
-                if (!disposed && state == Player.STATE_READY) error = ""
+                if (!disposed && state == Player.STATE_READY) {
+                    error = ""
+                    revealWithCrop(p.videoSize)
+                }
                 if (!sharedMini) {
                     ReelCache.setInlineBuffering(this@InlineVideoView,
                         state == Player.STATE_BUFFERING &&
@@ -2754,7 +2853,11 @@ class InlineVideoView(
                 "positionMs" to SharedMiniPlayer.returnPosMs,
                 "playing" to SharedMiniPlayer.returnPlaying,
                 "buffering" to false,
-                "adopted" to false)
+                "adopted" to false,
+                "epSeason" to SharedMiniPlayer.pendingEpSeason,
+                "epEpisode" to SharedMiniPlayer.pendingEpEpisode)
+            SharedMiniPlayer.pendingEpSeason = 0
+            SharedMiniPlayer.pendingEpEpisode = 0
             SharedMiniPlayer.returnUrl = ""
             SharedMiniPlayer.inMain = false
             return out
@@ -2771,7 +2874,13 @@ class InlineVideoView(
                 SharedMiniPlayer.returnUrl = ""
             }
             try { p.setVideoTextureView(texture) } catch (_: Exception) { }
-            p.videoSize.let { applyCrop(it) }
+            // Mini never loops (Loop is main-player only, default
+            // OFF): clear any repeat/pause-at-end the main
+            // player left on the shared player.
+            p.repeatMode = Player.REPEAT_MODE_OFF
+            try { p.pauseAtEndOfMediaItems = false }
+            catch (_: Exception) { }
+            revealWithCrop(p.videoSize)
         }
         return mapOf(
             "url" to sharedUrl,
@@ -2779,7 +2888,11 @@ class InlineVideoView(
                 (p?.currentPosition?.coerceAtLeast(0L) ?: 0L),
             "playing" to (p?.isPlaying ?: false),
             "buffering" to (p?.playbackState == Player.STATE_BUFFERING),
-            "adopted" to true)
+            "adopted" to true,
+            "epSeason" to SharedMiniPlayer.pendingEpSeason.also {
+                SharedMiniPlayer.pendingEpSeason = 0 },
+            "epEpisode" to SharedMiniPlayer.pendingEpEpisode.also {
+                SharedMiniPlayer.pendingEpEpisode = 0 })
     }
 
     override fun dispose() {

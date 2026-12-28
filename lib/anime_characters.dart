@@ -126,13 +126,15 @@ class AnimeCharacterService {
   AnimeCharacterService({this.allowAdult = false});
   final bool allowAdult;
   static final Map<String, Object?> _cache = <String, Object?>{};
+  static final Map<String, Future<List<AnimeCharacter>>> _inflight =
+      <String, Future<List<AnimeCharacter>>>{};
   static DateTime _lastAniList = DateTime.fromMillisecondsSinceEpoch(0);
   static DateTime _lastJikan = DateTime.fromMillisecondsSinceEpoch(0);
 
   Future<void> _throttle(bool anilist) async {
     final last = anilist ? _lastAniList : _lastJikan;
     final gap = DateTime.now().difference(last);
-    const minGap = Duration(milliseconds: 2100); // <= ~28/min, under both caps
+    final minGap = Duration(milliseconds: anilist ? 2100 : 1100);
     if (gap < minGap) await Future<void>.delayed(minGap - gap);
     if (anilist) {
       _lastAniList = DateTime.now();
@@ -144,7 +146,7 @@ class AnimeCharacterService {
   Future<Object?> _json(String url,
       {Object? postBody, String accept = 'application/json'}) async {
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 12);
+      ..connectionTimeout = const Duration(seconds: 6);
     try {
       final req = postBody == null
           ? await client.getUrl(Uri.parse(url))
@@ -155,7 +157,7 @@ class AnimeCharacterService {
         req.headers.contentType = ContentType.json;
         req.write(jsonEncode(postBody));
       }
-      final resp = await req.close().timeout(const Duration(seconds: 15));
+      final resp = await req.close().timeout(const Duration(seconds: 9));
       final body = await resp.transform(utf8.decoder).join();
       if (resp.statusCode != 200) return null; // 403/429 -> caller falls back
       return jsonDecode(body);
@@ -218,16 +220,17 @@ class AnimeCharacterService {
     );
   }
 
-  Future<List<AnimeCharacter>> _aniListSearch(String q, int limit) async {
+  Future<List<AnimeCharacter>> _aniListSearch(String q, int limit,
+      {int page = 1}) async {
     await _throttle(true);
     final data = await _json('https://graphql.anilist.co', postBody: {
       'query':
-          'query(\$s:String,\$n:Int){Page(perPage:\$n){characters(search:\$s,'
+          'query(\$s:String,\$n:Int,\$p:Int){Page(page:\$p,perPage:\$n){characters(search:\$s,'
               'sort:FAVOURITES_DESC){$_charFields '
               'media(perPage:8,sort:POPULARITY_DESC){edges{characterRole '
               'node{id idMal type isAdult title{romaji english} '
               'coverImage{large}}}}}}}',
-      'variables': {'s': q, 'n': limit},
+      'variables': {'s': q, 'n': limit, 'p': page},
     });
     final list =
         (((data as Map?)?['data'] as Map?)?['Page'] as Map?)?['characters'];
@@ -235,7 +238,7 @@ class AnimeCharacterService {
     return list
         .whereType<Map>()
         .map((c) => _fromAniList(c.cast<String, dynamic>()))
-        .where((c) => c.name.isNotEmpty)
+        .where((c) => c.name.trim().length > 1)
         .toList();
   }
 
@@ -322,11 +325,12 @@ class AnimeCharacterService {
     );
   }
 
-  Future<List<AnimeCharacter>> _jikanSearch(String q, int limit) async {
+  Future<List<AnimeCharacter>> _jikanSearch(String q, int limit,
+      {int page = 1}) async {
     await _throttle(false);
     final data = await _json(
         'https://api.jikan.moe/v4/characters?q=${Uri.encodeQueryComponent(q)}'
-        '&limit=$limit&order_by=favorites&sort=desc');
+        '&limit=$limit&page=$page&order_by=favorites&sort=desc');
     final list = (data as Map?)?['data'];
     if (list is! List) return const [];
     return list
@@ -345,42 +349,75 @@ class AnimeCharacterService {
   }
 
   // ---- Kitsu ------------------------------------------------------
-  Future<List<AnimeCharacter>> _kitsuSearch(String q, int limit) async {
+  Future<List<AnimeCharacter>> _kitsuSearch(String q, int limit,
+      {int page = 1}) async {
     final data = await _json(
         'https://kitsu.io/api/edge/characters'
-        '?filter[name]=${Uri.encodeQueryComponent(q)}&page[limit]=$limit',
+        '?filter[name]=${Uri.encodeQueryComponent(q)}&page[limit]=$limit'
+        '&page[offset]=${(page - 1) * limit}',
         accept: 'application/vnd.api+json');
     final list = (data as Map?)?['data'];
     if (list is! List) return const [];
     return list.whereType<Map>().map((row) {
       final a = (row['attributes'] as Map?) ?? const {};
       final img = a['image'] as Map?;
+      // Kitsu canonicalName is often absent; names.en / otherNames
+      // carry the real name. A 1-char name ('A' bug on phone) is
+      // never a real character name — fall through, then drop.
+      final Map names = (a['names'] as Map?) ?? const {};
+      final List<String> others = ((a['otherNames'] as List?) ?? const [])
+          .map((e) => e.toString().trim())
+          .where((String e) => e.length > 1)
+          .toList();
+      String nm = (a['canonicalName'] ?? '').toString().trim();
+      if (nm.length < 2) nm = (names['en'] ?? '').toString().trim();
+      if (nm.length < 2 && others.isNotEmpty) nm = others.first;
       return AnimeCharacter(
         source: 'kitsu',
         id: '${row['id']}',
-        name: (a['canonicalName'] ?? a['name'] ?? '').toString(),
+        name: nm,
         nativeName: ((a['names'] as Map?)?['ja_jp'])?.toString(),
-        aliases: ((a['otherNames'] as List?) ?? const [])
-            .map((e) => e.toString())
-            .toList(),
+        aliases: others,
         image: (img?['original'] ?? img?['medium'])?.toString(),
         description: _cleanBio(a['description']?.toString()),
         siteUrl: 'https://kitsu.io/characters/${a['slug'] ?? row['id']}',
       );
-    }).toList();
+    }).where((c) => c.name.trim().length > 1).toList();
   }
 
   // ---- Public API: AniList -> Jikan -> Kitsu, cached -------------
+  /// AniList/Jikan/Kitsu raced in parallel (sequential chain took
+  /// 3 throttles + 3 timeouts = blank page on phone); priority
+  /// order decides among whoever answered with rows.
+  Future<List<AnimeCharacter>> _race(
+      List<Future<List<AnimeCharacter>>> lanes) async {
+    final List<List<AnimeCharacter>> all =
+        await Future.wait(lanes.map((f) => f.catchError(
+            (_) => const <AnimeCharacter>[])));
+    for (final List<AnimeCharacter> rows in all) {
+      if (rows.isNotEmpty) return rows;
+    }
+    return const <AnimeCharacter>[];
+  }
+
   Future<List<AnimeCharacter>> searchCharacters(String query,
-      {int limit = 12}) async {
-    final key = 's:${query.toLowerCase()}:$allowAdult';
+      {int limit = 12, int page = 1}) {
+    final key = 's:${query.toLowerCase()}:$page:$limit:$allowAdult';
     final hit = _cache[key];
-    if (hit is List<AnimeCharacter>) return hit;
-    var out = await _aniListSearch(query, limit);
-    if (out.isEmpty) out = await _jikanSearch(query, limit);
-    if (out.isEmpty) out = await _kitsuSearch(query, limit);
-    if (out.isNotEmpty) _cache[key] = out;
-    return out;
+    if (hit is List<AnimeCharacter>) return Future.value(hit);
+    return _inflight.putIfAbsent(key, () async {
+      try {
+        final out = await _race(<Future<List<AnimeCharacter>>>[
+          _aniListSearch(query, limit, page: page),
+          _jikanSearch(query, limit, page: page),
+          _kitsuSearch(query, limit, page: page),
+        ]);
+        if (out.isNotEmpty) _cache[key] = out;
+        return out;
+      } finally {
+        _inflight.remove(key);
+      }
+    });
   }
 
   Future<List<AnimeCharacter>> charactersForTitle(String title,
@@ -441,56 +478,68 @@ class AnimeCharacterService {
   /// appearances are dropped unless allowAdult; a character whose
   /// every appearance was adult-dropped does not seat (fail-closed).
   Future<List<AnimeCharacter>> popularCharacters(
-      {int page = 1, int limit = 24}) async {
-    final key = 'pop:$page:$allowAdult';
+      {int page = 1, int limit = 24}) {
+    // limit in key: home rail (18) must not poison browse (24)
+    // cache and kill load-more (rows.length < 24).
+    final key = 'pop:$page:$limit:$allowAdult';
     final hit = _cache[key];
-    if (hit is List<AnimeCharacter>) return hit;
-    var out = <AnimeCharacter>[];
-    await _throttle(true);
-    final data = await _json('https://graphql.anilist.co', postBody: {
-      'query': 'query(\$p:Int,\$n:Int){Page(page:\$p,perPage:\$n){'
-          'characters(sort:FAVOURITES_DESC){$_charFields '
-          'media(perPage:8,sort:POPULARITY_DESC){edges{characterRole '
-          'node{id idMal type isAdult title{romaji english} '
-          'coverImage{large}}}}}}}',
-      'variables': {'p': page, 'n': limit},
-    });
-    final list =
-        (((data as Map?)?['data'] as Map?)?['Page'] as Map?)?['characters'];
-    if (list is List) {
-      out = list
-          .whereType<Map>()
-          .map((c) => _fromAniList(c.cast<String, dynamic>()))
-          .where((c) => c.name.isNotEmpty)
-          .toList();
-    }
-    if (out.isEmpty) {
-      await _throttle(false);
-      final top = await _json(
-          'https://api.jikan.moe/v4/top/characters?page=$page&limit=$limit');
-      final rows = (top as Map?)?['data'];
-      if (rows is List) {
-        out = rows
-            .whereType<Map>()
-            .map((c) => _fromJikan(c.cast<String, dynamic>()))
-            .where((c) => c.name.isNotEmpty)
-            .toList();
+    if (hit is List<AnimeCharacter>) return Future.value(hit);
+    return _inflight.putIfAbsent(key, () async {
+      try {
+        Future<List<AnimeCharacter>> anilist() async {
+          await _throttle(true);
+          final data =
+              await _json('https://graphql.anilist.co', postBody: {
+            'query': 'query(\$p:Int,\$n:Int){Page(page:\$p,perPage:\$n){'
+                'characters(sort:FAVOURITES_DESC){$_charFields '
+                'media(perPage:8,sort:POPULARITY_DESC){edges{characterRole '
+                'node{id idMal type isAdult title{romaji english} '
+                'coverImage{large}}}}}}}',
+            'variables': {'p': page, 'n': limit},
+          });
+          final list = (((data as Map?)?['data'] as Map?)?['Page']
+              as Map?)?['characters'];
+          if (list is! List) return const <AnimeCharacter>[];
+          return list
+              .whereType<Map>()
+              .map((c) => _fromAniList(c.cast<String, dynamic>()))
+              .where((c) => c.name.trim().length > 1)
+              .toList();
+        }
+
+        Future<List<AnimeCharacter>> jikan() async {
+          await _throttle(false);
+          final top = await _json(
+              'https://api.jikan.moe/v4/top/characters?page=$page&limit=$limit');
+          final rows = (top as Map?)?['data'];
+          if (rows is! List) return const <AnimeCharacter>[];
+          return rows
+              .whereType<Map>()
+              .map((c) => _fromJikan(c.cast<String, dynamic>()))
+              .where((c) => c.name.trim().length > 1)
+              .toList();
+        }
+
+        var out = await _race(<Future<List<AnimeCharacter>>>[
+          anilist(),
+          jikan(),
+          // Kitsu has no favourites sort; broad browse, offset-paged
+          // so load-more keeps going. Real rows only.
+          _kitsuSearch('a', limit, page: page),
+        ]);
+        if (!allowAdult) {
+          out = out
+              .where((c) =>
+                  c.appearances.isEmpty ||
+                  c.appearances.any((a) => !a.isAdult))
+              .toList();
+        }
+        if (out.isNotEmpty) _cache[key] = out;
+        return out;
+      } finally {
+        _inflight.remove(key);
       }
-    }
-    if (out.isEmpty && page == 1) {
-      // Kitsu has no favourites sort on characters; a broad name
-      // browse is still real rows, never invented ones.
-      out = await _kitsuSearch('a', limit);
-    }
-    if (!allowAdult) {
-      out = out
-          .where((c) =>
-              c.appearances.isEmpty ||
-              c.appearances.any((a) => !a.isAdult))
-          .toList();
-    }
-    if (out.isNotEmpty) _cache[key] = out;
-    return out;
+    });
   }
 
   /// Enrich one character for the profile page: AniList by id

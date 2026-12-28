@@ -12,9 +12,13 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'adult.dart' show AdultGate;
+import 'i18n.dart' show language;
 import 'adult_fetch.dart' show workerTranslateBangla;
 import 'anime_characters.dart';
 import 'theme.dart' show gridCols, pushOnce;
+
+String _ct(String en, String bn, String ja) =>
+    language.value == 'bn' ? bn : language.value == 'ja' ? ja : en;
 
 const Color _cBg = Color(0xFF0A0A0B);
 const Color _cCard = Color(0xFF161618);
@@ -138,7 +142,9 @@ class _MangaCharactersSectionState extends State<MangaCharactersSection> {
   @override
   Widget build(BuildContext context) {
     final List<AnimeCharacter>? chars = _chars;
-    if (chars != null && chars.isEmpty) return const SizedBox.shrink();
+    // No blank anything (Ruposh 2026-12-28): hide the whole
+    // section until real character rows arrive.
+    if (chars == null || chars.isEmpty) return const SizedBox.shrink();
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 22, 16, 4),
@@ -147,9 +153,9 @@ class _MangaCharactersSectionState extends State<MangaCharactersSection> {
             child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('CHARACTERS // CAST', style: _cHead(19)),
-                  const Text('সব character-এর profile, এক জায়গায়',
-                      style: TextStyle(color: _cMuted, fontSize: 12)),
+                  Text(_ct('CHARACTERS // CAST', 'চরিত্র // CAST', 'キャラクター // CAST'), style: _cHead(19)),
+                  Text(_ct('Every character profile, in one place', 'সব character-এর profile, এক জায়গায়', 'すべてのキャラクタープロフィール'),
+                      style: const TextStyle(color: _cMuted, fontSize: 12)),
                 ]),
           ),
           TextButton(
@@ -161,7 +167,7 @@ class _MangaCharactersSectionState extends State<MangaCharactersSection> {
                       builder: (_) => MangaCharactersScreen(
                           adultOnly: widget.adultOnly)));
             },
-            child: const Text('SEE ALL',
+            child: Text(_ct('SEE ALL', 'সব দেখাও', 'すべて見る'),
                 style: TextStyle(
                     color: _cRed, fontWeight: FontWeight.w900)),
           ),
@@ -169,18 +175,7 @@ class _MangaCharactersSectionState extends State<MangaCharactersSection> {
       ),
       SizedBox(
         height: 196,
-        child: chars == null
-            ? ListView.builder(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                itemCount: 5,
-                itemBuilder: (_, __) => Container(
-                    width: 104,
-                    margin: const EdgeInsets.only(right: 12),
-                    decoration: BoxDecoration(
-                        color: _cCard,
-                        borderRadius: BorderRadius.circular(12))))
-            : ListView.builder(
+        child: ListView.builder(
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 itemCount: chars.length,
@@ -211,6 +206,7 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
   int _page = 1;
   bool _moreBusy = false;
   bool _noMore = false;
+  final ScrollController _scroll = ScrollController();
 
   bool get _adult => widget.adultOnly && AdultGate.open;
   AnimeCharacterService get _svc =>
@@ -220,6 +216,13 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
   void initState() {
     super.initState();
     AdultGate.enabled.addListener(_gateChanged);
+    _scroll.addListener(() {
+      if (_scroll.hasClients &&
+          _scroll.position.pixels >
+              _scroll.position.maxScrollExtent - 600) {
+        _loadMore();
+      }
+    });
     _loadPopular();
   }
 
@@ -227,6 +230,7 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
   void dispose() {
     AdultGate.enabled.removeListener(_gateChanged);
     _debounce?.cancel();
+    _scroll.dispose();
     _box.dispose();
     super.dispose();
   }
@@ -266,16 +270,17 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
       setState(() {
         _rows = rows;
         _page = 1;
-        _noMore = query.isNotEmpty || rows.length < 24;
+        _noMore = rows.length < 24;
       });
     });
   }
 
   Future<void> _loadMore() async {
-    if (_moreBusy || _noMore || _query.isNotEmpty) return;
+    if (_moreBusy || _noMore || _rows == null) return;
     setState(() => _moreBusy = true);
-    final List<AnimeCharacter> next =
-        await _svc.popularCharacters(page: _page + 1, limit: 24);
+    final List<AnimeCharacter> next = _query.isEmpty
+        ? await _svc.popularCharacters(page: _page + 1, limit: 24)
+        : await _svc.searchCharacters(_query, limit: 24, page: _page + 1);
     if (!mounted || !_gateOpen(widget.adultOnly)) return;
     setState(() {
       _moreBusy = false;
@@ -297,14 +302,47 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
     });
   }
 
+  void _retry() {
+    setState(() => _rows = null);
+    if (_query.isEmpty) {
+      _loadPopular();
+    } else {
+      _onQuery(_query);
+    }
+  }
+
+  Widget _skeletonGrid(BuildContext context) => GridView.builder(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: gridCols(context, target: 118),
+          crossAxisSpacing: 12,
+          mainAxisSpacing: 16,
+          childAspectRatio: 0.58,
+        ),
+        itemCount: 12,
+        itemBuilder: (_, __) => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                  child: Container(
+                      decoration: BoxDecoration(
+                          color: _cCard,
+                          borderRadius: BorderRadius.circular(12)))),
+              const SizedBox(height: 8),
+              Container(height: 12, width: 72, color: _cCard),
+              const SizedBox(height: 6),
+              Container(height: 10, width: 44, color: _cCard),
+            ]),
+      );
+
   @override
   Widget build(BuildContext context) {
     if (!_gateOpen(widget.adultOnly)) {
-      return const Scaffold(
+      return Scaffold(
           backgroundColor: _cBg,
           body: Center(
-              child: Text('18+ is OFF',
-                  style: TextStyle(color: Colors.white))));
+              child: Text(_ct('18+ is OFF', '18+ বন্ধ আছে', '18+はオフです'),
+                  style: const TextStyle(color: Colors.white))));
     }
     final List<AnimeCharacter>? rows = _rows;
     return Scaffold(
@@ -313,11 +351,11 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
         backgroundColor: _cBg,
         foregroundColor: Colors.white,
         title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('CHARACTERS', style: _cHead(19)),
+          Text(_ct('CHARACTERS', 'চরিত্র', 'キャラクター'), style: _cHead(19)),
           Text(
               _adult
                   ? 'MANGA // 18+ // CAST & STARS'
-                  : 'CAST & STARS // সব character',
+                  : _ct('CAST & STARS // ALL CHARACTERS', 'CAST & STARS // সব character', 'CAST & STARS // 全キャラクター'),
               style: const TextStyle(
                   color: _cMuted, fontSize: 10, letterSpacing: 1)),
         ]),
@@ -332,7 +370,7 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
               style: const TextStyle(color: Colors.white),
               textInputAction: TextInputAction.search,
               decoration: InputDecoration(
-                hintText: 'Character খোঁজো — Luffy, Gojo, Mikasa…',
+                hintText: _ct('Search characters — Luffy, Gojo, Mikasa…', 'Character খোঁজো — Luffy, Gojo, Mikasa…', 'キャラクター検索 — Luffy, Gojo, Mikasa…'),
                 hintStyle: const TextStyle(color: _cMuted),
                 prefixIcon: const Icon(Icons.search, color: _cMuted),
                 filled: true,
@@ -355,39 +393,35 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
               alignment: Alignment.centerLeft,
               child: Text(
                   _query.isEmpty
-                      ? 'POPULAR // MOST FAVOURITED'
-                      : 'RESULTS // "${_query.toUpperCase()}"',
+                      ? _ct('POPULAR // MOST FAVOURITED', 'জনপ্রিয় // সবচেয়ে পছন্দের', '人気 // お気に入り順')
+                      : '${_ct('RESULTS', 'ফলাফল', '結果')} // "${_query.toUpperCase()}"',
                   style: const TextStyle(
                       color: _cMuted, fontSize: 11, letterSpacing: 1)),
             ),
           ),
           Expanded(
             child: rows == null
-                ? GridView.builder(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: gridCols(context, target: 118),
-                      crossAxisSpacing: 12,
-                      mainAxisSpacing: 16,
-                      childAspectRatio: 0.58,
-                    ),
-                    itemCount: 12,
-                    itemBuilder: (_, __) => Container(
-                        decoration: BoxDecoration(
-                            color: _cCard,
-                            borderRadius: BorderRadius.circular(12))),
-                  )
+                ? _skeletonGrid(context)
                 : rows.isEmpty
-                    ? const Center(
+                    ? Center(
                         child: Padding(
-                          padding: EdgeInsets.all(24),
-                          child: Text(
-                              'Character পাওয়া গেল না। অন্য নামে খোঁজো।',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(color: _cMuted)),
+                          padding: const EdgeInsets.all(24),
+                          child: Column(mainAxisSize: MainAxisSize.min, children: [
+                            Text(
+                                _query.isEmpty
+                                    ? _ct('Characters could not load. Check your connection and try again.', 'Character load হয়নি। Connection দেখে আবার চেষ্টা করো।', 'キャラクターを読み込めませんでした。接続を確認して再試行してください。')
+                                    : _ct('No character found. Try another name.', 'Character পাওয়া গেল না। অন্য নামে খোঁজো।', 'キャラクターが見つかりません。別の名前で検索してください。'),
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(color: _cMuted)),
+                            const SizedBox(height: 14),
+                            OutlinedButton(
+                              onPressed: _retry,
+                              child: Text(_ct('Retry', 'আবার চেষ্টা', '再試行')),
+                            ),
+                          ]),
                         ),
                       )
-                    : ListView(children: [
+                    : ListView(controller: _scroll, children: [
                         GridView.builder(
                           shrinkWrap: true,
                           physics: const NeverScrollableScrollPhysics(),
@@ -411,7 +445,7 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
                             child: Center(
                               child: OutlinedButton(
                                 onPressed: _moreBusy ? null : _loadMore,
-                                child: const Text('Load more'),
+                                child: Text(_moreBusy ? _ct('Loading…', 'Load হচ্ছে…', '読み込み中…') : _ct('Load more', 'আরো দেখাও', 'もっと見る')),
                               ),
                             ),
                           )
@@ -488,10 +522,10 @@ class _MangaCharacterProfileState
       final String clean =
           out.where((String l) => l.trim().isNotEmpty).join('\n\n');
       setState(() => _bangla =
-          clean.isEmpty ? 'Translation আসেনি, আবার চেষ্টা করো।' : clean);
+          clean.isEmpty ? _ct('Translation did not arrive, try again.', 'Translation আসেনি, আবার চেষ্টা করো।', '翻訳が届きませんでした。もう一度試してください。') : clean);
     } catch (_) {
       if (mounted) {
-        setState(() => _bangla = 'Translation আসেনি, আবার চেষ্টা করো।');
+        setState(() => _bangla = _ct('Translation did not arrive, try again.', 'Translation আসেনি, আবার চেষ্টা করো।', '翻訳が届きませんでした。もう一度試してください。'));
       }
     } finally {
       if (mounted) setState(() => _translating = false);
@@ -514,11 +548,11 @@ class _MangaCharacterProfileState
   @override
   Widget build(BuildContext context) {
     if (!_gateOpen(widget.adultOnly)) {
-      return const Scaffold(
+      return Scaffold(
           backgroundColor: _cBg,
           body: Center(
-              child: Text('18+ is OFF',
-                  style: TextStyle(color: Colors.white))));
+              child: Text(_ct('18+ is OFF', '18+ বন্ধ আছে', '18+はオフです'),
+                  style: const TextStyle(color: Colors.white))));
     }
     final AnimeCharacter c = _c;
     final String bio = (c.description ?? '').trim();
@@ -537,7 +571,7 @@ class _MangaCharacterProfileState
       appBar: AppBar(
         backgroundColor: _cBg,
         foregroundColor: Colors.white,
-        title: Text('CHARACTER // PROFILE', style: _cHead(15)),
+        title: Text(_ct('CHARACTER // PROFILE', 'চরিত্র // PROFILE', 'キャラクター // PROFILE'), style: _cHead(15)),
       ),
       body: SafeArea(
         child: ListView(
@@ -574,9 +608,9 @@ class _MangaCharacterProfileState
               ),
             ]),
             const SizedBox(height: 22),
-            Text('BIO', style: _cHead(18)),
+            Text(_ct('BIO', 'পরিচিতি', 'プロフィール'), style: _cHead(18)),
             const SizedBox(height: 8),
-            Text(bio.isEmpty ? 'Bio এখনো আসেনি এই source থেকে।' : bio,
+            Text(bio.isEmpty ? _ct('No bio from this source yet.', 'Bio এখনো আসেনি এই source থেকে।', 'このソースにはまだプロフィールがありません。') : bio,
                 style: const TextStyle(
                     color: Colors.white70, height: 1.5, fontSize: 14.5)),
             if (bio.isNotEmpty) ...[
@@ -584,7 +618,7 @@ class _MangaCharacterProfileState
               OutlinedButton.icon(
                 onPressed: _translating ? null : _translateBio,
                 icon: const Icon(Icons.translate, size: 17),
-                label: const Text('Translate to Bangla'),
+                label: Text(_ct('Translate to Bangla', 'বাংলায় অনুবাদ', 'ベンガル語に翻訳')),
               ),
               if (_bangla.isNotEmpty)
                 Padding(
@@ -596,7 +630,7 @@ class _MangaCharacterProfileState
             ],
             if (c.voiceActors.isNotEmpty) ...[
               const SizedBox(height: 24),
-              Text('VOICE ACTORS', style: _cHead(18)),
+              Text(_ct('VOICE ACTORS', 'কণ্ঠশিল্পী', '声優'), style: _cHead(18)),
               const SizedBox(height: 6),
               for (final AnimeVoiceActor v in c.voiceActors)
                 ListTile(
@@ -621,7 +655,7 @@ class _MangaCharacterProfileState
             ],
             if (c.appearances.isNotEmpty) ...[
               const SizedBox(height: 24),
-              Text('APPEARS IN', style: _cHead(18)),
+              Text(_ct('APPEARS IN', 'যেখানে আছে', '登場作品'), style: _cHead(18)),
               const SizedBox(height: 6),
               for (final AnimeAppearance a in c.appearances)
                 ListTile(
@@ -648,7 +682,7 @@ class _MangaCharacterProfileState
             ],
             if (_related.isNotEmpty) ...[
               const SizedBox(height: 24),
-              Text('RELATED CHARACTERS', style: _cHead(18)),
+              Text(_ct('RELATED CHARACTERS', 'সম্পর্কিত চরিত্র', '関連キャラクター'), style: _cHead(18)),
               const SizedBox(height: 10),
               SizedBox(
                 height: 196,
@@ -703,25 +737,18 @@ class _MangaTitleCastRailState extends State<MangaTitleCastRail> {
   @override
   Widget build(BuildContext context) {
     final List<AnimeCharacter>? chars = _chars;
-    if (chars != null && chars.isEmpty) return const SizedBox.shrink();
+    // No blank anything (Ruposh 2026-12-28): hide the whole
+    // section until real character rows arrive.
+    if (chars == null || chars.isEmpty) return const SizedBox.shrink();
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       const SizedBox(height: 22),
-      Text('CHARACTERS // CAST', style: _cHead(18)),
+      Text(_ct('CHARACTERS // CAST', 'চরিত্র // CAST', 'キャラクター // CAST'), style: _cHead(18)),
       const SizedBox(height: 10),
       SizedBox(
         height: 196,
-        child: chars == null
-            ? ListView.builder(
+        child: ListView.builder(
                 scrollDirection: Axis.horizontal,
-                itemCount: 5,
-                itemBuilder: (_, __) => Container(
-                    width: 104,
-                    margin: const EdgeInsets.only(right: 12),
-                    decoration: BoxDecoration(
-                        color: _cCard,
-                        borderRadius: BorderRadius.circular(12))))
-            : ListView.builder(
-                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 16),
                 itemCount: chars.length,
                 itemBuilder: (_, int i) => Padding(
                     padding: const EdgeInsets.only(right: 12),

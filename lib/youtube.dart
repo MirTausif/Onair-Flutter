@@ -145,24 +145,23 @@ Future<dynamic> _yt(String path,
   // screen: after 6 s the public instances race in parallel. A 200
   // with the wrong shape (error object) is a failure, not an empty
   // screen: fall through to the instances.
-  try {
-    final j = await _getJson('$_ytWorker$path',
-        limit: const Duration(seconds: 6));
-    if (_ytShapeOk(j, wantList, allowEmpty)) return j;
-    throw const HttpException('bad shape');
-  } catch (_) {
-    return _firstOk(
-      [
-        for (final i in _instances)
-          _getJson('$i/api/v1$path', limit: const Duration(seconds: 10)),
-        // Piped family races alongside: when every Invidious
-        // instance is down (2026-12-23) this is the only data
-        // route left, mapped to the same shape the UI reads.
-        _pipedData(path),
-      ],
-      accept: (v) => _ytShapeOk(v, wantList, allowEmpty),
-    );
-  }
+  // All families race at once, Worker included: live 2026-12-28
+  // the Worker answered 502 after ~12 s, and awaiting it first
+  // (6 s cap) stalled every feed/detail/comments load before the
+  // instances even started. First shape-ok reply wins; a fast
+  // error object is a loss, never an empty screen.
+  return _firstOk(
+    [
+      _getJson('$_ytWorker$path', limit: const Duration(seconds: 8)),
+      for (final i in _instances)
+        _getJson('$i/api/v1$path', limit: const Duration(seconds: 10)),
+      // Piped family races alongside: when every Invidious
+      // instance is down (2026-12-23) this is the only data
+      // route left, mapped to the same shape the UI reads.
+      _pipedData(path),
+    ],
+    accept: (v) => _ytShapeOk(v, wantList, allowEmpty),
+  );
 }
 
 /// One Piped item (stream/channel/playlist) -> Invidious shape.
@@ -537,6 +536,27 @@ Future<List<YtStream>> extractYouTubeStreams(String id) async {
 /// UNPLAYABLE and fall through to Piped/Worker/Invidious below,
 /// never a guessed stream. Ciphered formats (signatureCipher,
 /// no plain url) are skipped, never deciphered.
+/// First non-null reply with a streamingData map; null only when
+/// every client failed/was bot-walled (age/login gate included,
+/// which then falls through to Piped/Worker/Invidious).
+Future<Map?> _firstUsableReply(List<Future<Map?>> tries) {
+  final done = Completer<Map?>();
+  var left = tries.length;
+  if (left == 0) return Future.value(null);
+  for (final t in tries) {
+    t.then((m) {
+      if (m != null && m['streamingData'] is Map && !done.isCompleted) {
+        done.complete(m);
+      } else if (--left == 0 && !done.isCompleted) {
+        done.complete(null);
+      }
+    }, onError: (_) {
+      if (--left == 0 && !done.isCompleted) done.complete(null);
+    });
+  }
+  return done.future;
+}
+
 Future<List<YtStream>> _innerTubeStreams(String id) async {
   Future<Map?> player(Map<String, dynamic> client, String ua,
       String clientNameId, String clientVersion) async {
@@ -594,7 +614,13 @@ Future<List<YtStream>> _innerTubeStreams(String id) async {
         'gl': 'US',
         ...extra,
       };
-  final replies = await Future.wait([
+  // First usable reply wins: Future.wait took the slowest of the
+  // four clients (live 2026-12-28 each client 4.4-6 s from VM,
+  // phone slower), so Watch waited for the worst lane even when
+  // a full HLS/adaptive ladder had already landed. Every client
+  // reply carries adaptive rows + audio, so first-usable loses
+  // nothing the player needs.
+  final replies = <Map?>[await _firstUsableReply(<Future<Map?>>[
     // VISIONOS: the old app's proven fallback client, HLS ladder.
     player(
         client('VISIONOS', '1.04', {
@@ -645,7 +671,7 @@ Future<List<YtStream>> _innerTubeStreams(String id) async {
         '3',
         '20.10.38'),
   ].map((f) => f.timeout(const Duration(seconds: 12),
-      onTimeout: () => null)));
+      onTimeout: () => null)).toList())];
 
   final hlsOut = <YtStream>[];
   final muxed = <YtStream>[];
@@ -1056,27 +1082,42 @@ Future<List<Map>> _nativeYt(String method, String id) async {
 }
 
 Future<List<YtStream>> _extractYouTubeStreams(String id) async {
-  final native = await _nativeYt('ytExtract', id);
-  if (native.isNotEmpty) {
+  // Every family starts at once and the first non-empty reply
+  // wins. The old chain awaited native NewPipe first with a 30 s
+  // timeout before InnerTube even started: with NewPipe broken/
+  // slow (Ruposh 2026-12-28: videos do not play) Watch sat on a
+  // spinner for up to 30 s, then InnerTube added its own wait.
+  // Native rows are validated like every other family: an
+  // unchecked 'null'/dead URL used to win and block fallback.
+  Future<List<YtStream>> nativeStreams() async {
+    final native = await _nativeYt('ytExtract', id);
     return [
       for (final m in native)
-        YtStream('${m['url']}', '${m['label']}', null, m['audioUrl'] as String?)
+        if (_cleanStreamUrl(_s(m['url'])))
+          YtStream(
+            _s(m['url']),
+            _s(m['label']).isNotEmpty ? _s(m['label']) : 'Auto',
+            null,
+            _cleanStreamUrl(_s(m['audioUrl'])) ? _s(m['audioUrl']) : null,
+          )
     ];
   }
-  // Every family starts at once; InnerTube is awaited first
-  // because on-device extraction is the proven, IP-correct route
-  // (HLS ladder), while Piped/Worker/Invidious are already racing
-  // behind it if it is bot-walled. The old chain waited Worker
-  // 8 s, then Invidious 10 s, sequentially — with both families
-  // down that was an 18 s wait for a guaranteed failure.
-  final innerFuture = _innerTubeStreams(id);
+
+  // Primary lanes (on-device, IP-correct): native + InnerTube.
+  // Piped/Worker/Invidious race behind them from the same start,
+  // so an age/login-gated InnerTube reply (LOGIN_REQUIRED) still
+  // lands on the proxied Piped route without a second wait.
   final others = [
     _pipedStreams(id),
     _workerStreams(id),
     _invidiousStreams(id),
   ];
-  final inner = await innerFuture;
-  if (inner.isNotEmpty) return inner;
+  final primary = await _firstStreams([
+    nativeStreams(),
+    _innerTubeStreams(id),
+  ]).timeout(const Duration(seconds: 14),
+      onTimeout: () => const <YtStream>[]);
+  if (primary.isNotEmpty) return primary;
   return _firstStreams(others);
 }
 

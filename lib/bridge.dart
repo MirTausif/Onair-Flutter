@@ -56,6 +56,19 @@ Future<({Uint8List bytes, String name})?> pickImageBytes(
   return null;
 }
 
+/// Manga translate retry: page bytes -> max-2048px JPEG natively
+/// (OCR payload cap; original page stays highest quality in the
+/// reader). Null = native unavailable; caller may send the
+/// original bytes if small enough.
+Future<Uint8List?> ocrJpegBytes(Uint8List bytes) async {
+  try {
+    final Uint8List? r =
+        await _ch.invokeMethod<Uint8List>('ocrJpeg', {'bytes': bytes});
+    if (r != null && r.isNotEmpty) return r;
+  } catch (_) {}
+  return null;
+}
+
 /// MANGAi voice input: system speech recognizer UI (no mic
 /// permission in app). Null = unavailable/cancelled.
 Future<String?> speechText() async {
@@ -1499,7 +1512,11 @@ Future<bool> play(List<String> urls, List<String> names, int index,
         String overlay = '',
         String overlayLogo = '',
         List<String>? overlayTitles,
-        List<String>? overlayCredits}) async {
+        List<String>? overlayCredits,
+        int epSeason = 0,
+        int epEpisode = 0,
+        int epTotal = 0,
+        List<int>? epSeasons}) async {
   // Drop dead/malformed queue entries (spec links with no host,
   // javascript:/intent: junk) before they reach the player, keeping
   // names/referers aligned and the chosen index pointing at the
@@ -1633,6 +1650,14 @@ Future<bool> play(List<String> urls, List<String> names, int index,
       if (overlay.isNotEmpty &&
           keptOvCredits.any((String t) => t.isNotEmpty))
         'overlayCredits': keptOvCredits,
+      // Series episode context (Ruposh 2026-12-28): main
+      // player Next/Prev = next/prev EPISODE (cross-season),
+      // never the next alternate source of the same episode.
+      if (epEpisode > 0) 'epSeason': epSeason,
+      if (epEpisode > 0) 'epEpisode': epEpisode,
+      if (epEpisode > 0) 'epTotal': epTotal,
+      if (epEpisode > 0 && epSeasons != null && epSeasons.isNotEmpty)
+        'epSeasons': epSeasons,
     });
     return launched ?? true;
   } catch (e) {
@@ -1706,7 +1731,9 @@ class InlineReelVideo extends StatefulWidget {
       this.compactProgress = false,
       this.feedMode = false,
       this.actualRatio = true,
-      this.posterUrl = ''});
+      this.posterUrl = '',
+      this.videoWidth = 0,
+      this.videoHeight = 0});
   final String url;
   final String referer;
   // Real short thumbnail shown OVER the native surface until the
@@ -1715,6 +1742,14 @@ class InlineReelVideo extends StatefulWidget {
   // and every swipe landed on a black frame + spinner (video
   // 2026-12-24 22:36). Fades out once playing, never a fake frame.
   final String posterUrl;
+  // Known video dimensions (Shorts API metadata, preloaded
+  // with the feed): native presets the actual-ratio
+  // transform from these before the first frame, so a
+  // landscape short never stretches fullscreen then snaps
+  // to fit. 0 = unknown; native then keeps the texture
+  // hidden under the poster until the real size lands.
+  final int videoWidth;
+  final int videoHeight;
   // Old reel: double-tap = like ON (never un-like) + heart burst.
   // Null (Wetreel) = burst only, no like state touched here.
   final VoidCallback? onDoubleTapLike;
@@ -1790,6 +1825,11 @@ class _InlineReelVideoState extends State<InlineReelVideo>
   bool _fast = false; // long-press 2x held (old reel)
   int _posMs = 0;
   int _durMs = 0;
+  // Native-reported video size: poster cover stays up until
+  // metadata is known AND playing, so the reveal can never
+  // show the pre-crop stretched frame.
+  int _videoW = 0;
+  int _videoH = 0;
 
   @override
   void initState() {
@@ -1859,6 +1899,8 @@ class _InlineReelVideoState extends State<InlineReelVideo>
       _playing = false;
       _posMs = 0;
       _durMs = 0;
+      _videoW = 0;
+      _videoH = 0;
       // _pausedAway/_backgrounded survive a url change: the
       // new native player autoplays, and onPlatformViewCreated
       // pauses it at once if we are covered/backgrounded.
@@ -1946,6 +1988,10 @@ class _InlineReelVideoState extends State<InlineReelVideo>
           _posMs = pos is num ? pos.toInt().clamp(0, 86400000) : 0;
         }
         _durMs = dur is num ? dur.toInt().clamp(0, 86400000) : 0;
+        final Object? vw = st['videoWidth'];
+        final Object? vh = st['videoHeight'];
+        _videoW = vw is num ? vw.toInt().clamp(0, 16384) : 0;
+        _videoH = vh is num ? vh.toInt().clamp(0, 16384) : 0;
         if (_posMs > _durMs && _durMs > 0) _posMs = _durMs;
         _playing = st['playing'] == true;
         if (_playing && !_userPaused && !_backgrounded) {
@@ -2091,6 +2137,8 @@ class _InlineReelVideoState extends State<InlineReelVideo>
             // Creation-time aspect: native applies it before the
             // first frame, so no centre-crop flash then jump.
             'aspect': widget.actualRatio ? 'fit' : 'fill',
+            'videoWidth': widget.videoWidth,
+            'videoHeight': widget.videoHeight,
             'reelCache': widget.cacheMedia,
           },
           creationParamsCodec: const StandardMessageCodec(),
@@ -2111,9 +2159,17 @@ class _InlineReelVideoState extends State<InlineReelVideo>
         if (widget.posterUrl.isNotEmpty &&
             !_userPaused &&
             _posMs == 0 &&
-            !(_playing && _durMs > 0))
+            !(_playing && _durMs > 0 && _videoW > 0 && _videoH > 0))
           Positioned.fill(
-            child: IgnorePointer(
+            // Opaque black backing: a contain poster alone is
+            // transparent in the letterbox bands, so the
+            // native surface's first (pre-crop, stretched)
+            // frame showed around it — the fullscreen blink
+            // on swipe (Ruposh 2026-12-28). Poster + black
+            // cover the whole frame until metadata + playing.
+            child: ColoredBox(
+              color: Colors.black,
+              child: IgnorePointer(
               // Racing provider: one transient retry inside, so a
               // single dropped thumbnail download does not leave
               // the black native surface bare while buffering.
@@ -2131,6 +2187,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
                   fit: widget.actualRatio ? BoxFit.contain : BoxFit.cover,
                   errorBuilder: (_, __, ___) =>
                       const SizedBox.shrink()),
+              ),
             ),
           ),
         // Old reel gestures: single tap play/pause (flash icon),

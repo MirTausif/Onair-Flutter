@@ -237,7 +237,7 @@ class PlayerActivity : Activity() {
     // value (Dart set() writes strings; native restore writes
     // Int/Long): one bad key crashed onCreate/onStop/remember.
     private fun prefStr(p: android.content.SharedPreferences, k: String): String? =
-        try { p.getString(k, null) } catch (e: Exception) { null }
+        try { p.getString(k, null) } catch (e: Exception) { try { p.all[k]?.toString() } catch (_: Exception) { null } }
 
     // Landing/embed HTML (Vidara/LuluVid/FileMoon /e/… and the other
     // known embed hosts, /e|embed|player/ pages, .html/.php pages)
@@ -448,6 +448,13 @@ class PlayerActivity : Activity() {
         queueSize = urls.size
         hasMetasQueue = hasMetas
         maxFallbacks = intent.getIntExtra("maxFallbacks", -1)
+        // Series episode context from the mini player.
+        val epSeason = intent.getIntExtra("epSeason", 0)
+        val epEpisode = intent.getIntExtra("epEpisode", 0)
+        val epTotal = intent.getIntExtra("epTotal", 0)
+        val epSeasons = intent.getIntegerArrayListExtra("epSeasons")
+            ?.filter { it > 0 }?.sorted() ?: emptyList()
+        val epMode = epEpisode > 0
         val playHeaders = mutableMapOf<String, String>()
         ScopedHttpDataSourceFactory.cleanReferer(
             prefStr(settings, "referer"))
@@ -563,6 +570,12 @@ class PlayerActivity : Activity() {
             requestedOrientation =
                 android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
             p.repeatMode = Player.REPEAT_MODE_ALL
+        } else {
+            // Loop default OFF (Ruposh 2026-12-28): an adopted
+            // shared player could carry REPEAT_ONE/ALL from a
+            // previous video/shorts session and replay this one.
+            // Only the Loop button turns repeat on.
+            p.repeatMode = Player.REPEAT_MODE_OFF
         }
         // Workflow-written layout: a drifted/missing player_view
         // threw InflateException/ClassCast here, after the player
@@ -643,6 +656,8 @@ class PlayerActivity : Activity() {
         }
         val actions = HashMap<String, () -> Unit>()
         var aspect = start
+        if (!shorts && start == 8) view.postDelayed({ zoom(1.2f, 1.2f) }, 300)
+        if (!shorts && start == 7) view.postDelayed({ cutBorders() }, 600)
         var enhLevel = 0
         var subSel = 0
         var sleepMin = 0
@@ -663,6 +678,30 @@ class PlayerActivity : Activity() {
         fun sourceCount(cur: Int): Int {
             val tagged = urls.indices.count { !metaParts(it).getOrNull(0).isNullOrEmpty() }
             return if (tagged > 0) tagged else sameName(cur).size
+        }
+        // End-of-video rule (Ruposh 2026-12-28): loop only
+        // when Loop is ON. The queue holds alternate sources
+        // of the SAME title/episode (Show metas / same name),
+        // so ExoPlayer auto-advancing at the end replayed the
+        // same video from the next source = unwanted loop.
+        // Pause at the end of such an item; a genuinely next
+        // episode/video (different name, no metas) still
+        // auto-advances, and shorts keep queue looping.
+        fun refreshPauseAtEnd() {
+            val cur = p.currentMediaItemIndex
+            val nxt = cur + 1
+            val sameContent = !shortsMode &&
+                p.repeatMode != Player.REPEAT_MODE_ONE &&
+                nxt in urls.indices &&
+                !p.isCurrentMediaItemLive &&
+                ((hasMetas && metaParts(cur).getOrNull(0)
+                    ?.isNotEmpty() == true &&
+                    metaParts(nxt).getOrNull(0)
+                        ?.isNotEmpty() == true) ||
+                    (baseName(cur).isNotEmpty() &&
+                        baseName(cur) == baseName(nxt)))
+            try { p.pauseAtEndOfMediaItems = sameContent }
+            catch (_: Exception) { }
         }
         fun switchVariant(idx: Int) {
             if (idx !in urls.indices) return
@@ -819,6 +858,8 @@ class PlayerActivity : Activity() {
         val aspectOrder = listOf(0, 9, 3, 4, 5, 6, 2, 8, 1, 7)
         fun setAspect(it: Int) {
             aspect = it
+            // Persist as the default for every next video/mini.
+            settings.edit().putString("aspect", it.toString()).apply()
             view.resizeMode = when (it) {
                 1, 7 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
                 2, 8 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -887,6 +928,7 @@ class PlayerActivity : Activity() {
                 else if (shortsMode) Player.REPEAT_MODE_ALL
                 else Player.REPEAT_MODE_OFF
             setActive(loopBtn, "loop", on)
+            refreshPauseAtEnd()
             toast(if (on) "Repeat on" else "Repeat off")
         }
         actions["pip"] = {
@@ -976,7 +1018,24 @@ class PlayerActivity : Activity() {
                     setMargins(dp(8), 0, dp(8), 0)
                 })
             prevButton = glassIcon("prev", 54, 24, "Previous") {
-                if (hasMetas && p.currentMediaItemIndex > 0) {
+                if (epMode && (epEpisode > 1 ||
+                        epSeasons.any { it < epSeason })) {
+                    // Prev EPISODE (cross-season: ep 0 = last
+                    // ep of prev season, mini loader resolves).
+                    if (epEpisode > 1) {
+                        SharedMiniPlayer.pendingEpSeason = epSeason
+                        SharedMiniPlayer.pendingEpEpisode = epEpisode - 1
+                    } else {
+                        SharedMiniPlayer.pendingEpSeason =
+                            epSeasons.filter { it < epSeason }.max()
+                        SharedMiniPlayer.pendingEpEpisode = 0
+                        // ep 0 sentinel needs a marker: season
+                        // set + episode 0; mini treats that as
+                        // prev-season-last (see _returnFromMain).
+                        SharedMiniPlayer.pendingEpEpisode = -1
+                    }
+                    finish()
+                } else if (hasMetas && p.currentMediaItemIndex > 0) {
                     val pos = p.currentPosition.coerceAtLeast(0L)
                     p.seekTo(p.currentMediaItemIndex - 1, pos); p.play()
                 } else if (p.hasPreviousMediaItem()) {
@@ -987,7 +1046,21 @@ class PlayerActivity : Activity() {
             playButton = glassIcon("pause", 68, 32, "Play or pause") { togglePlay() }
                 .also { add(it, 68) }
             nextButton = glassIcon("next", 54, 24, "Next") {
-                if (hasMetas &&
+                if (epMode && (epTotal <= 0 || epEpisode < epTotal ||
+                        epSeasons.any { it > epSeason })) {
+                    // Next EPISODE, never next source: unknown
+                    // total still tries ep+1 (loader proves);
+                    // season end crosses to next season E1.
+                    if (epTotal <= 0 || epEpisode < epTotal) {
+                        SharedMiniPlayer.pendingEpSeason = epSeason
+                        SharedMiniPlayer.pendingEpEpisode = epEpisode + 1
+                    } else {
+                        SharedMiniPlayer.pendingEpSeason =
+                            epSeasons.filter { it > epSeason }.min()
+                        SharedMiniPlayer.pendingEpEpisode = 1
+                    }
+                    finish()
+                } else if (hasMetas &&
                     p.currentMediaItemIndex + 1 < p.mediaItemCount) {
                     val pos = p.currentPosition.coerceAtLeast(0L)
                     p.seekTo(p.currentMediaItemIndex + 1, pos); p.play()
@@ -1493,6 +1566,7 @@ class PlayerActivity : Activity() {
                 refreshOverlay()
                 stalls = 0
                 wasReady = false
+                refreshPauseAtEnd()
                 val now = p.currentMediaItemIndex
                 if (now != current) {
                     last = current
@@ -1588,6 +1662,7 @@ class PlayerActivity : Activity() {
         } else {
             p.setMediaItems(items, startIndex, startPosMs)
         }
+        refreshPauseAtEnd()
         if (!sharedAdopted) {
             p.prepare()
             p.playWhenReady = true

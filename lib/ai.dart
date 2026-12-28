@@ -171,10 +171,16 @@ class _AiState extends State<AiScreen> {
                   showAiAdultText(m['text'] ?? '')))
             m
       ];
-      answer = await askShowAi(
+      final r = await askShowAiWithCards(
           turns.length > 20 ? turns.sublist(turns.length - 20) : turns,
             verifiedTitles: [for (final v in verified) v.title],
             language: languageNames[language.value] ?? 'English');
+      answer = r.$1;
+      // Seat exactly the catalogue cards behind the answer
+      // (whole-catalogue evidence), not the word-match guess.
+      if (r.$2.isNotEmpty && mounted) {
+        setState(() => cards = r.$2.take(12).toList());
+      }
       } catch (e) {
         debugPrint('Show AI failed: $e');
         final s = '$e';

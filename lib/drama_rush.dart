@@ -1298,20 +1298,20 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
     final altIdsFuture = _dramaAltIds(widget.item)
         .catchError((Object _) => const <String>[]);
     try {
-      list = await _dramaStreamsFor(widget.item.id);
-      if (list.isEmpty && watch.elapsed < const Duration(seconds: 40)) {
+      list = await _dramaStreamsFor(widget.item.id, budgetSec: 18);
+      if (list.isEmpty && watch.elapsed < const Duration(seconds: 25)) {
         for (final altId in await altIdsFuture) {
           if (gen != _loadGen || !mounted) return;
-          final remaining = 55 - watch.elapsed.inSeconds;
+          final remaining = 35 - watch.elapsed.inSeconds;
           if (remaining < 8) break;
           list = await _dramaStreamsFor(altId, budgetSec: remaining);
           if (list.isNotEmpty) break;
-          if (watch.elapsed >= const Duration(seconds: 50)) break;
+          if (watch.elapsed >= const Duration(seconds: 32)) break;
         }
       }
-      if (list.isEmpty && watch.elapsed < const Duration(seconds: 45)) {
+      if (list.isEmpty && watch.elapsed < const Duration(seconds: 30)) {
         list = await extractYouTubeStreams(widget.item.id)
-            .timeout(const Duration(seconds: 15),
+            .timeout(const Duration(seconds: 8),
                 onTimeout: () => const <YtStream>[]);
       }
     } catch (_) {
@@ -1319,10 +1319,17 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
     }
     if (!mounted || gen != _loadGen) return;
     if (list.isEmpty) {
+      // Every extractor family is bot-walled right now (InnerTube
+      // LOGIN_REQUIRED/UNPLAYABLE, Piped/Invidious dead — live
+      // checked 2026-12-28). Dead-ending on an error made the
+      // whole section look broken; the official embed player
+      // still plays these uploads, so fall through to it in the
+      // in-app browser (fullscreen, no URL bar) instead.
       setState(() {
         _loading = false;
         _error = tr('Direct stream not found');
       });
+      _embedFallback();
       return;
     }
     setState(() {
@@ -1333,6 +1340,19 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
       _nonce++;
     });
     _armHide();
+  }
+
+  /// Official YouTube embed in the fullscreen in-app browser.
+  /// Autoplay on; back returns to this player page (Retry /
+  /// Play buttons stay under it).
+  void _embedFallback() {
+    browse(
+      'https://www.youtube-nocookie.com/embed/'
+      '${Uri.encodeComponent(widget.item.id)}'
+      '?autoplay=1&rel=0&playsinline=1',
+      hideBar: true,
+      returnToCaller: true,
+    );
   }
 
   int _heightOf(YtStream s) {
@@ -1550,12 +1570,9 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
                     style: const TextStyle(color: Colors.white)),
                 const SizedBox(height: 14),
                 Wrap(spacing: 10, children: [
-                  FilledButton(onPressed: _load, child: Text(tr('Retry'))),
-                  OutlinedButton(
-                    onPressed: () => browse(
-                        'https://m.youtube.com/watch?v=${Uri.encodeQueryComponent(item.id)}'),
-                    child: Text(tr('Open in browser')),
-                  ),
+                  FilledButton(
+                      onPressed: _embedFallback, child: Text(tr('Play'))),
+                  OutlinedButton(onPressed: _load, child: Text(tr('Retry'))),
                 ]),
               ]),
             ),

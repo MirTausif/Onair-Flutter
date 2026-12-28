@@ -7,7 +7,7 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'bridge.dart' show adminVerified, keepScreenOn, miniPlaybackActive, play;
+import 'bridge.dart' show adminVerified, getPref, keepScreenOn, miniPlaybackActive, play;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart' show DownloadEntry, addDownload;
 
@@ -376,6 +376,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
   bool _menu = false;
   String _tab = '';
   bool _mirror = false;
+  // Default aspect setting (Ruposh 2026-12-28): Settings/player
+  // pref 'aspect' 1/7=Stretch, 2/8=Fill(crop), else Original/Fit.
+  // Mini hardcoded 'fit', so Stretch default never showed here.
+  String _aspectMode = 'fit';
   String _sub = 'Off';
   // External SRT cues for the selected MiniSub, rendered over the
   // mini player (native text tracks only cover embedded subs; the
@@ -505,6 +509,15 @@ class _MiniWatchState extends State<MiniWatchScreen>
       s.verifyRev?.addListener(_onVerifyRev);
     }
     _onVerifyRev();
+    getPref('aspect').then((String? v) {
+      final int a = int.tryParse(v ?? '') ?? 0;
+      final String mode =
+          (a == 1 || a == 7) ? 'stretch' : (a == 2 || a == 8) ? 'fill' : 'fit';
+      if (mode != _aspectMode && mounted) {
+        setState(() => _aspectMode = mode);
+        _send('setAspect', {'mode': mode});
+      }
+    });
   }
 
   void _onVerifyRev() {
@@ -1170,6 +1183,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
       {bool keepPosition = false}) async {
     final loader = widget.loadEpisode;
     if (loader == null || _loading) return;
+    // Source preserve: next episode prefers the same website
+    // that was playing, else the best-first queue head.
+    final String preferSite = _current?.siteName ?? '';
     _manualPick = false; // new episode: quality rule applies again
     final gen = ++_loadGen;
     _loadStarted = DateTime.now();
@@ -1239,8 +1255,15 @@ class _MiniWatchState extends State<MiniWatchScreen>
         // carrying new playable rows replaces it. The same
         // guard covers a fresh pick whose feed already
         // seated a playing row for the new episode.
-        final int alive = list.indexWhere(
+        int alive = list.indexWhere(
             (v) => !v.loading && !_failed.contains(v.url));
+        if (!keepPosition && preferSite.isNotEmpty) {
+          final int same = list.indexWhere((v) =>
+              !v.loading &&
+              !_failed.contains(v.url) &&
+              v.siteName == preferSite);
+          if (same >= 0) alive = same;
+        }
         final MiniVariant? cur = _current;
         if (alive < 0 && cur != null && !_failed.contains(cur.url)) {
           _settleNoNewPlayable();
@@ -3011,6 +3034,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
           .toList(),
       startMs: posMs,
       shared: true,
+      epSeason: widget.loadEpisode != null ? _season : 0,
+      epEpisode: widget.loadEpisode != null ? _episode : 0,
+      epTotal: _epTotal,
+      epSeasons: widget.seasons,
       allowPreview: widget.allowPreview,
     );
     // Main player never opened: take the shared player back
@@ -3034,6 +3061,16 @@ class _MiniWatchState extends State<MiniWatchScreen>
       st = null;
     }
     if (!mounted) return;
+    // Main-player Next/Prev episode request: resolve that
+    // episode here (best source first, same site preferred).
+    final int reqSeason = (st?['epSeason'] as num?)?.toInt() ?? 0;
+    final int reqEpisode = (st?['epEpisode'] as num?)?.toInt() ?? 0;
+    if (widget.loadEpisode != null && reqSeason > 0 &&
+        reqEpisode != 0) {
+      _handedOff = false;
+      _pickEpisode(reqSeason, reqEpisode < 0 ? 0 : reqEpisode);
+      return;
+    }
     final url = '${st?['url'] ?? ''}';
     final pos = st?['positionMs'];
     setState(() {
@@ -3108,7 +3145,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       'loop': false,
                       // Same fit the setAspect below sends, but
                       // at creation: no centre-crop first frame.
-                      'aspect': 'fit',
+                      'aspect': _aspectMode,
                       // Shared with the main player on expand.
                       'shared': true,
                     },
@@ -3117,7 +3154,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       _viewCh = MethodChannel('onair/inline_$id');
                       // Whole frame letterboxed in the 16:9 box,
                       // never the reel centre-crop.
-                      _send('setAspect', {'mode': 'fit'});
+                      _send('setAspect', {'mode': _aspectMode});
                       if (_muted) _send('setMuted', {'muted': true});
                       if (_speed != 1) {
                         _send('setSpeed', {'speed': _speed});
@@ -3420,9 +3457,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
                     Icons.skip_next,
                     tr('Next'),
                     !_loading &&
-                            ((_epTotal > 0 && _episode < _epTotal) ||
+                            (_epTotal <= 0 ||
+                                _episode < _epTotal ||
                                 _nextSeason != null)
-                        ? () => _epTotal > 0 && _episode < _epTotal
+                        ? () => _epTotal <= 0 || _episode < _epTotal
                             ? _pickEpisode(_season, _episode + 1)
                             // Last-ep Next = next season Ep 1,
                             // incl. a 1-episode season.

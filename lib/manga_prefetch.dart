@@ -221,10 +221,16 @@ class MangaReaderSession {
 /// UA/redirect rules as adult_fetch; MUST abort the request when
 /// [token] cancels (that is what makes cancel-on-leave real rather
 /// than cosmetic) and throw on non-200 / empty body.
+/// Real download progress: received bytes so far and the
+/// server-declared total (null when the server sends no
+/// Content-Length — UI must then show bytes, never a fake %).
+typedef MangaBytesProgress = void Function(int received, int? total);
+
 typedef MangaBytesFetch = Future<Uint8List> Function(
   Uri url, {
   Map<String, String> headers,
   MangaCancelToken? token,
+  MangaBytesProgress? onBytes,
 });
 
 /// Disk backing for page bytes + small JSON meta (index, page
@@ -293,6 +299,19 @@ class MangaPageReady {
   const MangaPageReady(this.key, this.bytes);
   final String key;
   final Uint8List bytes;
+}
+
+/// In-flight page download progress (Ruposh 2026-12-28 05:30:
+/// slow sites showed just 1 page with no sign of loading —
+/// show the real percentage). [fraction] is null when the
+/// server gave no total; the UI then shows received KB only.
+class MangaPageLoadProgress {
+  const MangaPageLoadProgress(this.key, this.received, this.total);
+  final String key;
+  final int received;
+  final int? total;
+  double? get fraction =>
+      (total == null || total! <= 0) ? null : (received / total!).clamp(0.0, 1.0);
 }
 
 enum MangaFetchPriority { visible, nextPages, nextChapter, coverWarm }
@@ -613,6 +632,10 @@ class MangaPrefetcher {
   final StreamController<MangaPageReady> _ready =
       StreamController<MangaPageReady>.broadcast();
   Stream<MangaPageReady> get pageReady => _ready.stream;
+  final StreamController<MangaPageLoadProgress> _loadProgress =
+      StreamController<MangaPageLoadProgress>.broadcast();
+  Stream<MangaPageLoadProgress> get pageLoadProgress =>
+      _loadProgress.stream;
 
   int get memoryCacheBytes => _memBytes;
   int get diskCacheBytes => _diskBytes;
@@ -979,8 +1002,24 @@ class MangaPrefetcher {
         throw StateError('bad page url');
       }
       final Duration timeout = _nonNeg(config.pageFetchTimeout);
+      int lastEmitMs = 0;
+      int lastPct = -1;
       bytes = await fetchBytes(uri,
-              headers: _cleanHeaders(job.page.headers), token: job.token)
+              headers: _cleanHeaders(job.page.headers),
+              token: job.token, onBytes: (int received, int? total) {
+        if (_loadProgress.isClosed || job.abandoned) return;
+        final int now = DateTime.now().millisecondsSinceEpoch;
+        final int pct = (total == null || total <= 0)
+            ? -1
+            : (received * 100 ~/ total);
+        // Change-only: at most ~7 emits/sec and only when the
+        // visible number actually moves.
+        if (now - lastEmitMs < 140 && pct == lastPct) return;
+        lastEmitMs = now;
+        lastPct = pct;
+        _loadProgress
+            .add(MangaPageLoadProgress(job.key, received, total));
+      })
           .timeout(timeout, onTimeout: () {
         job.token.cancel(); // abort the socket, not just the wait
         throw TimeoutException('page fetch', timeout);
