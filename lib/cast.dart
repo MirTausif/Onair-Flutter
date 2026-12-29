@@ -110,7 +110,8 @@ class _CastHeader extends StatelessWidget {
 }
 
 class CastScreen extends StatefulWidget {
-  const CastScreen({super.key});
+  const CastScreen({super.key, this.showBack = false});
+  final bool showBack; // ignored: no back arrow (phone nav)
   @override
   State<CastScreen> createState() => _CastScreenState();
 }
