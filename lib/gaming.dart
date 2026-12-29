@@ -1372,18 +1372,8 @@ class _GamingState extends State<GamingScreen> {
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
       children: [
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            onPressed: () => setState(() {
-              tab = 'Browse';
-              browseTab = 'Categories';
-              category = null;
-            }),
-            icon: const Icon(Icons.chevron_left),
-            label: const Text('Back'),
-          ),
-        ),
+        // No Back button (Ruposh 2026-12-29): phone navigation
+        // goes back; the header Browse chip leaves the category.
         Row(children: [
           ClipRRect(
             borderRadius: BorderRadius.circular(14),

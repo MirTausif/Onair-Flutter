@@ -1603,12 +1603,6 @@ class _CommunityState extends State<CommunityScreen> {
               borderRadius: BorderRadius.circular(36),
             ),
             child: Row(children: [
-              // No dead back button on the shell tab (nothing to pop).
-              if (Navigator.canPop(context)) ...[
-                _circle(Icons.arrow_back, tr('Back'),
-                    () => Navigator.maybePop(context)),
-                const SizedBox(width: 8),
-              ],
               Expanded(
                 child: GestureDetector(
                   onTap: user == null ? null : _profile,

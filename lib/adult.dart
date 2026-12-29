@@ -75,7 +75,7 @@ void _openAdultSettings(BuildContext context) {
                 // SettingsScreen is a tab page (no Scaffold/AppBar
                 // of its own); the pushed route supplies both, so
                 // Back is visible and returns to the JAV hub.
-                appBar: AppBar(title: Text(tr('Settings'))),
+                appBar: AppBar(automaticallyImplyLeading: false, title: Text(tr('Settings'))),
                 body: Builder(builder: builder),
               )));
 }
@@ -756,7 +756,7 @@ Widget _gateGuard(Widget Function() builder) {
     builder: (BuildContext context, Widget? child) {
       if (AdultGate.open) return builder();
       return Scaffold(
-        appBar: AppBar(title: const Text('18+')),
+        appBar: AppBar(automaticallyImplyLeading: false, title: const Text('18+')),
         body: Center(
           child: Text(AdultGate.enabled.value
               ? tr('Adult PIN locked — enter the PIN from the Adult tab')
@@ -4319,16 +4319,12 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   // One bar like old .jh-bar (height 23, wordmark
-                  // 22.5): back + small wordmark + bell/gear in a
-                  // single row, not two tall rows (Ruposh 23:59:
+                  // 22.5): small wordmark + bell/gear in a single
+                  // row, not two tall rows (Ruposh 23:59:
                   // wordmark/banner still much bigger than old).
+                  // No back arrow (Ruposh 2026-12-29): phone
+                  // navigation goes back.
                   Row(children: <Widget>[
-                    _jhCircle(Icons.chevron_left, () async {
-                      if (!await Navigator.of(context).maybePop()) {
-                        shellBackRequest?.call();
-                      }
-                    }),
-                    const SizedBox(width: 8),
                     Image.memory(_javLogoBytes, height: 22),
                     const Spacer(),
                     _jhCircle(Icons.notifications_none, () {
@@ -5280,6 +5276,7 @@ class _JavCategoriesState extends State<_JavCategoriesScreen> {
   Widget build(BuildContext context) => _gateGuard(() => Scaffold(
         backgroundColor: const Color(0xFF12041A),
         appBar: AppBar(
+          automaticallyImplyLeading: false,
           backgroundColor: const Color(0xFF12041A),
           foregroundColor: Colors.white,
           title: Text(tr('Categories')),
@@ -6040,22 +6037,9 @@ class _AdultHubState extends State<AdultHubScreen> with _GateLoad {
               children: <Widget>[
             Padding(
               padding: EdgeInsets.fromLTRB(
-                  4, MediaQuery.paddingOf(context).top, 14, 0),
+                  14, MediaQuery.paddingOf(context).top, 14, 0),
               child: Row(
                 children: <Widget>[
-                  IconButton(
-                    tooltip: tr('Back'),
-                    icon: const Icon(Icons.arrow_back),
-                    // Pushed hub pops to its parent; hub as the
-                    // Adult tab has no route to pop — the arrow was
-                    // dead there while system Back went Home
-                    // (problem 66). Same step as system Back now.
-                    onPressed: () async {
-                      if (!await Navigator.of(context).maybePop()) {
-                        shellBackRequest?.call();
-                      }
-                    },
-                  ),
                   const Text('Adult 18+',
                       style: TextStyle(
                           fontSize: 20, fontWeight: FontWeight.w800)),
@@ -6811,6 +6795,7 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        automaticallyImplyLeading: false,
         title: Text(widget.name),
         actions: <Widget>[
           // Ruposh 2026-12-29: শুধু Filter, উপরে ডান কোণে,
@@ -8834,30 +8819,10 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
                       ),
                       Row(
                         children: <Widget>[
-                          // Back collapses away when scrolled
-                          // down (system back still works); the
-                          // 14px left is the text inset.
-                          AnimatedContainer(
-                            duration:
-                                const Duration(milliseconds: 260),
-                            curve: Curves.easeOutCubic,
-                            width: compact ? 14 : btnW,
-                            child: ClipRect(
-                              child: AnimatedOpacity(
-                                duration:
-                                    const Duration(milliseconds: 180),
-                                opacity: compact ? 0 : 1,
-                                child: IgnorePointer(
-                                  ignoring: compact,
-                                  child: pillButton(
-                                      'Back',
-                                      Icons.arrow_back,
-                                      () => Navigator.of(context)
-                                          .maybePop()),
-                                ),
-                              ),
-                            ),
-                          ),
+                          // No back pill (Ruposh 2026-12-29):
+                          // phone navigation goes back; the 14px
+                          // left is the text inset.
+                          const SizedBox(width: 14),
                           Expanded(
                             child: TextField(
                               controller: _searchCtl,
@@ -9297,6 +9262,7 @@ class _GalleryScreen extends StatelessWidget {
     VaultMeta.load();
     return _gateGuard(() => Scaffold(
           appBar: AppBar(
+            automaticallyImplyLeading: false,
             title: Text(title,
                 maxLines: 1, overflow: TextOverflow.ellipsis),
             actions: <Widget>[
@@ -9407,7 +9373,7 @@ class _CumVaultState extends State<CumVaultScreen> with _GateLoad {
 
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Cum Vault')),
+      appBar: AppBar(automaticallyImplyLeading: false, title: const Text('Cum Vault')),
       body: Column(
         children: <Widget>[
           Padding(
@@ -11634,8 +11600,9 @@ class _JavDetailState extends State<JavDetailScreen>
             padding: EdgeInsets.only(
                 bottom: javOverlay ? overlayBottom + 58 : 0),
         children: <Widget>[
-          // Old hero: 16/11 backdrop fade, glass X top-left,
-          // poster overlapping the bottom edge with U on it.
+          // Old hero: 16/11 backdrop fade, poster overlapping
+          // the bottom edge with U on it. No back/close button
+          // (Ruposh 2026-12-29): phone navigation goes back.
           Stack(
             clipBehavior: Clip.none,
             children: <Widget>[
@@ -11667,24 +11634,6 @@ class _JavDetailState extends State<JavDetailScreen>
                       ),
                     ),
                   ],
-                ),
-              ),
-              Positioned(
-                left: 14,
-                top: MediaQuery.paddingOf(context).top + 10,
-                child: ClipOval(
-                  child: LiquidGlass(radius: 999, sigma: 14,
-                    child: Material(
-                      color: Colors.black.withValues(alpha: .26),
-                      child: IconButton(
-                        tooltip: tr('Close'),
-                        icon: Icon(
-                            _provenJav ? Icons.arrow_back : Icons.close,
-                            color: Colors.white),
-                        onPressed: () => Navigator.of(context).maybePop(),
-                      ),
-                    ),
-                  ),
                 ),
               ),
               if (_provenJav)
@@ -12515,8 +12464,8 @@ class _JavDetailState extends State<JavDetailScreen>
 /// Studios search morph header (Ruposh 2026-12-29): at rest the
 /// title row + big search bar; scrolling morphs (tied to the
 /// scroll offset, no jump) into a minimal liquid-glass pill
-/// overlay — title slides/fades away, back stays as a glass
-/// circle beside the pill, grid scrolls behind the glass.
+/// overlay — title slides/fades away, grid scrolls behind the
+/// glass. No back arrow: phone navigation goes back.
 /// Scroll back to the top restores the big bar. [extra] (the
 /// western filter bar) rides under the pill the same way.
 /// Content under it needs top padding [studioHeaderRest] so the
@@ -12532,7 +12481,6 @@ Widget studioMorphHeader(
   Widget? extra,
   Widget? trailing,
   bool busy = false,
-  bool showBack = true,
 }) {
   final double top = MediaQuery.paddingOf(context).top;
   return Positioned.fill(
@@ -12544,31 +12492,9 @@ Widget studioMorphHeader(
         final double searchTop = top + l(64, 8);
         final double searchH = l(56, 42);
         return Stack(children: <Widget>[
-          // Back: glass circle, always reachable (Cast tab has
-          // no back — it is a shell tab, nothing to pop).
-          if (showBack)
-          Positioned(
-            left: 10,
-            top: top + 6,
-            child: ClipOval(
-              child: LiquidGlass(
-                radius: 999,
-                sigma: 14,
-                child: Material(
-                  color: Colors.black.withValues(alpha: l(.55, .26)),
-                  child: IconButton(
-                    tooltip: tr('Back'),
-                    icon: const Icon(Icons.arrow_back,
-                        color: Colors.white),
-                    onPressed: () => Navigator.of(context).maybePop(),
-                  ),
-                ),
-              ),
-            ),
-          ),
           // Title: slides up + fades as the bar collapses.
           Positioned(
-            left: showBack ? 66 : 14,
+            left: 14,
             right: 12,
             top: top + l(16, -14),
             child: IgnorePointer(
@@ -12584,7 +12510,7 @@ Widget studioMorphHeader(
           ),
           // Search pill: big bar -> minimal glass overlay.
           Positioned(
-            left: l(12, showBack ? 66 : 12),
+            left: 12,
             right: trailing == null ? 12 : 62,
             top: searchTop,
             height: searchH,
@@ -12609,7 +12535,7 @@ Widget studioMorphHeader(
             ),
           if (busy)
             Positioned(
-              left: l(24, 78),
+              left: 24,
               right: 24,
               top: searchTop + searchH + 3,
               child: const LinearProgressIndicator(minHeight: 2),
@@ -12824,7 +12750,7 @@ class _JavStudioVideosState extends State<JavStudioVideosScreen>
 
   @override
   Widget build(BuildContext context) => _gateGuard(() => Scaffold(
-        appBar: AppBar(title: Text(widget.name)),
+        appBar: AppBar(automaticallyImplyLeading: false, title: Text(widget.name)),
         body: _busy
             ? const Center(child: CircularProgressIndicator())
             : _items.isEmpty
@@ -13341,7 +13267,7 @@ class StudioVideosScreen extends StatelessWidget {
     final List<JavItem> items =
         JavCatalogue.instance.byPrefix(prefix, limit: 300);
     return Scaffold(
-      appBar: AppBar(title: Text(prefix)),
+      appBar: AppBar(automaticallyImplyLeading: false, title: Text(prefix)),
       body: items.isEmpty
           ? const Center(child: Text('No catalogue videos'))
           : _grid(context, items, wide: true),
@@ -15203,29 +15129,13 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
               opacity: _tabsPinned ? 0 : 1,
               duration: const Duration(milliseconds: 220),
               child: AppBar(
+        automaticallyImplyLeading: false,
         backgroundColor: _jav
             ? const Color(0xFF1A0A20)
             : Theme.of(context).scaffoldBackgroundColor,
         surfaceTintColor: Colors.transparent,
         foregroundColor: _jav ? Colors.white : null,
         elevation: 0,
-        leading: _jav
-            ? Padding(
-                padding: const EdgeInsets.all(10),
-                child: InkWell(
-                  onTap: () => Navigator.of(context).maybePop(),
-                  customBorder: const CircleBorder(),
-                  child: Container(
-                    decoration: const BoxDecoration(
-                      color: Color(0xFFFF2FB3),
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(Icons.chevron_left,
-                        color: Colors.white, size: 20),
-                  ),
-                ),
-              )
-            : null,
         title: _jav
             ? Row(children: <Widget>[
                 Container(
@@ -15693,8 +15603,8 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
         ],
           )),
           // Pinned Videos/Photos overlay: no black bar, pills are
-          // liquid glass over the scrolling cards, back stays
-          // reachable as a glass circle (name/AppBar are gone).
+          // liquid glass over the scrolling cards (name/AppBar
+          // are gone; no back arrow — phone navigation).
           Positioned(
             top: MediaQuery.paddingOf(context).top + 8,
             left: 14,
@@ -15711,23 +15621,6 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                   duration: const Duration(milliseconds: 220),
                   child: Row(
                     children: <Widget>[
-                      ClipOval(
-                        child: LiquidGlass(
-                          radius: 999,
-                          sigma: 14,
-                          child: Material(
-                            color: Colors.black.withValues(alpha: .26),
-                            child: IconButton(
-                              tooltip: tr('Back'),
-                              icon: const Icon(Icons.arrow_back,
-                                  color: Colors.white),
-                              onPressed: () =>
-                                  Navigator.of(context).maybePop(),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
                       Expanded(
                           child: _glassTab(context, 'Videos',
                               !_photosTab,
@@ -18903,21 +18796,6 @@ class _JavShortsProfileState extends State<JavShortsProfileScreen>
                   Padding(
                     padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
                     child: Row(children: <Widget>[
-                      InkWell(
-                        onTap: () => Navigator.of(context).maybePop(),
-                        borderRadius: BorderRadius.circular(8),
-                        child: Container(
-                          width: 34,
-                          height: 34,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF4A4A4A),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: const Icon(Icons.chevron_left,
-                              color: Colors.white, size: 22),
-                        ),
-                      ),
-                      const SizedBox(width: 14),
                       Expanded(
                         child: Text(widget.name,
                             maxLines: 1,
@@ -19416,6 +19294,7 @@ class _JavShortsLibraryState extends State<JavShortsLibraryScreen> {
         return Scaffold(
           backgroundColor: Colors.black,
           appBar: AppBar(
+            automaticallyImplyLeading: false,
             backgroundColor: Colors.black,
             foregroundColor: Colors.white,
             elevation: 0,
@@ -19748,6 +19627,7 @@ class _JavShortsSearchState extends State<JavShortsSearchScreen>
         return Scaffold(
           backgroundColor: Colors.black,
           appBar: AppBar(
+            automaticallyImplyLeading: false,
             backgroundColor: Colors.black,
             foregroundColor: Colors.white,
             elevation: 0,
@@ -21007,6 +20887,7 @@ class _JavAiState extends State<JavAiScreen> with _GateLoad {
     final bool fresh = _chat.length <= 1 && !_busy;
     return Scaffold(
       appBar: AppBar(
+        automaticallyImplyLeading: false,
         title: const Text('JAV AI'),
         actions: <Widget>[
           IconButton(
@@ -21745,7 +21626,7 @@ class _WesternState extends State<WesternScreen> with _GateLoad {
 
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text(widget.title)),
+      appBar: AppBar(automaticallyImplyLeading: false, title: Text(widget.title)),
       body: Column(
         children: <Widget>[
           Padding(
@@ -22650,17 +22531,6 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
               const SliverToBoxAdapter(child: SizedBox(height: 96)),
             ],
           ),
-          // Floating glass back (header itself scrolls away).
-          Positioned(
-            top: topPad + 10,
-            left: 12,
-            child: _hentaiGlass(context,
-                radius: BorderRadius.circular(22),
-                child: IconButton(
-                  icon: const Icon(Icons.arrow_back, size: 20),
-                  onPressed: () => Navigator.of(context).maybePop(),
-                )),
-          ),
           // Verify chips: minimal glass overlay above the
           // pill, only while a blocked site needs it.
           if (_verify.isNotEmpty)
@@ -22760,6 +22630,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
     if (widget.title == 'Hentai') return _buildHentai(context);
     return Scaffold(
       appBar: AppBar(
+          automaticallyImplyLeading: false,
           title: Text(widget.title,
               maxLines: 1, overflow: TextOverflow.ellipsis)),
       body: Column(
@@ -22987,6 +22858,7 @@ class _IndianPlatformsState extends State<IndianPlatformsScreen>
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+          automaticallyImplyLeading: false,
           title: Text(
               'Indian Platforms (${pordaxIndianPlatforms.length})')),
       body: GridView.builder(
@@ -23326,6 +23198,7 @@ class _PordaxTitlesState extends State<PordaxTitlesScreen> with _GateLoad {
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+          automaticallyImplyLeading: false,
           title: Text(widget.title,
               maxLines: 1, overflow: TextOverflow.ellipsis)),
       body: Column(
@@ -23953,6 +23826,7 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
     ];
     return Scaffold(
       appBar: AppBar(
+          automaticallyImplyLeading: false,
           title: Text(post.title,
               maxLines: 1, overflow: TextOverflow.ellipsis)),
       body: ListView(
@@ -24232,6 +24106,7 @@ class _PlatformSearchState extends State<_PlatformSearchScreen> with _GateLoad {
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+          automaticallyImplyLeading: false,
           title: Text(widget.name,
               maxLines: 1, overflow: TextOverflow.ellipsis)),
       body: _busy && _items.isEmpty
@@ -24365,7 +24240,7 @@ class _AdultCollectState extends State<AdultCollectScreen> with _GateLoad {
         valueListenable: adminVerified,
         builder: (_, bool admin, __) => !admin
             ? Scaffold(
-                appBar: AppBar(title: const Text('Collect (admin)')),
+                appBar: AppBar(automaticallyImplyLeading: false, title: const Text('Collect (admin)')),
                 body: const Center(
                     child: Text('Admins only. Sign in with a verified '
                         'admin account.')))
@@ -24375,6 +24250,7 @@ class _AdultCollectState extends State<AdultCollectScreen> with _GateLoad {
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        automaticallyImplyLeading: false,
         title: const Text('Collect (admin)'),
         actions: <Widget>[
           IconButton(
@@ -24735,7 +24611,7 @@ class _JavAirState extends State<JavAirScreen> with _GateLoad {
 
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('JAVair 18+')),
+      appBar: AppBar(automaticallyImplyLeading: false, title: const Text('JAVair 18+')),
       body: ListView(
         padding: const EdgeInsets.all(14),
         children: <Widget>[
@@ -26202,19 +26078,11 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
       // Content scrolls underneath the floating glass pill.
       extendBody: true,
       appBar: AppBar(
-        // Minimal slim top bar (Ruposh 2026-12-27): small back,
-        // title, heart, bookmark — more screen for the feed.
+        automaticallyImplyLeading: false,
+        // Minimal slim top bar (Ruposh 2026-12-27): title,
+        // heart, bookmark — more screen for the feed. No back
+        // arrow (2026-12-29): phone navigation goes back.
         toolbarHeight: 44,
-        leadingWidth: 40,
-        titleSpacing: 0,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back, size: 20),
-          visualDensity: VisualDensity.compact,
-          padding: EdgeInsets.zero,
-          constraints:
-              const BoxConstraints.tightFor(width: 40, height: 44),
-          onPressed: () => Navigator.of(context).maybePop(),
-        ),
         title: const Text('Exclusive',
             style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
         actions: <Widget>[
@@ -26617,6 +26485,7 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                                 context,
                                 opaqueRoute<void>((_) => Scaffold(
                                       appBar: AppBar(
+                                          automaticallyImplyLeading: false,
                                           title: const Text(
                                               'Edit profile')),
                                       body: _ExProfileSetup(
@@ -27763,6 +27632,7 @@ class _ExPostState extends State<_ExPostScreen> {
         final int daysAgo = seed % 45;
         return Scaffold(
           appBar: AppBar(
+            automaticallyImplyLeading: false,
             toolbarHeight: 48,
             titleSpacing: 0,
             title: const Text('Posts',
@@ -28958,7 +28828,7 @@ class _ExBotListScreen extends StatelessWidget {
   final String subtitle;
   @override
   Widget build(BuildContext context) => _gateGuard(() => Scaffold(
-        appBar: AppBar(title: Text(title)),
+        appBar: AppBar(automaticallyImplyLeading: false, title: Text(title)),
         body: bots.isEmpty
             ? Center(child: Text(tr('Nothing here yet')))
             : Column(
@@ -29003,7 +28873,7 @@ class _ExMixedFollowingScreen extends StatelessWidget {
   final List<_ExProfile> models;
   @override
   Widget build(BuildContext context) => _gateGuard(() => Scaffold(
-        appBar: AppBar(title: const Text('Following')),
+        appBar: AppBar(automaticallyImplyLeading: false, title: const Text('Following')),
         body: ValueListenableBuilder<Set<String>>(
           valueListenable: exclusiveFollowed.ids,
           builder: (BuildContext context, Set<String> ids, Widget? _) {
@@ -29109,6 +28979,7 @@ class _ExBotProfileScreen extends StatelessWidget {
             posts);
         return Scaffold(
           appBar: AppBar(
+              automaticallyImplyLeading: false,
               title: _exNameTick('@${bot.handle}', bot.followers)),
           body: ListView(
             children: <Widget>[
@@ -30786,7 +30657,7 @@ class _ExNotificationsState extends State<_ExNotificationsScreen> {
   Widget build(BuildContext context) {
     final List<_ExNotif> rows = _exNotifications();
     return Scaffold(
-      appBar: AppBar(title: const Text('Notifications')),
+      appBar: AppBar(automaticallyImplyLeading: false, title: const Text('Notifications')),
       body: rows.isEmpty
           ? const Center(
               child: Padding(
@@ -30931,7 +30802,7 @@ class _ExRepostsState extends State<_ExRepostsScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Reposts')),
+      appBar: AppBar(automaticallyImplyLeading: false, title: const Text('Reposts')),
       body: ValueListenableBuilder<Set<String>>(
         valueListenable: exclusiveReposted.ids,
         builder: (BuildContext context, Set<String> ids, Widget? _) {
@@ -31128,7 +30999,7 @@ class _ExMarksState extends State<_ExMarksScreen> {
           final List<(_ExProfile, _ExMedia)> rows = _rows;
           return Scaffold(
             appBar:
-                AppBar(title: Text('${widget.title} (${rows.length})')),
+                AppBar(automaticallyImplyLeading: false, title: Text('${widget.title} (${rows.length})')),
             body: rows.isEmpty
                 ? Center(
                     child: Padding(
@@ -31222,7 +31093,7 @@ class _ExProfileListScreen extends StatelessWidget {
 
   Widget _screen(BuildContext context, List<_ExProfile> profiles) =>
       _gateGuard(() => Scaffold(
-        appBar: AppBar(title: Text(title)),
+        appBar: AppBar(automaticallyImplyLeading: false, title: Text(title)),
         body: profiles.isEmpty
             ? Center(child: Text(tr('Nothing here yet')))
             : Column(
@@ -31655,6 +31526,7 @@ class _ExProfileState extends State<_ExProfileScreen> {
         _relFollowers, _exSeededModels(p, 'followers', 3), 3);
     return Scaffold(
       appBar: AppBar(
+        automaticallyImplyLeading: false,
         titleSpacing: 0,
         title: _exNameTick(p.handle, _effFollowers),
         actions: <Widget>[
@@ -32524,16 +32396,6 @@ class _ExReelsState extends State<_ExReelsPlayer> {
                       ],
                     ),
                   ),
-                  Positioned(
-                    left: 4,
-                    top: MediaQuery.of(context).padding.top + 4,
-                    child: IconButton(
-                      icon: const Icon(Icons.arrow_back,
-                          color: Colors.white),
-                      onPressed: () =>
-                          Navigator.of(context).maybePop(),
-                    ),
-                  ),
                 ],
               );
             },
@@ -32988,6 +32850,7 @@ class _WetreelState extends State<WetreelScreen> with _GateLoad {
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
+        automaticallyImplyLeading: false,
         // Back + title + 3 source buttons overflowed 320dp at
         // large font: title ellipsises, buttons go compact.
         title: Text(_query.isEmpty ? 'Wetreel' : 'Wetreel · $_query',

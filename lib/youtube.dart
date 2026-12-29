@@ -1740,11 +1740,6 @@ class _YouTubeState extends State<YouTubeScreen> {
       padding: EdgeInsets.fromLTRB(14, pad.top + 10, 14, 0),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
-          if (_isChannel)
-            IconButton(
-              icon: const Icon(Icons.arrow_back),
-              onPressed: () => Navigator.pop(context),
-            ),
           const Icon(Icons.smart_display, color: Colors.red, size: 28),
           const SizedBox(width: 6),
           Expanded(
@@ -2304,6 +2299,7 @@ class _VideoPageState extends State<_VideoPage> {
     final v = detail ?? widget.video;
     return Scaffold(
       appBar: AppBar(
+        automaticallyImplyLeading: false,
         title: Text(widget.shorts ? 'Shorts' : 'YouTube'),
         actions: [
           IconButton(

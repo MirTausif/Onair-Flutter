@@ -566,12 +566,6 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
               ),
             ]),
           ),
-          Positioned(
-            left: 14,
-            top: MediaQuery.paddingOf(context).top + 10,
-            child: _glassButton(
-                Icons.chevron_left, () => Navigator.of(context).maybePop()),
-          ),
         ]),
         Padding(
           padding: const EdgeInsets.fromLTRB(14, 0, 14, 28),
@@ -672,20 +666,6 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
       ]),
     );
   }
-
-  Widget _glassButton(IconData icon, VoidCallback onTap) => GestureDetector(
-        onTap: onTap,
-        child: Container(
-          width: 42,
-          height: 42,
-          decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: .35),
-            shape: BoxShape.circle,
-            border: Border.all(color: Colors.white24),
-          ),
-          child: Icon(icon, color: Colors.white, size: 26),
-        ),
-      );
 
   Widget _tagChip(String t) => Container(
         padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
@@ -1308,30 +1288,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
     final pad = MediaQuery.paddingOf(context);
     return Positioned.fill(
       child: Column(children: [
-        Padding(
-          padding: EdgeInsets.fromLTRB(14, pad.top + 10, 14, 0),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: GestureDetector(
-              onTap: () => Navigator.of(context).maybePop(),
-              child: LiquidGlass(
-                radius: 999,
-                sigma: 10,
-                child: Container(
-                  width: 42,
-                  height: 42,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: .18),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: const Icon(Icons.chevron_left,
-                      color: Colors.white, size: 26),
-                ),
-              ),
-            ),
-          ),
-        ),
+        // No back arrow (Ruposh 2026-12-29): phone navigation.
         // Middle area: either the transport row or the error block,
         // never both, so nothing can overlap.
         Expanded(

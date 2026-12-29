@@ -1039,9 +1039,6 @@ class _BrowserHomeState extends State<BrowserHome>
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
                 child: Row(children: [
-                  _round(const Icon(Icons.arrow_back),
-                      () => Navigator.pop(context), 'Back'),
-                  const SizedBox(width: 8),
                   _round(
                       Stack(clipBehavior: Clip.none, children: [
                         const Icon(Icons.tab),
@@ -1975,6 +1972,7 @@ class _SmartSearchState extends State<_SmartSearch> {
         data: _BrowserHomeState._theme,
         child: Scaffold(
           appBar: AppBar(
+            automaticallyImplyLeading: false,
             title: const Text('Smart search'),
             backgroundColor: Colors.transparent,
           ),

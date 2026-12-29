@@ -4010,6 +4010,7 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
     return Scaffold(
       backgroundColor: _edBg,
       appBar: AppBar(
+        automaticallyImplyLeading: false,
         backgroundColor: _edBg,
         foregroundColor: Colors.white,
         titleSpacing: 0,
@@ -4801,6 +4802,7 @@ class _MangaCategoryScreenState extends State<_MangaCategoryScreen> {
     return Scaffold(
       backgroundColor: _edBg,
       appBar: AppBar(
+        automaticallyImplyLeading: false,
         backgroundColor: _edBg,
         foregroundColor: Colors.white,
         title: _edTitle(
@@ -6731,6 +6733,7 @@ class _MangaGridScreen extends StatelessWidget {
     return Scaffold(
       backgroundColor: _edBg,
       appBar: AppBar(
+        automaticallyImplyLeading: false,
         backgroundColor: _edBg,
         foregroundColor: Colors.white,
         title: Text(title, style: _edHead(17)),
@@ -7364,6 +7367,7 @@ class _MangaDetailState extends State<MangaDetailScreen> {
       body: CustomScrollView(
         slivers: <Widget>[
           SliverAppBar(
+            automaticallyImplyLeading: false,
             backgroundColor: _edBg,
             foregroundColor: Colors.white,
             pinned: true,
@@ -10119,13 +10123,9 @@ class _MangaReaderState extends State<MangaReaderScreen>
               // bar inset stays frozen while immersive toggles,
               // so the bar height cannot jump mid-slide.
               child: Padding(
-                padding: EdgeInsets.only(top: mq.viewPadding.top),
+                padding: EdgeInsets.fromLTRB(
+                    14, mq.viewPadding.top, 0, 0),
                 child: Row(children: <Widget>[
-                  IconButton(
-                    icon: const Icon(Icons.arrow_back,
-                        color: Colors.white),
-                    onPressed: () => Navigator.of(context).pop(),
-                  ),
                   Expanded(
                     child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,

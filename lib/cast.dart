@@ -78,14 +78,13 @@ Future<StarItem?> _findStar(String name) async {
   return null;
 }
 
-/// Header (old .nc-h): glass round back button, 20px title,
-/// optional full-width search pill below. Transparent — no opaque
+/// Header (old .nc-h): 20px title, optional full-width search
+/// pill below (no back arrow — phone navigation). Transparent
 /// layer over the app theme — and not sticky: on the Cast page it
 /// is a sliver, so title+search scroll up with the grid.
 class _CastHeader extends StatelessWidget {
-  const _CastHeader({required this.title, this.onBack, this.search});
+  const _CastHeader({required this.title, this.search});
   final String title;
-  final VoidCallback? onBack;
   final Widget? search;
   @override
   Widget build(BuildContext context) {
@@ -94,19 +93,6 @@ class _CastHeader extends StatelessWidget {
       padding: EdgeInsets.fromLTRB(14, p.top + 12, 14, 12),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
-          if (onBack != null) ...[
-            Glass(
-              radius: 21,
-              padding: EdgeInsets.zero,
-              onTap: onBack,
-              semanticLabel: tr('Back'),
-              child: const SizedBox(
-                  width: 42,
-                  height: 42,
-                  child: Icon(Icons.chevron_left, size: 26)),
-            ),
-            const SizedBox(width: 12),
-          ],
           Expanded(
             child: Text(title,
                 maxLines: 1,
@@ -124,11 +110,7 @@ class _CastHeader extends StatelessWidget {
 }
 
 class CastScreen extends StatefulWidget {
-  const CastScreen({super.key, this.showBack = false});
-
-  /// Pushed from the Show Cast chip (old page had a back arrow);
-  /// as a shell tab there is nothing to go back to.
-  final bool showBack;
+  const CastScreen({super.key});
   @override
   State<CastScreen> createState() => _CastScreenState();
 }
@@ -543,7 +525,6 @@ class _CastScreenState extends State<CastScreen> {
         context,
         collapse: _collapse,
         title: tr('Cast'),
-        showBack: widget.showBack,
         busy: _loading && _people.isNotEmpty,
         extra: _note.isEmpty
             ? null
@@ -1242,9 +1223,7 @@ class _PersonPageState extends State<_PersonPage> {
     final groups = _groups();
     return Scaffold(
       body: Column(children: [
-        _CastHeader(
-            title: name,
-            onBack: () => Navigator.of(context).maybePop()),
+        _CastHeader(title: name),
         Expanded(
           child: !_loaded
               ? Center(child: Text(tr('Loading…')))
@@ -1727,9 +1706,7 @@ class _TmdbTitlePageState extends State<_TmdbTitlePage> {
         : <Map>[];
     return Scaffold(
       body: Column(children: [
-        _CastHeader(
-            title: title,
-            onBack: () => Navigator.of(context).maybePop()),
+        _CastHeader(title: title),
         Expanded(
           child: !_loaded
               ? Center(child: Text(tr('Loading…')))

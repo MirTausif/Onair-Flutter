@@ -670,7 +670,8 @@ class PlayerActivity : Activity() {
         }
         ratio = floatArrayOf(0f, 0f, 0f, 1f, 4f / 3, 16f / 9, 21f / 9).getOrElse(start) { 0f }
         // ===== Onair 2.0 player layout (same as the old app) =====
-        // Top glass bar (back | title | info), centre prev/play/next,
+        // Top glass bar (title | info; no back arrow — phone
+        // navigation, Ruposh 2026-12-29), centre prev/play/next,
         // bottom glass panel: seek row + expandable icon row.
         val night = View(this).apply {
             setBackgroundColor(Color.argb(140, 0, 0, 0))
@@ -1015,9 +1016,6 @@ class PlayerActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             background = glassBg(false, false, 21)
             setPadding(dp(5), dp(5), dp(5), dp(5))
-            addView(glassCircle("‹", 32, 17f) { finish() }
-                .also { it.contentDescription = "Back" },
-                LinearLayout.LayoutParams(dp(32), dp(32)))
             val titles = LinearLayout(this@PlayerActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(name)
@@ -2126,26 +2124,6 @@ class PlayerActivity : Activity() {
         minimumHeight = dp(40)
         setPadding(dp(14), 0, dp(14), 0)
         background = glassBg(false, false, 24)
-        setOnClickListener { action() }
-    }
-
-    /** Glass circle: translucent fill, bright white rim (old player). */
-    private fun glassCircle(label: String, sizeDp: Int, textSp: Float,
-                            action: () -> Unit) = Button(this).apply {
-        text = label
-        isAllCaps = false
-        textSize = textSp
-        setTextColor(Color.WHITE)
-        setShadowLayer(4f, 0f, 1f, Color.BLACK)
-        minWidth = 0
-        minimumWidth = 0
-        minHeight = 0
-        minimumHeight = 0
-        setPadding(0, 0, 0, 0)
-        // Same liquid glass as every other player button:
-        // video shows through, specular rim keeps it readable
-        // over bright scenes.
-        background = glassBg(false, true)
         setOnClickListener { action() }
     }
 
@@ -3361,10 +3339,8 @@ class PlayerActivity : Activity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(pill("‹", false) { dialog.dismiss() },
-                LinearLayout.LayoutParams(dp(44), dp(42)))
             addView(input, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
-                setMargins(dp(8), 0, dp(8), 0)
+                setMargins(0, 0, dp(8), 0)
             })
             addView(pill("Search", true) { go(false) },
                 LinearLayout.LayoutParams(-2, dp(42)))
