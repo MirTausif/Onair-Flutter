@@ -1,0 +1,39 @@
+name: Cleanup old releases and runs
+on:
+  push:
+    branches: [cleanup-delete-old]
+permissions:
+  contents: write
+  actions: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete old releases, tags and workflow runs (keep beta-206)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT: ${{ github.run_id }}
+        run: |
+          set +e
+          echo "Releases before: $(gh api "repos/$REPO/releases?per_page=100" --paginate -q '.[].id' | wc -l)"
+          fail=0; done_n=0
+          for id in $(gh api "repos/$REPO/releases?per_page=100" --paginate -q '.[] | select(.tag_name != "beta-206") | .id'); do
+            if gh api -X DELETE "repos/$REPO/releases/$id" >/dev/null 2>&1; then done_n=$((done_n+1)); else fail=$((fail+1)); echo "release delete failed: $id"; fi
+          done
+          echo "Releases deleted: $done_n failed: $fail"
+          fail=0; done_n=0
+          for tag in $(gh api "repos/$REPO/tags?per_page=100" --paginate -q '.[].name' | grep -v '^beta-206$'); do
+            if gh api -X DELETE "repos/$REPO/git/refs/tags/$tag" >/dev/null 2>&1; then done_n=$((done_n+1)); else fail=$((fail+1)); echo "tag delete failed: $tag"; fi
+          done
+          echo "Tags deleted: $done_n failed: $fail"
+          export CURRENT
+          echo "Runs before: $(gh api "repos/$REPO/actions/runs?per_page=100" --paginate -q '.workflow_runs[].id' | wc -l)"
+          fail=0; done_n=0
+          for id in $(gh api "repos/$REPO/actions/runs?per_page=100" --paginate -q '.workflow_runs[] | select(.id != (env.CURRENT | tonumber)) | .id'); do
+            if gh api -X DELETE "repos/$REPO/actions/runs/$id" >/dev/null 2>&1; then done_n=$((done_n+1)); else fail=$((fail+1)); echo "run delete failed: $id"; fi
+          done
+          echo "Runs deleted: $done_n failed: $fail"
+          echo "Releases after: $(gh api "repos/$REPO/releases?per_page=100" --paginate -q '.[].tag_name' | tr '\n' ' ')"
+          echo "Tags after: $(gh api "repos/$REPO/tags?per_page=100" --paginate -q '.[].name' | tr '\n' ' ')"
+          echo "Runs after (incl. this cleanup run): $(gh api "repos/$REPO/actions/runs?per_page=100" --paginate -q '.workflow_runs[].id' | wc -l)"
