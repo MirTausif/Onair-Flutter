@@ -612,15 +612,25 @@ Path youtubeIcon() => Path()
   ..lineTo(10.5, 14.5)
   ..close();
 
+/// Adult (Ruposh 2026-12-29): open "18+" in the same 1.8
+/// stroke as the other nav icons. The old circled glyph
+/// crammed a small "18" inside a ring, read as "HO" at nav
+/// size and matched nothing around it; dropping the ring
+/// lets the digits sit as large as the neighbouring icons,
+/// so it stays readable in the selected bubble and over
+/// bright posters (the nav ink shadow does the rest).
 Path adultIcon() => Path()
-  ..addOval(Rect.fromCircle(center: const Offset(12, 12), radius: 8.5))
-  ..moveTo(8, 9)
-  ..lineTo(8, 15)
-  ..moveTo(8, 12)
-  ..lineTo(11, 12)
-  ..moveTo(11, 9)
-  ..lineTo(11, 15)
-  ..addOval(Rect.fromCircle(center: const Offset(15.5, 12), radius: 3));
+  ..moveTo(3.6, 9.6)
+  ..lineTo(5.2, 7.4)
+  ..lineTo(5.2, 16.6)
+  ..moveTo(3.8, 16.6)
+  ..lineTo(6.6, 16.6)
+  ..addOval(const Rect.fromLTWH(8.6, 7.4, 4.8, 4.7))
+  ..addOval(const Rect.fromLTWH(8.3, 11.9, 5.4, 4.7))
+  ..moveTo(18.6, 10.2)
+  ..lineTo(18.6, 13.8)
+  ..moveTo(16.8, 12)
+  ..lineTo(20.4, 12);
 
 Path mangaIcon() => Path()
   ..moveTo(12, 6)

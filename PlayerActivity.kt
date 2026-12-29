@@ -23,6 +23,8 @@ import android.util.TypedValue
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.LayerDrawable
 import android.view.TextureView
 import android.widget.TextView
 import androidx.media3.common.VideoSize
@@ -455,6 +457,7 @@ class PlayerActivity : Activity() {
         val epSeasons = intent.getIntegerArrayListExtra("epSeasons")
             ?.filter { it > 0 }?.sorted() ?: emptyList()
         val epMode = epEpisode > 0
+        var epAutoAdvanced = false
         val playHeaders = mutableMapOf<String, String>()
         ScopedHttpDataSourceFactory.cleanReferer(
             prefStr(settings, "referer"))
@@ -1410,6 +1413,37 @@ class PlayerActivity : Activity() {
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                // End-of-episode autoplay (Ruposh 2026-12-29):
+                // series episode in the main player rolls into
+                // the next episode (season boundary included)
+                // through the same mini-resolve path as the
+                // Next button, where the prefetched/remembered
+                // link seats at once. Loop ON wins: REPEAT_ONE
+                // never reaches ENDED and is guarded anyway.
+                // Unknown total never autoplays into a guess.
+                // Movie/JAV/shorts have no epMode: untouched.
+                if (playbackState == Player.STATE_ENDED &&
+                    epMode && !shortsMode && !epAutoAdvanced &&
+                    p.repeatMode != Player.REPEAT_MODE_ONE &&
+                    !p.isCurrentMediaItemLive) {
+                    val hasNext = (epTotal > 0 && epEpisode < epTotal) ||
+                        (epTotal > 0 && epEpisode >= epTotal &&
+                            epSeasons.any { it > epSeason })
+                    if (hasNext) {
+                        epAutoAdvanced = true
+                        if (epEpisode < epTotal) {
+                            SharedMiniPlayer.pendingEpSeason = epSeason
+                            SharedMiniPlayer.pendingEpEpisode =
+                                epEpisode + 1
+                        } else {
+                            SharedMiniPlayer.pendingEpSeason =
+                                epSeasons.filter { it > epSeason }.min()
+                            SharedMiniPlayer.pendingEpEpisode = 1
+                        }
+                        finish()
+                        return
+                    }
+                }
                 if (playbackState == Player.STATE_BUFFERING && wasReady) stalls++
                 refreshOverlay()
                 if (playbackState == Player.STATE_READY) {
@@ -1723,14 +1757,51 @@ class PlayerActivity : Activity() {
         return IconDrawable(parts, dp(sizeDp), tint)
     }
 
-    /** Translucent glass: circle or rounded rectangle; active = bright white (toggle on). */
-    private fun glassBg(active: Boolean, oval: Boolean, radiusDp: Int = 22): GradientDrawable =
-        GradientDrawable(GradientDrawable.Orientation.TL_BR,
+    /**
+     * Liquid-glass look for every player surface (top bar, seek
+     * bar, button circles, popups): translucent body, bright
+     * specular rim light from the top-left, faint warm bounce
+     * at the bottom-right — the same read as the Flutter
+     * LiquidGlass shader on the nav. Honest limit: a native
+     * view over the video surface cannot refract/blur the
+     * backdrop without capturing frames (per-frame cost, lag),
+     * so bars/buttons are a layered-gradient approximation;
+     * popup dialogs DO get real backdrop blur via the window
+     * blur radius in side(). Static drawables: zero per-frame
+     * cost while video plays. Active = bright white (toggle on).
+     */
+    private fun glassBg(active: Boolean, oval: Boolean, radiusDp: Int = 22): Drawable {
+        fun layer(orientation: GradientDrawable.Orientation, colors: IntArray,
+                  stroke: Int = 0): GradientDrawable =
+            GradientDrawable(orientation, colors).apply {
+                if (oval) shape = GradientDrawable.OVAL
+                else cornerRadius = dp(radiusDp).toFloat()
+                if (stroke != 0) setStroke(dp(1), stroke)
+            }
+        val body = layer(GradientDrawable.Orientation.TL_BR,
             if (active) intArrayOf(Color.argb(245, 255, 255, 255), Color.argb(228, 212, 212, 220))
-            else intArrayOf(Color.argb(64, 255, 255, 255), Color.argb(6, 255, 255, 255), Color.argb(34, 190, 215, 255))).apply {
-            if (oval) shape = GradientDrawable.OVAL else cornerRadius = dp(radiusDp).toFloat()
-            setStroke(dp(1), Color.argb(if (active) 235 else 95, 255, 255, 255))
+            else intArrayOf(Color.argb(72, 255, 255, 255), Color.argb(10, 255, 255, 255),
+                Color.argb(38, 190, 215, 255)),
+            // fix2: rim stroke quieter — the directional spec
+            // sheet below carries the light, not an even border.
+            Color.argb(if (active) 235 else 90, 255, 255, 255))
+        if (active) return body
+        // Specular sheet: light pooled at the top rim, fading
+        // to nothing by the middle (convex lens read).
+        // Directional: light pooled top-LEFT, fading diagonally
+        // to nothing bottom-right — same read as the Flutter
+        // shader's specular rim (fix2, all glass one way).
+        val spec = layer(GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.argb(105, 255, 255, 255), Color.argb(28, 255, 255, 255),
+                Color.argb(0, 255, 255, 255)))
+        // Faint counter-glint along the bottom edge only.
+        val bounce = layer(GradientDrawable.Orientation.BOTTOM_TOP,
+            intArrayOf(Color.argb(22, 255, 255, 255), Color.argb(0, 255, 255, 255)))
+        return LayerDrawable(arrayOf(body, bounce, spec)).apply {
+            setLayerInset(1, dp(1), dp(1), dp(1), dp(1))
+            setLayerInset(2, dp(1), dp(1), dp(1), dp(1))
         }
+    }
 
     /** Round glass icon button with a small press-scale (tactile feedback). */
     @android.annotation.SuppressLint("ClickableViewAccessibility")
@@ -1861,11 +1932,7 @@ class PlayerActivity : Activity() {
         minHeight = dp(40)
         minimumHeight = dp(40)
         setPadding(dp(14), 0, dp(14), 0)
-        background = GradientDrawable().apply {
-            cornerRadius = dp(24).toFloat()
-            setColor(Color.argb(64, 20, 20, 24))
-            setStroke(dp(1), Color.argb(110, 255, 255, 255))
-        }
+        background = glassBg(false, false, 24)
         setOnClickListener { action() }
     }
 
@@ -1882,15 +1949,10 @@ class PlayerActivity : Activity() {
         minHeight = 0
         minimumHeight = 0
         setPadding(0, 0, 0, 0)
-        background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setSize(dp(sizeDp), dp(sizeDp))
-            // Translucent dark glass (old frames): video shows
-            // through the circle, bright rim keeps it readable
-            // over bright scenes. 150 alpha read as solid black.
-            setColor(Color.argb(22, 255, 255, 255))
-            setStroke(dp(1), Color.argb(60, 255, 255, 255))
-        }
+        // Same liquid glass as every other player button:
+        // video shows through, specular rim keeps it readable
+        // over bright scenes.
+        background = glassBg(false, true)
         setOnClickListener { action() }
     }
 
@@ -2643,12 +2705,26 @@ class PlayerActivity : Activity() {
         sleeper.postDelayed(hideSwipe, 700L)
     }
 
-    private fun sheet() = GradientDrawable(GradientDrawable.Orientation.TL_BR,
-        intArrayOf(Color.argb(150, 120, 120, 135), Color.argb(150, 22, 20, 28),
-            Color.argb(150, 18, 18, 24), Color.argb(155, 60, 66, 86))).apply {
-        cornerRadius = dp(26).toFloat()
-        // Old menu frame is frosted/translucent, not near-solid.
-        setStroke(dp(1), Color.argb(135, 255, 255, 255))
+    /** Popup sheet: liquid-glass layers over the real window
+     *  backdrop blur set in side() (Android 12+). */
+    private fun sheet(): Drawable {
+        fun layer(orientation: GradientDrawable.Orientation, colors: IntArray,
+                  stroke: Int = 0) = GradientDrawable(orientation, colors).apply {
+            cornerRadius = dp(26).toFloat()
+            if (stroke != 0) setStroke(dp(1), stroke)
+        }
+        val body = layer(GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.argb(140, 120, 120, 135), Color.argb(140, 22, 20, 28),
+                Color.argb(140, 18, 18, 24), Color.argb(145, 60, 66, 86)),
+            Color.argb(150, 255, 255, 255))
+        val spec = layer(GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(Color.argb(56, 255, 255, 255), Color.argb(0, 255, 255, 255)))
+        val bounce = layer(GradientDrawable.Orientation.BOTTOM_TOP,
+            intArrayOf(Color.argb(30, 255, 214, 190), Color.argb(0, 255, 214, 190)))
+        return LayerDrawable(arrayOf(body, bounce, spec)).apply {
+            setLayerInset(1, dp(1), dp(1), dp(1), dp(1))
+            setLayerInset(2, dp(1), dp(1), dp(1), dp(1))
+        }
     }
 
     private fun label(value: String, size: Float) = TextView(this).apply {

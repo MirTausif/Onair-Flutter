@@ -5,15 +5,20 @@ import 'package:flutter/material.dart';
 import 'bridge.dart' show browse, play;
 import 'i18n.dart' show tr;
 import 'show.dart' show getJson;
+import 'theme.dart' show showGlassMenuSheet;
 
 /// Sports, rebuilt from scratch (Ruposh 2026-12-28): the old
 /// "Onair Live Sports" UI is gone. Everything comes live from the
 /// DAMITV API via Onair Worker /sports (provider not in app):
 /// categories, Trending Today, Live Now, Upcoming Matches,
 /// Upcoming Fights, Browse by League, 24/7 Streams. No catalogue.
-/// Tapping a live card opens its embed fullscreen in the in-app
-/// browser (ad blocker on, back returns here); multiple sources
-/// get a source picker. Upcoming cards show the start time.
+/// Tapping a live card plays in Onair's own player: a Worker-
+/// verified playlist plays directly, otherwise the embed opens
+/// hidden (autoPlay) and the browser's stream detection hands
+/// the signed playlist it finds to the native player — the
+/// website itself is never the player (Ruposh 2026-12-29).
+/// Multiple sources get a source picker. Upcoming cards show
+/// the start time.
 // Worker proxies, provider API not in app. Two Workers carry the
 // same /sports route; whichever is deployed answers (2026-12-28:
 // onair-ai deploy was pending, so Sports loaded nothing).
@@ -43,6 +48,11 @@ class _Ev {
       ];
   // Team crests (Worker-proxied like posters): ~50 basketball
   // events ship no poster, site draws a crest card instead.
+  String teamName(String side) {
+    final t = raw['teams'];
+    final m = t is Map ? t[side] : null;
+    return m is Map ? _s(m['name']) : '';
+  }
   String badge(String side) {
     final t = raw['teams'];
     final m = t is Map ? t[side] : null;
@@ -71,9 +81,11 @@ class _SportsScreenState extends State<SportsScreen> {
   List<_Ev> _all = const [];
   String _cat = '';
   String _q = '';
+  String _league = '';
   bool _loading = true;
   bool _error = false;
   Timer? _poll;
+  final _searchCtl = TextEditingController();
 
   @override
   void initState() {
@@ -86,6 +98,7 @@ class _SportsScreenState extends State<SportsScreen> {
   @override
   void dispose() {
     _poll?.cancel();
+    _searchCtl.dispose();
     super.dispose();
   }
 
@@ -128,11 +141,26 @@ class _SportsScreenState extends State<SportsScreen> {
     }
   }
 
+  bool _matches(_Ev e, String q) {
+    // Search covers match, league, both teams and the sport
+    // itself, so "cricket"/"UFC"/a team name all find rows
+    // instead of the black blank Ruposh saw (2026-12-29).
+    const alias = {'ufc': 'fight', 'mma': 'fight', 'nba': 'basketball', 'soccer': 'football'};
+    final hay = '${e.name} ${e.league} ${e.category} '
+        '${_catLabel[e.category] ?? ''} ${e.teamName('home')} ${e.teamName('away')}'
+        .toLowerCase();
+    return hay.contains(q) || (alias[q] != null && e.category == alias[q]);
+  }
+
   List<_Ev> get _pool {
     var pool = _cat.isEmpty ? _all : _all.where((e) => e.category == _cat).toList();
+    if (_league.isNotEmpty) {
+      final q = _league == 'UFC / MMA' ? 'ufc' : _league.toLowerCase();
+      pool = pool.where((e) => _matches(e, q)).toList();
+    }
     if (_q.trim().isNotEmpty) {
-      final q = _q.toLowerCase();
-      pool = pool.where((e) => e.name.toLowerCase().contains(q) || e.league.toLowerCase().contains(q)).toList();
+      final q = _q.trim().toLowerCase();
+      pool = pool.where((e) => _matches(e, q)).toList();
     }
     return pool;
   }
@@ -146,9 +174,18 @@ class _SportsScreenState extends State<SportsScreen> {
       play([m], ['${e.name} · ${_s(s['name'])}'], 0,
           referer: 'https://ondemand.st/');
     } else {
-      // No hideBar: hideBar+returnToCaller bounced straight back
-      // on phone (DramaRush d03a826); proven path shows the bar.
-      browse(_s(s['embed']), returnToCaller: true);
+      // In-app play (Ruposh 2026-12-29): the DAMITV playlist is
+      // handshake-bound (bare m3u8 403; the embed page fetches a
+      // ch/hls token and plays m3u8?ct=/tk=&e=), so the embed
+      // opens hidden with autoPlay: the browser runs the page,
+      // its stream detection catches the signed playlist on the
+      // phone's own IP, and Onair's native player plays it.
+      // Back returns here if detection finds nothing.
+      browse(_s(s['embed']),
+          hideBar: true,
+          returnToCaller: true,
+          autoPlay: true,
+          title: '${e.name} · ${_s(s['name'])}');
     }
   }
 
@@ -159,9 +196,8 @@ class _SportsScreenState extends State<SportsScreen> {
       _open(e, src.first);
       return;
     }
-    showModalBottomSheet<void>(
+    showGlassMenuSheet<void>(
       context: context,
-      backgroundColor: const Color(0xFF141414),
       builder: (ctx) => SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           Padding(
@@ -463,108 +499,38 @@ class _SportsScreenState extends State<SportsScreen> {
       body: RefreshIndicator(
         onRefresh: _load,
         child: ListView(children: [
-          // DAMITV top bar: menu, logo, search (Sign In/Discord not in Onair).
+          // Search only (Ruposh 2026-12-29: hamburger, DM logo
+          // and the DAMITV hero card removed; chips/Trending move up).
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
-            child: Row(children: [
-              const Icon(Icons.menu, color: Colors.white, size: 28),
-              const SizedBox(width: 14),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                decoration: BoxDecoration(color: const Color(0xFFFF5A1F), borderRadius: BorderRadius.circular(8)),
-                child: const Text('DM', style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w900, fontStyle: FontStyle.italic)),
-              ),
-              const Spacer(),
-              SizedBox(
-                width: 170, height: 40,
-                child: TextField(
-                  onChanged: (v) => setState(() => _q = v),
-                  style: const TextStyle(color: Colors.white, fontSize: 14),
-                  decoration: InputDecoration(
-                    hintText: tr('Search'),
-                    hintStyle: const TextStyle(color: Colors.white54),
-                    prefixIcon: const Icon(Icons.search, color: Colors.white70, size: 20),
-                    filled: true, fillColor: const Color(0xFF161616),
-                    contentPadding: EdgeInsets.zero,
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(20), borderSide: const BorderSide(color: Color(0xFF333333))),
-                  ),
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+            child: SizedBox(
+              height: 44,
+              child: TextField(
+                controller: _searchCtl,
+                onChanged: (v) => setState(() => _q = v),
+                style: const TextStyle(color: Colors.white, fontSize: 14),
+                decoration: InputDecoration(
+                  hintText: tr('Search'),
+                  hintStyle: const TextStyle(color: Colors.white54),
+                  prefixIcon: const Icon(Icons.search, color: Colors.white70, size: 20),
+                  suffixIcon: _q.isEmpty
+                      ? null
+                      : IconButton(
+                          icon: const Icon(Icons.close, color: Colors.white70, size: 20),
+                          onPressed: () => setState(() {
+                            _q = '';
+                            _searchCtl.clear();
+                          }),
+                        ),
+                  filled: true, fillColor: const Color(0xFF161616),
+                  contentPadding: EdgeInsets.zero,
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(22), borderSide: const BorderSide(color: Color(0xFF333333))),
                 ),
-              ),
-            ]),
-          ),
-          // Hero, like DAMITV: every sport, one tap to live.
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(20),
-              child: Container(
-                padding: const EdgeInsets.all(20),
-                decoration: const BoxDecoration(
-                    gradient: LinearGradient(colors: [
-                  Color(0xFF2A1206),
-                  Color(0xFF12060A),
-                ])),
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Center(child: Container(
-                        width: 92, height: 92,
-                        decoration: BoxDecoration(color: const Color(0xFFFF5A1F), borderRadius: BorderRadius.circular(22)),
-                        alignment: Alignment.center,
-                        child: const Text('DM', style: TextStyle(color: Colors.white, fontSize: 44, fontWeight: FontWeight.w900, fontStyle: FontStyle.italic)),
-                      )),
-                      const SizedBox(height: 14),
-                      RichText(
-                          text: const TextSpan(children: [
-                        TextSpan(
-                            text: 'DAMITV ',
-                            style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 15,
-                                fontWeight: FontWeight.w900,
-                                letterSpacing: 2)),
-                        TextSpan(
-                            text: 'ONDEMAND',
-                            style: TextStyle(
-                                color: Color(0xFFFF5A1F),
-                                fontSize: 15,
-                                fontWeight: FontWeight.w900,
-                                letterSpacing: 2)),
-                      ])),
-                      const SizedBox(height: 10),
-                      Text(tr('Every Sport. On Every Screen.'),
-                          style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 30,
-                              height: 1.1,
-                              fontWeight: FontWeight.w900)),
-                      const SizedBox(height: 8),
-                      Text(
-                          tr('Live football, cricket, basketball, F1, UFC and more.'),
-                          style: const TextStyle(
-                              color: Color(0xFFCCCCCC), fontSize: 14)),
-                      const SizedBox(height: 16),
-                      FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                            backgroundColor: const Color(0xFFFF5A1F),
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 22, vertical: 14),
-                            shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12))),
-                        onPressed: live.isEmpty ? null : () => _play(live.first),
-                        icon: const Icon(Icons.play_arrow, color: Colors.white),
-                        label: Text(tr('Start Watching'),
-                            style: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w800)),
-                      ),
-                    ]),
               ),
             ),
           ),
-          const SizedBox(height: 16),
           SizedBox(
-            height: 44,
+            height: 34,
             child: ListView(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -603,11 +569,64 @@ class _SportsScreenState extends State<SportsScreen> {
                 ]),
               ),
             )
-          else ...[
-            // League chip row like DAMITV hero chips.
-            SizedBox(height: 44, child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [
-              for (final l in const ['Premier League','La Liga','NFL','UFC / MMA','NBA','Motorsports','HIGHLIGHTS'])
-                _chip(l, _q == l, () => setState(() => _q = _q == l ? '' : l)),
+          else if (_q.trim().isNotEmpty) ...[
+            // Search results (Ruposh 2026-12-29): live rows right
+            // under the bar, never a black blank. No match says
+            // so and offers popular live rows instead.
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 18, 16, 8),
+              child: Text(
+                  pool.isEmpty
+                      ? tr('No matches found')
+                      : '${tr('Results')} · ${pool.length}',
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 20,
+                      fontWeight: FontWeight.w800)),
+            ),
+            if (pool.isEmpty) ...[
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text(
+                    tr('Try a team, league or sport name.'),
+                    style: const TextStyle(color: Colors.white54)),
+              ),
+              _rail('Popular Now',
+                  ([..._all]..sort((a, b) => b.viewers.compareTo(a.viewers)))
+                      .take(12)
+                      .toList()),
+            ] else
+              for (final e in ([...pool]
+                    ..sort((a, b) {
+                      if (a.live != b.live) return a.live ? -1 : 1;
+                      return b.viewers.compareTo(a.viewers);
+                    }))
+                  .take(60))
+                ListTile(
+                  leading: ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: SizedBox(
+                          width: 64, height: 44, child: _poster(e))),
+                  title: Text(e.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.white)),
+                  subtitle: Text(
+                      '${e.league.isEmpty ? (_catLabel[e.category] ?? e.category) : e.league} · ${_when(e)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Colors.white54)),
+                  trailing: const Icon(Icons.play_circle_fill,
+                      color: Color(0xFFFF5A1F)),
+                  onTap: () => _play(e),
+                ),
+          ] else ...[
+            // League chip row, small gap under the category row
+            // (Ruposh 2026-12-29: rows were stuck together).
+            const SizedBox(height: 8),
+            SizedBox(height: 34, child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [
+              for (final l in const ['Premier League','La Liga','NFL','UFC / MMA','NBA','Motorsports'])
+                _chip(l, _league == l, () => setState(() => _league = _league == l ? '' : l)),
             ])),
             _rail('Trending Today', trending.take(20).toList(),
                 accent: tr('Popular')),
@@ -669,20 +688,20 @@ class _SportsScreenState extends State<SportsScreen> {
 
   Widget _chip(String label, bool sel, VoidCallback tap) {
     return Padding(
-      padding: const EdgeInsets.only(right: 10),
+      padding: const EdgeInsets.only(right: 8),
       child: GestureDetector(
         onTap: tap,
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
           decoration: BoxDecoration(
               color: sel ? const Color(0xFFFF5A1F) : const Color(0xFF161616),
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(10),
               border: Border.all(
                   color: sel ? const Color(0xFFFF5A1F) : const Color(0xFF333333))),
           child: Text(label.toUpperCase(),
               style: TextStyle(
                   color: sel ? Colors.white : const Color(0xFFDDDDDD),
-                  fontSize: 13,
+                  fontSize: 12,
                   fontWeight: FontWeight.w800)),
         ),
       ),

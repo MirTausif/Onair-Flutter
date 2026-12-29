@@ -4226,6 +4226,7 @@ class BrowserOverlay(
         open = TubeDirect.mobileHq(open)   // HQporner: the plain host often says "page not found", the mobile host opens the video
         // Show section "Play Now": the best video found on the opened page starts by itself (once per opening)
         autoPlay = try { JSONObject(cfg).optBoolean("auto", false) } catch (_: Throwable) { false }
+        autoTitle = try { JSONObject(cfg).optString("title", "").take(90) } catch (_: Throwable) { "" }
         noDirect = try { JSONObject(cfg).optBoolean("noDirect", false) } catch (_: Throwable) { false }
         expectCode = try { JSONObject(cfg).optString("expectCode", "") } catch (_: Throwable) { "" }
         if (autoPlay) PlayTrace.begin(open.take(90))
@@ -5811,6 +5812,7 @@ class BrowserOverlay(
     }
 
     @Volatile private var autoPlay = false
+    private var autoTitle = ""   // caller-named playback (Sports match), wins over the page title
     private var javGgGigaResolve = false   // this Play Now session opened a JavGG / JAV GIGA page: no popunder windows at all
     private var directStarted = false   // a video found by DirectVideo already started
     private var hqSwapDone = false      // HQporner: the other host name was already tried after a "not found" page
@@ -6872,7 +6874,7 @@ return best}catch(e){return ''}})()
         hideSheet()
         val ref = h.ref.ifBlank { pageUrl }
         val ua = curUa
-        val nm = nameOf(h)
+        val nm = autoTitle.ifBlank { nameOf(h) }
         // Ruposh 2026-12-17: direct m3u8 found = play the master playlist NOW, no quality-pick fetch wait
         // (JavGG/JavSeen/JavHD sat in qualities pick for seconds); variants settle inside the player
         if (h.kind == "m3u8m" || h.url.contains(".m3u8", true)) PlayTrace.add("play master at once (no quality wait): " + hostOf(h.url).take(30))

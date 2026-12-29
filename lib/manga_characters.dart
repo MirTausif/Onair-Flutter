@@ -168,7 +168,11 @@ class _MangaCharactersSectionState extends State<MangaCharactersSection> {
                   context,
                   MaterialPageRoute<void>(
                       builder: (_) => MangaCharactersScreen(
-                          adultOnly: widget.adultOnly)));
+                          adultOnly: widget.adultOnly,
+                          // Seed with the rail rows already on
+                          // screen: SEE ALL must never open blank
+                          // while page 1 loads (phone 2026-12-29).
+                          initialRows: chars)));
             },
             child: Text(_ct('SEE ALL', 'সব দেখাও', 'すべて見る'),
                 style: TextStyle(
@@ -196,8 +200,10 @@ class _MangaCharactersSectionState extends State<MangaCharactersSection> {
 /// Browse + search all characters. Popular grid by default,
 /// debounced live search, load-more pages the popular list.
 class MangaCharactersScreen extends StatefulWidget {
-  const MangaCharactersScreen({super.key, this.adultOnly = false});
+  const MangaCharactersScreen(
+      {super.key, this.adultOnly = false, this.initialRows});
   final bool adultOnly;
+  final List<AnimeCharacter>? initialRows;
   @override
   State<MangaCharactersScreen> createState() => _MangaCharactersState();
 }
@@ -219,6 +225,10 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
   @override
   void initState() {
     super.initState();
+    // Rail rows first paint; page 1 replaces them when it lands.
+    if (widget.initialRows != null && widget.initialRows!.isNotEmpty) {
+      _rows = widget.initialRows;
+    }
     AdultGate.enabled.addListener(_gateChanged);
     _scroll.addListener(() {
       // Infinite scroll: start the next page ~2 screens before the
@@ -248,9 +258,29 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
   }
 
   Future<void> _loadPopular() async {
-    final List<AnimeCharacter> rows =
-        await _svc.popularCharacters(page: 1, limit: 24);
+    // UI deadline: sources get 25s total here; after that the
+    // page shows Retry instead of sitting blank forever. (The
+    // service lanes have their own shorter deadlines; this is
+    // the last guard if a lane still stalls.)
+    List<AnimeCharacter> rows;
+    try {
+      rows = await _svc
+          .popularCharacters(page: 1, limit: 24)
+          .timeout(const Duration(seconds: 25));
+    } catch (_) {
+      rows = const <AnimeCharacter>[];
+    }
     if (!mounted || !_gateOpen(widget.adultOnly)) return;
+    if (rows.isEmpty && _rows != null && _rows!.isNotEmpty) {
+      // Page 1 failed but rail seed rows are on screen: keep
+      // them, scroll can still try page 2. Never blank out
+      // real characters for a failed refresh.
+      setState(() {
+        _page = 1;
+        _noMore = false;
+      });
+      return;
+    }
     setState(() {
       _rows = rows;
       _page = 1;
@@ -268,9 +298,15 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
         _query = query;
         _rows = null;
       });
-      final List<AnimeCharacter> rows = query.isEmpty
-          ? await _svc.popularCharacters(page: 1, limit: 24)
-          : await _svc.searchCharacters(query, limit: 24);
+      List<AnimeCharacter> rows;
+      try {
+        rows = await (query.isEmpty
+                ? _svc.popularCharacters(page: 1, limit: 24)
+                : _svc.searchCharacters(query, limit: 24))
+            .timeout(const Duration(seconds: 25));
+      } catch (_) {
+        rows = const <AnimeCharacter>[];
+      }
       if (!mounted || _query != query || !_gateOpen(widget.adultOnly)) {
         return;
       }
@@ -340,7 +376,29 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
     }
   }
 
-  Widget _skeletonGrid(BuildContext context) => GridView.builder(
+  // Loading must LOOK like loading: the old skeleton cards were
+  // 0xFF161618 on a 0xFF0A0A0B page — invisible, so a slow load
+  // read as a blank black page (Ruposh phone 2026-12-29).
+  Widget _skeletonGrid(BuildContext context) => Column(children: [
+        Padding(
+          padding: const EdgeInsets.only(bottom: 14),
+          child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+            const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(
+                    strokeWidth: 2.4, color: _cRed)),
+            const SizedBox(width: 10),
+            Text(
+                _ct('Loading characters…', 'Character load হচ্ছে…',
+                    'キャラクター読み込み中…'),
+                style: const TextStyle(color: _cMuted, fontSize: 13)),
+          ]),
+        ),
+        Expanded(child: _skeletonCards(context)),
+      ]);
+
+  Widget _skeletonCards(BuildContext context) => GridView.builder(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: gridCols(context, target: 118),
@@ -355,12 +413,14 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
               Expanded(
                   child: Container(
                       decoration: BoxDecoration(
-                          color: _cCard,
+                          color: const Color(0xFF26262B),
                           borderRadius: BorderRadius.circular(12)))),
               const SizedBox(height: 8),
-              Container(height: 12, width: 72, color: _cCard),
+              Container(
+                  height: 12, width: 72, color: const Color(0xFF26262B)),
               const SizedBox(height: 6),
-              Container(height: 10, width: 44, color: _cCard),
+              Container(
+                  height: 10, width: 44, color: const Color(0xFF26262B)),
             ]),
       );
 

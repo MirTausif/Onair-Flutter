@@ -137,15 +137,23 @@ class AnimeCharacterService {
   static DateTime _lastTenrai = DateTime.fromMillisecondsSinceEpoch(0);
 
   Future<void> _throttle(bool anilist) async {
-    final last = anilist ? _lastAniList : _lastTenrai;
-    final gap = DateTime.now().difference(last);
-    final minGap = Duration(milliseconds: anilist ? 2100 : 1100);
-    if (gap < minGap) await Future<void>.delayed(minGap - gap);
+    // Reserve the slot BEFORE waiting: rail + SEE ALL + profile
+    // firing together used to compute the same gap, all wake at
+    // once and stampede AniList into 429/403 (blank SEE ALL,
+    // phone 2026-12-29). Now each caller queues behind the last.
+    final Duration minGap =
+        Duration(milliseconds: anilist ? 2100 : 1100);
+    final DateTime now = DateTime.now();
+    final DateTime last = anilist ? _lastAniList : _lastTenrai;
+    final DateTime slot =
+        last.add(minGap).isAfter(now) ? last.add(minGap) : now;
     if (anilist) {
-      _lastAniList = DateTime.now();
+      _lastAniList = slot;
     } else {
-      _lastTenrai = DateTime.now();
+      _lastTenrai = slot;
     }
+    final Duration wait = slot.difference(now);
+    if (wait > Duration.zero) await Future<void>.delayed(wait);
   }
 
   Future<Object?> _json(String url,
@@ -155,26 +163,26 @@ class AnimeCharacterService {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 6);
     try {
-      final req = postBody == null
-          ? await client.getUrl(Uri.parse(url))
-          : await client.postUrl(Uri.parse(url));
-      req.headers.set(HttpHeaders.acceptHeader, accept);
-      req.headers.set(HttpHeaders.userAgentHeader, 'Onair/1.0');
-      if (postBody != null) {
-        req.headers.contentType = ContentType.json;
-        req.write(jsonEncode(postBody));
-      }
-      // Whole exchange bounded, body included: the old code timed
-      // out headers only, so a stalled body hung the page forever
-      // (blank Characters SEE ALL on phone, 2026-12-29).
-      final resp =
-          await req.close().timeout(Duration(seconds: timeoutSec));
-      final body = await resp
-          .transform(utf8.decoder)
-          .join()
+      // ONE deadline for the whole exchange (open + headers +
+      // body). The old code timed each stage separately, so a
+      // slow lane could hold the page 2x its budget (Tenrai
+      // 22+22s) while a finished fallback waited behind it.
+      return await () async {
+        final req = postBody == null
+            ? await client.getUrl(Uri.parse(url))
+            : await client.postUrl(Uri.parse(url));
+        req.headers.set(HttpHeaders.acceptHeader, accept);
+        req.headers.set(HttpHeaders.userAgentHeader, 'Onair/1.0');
+        if (postBody != null) {
+          req.headers.contentType = ContentType.json;
+          req.write(jsonEncode(postBody));
+        }
+        final resp = await req.close();
+        final body = await resp.transform(utf8.decoder).join();
+        if (resp.statusCode != 200) return null;
+        return jsonDecode(body);
+      }()
           .timeout(Duration(seconds: timeoutSec));
-      if (resp.statusCode != 200) return null; // 403/429 -> caller falls back
-      return jsonDecode(body);
     } catch (_) {
       return null;
     } finally {
@@ -347,7 +355,7 @@ class AnimeCharacterService {
         '$_tenraiBase/characters?q=${Uri.encodeQueryComponent(q)}'
         '&limit=$limit&page=$page&order_by=favorites&sort=desc'
         '${allowAdult ? '' : '&sfw=true'}',
-        timeoutSec: 22);
+        timeoutSec: 16);
     final list = (data as Map?)?['data'];
     if (list is! List) return const [];
     return list
@@ -362,7 +370,7 @@ class AnimeCharacterService {
     await _throttle(false);
     final data = await _json(
         '$_tenraiBase/characters/$malId/full${allowAdult ? '' : '?sfw=true'}',
-        timeoutSec: 22);
+        timeoutSec: 16);
     final c = (data as Map?)?['data'];
     return c is Map ? _fromTenrai(c.cast<String, dynamic>()) : null;
   }
@@ -370,10 +378,47 @@ class AnimeCharacterService {
   // ---- Kitsu ------------------------------------------------------
   Future<List<AnimeCharacter>> _kitsuSearch(String q, int limit,
       {int page = 1}) async {
+    // Kitsu hard-caps page[limit] at 20 and 400s above it.
+    // SEE ALL/search ask 24, so this lane was DEAD exactly on
+    // the browse page while the rail (18) worked (live-proven
+    // 2026-12-29: limit=24 -> 400 "Limit exceeds maximum page
+    // size of 20"). Fetch 20 + the remainder, no rows skipped.
+    if (limit > 20) {
+      final int base = (page - 1) * limit;
+      final List<List<AnimeCharacter>> parts =
+          await Future.wait(<Future<List<AnimeCharacter>>>[
+        _kitsuPage(q, 20, base),
+        _kitsuPage(q, limit - 20, base + 20),
+      ]);
+      return <AnimeCharacter>[...parts[0], ...parts[1]];
+    }
+    return _kitsuPage(q, limit, (page - 1) * limit);
+  }
+
+  /// Kitsu has no favourites sort and filter[name]=a returns
+  /// rows literally named "A" (dropped by the 1-char guard), so
+  /// the old popular fallback always came back empty. Plain
+  /// browse is the honest last resort: real rows, paged.
+  Future<List<AnimeCharacter>> _kitsuBrowse(int limit,
+      {int page = 1}) async {
+    if (limit > 20) {
+      final int base = (page - 1) * limit;
+      final List<List<AnimeCharacter>> parts =
+          await Future.wait(<Future<List<AnimeCharacter>>>[
+        _kitsuPage(null, 20, base),
+        _kitsuPage(null, limit - 20, base + 20),
+      ]);
+      return <AnimeCharacter>[...parts[0], ...parts[1]];
+    }
+    return _kitsuPage(null, limit, (page - 1) * limit);
+  }
+
+  Future<List<AnimeCharacter>> _kitsuPage(
+      String? q, int limit, int offset) async {
     final data = await _json(
         'https://kitsu.io/api/edge/characters'
-        '?filter[name]=${Uri.encodeQueryComponent(q)}&page[limit]=$limit'
-        '&page[offset]=${(page - 1) * limit}',
+        '?${q == null ? '' : 'filter[name]=${Uri.encodeQueryComponent(q)}&'}'
+        'page[limit]=$limit&page[offset]=$offset',
         accept: 'application/vnd.api+json');
     final list = (data as Map?)?['data'];
     if (list is! List) return const [];
@@ -415,13 +460,18 @@ class AnimeCharacterService {
   /// egress IP at all.
   Future<List<AnimeCharacter>> _race(
       List<Future<List<AnimeCharacter>> Function()> lanes) async {
+    // Priority order still wins, but only within a grace window:
+    // the old code awaited lane 0 to the end, so a slow/blocked
+    // AniList held a FINISHED Tenrai answer hostage and SEE ALL
+    // sat blank (phone 2026-12-29). Now a finished lower lane
+    // waits at most 1.5s for a higher lane, then seats.
     bool won = false;
     final List<Future<List<AnimeCharacter>>> started =
         <Future<List<AnimeCharacter>>>[
       for (int i = 0; i < lanes.length; i++)
         () async {
           if (i > 0) {
-            await Future<void>.delayed(Duration(milliseconds: 700 * i));
+            await Future<void>.delayed(Duration(milliseconds: 400 * i));
             if (won) return const <AnimeCharacter>[];
           }
           try {
@@ -431,14 +481,54 @@ class AnimeCharacterService {
           }
         }(),
     ];
-    for (final Future<List<AnimeCharacter>> lane in started) {
-      final List<AnimeCharacter> rows = await lane;
-      if (rows.isNotEmpty) {
-        won = true;
-        return rows;
-      }
+    final List<List<AnimeCharacter>?> done =
+        List<List<AnimeCharacter>?>.filled(lanes.length, null);
+    for (int i = 0; i < started.length; i++) {
+      final int idx = i;
+      started[idx].then((List<AnimeCharacter> rows) {
+        done[idx] = rows;
+      });
     }
-    return const <AnimeCharacter>[];
+    while (true) {
+      // Highest-priority finished non-empty lane wins outright.
+      for (int i = 0; i < done.length; i++) {
+        final List<AnimeCharacter>? rows = done[i];
+        if (rows != null && rows.isNotEmpty) {
+          final bool higherPending = done
+              .take(i)
+              .any((List<AnimeCharacter>? r) => r == null);
+          if (!higherPending) {
+            won = true;
+            return rows;
+          }
+          // Give higher lanes a short grace, then seat this.
+          await Future<void>.delayed(
+              const Duration(milliseconds: 1500));
+          for (int j = 0; j < i; j++) {
+            final List<AnimeCharacter>? hi = done[j];
+            if (hi != null && hi.isNotEmpty) {
+              won = true;
+              return hi;
+            }
+          }
+          won = true;
+          return rows;
+        }
+      }
+      if (done.every((List<AnimeCharacter>? r) => r != null)) {
+        return const <AnimeCharacter>[];
+      }
+      // Wait for the next lane to finish, then re-check.
+      final Completer<void> next = Completer<void>();
+      for (int i = 0; i < started.length; i++) {
+        if (done[i] == null) {
+          started[i].then((_) {
+            if (!next.isCompleted) next.complete();
+          });
+        }
+      }
+      await next.future;
+    }
   }
 
   Future<List<AnimeCharacter>> searchCharacters(String query,
@@ -474,7 +564,7 @@ class AnimeCharacterService {
       final found = await _json(
           '$_tenraiBase/$kind'
           '?q=${Uri.encodeQueryComponent(title)}&limit=5${allowAdult ? '' : '&sfw=true'}',
-          timeoutSec: 22);
+          timeoutSec: 16);
       final rows = (found as Map?)?['data'];
       // Exact-title identity first: q=Naruto must not seat
       // Shippuden's cast (same guard as AnimeSalt, 2026-12-29).
@@ -497,7 +587,7 @@ class AnimeCharacterService {
         final data = await _json(
             '$_tenraiBase/$kind/$malId/characters'
             '${allowAdult ? '' : '?sfw=true'}',
-            timeoutSec: 22);
+            timeoutSec: 16);
         final list = (data as Map?)?['data'];
         if (list is List) {
           out = list.whereType<Map>().map((e) {
@@ -571,7 +661,7 @@ class AnimeCharacterService {
           final top = await _json(
               '$_tenraiBase/top/characters?page=$page&limit=$limit'
               '${allowAdult ? '' : '&sfw=true'}',
-              timeoutSec: 22);
+              timeoutSec: 16);
           final rows = (top as Map?)?['data'];
           if (rows is! List) return const <AnimeCharacter>[];
           return rows
@@ -584,9 +674,9 @@ class AnimeCharacterService {
         var out = await _race(<Future<List<AnimeCharacter>> Function()>[
           anilist,
           tenrai,
-          // Kitsu has no favourites sort; broad browse, offset-paged
-          // so load-more keeps going. Real rows only.
-          () => _kitsuSearch('a', limit, page: page),
+          // Kitsu has no favourites sort; plain browse,
+          // offset-paged so load-more keeps going. Real rows only.
+          () => _kitsuBrowse(limit, page: page),
         ]);
         if (!allowAdult) {
           out = out

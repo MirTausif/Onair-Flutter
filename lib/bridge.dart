@@ -1390,10 +1390,13 @@ Future<void> openBrowser() async {
 Future<void> browse(String url,
     {bool hideBar = false,
     bool undercover = false,
-    bool returnToCaller = false}) async {
+    bool returnToCaller = false,
+    bool autoPlay = false,
+    String title = ''}) async {
   // Never hand javascript:/file:/intent: URLs to the WebView.
   if (url.length > 8192 || !_isWebUrl(url)) return;
-  if (_duplicateLaunch('browse|$url|$hideBar|$undercover|$returnToCaller')) {
+  if (_duplicateLaunch(
+      'browse|$url|$hideBar|$undercover|$returnToCaller|$autoPlay')) {
     return;
   }
   try {
@@ -1402,6 +1405,11 @@ Future<void> browse(String url,
       'hideBar': hideBar,
       'undercover': undercover,
       'returnToCaller': returnToCaller,
+      // autoPlay: the page runs hidden and the browser's stream
+      // detection hands the video it finds to Onair's player
+      // (Sports embeds, 2026-12-29). title names that playback.
+      'autoPlay': autoPlay,
+      'title': title,
     });
   } catch (e) {
     if (kDebugMode) debugPrint('browse failed: $e');

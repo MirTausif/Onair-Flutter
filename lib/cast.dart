@@ -1,10 +1,11 @@
 import 'dart:async';
 import 'net_image.dart';
 import 'dart:convert';
+import 'dart:ui' as ui;
 
 import 'i18n.dart';
 import 'package:flutter/material.dart';
-import 'adult.dart' show ActressProfileScreen;
+import 'adult.dart' show ActressProfileScreen, studioMorphHeader;
 import 'adult_fetch.dart' show StarItem, fetchStars;
 import 'bridge.dart'
     show adminVerified, getPref, openSocialApp, setPref;
@@ -135,6 +136,7 @@ class CastScreen extends StatefulWidget {
 class _CastScreenState extends State<CastScreen> {
   final _q = TextEditingController();
   final _scroll = ScrollController();
+  final ValueNotifier<double> _collapse = ValueNotifier<double>(0);
   List<Map> _people = const [];
   bool _loading = true;
   bool _loadingMore = false;
@@ -157,12 +159,16 @@ class _CastScreenState extends State<CastScreen> {
   @override
   void dispose() {
     _debounce?.cancel();
+    _collapse.dispose();
     _scroll.dispose();
     _q.dispose();
     super.dispose();
   }
 
   void _onScroll() {
+    if (_scroll.hasClients) {
+      _collapse.value = (_scroll.offset / 90).clamp(0.0, 1.0);
+    }
     if (!_scroll.hasClients || _loading || _loadingMore) return;
     if (_page >= _totalPages) return;
     // Old IntersectionObserver rootMargin 900px.
@@ -397,88 +403,32 @@ class _CastScreenState extends State<CastScreen> {
     final c = Theme.of(context).colorScheme;
     final p = MediaQuery.paddingOf(context);
     final wide = MediaQuery.sizeOf(context).width >= 560;
-    // Full-screen scroll: title+search (and the note) are slivers
-    // above the grid, so they scroll up with the content instead
-    // of staying fixed and blocking the top of the screen.
-    return CustomScrollView(
+    // Search morph overlay (Ruposh 2026-12-29, same as Studios/
+    // Stars): at rest title + big search bar; scrolling morphs it
+    // into a minimal liquid-glass pill overlay, title slides/fades
+    // away, grid scrolls behind the glass. Bottom padding keeps
+    // the last row clear of the shell nav, as before.
+    final double rest =
+        p.top + 126 + (_note.isNotEmpty ? 70 : 0);
+    final Widget scroll = CustomScrollView(
       controller: _scroll,
       physics: const BouncingScrollPhysics(),
       cacheExtent: 400,
       slivers: [
-        SliverToBoxAdapter(
-          child: _CastHeader(
-            title: tr('Cast'),
-            onBack: widget.showBack
-                ? () => Navigator.of(context).maybePop()
-                : null,
-            search: SizedBox(
-              height: 42,
-              child: TextField(
-                controller: _q,
-                textInputAction: TextInputAction.search,
-                onChanged: (v) {
-                  setState(() {});
-                  _debounce?.cancel();
-                  // Old debounce: 350 ms.
-                  _debounce = Timer(const Duration(milliseconds: 350), () {
-                    if (mounted && v.trim() != _activeQuery) _load(v);
-                  });
-                },
-                onSubmitted: (v) {
-                  _debounce?.cancel();
-                  _load(v);
-                },
-                style: TextStyle(color: c.onSurface, fontSize: 15),
-                decoration: InputDecoration(
-                  hintText: tr('Search actors'),
-                  isDense: true,
-                  contentPadding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                  suffixIcon: _q.text.isEmpty
-                      ? null
-                      : IconButton(
-                          icon: const Icon(Icons.close, size: 18),
-                          onPressed: () {
-                            _debounce?.cancel();
-                            _q.clear();
-                            _load('');
-                          }),
-                  filled: true,
-                  fillColor: c.onSurface.withValues(alpha: .08),
-                  border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(21),
-                      borderSide: BorderSide(
-                          color: c.onSurface.withValues(alpha: .18))),
-                  enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(21),
-                      borderSide: BorderSide(
-                          color: c.onSurface.withValues(alpha: .18))),
-                ),
-              ),
-            ),
-          ),
-        ),
-        if (_note.isNotEmpty)
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-              child: Row(children: [
-                Expanded(child: Text(_note)),
-                TextButton(
-                    onPressed: () => _load(_q.text),
-                    child: Text(tr('Retry'))),
-              ]),
-            ),
-          ),
         if (_loading)
           SliverFillRemaining(
             hasScrollBody: false,
-            child: Center(child: Text(tr('Loading…'))),
+            child: Padding(
+              padding: EdgeInsets.only(top: rest),
+              child: Center(child: Text(tr('Loading…'))),
+            ),
           )
         else if (_failed)
           SliverFillRemaining(
             hasScrollBody: false,
-            child: Center(
+            child: Padding(
+              padding: EdgeInsets.only(top: rest),
+              child: Center(
               child: Column(mainAxisSize: MainAxisSize.min, children: [
                 Text(tr('Could not load.')),
                 const SizedBox(height: 12),
@@ -486,16 +436,20 @@ class _CastScreenState extends State<CastScreen> {
                     onPressed: () => _load(_q.text),
                     child: Text(tr('Try again'))),
               ]),
+              ),
             ),
           )
         else if (_people.isEmpty)
           SliverFillRemaining(
             hasScrollBody: false,
-            child: Center(child: Text(tr('No people found.'))),
+            child: Padding(
+              padding: EdgeInsets.only(top: rest),
+              child: Center(child: Text(tr('No people found.'))),
+            ),
           )
         else
           SliverPadding(
-            padding: EdgeInsets.fromLTRB(14, 8, 14, p.bottom + 96),
+            padding: EdgeInsets.fromLTRB(14, rest + 8, 14, p.bottom + 96),
             sliver: SliverGrid.builder(
               addAutomaticKeepAlives: false,
               gridDelegate:
@@ -583,6 +537,73 @@ class _CastScreenState extends State<CastScreen> {
           ),
       ],
     );
+    return Stack(children: [
+      Positioned.fill(child: scroll),
+      studioMorphHeader(
+        context,
+        collapse: _collapse,
+        title: tr('Cast'),
+        showBack: widget.showBack,
+        busy: _loading && _people.isNotEmpty,
+        extra: _note.isEmpty
+            ? null
+            : Material(
+                color: Colors.black.withValues(alpha: .55),
+                borderRadius: BorderRadius.circular(16),
+                child: Padding(
+                  padding:
+                      const EdgeInsets.fromLTRB(14, 4, 6, 4),
+                  child: Row(children: [
+                    Expanded(child: Text(_note)),
+                    TextButton(
+                        onPressed: () => _load(_q.text),
+                        child: Text(tr('Retry'))),
+                  ]),
+                ),
+              ),
+        field: (double t) => TextField(
+          key: const ValueKey<String>('cast-search'),
+          controller: _q,
+          textInputAction: TextInputAction.search,
+          onChanged: (v) {
+            setState(() {});
+            _debounce?.cancel();
+            // Old debounce: 350 ms.
+            _debounce = Timer(const Duration(milliseconds: 350), () {
+              if (mounted && v.trim() != _activeQuery) _load(v);
+            });
+          },
+          onSubmitted: (v) {
+            _debounce?.cancel();
+            _load(v);
+          },
+          style: TextStyle(
+              color: c.onSurface,
+              fontSize: ui.lerpDouble(16, 14, t)),
+          decoration: InputDecoration(
+            hintText: tr('Search actors'),
+            hintStyle: TextStyle(
+                color: c.onSurface.withValues(alpha: .55)),
+            prefixIcon: Icon(Icons.search,
+                color: c.onSurface.withValues(alpha: .7),
+                size: ui.lerpDouble(24, 20, t)),
+            isDense: true,
+            contentPadding:
+                const EdgeInsets.symmetric(vertical: 10),
+            suffixIcon: _q.text.isEmpty
+                ? null
+                : IconButton(
+                    icon: const Icon(Icons.close, size: 18),
+                    onPressed: () {
+                      _debounce?.cancel();
+                      _q.clear();
+                      _load('');
+                    }),
+            border: InputBorder.none,
+          ),
+        ),
+      ),
+    ]);
   }
 
   Widget _initial(String name, ColorScheme c) => Container(

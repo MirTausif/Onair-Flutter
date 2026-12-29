@@ -64,7 +64,14 @@ import 'manga_prefetch.dart' as pf;
 import 'manga_registry.dart' as reg;
 import 'manga_sources.dart' as src;
 import 'manga_translate.dart';
-import 'theme.dart' show LiquidGlass, gridCols, pushOnce;
+import 'theme.dart'
+    show
+        GlassMenuButton,
+        GlassMenuItem,
+        LiquidGlass,
+        gridCols,
+        pushOnce,
+        showGlassMenuSheet;
 
 /// UI-language string (Ruposh 2026-12-28): English selected =
 /// English only, Bangla/Japanese = whole string in that language.
@@ -3309,9 +3316,8 @@ class _MangaAiChatState extends State<MangaAiChatScreen> {
   Future<void> _historySheet() async {
     final List<Map<String, dynamic>> arch = await _loadArchive();
     if (!mounted) return;
-    await showModalBottomSheet<void>(
+    await showGlassMenuSheet<void>(
       context: context,
-      backgroundColor: _edBg,
       isScrollControlled: true,
       builder: (BuildContext ctx) => StatefulBuilder(
         builder: (BuildContext ctx, StateSetter setS) => SafeArea(
@@ -5577,9 +5583,8 @@ class _MangaState extends State<MangaScreen> {
       for (final MangaItem i in _items) ...i.tags,
     }.toList()
       ..sort();
-    await showModalBottomSheet<void>(
+    await showGlassMenuSheet<void>(
       context: context,
-      backgroundColor: _edCard,
       isScrollControlled: true,
       builder: (BuildContext c) => StatefulBuilder(
         builder: (BuildContext c, StateSetter setSheet) => Padding(
@@ -6103,20 +6108,16 @@ class _MangaState extends State<MangaScreen> {
                                               color: Colors.white),
                                           onPressed: _filterSheet,
                                         ),
-                                        PopupMenuButton<MangaMode>(
-                                          color: _edCard,
+                                        GlassMenuButton<MangaMode>(
                                           initialValue: _mode,
                                           onSelected: (MangaMode m) {
                                             setState(() => _mode = m);
                                             saveMangaMode(setPref, m);
                                           },
-                                          itemBuilder:
-                                              (BuildContext c) =>
-                                                  <PopupMenuEntry<
-                                                      MangaMode>>[
+                                          items: <GlassMenuItem<MangaMode>>[
                                             for (final MangaMode m
                                                 in MangaMode.values)
-                                              PopupMenuItem<MangaMode>(
+                                              GlassMenuItem<MangaMode>(
                                                   value: m,
                                                   child: Text(
                                                       mangaModeLabel(m)
@@ -8005,6 +8006,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
     _zoomController.dispose();
     _vZoomController.dispose();
     _chromeTimer?.cancel();
+    _immersiveTimer?.cancel();
     _tapTimer?.cancel();
     _edgeTimer?.cancel();
     _loadSub?.cancel();
@@ -8391,6 +8393,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
   bool _settingsOpen = false;
   bool _modeExplicit = false;
   Timer? _chromeTimer;
+  Timer? _immersiveTimer;
   Timer? _tapTimer;
   Timer? _edgeTimer;
   int _edgeTarget = -1;
@@ -8406,12 +8409,13 @@ class _MangaReaderState extends State<MangaReaderScreen>
   double _nextOffset = 0;
 
   void _previewZoom(
-      double scale, double panX, Offset from, Offset to) {
+      double scale, double panX, Offset from, Offset to,
+      {double? startOffset}) {
     final double r = scale / _rollScale;
     _nextScale = scale;
     _nextPanX = panX;
-    final double off =
-        _scrollController.hasClients ? _scrollController.offset : 0;
+    final double off = startOffset ??
+        (_scrollController.hasClients ? _scrollController.offset : 0);
     _nextOffset = (off + from.dy) * r - to.dy;
     _preview.value = Matrix4.identity()
       ..translate(panX - _rollPanX, to.dy - r * from.dy)
@@ -8427,6 +8431,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
       _rollScale = (next - 1).abs() < 0.03 ? 1.0 : next;
       _rollPanX = _rollScale == 1.0 ? 0 : _nextPanX;
     });
+    _rollPanTick.value = _rollPanX;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scrollController.hasClients) return;
       _scrollController.jumpTo(_nextOffset.clamp(
@@ -8440,7 +8445,17 @@ class _MangaReaderState extends State<MangaReaderScreen>
   bool _pinching = false;
   double _pinchStartDist = 0;
   double _pinchStartScale = 1.0;
+  double _pinchStartPanX = 0;
+  double _pinchStartOffset = 0;
   Offset _pinchFocal = Offset.zero;
+  // Instant single tap: chrome toggles on the FIRST tap (no
+  // 300ms dead wait Ruposh felt as lag); if a second tap
+  // lands in the window it becomes double-tap zoom and the
+  // chrome goes back to this saved state.
+  bool? _chromeBeforeTap;
+  // Roll pan repaint: only the translate layer rebuilds per
+  // frame, not the whole reader/strip (setState pan was lag).
+  final ValueNotifier<double> _rollPanTick = ValueNotifier<double>(0);
   DateTime? _lastMiddleTapAt;
   Size _readerSize = Size.zero;
   bool _rollPanLock = false;
@@ -8457,15 +8472,25 @@ class _MangaReaderState extends State<MangaReaderScreen>
     setState(() => _chromeVisible = visible);
     // Phone status bar + navigation bar hide/show WITH the
     // reader chrome (gallery immersive), never separately.
-    SystemChrome.setEnabledSystemUIMode(
-        visible
-            ? SystemUiMode.manual
-            : SystemUiMode.immersiveSticky,
-        overlays: visible ? SystemUiOverlay.values : null);
+    // Hiding waits for the 320ms slide-out to finish first:
+    // switching to immersive instantly shrank the top bar's
+    // SafeArea inset mid-animation, so the bars looked like
+    // they vanished abruptly instead of sliding (Ruposh
+    // 2026-12-29). Showing restores the system bars at once
+    // so the chrome slides in under them.
+    _immersiveTimer?.cancel();
     if (visible) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+          overlays: SystemUiOverlay.values);
       _armChromeTimer();
     } else {
       _chromeTimer?.cancel();
+      _immersiveTimer =
+          Timer(const Duration(milliseconds: 340), () {
+        if (!mounted || _chromeVisible) return;
+        SystemChrome.setEnabledSystemUIMode(
+            SystemUiMode.immersiveSticky);
+      });
     }
   }
 
@@ -8674,6 +8699,9 @@ class _MangaReaderState extends State<MangaReaderScreen>
       final List<Offset> pts = _pointers.values.toList();
       _pinchStartDist = (pts[0] - pts[1]).distance;
       _pinchStartScale = _rollScale;
+      _pinchStartPanX = _rollPanX;
+      _pinchStartOffset =
+          _scrollController.hasClients ? _scrollController.offset : 0;
       _pinchFocal = (pts[0] + pts[1]) / 2;
       setState(() {}); // lock scroll/swipe before fingers move
     }
@@ -8709,7 +8737,8 @@ class _MangaReaderState extends State<MangaReaderScreen>
             final double nextX = _pendingPanX!;
             _pendingPanX = null;
             if (nextX != _rollPanX) {
-              setState(() => _rollPanX = nextX);
+              _rollPanX = nextX;
+              _rollPanTick.value = nextX; // translate layer only
             }
           });
         }
@@ -8725,13 +8754,19 @@ class _MangaReaderState extends State<MangaReaderScreen>
     double next =
         (_pinchStartScale * dist / _pinchStartDist).clamp(0.35, 2.5);
     if ((next - 1).abs() < 0.03) next = 1.0; // snap exact full width
-    // Always measured from the pinch start, so no drift builds up.
+    // Measured from the pinch START (scale/pan/offset captured
+    // on finger-down). The old formula used the current
+    // _rollPanX/_rollScale, which the preview itself kept
+    // changing — every move compounded, so the strip drifted
+    // and jittered under the fingers (Ruposh 2026-12-29).
     final double panX = _clampRollPan(
         focal.dx -
-            (_pinchFocal.dx - _rollPanX) * (next / _rollScale),
+            (_pinchFocal.dx - _pinchStartPanX) *
+                (next / _pinchStartScale),
         next,
         size.width);
-    _previewZoom(next, panX, _pinchFocal, focal);
+    _previewZoom(next, panX, _pinchFocal, focal,
+        startOffset: _pinchStartOffset);
   }
 
   void _onPointerUp(PointerUpEvent e, Size size) {
@@ -8750,32 +8785,47 @@ class _MangaReaderState extends State<MangaReaderScreen>
     }
     if ((e.localPosition - _downPos).distance > 18) return;
     final double x = e.localPosition.dx;
-    if (x < size.width * 0.18) {
+    // Zoomed: the whole width is zoom territory — double-tap
+    // anywhere zooms back out (edge zones used to swallow it).
+    final bool zoomedNow = _vertical
+        ? _rollScale > 1.05
+        : _zoomController.value.getMaxScaleOnAxis() > 1.05;
+    if (!zoomedNow && x < size.width * 0.18) {
       _tapTimer?.cancel();
+      _chromeBeforeTap = null;
       _edgeTap(-1);
       return;
     }
-    if (x > size.width * 0.82) {
+    if (!zoomedNow && x > size.width * 0.82) {
       _tapTimer?.cancel();
+      _chromeBeforeTap = null;
       _edgeTap(1);
       return;
     }
     final DateTime now = DateTime.now();
     final bool isDouble = _lastMiddleTapAt != null &&
         now.difference(_lastMiddleTapAt!).inMilliseconds < 320 &&
-        (e.localPosition - _lastMiddleTapPos).distance < 48;
+        (e.localPosition - _lastMiddleTapPos).distance < 72;
     if (isDouble) {
       _tapTimer?.cancel();
       _lastMiddleTapAt = null;
+      final bool? restore = _chromeBeforeTap;
+      _chromeBeforeTap = null;
+      if (restore != null && restore != _chromeVisible) {
+        _setChrome(restore);
+      }
       _doubleTapZoomAt(e.localPosition, size);
       return;
     }
     _lastMiddleTapAt = now;
     _lastMiddleTapPos = e.localPosition;
+    // Single tap acts NOW, not after a 300ms wait.
+    _chromeBeforeTap = _chromeVisible;
+    _setChrome(!_chromeVisible);
     _tapTimer?.cancel();
-    _tapTimer = Timer(const Duration(milliseconds: 300), () {
+    _tapTimer = Timer(const Duration(milliseconds: 320), () {
       _lastMiddleTapAt = null;
-      _setChrome(!_chromeVisible);
+      _chromeBeforeTap = null;
     });
   }
 
@@ -8807,6 +8857,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
       _vertical = !_vertical;
       _rollScale = 1.0;
       _rollPanX = 0;
+      _rollPanTick.value = 0;
       _zoomController.value = Matrix4.identity();
       _vZoomController.value = Matrix4.identity();
       _zoomed = false;
@@ -9606,7 +9657,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
       width: double.infinity,
       gaplessPlayback: true,
       cacheWidth: decodeW,
-      filterQuality: FilterQuality.low,
+      filterQuality: FilterQuality.medium,
       errorBuilder: (BuildContext c, Object e, StackTrace? s) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _onDecodeError(i);
@@ -9759,8 +9810,12 @@ class _MangaReaderState extends State<MangaReaderScreen>
         builder: (BuildContext c, BoxConstraints box) {
       final double w = box.maxWidth;
       return ClipRect(
-        child: Transform.translate(
-          offset: Offset(_clampRollPan(_rollPanX, _rollScale, w), 0),
+        child: ValueListenableBuilder<double>(
+          valueListenable: _rollPanTick,
+          builder: (BuildContext c, double pan, Widget? child) =>
+              Transform.translate(
+                  offset: Offset(_clampRollPan(pan, _rollScale, w), 0),
+                  child: child),
           // OverflowBox, not Align+SizedBox: Align loosened but
           // still capped the child at viewport width, so the
           // strip never actually widened on zoom — double-tap
@@ -9789,7 +9844,7 @@ class _MangaReaderState extends State<MangaReaderScreen>
                 child: ListView.builder(
                   controller: _scrollController,
                   padding: EdgeInsets.zero,
-                  cacheExtent: box.maxHeight * 0.75,
+                  cacheExtent: box.maxHeight * 1.5,
                   physics: (_pinching || _rollPanLock)
                       ? const NeverScrollableScrollPhysics()
                       : const ClampingScrollPhysics(),
@@ -9826,9 +9881,8 @@ class _MangaReaderState extends State<MangaReaderScreen>
 
   void _readerSettings() {
     _settingsOpen = true;
-    showModalBottomSheet<void>(
+    showGlassMenuSheet<void>(
       context: context,
-      backgroundColor: _edCard,
       builder: (BuildContext c) => StatefulBuilder(
         builder: (BuildContext c, StateSetter setSheet) => Padding(
           padding: const EdgeInsets.fromLTRB(18, 16, 18, 28),
@@ -10003,7 +10057,9 @@ class _MangaReaderState extends State<MangaReaderScreen>
               ),
             ),
           if (_translateNote.isNotEmpty)
-            Positioned(
+            AnimatedPositioned(
+              duration: const Duration(milliseconds: 320),
+              curve: Curves.easeInOutCubic,
               left: 0,
               right: 0,
               bottom: _chromeVisible ? 118 : 24,
@@ -10016,21 +10072,49 @@ class _MangaReaderState extends State<MangaReaderScreen>
                     style: const TextStyle(color: Colors.white)),
               ),
             ),
-          AnimatedPositioned(
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOut,
+          Positioned(
             left: 0,
             right: 0,
-            top: _chromeVisible ? 0 : -140,
+            top: 0,
+            // Ruposh 2026-12-29: tap = bars slide smoothly out
+            // of the screen (top up, bottom down) with a fade,
+            // never vanish abruptly; tap again slides them
+            // back. Transform/opacity only, no layout jump.
+            child: IgnorePointer(
+              ignoring: !_chromeVisible,
+              child: AnimatedSlide(
+                duration: const Duration(milliseconds: 320),
+                curve: Curves.easeInOutCubic,
+                // Settle rebuild: LiquidGlass re-measures its
+                // rect after the slide (shader rim position).
+                onEnd: () {
+                  if (mounted) setState(() {});
+                },
+                offset: _chromeVisible
+                    ? Offset.zero
+                    : const Offset(0, -1.25),
+                child: AnimatedOpacity(
+                  duration: const Duration(milliseconds: 320),
+                  curve: Curves.easeInOutCubic,
+                  opacity: _chromeVisible ? 1 : 0,
             // Page label follows _pageTick (roll scroll does
             // not setState the whole reader any more).
             child: ValueListenableBuilder<int>(
               valueListenable: _pageTick,
               builder: (BuildContext c, int _, Widget? __) =>
-                  Container(
-              color: const Color(0xE6000000),
-              child: SafeArea(
-                bottom: false,
+                  // Ruposh 2026-12-29: dark as before, liquid
+                  // glass added on top of the dark tint (70%
+                  // black, labels stay readable over page text).
+                  LiquidGlass(
+              radius: 0,
+              sigma: 14,
+              child: Container(
+              color: const Color(0x85000000), // dark kept (Ruposh), lighter so the glass bend reads
+              // viewPadding (not SafeArea/padding): the status
+              // bar inset stays frozen while immersive toggles,
+              // so the bar height cannot jump mid-slide.
+              child: Padding(
+                padding: EdgeInsets.only(top: mq.viewPadding.top),
                 child: Row(children: <Widget>[
                   IconButton(
                     icon: const Icon(Icons.arrow_back,
@@ -10089,23 +10173,43 @@ class _MangaReaderState extends State<MangaReaderScreen>
                   ),
                 ]),
               ),
+              ),
                   ),
+            ),
+                ),
+              ),
             ),
           ),
           if (_pageImages.isNotEmpty)
-          AnimatedPositioned(
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOut,
+          Positioned(
             left: 10,
             right: 10,
-            bottom: _chromeVisible ? 12 : -190,
+            bottom: 12,
+            child: IgnorePointer(
+              ignoring: !_chromeVisible,
+              child: AnimatedSlide(
+                duration: const Duration(milliseconds: 320),
+                curve: Curves.easeInOutCubic,
+                onEnd: () {
+                  if (mounted) setState(() {});
+                },
+                offset: _chromeVisible
+                    ? Offset.zero
+                    : const Offset(0, 1.35),
+                child: AnimatedOpacity(
+                  duration: const Duration(milliseconds: 320),
+                  curve: Curves.easeInOutCubic,
+                  opacity: _chromeVisible ? 1 : 0,
             child: ValueListenableBuilder<int>(
               valueListenable: _pageTick,
               builder: (BuildContext c, int _, Widget? __) =>
-                  Container(
+                  LiquidGlass(
+              radius: 22,
+              sigma: 14,
+              child: Container(
               padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
               decoration: BoxDecoration(
-                color: const Color(0xE6141416),
+                color: const Color(0x85141416),
                 borderRadius: BorderRadius.circular(22),
                 border: Border.all(color: Colors.white12),
               ),
@@ -10187,7 +10291,11 @@ class _MangaReaderState extends State<MangaReaderScreen>
                       ),
                     ]),
                   ]),
+              ),
                   ),
+            ),
+                ),
+              ),
             ),
           ),
         ],

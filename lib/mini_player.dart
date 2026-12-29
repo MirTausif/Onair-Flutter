@@ -8,7 +8,8 @@ import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'bridge.dart' show adminVerified, getPref, keepScreenOn, miniPlaybackActive, play;
+import 'bridge.dart'
+    show adminVerified, browse, getPref, keepScreenOn, miniPlaybackActive, play;
 import 'i18n.dart' show tr;
 import 'show_fetch.dart' show DownloadEntry, addDownload;
 
@@ -36,6 +37,7 @@ class MiniVariant {
     this.status,
     this.uncensored = false,
     this.loading = false,
+    this.embed = false,
     this.headers = const <String, String>{},
     this.subs = const <MiniSub>[],
   });
@@ -54,6 +56,10 @@ class MiniVariant {
   // in Source with a spinner, auto-replaced by the real row
   // when it seats; never playable, never auto-next/head.
   final bool loading;
+  // API embed-fallback row (VidLink/AnimeSalt Worker page):
+  // shown in Source, tap opens it in the in-app browser and
+  // back returns here. Never auto-next/head/ExoPlayer.
+  final bool embed;
   // Per-stream headers (UA/Cookie the resolver proved with);
   // native scopes credentials to the stream/referer hosts.
   final Map<String, String> headers;
@@ -78,6 +84,28 @@ class MiniEpisodeData {
   final int episode;
   final int episodeTotal;
   final String meta;
+}
+
+/// One remembered episode queue (Ruposh 2026-12-29: আগের
+/// ২টা + পরের ২টা episode-এর link অনেক সময় মনে রাখবে)।
+/// Static so leaving and reopening the same series still
+/// switches instantly; keyed by title+poster+season+episode
+/// so a same-name different work never seats wrong links.
+class _EpCacheEntry {
+  const _EpCacheEntry(this.data, this.at);
+  final MiniEpisodeData data;
+  final DateTime at;
+  bool get playable =>
+      data.variants.any((MiniVariant v) => !v.loading);
+  bool get fresh {
+    // Signed stream URLs die: a playable queue is trusted
+    // 45 min, an empty (no such episode / resolve failed)
+    // answer only 5 min so a later retry can still find it.
+    final ttl = playable
+        ? const Duration(minutes: 45)
+        : const Duration(minutes: 5);
+    return DateTime.now().difference(at) < ttl;
+  }
 }
 
 /// One Cloudflare-blocked website on the old pp-vf row:
@@ -186,6 +214,8 @@ class MiniWatchScreen extends StatefulWidget {
     this.episode = 1,
     this.episodeTotal = 0,
     this.loadEpisode,
+    this.prefetchEpisode,
+    this.onEpisodeSeated,
     this.allowPreview = false,
   });
   final String title;
@@ -248,6 +278,22 @@ class MiniWatchScreen extends StatefulWidget {
   final int episodeTotal;
   final Future<MiniEpisodeData> Function(int season, int episode)?
       loadEpisode;
+
+  /// Background neighbour resolve (next/prev episodes ready
+  /// before the click, Ruposh 2026-12-29). MUST be side-effect
+  /// free: unlike [loadEpisode] it may not move the detail
+  /// page's episode state, emit into the variant feed, or
+  /// save continue-progress for an episode nobody watched.
+  /// Null = no background prefetch (visited-episode cache and
+  /// end-of-episode autoplay still work).
+  final Future<MiniEpisodeData> Function(int season, int episode)?
+      prefetchEpisode;
+
+  /// A cached/prefetched queue seated without [loadEpisode]:
+  /// the detail page syncs its episode state + continue
+  /// progress here, exactly as its loader would have.
+  final void Function(int season, int episode, String headSite)?
+      onEpisodeSeated;
   // Trailer page only: the chosen clip IS preview-class media,
   // so fullscreen must not drop it as an ad/preview (bridge
   // allowPreview, no shorts orientation/loop).
@@ -272,6 +318,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
   MethodChannel? _viewCh;
   Timer? _poll;
   Timer? _hideTimer;
+  final ScrollController _menuScroll = ScrollController();
   bool _controls = true;
   bool _wantPlay = true;
   bool _playing = false;
@@ -344,6 +391,224 @@ class _MiniWatchState extends State<MiniWatchScreen>
   int _epTotal = 0;
   int _epRangeStart = 1;
   String _meta = '';
+  // Episode link cache + neighbour prefetch (Ruposh
+  // 2026-12-29): next 2 ready before the click, prev 2 +
+  // next 2 remembered long, fast switching plays at once.
+  static final Map<String, _EpCacheEntry> _epCache =
+      <String, _EpCacheEntry>{};
+  static final Map<String, Future<MiniEpisodeData?>> _epInFlight =
+      <String, Future<MiniEpisodeData?>>{};
+  int _prefetchGen = 0;
+  String _prefetchFor = '';
+  bool _dataSaver = false;
+  bool _seatedFromCache = false;
+  bool _cacheRetryDone = false;
+  String _autoNextFor = '';
+
+  String _epKey(int season, int episode) =>
+      '${widget.title.trim().toLowerCase()}|${widget.poster}'
+      '|$season:$episode';
+
+  void _epStore(int season, int episode, MiniEpisodeData data) {
+    // ep 0 sentinel (prev-season last) stores under its
+    // alias plus the actual episode below; a bare 0 with no
+    // actual episode is nothing to remember.
+    if (episode < 0 || (episode == 0 && data.episode <= 0)) return;
+    _epCache[_epKey(season, episode)] =
+        _EpCacheEntry(data, DateTime.now());
+    // Actual episode the loader seated (ep 0 = season last)
+    // is the canonical key; the sentinel alias rides along.
+    if (data.episode > 0 && data.episode != episode) {
+      _epCache[_epKey(season, data.episode)] =
+          _EpCacheEntry(data, DateTime.now());
+    }
+    // Cap: oldest out beyond 24 remembered episodes.
+    while (_epCache.length > 24) {
+      String? oldestKey;
+      DateTime? oldestAt;
+      for (final e in _epCache.entries) {
+        if (oldestAt == null || e.value.at.isBefore(oldestAt)) {
+          oldestAt = e.value.at;
+          oldestKey = e.key;
+        }
+      }
+      if (oldestKey == null) break;
+      _epCache.remove(oldestKey);
+    }
+  }
+
+  _EpCacheEntry? _epCached(int season, int episode) {
+    final hit = _epCache[_epKey(season, episode)];
+    if (hit == null) return null;
+    if (!hit.fresh) {
+      _epCache.remove(_epKey(season, episode));
+      return null;
+    }
+    return hit;
+  }
+
+  /// Neighbour episodes in prefetch order: next, next+1,
+  /// prev, prev-1 — crossing season boundaries exactly like
+  /// the Prev/Next buttons (prev-season last = ep 0 sentinel
+  /// the loader resolves; second-last of a previous season
+  /// is unknowable here and is skipped, never guessed).
+  List<(int, int)> _epNeighbours() {
+    final out = <(int, int)>[];
+    void add(int s, int e) {
+      if (e < 0) return;
+      if (s == _season && e == _episode) return;
+      if (!out.contains((s, e))) out.add((s, e));
+    }
+
+    (int, int)? stepNext(int s, int e, int total) {
+      if (total <= 0 || e < total) return (s, e + 1);
+      final ns = _nextSeasonOf(s);
+      return ns == null ? null : (ns, 1);
+    }
+
+    final n1 = stepNext(_season, _episode, _epTotal);
+    if (n1 != null) {
+      add(n1.$1, n1.$2);
+      // Next+1 total is only known inside the same season.
+      final n2 = stepNext(
+          n1.$1, n1.$2, n1.$1 == _season ? _epTotal : 0);
+      if (n2 != null) add(n2.$1, n2.$2);
+    }
+    if (_episode > 1) {
+      add(_season, _episode - 1);
+      if (_episode > 2) {
+        add(_season, _episode - 2);
+      } else if (_prevSeason != null) {
+        add(_prevSeason!, 0);
+      }
+    } else if (_prevSeason != null) {
+      add(_prevSeason!, 0);
+    }
+    return out;
+  }
+
+  int? _nextSeasonOf(int season) {
+    int? best;
+    for (final sn in widget.seasons) {
+      if (sn > season && (best == null || sn < best)) best = sn;
+    }
+    return best;
+  }
+
+  /// The episode autoplay may move to at the end, or null.
+  /// Known-next only (total/season proof, or a prefetched
+  /// playable queue when the total is unknown): autoplay
+  /// must never walk into a nonexistent episode error page.
+  (int, int)? _autoNextTarget() {
+    if (widget.loadEpisode == null) return null;
+    if (_epTotal > 0 && _episode < _epTotal) {
+      return (_season, _episode + 1);
+    }
+    if (_epTotal > 0 && _episode >= _epTotal) {
+      final ns = _nextSeason;
+      return ns == null ? null : (ns, 1);
+    }
+    final hit = _epCached(_season, _episode + 1);
+    return (hit != null && hit.playable)
+        ? (_season, _episode + 1)
+        : null;
+  }
+
+  /// One neighbour resolve, deduped in-flight, cached on
+  /// land. Background only: the pure prefetch loader, never
+  /// the state-moving pick loader.
+  Future<MiniEpisodeData?> _fetchNeighbour(int season, int episode) {
+    final loader = widget.prefetchEpisode;
+    if (loader == null) return Future<MiniEpisodeData?>.value(null);
+    final key = _epKey(season, episode);
+    final running = _epInFlight[key];
+    if (running != null) return running;
+    final fut = () async {
+      try {
+        final data = await loader(season, episode)
+            .timeout(const Duration(seconds: 80));
+        _epStore(season, episode, data);
+        return data;
+      } catch (_) {
+        return null;
+      } finally {
+        _epInFlight.remove(key);
+      }
+    }();
+    _epInFlight[key] = fut;
+    return fut;
+  }
+
+  /// Arm neighbour prefetch for the episode on screen.
+  /// Sequential, one at a time, after first play, pausing
+  /// while the playing stream buffers: ready links must
+  /// never eat the current episode's bandwidth. Data saver
+  /// skips prefetch entirely (autoplay still resolves).
+  void _schedulePrefetch() {
+    if (widget.loadEpisode == null ||
+        widget.prefetchEpisode == null ||
+        _dataSaver) {
+      return;
+    }
+    final forKey = _epKey(_season, _episode);
+    if (_prefetchFor == forKey) return;
+    _prefetchFor = forKey;
+    final gen = ++_prefetchGen;
+    // Remember the episode on screen too (prev when the
+    // user moves forward), unless it seated from cache —
+    // re-storing would fake a fresh signed-URL age.
+    if (!_seatedFromCache &&
+        _variants.any((MiniVariant v) => !v.loading)) {
+      _epStore(
+          _season,
+          _episode,
+          MiniEpisodeData(
+            variants: List<MiniVariant>.of(_variants),
+            episode: _episode,
+            episodeTotal: _epTotal,
+            meta: _meta,
+          ));
+    }
+    final targets = _epNeighbours();
+    if (targets.isEmpty) return;
+    Future<void>(() async {
+      // Let the current episode settle into steady play.
+      await Future<void>.delayed(const Duration(seconds: 4));
+      for (final t in targets) {
+        if (!mounted || gen != _prefetchGen) return;
+        // Current stream buffering = it needs the whole
+        // line; wait (bounded) instead of competing.
+        var waited = 0;
+        while (mounted &&
+            gen == _prefetchGen &&
+            !_handedOff &&
+            _buffering &&
+            waited < 30) {
+          await Future<void>.delayed(const Duration(seconds: 2));
+          waited++;
+        }
+        if (!mounted || gen != _prefetchGen) return;
+        if (_buffering && !_handedOff) return;
+        final hit = _epCached(t.$1, t.$2);
+        if (hit != null && hit.playable) continue;
+        await _fetchNeighbour(t.$1, t.$2);
+        await Future<void>.delayed(
+            const Duration(milliseconds: 1500));
+      }
+    });
+  }
+
+  void _pauseFeed() {
+    _updatesSub?.cancel();
+    _updatesSub = null;
+  }
+
+  void _resumeFeed() {
+    if (_updatesSub == null && widget.variantUpdates != null) {
+      _updatesSub = widget.variantUpdates!().listen(_mergeVariants,
+          onError: (Object _) {});
+    }
+  }
   // Black-video watchdog: audio/position advance but no video
   // frame ever arrives (unsupported codec track, e.g. HEVC the
   // phone cannot decode) — ExoPlayer fires no error, so the
@@ -510,6 +775,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
       s.verifyRev?.addListener(_onVerifyRev);
     }
     _onVerifyRev();
+    getPref('dataSaver').then((String? v) {
+      _dataSaver = v == '1';
+    });
     getPref('aspect').then((String? v) {
       final int a = int.tryParse(v ?? '') ?? 0;
       final String mode =
@@ -566,9 +834,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
     _reportOpen = false;
     miniPlaybackActive = false;
     WidgetsBinding.instance.removeObserver(this);
+    _prefetchGen++;
     _poll?.cancel();
     _updatesSub?.cancel();
     _hideTimer?.cancel();
+    _menuScroll.dispose();
     _viewCh = null; // native side releases in PlatformView.dispose()
     super.dispose();
   }
@@ -707,7 +977,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
         out.add(v);
         continue;
       }
-      if (!v.url.startsWith('http') || _isLanding(v.url)) continue;
+      if (!v.url.startsWith('http') ||
+          (_isLanding(v.url) && !v.embed)) {
+        continue;
+      }
       // MovieLinkBD's 1DM download-guide ad mp4 sits on the title
       // page and page scans handed it over as the movie stream
       // (Bonolota Express played the guide). Never a server.
@@ -739,6 +1012,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
               status: v.status,
               uncensored: v.uncensored,
               loading: v.loading,
+              embed: v.embed,
               headers: v.headers,
               subs: v.subs,
             )
@@ -841,7 +1115,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
     // a green lower rung in the tail kept remounting ITSELF
     // on every variant emit, restarting buffering forever.
     final MiniVariant? head = merged
-        .where((MiniVariant v) => !v.loading && !_failed.contains(v.url))
+        .where((MiniVariant v) =>
+            !v.loading && !v.embed && !_failed.contains(v.url))
         .firstOrNull;
     // Rtally/MoviBD/MovieLinkBD quality rule (d54ba31): a
     // yellow seated 1080P row is tried before a green 720P
@@ -896,7 +1171,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
       } else {
         _variants = merged;
         final int next = merged.indexWhere(
-              (MiniVariant v) => !v.loading && !_failed.contains(v.url));
+              (MiniVariant v) =>
+              !v.loading && !v.embed && !_failed.contains(v.url));
         if (next >= 0) {
           _index = next;
           _reportShown = false;
@@ -987,7 +1263,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
       // real row still playing either. Only a return with
       // new playable rows replaces the queue below.
       final bool listAlive = list.any(
-          (MiniVariant v) => !v.loading && !_failed.contains(v.url));
+          (MiniVariant v) =>
+              !v.loading && !v.embed && !_failed.contains(v.url));
       final bool listPlayable =
           list.any((MiniVariant v) => !v.loading);
       bool reportWanted = false;
@@ -1117,6 +1394,12 @@ class _MiniWatchState extends State<MiniWatchScreen>
   void _switchTo(int i, {bool manual = false}) {
     if (i < 0 || i >= _variants.length || i == _index) return;
     if (_variants[i].loading) return; // spinner row, not a server
+    if (_variants[i].embed) {
+      // Manual tap only: embed player in-app, back returns to
+      // this watch page; playing stream/index untouched.
+      if (manual) browse(_variants[i].url, returnToCaller: true);
+      return;
+    }
     if (manual) _manualPick = true;
     _beginTrace(_variants[i]);
     _everPlayed = false;
@@ -1224,13 +1507,58 @@ class _MiniWatchState extends State<MiniWatchScreen>
     });
     if (!keepPosition) _send('pause');
     try {
-      // Anime episode resolve (queue+chain+landing) can pass
-      // 50s; discarding the landed queue then left the paused
-      // old episode on an error instead of the new episode.
-      final data =
-          await loader(season, episode).timeout(const Duration(seconds: 80));
+      // Ready-link cache (Ruposh 2026-12-29): a prefetched /
+      // remembered neighbour seats at once, click = play, no
+      // resolve wait. The variant feed is paused for a cached
+      // seat: its tail still belongs to the previous episode
+      // and must never merge wrong-episode rows into this
+      // queue. Refresh (keepPosition) always resolves fresh.
+      MiniEpisodeData? data;
+      bool fromCache = false;
+      if (!keepPosition) {
+        final hit = _epCached(season, episode);
+        if (hit != null && hit.playable) {
+          data = hit.data;
+          fromCache = true;
+        } else {
+          final running = _epInFlight[_epKey(season, episode)];
+          if (running != null) {
+            final landed = await running;
+            if (landed != null &&
+                landed.variants
+                    .any((MiniVariant v) => !v.loading)) {
+              data = landed;
+              fromCache = true;
+            }
+          }
+        }
+      }
+      if (fromCache) {
+        _pauseFeed();
+      } else {
+        _resumeFeed();
+        // Anime episode resolve (queue+chain+landing) can pass
+        // 50s; discarding the landed queue then left the paused
+        // old episode on an error instead of the new episode.
+        data = await loader(season, episode)
+            .timeout(const Duration(seconds: 80));
+        _epStore(season, episode, data);
+      }
+      final MiniEpisodeData seated = data!;
+      _seatedFromCache = fromCache;
+      _cacheRetryDone = false;
+      _prefetchFor = ''; // re-arm neighbours for the new episode
+      if (fromCache) {
+        final head = seated.variants
+            .where((MiniVariant v) => !v.loading)
+            .firstOrNull;
+        widget.onEpisodeSeated?.call(
+            season,
+            seated.episode > 0 ? seated.episode : episode,
+            head?.siteName ?? '');
+      }
       if (!mounted || gen != _loadGen) return;
-      List<MiniVariant> list = _dedupe(data.variants);
+      List<MiniVariant> list = _dedupe(seated.variants);
       // finalClear may have landed while resolving: its
       // spinners must not ride back in with this return (16).
       if (list.isNotEmpty &&
@@ -1241,14 +1569,14 @@ class _MiniWatchState extends State<MiniWatchScreen>
       bool reportWanted = false;
       setState(() {
         _loading = false;
-        if (data.episode > 0) {
-          _episode = data.episode;
+        if (seated.episode > 0) {
+          _episode = seated.episode;
           _epRangeStart = ((_episode - 1) ~/ 100) * 100 + 1;
         }
-        if (data.episodeTotal > 0) {
-          _epTotal = data.episodeTotal.clamp(0, 2000);
+        if (seated.episodeTotal > 0) {
+          _epTotal = seated.episodeTotal.clamp(0, 2000);
         }
-        if (data.meta.isNotEmpty) _meta = data.meta;
+        if (seated.meta.isNotEmpty) _meta = seated.meta;
         // Must-fix 9: a keepPosition Refresh whose re-resolve
         // transiently returns empty / spinner-only / only
         // proven-dead URLs must not set an error that
@@ -1551,6 +1879,29 @@ class _MiniWatchState extends State<MiniWatchScreen>
               '${Uri.tryParse(_current!.url)?.host ?? ''}');
         }
       }
+      // Neighbour links ready before the click + end-of-
+      // episode autoplay (Ruposh 2026-12-29). Series only
+      // (loadEpisode), never movie/JAV/shorts; mini loop is
+      // always off, so no Loop conflict here.
+      if (_playing && widget.loadEpisode != null) {
+        _schedulePrefetch();
+      }
+      if (st['ended'] == true &&
+          widget.loadEpisode != null &&
+          !_loading &&
+          _wantPlay &&
+          _error.isEmpty &&
+          _everPlayed &&
+          _durMs > 0 &&
+          _posMs >= _durMs - 2000) {
+        final target = _autoNextTarget();
+        final guard = '$_season:$_episode:${_current?.url ?? ''}';
+        if (target != null && _autoNextFor != guard) {
+          _autoNextFor = guard;
+          _pickEpisode(target.$1, target.$2);
+          return;
+        }
+      }
       // Background probes/preload throttle while this plays.
       miniPlaybackActive = _wantPlay &&
           _error.isEmpty &&
@@ -1733,7 +2084,9 @@ class _MiniWatchState extends State<MiniWatchScreen>
     if (singleSite) {
       for (var step = 1; step <= _variants.length; step++) {
         final i = (_index + step) % _variants.length;
-        if (!_variants[i].loading && !_failed.contains(_variants[i].url)) {
+        if (!_variants[i].loading &&
+            !_variants[i].embed &&
+            !_failed.contains(_variants[i].url)) {
           next = i;
           break;
         }
@@ -1744,7 +2097,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       for (var step = 1; step <= _variants.length; step++) {
         final i = (_index + step) % _variants.length;
         final v = _variants[i];
-        if (v.loading || _failed.contains(v.url)) continue;
+        if (v.loading || v.embed || _failed.contains(v.url)) continue;
         final int s = v.status ?? -1;
         if (tier == -1 ? (s == -1 || v.status == null) : s == tier) {
           next = i;
@@ -1755,6 +2108,18 @@ class _MiniWatchState extends State<MiniWatchScreen>
     }
     if (next >= 0) {
       _switchTo(next);
+    } else if (_seatedFromCache &&
+        !_cacheRetryDone &&
+        widget.loadEpisode != null &&
+        !_loading) {
+      // Remembered links died in the cache (signed URL
+      // expiry): evict and re-resolve this episode fresh
+      // once, silently — never a wrong episode, never a
+      // dead remembered queue left on screen.
+      _cacheRetryDone = true;
+      _seatedFromCache = false;
+      _epCache.remove(_epKey(_season, _episode));
+      _pickEpisode(_season, _episode, keepPosition: true);
     } else if (!_autoRefreshed &&
         (widget.refreshVariants != null ||
             widget.loadVariants != null ||
@@ -2748,14 +3113,17 @@ class _MiniWatchState extends State<MiniWatchScreen>
                     style: TextStyle(color: color, fontSize: 12.5))),
             if (mark != null) mark,
             if (value.isNotEmpty)
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 90),
-                child: Text(value,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                        color: selected ? _green : Colors.white60,
-                        fontSize: 12)),
+              Flexible(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 110),
+                  child: Text(value,
+                      maxLines: 1,
+                      textAlign: TextAlign.right,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          color: selected ? _green : Colors.white60,
+                          fontSize: 12)),
+                ),
               ),
             if (chevron)
               const Icon(Icons.chevron_right, size: 16, color: Colors.white70),
@@ -2771,7 +3139,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
 
   /// Old gear (pp-st): Play Speed, Audio, Subtitles, Quality,
   /// Mirror, Source in a small box above the settings button.
-  Widget _menuBox() {
+  Widget _menuBox({required double width, required double maxHeight}) {
     final cur = _current;
     final audios = <String>{
       for (final v in _variants)
@@ -3043,15 +3411,21 @@ class _MiniWatchState extends State<MiniWatchScreen>
       radius: 18,
       sigma: 16,
       child: Material(
-      color: const Color(0x8C16161A),
+      color: const Color(0x6616161A),
       shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
           side: const BorderSide(color: Colors.white12)),
       clipBehavior: Clip.antiAlias,
       child: SizedBox(
-        width: 220,
-        child: SingleChildScrollView(
-          key: ValueKey('menu-$_tab'),
+        width: width,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxHeight),
+          child: Scrollbar(
+            controller: _menuScroll,
+            thumbVisibility: true,
+            child: SingleChildScrollView(
+              controller: _menuScroll,
+              key: ValueKey('menu-$_tab'),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             if (_tab.isNotEmpty) ...[
               InkWell(
@@ -3070,8 +3444,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
               ),
               const Divider(height: 1, color: Colors.white12),
             ],
-            ...rows,
-          ]),
+              ...rows,
+              ]),
+            ),
+          ),
         ),
       ),
       ),
@@ -3087,6 +3463,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
   Future<void> _fullscreen() async {
     final cur = _current;
     if (cur == null || cur.loading || _handedOff) return;
+    // Arm neighbour prefetch before handoff: the tick poll
+    // stops while the main player owns playback, and its
+    // end-of-episode autoplay returns here for the ready link.
+    _schedulePrefetch();
     // Loading rows are Source spinners, never player queue
     // rows. Build + locate BEFORE handoff: an empty queue
     // clamp(0, -1) threw and wedged the mini handed-off (15).
@@ -3212,7 +3592,8 @@ class _MiniWatchState extends State<MiniWatchScreen>
       // alpha forced to 1; playing layout unchanged.
       backgroundColor: c.surface.withValues(alpha: 1),
       body: SafeArea(
-        child: LayoutBuilder(builder: (_, box) => Column(children: [
+        child: LayoutBuilder(builder: (_, box) => Stack(children: [
+          Column(children: [
           SizedBox(
             width: box.maxWidth,
             height: box.maxWidth * 9 / 16,
@@ -3354,20 +3735,28 @@ class _MiniWatchState extends State<MiniWatchScreen>
                   ),
                 if (_controls || _error.isNotEmpty || cur == null)
                   _overlay(cur),
-                if (_menu && _variants.isNotEmpty)
-                  Positioned(
-                    top: 6,
-                    right: 8,
-                    bottom: 54,
-                    child: Align(
-                        alignment: Alignment.bottomRight, child: _menuBox()),
-                  ),
               ]),
             ),
           ),
           // Own layer: poll/overlay repaints must not repaint
           // the title/description/episode list under the video.
           Expanded(child: RepaintBoundary(child: _below(cur, c))),
+          ]),
+          // Gear menu overlays the whole page, not just the 16:9
+          // video box: inside the video it had ~161dp for 192dp
+          // of rows, so Mirror/Source were cut off under the
+          // seek bar (Ruposh screenshot 2026-12-29). Width and
+          // height follow the screen; long submenus scroll with
+          // a visible thumb, nothing is clipped silently.
+          if (_menu && _variants.isNotEmpty)
+            Positioned(
+              top: 6,
+              right: 8,
+              child: _menuBox(
+                width: (box.maxWidth - 24).clamp(220.0, 264.0),
+                maxHeight: (box.maxHeight - 16).clamp(180.0, 360.0),
+              ),
+            ),
         ])),
       ),
     ),
@@ -3396,7 +3785,21 @@ class _MiniWatchState extends State<MiniWatchScreen>
         // 2026-12-27): system back / swipe-back still pops
         // this route exactly as before.
         const Spacer(),
-        if (cur != null || _variants.isNotEmpty) ...[
+        if (cur != null || _variants.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+            child: LiquidGlass(
+              radius: 18,
+              sigma: 14,
+              child: Material(
+                color: const Color(0x4516161A),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(18),
+                    side: const BorderSide(color: Colors.white12)),
+                clipBehavior: Clip.antiAlias,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
           // Progress ABOVE the control row, thin, small gap
           // between the two rows (Ruposh 2026-12-27): 14dp
           // slider row + 34dp control row, 2dp track; seek
@@ -3458,7 +3861,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       cur == null ? null : _fullscreen),
                 ]),
           ),
-        ],
+                  ]),
+                ),
+              ),
+            ),
+          ),
       ]),
     );
   }

@@ -33,7 +33,12 @@ class BrowserActivity : ComponentActivity() {
             WindowInsetsCompat.CONSUMED
         }
         setContentView(root)
-        browser.configure(JSONObject().put("open", url).put("hideAddress", hideBar).toString())
+        // autoPlay (Sports embeds): the page runs hidden, stream
+        // detection finds the signed playlist, Onair's player
+        // plays it — the website is never shown as the player.
+        browser.configure(JSONObject().put("open", url).put("hideAddress", hideBar)
+            .put("auto", intent.getBooleanExtra("autoPlay", false))
+            .put("title", intent.getStringExtra("title").orEmpty()).toString())
         if (intent.getBooleanExtra("undercover", false)) browser.openUndercover()
         if (url.isNotEmpty() && !hideBar) browser.openUrl(url)
         // Verify detour: back returns straight to the caller page
@@ -52,12 +57,22 @@ class BrowserActivity : ComponentActivity() {
     }
 
     private fun play(url: String, ref: String, ua: String, title: String) {
+        // Handshake-bound playlists (DAMITV Sports) set a cookie
+        // on the stream host while the embed page runs; the
+        // native player needs it too, scoped to that host by
+        // PlayerActivity's header filter.
+        val headers = HashMap(mapOf("User-Agent" to ua))
+        try {
+            android.webkit.CookieManager.getInstance().getCookie(url)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { headers["Cookie"] = it }
+        } catch (_: Throwable) {}
         startActivity(Intent(this, PlayerActivity::class.java)
             .putStringArrayListExtra("urls", arrayListOf(url))
             .putStringArrayListExtra("names", arrayListOf(title))
             .putExtra("index", 0)
             .putExtra("referer", ref)
-            .putExtra("headers", HashMap(mapOf("User-Agent" to ua))))
+            .putExtra("headers", headers))
     }
 
     override fun onPause() {

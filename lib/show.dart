@@ -851,6 +851,12 @@ class _ShowScreenState extends State<ShowScreen> {
   // flash for a query that has not run yet (box DA, results
   // 'D Nothing found').
   String _pendingQuery = '';
+  // Typing lag (Ruposh 2026-12-29): every keystroke setState()d
+  // the whole Show page (results grid + poster cards rebuilt
+  // per letter). The heading/spinner now follow this notifier
+  // alone; the page rebuilds once, when the debounced query
+  // actually lands.
+  final ValueNotifier<int> _pendingTick = ValueNotifier<int>(0);
   bool get _searchPending =>
       _pendingQuery.trim() != query.trim();
   // Old hero slider (nfHeroSet/nfSliderStart): up to 10 slides,
@@ -1002,6 +1008,10 @@ class _ShowScreenState extends State<ShowScreen> {
           () => tmdbRowItems(row.path, row.type, adult: adult));
   String _searchKey = '';
   List<ShowItem> _searchCache = const [];
+  // mergeApiSearchResults ran on EVERY build (dedupe/sort over
+  // catalogue+API rows); memoised on the exact inputs.
+  String _mergedKey = '';
+  List<ShowItem> _mergedCache = const [];
   // Inline JAV / Adult Content results: the kind dropdown only
   // sets the scope and the search stays on this Show page (it
   // used to push the JAV hub / Western page the moment a kind
@@ -1481,6 +1491,7 @@ class _ShowScreenState extends State<ShowScreen> {
     _rebuildTimer?.cancel();
     _heroTimer?.cancel();
     _heroTick.dispose();
+    _pendingTick.dispose();
     _heroPage.dispose();
     searchBox.dispose();
     super.dispose();
@@ -2890,8 +2901,14 @@ class _ShowScreenState extends State<ShowScreen> {
       WidgetsBinding.instance.addPostFrameCallback(
           (_) => _runApiSearch(searchKind, query.trim()));
     }
-    final results = mergeApiSearchResults(
-        _searchCache, _apiKey == apiKey ? _apiResults : const <ShowItem>[]);
+    final String mergedKey =
+        '$sKey|${_apiKey == apiKey ? identityHashCode(_apiResults) : 0}';
+    if (_mergedKey != mergedKey) {
+      _mergedKey = mergedKey;
+      _mergedCache = mergeApiSearchResults(_searchCache,
+          _apiKey == apiKey ? _apiResults : const <ShowItem>[]);
+    }
+    final results = _mergedCache;
     final List<JavItem> adultShown = _adultShown;
     // CustomScrollView + SliverGrid: the search GridView was
     // shrinkWrap inside a ListView, building all 60 poster cards
@@ -2915,7 +2932,9 @@ class _ShowScreenState extends State<ShowScreen> {
       // covering them (problem 67); wider cache while searching
       // so scroll-back does not rebuild placeholder cards (69).
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      cacheExtent: query.trim().isNotEmpty ? 1400 : 600,
+      // 1400 built/decoded far-offscreen poster cards on every
+      // search rebuild; 800 still covers scroll-back.
+      cacheExtent: query.trim().isNotEmpty ? 800 : 600,
       slivers: [
         SliverPadding(
           padding: EdgeInsets.fromLTRB(14, pad.top + 14, 14, 0),
@@ -2976,14 +2995,18 @@ class _ShowScreenState extends State<ShowScreen> {
                     });
                     return;
                   }
-                  // Heading follows the box at once (problem 68);
-                  // only the catalogue scan stays debounced, and
-                  // 120ms keeps it feeling typed, not lagged.
+                  // Heading follows the box at once (problem 68)
+                  // via _pendingTick only — no whole-page
+                  // setState per keystroke (typing lag,
+                  // 2026-12-29). 280ms debounce: cat.search is a
+                  // synchronous ~88k catalogue scan in build, so
+                  // at 120ms fast typing still paid it mid-word.
                   if (_pendingQuery != v) {
-                    setState(() => _pendingQuery = v);
+                    _pendingQuery = v;
+                    _pendingTick.value++;
                   }
                   _searchDebounce =
-                      Timer(const Duration(milliseconds: 120), () {
+                      Timer(const Duration(milliseconds: 280), () {
                     if (mounted && query != v.trim()) {
                       setState(() => query = v.trim());
                     }
@@ -3017,10 +3040,10 @@ class _ShowScreenState extends State<ShowScreen> {
             const SizedBox(width: 8),
             // Old kind dropdown next to the search box. Hidden on
             // the Anime tab: its search scope is fixed to Anime.
-            PopupMenuButton<String>(
-              // Menu drops under the chip, never over the box
-              // (problem 67).
-              position: PopupMenuPosition.under,
+            GlassMenuButton<String>(
+              // Liquid-glass dropdown (Ruposh 2026-12-29): menu
+              // drops under the chip, selected highlight stays
+              // INSIDE the glass box, light black tint kept.
               initialValue: searchKind,
               onSelected: (kind) {
                 // Picking a kind only sets the scope; it never
@@ -3042,12 +3065,25 @@ class _ShowScreenState extends State<ShowScreen> {
                   query = searchBox.text.trim();
                 });
               },
-              itemBuilder: (_) => [
+              items: [
                 for (final k in const [
                   'Movie / Series', 'Anime', 'JAV', 'Adult Content',
                   'Adult Web Series',
                 ])
-                  PopupMenuItem(value: k, child: Text(k)),
+                  GlassMenuItem(
+                      value: k,
+                      child: Row(children: [
+                        SizedBox(
+                            width: 22,
+                            child: k == searchKind
+                                ? const Icon(Icons.check, size: 16)
+                                : null),
+                        Text(k,
+                            style: TextStyle(
+                                fontWeight: k == searchKind
+                                    ? FontWeight.w700
+                                    : FontWeight.w400)),
+                      ])),
               ],
               // Compact chip label: 'Adult Web Series' at full
               // width squeezed the field until its placeholder
@@ -3107,16 +3143,21 @@ class _ShowScreenState extends State<ShowScreen> {
           SliverPadding(
             padding: const EdgeInsets.symmetric(horizontal: 14),
             sliver: SliverToBoxAdapter(
-                child: Row(children: [
-              Expanded(
-                  child: _heading(
-                      'Results: ${_searchPending ? _pendingQuery.trim() : query.trim()}')),
-              if (_searchPending || _adultBusy || _adultMoreBusy || _apiBusy)
-                const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2)),
-            ])),
+                child: ValueListenableBuilder<int>(
+              valueListenable: _pendingTick,
+              builder: (_, __, ___) => Row(children: [
+                Expanded(
+                    child: _heading(
+                        'Results: ${_searchPending ? _pendingQuery.trim() : query.trim()}')),
+                if (_searchPending ||
+                    _adultBusy ||
+                    _adultMoreBusy ||
+                    _apiBusy)
+                  const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2)),
+              ]))),
           ),
           if (searchKind == 'Adult Content' &&
               AdultGate.open &&
@@ -3198,7 +3239,8 @@ class _ShowScreenState extends State<ShowScreen> {
                             post: _pordaxResults[i - _adultResults.length]);
                       }
                       final it = adultShown[i];
-                      _prefetchAdultPosters(adultShown, i + 4);
+                      if (!_searchPending)
+                        _prefetchAdultPosters(adultShown, i + 4);
                       final String dur = _searchDurLabel(it.durationSec);
                       final String src = it.siteName.isNotEmpty
                           ? it.siteName
@@ -3314,7 +3356,7 @@ class _ShowScreenState extends State<ShowScreen> {
                         context, gridCols(context, target: 115), 16)),
                 delegate: SliverChildBuilderDelegate(
                   (_, i) {
-                    _prefetchPosters(results, i + 9);
+                    if (!_searchPending) _prefetchPosters(results, i + 9);
                     return RepaintBoundary(
                         child: _posterCard(results[i],
                             width: _posterCellWidth(
@@ -4122,6 +4164,11 @@ int _qualityBucket((ShowSource, StreamOption) v) {
 
 int _queueCompare((ShowSource, StreamOption) a,
     (ShowSource, StreamOption) b, Map<(ShowSource, StreamOption), int> order) {
+  // API embed rows are selectable in Source but never the
+  // auto-play head: every ready stream ranks ahead of them.
+  final aEmbed = isApiEmbedOption(a.$2);
+  final bEmbed = isApiEmbedOption(b.$2);
+  if (aEmbed != bEmbed) return aEmbed ? 1 : -1;
   final aDeepto = a.$1.site == 'deeptoplay' && a.$2.status != 0;
   final bDeepto = b.$1.site == 'deeptoplay' && b.$2.status != 0;
   if (aDeepto != bDeepto) return aDeepto ? -1 : 1;
@@ -4368,7 +4415,15 @@ class _ShowDetailState extends State<ShowDetail> {
     final pairs = <(ShowSource, StreamOption)>[];
     final seenFamily = <String>{};
     void addPair(ShowSource src, StreamOption o) {
-      if (!o.isReadyStream || isAdStreamUrl(o.url)) return;
+      // API embed fallback (VidLink/AnimeSalt) is not a ready
+      // stream, but it IS a selectable Source row: excluding
+      // it here was why VidLink showed in Where yet never in
+      // mini Source (King, phone 2026-12-29). It ranks last
+      // (_queueCompare) and mini opens it in-app on tap only.
+      if ((!o.isReadyStream && !isApiEmbedOption(o)) ||
+          isAdStreamUrl(o.url)) {
+        return;
+      }
       if (!seenFamily.add(streamFamilyKey(src.site, o))) return;
       pairs.add((src, o));
     }
@@ -4654,6 +4709,31 @@ class _ShowDetailState extends State<ShowDetail> {
           ));
     }
     list = _dedupeShowSources(list);
+    // Identity (King 2026, phone 2026-12-29): a dated movie
+    // card with NO catalogue row dated near its year, only
+    // undated rows, is ambiguous — MLBD's undated 'King' is
+    // the old King No.1, not the 2026 film, yet it seated as
+    // Best match and auto-played. When an API row (exact
+    // title+year match server-side) exists, undated catalogue
+    // rows demote behind it: still in Where/Source, manually
+    // selectable, never the auto-play head. No API row = the
+    // undated row is the only evidence and stays (legit
+    // undated-only titles keep playing).
+    final cardYear = showYearOf(widget.item.year);
+    if (widget.item.type == 'movie' &&
+        cardYear > 0 &&
+        list.any((x) => isApiSite(x.site)) &&
+        !list.any((x) =>
+            !isApiSite(x.site) &&
+            showYearOf(x.year) > 0 &&
+            (showYearOf(x.year) - cardYear).abs() <= 1)) {
+      list = <ShowSource>[
+        for (final x in list)
+          if (isApiSite(x.site) || showYearOf(x.year) > 0) x,
+        for (final x in list)
+          if (!isApiSite(x.site) && showYearOf(x.year) == 0) x,
+      ];
+    }
     setState(() {
       sources = list;
       selected = list.isEmpty ? null : list.first;
@@ -4939,18 +5019,22 @@ class _ShowDetailState extends State<ShowDetail> {
       // The selected source is the main resolve's job; resolving it
       // here too doubled the same website fetches and raced itself.
       if (identical(src, selected)) continue;
-      // VidLink direct resolve is unproven (encrypted-id relay
-      // timed out live): its row is selectable and auto-next
-      // may try it, but pre-resolve must not burn a pool worker
-      // on it for every movie detail. Proven API anime lanes
-      // pre-resolve like any website.
-      if (src.site == 'apividlink') continue;
+      // API rows pre-resolve like any website (King, phone
+      // 2026-12-29: VidLink was skipped here, so it never
+      // resolved, never entered _optsCache, and mini Source
+      // never showed it while Where did). One Worker call per
+      // provider, bounded by apiResolveSource's own timeout.
       if ((perSite[src.site] ?? 0) >= 2) continue;
       // Anime titles span 7 websites (5 anime + ToonWorld +
       // MLBD); the 6-site cap silently dropped the last one
       // from Source (phone 2026-12-26).
       final siteCap = _isAnimeTitle ? 8 : 6;
-      if (perSite.length >= siteCap && !perSite.containsKey(src.site)) {
+      // API providers never count against the website cap:
+      // seated after the 3rd group, VidLink fell past the cap
+      // on many-site titles and vanished from Source again.
+      if (!isApiSite(src.site) &&
+          perSite.length >= siteCap &&
+          !perSite.containsKey(src.site)) {
         continue;
       }
       perSite[src.site] = (perSite[src.site] ?? 0) + 1;
@@ -5540,6 +5624,35 @@ class _ShowDetailState extends State<ShowDetail> {
                   loadEpisode: widget.item.isMovieFamily
                       ? null
                       : (sn, ep) => _miniEpisode(sn, ep),
+                  // Neighbour prefetch (Ruposh 2026-12-29):
+                  // pure resolve only — never moves this
+                  // detail's episode state, feed, or continue
+                  // progress for an unwatched episode.
+                  prefetchEpisode: widget.item.isMovieFamily
+                      ? null
+                      : (sn, ep) => _resolveEpisodePure(sn, ep,
+                          saveProgress: false),
+                  // Cached seat syncs detail episode + continue
+                  // exactly as the loader path would have.
+                  onEpisodeSeated: (sn, ep, headSite) {
+                    if (sn == widget.item.entrySeason || sn <= 0) {
+                      episode = ep;
+                    }
+                    final src = sources
+                        .where((s) => s.siteName == headSite)
+                        .firstOrNull;
+                    saveContinue(ContinueEntry(
+                        title: widget.item.title,
+                        year: widget.item.year,
+                        type: widget.item.type,
+                        poster: poster,
+                        site: src?.site ?? '',
+                        pageUrl: src?.pageUrl ?? '',
+                        episode: ep,
+                        season: sn,
+                        updated:
+                            DateTime.now().millisecondsSinceEpoch));
+                  },
                   loadVariants: () =>
                       _miniVariants(first: first, firstSource: selected),
                   variantUpdates: () => _variantFeed.stream,
@@ -5677,6 +5790,19 @@ class _ShowDetailState extends State<ShowDetail> {
             sources.map((x) => x.site).toSet().length),
       );
     }
+    return _resolveEpisodePure(season, ep, saveProgress: true);
+  }
+
+  /// Side-effect-free episode resolve (the old cross-season
+  /// lane, now also the neighbour-prefetch lane, Ruposh
+  /// 2026-12-29): catalogue sources for that season in
+  /// priority order, API rows seated, landing embeds resolved
+  /// to files, proven servers first. Touches no detail
+  /// episode state and emits nothing into the variant feed;
+  /// continue-progress saves only on a real pick
+  /// ([saveProgress]), never for a prefetched neighbour.
+  Future<MiniEpisodeData> _resolveEpisodePure(int season, int ep,
+      {required bool saveProgress}) async {
     final cat = ShowCatalogue.loaded ?? await ShowCatalogue.load();
     var list = cat.sourcesFor(widget.item.title,
         year: widget.item.year,
@@ -5784,7 +5910,9 @@ class _ShowDetailState extends State<ShowDetail> {
       for (var i = 0; i < jobs.length; i++)
         if (outcomes[i] != null)
           for (final o in outcomes[i]!.options)
-            if (o.isPlayable && !isAdStreamUrl(o.url)) (jobs[i].$1, o),
+            if ((o.isPlayable || isApiEmbedOption(o)) &&
+                !isAdStreamUrl(o.url))
+              (jobs[i].$1, o),
     ];
     // Landing embeds resolve to their file or drop out,
     // partial at the remaining overall budget.
@@ -5825,6 +5953,7 @@ class _ShowDetailState extends State<ShowDetail> {
     final probeDone = Completer<void>();
     var probesLeft = 0;
     for (final v in pairs.take(12)) {
+      if (isApiEmbedOption(v.$2)) continue; // embed: no probe
       if (v.$2.status != -1 &&
           !(v.$2.status == 1 && v.$2.probeAttempts < 2)) {
         continue;
@@ -5854,7 +5983,7 @@ class _ShowDetailState extends State<ShowDetail> {
       for (var i = 0; i < pairs.length; i++) pairs[i]: i
     };
     pairs.sort((a, b) => _queueCompare(a, b, order));
-    if (pairs.isNotEmpty) {
+    if (pairs.isNotEmpty && saveProgress) {
       await saveContinue(ContinueEntry(
           title: widget.item.title,
           year: widget.item.year,
@@ -5877,7 +6006,10 @@ class _ShowDetailState extends State<ShowDetail> {
             audio: showAudioLabel(v.$1, v.$2),
             quality: v.$2.quality,
             referer: v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl,
-            status: v.$2.status,
+            // Embed rows: yellow honest (unprobed landing),
+            // never green; mini tap opens the embed in-app.
+            status: isApiEmbedOption(v.$2) ? 1 : v.$2.status,
+            embed: isApiEmbedOption(v.$2),
           ),
       ],
       episodeTotal: total,
@@ -6306,7 +6438,8 @@ class _ShowDetailState extends State<ShowDetail> {
             // the previous server's page URL to a different host.
             referer:
                 v.$2.referer.isNotEmpty ? v.$2.referer : v.$1.pageUrl,
-            status: v.$2.status,
+            status: isApiEmbedOption(v.$2) ? 1 : v.$2.status,
+            embed: isApiEmbedOption(v.$2),
             // Proven subtitle tracks (API Worker VTT proxy):
             // gear menu + overlay read MiniVariant.subs.
             subs: <MiniSub>[
@@ -6351,7 +6484,11 @@ class _ShowDetailState extends State<ShowDetail> {
       final seenFamily = <String>{};
       void addVariant(ShowSource src, StreamOption x,
           {bool manual = false}) {
-        if ((x.isDownload && !x.isDirect) || variants.length >= 60) {
+        // API embed fallback seats as a selectable Source row
+        // (mini opens it in-app on tap, never auto-next/head);
+        // other download/landing rows stay out as before.
+        if (((x.isDownload && !x.isDirect) && !isApiEmbedOption(x)) ||
+            variants.length >= 60) {
           return;
         }
         if (isAdStreamUrl(x.url)) return; // ad/preview never queued
@@ -6941,7 +7078,7 @@ class _ShowDetailState extends State<ShowDetail> {
   }
 
   Future<void> _pickSource() async {
-    final picked = await showModalBottomSheet<ShowSource>(
+    final picked = await showGlassMenuSheet<ShowSource>(
       context: context,
       builder: (sheet) => ConstrainedBox(
         constraints:
@@ -7195,7 +7332,7 @@ class _ShowDetailState extends State<ShowDetail> {
             child: ClipOval(
               child: LiquidGlass(radius: 999, sigma: 14,
                 child: Material(
-                  color: Colors.black.withValues(alpha: .38),
+                  color: Colors.black.withValues(alpha: .26),
                   child: IconButton(
                     tooltip: tr('Close'),
                     icon: const Icon(Icons.close, color: Colors.white),

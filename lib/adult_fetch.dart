@@ -2237,6 +2237,10 @@ const Set<String> _hardTagWords = <String>{
   'arrives', 'arrived', 'returns', 'returned', 'enters',
   'entered', 'visits', 'visited', 'joins', 'joined',
   'discovers', 'discovered', 'realizes', 'realized',
+  // NHDTB-724 (Ruposh 2026-12-29): a capped long title's tail
+  // "...Aphrodisiac Crashed" posed as an actress with a letter
+  // circle. These words are never a person's name.
+  'aphrodisiac', 'crashed', 'gangimari',
 };
 
 /// Is [name] plausibly a real person, not a tag/category phrase?
@@ -3696,13 +3700,16 @@ const Set<String> _junkTitles = <String>{
 final Map<String, String> _cleanTitleCache = <String, String>{};
 
 String cleanListingTitle(String raw,
-    {String siteName = '', String code = ''}) {
+    {String siteName = '', String code = '', bool uncapped = false}) {
   // Card builds call this per frame; memoise by raw+site+code.
-  final String key = '$siteName\u0000$code\u0000$raw';
+  // [uncapped] is the detail page's Read More form: the full
+  // cleaned title, no 140-char cap (Ruposh 2026-12-29: Read
+  // More expanded to the same capped text, NHDTB-724).
+  final String key = '$siteName\u0000$code\u0000$uncapped\u0000$raw';
   final String? hit = _cleanTitleCache[key];
   if (hit != null) return hit;
-  final String out =
-      _cleanListingTitle(raw, siteName: siteName, code: code);
+  final String out = _cleanListingTitle(raw,
+      siteName: siteName, code: code, uncapped: uncapped);
   if (_cleanTitleCache.length > 4000) _cleanTitleCache.clear();
   _cleanTitleCache[key] = out;
   return out;
@@ -3827,7 +3834,7 @@ String _stripWesternJunk(String t) {
 }
 
 String _cleanListingTitle(String raw,
-    {String siteName = '', String code = ''}) {
+    {String siteName = '', String code = '', bool uncapped = false}) {
   // An <img onerror="$(this).append(' No image ')"> attribute leaked
   // into some titles: page script, never a title.
   if (raw.contains(r'$(this)')) return '';
@@ -4215,7 +4222,9 @@ String _cleanListingTitle(String raw,
   // Keyword-stuffed western titles ran to 12 lines on the detail
   // page (Part6/83): cap at a word boundary. Cards already
   // ellipsise at 2 lines; this bounds every other surface.
-  if (t.length > 140) {
+  // The detail Read More form passes uncapped and gets the
+  // whole title; collapsed surfaces keep the cap + ellipsis.
+  if (!uncapped && t.length > 140) {
     final int cut = t.lastIndexOf(' ', 140);
     t = '${t.substring(0, cut >= 100 ? cut : 140).trim()}…';
   }

@@ -1,8 +1,12 @@
 import 'i18n.dart';
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui';
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart'
+    show SpringDescription, SpringSimulation, Tolerance;
+import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:flutter/services.dart';
 import 'adult.dart' show AdultGate, adultSettingsBuilder, showAdultPinDialog;
 import 'ai_slop.dart';
@@ -785,10 +789,80 @@ class _NavBar extends StatefulWidget {
   State<_NavBar> createState() => _NavBarState();
 }
 
-class _NavBarState extends State<_NavBar> {
+class _NavBarState extends State<_NavBar>
+    with SingleTickerProviderStateMixin {
   final _scroll = ScrollController();
   double _itemW = 0;
   bool _revealQueued = false;
+
+  // Liquid bubble (Ruposh 2026-12-29): the selected capsule is
+  // NOT inside the active button any more (that teleported it).
+  // It is one overlay in scroll-content coordinates whose
+  // position, in tab units, springs to the tapped tab —
+  // butter-smooth slide, never appear/disappear. Mid-flight it
+  // stretches along the travel direction and thins vertically
+  // like a liquid droplet, then settles back to the full
+  // capsule. Stretch follows the spring velocity, so a far
+  // tab stretches more than a neighbour, and a fast re-tap
+  // re-aims the spring from wherever the bubble currently is
+  // (position + velocity carried over, no jump, no stuck).
+  // Only the capsule transform animates; the existing bar
+  // LiquidGlass blur/shader is untouched (no per-frame blur).
+  late final AnimationController _bubble =
+      AnimationController.unbounded(vsync: this, value: widget.index * 1.0)
+        ..addListener(_trackBubble)
+        ..addStatusListener(_bubbleStatus);
+  double _bubbleVel = 0; // tabs/sec, smoothed
+  double _stretch = 0; // 0 = resting capsule shape
+  double _lastBubble = 0;
+  Duration? _lastTick;
+
+  void _trackBubble() {
+    final now = SchedulerBinding.instance.currentFrameTimeStamp;
+    final last = _lastTick;
+    _lastTick = now;
+    if (last == null) {
+      _lastBubble = _bubble.value;
+      return;
+    }
+    final dt = (now - last).inMicroseconds / 1e6;
+    if (dt <= 0 || dt > 0.1) {
+      _lastBubble = _bubble.value;
+      return;
+    }
+    final v = (_bubble.value - _lastBubble) / dt;
+    _lastBubble = _bubble.value;
+    // Frame-rate independent smoothing (60/120Hz same feel).
+    final a = 1 - math.exp(-dt * 22);
+    _bubbleVel += (v - _bubbleVel) * a;
+    final speed = (_bubbleVel.abs() / 24).clamp(0.0, 1.0);
+    final target = 0.42 * math.sqrt(speed);
+    _stretch += (target - _stretch) * a;
+  }
+
+  void _bubbleStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed ||
+        status == AnimationStatus.dismissed) {
+      // Settle exactly on the resting capsule: no leftover
+      // stretch, no fractional position.
+      _bubbleVel = 0;
+      _stretch = 0;
+      _lastTick = null;
+      if (mounted) setState(() {});
+    }
+  }
+
+  void _slideBubble() {
+    // Damping ratio ~0.84: quick liquid settle with the
+    // faintest overshoot, ~0.4-0.5s for a neighbour tab.
+    _bubble.animateWith(SpringSimulation(
+      const SpringDescription(mass: 1, stiffness: 170, damping: 22),
+      _bubble.value,
+      widget.index * 1.0,
+      _bubbleVel,
+      tolerance: const Tolerance(distance: 0.001, velocity: 0.01),
+    ));
+  }
 
   // Button widgets cached per tab: every shell rebuild (each tab
   // tap) recreated all 13 buttons, so the ListView rebuilt every
@@ -825,6 +899,7 @@ class _NavBarState extends State<_NavBar> {
 
   @override
   void dispose() {
+    _bubble.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -832,7 +907,10 @@ class _NavBarState extends State<_NavBar> {
   @override
   void didUpdateWidget(_NavBar old) {
     super.didUpdateWidget(old);
-    if (old.index != widget.index) _reveal();
+    if (old.index != widget.index) {
+      _slideBubble();
+      _reveal();
+    }
   }
 
   void _reveal() {
@@ -880,7 +958,31 @@ class _NavBarState extends State<_NavBar> {
         });
       }
       _itemW = w;
-      return ListView.builder(
+      // Bubble behind the buttons (icons/labels paint over it,
+      // exactly as when the capsule lived inside the button),
+      // positioned in scroll-content coordinates minus the
+      // scroll offset, so it rides the sideways scroll and
+      // slides between tabs at the same time without breaking.
+      final bubble = AnimatedBuilder(
+        animation: Listenable.merge([_bubble, _scroll]),
+        builder: (context, _) {
+          final offset = _scroll.hasClients ? _scroll.offset : 0.0;
+          final centre = (_bubble.value + 0.5) * w - offset;
+          final bw = (w - 4) * (1 + _stretch);
+          final bh = box.maxHeight * (1 - 0.55 * _stretch);
+          return Positioned(
+            left: centre - bw / 2,
+            top: (box.maxHeight - bh) / 2,
+            width: bw,
+            height: bh,
+            child: IgnorePointer(child: _Capsule(dark: dark)),
+          );
+        },
+      );
+      return Stack(children: [
+        bubble,
+        Positioned.fill(
+          child: ListView.builder(
         controller: _scroll,
         scrollDirection: Axis.horizontal,
         // Clamping, not bouncing: overscroll at the first/last
@@ -897,8 +999,10 @@ class _NavBarState extends State<_NavBar> {
         // icon only, label below it outside the circle (Gaming
         // frame). The old 60x50 capsule around icon+label read as
         // a rounded rectangle and crowded the neighbour label.
-        itemBuilder: (_, i) => _button(i, dark),
-      );
+            itemBuilder: (_, i) => _button(i, dark),
+          ),
+        ),
+      ]);
     });
     // Lite/Balanced: no backdrop blur at all, just a solid/translucent bar.
     if (gfx != 'high' || style != 'liquid') {
@@ -992,7 +1096,7 @@ class _NavBarState extends State<_NavBar> {
                     // (problem 37). Blur sigma stays 12 (perf);
                     // opacity does the readability work, glass
                     // look kept.
-                    color: c.surface.withValues(alpha: dark ? .46 : .62),
+                    color: c.surface.withValues(alpha: dark ? .27 : .45), // glass fix2: tint down, centre sharp; icon shadow keeps bright-poster readability
                     gradient: LinearGradient(
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
@@ -1136,25 +1240,50 @@ class _Capsule extends StatelessWidget {
     }
     // Old #nav [aria-current]: white .12 fill, radius 20,
     // inset top gloss .3 — a capsule around icon+label.
-    return CustomPaint(
+    // Bright-poster proof (Ruposh 2026-12-29): over a yellow
+    // poster the white fill washed out and the selected tab
+    // vanished into the glass. A hairline rim + soft dark
+    // shadow under the capsule keeps its edge readable on
+    // bright art without making the glass itself opaque.
+    // Real glass bubble (fix2): the capsule refracts the
+    // backdrop through the same LiquidGlass shader as the bar
+    // instead of a flat white gradient wash. It rides the
+    // existing spring slide; LiquidGlass re-measures while it
+    // moves, so the bend travels with the bubble.
+    return LiquidGlass(
+      radius: 20,
+      sigma: 8,
+      thickness: 16,
+      child: CustomPaint(
       foregroundPainter: GlassEdge(20, dark: dark),
       child: DecoratedBox(
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(20),
+          border: Border.all(
+              color: dark
+                  ? Colors.white.withValues(alpha: .38)
+                  : Colors.black.withValues(alpha: .10)),
+          boxShadow: [
+            BoxShadow(
+                color: Colors.black.withValues(alpha: dark ? .28 : .12),
+                blurRadius: 8,
+                offset: const Offset(0, 2)),
+          ],
           gradient: LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
             colors: dark
                 ? [
-                    Colors.white.withValues(alpha: .24),
-                    Colors.white.withValues(alpha: .15),
+                    Colors.white.withValues(alpha: .16),
+                    Colors.white.withValues(alpha: .07),
                   ]
                 : [
-                    Colors.white.withValues(alpha: .85),
                     Colors.white.withValues(alpha: .55),
+                    Colors.white.withValues(alpha: .30),
                   ],
           ),
         ),
+      ),
       ),
     );
   }
@@ -1207,10 +1336,34 @@ class _NavButtonState extends State<_NavButton> {
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
     // Brutalism and Maximalism use a solid tab, so its icon is inverted.
-    final solidTab = const ['brut', 'maxi'].contains(styleOf(context));
+    final style = styleOf(context);
+    final solidTab = const ['brut', 'maxi'].contains(style);
+    // Liquid glass over bright posters (Ruposh 2026-12-29):
+    // the grey inactive colour (#A29F97) and off-white active
+    // washed out through the glass. Brighter ink alone is
+    // not enough — pure white on a yellow poster still
+    // vanishes — so liquid icons/labels also get a soft
+    // dark shadow (light theme: darker ink + pale shadow,
+    // the mirror image). The glass stays transparent; only
+    // the ink contrast rises. Other styles sit on a solid
+    // bar and keep their colours untouched.
+    final liquid = style == 'liquid';
     final color = widget.active
-        ? (solidTab ? c.onPrimary : c.onSurface)
-        : c.onSurfaceVariant;
+        ? (solidTab
+            ? c.onPrimary
+            : liquid && widget.dark
+                ? Colors.white
+                : c.onSurface)
+        : liquid
+            ? (widget.dark
+                ? const Color(0xFFDCD9CF)
+                : const Color(0xFF3A3833))
+            : c.onSurfaceVariant;
+    final inkShadow = !liquid
+        ? null
+        : widget.dark
+            ? Colors.black.withValues(alpha: .55)
+            : Colors.white.withValues(alpha: .65);
     return Semantics(
       button: true,
       selected: widget.active,
@@ -1226,27 +1379,47 @@ class _NavButtonState extends State<_NavButton> {
         child: ValueListenableBuilder<bool>(
           valueListenable: _down,
           // Passed through untouched: a press never rebuilds it.
+          // No capsule here: the selected bubble is the
+          // animated overlay in _NavBarState (liquid slide).
           child: Stack(alignment: Alignment.center, children: [
-            if (widget.active)
-              Positioned.fill(
-                  left: 2, right: 2, child: _Capsule(dark: widget.dark)),
             Column(
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                if (widget.imageBytes != null)
-                  // Same 23dp box as NavIcon. White-on-transparent
-                  // logo tinted to the nav colour so it follows
-                  // active/inactive and light/dark like the
-                  // Path icons around it.
-                  Image.memory(widget.imageBytes!,
-                      width: 23,
-                      height: 23,
-                      fit: BoxFit.contain,
-                      color: color,
-                      colorBlendMode: BlendMode.srcIn)
-                else
-                  NavIcon(widget.path!, color: color, filled: widget.filled),
+                // Icon with its shadow copy 1dp below (liquid
+                // only): the offset dark copy reads as a soft
+                // shadow on bright art and thickens the stroke
+                // a touch — Ruposh asked for whiter and/or
+                // slightly bolder; both, kept subtle.
+                Stack(alignment: Alignment.center, children: [
+                  if (inkShadow != null)
+                    Transform.translate(
+                      offset: const Offset(0, 1),
+                      child: widget.imageBytes != null
+                          ? Image.memory(widget.imageBytes!,
+                              width: 23,
+                              height: 23,
+                              fit: BoxFit.contain,
+                              color: inkShadow,
+                              colorBlendMode: BlendMode.srcIn)
+                          : NavIcon(widget.path!,
+                              color: inkShadow, filled: widget.filled),
+                    ),
+                  if (widget.imageBytes != null)
+                    // Same 23dp box as NavIcon. White-on-transparent
+                    // logo tinted to the nav colour so it follows
+                    // active/inactive and light/dark like the
+                    // Path icons around it.
+                    Image.memory(widget.imageBytes!,
+                        width: 23,
+                        height: 23,
+                        fit: BoxFit.contain,
+                        color: color,
+                        colorBlendMode: BlendMode.srcIn)
+                  else
+                    NavIcon(widget.path!,
+                        color: color, filled: widget.filled),
+                ]),
                 const SizedBox(height: 2),
                 // No horizontal padding: it stole 4dp from the
                 // label, so 'Gaming Arena'/'Community' scaled
@@ -1267,6 +1440,22 @@ class _NavButtonState extends State<_NavButton> {
                                     ? 10
                                     : 11,
                             letterSpacing: -0.2,
+                            // Slightly bolder in liquid glass so
+                            // the label survives bright posters;
+                            // solid styles keep regular weight.
+                            fontWeight: !liquid
+                                ? null
+                                : widget.active
+                                    ? FontWeight.w700
+                                    : FontWeight.w600,
+                            shadows: inkShadow == null
+                                ? null
+                                : [
+                                    Shadow(
+                                        color: inkShadow,
+                                        offset: const Offset(0, 1),
+                                        blurRadius: 3),
+                                  ],
                             color: color)),
                 ),
               ],

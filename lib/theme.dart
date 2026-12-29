@@ -679,7 +679,19 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
     listTileTheme: ListTileThemeData(
         textColor: tx, iconColor: tx, tileColor: Colors.transparent),
     popupMenuTheme: PopupMenuThemeData(
-        color: frost,
+        // Inset rows: the selected/hover highlight is a square
+        // full-bleed rect and spilled past the rounded menu
+        // edge (Show dropdown, Ruposh 2026-12-29). 6px menu
+        // padding keeps it inside the box on every popup menu
+        // (Show kind, Manga mode, JAV three-dot, enhancer).
+        menuPadding: const EdgeInsets.all(6),
+        // Light black glass tint (Ruposh 2026-12-29): dropdowns
+        // are liquid glass now (GlassMenuButton); any stock
+        // popup left in other files at least stays translucent
+        // instead of a flat black slab.
+        color: dark
+            ? Colors.black.withValues(alpha: .55)
+            : Colors.white.withValues(alpha: .72),
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(radius.clamp(0, 22).toDouble()),
@@ -687,7 +699,10 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
     dropdownMenuTheme: DropdownMenuThemeData(
         textStyle: TextStyle(color: tx),
         menuStyle: MenuStyle(
-            backgroundColor: WidgetStatePropertyAll(frost))),
+            padding: const WidgetStatePropertyAll(EdgeInsets.all(6)),
+            backgroundColor: WidgetStatePropertyAll(dark
+                ? Colors.black.withValues(alpha: .55)
+                : Colors.white.withValues(alpha: .72)))),
     searchBarTheme: SearchBarThemeData(
         backgroundColor: WidgetStatePropertyAll(frost),
         textStyle: WidgetStatePropertyAll(TextStyle(color: tx)),
@@ -776,17 +791,23 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
 }
 
 
-/// Real liquid glass (Ruposh reference videos 2026-12-28): sharp
-/// centre, rim refraction + dispersion + specular, via the
-/// Impeller fragment shader in shaders/liquid_glass.frag. This
-/// replaces every plain BackdropFilter blur in the app (nav,
-/// search pills, JAV Trailer/Play Now, sheets, close buttons).
-/// Fallback where the shader cannot run (Skia / load failure /
-/// Lite graphics): the old frost blur at the same sigma, so no
-/// surface ever goes blank. Perf: one small-sigma blur pass
-/// (sigma/4, centre stays sharp like the videos) + one shader
-/// pass with 3 taps, only on surfaces that already paid for a
-/// backdrop blur — never per scrolling card.
+/// Real liquid glass (Ruposh reference videos 2026-12-28/29):
+/// sharp centre, rim refraction (sampled OUTWARD, the way a
+/// convex glass edge shows what sits just outside the rim —
+/// the old inward sample read as a mirrored reflection) +
+/// dispersion + one directional specular rim, via the Impeller
+/// fragment shader in shaders/liquid_glass.frag. This is THE
+/// glass for every surface (nav, bubble, search pills, JAV
+/// Trailer/Play Now, AI/AiSlop pills, Hentai float, Manga
+/// search + reader chrome, login, sheets/dialogs, player bars,
+/// DramaRush buttons): fix it here, every place follows.
+/// NO frost blur under the shader — blur-first was the fog the
+/// references reject, and it hid the rim bend. Fallback where
+/// the shader cannot run (Skia / load failure / Lite): a small
+/// blur only (never the old full fog) + the directional rim,
+/// so no surface goes blank or turns to fog. Perf: ONE shader
+/// pass, 3 taps, only on surfaces that already paid for a
+/// backdrop filter — never per scrolling card.
 class LiquidGlass extends StatefulWidget {
   const LiquidGlass({
     super.key,
@@ -794,6 +815,7 @@ class LiquidGlass extends StatefulWidget {
     this.radius = 24,
     this.sigma = 14,
     this.saturate = false,
+    this.thickness,
   });
   final Widget child;
 
@@ -804,7 +826,13 @@ class LiquidGlass extends StatefulWidget {
   final double sigma;
 
   /// Extra colour saturation (search pills over posters).
+  /// Kept near-natural now: the old 1.22/1.45 read as neon.
   final bool saturate;
+
+  /// Glass thickness (bezel band) in logical px. Null = sized
+  /// from the surface: a nav bar is thicker glass than a small
+  /// pill, a sheet thicker still — one bezel for all was wrong.
+  final double? thickness;
 
   static FragmentProgram? _program;
   static Future<FragmentProgram?>? _loading;
@@ -867,6 +895,8 @@ class _LiquidGlassState extends State<LiquidGlass> {
     }
   }
 
+  bool _following = false;
+
   void _measure() {
     final box = _key.currentContext?.findRenderObject() as RenderBox?;
     if (box == null || !box.hasSize) return;
@@ -877,6 +907,18 @@ class _LiquidGlassState extends State<LiquidGlass> {
         (rect.width - _rect!.width).abs() > .5 ||
         (rect.height - _rect!.height).abs() > .5) {
       if (mounted) setState(() => _rect = rect);
+      // The surface is moving (bubble slide, manga chrome
+      // slide, search morph, sheet rise): keep measuring every
+      // frame until it settles, so the refraction rides WITH
+      // the glass instead of lagging at the old position. The
+      // chain stops by itself once the rect is stable.
+      if (!_following) {
+        _following = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _following = false;
+          if (mounted) _measure();
+        });
+      }
     }
   }
 
@@ -890,18 +932,31 @@ class _LiquidGlassState extends State<LiquidGlass> {
     final rect = _rect;
     final lite = gfxOf(context) == 'lite';
     if (shader == null || rect == null || lite) {
+      // Fallback is NOT the old full fog: a small blur only, so
+      // the backdrop still reads through, plus the directional
+      // rim light — closest glass feel without the shader.
+      final soft = (widget.sigma / 3).clamp(2.5, 6.0);
       return ClipRRect(
         borderRadius: r,
         child: BackdropFilter(
           key: _key,
-          filter: ImageFilter.blur(
-              sigmaX: widget.sigma, sigmaY: widget.sigma),
-          child: widget.child,
+          filter: ImageFilter.blur(sigmaX: soft, sigmaY: soft),
+          child: CustomPaint(
+            foregroundPainter: GlassEdge(
+                widget.radius > 60 ? 999 : widget.radius,
+                dark: Theme.of(context).brightness == Brightness.dark),
+            child: widget.child,
+          ),
         ),
       );
     }
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final bezel = (widget.radius.clamp(10, 26)).toDouble();
+    // Thickness per surface: ~36% of the short side, bounded —
+    // nav (62dp) ~22, pill (42dp) ~15, sheet ~30, bubble ~18.
+    final shortSide =
+        rect.width < rect.height ? rect.width : rect.height;
+    final bezel = widget.thickness ??
+        (shortSide * 0.36).clamp(9.0, 30.0).toDouble();
     shader
       ..setFloat(2, rect.left * dpr)
       ..setFloat(3, rect.top * dpr)
@@ -909,21 +964,19 @@ class _LiquidGlassState extends State<LiquidGlass> {
       ..setFloat(5, rect.height * dpr)
       ..setFloat(6, widget.radius * dpr)
       ..setFloat(7, bezel * dpr)
-      ..setFloat(8, 14 * dpr) // displacement: rim bend strength
-      ..setFloat(9, widget.saturate ? 1.45 : 1.22);
-    // Blur first (ancestor), refract second (descendant filters
-    // everything painted so far): small sigma keeps the centre
-    // sharp, the shader bends only the bezel band.
-    final frost = (widget.sigma / 4).clamp(2.0, 5.0);
+      // Displacement: strong lens bend at the rim, scaled with
+      // thickness (shader caps it under the fold limit).
+      ..setFloat(8, bezel * 0.62 * dpr)
+      ..setFloat(9, widget.saturate ? 1.08 : 1.02);
+    // ONE pass, no frost underneath: the shader refracts the
+    // SHARP backdrop, centre untouched (sharp, not fog), rim
+    // bent. Cheaper than the old blur+shader pair, too.
     return ClipRRect(
       borderRadius: r,
       child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: frost, sigmaY: frost),
-        child: BackdropFilter(
-          key: _key,
-          filter: ImageFilter.shader(shader),
-          child: widget.child,
-        ),
+        key: _key,
+        filter: ImageFilter.shader(shader),
+        child: widget.child,
       ),
     );
   }
@@ -947,7 +1000,10 @@ class GlassSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (styleOf(context) != 'liquid' || gfxOf(context) != 'high') {
+    // User style choice respected; graphics tier is NOT a gate
+    // any more — LiquidGlass itself falls back to a light blur
+    // + rim on Lite, instead of the sheet losing glass entirely.
+    if (styleOf(context) != 'liquid') {
       return child;
     }
     // A Dialog fills the screen: clipping/rim on it drew lines at the
@@ -978,12 +1034,281 @@ Future<T?> showGlassDialog<T>(
       context: context,
       barrierColor: Colors.black38,
       builder: (d) {
-        if (styleOf(d) != 'liquid' || gfxOf(d) != 'high') return builder(d);
+        if (styleOf(d) != 'liquid') return builder(d);
+        // Light backdrop softening only — the old sigma-14 fog
+        // behind every dialog is gone.
         return BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          filter: ImageFilter.blur(sigmaX: 6, sigmaY: 6),
           child: Builder(builder: builder),
         );
       },
+    );
+
+/// One row of a [GlassMenuButton] dropdown.
+class GlassMenuItem<T> {
+  const GlassMenuItem({required this.value, required this.child, this.enabled = true});
+  final T value;
+  final Widget child;
+  final bool enabled;
+}
+
+/// THE dropdown button (Ruposh 2026-12-29): every dropdown in
+/// the app opens THIS menu — liquid glass with a light black
+/// tint kept (never a flat black slab), backdrop bending at
+/// the rim, selected row highlighted INSIDE the box (inset
+/// 6px, rounded, never spilling past the menu edge — the
+/// Manga ALL/COLORFUL/SKETCH + Show kind bug), smooth
+/// fade+scale from the button, outside tap / Back closes.
+/// PopupMenuButton could not do this: its route paints an
+/// opaque Material with no backdrop, so no glass was possible.
+class GlassMenuButton<T> extends StatefulWidget {
+  const GlassMenuButton({
+    super.key,
+    required this.items,
+    required this.onSelected,
+    this.initialValue,
+    this.child,
+    this.icon,
+    this.tooltip,
+    this.padding,
+    this.onOpened,
+    this.onCanceled,
+  });
+  final List<GlassMenuItem<T>> items;
+  final ValueChanged<T> onSelected;
+  final T? initialValue;
+  final Widget? child;
+  final Widget? icon;
+  final String? tooltip;
+  final EdgeInsetsGeometry? padding;
+  final VoidCallback? onOpened;
+  final VoidCallback? onCanceled;
+
+  @override
+  State<GlassMenuButton<T>> createState() => _GlassMenuButtonState<T>();
+}
+
+class _GlassMenuButtonState<T> extends State<GlassMenuButton<T>> {
+  final _anchor = GlobalKey();
+  bool _opening = false;
+
+  Future<void> _open() async {
+    if (_opening || widget.items.isEmpty) return;
+    final box = _anchor.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final rect = box.localToGlobal(Offset.zero) & box.size;
+    final screen = MediaQuery.sizeOf(context);
+    final pad = MediaQuery.paddingOf(context);
+    final rightAligned = rect.center.dx > screen.width / 2;
+    // Menu width: at least the button, at most a readable card.
+    final maxW = screen.width - 24;
+    final width = (rect.width < 208 ? 208.0 : rect.width)
+        .clamp(160.0, maxW < 160 ? 160.0 : maxW)
+        .toDouble();
+    final estH = widget.items.length * 48.0 + 12;
+    final below = screen.height - pad.bottom - rect.bottom - 8;
+    final above = rect.top - pad.top - 8;
+    final dropDown = below >= estH || below >= above;
+    final maxH = (dropDown ? below : above).clamp(120.0, screen.height * .7);
+    var left = rightAligned ? rect.right - width : rect.left;
+    left = left.clamp(12.0, screen.width - width - 12).toDouble();
+    final top = dropDown ? rect.bottom + 6 : null;
+    final bottom = dropDown ? null : screen.height - rect.top + 6;
+    _opening = true;
+    widget.onOpened?.call();
+    T? picked;
+    try {
+      picked = await showGeneralDialog<T>(
+        context: context,
+        barrierDismissible: true,
+        barrierLabel: 'Close menu',
+        barrierColor: Colors.transparent,
+        transitionDuration: const Duration(milliseconds: 190),
+        pageBuilder: (dialog, _, __) {
+          final dark = Theme.of(dialog).brightness == Brightness.dark;
+          final tx = Theme.of(dialog).colorScheme.onSurface;
+          return Stack(children: [
+            Positioned(
+              left: left,
+              top: top,
+              bottom: bottom,
+              width: width,
+              child: Material(
+                type: MaterialType.transparency,
+                child: LiquidGlass(
+                  radius: 20,
+                  sigma: 14,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      // Light black tint kept on black buttons
+                      // (Ruposh): glass, not a black slab, and
+                      // labels stay readable over bright art.
+                      color: dark
+                          ? Colors.black.withValues(alpha: .42)
+                          : Colors.white.withValues(alpha: .55),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                          color: tx.withValues(alpha: .16)),
+                    ),
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(maxHeight: maxH),
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.all(6),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (final item in widget.items)
+                              _row(dialog, item, tx),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ]);
+        },
+        transitionBuilder: (_, anim, __, child) {
+          final curved = CurvedAnimation(
+              parent: anim,
+              curve: Curves.easeOutCubic,
+              reverseCurve: Curves.easeInCubic);
+          return FadeTransition(
+            opacity: curved,
+            child: ScaleTransition(
+              scale: Tween<double>(begin: .92, end: 1).animate(curved),
+              alignment: Alignment(
+                  rightAligned ? 1 : -1, dropDown ? -1 : 1),
+              child: child,
+            ),
+          );
+        },
+      );
+    } finally {
+      _opening = false;
+    }
+    if (!mounted) return;
+    if (picked == null) {
+      widget.onCanceled?.call();
+    } else {
+      widget.onSelected(picked);
+    }
+  }
+
+  Widget _row(BuildContext dialog, GlassMenuItem<T> item, Color tx) {
+    final selected =
+        widget.initialValue != null && item.value == widget.initialValue;
+    final row = Container(
+      constraints: const BoxConstraints(minHeight: 48),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      alignment: Alignment.centerLeft,
+      decoration: selected
+          ? BoxDecoration(
+              // Inset + rounded: the highlight lives inside the
+              // menu box, it can never cross the outer edge.
+              color: tx.withValues(alpha: .16),
+              borderRadius: BorderRadius.circular(13),
+            )
+          : null,
+      child: DefaultTextStyle.merge(
+        style: TextStyle(
+            color: tx,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w400),
+        child: IconTheme.merge(
+            data: IconThemeData(color: tx), child: item.child),
+      ),
+    );
+    if (!item.enabled) return Opacity(opacity: .55, child: row);
+    return InkWell(
+      borderRadius: BorderRadius.circular(13),
+      onTap: () => Navigator.of(dialog).pop(item.value),
+      child: row,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    Widget button;
+    if (widget.child != null) {
+      button = InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: _open,
+        child: widget.child,
+      );
+    } else {
+      button = IconButton(
+        tooltip: widget.tooltip,
+        padding: widget.padding ?? const EdgeInsets.all(8),
+        constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+        icon: widget.icon ?? const Icon(Icons.more_vert),
+        onPressed: _open,
+      );
+    }
+    if (widget.tooltip != null && widget.child != null) {
+      button = Tooltip(message: widget.tooltip!, child: button);
+    }
+    return KeyedSubtree(key: _anchor, child: button);
+  }
+}
+
+/// Bottom-sheet form of the same dropdown glass (filter / sort
+/// / category / source pickers): liquid glass + light black
+/// tint kept, top corners rounded, drag handle drawn inside
+/// the glass. Wrap the sheet content; open the sheet with
+/// backgroundColor: transparent, showDragHandle: false.
+class GlassMenuSheet extends StatelessWidget {
+  const GlassMenuSheet({super.key, required this.child, this.radius = 26});
+  final Widget child;
+  final double radius;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final tx = Theme.of(context).colorScheme.onSurface;
+    return GlassSheet(
+      radius: radius,
+      topOnly: true,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: dark
+              ? Colors.black.withValues(alpha: .46)
+              : Colors.white.withValues(alpha: .60),
+          borderRadius:
+              BorderRadius.vertical(top: Radius.circular(radius)),
+          border: Border.all(color: tx.withValues(alpha: .14)),
+        ),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const SizedBox(height: 8),
+          Container(
+            width: 40,
+            height: 4,
+            decoration: BoxDecoration(
+              color: tx.withValues(alpha: .35),
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+          Flexible(child: child),
+        ]),
+      ),
+    );
+  }
+}
+
+/// Open a filter / sort / category / source picker as a
+/// liquid-glass dropdown sheet (light black tint kept).
+Future<T?> showGlassMenuSheet<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+  bool isScrollControlled = false,
+}) =>
+    showModalBottomSheet<T>(
+      context: context,
+      isScrollControlled: isScrollControlled,
+      backgroundColor: Colors.transparent,
+      showDragHandle: false,
+      builder: (c) => GlassMenuSheet(child: builder(c)),
     );
 
 /// Pill button that opens a menu from the bottom, like the old app.
@@ -1034,7 +1359,9 @@ class _PickState<T> extends State<Pick<T>> {
         child: DecoratedBox(
           decoration: BoxDecoration(
             borderRadius: const BorderRadius.vertical(top: Radius.circular(30)),
-            color: Theme.of(sheet).bottomSheetTheme.backgroundColor,
+            color: Theme.of(sheet).brightness == Brightness.dark
+                  ? Colors.black.withValues(alpha: .46)
+                  : Colors.white.withValues(alpha: .60),
           ),
           child: Builder(builder: (sheet) {
         final entries = items.entries.toList(growable: false);
@@ -1391,56 +1718,54 @@ class GlassEdge extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
-    final r = Radius.circular(radius);
+    final r = Radius.circular(radius > 60 ? size.shortestSide / 2 : radius);
+    // Directional rim light: bright at the top-left where the
+    // light hits, fading to almost nothing bottom-right — the
+    // asymmetry is what reads as round glass. The old even
+    // grey border + painted cyan/magenta hairlines are gone;
+    // colour split now comes only from real dispersion in the
+    // shader, so this painter is just light, never fake fringe.
     canvas.drawRRect(
         RRect.fromRectAndRadius(rect.deflate(.7), r),
         Paint()
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.0
+          ..strokeWidth = 1.1
           ..shader = LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
             colors: dark
                 ? const [
-                    Color(0x80FFFFFF),
+                    Color(0xCCFFFFFF),
+                    Color(0x33FFFFFF),
+                    Color(0x0DFFFFFF),
                     Color(0x26FFFFFF),
-                    Color(0x406C96FF)
                   ]
                 : const [
                     Color(0xFFFFFFFF),
-                    Color(0xBFFFFFFF),
-                    Color(0x40507DEB)
+                    Color(0x66FFFFFF),
+                    Color(0x1AFFFFFF),
+                    Color(0x40FFFFFF),
                   ],
+            stops: const [0, .35, .75, 1],
           ).createShader(rect));
     if (simple) return;
-    // Dispersion fringe: cyan/magenta hairlines hugging the rim,
-    // like the colour split at the edge in the reference videos.
-    for (final (deflate, color) in [
-      (0.2, const Color(0x2E22D3EE)),
-      (1.3, const Color(0x24F472B6)),
-    ]) {
-      canvas.drawRRect(
-          RRect.fromRectAndRadius(rect.deflate(deflate), r),
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 0.8
-            ..color = color);
-    }
-    // Inner refraction: clear at the top, coloured at the bottom.
+    // Soft inner glow just inside the lit (top-left) rim,
+    // fading out toward the bottom — no colour, just light.
     canvas.drawRRect(
-        RRect.fromRectAndRadius(rect.deflate(1.8), r),
+        RRect.fromRectAndRadius(rect.deflate(2.0), r),
         Paint()
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1
-          ..shader = const LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [Color(0x00000000), Color(0x00000000), Color(0x2E6C96FF)],
-            stops: [0, .55, 1],
+          ..strokeWidth = 1.6
+          ..shader = LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: dark
+                ? const [Color(0x40FFFFFF), Color(0x00FFFFFF)]
+                : const [Color(0x59FFFFFF), Color(0x00FFFFFF)],
+            stops: const [0, .55],
           ).createShader(rect));
   }
 
-  @override
   bool shouldRepaint(GlassEdge old) =>
       old.radius != radius || old.simple != simple || old.dark != dark;
 }

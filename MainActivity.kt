@@ -608,7 +608,9 @@ class MainActivity : FlutterActivity() {
                             .putExtra("url", call.argument<String>("url"))
                             .putExtra("hideBar", call.argument<Boolean>("hideBar") ?: false)
                             .putExtra("undercover", call.argument<Boolean>("undercover") ?: false)
-                            .putExtra("returnToCaller", call.argument<Boolean>("returnToCaller") ?: false))
+                            .putExtra("returnToCaller", call.argument<Boolean>("returnToCaller") ?: false)
+                            .putExtra("autoPlay", call.argument<Boolean>("autoPlay") ?: false)
+                            .putExtra("title", call.argument<String>("title") ?: ""))
                         } catch (e: Exception) {
                             android.widget.Toast.makeText(this,
                                 "Browser খোলা যায়নি",
@@ -2695,6 +2697,9 @@ class InlineVideoView(
                         ?.coerceAtLeast(0L) ?: 0L),
                     "playing" to (p?.isPlaying ?: false),
                     "buffering" to (p?.playbackState == Player.STATE_BUFFERING),
+                    // Episode end for mini autoplay-next
+                    // (Ruposh 2026-12-29); loop is off here.
+                    "ended" to (p?.playbackState == Player.STATE_ENDED),
                     // Buffer still growing = slow, not dead: Dart's
                     // stall watchdog must not auto-next off it.
                     "bufferedMs" to (p?.bufferedPosition?.coerceAtLeast(0L)

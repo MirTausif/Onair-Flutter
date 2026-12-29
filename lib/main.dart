@@ -112,6 +112,86 @@ class _OnairScroll extends MaterialScrollBehavior {
       child;
 }
 
+/// Ruposh 2026-12-29: a search bar stayed selected until he
+/// hunted for a way out of it. Now a tap anywhere outside the
+/// focused text field unfocuses it — keyboard down, cursor
+/// gone, typed text and results kept — on every screen,
+/// because this wraps the whole Navigator in MaterialApp's
+/// builder (tabs, pushed pages, sheets and dialogs alike).
+///
+/// A translucent [Listener], deliberately NOT a
+/// GestureDetector: it only observes the pointer-down, never
+/// enters the gesture arena, so the card/button/chip under
+/// the finger still gets its tap on the FIRST tap (no
+/// tap-to-unfocus, tap-again-to-act). Popup menus and the
+/// filter dropdown keep their own outside-tap-to-close
+/// barrier behaviour; this just also drops the keyboard.
+/// Tapping another field moves focus there as usual: pointer
+/// events dispatch innermost-first, so the new field is
+/// already focused (and the tap inside its rect) by the time
+/// this listener runs. Non-text focus (buttons, scopes) is
+/// never touched.
+class _TapOutsideUnfocus extends StatelessWidget {
+  const _TapOutsideUnfocus({required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: _onPointerDown,
+        child: child,
+      );
+
+  static void _onPointerDown(PointerDownEvent event) {
+    final focus = FocusManager.instance.primaryFocus;
+    final context = focus?.context;
+    if (focus == null || context == null || focus is FocusScopeNode) {
+      return;
+    }
+    if (!_isEditable(context)) return;
+    final box = context.findRenderObject();
+    if (box is RenderBox && box.hasSize) {
+      final rect = box.localToGlobal(Offset.zero) & box.size;
+      // Inside the field (text, clear button, suffix icon):
+      // keep focus exactly as before.
+      if (rect.inflate(4).contains(event.position)) return;
+    }
+    focus.unfocus();
+  }
+
+  /// Keyboard down for a list drag (called from the builder's
+  /// scroll listener). Same editable-only guard.
+  static void unfocusEditable() {
+    final focus = FocusManager.instance.primaryFocus;
+    final context = focus?.context;
+    if (focus == null || context == null || focus is FocusScopeNode) {
+      return;
+    }
+    if (_isEditable(context)) focus.unfocus();
+  }
+
+  /// True when the focused node's subtree holds an
+  /// [EditableText] (every search/chat/comment field). The
+  /// walk is depth- and count-capped: a field's own subtree
+  /// is small, and this runs on pointer-downs.
+  static bool _isEditable(BuildContext context) {
+    if (context.widget is EditableText) return true;
+    var found = false;
+    var budget = 200;
+    void visit(Element element, int depth) {
+      if (found || depth > 14 || budget-- <= 0) return;
+      if (element.widget is EditableText) {
+        found = true;
+        return;
+      }
+      element.visitChildren((child) => visit(child, depth + 1));
+    }
+
+    (context as Element).visitChildren((child) => visit(child, 1));
+    return found;
+  }
+}
+
 class OnairApp extends StatefulWidget {
   const OnairApp({super.key});
   @override
@@ -279,6 +359,12 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
               if (n.metrics.axis == Axis.vertical) {
                 if (n is ScrollStartNotification) {
                   noteVerticalScrollStart();
+                  // Ruposh 2026-12-29: dragging a list also drops
+                  // the keyboard (programmatic scrolls, dragDetails
+                  // null, never do). The scroll itself is untouched.
+                  if (n.dragDetails != null) {
+                    _TapOutsideUnfocus.unfocusEditable();
+                  }
                 } else if (n is ScrollUpdateNotification) {
                   noteVerticalScrollUpdate();
                 } else if (n is ScrollEndNotification) {
@@ -287,14 +373,20 @@ class _OnairAppState extends State<OnairApp> with WidgetsBindingObserver {
               }
               return false;
             },
-            child: Stack(fit: StackFit.expand, children: [
+            // Ruposh 2026-12-29: tapping anywhere outside the
+            // focused search/text field unfocuses it (keyboard
+            // down, text kept) — every screen at once, because
+            // this wraps the whole Navigator. See the class.
+            child: _TapOutsideUnfocus(
+              child: Stack(fit: StackFit.expand, children: [
               child ?? const SizedBox.shrink(),
               ValueListenableBuilder<bool>(
                 valueListenable: fpsMeterOn,
                 builder: (_, on, __) => Stack(
                     children: [if (on) const FpsMeter()]),
               ),
-            ]),
+              ]),
+            ),
           ),
         ),
       ),

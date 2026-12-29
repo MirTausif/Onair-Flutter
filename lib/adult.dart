@@ -33,6 +33,9 @@ import 'mini_player.dart';
 import 'theme.dart'
     show
         Glass,
+        GlassMenuButton,
+        GlassMenuItem,
+        showGlassMenuSheet,
         GlassSheet,
         LiquidGlass,
         MarqueeRow,
@@ -2919,7 +2922,8 @@ Widget _grid(BuildContext context, List<JavItem> items,
     bool portrait = false,
     bool bottomPad = false,
     ScrollController? controller,
-    bool loadingMore = false}) {
+    bool loadingMore = false,
+    double topPad = 6}) {
   // Blank/junk cards (URL subtitle, no title, no code) never show.
   final List<JavItem> shown = items
       .where((JavItem it) =>
@@ -2946,7 +2950,7 @@ Widget _grid(BuildContext context, List<JavItem> items,
     // can trigger; long grids keep normal padding.
     padding: EdgeInsets.fromLTRB(
         6,
-        6,
+        topPad,
         6,
         bottomPad && shown.length <= 10
             ? MediaQuery.sizeOf(context).height * 0.8
@@ -4759,7 +4763,7 @@ class _JavHubState extends State<JavHubScreen> with _GateLoad {
       );
 
   void _openFilter() {
-    showModalBottomSheet<void>(
+    showGlassMenuSheet<void>(
       context: context,
       builder: (BuildContext c) => StatefulBuilder(
         builder: (BuildContext c, StateSetter setSheet) => Padding(
@@ -6638,6 +6642,10 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
   final Set<String> _verifyOpened = <String>{};
   final AdultSearchFilter _filter = AdultSearchFilter();
   bool _savedOnly = false;
+  // Ruposh 2026-12-29: category page-এ Filter button উপরে ডানে,
+  // বামের Filter+Category row নেই। Panel খোলা/বন্ধ এই notifier-এ,
+  // AppBar button আর AdultFilterBar দুটোই এটা দেখে।
+  final ValueNotifier<bool> _filterOpen = ValueNotifier<bool>(false);
   List<JavItem> get _shown {
     List<JavItem> out = adultFilterApply(_items, _filter);
     if (_savedOnly) {
@@ -6666,6 +6674,7 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
   void dispose() {
     _scroll.controller.removeListener(_maybeMore);
     _scroll.dispose();
+    _filterOpen.dispose();
     super.dispose();
   }
 
@@ -6785,37 +6794,81 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
   }
 
   @override
-  Widget build(BuildContext context) =>
-      _gateGuard(() => _buildOpen(context));
+  Widget build(BuildContext context) => _gateGuard(
+        () => ValueListenableBuilder<bool>(
+          valueListenable: _filterOpen,
+          // Dropdown খোলা থাকলে back আগে dropdown বন্ধ করে।
+          builder: (BuildContext c, bool open, Widget? w) => PopScope(
+            canPop: !open,
+            onPopInvokedWithResult: (bool didPop, Object? result) {
+              if (!didPop && open) _filterOpen.value = false;
+            },
+            child: _buildOpen(context),
+          ),
+        ),
+      );
 
   Widget _buildOpen(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text(widget.name)),
-      body: Column(
-        children: <Widget>[
+      appBar: AppBar(
+        title: Text(widget.name),
+        actions: <Widget>[
+          // Ruposh 2026-12-29: শুধু Filter, উপরে ডান কোণে,
+          // liquid glass pill। Tap-এ নিচে overlay dropdown।
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-            child: AdultFilterBar(
-              filter: _filter,
-              savedOnly: _savedOnly,
-              onChanged: (bool trailerChanged) {
-                setState(() {});
-                if (trailerChanged) _load();
-              },
-              onSavedOnly: (bool v) =>
-                  setState(() => _savedOnly = v),
-              onCategory: () async {
-                final String? name =
-                    await adultCategorySheet(context);
-                if (name == null || !mounted) return;
-                pushOnce(
-                    context,
-                    opaqueRoute<void>(
-                        (_) => _AdultCategoryScreen(name: name)));
-              },
+            padding: const EdgeInsets.only(right: 12),
+            child: Center(
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _filterOpen,
+                builder: (BuildContext c, bool open, Widget? w) {
+                  final bool on = open || _filter.active || _savedOnly;
+                  return LiquidGlass(
+                    radius: 999,
+                    sigma: 14,
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(999),
+                        onTap: () => _filterOpen.value = !open,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 14, vertical: 7),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: on
+                                ? Colors.white.withValues(alpha: 0.20)
+                                : Colors.transparent,
+                            border: Border.all(
+                                color: Colors.white
+                                    .withValues(alpha: on ? 0.45 : 0.25)),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              const Icon(Icons.tune, size: 16),
+                              const SizedBox(width: 6),
+                              Text(tr('Filter'),
+                                  style: TextStyle(
+                                      fontWeight: on
+                                          ? FontWeight.w800
+                                          : FontWeight.w600)),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
             ),
           ),
-          _verifyChips(_verify, _verifyOpened, _q,
+        ],
+      ),
+      body: Stack(
+        children: <Widget>[
+          Column(
+            children: <Widget>[
+              _verifyChips(_verify, _verifyOpened, _q,
               () => _load(preserve: true)),
           if (_busy) const LinearProgressIndicator(),
           Expanded(
@@ -6858,6 +6911,102 @@ class _AdultCategoryState extends State<_AdultCategoryScreen>
                         bottomPad: true,
                         controller: _scroll.controller,
                         loadingMore: _moreBusy),
+              ),
+            ],
+          ),
+          // Filter overlay dropdown (Ruposh 2026-12-29): পুরো
+          // section খোলে না, button-এর নিচে liquid glass
+          // (হালকা black tint) overlay smooth নেমে আসে, বাইরে
+          // tap করলে একই animation reverse হয়ে উঠে যায়।
+          // Grid পেছনে glass দিয়ে দেখা যায়।
+          ValueListenableBuilder<bool>(
+            valueListenable: _filterOpen,
+            builder: (BuildContext c, bool open, Widget? w) =>
+                Positioned.fill(
+              child: IgnorePointer(
+                ignoring: !open,
+                child: Stack(
+                  children: <Widget>[
+                    // বাইরে tap = বন্ধ। খোলা অবস্থায়ই tap নেয়।
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => _filterOpen.value = false,
+                      child: const SizedBox.expand(),
+                    ),
+                    Positioned(
+                      top: 8,
+                      right: 12,
+                      child: AnimatedSlide(
+                        duration: const Duration(milliseconds: 280),
+                        curve: Curves.easeOutCubic,
+                        offset: open
+                            ? Offset.zero
+                            : const Offset(0, -0.12),
+                        child: AnimatedOpacity(
+                          duration:
+                              const Duration(milliseconds: 220),
+                          curve: Curves.easeOut,
+                          opacity: open ? 1 : 0,
+                          child: AnimatedScale(
+                            duration:
+                                const Duration(milliseconds: 280),
+                            curve: Curves.easeOutCubic,
+                            scale: open ? 1 : 0.92,
+                            alignment: Alignment.topRight,
+                            // ভেতরের tap বাইরের বন্ধ-tap-এ যাবে না।
+                            child: GestureDetector(
+                              onTap: () {},
+                              child: SizedBox(
+                                width: (MediaQuery.sizeOf(context)
+                                            .width -
+                                        24)
+                                    .clamp(0, 340)
+                                    .toDouble(),
+                                child: LiquidGlass(
+                                  radius: 24,
+                                  sigma: 18,
+                                  child: Container(
+                                    padding:
+                                        const EdgeInsets.all(14),
+                                    decoration: BoxDecoration(
+                                      borderRadius:
+                                          BorderRadius.circular(24),
+                                      color: Colors.black
+                                          .withValues(alpha: 0.45),
+                                      border: Border.all(
+                                          color: Colors.white
+                                              .withValues(alpha: 0.22)),
+                                    ),
+                                    child: AdultFilterBar(
+                                      filter: _filter,
+                                      savedOnly: _savedOnly,
+                                      hideButtonRow: true,
+                                      panelAlwaysOpen: true,
+                                      onChanged:
+                                          (bool trailerChanged) {
+                                        setState(() {});
+                                        if (trailerChanged) _load();
+                                      },
+                                      onSavedOnly: (bool v) =>
+                                          setState(
+                                              () => _savedOnly = v),
+                                      // Category button সরানো
+                                      // (Ruposh 2026-12-29); category
+                                      // বদল Adult home rail থেকেই।
+                                      onCategory: () {},
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
         ],
       ),
@@ -7031,10 +7180,17 @@ List<String>? _oldGalleryPics(String html, String url) {
     // Scope to the article/entry content so related-post
     // covers never leak in; no scope = honest empty (the
     // caller surfaces Verify), never the whole page.
+    // FoamGirl's CX-UDY theme has none of those wrappers
+    // (live 2026-12-29: no article/main/entry-content, the
+    // set sits in div.image_div inside div.content_left, no
+    // captcha) — without these two scopes every FoamGirl
+    // gallery parsed empty and falsely asked Verify.
     final String? scope = _balancedScope(html, 'article') ??
         _balancedScope(html, 'div', 'entry-content') ??
         _balancedScope(html, 'div', 'post-content') ??
         _balancedScope(html, 'div', 'single-content') ??
+        _balancedScope(html, 'div', 'image_div') ??
+        _balancedScope(html, 'div', 'content_left') ??
         _balancedScope(html, 'main');
     if (scope == null) return out;
     final Map<String, String> byStem = <String, String>{};
@@ -8502,7 +8658,7 @@ class _JerkFramesState extends State<JerkFramesScreen> with _GateLoad {
   /// after the header scrolls away).
   void _showFilterSheet() {
     _searchFocus.unfocus();
-    showModalBottomSheet<void>(
+    showGlassMenuSheet<void>(
       context: context,
       builder: (BuildContext c) => SafeArea(
         child: Column(
@@ -10047,6 +10203,16 @@ class _JavDetailState extends State<JavDetailScreen>
     await browse('https://javfilms.com/', returnToCaller: true);
   }
   final Set<String> _selTags = <String>{};
+  // Actress identity/photo (Ruposh 2026-12-29): the detail name
+  // is only a title-tail guess (actressOfTitle) and the card
+  // never looked a photo up, so every actress showed a letter
+  // circle — and a long title's tail words ("Aphrodisiac
+  // Crashed", NHDTB-724) posed as a fake actress. The guess is
+  // verified against the Stars catalogue (exact name/alias,
+  // JAV rows only): a hit shows her real photo via _starPhoto,
+  // a miss on a loaded feed hides the fake name entirely.
+  StarItem? _actressStar;
+  bool _actressChecked = false;
   bool _titleExpanded = false;
   bool _descExpanded = false;
 
@@ -10119,6 +10285,59 @@ class _JavDetailState extends State<JavDetailScreen>
   /// its real title instead of a code identity.
   bool get _provenJav => widget.item.isProvenJav;
 
+  /// Displayed actress: the verified Stars name once resolved;
+  /// the title-tail guess only while the check is still running
+  /// (or the feed failed — no data must never hide a name);
+  /// '' once a loaded feed proves the guess is not a real
+  /// actress, so no fake name/photo ever shows.
+  String get _actressDisplay {
+    if (!_provenJav) return '';
+    if (_actressStar != null) return _actressStar!.name;
+    if (_actressChecked) return '';
+    return actressOfTitle(widget.item.title);
+  }
+
+  Future<void> _resolveActressStar() async {
+    if (!_provenJav) return;
+    final String derived = actressOfTitle(widget.item.title);
+    if (derived.isEmpty) {
+      if (mounted) setState(() => _actressChecked = true);
+      return;
+    }
+    try {
+      final List<StarItem> stars = await fetchStars().timeout(
+          const Duration(seconds: 20),
+          onTimeout: () => <StarItem>[]);
+      if (!mounted || stars.isEmpty) return;
+      final String want = derived.trim().toLowerCase();
+      final List<String> parts = want.split(' ');
+      final String reversed =
+          parts.length == 2 ? '${parts[1]} ${parts[0]}' : want;
+      StarItem? hit;
+      for (final StarItem st in stars) {
+        if (st.cat != 'jv') continue;
+        final String n = st.name.trim().toLowerCase();
+        if (n == want ||
+            n == reversed ||
+            st.aliases.any((String a) =>
+                a.trim().toLowerCase() == want ||
+                a.trim().toLowerCase() == reversed)) {
+          hit = st;
+          break;
+        }
+      }
+      if (mounted) {
+        setState(() {
+          _actressStar = hit;
+          _actressChecked = true;
+        });
+      }
+    } catch (_) {
+      // Feed failure: keep the derived name, letter circle —
+      // never hide or invent on no data.
+    }
+  }
+
   /// Search/Verify identity: the code for proven JAV, the real
   /// title for western (Verify used to search HQPorner for the
   /// fake tube-id code GAXO-542).
@@ -10160,11 +10379,44 @@ class _JavDetailState extends State<JavDetailScreen>
   /// Detail description / mini about (proven JAV only): the
   /// catalogue title cleaned the same way, '' when nothing real
   /// remains — never the raw URL/hashtag/date/username junk.
+  /// Uncapped (Ruposh 2026-12-29, NHDTB-724): the cleaner's
+  /// 140-char cap cut the title itself, so Read More expanded
+  /// to the same '...' text. Collapsed is maxLines 3 +
+  /// ellipsis in the UI; expanded shows this whole title.
   String get _description {
     final JavItem item = widget.item;
     if (!_provenJav) return '';
     return cleanListingTitle(item.title,
-        siteName: item.siteName, code: item.code);
+        siteName: item.siteName, code: item.code, uncapped: true);
+  }
+
+  /// Western detail headline, full form for the tap-to-expand
+  /// title row: same cleaner, no 140-char cap, so expanding
+  /// really shows the rest. [_headline] stays capped for
+  /// mini/trailer/search surfaces.
+  String get _headlineFull {
+    final JavItem item = widget.item;
+    if (_provenJav && item.code.isNotEmpty) return item.code;
+    final String t = cleanListingTitle(item.title,
+        siteName: item.siteName,
+        code: _displayCode(item),
+        uncapped: true);
+    return t.isNotEmpty ? t : _headline;
+  }
+
+  /// Read More only when the collapsed 3 lines really cut the
+  /// title (measured, so large font scale cannot trap text
+  /// behind an ellipsis with no way to expand it).
+  bool _descOverflows(BuildContext context) {
+    final TextPainter tp = TextPainter(
+      text: TextSpan(
+          text: _description,
+          style: const TextStyle(fontSize: 15, height: 1.35)),
+      maxLines: 3,
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout(maxWidth: MediaQuery.sizeOf(context).width - 32);
+    return tp.didExceedMaxLines;
   }
 
   /// Where/Source rows stay inside the detail's lane: JAV detail
@@ -10230,6 +10482,7 @@ class _JavDetailState extends State<JavDetailScreen>
     }
     gateLoad(() => _afterRoute(() {
       _resolveAll();
+      _resolveActressStar();
       // Trailer check runs beside the resolve (JAV hub only):
       // Play Now / Where never wait on the two trailer sites.
       if (_provenJav && !_western) {
@@ -11332,8 +11585,7 @@ class _JavDetailState extends State<JavDetailScreen>
     final bool unc = _provenJav &&
         (item.isUncensored ||
             _sources.any((JavSource s) => s.uncensored));
-    final String actress =
-        _provenJav ? actressOfTitle(item.title) : '';
+    final String actress = _actressDisplay;
     final String studio =
         _provenJav && item.code.contains('-') ? item.prefix : '';
     final List<String> tags = _tagsOf(item);
@@ -11423,7 +11675,7 @@ class _JavDetailState extends State<JavDetailScreen>
                 child: ClipOval(
                   child: LiquidGlass(radius: 999, sigma: 14,
                     child: Material(
-                      color: Colors.black.withValues(alpha: .38),
+                      color: Colors.black.withValues(alpha: .26),
                       child: IconButton(
                         tooltip: tr('Close'),
                         icon: Icon(
@@ -11442,8 +11694,8 @@ class _JavDetailState extends State<JavDetailScreen>
                   child: ClipOval(
                     child: LiquidGlass(radius: 999, sigma: 14,
                       child: Material(
-                        color: Colors.black.withValues(alpha: .38),
-                        child: PopupMenuButton<String>(
+                        color: Colors.black.withValues(alpha: .26),
+                        child: GlassMenuButton<String>(
                           tooltip: tr('More'),
                           icon: const Icon(Icons.more_vert,
                               color: Colors.white),
@@ -11455,12 +11707,11 @@ class _JavDetailState extends State<JavDetailScreen>
                               _resolveAll();
                             }
                           },
-                          itemBuilder: (BuildContext context) =>
-                              <PopupMenuEntry<String>>[
-                            PopupMenuItem<String>(
+                          items: <GlassMenuItem<String>>[
+                            GlassMenuItem<String>(
                                 value: 'copy',
                                 child: Text(tr('Copy code'))),
-                            PopupMenuItem<String>(
+                            GlassMenuItem<String>(
                                 value: 'refresh',
                                 child: Text(tr('Refresh'))),
                           ],
@@ -11545,7 +11796,7 @@ class _JavDetailState extends State<JavDetailScreen>
                               ? null
                               : () => setState(
                                   () => _titleExpanded = !_titleExpanded),
-                          child: Text(_headline,
+                          child: Text(_headlineFull,
                               maxLines: _provenJav
                                   ? 1
                                   : (_titleExpanded ? null : 3),
@@ -11560,7 +11811,7 @@ class _JavDetailState extends State<JavDetailScreen>
                                       : null)),
                         ),
                       ),
-                      if (!_provenJav && _headline.length > 80)
+                      if (!_provenJav && _headlineFull.length > 80)
                         IconButton(
                           tooltip: tr(_titleExpanded ? 'Less' : 'More'),
                           icon: Icon(_titleExpanded
@@ -11569,21 +11820,9 @@ class _JavDetailState extends State<JavDetailScreen>
                           onPressed: () => setState(
                               () => _titleExpanded = !_titleExpanded),
                         ),
-                      if (_provenJav && item.code.isNotEmpty)
-                        IconButton(
-                          tooltip: tr('Copy code'),
-                          icon: const Icon(Icons.copy),
-                          onPressed: () async {
-                            await Clipboard.setData(
-                                ClipboardData(text: item.code));
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                      content: Text(tr('{code} copied')
-                                          .replaceAll('{code}', item.code))));
-                            }
-                          },
-                        ),
+                      // No copy icon beside the code (Ruposh
+                      // 2026-12-29): Copy code already lives in
+                      // the top three-dot menu, duplicate removed.
                     ],
                   ),
                   Text(meta,
@@ -11604,13 +11843,19 @@ class _JavDetailState extends State<JavDetailScreen>
                 // not repeated below as a fake description.
                 // Cleaned (Part6): raw title junk never renders.
                 if (_description.isNotEmpty) ...<Widget>[
-                  Text(_description,
-                      maxLines: _descExpanded ? null : 3,
-                      overflow: _descExpanded
-                          ? TextOverflow.visible
-                          : TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 15, height: 1.35)),
-                  if (_provenJav && _description.length > 90)
+                  AnimatedSize(
+                    duration: const Duration(milliseconds: 280),
+                    curve: Curves.easeInOut,
+                    alignment: Alignment.topLeft,
+                    child: Text(_description,
+                        maxLines: _descExpanded ? null : 3,
+                        overflow: _descExpanded
+                            ? TextOverflow.visible
+                            : TextOverflow.ellipsis,
+                        style:
+                            const TextStyle(fontSize: 15, height: 1.35)),
+                  ),
+                  if (_provenJav && _descOverflows(context))
                     GestureDetector(
                       onTap: () =>
                           setState(() => _descExpanded = !_descExpanded),
@@ -11660,7 +11905,9 @@ class _JavDetailState extends State<JavDetailScreen>
                             if (actress.isNotEmpty)
                               GestureDetector(
                                 onTap: () => push(ActressProfileScreen(
-                                    name: actress, javTheme: true)),
+                                    name: actress,
+                                    star: _actressStar,
+                                    javTheme: true)),
                                 child: Text('${tr('View All')} >',
                                     style: const TextStyle(
                                         color: Color(0xFFFF2E9A),
@@ -11673,20 +11920,32 @@ class _JavDetailState extends State<JavDetailScreen>
                               Expanded(
                                 child: GestureDetector(
                                   onTap: () => push(ActressProfileScreen(
-                                      name: actress, javTheme: true)),
+                                      name: actress,
+                                      star: _actressStar,
+                                      javTheme: true)),
                                   child: Row(children: <Widget>[
-                                    CircleAvatar(
-                                      radius: 26,
-                                      backgroundColor:
-                                          const Color(0xFF3A0E28),
-                                      child: Text(
-                                          actress.isEmpty
-                                              ? '?'
-                                              : actress[0].toUpperCase(),
-                                          style: const TextStyle(
-                                              color: Color(0xFFFF2E9A),
-                                              fontWeight: FontWeight.w800)),
-                                    ),
+                                    if (_actressStar != null)
+                                      ClipOval(
+                                        child: SizedBox(
+                                          width: 52,
+                                          height: 52,
+                                          child: _starPhoto(_actressStar!,
+                                              cacheWidth: 156),
+                                        ),
+                                      )
+                                    else
+                                      CircleAvatar(
+                                        radius: 26,
+                                        backgroundColor:
+                                            const Color(0xFF3A0E28),
+                                        child: Text(
+                                            actress.isEmpty
+                                                ? '?'
+                                                : actress[0].toUpperCase(),
+                                            style: const TextStyle(
+                                                color: Color(0xFFFF2E9A),
+                                                fontWeight: FontWeight.w800)),
+                                      ),
                                     const SizedBox(width: 10),
                                     Expanded(
                                       child: Column(
@@ -11866,7 +12125,9 @@ class _JavDetailState extends State<JavDetailScreen>
                         label: Text(actress),
                         onPressed: () =>
                             push(ActressProfileScreen(
-                                name: actress, javTheme: true)),
+                                name: actress,
+                                star: _actressStar,
+                                javTheme: true)),
                       ),
                     if (studio.isNotEmpty)
                       ActionChip(
@@ -12164,7 +12425,9 @@ class _JavDetailState extends State<JavDetailScreen>
                         GestureDetector(
                           onTap: () =>
                               push(ActressProfileScreen(
-                                name: actress, javTheme: true)),
+                                name: actress,
+                                star: _actressStar,
+                                javTheme: true)),
                           child: SizedBox(
                             width: 84,
                             child: Column(
@@ -12187,12 +12450,22 @@ class _JavDetailState extends State<JavDetailScreen>
                                         color: const Color(0xFFFF2E9A)
                                             .withValues(alpha: .7)),
                                   ),
-                                  child: Text(
-                                      actress[0].toUpperCase(),
-                                      style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 26,
-                                          fontWeight: FontWeight.w800)),
+                                  child: _actressStar != null
+                                      ? ClipOval(
+                                          child: SizedBox(
+                                            width: 68,
+                                            height: 68,
+                                            child: _starPhoto(
+                                                _actressStar!,
+                                                cacheWidth: 204),
+                                          ),
+                                        )
+                                      : Text(
+                                          actress[0].toUpperCase(),
+                                          style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 26,
+                                              fontWeight: FontWeight.w800)),
                                 ),
                                 const SizedBox(height: 6),
                                 Text(actress,
@@ -12239,6 +12512,121 @@ class _JavDetailState extends State<JavDetailScreen>
 
 // ------------------------------------------------- studios / actresses
 
+/// Studios search morph header (Ruposh 2026-12-29): at rest the
+/// title row + big search bar; scrolling morphs (tied to the
+/// scroll offset, no jump) into a minimal liquid-glass pill
+/// overlay — title slides/fades away, back stays as a glass
+/// circle beside the pill, grid scrolls behind the glass.
+/// Scroll back to the top restores the big bar. [extra] (the
+/// western filter bar) rides under the pill the same way.
+/// Content under it needs top padding [studioHeaderRest] so the
+/// first row is never cut under the bar.
+double studioHeaderRest(BuildContext context, {bool extra = false}) =>
+    MediaQuery.paddingOf(context).top + 128 + (extra ? 54 : 0);
+
+Widget studioMorphHeader(
+  BuildContext context, {
+  required ValueNotifier<double> collapse,
+  required String title,
+  required Widget Function(double t) field,
+  Widget? extra,
+  Widget? trailing,
+  bool busy = false,
+  bool showBack = true,
+}) {
+  final double top = MediaQuery.paddingOf(context).top;
+  return Positioned.fill(
+    child: ValueListenableBuilder<double>(
+      valueListenable: collapse,
+      builder: (BuildContext context, double raw, Widget? _) {
+        final double t = raw.clamp(0.0, 1.0);
+        double l(double a, double b) => ui.lerpDouble(a, b, t)!;
+        final double searchTop = top + l(64, 8);
+        final double searchH = l(56, 42);
+        return Stack(children: <Widget>[
+          // Back: glass circle, always reachable (Cast tab has
+          // no back — it is a shell tab, nothing to pop).
+          if (showBack)
+          Positioned(
+            left: 10,
+            top: top + 6,
+            child: ClipOval(
+              child: LiquidGlass(
+                radius: 999,
+                sigma: 14,
+                child: Material(
+                  color: Colors.black.withValues(alpha: l(.55, .26)),
+                  child: IconButton(
+                    tooltip: tr('Back'),
+                    icon: const Icon(Icons.arrow_back,
+                        color: Colors.white),
+                    onPressed: () => Navigator.of(context).maybePop(),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          // Title: slides up + fades as the bar collapses.
+          Positioned(
+            left: showBack ? 66 : 14,
+            right: 12,
+            top: top + l(16, -14),
+            child: IgnorePointer(
+              child: Opacity(
+                opacity: 1 - t,
+                child: Text(title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 20, fontWeight: FontWeight.w700)),
+              ),
+            ),
+          ),
+          // Search pill: big bar -> minimal glass overlay.
+          Positioned(
+            left: l(12, showBack ? 66 : 12),
+            right: trailing == null ? 12 : 62,
+            top: searchTop,
+            height: searchH,
+            child: LiquidGlass(
+              radius: 999,
+              sigma: 14,
+              saturate: true,
+              child: Material(
+                color: Colors.black.withValues(alpha: l(.55, .26)),
+                borderRadius: BorderRadius.circular(999),
+                child: field(t),
+              ),
+            ),
+          ),
+          if (trailing != null)
+            Positioned(
+              right: 10,
+              top: searchTop,
+              height: searchH,
+              width: 44,
+              child: trailing,
+            ),
+          if (busy)
+            Positioned(
+              left: l(24, 78),
+              right: 24,
+              top: searchTop + searchH + 3,
+              child: const LinearProgressIndicator(minHeight: 2),
+            ),
+          if (extra != null)
+            Positioned(
+              left: 12,
+              right: 12,
+              top: searchTop + searchH + (busy ? 9 : 6),
+              child: extra,
+            ),
+        ]);
+      },
+    ),
+  );
+}
+
 /// JAV Studios See All: old 996 studios, 647 exact logos, search.
 /// Tap = that studio's videos (catalogue + live JAV search).
 class JavStudiosScreen extends StatefulWidget {
@@ -12249,9 +12637,18 @@ class JavStudiosScreen extends StatefulWidget {
 
 class _JavStudiosState extends State<JavStudiosScreen> with _GateLoad {
   String _q = '';
+  final ScrollController _gridScroll = ScrollController();
+  final ValueNotifier<double> _collapse = ValueNotifier<double>(0);
+
+  void _onScroll() {
+    if (!_gridScroll.hasClients) return;
+    _collapse.value = (_gridScroll.offset / 90).clamp(0.0, 1.0);
+  }
+
   @override
   void initState() {
     super.initState();
+    _gridScroll.addListener(_onScroll);
     gateLoad(() {
       JavCatalogue.instance.loadLogos().then((_) {
         if (mounted) setState(() {});
@@ -12263,34 +12660,35 @@ class _JavStudiosState extends State<JavStudiosScreen> with _GateLoad {
   }
 
   @override
+  void dispose() {
+    _gridScroll.removeListener(_onScroll);
+    _gridScroll.dispose();
+    _collapse.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) => _gateGuard(() {
         final JavCatalogue cat = JavCatalogue.instance;
         final String ql = _q.toLowerCase();
         final List<String> list = cat.javStudios
             .where((String e) => ql.isEmpty || e.toLowerCase().contains(ql))
             .toList();
+        final double rest = studioHeaderRest(context);
         return Scaffold(
-          appBar: AppBar(title: Text('Studios (${cat.javStudios.length})')),
-          body: Column(children: <Widget>[
-            Padding(
-              padding: const EdgeInsets.all(12),
-              child: TextField(
-                decoration: const InputDecoration(
-                  hintText: 'Search studios…',
-                  prefixIcon: Icon(Icons.search),
-                  border: OutlineInputBorder(),
-                ),
-                onChanged: (String v) => setState(() => _q = v),
-              ),
-            ),
-            Expanded(
+          body: Stack(children: <Widget>[
+            Positioned.fill(
               child: list.isEmpty
-                  ? Center(
-                      child: Text(!cat.logosReady
-                          ? 'Studio logos loading…'
-                          : 'Studio not found: "${_q.trim()}"'))
+                  ? Padding(
+                      padding: EdgeInsets.only(top: rest),
+                      child: Center(
+                          child: Text(!cat.logosReady
+                              ? 'Studio logos loading…'
+                              : 'Studio not found: "${_q.trim()}"')))
                   : GridView.builder(
-                      padding: const EdgeInsets.all(10),
+                      controller: _gridScroll,
+                      padding:
+                          EdgeInsets.fromLTRB(10, rest + 10, 10, 10),
                       gridDelegate:
                           SliverGridDelegateWithFixedCrossAxisCount(
                         crossAxisCount: gridCols(context, target: 115),
@@ -12311,6 +12709,25 @@ class _JavStudiosState extends State<JavStudiosScreen> with _GateLoad {
                             name: list[i]),
                       ),
                     ),
+            ),
+            studioMorphHeader(
+              context,
+              collapse: _collapse,
+              title: 'Studios (${cat.javStudios.length})',
+              field: (double t) => TextField(
+                key: const ValueKey<String>('jav-studio-search'),
+                style: TextStyle(fontSize: ui.lerpDouble(16, 14, t)),
+                decoration: InputDecoration(
+                  hintText: 'Search studios…',
+                  prefixIcon: Icon(Icons.search,
+                      size: ui.lerpDouble(24, 20, t)),
+                  border: InputBorder.none,
+                  isDense: true,
+                  contentPadding:
+                      const EdgeInsets.symmetric(vertical: 10),
+                ),
+                onChanged: (String v) => setState(() => _q = v),
+              ),
             ),
           ]),
         );
@@ -12442,6 +12859,22 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
   // inherit each other's offset; both survive back/re-enter.
   final _RestoreScroll _scroll = _RestoreScroll('studios:results');
   final _RestoreScroll _logoScroll = _RestoreScroll('studios:logos');
+  // Search-bar morph (Ruposh 2026-12-29): 0 = big bar at rest,
+  // 1 = minimal liquid-glass overlay pill while scrolling.
+  final ValueNotifier<double> _collapse = ValueNotifier<double>(0);
+
+  void _onStudioScroll() {
+    // Whichever grid is on screen drives the morph; the other
+    // controller has no clients then.
+    double off = 0;
+    if (_logoScroll.controller.hasClients) {
+      off = _logoScroll.controller.offset;
+    }
+    if (_scroll.controller.hasClients) {
+      off = _scroll.controller.offset;
+    }
+    _collapse.value = (off / 90).clamp(0.0, 1.0);
+  }
   String _q = '';
   bool _searched = false;
   List<List<String>>? _studiosCache;
@@ -12472,6 +12905,15 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
   void initState() {
     super.initState();
     _scroll.controller.addListener(_maybeMore);
+    _scroll.controller.addListener(_onStudioScroll);
+    _logoScroll.controller.addListener(_onStudioScroll);
+    // Re-enter at a restored deep offset: start collapsed.
+    _collapse.value = ((_scroll.controller.initialScrollOffset >
+                    _logoScroll.controller.initialScrollOffset
+                ? _scroll.controller.initialScrollOffset
+                : _logoScroll.controller.initialScrollOffset) /
+            90)
+        .clamp(0.0, 1.0);
     _filter.load().then((_) { if (mounted) setState(() {}); });
     javSaved.load();
     gateLoad(() {
@@ -12589,6 +13031,9 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
   @override
   void dispose() {
     _scroll.controller.removeListener(_maybeMore);
+    _scroll.controller.removeListener(_onStudioScroll);
+    _logoScroll.controller.removeListener(_onStudioScroll);
+    _collapse.dispose();
     _scroll.dispose();
     _logoScroll.dispose();
     _box.dispose();
@@ -12615,174 +13060,186 @@ class _StudiosState extends State<StudiosScreen> with _GateLoad {
           .toList();
     }
     final List<List<String>> studios = _studiosCache!;
-    return Scaffold(
-      appBar: AppBar(title: Text('Studios (${cat.studioList.length})')),
-      body: Column(
+    final bool hasFilter = _q.trim().isNotEmpty;
+    final double rest = studioHeaderRest(context, extra: hasFilter);
+    final Widget content;
+    if (_shown.isNotEmpty) {
+      content = _grid(context, _shown,
+          wide: true,
+          bottomPad: true,
+          controller: _scroll.controller,
+          loadingMore: _moreBusy,
+          topPad: rest + 10);
+    } else if (_searched && !_busy && _western.isNotEmpty && !_moreEnd) {
+      // Filtered-empty: scrollable surface on the results
+      // controller so bottom-scroll can fetch page 2+
+      // (logo grid / Center left pagination dead).
+      content = ListView(
+        controller: _scroll.controller,
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: EdgeInsets.only(top: rest),
         children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: TextField(
-              controller: _box,
-              decoration: InputDecoration(
-                hintText: 'Studio search (FullPorn, xMovies…)',
-                prefixIcon: const Icon(Icons.search),
-                suffixIcon: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      if (_q.isNotEmpty)
-                        IconButton(
-                          tooltip: 'Clear',
-                          icon: const Icon(Icons.close),
-                          onPressed: () {
-                            _box.clear();
-                            setState(() {
-                              _q = '';
-                              _searchGen++;
-                              _busy = false;
-                              _searched = false;
-                              _western = <JavItem>[];
-                            });
-                          },
-                        ),
-                      IconButton(
-                          icon: const Icon(Icons.travel_explore),
-                          onPressed: _studioSearch),
-                    ]),
-                border: const OutlineInputBorder(),
-              ),
-              onChanged: (String v) => setState(() {
-                _q = v;
-                _searchGen++;
-                _busy = false;
-                _searched = false;
-                _western = <JavItem>[];
-              }),
-              onSubmitted: (_) => _studioSearch(),
-            ),
-          ),
-          if (_q.trim().isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-              child: AdultFilterBar(
-                showTrailer: false,
-                filter: _filter,
-                savedOnly: _savedOnly,
-                onChanged: (bool trailerChanged) {
-                  setState(() {});
-                  if (trailerChanged) _studioSearch();
-                },
-                onSavedOnly: (bool v) =>
-                    setState(() => _savedOnly = v),
-                onCategory: () async {
-                  final String? name =
-                      await adultCategorySheet(context);
-                  if (name == null || !mounted) return;
-                  pushOnce(
-                      context,
-                      opaqueRoute<void>(
-                          (_) => _AdultCategoryScreen(name: name)));
-                },
-              ),
-            ),
-          if (_busy) const LinearProgressIndicator(),
-          if (_shown.isNotEmpty)
-            Expanded(
-                child: _grid(context, _shown,
-                    wide: true,
-                    bottomPad: true,
-                    controller: _scroll.controller,
-                    loadingMore: _moreBusy))
-          else if (_searched &&
-              !_busy &&
-              _western.isNotEmpty &&
-              !_moreEnd)
-            // Filtered-empty: scrollable surface on the results
-            // controller so bottom-scroll can fetch page 2+
-            // (logo grid / Center left pagination dead).
-            Expanded(
-                child: ListView(
-              controller: _scroll.controller,
-              physics: const AlwaysScrollableScrollPhysics(),
-              children: <Widget>[
-                const Padding(
-                    padding: EdgeInsets.only(top: 24),
-                    child: Center(
-                        child: Text(
-                            'Nothing matches the filter — widen the duration'))),
-                SizedBox(
-                    height: MediaQuery.sizeOf(context).height * 1.2),
-              ],
-            ))
-          else if (_searched && !_busy && studios.isEmpty)
-            Expanded(
-                child: Center(
-                    child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Text('No videos found for "${_q.trim()}" yet',
-                  textAlign: TextAlign.center),
-            )))
-          else if (_busy)
-            const Expanded(
-                child: Center(
-                    child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                      CircularProgressIndicator(),
-                      SizedBox(height: 12),
-                      Text('Checking…'),
-                    ])))
-          else if (studios.isEmpty)
-            Expanded(
-                child: Center(
-                    child: Text(!cat.logosReady && _q.trim().isEmpty
-                        ? 'Studio logos loading…'
-                        : _searched || _q.trim().isNotEmpty
-                            ? tr('Studio not found') + ': "${_q.trim()}"'
-                            : cat.loaded
-                                ? 'Studio logos unavailable'
-                                : 'Studio logos loading…')))
-          else
-            Expanded(
-              child: GridView.builder(
-                controller: _logoScroll.controller,
-                padding: const EdgeInsets.all(10),
-                gridDelegate:
-                    SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: gridCols(context, target: 115),
-                  crossAxisSpacing: 10,
-                  mainAxisSpacing: 10,
-                  childAspectRatio: 0.92,
-                ),
-                itemCount: studios.length,
-                itemBuilder: (BuildContext context, int i) {
-                  final String name = studios[i][0];
-                  final String domain = studios[i][1];
-                  return InkWell(
-                    onTap: () => pushOnce(
-                        context,
-                        opaqueRoute<void>((_) =>
-                                _PlatformSearchScreen(name: name))),
-                    child: Column(
-                      children: <Widget>[
-                        Expanded(
-                            child: _StudioLogo(
-                                key: ValueKey<String>(name),
-                                name: name,
-                                domain: domain)),
-                        const SizedBox(height: 5),
-                        Text(name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                fontSize: 11, fontWeight: FontWeight.w700)),
-                      ],
-                    ),
-                  );
-                },
-              ),
-            ),
+          const Padding(
+              padding: EdgeInsets.only(top: 24),
+              child: Center(
+                  child: Text(
+                      'Nothing matches the filter — widen the duration'))),
+          SizedBox(height: MediaQuery.sizeOf(context).height * 1.2),
         ],
-      ),
+      );
+    } else if (_searched && !_busy && studios.isEmpty) {
+      content = Padding(
+        padding: EdgeInsets.only(top: rest),
+        child: Center(
+            child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text('No videos found for "${_q.trim()}" yet',
+              textAlign: TextAlign.center),
+        )),
+      );
+    } else if (_busy) {
+      content = Padding(
+        padding: EdgeInsets.only(top: rest),
+        child: const Center(
+            child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+              CircularProgressIndicator(),
+              SizedBox(height: 12),
+              Text('Checking…'),
+            ])),
+      );
+    } else if (studios.isEmpty) {
+      content = Padding(
+        padding: EdgeInsets.only(top: rest),
+        child: Center(
+            child: Text(!cat.logosReady && _q.trim().isEmpty
+                ? 'Studio logos loading…'
+                : _searched || _q.trim().isNotEmpty
+                    ? tr('Studio not found') + ': "${_q.trim()}"'
+                    : cat.loaded
+                        ? 'Studio logos unavailable'
+                        : 'Studio logos loading…')),
+      );
+    } else {
+      content = GridView.builder(
+        controller: _logoScroll.controller,
+        padding: EdgeInsets.fromLTRB(10, rest + 10, 10, 10),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: gridCols(context, target: 115),
+          crossAxisSpacing: 10,
+          mainAxisSpacing: 10,
+          childAspectRatio: 0.92,
+        ),
+        itemCount: studios.length,
+        itemBuilder: (BuildContext context, int i) {
+          final String name = studios[i][0];
+          final String domain = studios[i][1];
+          return InkWell(
+            onTap: () => pushOnce(
+                context,
+                opaqueRoute<void>(
+                    (_) => _PlatformSearchScreen(name: name))),
+            child: Column(
+              children: <Widget>[
+                Expanded(
+                    child: _StudioLogo(
+                        key: ValueKey<String>(name),
+                        name: name,
+                        domain: domain)),
+                const SizedBox(height: 5),
+                Text(name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 11, fontWeight: FontWeight.w700)),
+              ],
+            ),
+          );
+        },
+      );
+    }
+    return Scaffold(
+      body: Stack(children: <Widget>[
+        Positioned.fill(child: content),
+        studioMorphHeader(
+          context,
+          collapse: _collapse,
+          title: 'Studios (${cat.studioList.length})',
+          busy: _busy,
+          field: (double t) => TextField(
+            key: const ValueKey<String>('studio-search'),
+            controller: _box,
+            style: TextStyle(fontSize: ui.lerpDouble(16, 14, t)),
+            decoration: InputDecoration(
+              hintText: 'Studio search (FullPorn, xMovies…)',
+              prefixIcon:
+                  Icon(Icons.search, size: ui.lerpDouble(24, 20, t)),
+              suffixIcon: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (_q.isNotEmpty)
+                      IconButton(
+                        tooltip: 'Clear',
+                        icon: const Icon(Icons.close, size: 20),
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                            minWidth: 36, minHeight: 36),
+                        onPressed: () {
+                          _box.clear();
+                          setState(() {
+                            _q = '';
+                            _searchGen++;
+                            _busy = false;
+                            _searched = false;
+                            _western = <JavItem>[];
+                          });
+                        },
+                      ),
+                    IconButton(
+                        icon: const Icon(Icons.travel_explore, size: 20),
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                            minWidth: 36, minHeight: 36),
+                        onPressed: _studioSearch),
+                  ]),
+              border: InputBorder.none,
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(vertical: 10),
+            ),
+            onChanged: (String v) => setState(() {
+              _q = v;
+              _searchGen++;
+              _busy = false;
+              _searched = false;
+              _western = <JavItem>[];
+            }),
+            onSubmitted: (_) => _studioSearch(),
+          ),
+          extra: hasFilter
+              ? AdultFilterBar(
+                  showTrailer: false,
+                  filter: _filter,
+                  savedOnly: _savedOnly,
+                  onChanged: (bool trailerChanged) {
+                    setState(() {});
+                    if (trailerChanged) _studioSearch();
+                  },
+                  onSavedOnly: (bool v) =>
+                      setState(() => _savedOnly = v),
+                  onCategory: () async {
+                    final String? name =
+                        await adultCategorySheet(context);
+                    if (name == null || !mounted) return;
+                    pushOnce(
+                        context,
+                        opaqueRoute<void>(
+                            (_) => _AdultCategoryScreen(name: name)));
+                  },
+                )
+              : null,
+        ),
+      ]),
     );
   }
 }
@@ -12945,7 +13402,15 @@ List<StarItem> _sortStars(List<StarItem> all, String sort) {
 class _ActressesState extends State<ActressesScreen> with _GateLoad {
   List<StarItem> _stars = <StarItem>[];
   bool _busy = true;
-  String _cat = 'all'; // all | ws | we | jv | saved (old STAR_CATS + saved)
+  String _cat = 'all'; // all | ws | we | jv (Saved lives in Filters now)
+  bool _savedOnly = false; // Filters sheet toggle (actressSaved marks)
+  final ScrollController _gridScroll = ScrollController();
+  final ValueNotifier<double> _collapse = ValueNotifier<double>(0);
+
+  void _onGridScroll() {
+    if (!_gridScroll.hasClients) return;
+    _collapse.value = (_gridScroll.offset / 90).clamp(0.0, 1.0);
+  }
   bool get _jav => widget.javOnly;
   String _q = '';
   String _sort = 'pop'; // pop | new | az | za (old STX.sort)
@@ -12958,6 +13423,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
   void initState() {
     super.initState();
     if (_jav) _cat = 'jv';
+    _gridScroll.addListener(_onGridScroll);
     actressSaved.load();
     actressSaved.ids.addListener(_marksChanged);
     gateLoad(_loadStars);
@@ -12989,6 +13455,9 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
   @override
   void dispose() {
     actressSaved.ids.removeListener(_marksChanged);
+    _gridScroll.removeListener(_onGridScroll);
+    _gridScroll.dispose();
+    _collapse.dispose();
     _searchCtl.dispose();
     super.dispose();
   }
@@ -13001,7 +13470,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
     // Cached: filtering + lowercasing every star name ran per build
     // (each keystroke, each save-mark toggle).
     final String shownKey =
-        '${identityHashCode(_stars)}|${_stars.length}|$_cat|$_q|$_sort|'
+        '${identityHashCode(_stars)}|${_stars.length}|$_cat|$_savedOnly|$_q|$_sort|'
         '${_filters.entries.map((MapEntry<String, String> e) => '${e.key}=${e.value}').join(',')}|'
         '${identityHashCode(actressSaved.ids.value)}';
     if (_shownKey != shownKey || _shownCache == null) {
@@ -13015,9 +13484,8 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
       final List<StarItem> list = base
           .where((StarItem st) =>
               (!_jav || st.cat == 'jv') &&
-              (_cat == 'all' ||
-                  st.cat == _cat ||
-                  (_cat == 'saved' && actressSaved.has(st.name))) &&
+              (_cat == 'all' || st.cat == _cat) &&
+              (!_savedOnly || actressSaved.has(st.name)) &&
               (_q.isEmpty ||
                   (_starText[st] ??=
                           '${st.name}\n${st.aliases.join('\n')}'.toLowerCase())
@@ -13029,251 +13497,227 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
       _shownCache = list;
     }
     final List<StarItem> shown = _shownCache!;
-    // Title/search/chips/count scroll away with the grid
-    // (sliver header) instead of blocking the view fixed.
-    final Widget scroll = CustomScrollView(
-          slivers: <Widget>[
-            SliverToBoxAdapter(
-              child: Column(
-                children: <Widget>[
-                  Row(
-                    children: <Widget>[
-                      if (_jav)
-                        Padding(
-                          padding: const EdgeInsets.only(left: 10),
-                          child: InkWell(
-                            onTap: () =>
-                                Navigator.of(context).maybePop(),
-                            customBorder: const CircleBorder(),
-                            child: Container(
-                              width: 34,
-                              height: 34,
-                              decoration: const BoxDecoration(
-                                color: Color(0xFFFF2FB3),
-                                shape: BoxShape.circle,
-                              ),
-                              child: const Icon(Icons.chevron_left,
-                                  color: Colors.white, size: 20),
-                            ),
-                          ),
-                        )
-                      else
-                        IconButton(
-                          tooltip: 'Back',
-                          icon: const Icon(Icons.arrow_back),
-                          onPressed: () =>
-                              Navigator.of(context).maybePop(),
-                        ),
-                      if (_jav) ...<Widget>[
-                        const SizedBox(width: 10),
-                        Container(
-                            width: 4,
-                            height: 20,
-                            color: const Color(0xFFFF2FB3)),
-                        const SizedBox(width: 8),
-                      ],
-                      Text(_jav ? tr('Actresses') : 'Stars',
-                          style: const TextStyle(
-                              fontSize: 20,
-                              fontWeight: FontWeight.w800)),
-                    ],
-                  ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-            child: Row(
-              children: <Widget>[
-                Expanded(
-                  child: TextField(
-                    controller: _searchCtl,
-                    style: _jav
-                        ? const TextStyle(color: Colors.white)
-                        : null,
-                    decoration: InputDecoration(
-                      hintText:
-                          _jav ? tr('Search actresses') : 'Search stars',
-                      hintStyle: _jav
-                          ? const TextStyle(color: Colors.white54)
-                          : null,
-                      filled: _jav,
-                      fillColor:
-                          _jav ? const Color(0x8C280A32) : null,
-                      prefixIcon: _jav
-                          ? const Icon(Icons.search,
-                              color: Colors.white70)
-                          : null,
-                      border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(24),
-                          borderSide: _jav
-                              ? const BorderSide(
-                                  color: Color(0x59FF50C8))
-                              : const BorderSide()),
-                      enabledBorder: _jav
-                          ? OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(24),
-                              borderSide: const BorderSide(
-                                  color: Color(0x59FF50C8)))
-                          : null,
-                      focusedBorder: _jav
-                          ? OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(24),
-                              borderSide: const BorderSide(
-                                  color: Color(0xFFFF2FB3)))
-                          : null,
-                      isDense: true,
-                    ),
-                    onChanged: (String v) =>
-                        setState(() => _q = v.trim().toLowerCase()),
-                  ),
+    // Search morph overlay (Ruposh 2026-12-29, same as Studios):
+    // at rest title + big search bar (+ category chips on Stars);
+    // scrolling morphs it into a minimal liquid-glass pill overlay,
+    // title slides/fades away, back + filter stay as glass circles,
+    // grid scrolls behind the glass. Actresses has no JAV/Saved
+    // chips any more — Saved is a Filters-sheet toggle.
+    final double grow = fontGrow(context);
+    final double rest = MediaQuery.paddingOf(context).top +
+        126 +
+        (_jav ? 24 : 42 * grow + 24);
+    final int activeFilters =
+        _filters.length + (_savedOnly ? 1 : 0);
+    Widget countLine(double t) => Opacity(
+          opacity: 1 - t,
+          child: ClipRect(
+            child: Align(
+              alignment: Alignment.topCenter,
+              heightFactor: 1 - t,
+              child: SizedBox(
+                height: 18,
+                child: Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(14, 2, 14, 0),
+                child: Text(
+                    _busy && _stars.isEmpty
+                        ? (_jav
+                            ? 'Loading actresses…'
+                            : 'Loading stars…')
+                        : '${shown.length} Stars',
+                    style: const TextStyle(fontSize: 11)),
                 ),
-                const SizedBox(width: 8),
-                Stack(
-                  children: <Widget>[
-                    IconButton(
-                      tooltip: 'Filters',
-                      icon: const Icon(Icons.tune),
-                      onPressed: _openFilters,
-                    ),
-                    if (_filters.isNotEmpty)
-                      Positioned(
-                        right: 2,
-                        top: 2,
-                        child: CircleAvatar(
-                          radius: 9,
-                          child: Text('${_filters.length}',
-                              style: const TextStyle(fontSize: 10)),
-                        ),
-                      ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          SizedBox(
-            height: 42 * fontGrow(context),
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: (_jav
-                      ? const <List<String>>[
-                          <String>['jv', 'JAV'],
-                          <String>['saved', 'Saved'],
-                        ]
-                      : const <List<String>>[
-                          <String>['all', 'All'],
-                          <String>['ws', 'Web Series'],
-                          <String>['we', 'Western'],
-                          <String>['jv', 'JAV'],
-                          <String>['saved', 'Saved'],
-                        ])
-                  .map((List<String> c) {
-                return Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ChoiceChip(
-                    label: Text(c[1]),
-                    selected: _cat == c[0],
-                    selectedColor:
-                        _jav ? const Color(0xFFFF2FB3) : null,
-                    backgroundColor:
-                        _jav ? const Color(0xFF2A0A2E) : null,
-                    labelStyle: _jav
-                        ? TextStyle(
-                            color: _cat == c[0]
-                                ? Colors.white
-                                : Colors.white70)
-                        : null,
-                    side: _jav
-                        ? const BorderSide(color: Color(0x59FF50C8))
-                        : null,
-                    onSelected: (_) => setState(() => _cat = c[0]),
-                  ),
-                );
-              }).toList(),
-            ),
-          ),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 2, 14, 4),
-              child: Text(
-                  _busy && _stars.isEmpty
-                      ? (_jav ? 'Loading actresses…' : 'Loading stars…')
-                      : '${shown.length} Stars',
-                  style: const TextStyle(fontSize: 11)),
-            ),
-          ),
-          if (_busy)
-            LinearProgressIndicator(
-                color: _jav ? const Color(0xFFFF2FB3) : null),
-                ],
               ),
             ),
-            if (shown.isNotEmpty)
-              SliverPadding(
-                padding: const EdgeInsets.all(10),
-                sliver: SliverGrid.builder(
-                    gridDelegate:
-                        SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount:
-                          _jav ? 3 : gridCols(context, target: 115),
-                      crossAxisSpacing: 10,
-                      mainAxisSpacing: 10,
-                      childAspectRatio: 0.82,
+          ),
+          ),
+        );
+    final Widget extra = ValueListenableBuilder<double>(
+      valueListenable: _collapse,
+      builder: (BuildContext context, double raw, Widget? _) {
+        final double t = raw.clamp(0.0, 1.0);
+        if (_jav) return countLine(t);
+        // Category chips ride under the pill, shrinking a little
+        // as it collapses; dark glass fill keeps them readable
+        // over the grid. Count fades out while scrolling.
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            SizedBox(
+              height: ui.lerpDouble(42 * grow, 34, t),
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                children: const <List<String>>[
+                  <String>['all', 'All'],
+                  <String>['ws', 'Web Series'],
+                  <String>['we', 'Western'],
+                  <String>['jv', 'JAV'],
+                ].map((List<String> c) {
+                  final bool sel = _cat == c[0];
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(c[1]),
+                      selected: sel,
+                      showCheckmark: false,
+                      visualDensity: VisualDensity.compact,
+                      selectedColor: Colors.white,
+                      backgroundColor:
+                          Colors.black.withValues(alpha: .45),
+                      labelStyle: TextStyle(
+                          color: sel ? Colors.black : Colors.white),
+                      side: BorderSide(
+                          color: Colors.white.withValues(alpha: .25)),
+                      onSelected: (_) =>
+                          setState(() => _cat = c[0]),
                     ),
-                    itemCount: shown.length,
-                    itemBuilder: (BuildContext context, int i) {
-                      final StarItem st = shown[i];
-                      return InkWell(
-                        onTap: () => pushOnce(
-                            context,
-                            opaqueRoute<void>((_) => ActressProfileScreen(
-                                    name: st.name,
-                                    star: st,
-                                    javTheme: _jav))),
-                        child: Column(
-                          children: <Widget>[
-                            Expanded(
-                              child: AspectRatio(
-                                aspectRatio: 1,
-                                child: _jav
-                                    ? Container(
-                                        decoration: BoxDecoration(
-                                          shape: BoxShape.circle,
-                                          border: Border.all(
-                                              color:
-                                                  const Color(0xFFFF2FB3),
-                                              width: 2),
-                                        ),
-                                        child: ClipOval(
-                                            child: _starPhoto(st)),
-                                      )
-                                    : ClipOval(child: _starPhoto(st)),
-                              ),
-                            ),
-                            const SizedBox(height: 5),
-                            Text(st.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600)),
-                          ],
-                        ),
-                      );
-                    },
-                ),
-              )
-            else
-              SliverFillRemaining(
-                hasScrollBody: false,
-                child: _busy
-                    ? const Center(child: CircularProgressIndicator())
-                    : _starsEmpty(context),
+                  );
+                }).toList(),
               ),
+            ),
+            countLine(t),
           ],
         );
+      },
+    );
+    final Widget scroll = CustomScrollView(
+      controller: _gridScroll,
+      slivers: <Widget>[
+        if (shown.isNotEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(10, rest + 6, 10, 10),
+            sliver: SliverGrid.builder(
+              gridDelegate:
+                  SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount:
+                    _jav ? 3 : gridCols(context, target: 115),
+                crossAxisSpacing: 10,
+                mainAxisSpacing: 10,
+                childAspectRatio: 0.82,
+              ),
+              itemCount: shown.length,
+              itemBuilder: (BuildContext context, int i) {
+                final StarItem st = shown[i];
+                return InkWell(
+                  onTap: () => pushOnce(
+                      context,
+                      opaqueRoute<void>((_) => ActressProfileScreen(
+                          name: st.name,
+                          star: st,
+                          javTheme: _jav))),
+                  child: Column(
+                    children: <Widget>[
+                      Expanded(
+                        child: AspectRatio(
+                          aspectRatio: 1,
+                          child: _jav
+                              ? Container(
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                        color: const Color(0xFFFF2FB3),
+                                        width: 2),
+                                  ),
+                                  child: ClipOval(
+                                      child: _starPhoto(st)),
+                                )
+                              : ClipOval(child: _starPhoto(st)),
+                        ),
+                      ),
+                      const SizedBox(height: 5),
+                      Text(st.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600)),
+                    ],
+                  ),
+                );
+              },
+            ),
+          )
+        else
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Padding(
+              padding: EdgeInsets.only(top: rest),
+              child: _busy
+                  ? const Center(child: CircularProgressIndicator())
+                  : _starsEmpty(context),
+            ),
+          ),
+      ],
+    );
+    final Widget page = Stack(children: <Widget>[
+      Positioned.fill(child: scroll),
+      studioMorphHeader(
+        context,
+        collapse: _collapse,
+        title: _jav ? tr('Actresses') : 'Stars',
+        busy: _busy,
+        extra: extra,
+        trailing: Stack(
+          children: <Widget>[
+            ClipOval(
+              child: LiquidGlass(
+                radius: 999,
+                sigma: 14,
+                child: Material(
+                  color: Colors.black.withValues(alpha: .35),
+                  child: IconButton(
+                    tooltip: 'Filters',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                        minWidth: 44, minHeight: 44),
+                    icon: const Icon(Icons.tune, color: Colors.white),
+                    onPressed: _openFilters,
+                  ),
+                ),
+              ),
+            ),
+            if (activeFilters > 0)
+              Positioned(
+                right: 0,
+                top: 0,
+                child: CircleAvatar(
+                  radius: 9,
+                  child: Text('$activeFilters',
+                      style: const TextStyle(fontSize: 10)),
+                ),
+              ),
+          ],
+        ),
+        field: (double t) => TextField(
+          key: ValueKey<String>(
+              _jav ? 'actresses-search' : 'stars-search'),
+          controller: _searchCtl,
+          style: TextStyle(
+              color: Colors.white,
+              fontSize: ui.lerpDouble(16, 14, t)),
+          decoration: InputDecoration(
+            hintText:
+                _jav ? tr('Search actresses') : 'Search stars',
+            hintStyle: const TextStyle(color: Colors.white54),
+            prefixIcon: Icon(Icons.search,
+                color: Colors.white70,
+                size: ui.lerpDouble(24, 20, t)),
+            border: InputBorder.none,
+            isDense: true,
+            contentPadding:
+                const EdgeInsets.symmetric(vertical: 10),
+          ),
+          onChanged: (String v) =>
+              setState(() => _q = v.trim().toLowerCase()),
+        ),
+      ),
+    ]);
     if (!_jav) {
-      return Scaffold(body: SafeArea(child: scroll));
+      return Scaffold(body: page);
     }
     // JAV theme: dark purple gradient + white text, like the hub.
     return Scaffold(
@@ -13290,13 +13734,11 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
             ],
           ),
         ),
-        child: SafeArea(
-          child: DefaultTextStyle.merge(
-            style: const TextStyle(color: Color(0xFFF4EEFA)),
-            child: IconTheme.merge(
-              data: const IconThemeData(color: Colors.white),
-              child: scroll,
-            ),
+        child: DefaultTextStyle.merge(
+          style: const TextStyle(color: Color(0xFFF4EEFA)),
+          child: IconTheme.merge(
+            data: const IconThemeData(color: Colors.white),
+            child: page,
           ),
         ),
       ),
@@ -13445,17 +13887,17 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
   /// Reset / X, white "Show N Stars" pill applying the draft.
   void _openFilters() {
     String sort = _sort;
+    bool draftSaved = _savedOnly;
     final Map<String, String> draft = Map<String, String>.from(_filters);
     int countFor(Map<String, String> f) => _stars
         .where((StarItem st) =>
             (!_jav || st.cat == 'jv') &&
-            (_cat == 'all' ||
-                st.cat == _cat ||
-                (_cat == 'saved' && actressSaved.has(st.name))) &&
+            (_cat == 'all' || st.cat == _cat) &&
+            (!draftSaved || actressSaved.has(st.name)) &&
             f.entries.every((MapEntry<String, String> e) =>
                 _starField(st, e.key) == e.value))
         .length;
-    showModalBottomSheet<void>(
+    showGlassMenuSheet<void>(
       context: context,
       isScrollControlled: true,
       builder: (BuildContext c) => StatefulBuilder(
@@ -13475,6 +13917,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                         TextButton(
                           onPressed: () => setSheet(() {
                             draft.clear();
+                            draftSaved = false;
                             sort = 'pop';
                           }),
                           child: const Text('Reset'),
@@ -13489,6 +13932,14 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                   Expanded(
                     child: ListView(
                       children: <Widget>[
+                        SwitchListTile(
+                          title: const Text('Saved only'),
+                          subtitle: Text(
+                              '${actressSaved.ids.value.length} saved'),
+                          value: draftSaved,
+                          onChanged: (bool v) =>
+                              setSheet(() => draftSaved = v),
+                        ),
                         ExpansionTile(
                           title: const Text('Sort'),
                           trailing: Text(<String, String>{
@@ -13530,9 +13981,11 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                                   <String, int>{};
                               for (final StarItem st in _stars) {
                                 if (_jav && st.cat != 'jv') continue;
-                                if (_cat != 'all' &&
-                                    _cat != 'saved' &&
-                                    st.cat != _cat) {
+                                if (_cat != 'all' && st.cat != _cat) {
+                                  continue;
+                                }
+                                if (draftSaved &&
+                                    !actressSaved.has(st.name)) {
                                   continue;
                                 }
                                 final String v = _starField(st, def[0]);
@@ -13598,6 +14051,7 @@ class _ActressesState extends State<ActressesScreen> with _GateLoad {
                         onPressed: () {
                           setState(() {
                             _sort = sort;
+                            _savedOnly = draftSaved;
                             _filters
                               ..clear()
                               ..addAll(draft);
@@ -14105,7 +14559,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
   @override
   void initState() {
     super.initState();
-    _scroll.controller.addListener(_maybeMoreCatalogue);
+    _scroll.controller.addListener(_onProfileScroll);
     actressSaved.load();
     if (widget.star == null) {
       fetchStars().then((List<StarItem> r) {
@@ -14132,7 +14586,7 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
 
   @override
   void dispose() {
-    _scroll.controller.removeListener(_maybeMoreCatalogue);
+    _scroll.controller.removeListener(_onProfileScroll);
     _scroll.dispose();
     super.dispose();
   }
@@ -14405,6 +14859,63 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
 
   bool _photosTab = false;
   bool _bioOpen = true;
+  // Sticky Videos/Photos overlay (Ruposh 2026-12-29): once the
+  // in-flow tab row scrolls up to the top, a transparent liquid
+  // glass copy pins there and the name AppBar slides away; both
+  // reverse smoothly on scroll back. Same screen serves JAV and
+  // Western stars, so both get it.
+  final GlobalKey _tabRowKey = GlobalKey();
+  bool _tabsPinned = false;
+
+  void _onProfileScroll() {
+    _maybeMoreCatalogue();
+    _updateTabsPinned();
+  }
+
+  void _updateTabsPinned() {
+    if (!mounted) return;
+    final BuildContext? ctx = _tabRowKey.currentContext;
+    if (ctx == null) return;
+    final RenderObject? ro = ctx.findRenderObject();
+    if (ro is! RenderBox || !ro.hasSize) return;
+    final double dy = ro.localToGlobal(Offset.zero).dy;
+    final double top = MediaQuery.paddingOf(context).top + 8;
+    final bool pinned = dy <= top;
+    if (pinned != _tabsPinned) setState(() => _tabsPinned = pinned);
+  }
+
+  /// One liquid-glass pill of the pinned overlay: transparent
+  /// around it, glass body refracts the cards scrolling behind,
+  /// selected pill keeps the profile accent so state is clear.
+  Widget _glassTab(BuildContext context, String label, bool selected,
+      VoidCallback onTap) {
+    final Color accent =
+        _jav ? const Color(0xFFFF2FB3) : Theme.of(context).colorScheme.primary;
+    return LiquidGlass(
+      radius: 999,
+      sigma: 14,
+      child: Material(
+        color: selected
+            ? accent.withValues(alpha: .88)
+            : Colors.black.withValues(alpha: .26),
+        borderRadius: BorderRadius.circular(999),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(999),
+          child: SizedBox(
+            height: 44,
+            child: Center(
+              child: Text(label,
+                  style: TextStyle(
+                      color: Colors.white,
+                      fontWeight:
+                          selected ? FontWeight.w800 : FontWeight.w600)),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   String _raw(String k) => '${_star?.raw[k] ?? ''}'.trim();
 
@@ -14665,6 +15176,8 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
     final List<List<String>> facts = _facts();
     final String bio =
         _raw('bio').isNotEmpty ? _raw('bio') : _raw('about');
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _updateTabsPinned());
     final String catLabel = st == null
         ? 'JAV'
         : st.cat == 'jv'
@@ -14674,8 +15187,26 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                 : 'Web Series';
     return Scaffold(
       backgroundColor: _jav ? const Color(0xFF1A0A20) : null,
-      appBar: AppBar(
-        backgroundColor: _jav ? const Color(0xFF1A0A20) : null,
+      // Body runs behind the AppBar so hiding it (tabs pinned)
+      // slides/fades with no layout jump; a spacer sliver below
+      // keeps the first paint identical.
+      extendBodyBehindAppBar: true,
+      appBar: PreferredSize(
+        preferredSize: const Size.fromHeight(kToolbarHeight),
+        child: IgnorePointer(
+          ignoring: _tabsPinned,
+          child: AnimatedSlide(
+            offset: _tabsPinned ? const Offset(0, -1) : Offset.zero,
+            duration: const Duration(milliseconds: 260),
+            curve: Curves.easeOutCubic,
+            child: AnimatedOpacity(
+              opacity: _tabsPinned ? 0 : 1,
+              duration: const Duration(milliseconds: 220),
+              child: AppBar(
+        backgroundColor: _jav
+            ? const Color(0xFF1A0A20)
+            : Theme.of(context).scaffoldBackgroundColor,
+        surfaceTintColor: Colors.transparent,
         foregroundColor: _jav ? Colors.white : null,
         elevation: 0,
         leading: _jav
@@ -14729,10 +15260,21 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                         JavShortsScreen(actress: widget.name))),
           ),
         ],
+              ),
+            ),
+          ),
+        ),
       ),
-      body: _javWrap(CustomScrollView(
+      body: Stack(
+        children: <Widget>[
+          _javWrap(CustomScrollView(
         controller: _scroll.controller,
         slivers: <Widget>[
+          SliverToBoxAdapter(
+            child: SizedBox(
+                height: MediaQuery.paddingOf(context).top +
+                    kToolbarHeight),
+          ),
           SliverToBoxAdapter(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
@@ -14954,7 +15496,14 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                       ),
                   ],
                   const SizedBox(height: 8),
-                  Row(
+                  Visibility(
+                    visible: !_tabsPinned,
+                    maintainSize: true,
+                    maintainAnimation: true,
+                    maintainState: true,
+                    child: KeyedSubtree(
+                      key: _tabRowKey,
+                      child: Row(
                     children: <Widget>[
                       Expanded(
                         child: FilledButton(
@@ -15008,6 +15557,8 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
                         ),
                       ),
                     ],
+                      ),
+                    ),
                   ),
                   if (_photosTab)
                     Padding(
@@ -15140,7 +15691,60 @@ class _ActressProfileState extends State<ActressProfileScreen> with _GateLoad {
               ),
             ),
         ],
-      )),
+          )),
+          // Pinned Videos/Photos overlay: no black bar, pills are
+          // liquid glass over the scrolling cards, back stays
+          // reachable as a glass circle (name/AppBar are gone).
+          Positioned(
+            top: MediaQuery.paddingOf(context).top + 8,
+            left: 14,
+            right: 14,
+            child: IgnorePointer(
+              ignoring: !_tabsPinned,
+              child: AnimatedSlide(
+                offset:
+                    _tabsPinned ? Offset.zero : const Offset(0, -1.6),
+                duration: const Duration(milliseconds: 260),
+                curve: Curves.easeOutCubic,
+                child: AnimatedOpacity(
+                  opacity: _tabsPinned ? 1 : 0,
+                  duration: const Duration(milliseconds: 220),
+                  child: Row(
+                    children: <Widget>[
+                      ClipOval(
+                        child: LiquidGlass(
+                          radius: 999,
+                          sigma: 14,
+                          child: Material(
+                            color: Colors.black.withValues(alpha: .26),
+                            child: IconButton(
+                              tooltip: tr('Back'),
+                              icon: const Icon(Icons.arrow_back,
+                                  color: Colors.white),
+                              onPressed: () =>
+                                  Navigator.of(context).maybePop(),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                          child: _glassTab(context, 'Videos',
+                              !_photosTab,
+                              () => setState(() => _photosTab = false))),
+                      const SizedBox(width: 10),
+                      Expanded(
+                          child: _glassTab(context, 'Photos',
+                              _photosTab,
+                              () => setState(() => _photosTab = true))),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -15278,7 +15882,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
   // 1600 -> 2560 (originals below that decode untouched, zoom
   // stays sharp), sequential queue current -> +1 -> +2 -> +3
   // -> -1 so the next pic gets the line first, not split 4 ways.
-  static const int _viewerCacheWidth = 2560;
+  static const int _viewerCacheWidth = 1920; // was 2560: tall pics decoded 40MB+ bitmaps, slide/zoom jank
   // Rolling mode (Ruposh 2026-12-27): manga/webtoon strip,
   // pics roll one below another; button in the bottom pill,
   // choice remembered (galleryRolling). Zoom + enhancer work
@@ -15312,6 +15916,18 @@ class _PhotoViewerState extends State<_PhotoViewer>
   // bars after the double-tap window.
   Timer? _tapTimer;
   int _lastTapMs = 0;
+  // Instant single tap (no 320ms dead wait): bars toggle on
+  // first tap; second tap in window = zoom, bars restored.
+  int? _barStateBeforeTap;
+  // Rolling pinch preview: GPU transform only while fingers
+  // move; strip re-lays-out once on release. Before, every
+  // pointer move setState + jumpTo relaid the whole strip.
+  final ValueNotifier<Matrix4?> _rollPreview =
+      ValueNotifier<Matrix4?>(null);
+  double? _nextRollScale;
+  double _nextRollPan = 0;
+  double _nextRollOffset = 0;
+  bool _rollScrollFrameQueued = false;
   // Optimistic edge target (recheck C6): _page only moves
   // on page-settle / roll-centre crossing, so a second fast
   // edge tap inside the 180ms animation repeated the same
@@ -15393,6 +16009,11 @@ class _PhotoViewerState extends State<_PhotoViewer>
   // exact screen fit (1x full width); at fit -> zoom the
   // whole roll in to 2x around the tapped point.
   void _animateRollScale(double target, Offset focal) {
+    _pinchStartScale = _rollScale;
+    _pinchStartOffset =
+        _rollScroll.hasClients ? _rollScroll.offset : 0;
+    _pinchStartFocal = focal;
+    _pinchStartPanX = _rollPanX;
     _rollAnimStartScale = _rollScale;
     _rollAnimStartOffset =
         _rollScroll.hasClients ? _rollScroll.offset : 0;
@@ -15421,6 +16042,8 @@ class _PhotoViewerState extends State<_PhotoViewer>
 
   void _goEdge(int target) {
     _rollAnim.stop();
+    _rollPreview.value = null;
+    _nextRollScale = null;
     _tapTimer?.cancel();
     _lastTapMs = 0;
     if (widget.photos.isEmpty) return;
@@ -15444,14 +16067,17 @@ class _PhotoViewerState extends State<_PhotoViewer>
   void _handleTap(Offset pos) {
     final double w = MediaQuery.of(context).size.width;
     final bool zoomedPage =
-        !_rolling && _zoom.value.getMaxScaleOnAxis() > 1.05;
+        (!_rolling && _zoom.value.getMaxScaleOnAxis() > 1.05) ||
+            (_rolling && _rollScale > 1.05);
     if (!zoomedPage && pos.dx < w * 0.18) {
+      _barStateBeforeTap = null;
       _edgeTarget = _edgeBase - 1;
       _edgeAtMs = DateTime.now().millisecondsSinceEpoch;
       _goEdge(_edgeTarget!);
       return;
     }
     if (!zoomedPage && pos.dx > w * 0.82) {
+      _barStateBeforeTap = null;
       _edgeTarget = _edgeBase + 1;
       _edgeAtMs = DateTime.now().millisecondsSinceEpoch;
       _goEdge(_edgeTarget!);
@@ -15459,9 +16085,16 @@ class _PhotoViewerState extends State<_PhotoViewer>
     }
     final int now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastTapMs < 320 &&
-        (pos - _lastTapPos).distance < 64) {
+        (pos - _lastTapPos).distance < 72) {
       _tapTimer?.cancel();
       _lastTapMs = 0;
+      final int? restore = _barStateBeforeTap;
+      _barStateBeforeTap = null;
+      if (restore != null && restore != _barState && mounted) {
+        setState(() => _barState = restore);
+        _applyBarState();
+        _armBarTimer();
+      }
       if (_rolling) {
         _rollDoubleTap(pos);
       } else {
@@ -15472,10 +16105,12 @@ class _PhotoViewerState extends State<_PhotoViewer>
     }
     _lastTapMs = now;
     _lastTapPos = pos;
+    _barStateBeforeTap = _barState;
+    _tapBars(); // single tap acts NOW
     _tapTimer?.cancel();
     _tapTimer = Timer(const Duration(milliseconds: 320), () {
       _lastTapMs = 0;
-      if (mounted) _tapBars();
+      _barStateBeforeTap = null;
     });
   }
 
@@ -15527,10 +16162,26 @@ class _PhotoViewerState extends State<_PhotoViewer>
   // pill counter, heart/download/enhancer all act on it.
   void _onRollScroll() {
     if (!_rolling || _rollZoomed || _rollPinching || !mounted) return;
+    if (_rollScrollFrameQueued) return;
+    _rollScrollFrameQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _rollScrollFrameQueued = false;
+      if (!mounted || !_rolling) return;
+      _onRollScrollNow();
+    });
+  }
+
+  void _onRollScrollNow() {
+    if (!_rolling || _rollZoomed || _rollPinching || !mounted) return;
     final double centre = MediaQuery.of(context).size.height / 2;
     int best = _page;
     double bestDist = double.infinity;
-    for (int i = 0; i < _rollKeys.length; i++) {
+    // Only neighbours of the current pic can cross centre;
+    // looping every key + localToGlobal per scroll tick was
+    // O(photos) layout work while rolling.
+    final int lo = (_page - 4).clamp(0, _rollKeys.length);
+    final int hi = (_page + 5).clamp(0, _rollKeys.length);
+    for (int i = lo; i < hi; i++) {
       final BuildContext? c = _rollKeys[i].currentContext;
       if (c == null) continue;
       final RenderObject? ro = c.findRenderObject();
@@ -15564,23 +16215,40 @@ class _PhotoViewerState extends State<_PhotoViewer>
     return pan.clamp(-maxPan, maxPan).toDouble();
   }
 
-  void _applyRollScale(double scale, double panX) {
+  // Preview only: transform the already-laid-out strip.
+  // _pinchStart* must be captured before calling (pinch down
+  // or double-tap anim start).
+  void _applyRollScale(double scale, double panX,
+      {Offset? focal}) {
     final double startScale = _pinchStartScale;
-    if (startScale <= 0) return;
+    if (startScale <= 0 || _rollScale <= 0) return;
+    final Offset f = focal ?? _pinchStartFocal;
+    final double clampedPan = _clampRollPan(panX, scale);
+    _nextRollScale = scale;
+    _nextRollPan = clampedPan;
+    _nextRollOffset =
+        (_pinchStartOffset + _pinchStartFocal.dy) * scale / startScale -
+            f.dy;
+    final double r = scale / _rollScale;
+    _rollPreview.value = Matrix4.identity()
+      ..translate(clampedPan - _rollPanX, f.dy - r * _pinchStartFocal.dy)
+      ..scale(r, r);
+  }
+
+  void _commitRollScale() {
+    final double? next = _nextRollScale;
+    if (next == null || !mounted) return;
+    _nextRollScale = null;
+    _rollPreview.value = null;
     setState(() {
-      _rollScale = scale;
-      _rollPanX = _clampRollPan(panX, scale);
+      _rollScale = (next - 1).abs() < 0.03 ? 1.0 : next;
+      _rollPanX = _rollScale == 1.0 ? 0 : _nextRollPan;
     });
-    // Keep the pic under the fingers anchored: item heights
-    // scale with the strip width, so rescale the offset.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_rolling || !_rollScroll.hasClients) return;
-      final double target = (_pinchStartOffset + _pinchStartFocal.dy) *
-              _rollScale /
-              startScale -
-          _pinchStartFocal.dy;
-      _rollScroll.jumpTo(
-          target.clamp(0, _rollScroll.position.maxScrollExtent));
+      _rollScroll.jumpTo(_nextRollOffset.clamp(
+          0, _rollScroll.position.maxScrollExtent));
+      _onRollScroll();
     });
   }
 
@@ -15593,6 +16261,9 @@ class _PhotoViewerState extends State<_PhotoViewer>
     }
     _rollPointers[e.pointer] = e.position;
     if (_rollPointers.length == 2) {
+      _rollAnim.stop();
+      _rollPreview.value = null;
+      _nextRollScale = null;
       final List<Offset> pts = _rollPointers.values.toList();
       _pinchStartDist = (pts[0] - pts[1]).distance;
       _pinchStartScale = _rollScale;
@@ -15617,7 +16288,11 @@ class _PhotoViewerState extends State<_PhotoViewer>
         .clamp(0.35, 2.5)
         .toDouble();
     _applyRollScale(
-        scale, _pinchStartPanX + focal.dx - _pinchStartFocal.dx);
+        scale,
+        _pinchStartPanX +
+            (focal.dx - _pinchStartFocal.dx) *
+                (scale / _pinchStartScale),
+        focal: focal);
   }
 
   void _rollPointerUp(PointerEvent e) {
@@ -15635,16 +16310,18 @@ class _PhotoViewerState extends State<_PhotoViewer>
     if (!_rollPinching || _rollPointers.length >= 2) return;
     setState(() => _rollPinching = false);
     // Near 1x snaps back to exact full width.
-    if (_rollScale > 0.92 && _rollScale < 1.08 && _rollScale != 1) {
-      _pinchStartScale = _rollScale;
-      _pinchStartOffset =
-          _rollScroll.hasClients ? _rollScroll.offset : 0;
-      _pinchStartFocal =
-          Offset(0, MediaQuery.of(context).size.height / 2);
-      _applyRollScale(1, 0);
-    } else if (_rollScale <= 1 && _rollPanX != 0) {
-      setState(() => _rollPanX = 0);
+    final double shown = _nextRollScale ?? _rollScale;
+    if (shown > 0.92 && shown < 1.08 && shown != 1) {
+      _nextRollScale = 1;
+      _nextRollPan = 0;
+      if (_pinchStartScale > 0) {
+        _nextRollOffset =
+            (_pinchStartOffset + _pinchStartFocal.dy) /
+                    _pinchStartScale -
+                _pinchStartFocal.dy;
+      }
     }
+    _commitRollScale();
     _armBarTimer();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _onRollScroll();
@@ -15657,6 +16334,8 @@ class _PhotoViewerState extends State<_PhotoViewer>
     _lastTapMs = 0;
     _edgeTarget = null;
     _rollAnim.stop();
+    _rollPreview.value = null;
+    _nextRollScale = null;
     _armBarTimer();
     _zoom.value = Matrix4.identity();
     setState(() {
@@ -15778,23 +16457,15 @@ class _PhotoViewerState extends State<_PhotoViewer>
     _rollAnim.addListener(() {
       final Animation<double>? t = _rollScaleTween;
       if (t == null || !_rolling) return;
-      final double scale = t.value;
-      setState(() {
-        _rollScale = scale;
-        _rollPanX = _clampRollPan(
-            _rollAnimStartPan +
-                (_rollAnimTargetPan - _rollAnimStartPan) *
-                    _rollAnim.value,
-            scale);
-      });
-      if (_rollScroll.hasClients && _rollAnimStartScale > 0) {
-        final double target =
-            (_rollAnimStartOffset + _rollAnimFocal.dy) * scale /
-                    _rollAnimStartScale -
-                _rollAnimFocal.dy;
-        _rollScroll.jumpTo(
-            target.clamp(0, _rollScroll.position.maxScrollExtent));
-      }
+      // Preview transform per frame; one relayout at the end
+      // (setState+jumpTo per frame relaid the whole strip).
+      _applyRollScale(
+          t.value,
+          _rollAnimStartPan +
+              (_rollAnimTargetPan - _rollAnimStartPan) *
+                  _rollAnim.value,
+          focal: _rollAnimFocal);
+      if (_rollAnim.isCompleted) _commitRollScale();
     });
     _zoomAnim.addListener(() {
       final Animation<Matrix4>? t = _zoomTween;
@@ -16174,7 +16845,14 @@ class _PhotoViewerState extends State<_PhotoViewer>
                 child: ClipRect(
                   child: Transform.translate(
                     offset: Offset(_rollPanX, 0),
-                    child: OverflowBox(
+                    child: ValueListenableBuilder<Matrix4?>(
+                      valueListenable: _rollPreview,
+                      builder: (BuildContext c, Matrix4? m,
+                              Widget? child) =>
+                          Transform(
+                              transform: m ?? Matrix4.identity(),
+                              child: child),
+                      child: OverflowBox(
                       alignment: Alignment.topCenter,
                       minWidth: 0,
                       maxWidth: double.infinity,
@@ -16199,7 +16877,8 @@ class _PhotoViewerState extends State<_PhotoViewer>
                   // No gap between roll pics (Ruposh), and no
                   // per-pic zoom wrapper: double-tap zooms the
                   // whole roll (hand-timed tap on the Listener).
-                  return Padding(
+                  return RepaintBoundary(
+                      child: Padding(
                     key: _rollKeys[i],
                     padding: EdgeInsets.zero,
                     child: enhanced != null
@@ -16226,10 +16905,11 @@ class _PhotoViewerState extends State<_PhotoViewer>
                                               color: Colors.white)),
                                 ),
                             ),
-                  );
+                  ));
                 },
                         ),
                       ),
+                    ),
                     ),
                   ),
                 ),
@@ -16264,13 +16944,42 @@ class _PhotoViewerState extends State<_PhotoViewer>
               itemBuilder: (BuildContext context, int i) {
                 final ui.Image? enhanced =
                     _enhancer == 'Off' ? null : _enhCache['${photos[i]}|$_enhancer'];
+                final Widget pic = enhanced != null
+                    ? RawImage(
+                        image: enhanced,
+                        fit: BoxFit.contain,
+                      )
+                    : _ChainImage(
+                        candidates: _photoCandidates(photos[i]),
+                        cacheWidth: _viewerCacheWidth,
+                        fit: BoxFit.contain,
+                        placeholder: (BuildContext c, bool loading) =>
+                            loading
+                                ? const Center(
+                                    child: CircularProgressIndicator(
+                                        color: Colors.white))
+                                : const Icon(Icons.broken_image,
+                                    color: Colors.white));
+                // Only the settled pic is zoomable: one shared
+                // controller transforming 3 pre-built pages was
+                // lag + wrong-pic zoom (manga fixed this first).
+                if (i != _page) {
+                  return RepaintBoundary(child: Center(child: pic));
+                }
                 return InteractiveViewer(
                   transformationController: _zoom,
                   minScale: 1,
                   maxScale: 5,
-                  panEnabled: true,
+                  // Pan only once zoomed: panEnabled at 1x stole
+                  // the one-finger swipe from PageView.
+                  panEnabled: _zoomed,
                   scaleEnabled: true,
-                  onInteractionStart: (_) => _barTimer?.cancel(),
+                  onInteractionStart: (ScaleStartDetails d) {
+                    _barTimer?.cancel();
+                    if (d.pointerCount >= 2 && !_zoomed) {
+                      setState(() => _zoomed = true);
+                    }
+                  },
                   onInteractionUpdate: (_) {
                     final bool z =
                         _zoom.value.getMaxScaleOnAxis() > 1.05;
@@ -16288,24 +16997,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                       }
                     }
                   },
-                  child: Center(
-                    child: enhanced != null
-                        ? RawImage(
-                            image: enhanced,
-                            fit: BoxFit.contain,
-                          )
-                        : _ChainImage(
-                            candidates: _photoCandidates(photos[i]),
-                            cacheWidth: _viewerCacheWidth,
-                            fit: BoxFit.contain,
-                            placeholder: (BuildContext c, bool loading) =>
-                                loading
-                                    ? const Center(
-                                        child: CircularProgressIndicator(
-                                            color: Colors.white))
-                                    : const Icon(Icons.broken_image,
-                                        color: Colors.white)),
-                  ),
+                  child: RepaintBoundary(child: Center(child: pic)),
                 );
               },
               ),
@@ -16435,7 +17127,7 @@ class _PhotoViewerState extends State<_PhotoViewer>
                               color: Colors.white, size: 20),
                       onPressed: current.isEmpty ? null : _download,
                     ),
-                    PopupMenuButton<String>(
+                    GlassMenuButton<String>(
                       tooltip: 'Quality enhancer',
                       padding: const EdgeInsets.all(6),
                       icon: Row(
@@ -16464,15 +17156,15 @@ class _PhotoViewerState extends State<_PhotoViewer>
                             : 'Quality enhancer: $v');
                         _enhanceCurrent();
                       },
-                      itemBuilder: (BuildContext c) =>
-                          <PopupMenuEntry<String>>[
-                        const PopupMenuItem<String>(
+                      items: <GlassMenuItem<String>>[
+                        const GlassMenuItem<String>(
+                            value: '',
                             enabled: false,
                             child: Text('QUALITY ENHANCER')),
                         for (final String v in <String>[
                           'Off', 'AI', '1x', '2x', '3x'
                         ])
-                          PopupMenuItem<String>(
+                          GlassMenuItem<String>(
                             value: v,
                             child: Row(
                               children: <Widget>[
@@ -17144,12 +17836,9 @@ class _JavShortsState extends State<JavShortsScreen> with _GateLoad {
         opaqueRoute<void>((_) => JavShortsProfileScreen(name: name, photo: photo)));
   }
 
-  Future<void> _sheet(WidgetBuilder b) => showModalBottomSheet<void>(
+  Future<void> _sheet(WidgetBuilder b) => showGlassMenuSheet<void>(
         context: context,
         isScrollControlled: true,
-        backgroundColor: const Color(0xFF141414),
-        shape: const RoundedRectangleBorder(
-            borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
         builder: b,
       );
 
@@ -20593,8 +21282,22 @@ class AdultFilterBar extends StatefulWidget {
       required this.onChanged,
       required this.onSavedOnly,
       required this.onCategory,
-      this.showTrailer = true});
+      this.showTrailer = true,
+      this.hideButtonRow = false,
+      this.openNotifier,
+      this.panelAlwaysOpen = false});
   final bool showTrailer;
+
+  /// Category page (Ruposh 2026-12-29): Filter button AppBar-এর
+  /// ডানে, তাই এখানে Filter+Category row দেখাবে না; panel
+  /// [openNotifier] দিয়ে বাইরে থেকে খোলে/বন্ধ হয়। বাকি সব
+  /// জায়গায় আগের row-ই থাকে।
+  final bool hideButtonRow;
+  final ValueNotifier<bool>? openNotifier;
+
+  /// Overlay dropdown-এ panel সবসময় তৈরি থাকে, খোলা/বন্ধ
+  /// বাইরের animation দেখায় (Ruposh 2026-12-29)।
+  final bool panelAlwaysOpen;
   final AdultSearchFilter filter;
   final bool savedOnly;
   final void Function(bool trailerChanged) onChanged;
@@ -20605,7 +21308,22 @@ class AdultFilterBar extends StatefulWidget {
 }
 
 class _AdultFilterBarState extends State<AdultFilterBar> {
-  bool _open = false;
+  bool _openLocal = false;
+  bool get _open =>
+      widget.panelAlwaysOpen ||
+      (widget.openNotifier?.value ?? _openLocal);
+  set _open(bool v) {
+    if (widget.openNotifier != null) {
+      widget.openNotifier!.value = v;
+    } else {
+      _openLocal = v;
+    }
+  }
+
+  void _onOpenSignal() {
+    if (mounted) setState(() {});
+  }
+
   late final TextEditingController _minBox =
       TextEditingController(text: _txt(widget.filter.minMin));
   late final TextEditingController _maxBox =
@@ -20615,8 +21333,18 @@ class _AdultFilterBarState extends State<AdultFilterBar> {
   final FocusNode _maxF = FocusNode();
 
   @override
+  void initState() {
+    super.initState();
+    widget.openNotifier?.addListener(_onOpenSignal);
+  }
+
+  @override
   void didUpdateWidget(AdultFilterBar oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.openNotifier != widget.openNotifier) {
+      oldWidget.openNotifier?.removeListener(_onOpenSignal);
+      widget.openNotifier?.addListener(_onOpenSignal);
+    }
     // Persisted filter may load after first build: resync the
     // Min/Max boxes (only when not being edited into a
     // different value than the filter already holds).
@@ -20630,6 +21358,7 @@ class _AdultFilterBarState extends State<AdultFilterBar> {
 
   @override
   void dispose() {
+    widget.openNotifier?.removeListener(_onOpenSignal);
     _minF.dispose();
     _maxF.dispose();
     _minBox.dispose();
@@ -20662,20 +21391,21 @@ class _AdultFilterBarState extends State<AdultFilterBar> {
     return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Row(children: <Widget>[
-            ChoiceChip(
-              label: Text(tr('Filter')),
-              selected: _open || f.active || widget.savedOnly,
-              onSelected: (_) => setState(() => _open = !_open),
-            ),
-            const SizedBox(width: 8),
-            ActionChip(
-              label: Text(tr('Category')),
-              onPressed: widget.onCategory,
-            ),
-          ]),
+          if (!widget.hideButtonRow)
+            Row(children: <Widget>[
+              ChoiceChip(
+                label: Text(tr('Filter')),
+                selected: _open || f.active || widget.savedOnly,
+                onSelected: (_) => setState(() => _open = !_open),
+              ),
+              const SizedBox(width: 8),
+              ActionChip(
+                label: Text(tr('Category')),
+                onPressed: widget.onCategory,
+              ),
+            ]),
           if (_open) ...<Widget>[
-            const SizedBox(height: 10),
+            if (!widget.hideButtonRow) const SizedBox(height: 10),
             Row(children: <Widget>[
               Text(tr('Duration')),
               const SizedBox(width: 10),
@@ -20789,7 +21519,7 @@ class _AdultFilterBarState extends State<AdultFilterBar> {
 /// Old Category sheet (catSheet): pick a category, it becomes
 /// the adult search query. Names are the hub's real 55.
 Future<String?> adultCategorySheet(BuildContext context) =>
-    showModalBottomSheet<String>(
+    showGlassMenuSheet<String>(
       context: context,
       builder: (BuildContext c) => SafeArea(
         child: ListView(
@@ -21524,7 +22254,7 @@ class _GenericAdultState extends State<GenericAdultScreen> with _GateLoad {
             decoration: BoxDecoration(
               borderRadius: radius,
               color: (dark ? Colors.black : Colors.white)
-                  .withValues(alpha: dark ? 0.38 : 0.55),
+                  .withValues(alpha: dark ? 0.27 : 0.45),
               border: Border.all(
                   color: Colors.white
                       .withValues(alpha: dark ? 0.18 : 0.65)),
@@ -23034,6 +23764,53 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
         onTimeout: () => const <MiniVariant>[]);
   }
 
+  /// Neighbour-prefetch resolve (Ruposh 2026-12-29): own
+  /// servers only through [_variantsFor] — no backup lane,
+  /// no [_lastQueue] / feed side effects, so prefetching the
+  /// next episode never pollutes the playing queue or its
+  /// report. A cached seat therefore carries own rows;
+  /// backups join on a normal (uncached) pick as before.
+  Future<MiniEpisodeData> _prefetchEpisodeData(
+      int season, int ep) async {
+    if (_directEpisodes.isNotEmpty) {
+      final PordaxDirectLink? d = _directEpisodeAt(ep);
+      if (d == null) {
+        return MiniEpisodeData(
+            variants: const <MiniVariant>[],
+            episodeTotal: _directEpisodes.length);
+      }
+      return MiniEpisodeData(
+        variants: await _variantsFor(d.link,
+            also: <String>[
+              if (d.playUrl.isNotEmpty) d.playUrl,
+            ]),
+        episode: ep,
+        episodeTotal: _directEpisodes.length,
+      );
+    }
+    final int gi = season - 1;
+    if (gi < 0 || gi >= _episodeGroups.length) {
+      return const MiniEpisodeData(variants: <MiniVariant>[]);
+    }
+    final List<PordaxEpisode> eps = _episodeGroups[gi];
+    PordaxEpisode? hit;
+    for (final PordaxEpisode e in eps) {
+      if (_epOf(e.title) == ep) hit = e;
+    }
+    hit ??=
+        (ep - 1 >= 0 && ep - 1 < eps.length) ? eps[ep - 1] : null;
+    if (hit == null) {
+      return MiniEpisodeData(
+          variants: const <MiniVariant>[],
+          episodeTotal: eps.length);
+    }
+    return MiniEpisodeData(
+      variants: await _variantsFor(hit.link),
+      episode: ep,
+      episodeTotal: eps.length,
+    );
+  }
+
   void _play(String link,
       {int episode = 1,
       int season = 1,
@@ -23103,6 +23880,14 @@ class _PordaxDetailState extends State<PordaxDetailScreen> with _GateLoad {
                               season - 1 < _episodeGroups.length
                           ? _episodeGroups[season - 1].length
                           : _episodes.length),
+                  // Neighbour prefetch, side-effect free
+                  // (Ruposh 2026-12-29); null when this title
+                  // has no episode selector at all.
+                  prefetchEpisode: (_directEpisodes.isNotEmpty ||
+                          _episodeGroups.isNotEmpty)
+                      ? (int season, int ep) =>
+                          _prefetchEpisodeData(season, ep)
+                      : null,
                   loadEpisode: _directEpisodes.isNotEmpty
                       ? (int season, int ep) async {
                           final PordaxDirectLink? d =
@@ -25140,6 +25925,11 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
   final ScrollController _feedScroll = ScrollController();
   final ValueNotifier<int> _activeFeed = ValueNotifier<int>(0);
   final TextEditingController _searchCtl = TextEditingController();
+  // Search sub-tabs (Ruposh 2026-12-29): 0 Accounts |
+  // 1 Photos | 2 Reels, popular first in every tab.
+  int _searchSubTab = 0;
+  List<_ExProfile>? _popAccountsCache;
+  int _popAccountsFor = -1;
   // Explore shuffle is per-open (new seed each Exclusive entry),
   // cached so rebuilds/typing never reshuffle under the user.
   int _exploreSeed = Random().nextInt(1 << 30);
@@ -26305,44 +27095,222 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
     );
   }
 
-  /// Search/Explore (Ruposh 2026-12-27): the search bar lives
-  /// in the scrolling header — it scrolls away with the grid and
-  /// comes back at the top, keyboard dismisses on drag. Empty
-  /// query = random explore media (photo+video mixed); typing
-  /// searches profiles by handle/name, instantly.
+  /// Search (Ruposh 2026-12-29): search bar, then three
+  /// sub-tabs under it — Accounts | Photos | Reels. Popular
+  /// first in every tab: accounts by real content count
+  /// (posts, then followers); photos/reels from the most
+  /// content-rich accounts first (the catalogue carries no
+  /// real per-photo like count, so account popularity is
+  /// the honest signal, displayed seeded likes only break
+  /// ties). Empty query shows popular items, never blank;
+  /// typing live-filters the same query in every tab.
+  /// Search bar + tabs live in the scrolling header, grid
+  /// builds lazily, keyboard dismisses on drag.
+  int _exPopularity(_ExProfile a, _ExProfile b) {
+    final int c = b.posts.compareTo(a.posts);
+    if (c != 0) return c;
+    final int f = b.followers.compareTo(a.followers);
+    if (f != 0) return f;
+    final int m = b.media.length.compareTo(a.media.length);
+    return m != 0 ? m : a.handle.compareTo(b.handle);
+  }
+
+  List<_ExProfile> _popularAccounts() {
+    final List<_ExProfile>? cached = _popAccountsCache;
+    if (cached != null && _popAccountsFor == _all.length) {
+      return cached;
+    }
+    final List<_ExProfile> out = _all
+        .where((_ExProfile p) =>
+            p.media.isNotEmpty || p.avatar.isNotEmpty)
+        .toList()
+      ..sort(_exPopularity);
+    _popAccountsCache = out;
+    _popAccountsFor = _all.length;
+    return out;
+  }
+
+  /// Accounts for [q]: exact/prefix handle matches first,
+  /// then popular (most content) first. Local instant +
+  /// server rows for this exact query merged, deduped.
+  List<_ExProfile> _searchAccounts(String q) {
+    if (q.isEmpty) return _popularAccounts().take(300).toList();
+    int tier(_ExProfile p) {
+      final String h = p.handle.toLowerCase();
+      if (h == q) return 0;
+      if (h.startsWith(q)) return 1;
+      if (p.name.toLowerCase().startsWith(q)) return 2;
+      return 3;
+    }
+
+    final List<_ExProfile> local = _all
+        .where((_ExProfile p) =>
+            p.handle.toLowerCase().contains(q) ||
+            p.name.toLowerCase().contains(q))
+        .toList();
+    final Set<String> seen = <String>{
+      for (final _ExProfile p in local) p.handle,
+    };
+    final List<_ExProfile> rows = <_ExProfile>[
+      ...local,
+      if (_srvSearchFor == q)
+        for (final _ExProfile p in _srvSearch)
+          if (seen.add(p.handle)) p,
+    ];
+    rows.sort((_ExProfile a, _ExProfile b) {
+      final int t = tier(a).compareTo(tier(b));
+      return t != 0 ? t : _exPopularity(a, b);
+    });
+    return rows.take(300).toList();
+  }
+
+  /// Popular photos (video=false) or reels (video=true) for
+  /// [q]: media of the most content-rich matching accounts
+  /// first, at most 3 per account so one account cannot
+  /// flood the grid, deduped by post identity. Empty query
+  /// reads the popular accounts; server explore items of
+  /// the same type merge behind, deduped.
+  List<(_ExProfile, _ExMedia)> _searchMedia(String q,
+      {required bool video}) {
+    final List<_ExProfile> accounts = _searchAccounts(q);
+    final List<(_ExProfile, _ExMedia)> scored =
+        <(_ExProfile, _ExMedia)>[];
+    final Set<String> seen = <String>{};
+    for (final _ExProfile p in accounts.take(300)) {
+      int taken = 0;
+      for (final _ExMedia m in p.media) {
+        if (taken >= 3) break;
+        if (m.isVideo != video || m.thumb.isEmpty) continue;
+        if (!seen.add(_exPostIdentity(p, m))) continue;
+        scored.add((p, m));
+        taken++;
+      }
+    }
+    scored.sort(((_ExProfile, _ExMedia) a,
+        (_ExProfile, _ExMedia) b) {
+      final int c = _exPopularity(a.$1, b.$1);
+      if (c != 0) return c;
+      return _exLikeCount(_exPostIdentity(b.$1, b.$2), false)
+          .compareTo(
+              _exLikeCount(_exPostIdentity(a.$1, a.$2), false));
+    });
+    final List<(_ExProfile, _ExMedia)> out =
+        scored.take(600).toList();
+    if (q.isEmpty) {
+      // Random explore + server items merge behind the
+      // popular head, deduped (never ahead of it).
+      for (final (_ExProfile, _ExMedia) e
+          in <(_ExProfile, _ExMedia)>[
+        ..._exploreItems(),
+        ..._srvExplore,
+      ]) {
+        if (e.$2.isVideo != video) continue;
+        if (seen.add(_exPostIdentity(e.$1, e.$2))) out.add(e);
+      }
+    }
+    return out;
+  }
+
+  Widget _searchSubTabs(BuildContext context) {
+    final bool dark =
+        Theme.of(context).brightness == Brightness.dark;
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    const List<String> labels = <String>[
+      'Accounts',
+      'Photos',
+      'Reels',
+    ];
+    Widget seg(int i) {
+      final bool selected = _searchSubTab == i;
+      return Expanded(
+        child: Semantics(
+          button: true,
+          selected: selected,
+          label: labels[i],
+          child: InkWell(
+            onTap: () {
+              if (_searchSubTab != i) {
+                setState(() => _searchSubTab = i);
+              }
+            },
+            borderRadius: BorderRadius.circular(999),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+              margin: const EdgeInsets.all(3),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                color: selected
+                    ? cs.primary
+                        .withValues(alpha: dark ? 0.34 : 0.20)
+                    : Colors.transparent,
+                border: selected
+                    ? Border.all(
+                        color: Colors.white.withValues(
+                            alpha: dark ? 0.40 : 0.65))
+                    : null,
+              ),
+              child: Text(labels[i],
+                  style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: selected
+                          ? FontWeight.w800
+                          : FontWeight.w600,
+                      color: selected
+                          ? cs.primary
+                          : cs.onSurface
+                              .withValues(alpha: 0.75))),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(999),
+        child: LiquidGlass(
+          radius: 999,
+          sigma: 12,
+          child: Container(
+            height: 40,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                  color: Colors.white
+                      .withValues(alpha: dark ? 0.28 : 0.65)),
+              color: cs.surface
+                  .withValues(alpha: dark ? 0.30 : 0.38),
+            ),
+            child: Row(children: <Widget>[
+              seg(0),
+              seg(1),
+              seg(2),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _searchTab(BuildContext context) {
     final String q = _q.trim().toLowerCase();
     final bool searching = q.isNotEmpty;
-    final List<_ExProfile> localRows = searching
-        ? _all
-            .where((_ExProfile p) =>
-                p.handle.toLowerCase().contains(q) ||
-                p.name.toLowerCase().contains(q))
-            .take(300)
-            .toList()
+    final List<_ExProfile> rows = _searchSubTab == 0
+        ? _searchAccounts(q)
         : const <_ExProfile>[];
-    // Local instant results first; server results for this
-    // exact query merge behind them, deduped by handle.
-    final List<_ExProfile> rows = searching
-        ? <_ExProfile>[
-            ...localRows,
-            if (_srvSearchFor == q)
-              for (final _ExProfile p in _srvSearch)
-                if (!localRows
-                    .any((_ExProfile e) => e.handle == p.handle))
-                  p,
-          ]
-        : const <_ExProfile>[];
-    final List<(_ExProfile, _ExMedia)> explore = searching
-        ? const <(_ExProfile, _ExMedia)>[]
-        : <(_ExProfile, _ExMedia)>[
-            ..._exploreItems(),
-            ..._srvExplore,
-          ];
-    final int count = searching ? rows.length : explore.length;
+    final List<(_ExProfile, _ExMedia)> media =
+        _searchSubTab == 0
+            ? const <(_ExProfile, _ExMedia)>[]
+            : _searchMedia(q, video: _searchSubTab == 2);
+    final int count =
+        _searchSubTab == 0 ? rows.length : media.length;
     return NotificationListener<ScrollNotification>(
       onNotification: (ScrollNotification n) {
         if (!searching &&
+            _searchSubTab != 0 &&
             n.metrics.pixels > n.metrics.maxScrollExtent - 900) {
           _fetchSrvExplore();
         }
@@ -26355,30 +27323,41 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       slivers: <Widget>[
         SliverToBoxAdapter(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-            child: TextField(
-              controller: _searchCtl,
-              decoration: InputDecoration(
-                hintText: 'Search ${_all.length} profiles…',
-                prefixIcon: const Icon(Icons.search),
-                border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(24)),
-                isDense: true,
+          child: Column(
+            children: <Widget>[
+              Padding(
+                padding:
+                    const EdgeInsets.fromLTRB(12, 10, 12, 8),
+                child: TextField(
+                  controller: _searchCtl,
+                  decoration: InputDecoration(
+                    hintText: 'Search ${_all.length} profiles…',
+                    prefixIcon: const Icon(Icons.search),
+                    border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(24)),
+                    isDense: true,
+                  ),
+                  onChanged: (String v) {
+                    setState(() => _q = v);
+                    _queueSrvSearch(v);
+                  },
+                ),
               ),
-              onChanged: (String v) {
-                setState(() => _q = v);
-                _queueSrvSearch(v);
-              },
-            ),
+              _searchSubTabs(context),
+            ],
           ),
         ),
         if (count == 0)
           SliverFillRemaining(
             hasScrollBody: false,
             child: Center(
-                child: Text(tr(
-                    searching ? 'No profile found' : 'No posts yet'))),
+                child: Text(tr(searching
+                    ? (_searchSubTab == 0
+                        ? 'No profile found'
+                        : _searchSubTab == 1
+                            ? 'No photos found'
+                            : 'No reels found')
+                    : 'No posts yet'))),
           )
         else
           SliverPadding(
@@ -26392,9 +27371,10 @@ class _ExclusiveState extends State<ExclusiveScreen> with _GateLoad {
                 mainAxisSpacing: 2,
               ),
               delegate: SliverChildBuilderDelegate(
-                (BuildContext context, int i) => searching
-                    ? _searchProfileTile(context, rows[i])
-                    : _exploreTile(context, explore, i),
+                (BuildContext context, int i) =>
+                    _searchSubTab == 0
+                        ? _searchProfileTile(context, rows[i])
+                        : _exploreTile(context, media, i),
                 childCount: count,
               ),
             ),
@@ -30686,7 +31666,7 @@ class _ExProfileState extends State<_ExProfileScreen> {
                 opaqueRoute<void>(
                     (_) => const _ExNotificationsScreen())),
           ),
-          PopupMenuButton<String>(
+          GlassMenuButton<String>(
             icon: const Icon(Icons.more_vert, size: 21),
             onSelected: (String v) async {
               if (v == 'copy') {
@@ -30700,11 +31680,10 @@ class _ExProfileState extends State<_ExProfileScreen> {
                 _exMessageSheet(context, p);
               }
             },
-            itemBuilder: (BuildContext context) =>
-                const <PopupMenuEntry<String>>[
-              PopupMenuItem<String>(
+            items: const <GlassMenuItem<String>>[
+              GlassMenuItem<String>(
                   value: 'message', child: Text('Message')),
-              PopupMenuItem<String>(
+              GlassMenuItem<String>(
                   value: 'copy', child: Text('Copy handle')),
             ],
           ),
