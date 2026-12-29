@@ -104,6 +104,7 @@ jobs:
             --ks-pass env:KEYSTORE_PASS --key-pass env:KEYSTORE_PASS \
             --out Onair-beta.apk build/app/outputs/flutter-apk/app-release.apk
           rm -f "$RUNNER_TEMP/onair-release.p12"
+          "$BT/apksigner" verify --print-certs Onair-beta.apk
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
