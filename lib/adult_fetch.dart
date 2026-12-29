@@ -4867,10 +4867,10 @@ List<JavItem> _parseArticleListing(
 int _uploadedAtMsOf(String inner) {
   final int now = DateTime.now().millisecondsSinceEpoch;
   for (final RegExp re in <RegExp>[
-    RegExp(r'datetime=["\']([^"\']+)["\']', caseSensitive: false),
+    RegExp(r"""datetime=["']([^"']+)["']""", caseSensitive: false),
     RegExp(r'"(?:datePublished|uploadDate|dateCreated)"\s*:\s*"([^"]+)"',
         caseSensitive: false),
-    RegExp(r'(?:datePublished|uploadDate|itemprop=["\']datePublished["\'][^>]*content)=["\']([^"\']+)["\']',
+    RegExp(r"""(?:datePublished|uploadDate|itemprop=["']datePublished["'][^>]*content)=["']([^"']+)["']""",
         caseSensitive: false),
   ]) {
     final RegExpMatch? m = re.firstMatch(inner);
