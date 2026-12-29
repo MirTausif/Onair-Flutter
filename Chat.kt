@@ -7,6 +7,8 @@ import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.common.api.ApiException
 import com.google.firebase.FirebaseApp
+import com.google.firebase.appcheck.FirebaseAppCheck
+import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
@@ -14,6 +16,8 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.Source
+import com.google.android.gms.tasks.Tasks
 import io.flutter.plugin.common.MethodChannel
 
 /** Login and community chat. Same Firebase project and document format as the old app. */
@@ -35,7 +39,29 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
         activity.resources.getIdentifier(
             "google_app_id", "string", activity.packageName) != 0
 
+    private var appCheckOn = false
+
+    /** Proves to Firebase and the Worker that requests come from this app. */
+    private fun appCheck() {
+        if (appCheckOn || !hasConfig()) return
+        try {
+            if (FirebaseApp.getApps(activity).isEmpty()) FirebaseApp.initializeApp(activity)
+            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                PlayIntegrityAppCheckProviderFactory.getInstance())
+            appCheckOn = true
+        } catch (_: Exception) { }
+    }
+
+    fun appCheckToken(result: MethodChannel.Result) {
+        appCheck()
+        if (!appCheckOn) return reply(result, null)
+        FirebaseAppCheck.getInstance().getAppCheckToken(false)
+            .addOnSuccessListener { reply(result, it.token) }
+            .addOnFailureListener { reply(result, null) }
+    }
+
     fun init() {
+        appCheck()
         // No keys in code or repo: config comes only from a
         // google-services.json that Ruposh supplies at build time
         // (GitHub secret -> android/app/google-services.json) plus
@@ -875,6 +901,58 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
         } catch (_: Exception) { error("Message যায়নি।") }
     }
 
+    fun report(rawId: String, result: MethodChannel.Result) {
+        if (!ready()) return reply(result, false)
+        val u = auth.currentUser ?: return reply(result, false)
+        val id = docId(rawId) ?: return reply(result, false)
+        db.collection("chat").document(id).get().addOnSuccessListener { d ->
+            val owner = d.get("uid") as? String ?: return@addOnSuccessListener reply(result, false)
+            db.collection("reports").document(id + "_" + u.uid).set(hashMapOf<String, Any>(
+                "msg" to id, "uid" to owner, "text" to ((d.get("text") as? String) ?: ""),
+                "by" to u.uid, "at" to FieldValue.serverTimestamp()))
+                .addOnCompleteListener { reply(result, it.isSuccessful) }
+        }.addOnFailureListener { reply(result, false) }
+    }
+
+    /** Re-checks the Google login first, then removes own data, then the account. */
+    fun deleteAccount(result: MethodChannel.Result) {
+        if (!ready()) return reply(result, false)
+        val u = auth.currentUser ?: return reply(result, false)
+        google().silentSignIn().addOnSuccessListener { acc ->
+            u.reauthenticate(GoogleAuthProvider.getCredential(acc.idToken, null))
+                .addOnSuccessListener {
+                    u.getIdToken(true).addOnSuccessListener { wipe(u, result) }
+                        .addOnFailureListener { reply(result, false) }
+                }.addOnFailureListener { reply(result, false) }
+        }.addOnFailureListener { reply(result, false) }
+    }
+
+    private fun wipe(u: FirebaseUser, result: MethodChannel.Result) {
+        stop()
+        val fail = { start(); reply(result, false) }
+        db.collection("chat").whereEqualTo("uid", u.uid).get(Source.SERVER)
+            .addOnSuccessListener { snap ->
+                val jobs = snap.documents.chunked(200).map { part ->
+                    val b = db.batch()
+                    for (d in part) {
+                        if (d.get("del") == true) b.delete(db.collection("chatDeleted").document(d.id))
+                        b.delete(d.reference)
+                    }
+                    b.commit()
+                }
+                Tasks.whenAll(jobs).addOnSuccessListener {
+                    val rest = listOf("live", "users", "adultPins", "exclusiveMarks")
+                        .map { db.collection(it).document(u.uid).delete() }
+                    Tasks.whenAllComplete(rest).addOnCompleteListener {
+                        u.delete().addOnSuccessListener {
+                            signOut()
+                            reply(result, true)
+                        }.addOnFailureListener { fail() }
+                    }
+                }.addOnFailureListener { fail() }
+            }.addOnFailureListener { fail() }
+    }
+
     /** As in the old app: the text is kept in chatDeleted and the message is marked deleted. */
     fun delete(rawId: String) {
         if (!ready()) return
@@ -948,7 +1026,7 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
     }
 
     fun latest(result: MethodChannel.Result) {
-        if (!ready()) return replyError(result, "update", "Firebase config নেই")
+        if (!readyQuiet()) return replyError(result, "update", "Firebase config নেই")
         @Suppress("DEPRECATION")
         val mine = try {
             val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
@@ -959,8 +1037,12 @@ class Chat(private val activity: Activity, private val channel: MethodChannel) {
         db.collection("appUpdate").document("latest").get()
             .addOnSuccessListener { d ->
                 val code = (d.get("code") as? Number)?.toLong() ?: (d.get("code") as? String)?.toLongOrNull() ?: 0L
+                val min = (d.get("min") as? Number)?.toLong() ?: (d.get("min") as? String)?.toLongOrNull() ?: 0L
+                // Only https links. Never force unless the offered APK satisfies the minimum.
+                val url = (d.get("url") as? String)?.takeIf { it.startsWith("https://") }
                 reply(result, mapOf("newer" to (code > mine),
-                    "url" to (d.get("url") as? String),
+                    "force" to (url != null && mine > 0 && min > mine && code >= min),
+                    "url" to url,
                     "note" to (d.get("note") as? String)))
             }
             .addOnFailureListener { replyError(result, "update", it.message) }

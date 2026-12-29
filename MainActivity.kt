@@ -299,6 +299,9 @@ class MainActivity : FlutterActivity() {
                     "chatRename" -> { call.argument<String>("value")?.let { c.rename(it) }; result.success(null) }
                     "chatDelete" -> { call.argument<String>("value")?.let { c.delete(it) }; result.success(null) }
                     "chatToken" -> c.token(result)
+                    "appCheckToken" -> c.appCheckToken(result)
+                    "chatReport" -> c.report(call.argument<String>("value") ?: "", result)
+                    "chatDeleteAccount" -> c.deleteAccount(result)
                     "chatPoll" -> c.poll(
                         call.argument<String>("question") ?: "",
                         call.argument<String>("options") ?: "[]", result)

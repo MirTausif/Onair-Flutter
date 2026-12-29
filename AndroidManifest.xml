@@ -85,7 +85,9 @@
         android:icon="@mipmap/ic_launcher"
         android:label="Onair Beta"
         android:largeHeap="true"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="true"
+        android:networkSecurityConfig="@xml/network_security"
+        android:dataExtractionRules="@xml/data_extraction">
         <!-- label matches the current beta build (workflow sed sets
              "Onair Beta" and applicationId com.onair.tv.beta); change
              both together when leaving beta.

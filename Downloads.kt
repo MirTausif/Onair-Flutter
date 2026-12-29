@@ -1349,7 +1349,7 @@ object Downloads {
     // ---------------------------------------------------------------- saving to Download/
 
     private fun publish(item: DlItem, files: List<File>): String {
-        val fname = safe(item.name).ifBlank { "video" } + "." + item.ext
+        val fname = safe(item.name).ifBlank { "video" } + "." + safe(item.ext).ifBlank { "bin" }
         val sub = safe(item.subDir).ifBlank { "Onair" }
         if (Build.VERSION.SDK_INT >= 29) {
             val cr = app.contentResolver
