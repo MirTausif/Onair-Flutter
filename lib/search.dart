@@ -215,6 +215,7 @@ class _SearchScreenState extends State<SearchScreen> {
     final empty = input.text.trim().isEmpty;
     return Scaffold(
       appBar: AppBar(
+        automaticallyImplyLeading: false,
         title: TextField(
           controller: input,
           autofocus: true,

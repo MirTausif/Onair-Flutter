@@ -2884,10 +2884,6 @@ class _MiniWatchState extends State<MiniWatchScreen>
               ),
               child: Column(children: [
                 Row(children: [
-                  SizedBox(
-                      width: 44,
-                      child: pill('‹', false, () => Navigator.pop(d))),
-                  const SizedBox(width: 8),
                   Expanded(
                     child: TextField(
                       controller: input,

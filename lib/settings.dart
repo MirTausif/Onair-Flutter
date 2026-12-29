@@ -1317,7 +1317,7 @@ class _MyWebsitesState extends State<MyWebsitesScreen> {
       valueListenable: adminVerified,
       builder: (BuildContext c, bool admin, Widget? _) => !admin
           ? Scaffold(
-              appBar: AppBar(title: Text(tr('My websites'))),
+              appBar: AppBar(automaticallyImplyLeading: false, title: Text(tr('My websites'))),
               body: Center(
                   child: Text(tr('Admins only'))),
             )
@@ -1332,7 +1332,7 @@ class _MyWebsitesState extends State<MyWebsitesScreen> {
         if (adultOk || !_adultTag('${e['tag'] ?? ''}')) e
     ];
     return Scaffold(
-      appBar: AppBar(title: Text(tr('My websites'))),
+      appBar: AppBar(automaticallyImplyLeading: false, title: Text(tr('My websites'))),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
         children: <Widget>[

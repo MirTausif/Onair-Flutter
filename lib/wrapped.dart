@@ -305,7 +305,7 @@ class _WrappedState extends State<WrappedScreen> {
                   color: Theme.of(context).colorScheme.onSurfaceVariant)),
         );
     return Scaffold(
-      appBar: AppBar(title: Text(tr('My TV Wrapped'))),
+      appBar: AppBar(automaticallyImplyLeading: false, title: Text(tr('My TV Wrapped'))),
       body: loading
           ? const Center(child: CircularProgressIndicator())
           : ListView(padding: const EdgeInsets.all(14), children: [

@@ -273,7 +273,7 @@ class _EpgGuideState extends State<EpgGuideScreen> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('Program guide (EPG)')),
+        appBar: AppBar(automaticallyImplyLeading: false, title: const Text('Program guide (EPG)')),
         body: ListenableBuilder(
           // Gate too: turning 18+ off must re-filter this already
           // open guide, not only on the next library/guide change.

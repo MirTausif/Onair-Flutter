@@ -438,6 +438,7 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
     return Scaffold(
       backgroundColor: _cBg,
       appBar: AppBar(
+        automaticallyImplyLeading: false,
         backgroundColor: _cBg,
         foregroundColor: Colors.white,
         title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -690,6 +691,7 @@ class _MangaCharacterProfileState
     return Scaffold(
       backgroundColor: _cBg,
       appBar: AppBar(
+        automaticallyImplyLeading: false,
         backgroundColor: _cBg,
         foregroundColor: Colors.white,
         title: Text(_ct('CHARACTER // PROFILE', 'চরিত্র // PROFILE', 'キャラクター // PROFILE'), style: _cHead(15)),

@@ -779,6 +779,7 @@ class _ChannelState extends State<ChannelPage> {
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(
+          automaticallyImplyLeading: false,
           title: Text(widget.slug),
           actions: [
             IconButton(

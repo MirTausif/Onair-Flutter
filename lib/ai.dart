@@ -282,6 +282,7 @@ class _AiState extends State<AiScreen> {
   Widget build(BuildContext context) => Scaffold(
         // Old Onair AI header: title + subtitle, history and new-chat.
         appBar: AppBar(
+          automaticallyImplyLeading: false,
           title: const Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [

@@ -2510,7 +2510,7 @@ class _ShowScreenState extends State<ShowScreen> {
     pushOnce(
         context,
         opaqueRoute<void>((pageContext) => Scaffold(
-                  appBar: AppBar(title: Text(tr('Platforms'))),
+                  appBar: AppBar(automaticallyImplyLeading: false, title: Text(tr('Platforms'))),
                   body: StatefulBuilder(
                       builder: (BuildContext routeCtx, StateSetter setRoute) {
                     if (!logoWait) {
@@ -3609,7 +3609,7 @@ class _RowPageState extends State<_RowPage> {
     final cell =
         (MediaQuery.sizeOf(context).width - 16 - (cols - 1) * 6) / cols;
     return Scaffold(
-      appBar: AppBar(title: Text(widget.title)),
+      appBar: AppBar(automaticallyImplyLeading: false, title: Text(widget.title)),
       body: Column(children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
@@ -3959,6 +3959,7 @@ class _PlatformPageState extends State<_PlatformPage> {
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(
+            automaticallyImplyLeading: false,
             title: Text(widget.name,
                 maxLines: 1, overflow: TextOverflow.ellipsis)),
         body: Column(children: [
@@ -8086,7 +8087,7 @@ class _DownloadsState extends State<DownloadsScreen> {
     final nativeUrls = {for (final m in native) '${m['url']}'};
     final saved = items.where((d) => !nativeUrls.contains(d.url)).toList();
     return Scaffold(
-      appBar: AppBar(title: const Text('Downloads'), actions: [
+      appBar: AppBar(automaticallyImplyLeading: false, title: const Text('Downloads'), actions: [
         if (native.any((m) =>
             m['state'] == 'RUNNING' || m['state'] == 'QUEUED'))
           IconButton(

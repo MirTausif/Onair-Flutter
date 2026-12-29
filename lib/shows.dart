@@ -247,7 +247,7 @@ class _ShowsState extends State<ShowsScreen> {
     }
     final shown = _cacheShown;
     return Scaffold(
-      appBar: AppBar(title: Text(tr('My Shows')), actions: [
+      appBar: AppBar(automaticallyImplyLeading: false, title: Text(tr('My Shows')), actions: [
         IconButton(
             tooltip: tr('Export shows (JSON)'),
             icon: const Icon(Icons.file_download_outlined),
