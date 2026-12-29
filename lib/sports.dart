@@ -42,10 +42,23 @@ class _Ev {
   int get viewers => _n(raw['viewers']);
   bool get live => status == 'live';
   bool get always => _n(raw['always_live']) == 1;
-  List<Map> get sources => [
-        for (final x in (raw['sources'] as List? ?? const []))
-          if (x is Map && _s(x['embed']).startsWith('http')) x
-      ];
+  List<Map> get sources {
+    final out = <Map>[
+      for (final x in (raw['sources'] as List? ?? const []))
+        if (x is Map &&
+            (_s(x['embed']).startsWith('http') ||
+                (_s(x['play']) == 'native' &&
+                    _s(x['m3u8']).startsWith('http'))))
+          x
+    ];
+    // Native verified first, then HD (Ruposh: best first).
+    out.sort((a, b) {
+      int rank(Map x) =>
+          (_s(x['play']) == 'native' ? 0 : 2) + (_n(x['hd']) == 1 ? 0 : 1);
+      return rank(a).compareTo(rank(b));
+    });
+    return out;
+  }
   // Team crests (Worker-proxied like posters): ~50 basketball
   // events ship no poster, site draws a crest card instead.
   String teamName(String side) {
@@ -198,6 +211,7 @@ class _SportsScreenState extends State<SportsScreen> {
     }
     showGlassMenuSheet<void>(
       context: context,
+      blur: 3,
       builder: (ctx) => SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           Padding(

@@ -5874,6 +5874,11 @@ class _MangaState extends State<MangaScreen> {
           child: RefreshIndicator(
           onRefresh: () => _load(_box.text.trim()),
           child: CustomScrollView(
+            // Two frames only (Ruposh Beta 201): the visible
+            // frame plus one screen of cache below; sections
+            // further down build/load as he scrolls to them,
+            // not all at once on entry (that was the lag).
+            cacheExtent: MediaQuery.sizeOf(context).height,
             slivers: <Widget>[
               SliverToBoxAdapter(
                 child: Padding(

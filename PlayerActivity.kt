@@ -1921,8 +1921,8 @@ class PlayerActivity : Activity() {
                 }
                 // Tint: light pooled at the top, dark foot for text.
                 fillPaint.shader = LinearGradient(0f, rect.top, 0f, rect.bottom,
-                    intArrayOf(Color.argb(alpha * 64 / 255, 255, 255, 255),
-                        Color.argb(alpha * 10 / 255, 255, 255, 255),
+                    intArrayOf(Color.argb(alpha * 16 / 255, 255, 255, 255),
+                        Color.argb(alpha * 4 / 255, 255, 255, 255),
                         Color.argb(alpha * 66 / 255, 0, 0, 0)),
                     floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
                 canvas.drawRect(rect, fillPaint)
@@ -1937,7 +1937,7 @@ class PlayerActivity : Activity() {
                 canvas.clipRect(rect.left, rect.top, rect.right,
                     rect.top + rect.height() * 0.55f)
                 rimPaint.strokeWidth = dp(2).toFloat() * 0.75f
-                rimPaint.color = Color.argb(alpha * 190 / 255, 255, 255, 255)
+                rimPaint.color = Color.argb(alpha * 105 / 255, 255, 255, 255)
                 canvas.drawPath(path, rimPaint)
                 canvas.restore()
                 canvas.save()
@@ -1973,11 +1973,11 @@ class PlayerActivity : Activity() {
             }
         val body = layer(GradientDrawable.Orientation.TL_BR,
             if (active) intArrayOf(Color.argb(245, 255, 255, 255), Color.argb(228, 212, 212, 220))
-            else intArrayOf(Color.argb(44, 255, 255, 255), Color.argb(6, 255, 255, 255),
+            else intArrayOf(Color.argb(16, 255, 255, 255), Color.argb(3, 255, 255, 255),
                 Color.argb(38, 190, 215, 255)),
             // fix2: rim stroke quieter — the directional spec
             // sheet below carries the light, not an even border.
-            Color.argb(if (active) 235 else 130, 255, 255, 255))
+            Color.argb(if (active) 235 else 80, 255, 255, 255))
         if (active) return body
         // Specular sheet: light pooled at the top rim, fading
         // to nothing by the middle (convex lens read).
@@ -1985,7 +1985,7 @@ class PlayerActivity : Activity() {
         // to nothing bottom-right — same read as the Flutter
         // shader's specular rim (fix2, all glass one way).
         val spec = layer(GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.argb(140, 255, 255, 255), Color.argb(34, 255, 255, 255),
+            intArrayOf(Color.argb(34, 255, 255, 255), Color.argb(8, 255, 255, 255),
                 Color.argb(0, 255, 255, 255)))
         // Faint counter-glint along the bottom edge only.
         val bounce = layer(GradientDrawable.Orientation.BOTTOM_TOP,

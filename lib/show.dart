@@ -5068,7 +5068,13 @@ class _ShowDetailState extends State<ShowDetail> {
                       ? 82
                       : animeSites.contains(src.site)
                           ? 72
-                          : 26),
+                          // MLBD favourite: its HLS master alone
+                          // measured 15.3s; 26s in the pool queue
+                          // discarded it and Source lost MLBD
+                          // (Ruposh Beta 201 Hunger Games).
+                          : src.site == 'movielinkbd'
+                              ? 60
+                              : 26),
               onTimeout: () => const ResolveOutcome([]))
           .then((o) {
         if (o.options.isNotEmpty) {

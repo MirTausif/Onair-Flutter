@@ -1397,7 +1397,13 @@ class _MiniWatchState extends State<MiniWatchScreen>
     if (_variants[i].embed) {
       // Manual tap only: embed player in-app, back returns to
       // this watch page; playing stream/index untouched.
-      if (manual) browse(_variants[i].url, returnToCaller: true);
+      // In-app only (Ruposh Beta 201): hidden autoPlay sniff
+      // hands the stream to Onair's player; a plain browse
+      // showed the website FETCHING DATA page as the player.
+      if (manual) {
+        browse(_variants[i].url,
+            hideBar: true, returnToCaller: true, autoPlay: true);
+      }
       return;
     }
     if (manual) _manualPick = true;
@@ -3750,14 +3756,15 @@ class _MiniWatchState extends State<MiniWatchScreen>
           // a visible thumb, nothing is clipped silently.
           if (_menu && _variants.isNotEmpty)
             Positioned(
-              top: 6,
+              // Old position (Ruposh Beta 201): small box just
+              // above the settings button at the video's bottom
+              // right, never over the progress bar. Video box
+              // is 16:9 across the page width.
+              top: (box.maxWidth * 9 / 16 - 208).clamp(4.0, 400.0),
               right: 8,
-              // Old form (Ruposh 2026-12-29): small 220dp box,
-              // not the big glass panel. Page overlay + height
-              // cap + scrollbar stay, so no row is ever cut.
               child: _menuBox(
-                width: 220,
-                maxHeight: (box.maxHeight - 16).clamp(180.0, 360.0),
+                width: 196,
+                maxHeight: 200,
               ),
             ),
         ])),

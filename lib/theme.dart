@@ -818,6 +818,7 @@ class LiquidGlass extends StatefulWidget {
     this.sigma = 14,
     this.saturate = false,
     this.thickness,
+    this.blur = 0,
   });
   final Widget child;
 
@@ -835,6 +836,10 @@ class LiquidGlass extends StatefulWidget {
   /// from the surface: a nav bar is thicker glass than a small
   /// pill, a sheet thicker still — one bezel for all was wrong.
   final double? thickness;
+
+  /// Extra backdrop blur under the glass (Sports popup only,
+  /// Ruposh: very slight, so text behind stops overlapping).
+  final double blur;
 
   static FragmentProgram? _program;
   static Future<FragmentProgram?>? _loading;
@@ -926,9 +931,12 @@ class _LiquidGlassState extends State<LiquidGlass> {
 
   @override
   Widget build(BuildContext context) {
-    // Rect can move (search morph, sheet slide): re-measure after
-    // layout; setState only fires when it actually changed.
-    WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
+    // Measure once until the rect is known; movement is followed
+    // via the route animation listener. Scheduling a callback on
+    // every build of every glass surface was frame churn (lag).
+    if (_rect == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
+    }
     final r = BorderRadius.circular(widget.radius);
     final shader = _shader;
     final rect = _rect;
@@ -977,7 +985,12 @@ class _LiquidGlassState extends State<LiquidGlass> {
       borderRadius: r,
       child: BackdropFilter(
         key: _key,
-        filter: ImageFilter.shader(shader),
+        filter: widget.blur > 0
+            ? ImageFilter.compose(
+                outer: ImageFilter.shader(shader),
+                inner: ImageFilter.blur(
+                    sigmaX: widget.blur, sigmaY: widget.blur))
+            : ImageFilter.shader(shader),
         child: widget.child,
       ),
     );
@@ -992,13 +1005,18 @@ class _LiquidGlassState extends State<LiquidGlass> {
 /// clip keeps the blur inside the rounded rim.
 class GlassSheet extends StatelessWidget {
   const GlassSheet(
-      {super.key, required this.child, this.radius = 30, this.topOnly = false});
+      {super.key,
+      required this.child,
+      this.radius = 30,
+      this.topOnly = false,
+      this.blur = 0});
   final Widget child;
   final double radius;
 
   /// Bottom sheet: round/clip the top corners only, so no gap
   /// opens at the screen's bottom edge.
   final bool topOnly;
+  final double blur;
 
   @override
   Widget build(BuildContext context) {
@@ -1019,6 +1037,7 @@ class GlassSheet extends StatelessWidget {
       child: LiquidGlass(
         radius: radius,
         sigma: 18,
+        blur: blur,
         child: CustomPaint(
           foregroundPainter: GlassEdge(radius,
               dark: Theme.of(context).brightness == Brightness.dark),
@@ -1261,9 +1280,11 @@ class _GlassMenuButtonState<T> extends State<GlassMenuButton<T>> {
 /// the glass. Wrap the sheet content; open the sheet with
 /// backgroundColor: transparent, showDragHandle: false.
 class GlassMenuSheet extends StatelessWidget {
-  const GlassMenuSheet({super.key, required this.child, this.radius = 26});
+  const GlassMenuSheet(
+      {super.key, required this.child, this.radius = 26, this.blur = 0});
   final Widget child;
   final double radius;
+  final double blur;
 
   @override
   Widget build(BuildContext context) {
@@ -1272,6 +1293,7 @@ class GlassMenuSheet extends StatelessWidget {
     return GlassSheet(
       radius: radius,
       topOnly: true,
+      blur: blur,
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: dark
@@ -1304,13 +1326,14 @@ Future<T?> showGlassMenuSheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
   bool isScrollControlled = false,
+  double blur = 0,
 }) =>
     showModalBottomSheet<T>(
       context: context,
       isScrollControlled: isScrollControlled,
       backgroundColor: Colors.transparent,
       showDragHandle: false,
-      builder: (c) => GlassMenuSheet(child: builder(c)),
+      builder: (c) => GlassMenuSheet(blur: blur, child: builder(c)),
     );
 
 /// Pill button that opens a menu from the bottom, like the old app.

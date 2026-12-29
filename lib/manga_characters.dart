@@ -71,6 +71,7 @@ void openCharacterProfile(BuildContext context, AnimeCharacter c,
 
 Widget _charCard(BuildContext context, AnimeCharacter c,
     {required bool adultOnly, double width = 104}) {
+  if (!width.isFinite || width <= 0) width = 118;
   return GestureDetector(
     onTap: () => openCharacterProfile(context, c, adultOnly: adultOnly),
     child: SizedBox(
@@ -532,10 +533,23 @@ class _MangaCharactersState extends State<MangaCharactersScreen> {
                                 childAspectRatio: 0.58,
                               ),
                               itemCount: rows.length,
-                              itemBuilder: (_, int i) => _charCard(
-                                  context, rows[i],
-                                  adultOnly: widget.adultOnly,
-                                  width: double.infinity),
+                              // Finite cell width: double.infinity made
+                              // the image height infinite, layout broke
+                              // and SEE ALL painted blank black
+                              // (Ruposh phone Beta 201).
+                              itemBuilder: (_, int i) {
+                                final int cols =
+                                    gridCols(context, target: 118);
+                                final double cellW = (MediaQuery.sizeOf(
+                                            context)
+                                        .width -
+                                    32 -
+                                    (cols - 1) * 12) /
+                                    cols;
+                                return _charCard(context, rows[i],
+                                    adultOnly: widget.adultOnly,
+                                    width: cellW);
+                              },
                             ),
                           ),
                           SliverToBoxAdapter(
