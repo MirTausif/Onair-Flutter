@@ -89,14 +89,21 @@ jobs:
           grep -q 'com.google.gms.google-services' android/app/build.gradle.kts
       - name: Build
         run: flutter build apk --release --target-platform android-arm64 --build-number=$((100000 + GITHUB_RUN_NUMBER))
-      - name: Sign with Onair key
+      - name: Sign with Onair key (from secret, never from repo)
         env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
           KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
         run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ]; then
+            echo "::error::KEYSTORE_B64 / KEYSTORE_PASS secret missing - refusing to sign"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/onair-release.p12"
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          "$BT/apksigner" sign --ks debug.keystore --ks-type PKCS12 --ks-key-alias onair \
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/onair-release.p12" --ks-type PKCS12 --ks-key-alias onair \
             --ks-pass env:KEYSTORE_PASS --key-pass env:KEYSTORE_PASS \
             --out Onair-beta.apk build/app/outputs/flutter-apk/app-release.apk
+          rm -f "$RUNNER_TEMP/onair-release.p12"
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
