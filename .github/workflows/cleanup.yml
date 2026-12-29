@@ -1,39 +1,91 @@
 name: Cleanup old releases and runs
+
+# Manual only: uploading this file does NOT run cleanup by itself.
+# Go to Actions -> "Cleanup old releases and runs" -> Run workflow.
 on:
-  push:
-    branches: [cleanup-delete-old]
+  workflow_dispatch:
+    inputs:
+      keep_tag:
+        description: "Release tag to keep (everything else is deleted)"
+        required: true
+        default: "beta-207"
+
 permissions:
   contents: write
   actions: write
+
 jobs:
   cleanup:
     runs-on: ubuntu-latest
     steps:
-      - name: Delete old releases, tags and workflow runs (keep beta-206)
+      - name: Delete old releases, tags and workflow runs
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           CURRENT: ${{ github.run_id }}
+          KEEP: ${{ inputs.keep_tag }}
         run: |
-          set +e
+          set -u
+          echo "Keeping release/tag: $KEEP"
+
+          # Safety: refuse to delete anything if the release to keep
+          # does not exist (protects against a typo in keep_tag).
+          if ! gh api "repos/$REPO/releases/tags/$KEEP" >/dev/null 2>&1; then
+            echo "::error::Release $KEEP not found - nothing deleted."
+            exit 1
+          fi
+
           echo "Releases before: $(gh api "repos/$REPO/releases?per_page=100" --paginate -q '.[].id' | wc -l)"
           fail=0; done_n=0
-          for id in $(gh api "repos/$REPO/releases?per_page=100" --paginate -q '.[] | select(.tag_name != "beta-206") | .id'); do
-            if gh api -X DELETE "repos/$REPO/releases/$id" >/dev/null 2>&1; then done_n=$((done_n+1)); else fail=$((fail+1)); echo "release delete failed: $id"; fi
+          for id in $(gh api "repos/$REPO/releases?per_page=100" --paginate -q ".[] | select(.tag_name != \"$KEEP\") | .id"); do
+            if gh api -X DELETE "repos/$REPO/releases/$id" >/dev/null 2>&1; then
+              done_n=$((done_n+1))
+            else
+              fail=$((fail+1)); echo "release delete failed: $id"
+            fi
           done
           echo "Releases deleted: $done_n failed: $fail"
+          total_fail=$fail
+
           fail=0; done_n=0
-          for tag in $(gh api "repos/$REPO/tags?per_page=100" --paginate -q '.[].name' | grep -v '^beta-206$'); do
-            if gh api -X DELETE "repos/$REPO/git/refs/tags/$tag" >/dev/null 2>&1; then done_n=$((done_n+1)); else fail=$((fail+1)); echo "tag delete failed: $tag"; fi
-          done
+          gh api "repos/$REPO/tags?per_page=100" --paginate -q '.[].name' > /tmp/tags.txt
+          while IFS= read -r tag; do
+            [ "$tag" = "$KEEP" ] && continue
+            enc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$tag")
+            if gh api -X DELETE "repos/$REPO/git/refs/tags/$enc" >/dev/null 2>&1; then
+              done_n=$((done_n+1))
+            else
+              fail=$((fail+1)); echo "tag delete failed: $tag"
+            fi
+          done < /tmp/tags.txt
           echo "Tags deleted: $done_n failed: $fail"
-          export CURRENT
+          total_fail=$((total_fail+fail))
+
           echo "Runs before: $(gh api "repos/$REPO/actions/runs?per_page=100" --paginate -q '.workflow_runs[].id' | wc -l)"
-          fail=0; done_n=0
-          for id in $(gh api "repos/$REPO/actions/runs?per_page=100" --paginate -q '.workflow_runs[] | select(.id != (env.CURRENT | tonumber)) | .id'); do
-            if gh api -X DELETE "repos/$REPO/actions/runs/$id" >/dev/null 2>&1; then done_n=$((done_n+1)); else fail=$((fail+1)); echo "run delete failed: $id"; fi
-          done
-          echo "Runs deleted: $done_n failed: $fail"
+          fail=0; done_n=0; skipped=0
+          # Only completed runs can be deleted; the current cleanup run
+          # and any still-running build are skipped, never force-deleted.
+          gh api "repos/$REPO/actions/runs?per_page=100" --paginate \
+            -q '.workflow_runs[] | "\(.id) \(.status)"' > /tmp/runs.txt
+          while read -r id status; do
+            if [ "$id" = "$CURRENT" ] || [ "$status" != "completed" ]; then
+              skipped=$((skipped+1)); continue
+            fi
+            if gh api -X DELETE "repos/$REPO/actions/runs/$id" >/dev/null 2>&1; then
+              done_n=$((done_n+1))
+            else
+              fail=$((fail+1)); echo "run delete failed: $id"
+            fi
+          done < /tmp/runs.txt
+          echo "Runs deleted: $done_n failed: $fail skipped(current/running): $skipped"
+          total_fail=$((total_fail+fail))
+
           echo "Releases after: $(gh api "repos/$REPO/releases?per_page=100" --paginate -q '.[].tag_name' | tr '\n' ' ')"
           echo "Tags after: $(gh api "repos/$REPO/tags?per_page=100" --paginate -q '.[].name' | tr '\n' ' ')"
           echo "Runs after (incl. this cleanup run): $(gh api "repos/$REPO/actions/runs?per_page=100" --paginate -q '.workflow_runs[].id' | wc -l)"
+
+          if [ "$total_fail" -ne 0 ]; then
+            echo "::error::$total_fail delete(s) failed - see log above. Run cleanup again to retry."
+            exit 1
+          fi
+          echo "Cleanup complete. Only $KEEP remains."
