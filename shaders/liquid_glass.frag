@@ -7,13 +7,23 @@
 // Engine sets uSize + uBackdrop; Dart sets uRect/uParams (device
 // px): radius, bezel (glass thickness), displacement, saturation.
 //
-// Direction (Ruposh 2026-12-29: "reflection ulta hocche, soja
-// korte hobe"): the old shader sampled INWARD (-normal), so the
-// backdrop appeared pushed OUTWARD past the rim — a mirrored,
-// split reflection. A real convex glass edge shows what sits
-// just OUTSIDE the rim, compressed into the bezel band, so the
-// sample point moves OUTWARD (+normal), strongest at the rim,
-// zero in the flat centre.
+// Direction (Ruposh phone proof 2026-12-29 17:38, Cast
+// screenshot: "reflection gula ekhono upside down hocche,
+// search bar er reflection navigation bar e asche; jei button
+// jei position e thakbe sei position er background soja hobe"):
+// two faults stacked. (1) sampleAt flipped uv.y on GLES, but
+// on this Impeller build the backdrop texture is already
+// upright, so every surface sampled the mirror position
+// across the screen's horizontal axis — the top search pill
+// showed the bottom row's faces upside down, the bottom nav
+// showed the top of the screen. No flip now: a surface reads
+// the backdrop at its own position. (2) The rim sampled
+// OUTWARD (+normal), pulling content from outside the body
+// into the bezel. Now it samples INWARD (-normal): the bezel
+// compresses the backdrop that is directly behind this
+// surface, strongest at the rim, zero in the flat centre.
+// Displacement is capped under the fold limit (see main) so
+// the mapping stays monotonic — straight, never upside down.
 uniform vec2 uSize;
 uniform vec4 uRect;   // x, y, w, h of the glass body, device px
 uniform vec4 uParams; // radius, bezel, displacement, saturation
@@ -27,11 +37,33 @@ float sdRoundRect(vec2 p, vec2 halfSize, float r) {
 }
 
 vec3 sampleAt(vec2 px) {
+  // No y-flip on any backend: phone proof above shows the
+  // backdrop arrives upright; flipping mirrored every
+  // surface to the opposite side of the screen, upside down.
   vec2 uv = clamp(px / uSize, 0.0, 1.0);
-  #ifdef IMPELLER_TARGET_OPENGLES
-    uv.y = 1.0 - uv.y;
-  #endif
   return texture(uBackdrop, uv).rgb;
+}
+
+// Refracted sample, kept INSIDE the glass body (previous
+// staged fix, Ruposh 2026-12-29: "one third ongsho kete
+// jacche reflection er" — the bottom bezel band, ~22 of
+// 62dp, painted flat black with a straight cut line). The
+// inward rim sample already stays in the body; this smooth
+// tanh limit is the guard that keeps it there on every
+// surface (nav, bubble, pills, dropdown, manga chrome —
+// all share this shader), so reflection/refraction runs
+// the full height with no cut line.
+vec3 sampleGlass(vec2 px, vec2 offset) {
+  vec2 lo = uRect.xy + 1.0;
+  vec2 hi = uRect.xy + uRect.zw - 1.0;
+  vec2 room = vec2(
+    offset.x > 0.0 ? hi.x - px.x : px.x - lo.x,
+    offset.y > 0.0 ? hi.y - px.y : px.y - lo.y);
+  vec2 a = abs(offset);
+  float s = min(
+    a.x > 0.001 ? room.x / a.x : 1e6,
+    a.y > 0.001 ? room.y / a.y : 1e6);
+  return sampleAt(px + offset * tanh(max(s, 0.0)));
 }
 
 void main() {
@@ -44,7 +76,13 @@ void main() {
   // of a short bar; displacement stays under the fold limit so
   // the rim compresses like a lens instead of doubling.
   float bezel = max(min(uParams.y, min(halfSize.x, halfSize.y) * 0.8), 1.0);
-  float disp = min(uParams.z, bezel * 0.62);
+  // Fold limit for the inward sample: along the inward axis
+  // the sample position is s + disp*(1-s/bezel)^1.6, whose
+  // slope stays positive (straight, no upside-down fold)
+  // only while disp*1.6/bezel < 1. Cap disp at 0.34*bezel
+  // so even the 1.30x red dispersion tap (0.44*bezel,
+  // slope >= 1-0.71) never folds.
+  float disp = min(uParams.z, bezel * 0.34);
 
   vec2 p = px - centre;
   float sd = sdRoundRect(p, halfSize, radius);
@@ -59,23 +97,27 @@ void main() {
   vec2 normal = grad / max(length(grad), 0.001);
 
   // 0 at the rim, 1 deep inside. Convex-lens profile: the bend
-  // rises steeply at the rim (line compress + slight fold, like
-  // thick glass) and is exactly zero in the flat centre, so the
-  // middle stays sharp — no fog.
+  // rises at the rim (line compress, like thick glass) and is
+  // exactly zero in the flat centre, so the middle stays
+  // sharp — no fog. Exponent 1.6 with the disp cap above
+  // keeps the sample mapping monotonic: straight backdrop,
+  // compressed at the rim, never folded upside down.
   float t = clamp(-sd / bezel, 0.0, 1.0);
-  float bend = pow(1.0 - t, 2.4);
+  float bend = pow(1.0 - t, 1.6);
   // Slight magnification through the whole lens: sample a hair
   // toward the centre so the backdrop reads a touch larger,
   // fading out at the rim where refraction takes over.
   vec2 magnify = -p * 0.035 * smoothstep(0.0, 1.0, t);
-  vec2 offset = normal * disp * bend + magnify;
+  // INWARD: the bezel shows this surface's own backdrop,
+  // compressed — not content from outside the body.
+  vec2 offset = -normal * disp * bend + magnify;
 
   // Dispersion: R/G/B refract by different amounts, wide enough
   // to actually see on a sharp backdrop line at the rim.
   vec3 col;
-  col.r = sampleAt(px + offset * 1.30).r;
-  col.g = sampleAt(px + offset).g;
-  col.b = sampleAt(px + offset * 0.70).b;
+  col.r = sampleGlass(px, offset * 1.30).r;
+  col.g = sampleGlass(px, offset).g;
+  col.b = sampleGlass(px, offset * 0.70).b;
 
   // Near-natural colour: no neon saturation, no brightness lift.
   float lum = dot(col, vec3(0.299, 0.587, 0.114));

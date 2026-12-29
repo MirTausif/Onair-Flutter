@@ -792,9 +792,11 @@ ThemeData _buildOnairTheme(Brightness b, String accent, String style) {
 
 
 /// Real liquid glass (Ruposh reference videos 2026-12-28/29):
-/// sharp centre, rim refraction (sampled OUTWARD, the way a
-/// convex glass edge shows what sits just outside the rim —
-/// the old inward sample read as a mirrored reflection) +
+/// sharp centre, rim refraction sampled INWARD — the bezel
+/// compresses the backdrop directly behind this surface,
+/// straight, at its own position (Ruposh phone proof
+/// 2026-12-29 17:38: outward sampling + a GLES y-flip showed
+/// the opposite side of the screen upside down) +
 /// dispersion + one directional specular rim, via the Impeller
 /// fragment shader in shaders/liquid_glass.frag. This is THE
 /// glass for every surface (nav, bubble, search pills, JAV

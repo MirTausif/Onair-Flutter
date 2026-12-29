@@ -906,6 +906,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
   // qualities sat unused.
   final Set<String> _failedUrls = <String>{};
   int _loadGen = 0; // Retry while a chain runs must not double-load
+  bool _reextracted = false; // one silent fresh extract on all-fail
   int _stallTicks = 0;
   int _lastPosMs = -1;
   bool _wantPlay = true;
@@ -953,8 +954,24 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
   }
 
   void _playStreams(List<YtStream> list) {
+    // Old app (build-91 playYouTube, preferFastStart) played a
+    // MUXED mp4 through its temp cache, never the adaptive
+    // video-only rows first. The Flutter copy took
+    // nativeYtStreams order as-is: adaptive <=1080p first, so
+    // Auto opened a video-only googlevideo URL + merged audio
+    // direct in the inline player and the CDN answered
+    // BAD_HTTP_STATUS for every row (phone 9bec077, Divorced
+    // and Loaded). Muxed rows (no audioUrl) go first, best
+    // height first; adaptive rows stay as later fallback and
+    // for a named quality no muxed row can serve.
+    final ordered = [...list]..sort((a, b) {
+        final am = (a.audioUrl ?? '').isEmpty ? 0 : 1;
+        final bm = (b.audioUrl ?? '').isEmpty ? 0 : 1;
+        if (am != bm) return am - bm;
+        return _heightOf(b).compareTo(_heightOf(a));
+      });
     setState(() {
-      _streams = list;
+      _streams = ordered;
       _stream = _pick(_quality);
       _loading = false;
       _error = '';
@@ -965,7 +982,10 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
   }
 
   /// Retry: old route again — native extraction, spinner, play.
-  void _retry() => _load();
+  void _retry() {
+    _reextracted = false;
+    _load();
+  }
 
   /// Manual Play only (old app had no browser route; this stays
   /// as a last resort under the error block, never auto-opened).
@@ -1088,7 +1108,7 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
   /// Dead/stalling stream: silently move to the next extracted
   /// quality at the same position; error only when all failed.
   void _nextStream([String? failedUrl]) {
-    if (!mounted || _error.isNotEmpty) return;
+    if (!mounted || _error.isNotEmpty || _loading) return;
     final cur = _stream;
     // Stale microtask from an earlier error poll: the queue
     // already moved on, do not skip the new stream too.
@@ -1102,6 +1122,17 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
       }
     }
     if (next == null) {
+      // Every extracted row failed: the URLs may simply have
+      // expired between extraction and play (googlevideo URLs
+      // live a few hours, less when the page sat open). One
+      // silent fresh extract at the same position before the
+      // honest error; manual Retry resets the allowance.
+      if (!_reextracted) {
+        _reextracted = true;
+        _resumeMs = _posMs;
+        _load();
+        return;
+      }
       setState(() {
         _buffering = false;
         _error = tr('Could not start stream, try again');
@@ -1238,8 +1269,17 @@ class _DramaPlayerScreenState extends State<DramaPlayerScreen> {
         // Worker-supplied UA/Cookie for this stream: dropping
         // them played the URL bare and the CDN answered 403
         // while fullscreen (bridge headers) played it.
-        if (stream.headers != null && stream.headers!.isNotEmpty)
-          'headers': stream.headers,
+        // googlevideo URLs are issued to the extractor's client;
+        // the inline player's own UA (device model string) is a
+        // different client and the CDN can answer 403. Present
+        // the extractor UA exactly, like the old temp cache did.
+        'headers': <String, String>{
+          ...?stream.headers,
+          if (stream.url.contains('.googlevideo.com'))
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 13) '
+                'AppleWebKit/537.36 (KHTML, like Gecko) '
+                'Chrome/124.0.0.0 Mobile Safari/537.36',
+        },
         'muted': false,
         'loop': false,
       },

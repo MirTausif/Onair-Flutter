@@ -3411,7 +3411,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
       radius: 18,
       sigma: 16,
       child: Material(
-      color: const Color(0x6616161A),
+      color: const Color(0x8C16161A),
       shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
           side: const BorderSide(color: Colors.white12)),
@@ -3752,8 +3752,11 @@ class _MiniWatchState extends State<MiniWatchScreen>
             Positioned(
               top: 6,
               right: 8,
+              // Old form (Ruposh 2026-12-29): small 220dp box,
+              // not the big glass panel. Page overlay + height
+              // cap + scrollbar stay, so no row is ever cut.
               child: _menuBox(
-                width: (box.maxWidth - 24).clamp(220.0, 264.0),
+                width: 220,
                 maxHeight: (box.maxHeight - 16).clamp(180.0, 360.0),
               ),
             ),
@@ -3785,21 +3788,10 @@ class _MiniWatchState extends State<MiniWatchScreen>
         // 2026-12-27): system back / swipe-back still pops
         // this route exactly as before.
         const Spacer(),
-        if (cur != null || _variants.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-            child: LiquidGlass(
-              radius: 18,
-              sigma: 14,
-              child: Material(
-                color: const Color(0x4516161A),
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(18),
-                    side: const BorderSide(color: Colors.white12)),
-                clipBehavior: Clip.antiAlias,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
-                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+        // Old mini form (Ruposh 2026-12-29): plain progress +
+        // control rows over the video, NO liquid-glass pill —
+        // glass is for the main/fullscreen player only.
+        if (cur != null || _variants.isNotEmpty) ...[
           // Progress ABOVE the control row, thin, small gap
           // between the two rows (Ruposh 2026-12-27): 14dp
           // slider row + 34dp control row, 2dp track; seek
@@ -3861,11 +3853,7 @@ class _MiniWatchState extends State<MiniWatchScreen>
                       cur == null ? null : _fullscreen),
                 ]),
           ),
-                  ]),
-                ),
-              ),
-            ),
-          ),
+        ],
       ]),
     );
   }

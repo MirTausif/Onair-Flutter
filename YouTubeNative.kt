@@ -187,5 +187,12 @@ private class ChunkedHttpDataSource(private val upstream: DataSource) : DataSour
         upstream.close()
     }
 
-    companion object { private const val CHUNK = 10L * 1024 * 1024 }
+    companion object {
+        // Old app temp cache read googlevideo in 256 KB ranges;
+        // 10 MB range opens are answered BAD_HTTP_STATUS by the
+        // CDN for these client-issued URLs (DramaRush phone
+        // 9bec077). 1 MB ranges stay under that ceiling without
+        // an open per 256 KB during playback.
+        private const val CHUNK = 1L * 1024 * 1024
+    }
 }
