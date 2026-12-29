@@ -1838,6 +1838,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
   // show the pre-crop stretched frame.
   int _videoW = 0;
   int _videoH = 0;
+  int _playingTicks = 0;
 
   @override
   void initState() {
@@ -1909,6 +1910,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
       _durMs = 0;
       _videoW = 0;
       _videoH = 0;
+      _playingTicks = 0;
       // _pausedAway/_backgrounded survive a url change: the
       // new native player autoplays, and onPlatformViewCreated
       // pauses it at once if we are covered/backgrounded.
@@ -2002,6 +2004,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
         _videoH = vh is num ? vh.toInt().clamp(0, 16384) : 0;
         if (_posMs > _durMs && _durMs > 0) _posMs = _durMs;
         _playing = st['playing'] == true;
+        _playingTicks = _playing ? _playingTicks + 1 : 0;
         if (_playing && !_userPaused && !_backgrounded) {
           _setScreen(true);
         } else if (_userPaused) {
@@ -2167,7 +2170,7 @@ class _InlineReelVideoState extends State<InlineReelVideo>
         if (widget.posterUrl.isNotEmpty &&
             !_userPaused &&
             _posMs == 0 &&
-            !(_playing && _durMs > 0 && _videoW > 0 && _videoH > 0))
+            !(_playingTicks >= 2 && _durMs > 0 && _videoW > 0 && _videoH > 0))
           Positioned.fill(
             // Opaque black backing: a contain poster alone is
             // transparent in the letterbox bands, so the

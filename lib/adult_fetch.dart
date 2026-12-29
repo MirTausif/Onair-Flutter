@@ -22823,6 +22823,20 @@ Future<AdultServer?> resolveShortStream(JavItem item) async {
       if (item.isRedgifsShort && item.shortMedia.contains('-hd.'))
         item.shortMedia.replaceFirst('-hd.', '-sd.'),
     ];
+    // JavTrailers: seat the highest rung at once, no probe
+    // wait (Ruposh Beta 201: black spinner for ages). The
+    // reel preload cache warms it; a dead rung surfaces as
+    // the honest failed chip, never a fake stream.
+    if (item.isTrailerShort) {
+      return AdultServer(
+        site: item.site,
+        pageUrl: item.shortReferer,
+        name: '${item.siteName} Short',
+        streamUrl: item.shortMedia,
+        quality: _qualityOf(item.shortMedia),
+        referer: item.shortReferer,
+      )..status = 1;
+    }
     for (final String u in rungs) {
       final AdultServer srv = AdultServer(
         site: item.site,
